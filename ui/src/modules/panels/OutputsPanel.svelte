@@ -222,10 +222,11 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  const OUTPUT_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   function absTime(iso: string | null): string {
     if (!iso) return '';
     const d = new Date(iso);
-    return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
+    return Number.isNaN(d.getTime()) ? '' : OUTPUT_FULL_FMT.format(d);
   }
 
   function scrollableIdentity(node: HTMLElement) {

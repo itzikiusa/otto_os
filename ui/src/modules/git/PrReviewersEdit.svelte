@@ -3,6 +3,7 @@
   // from the forge's collaborators; free text when that lookup fails), then
   // one confirm that names who is added and who is removed before anything is
   // sent — the forge notifies the people added (outward-facing).
+  import { onDestroy } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -39,20 +40,24 @@
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let seq = 0;
+  let destroyed = false;
   let lookupFailed = $state(false);
+  onDestroy(() => { destroyed = true; ++seq; clearTimeout(timer); });
   $effect(() => () => clearTimeout(timer));
   function lookup(q: string): void {
+    const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
     clearTimeout(timer);
     const mine = ++seq;
+    const targetRepo = repoId;
     if (q.trim() === '') {
       lookupFailed = false;
       suggestions = [];
       return;
     }
     timer = setTimeout(() => {
-      void api.get<Collaborator[]>(`/repos/${repoId}/collaborators?q=${encodeURIComponent(q.trim())}`)
-        .then((list) => { if (mine === seq) { lookupFailed = false; suggestions = list.slice(0, 8); } })
-        .catch(() => { if (mine === seq) { lookupFailed = true; suggestions = []; } });
+      void api.get<Collaborator[]>(`/repos/${encodeURIComponent(targetRepo)}/collaborators?q=${encodeURIComponent(q.trim())}`)
+        .then((list) => { if (!isDestroyed() && mine === seq && repoId === targetRepo) { lookupFailed = false; suggestions = list.slice(0, 8); } })
+        .catch(() => { if (!isDestroyed() && mine === seq && repoId === targetRepo) { lookupFailed = true; suggestions = []; } });
     }, 200);
   }
   function add(): void {
@@ -68,24 +73,28 @@
 
   async function save(): Promise<void> {
     if (!edit || busy) return;
+    const targetRepo = repoId;
+    const targetNum = number;
+    const snapshot = edit;
     const ok = await confirmOutward({
       verb: 'Update reviewers',
-      title: `Update the reviewers of PR #${number}?`,
+      title: `Update the reviewers of PR #${targetNum}?`,
       where,
-      what: reviewerEditWhat(edit),
-      who: reviewerEditWho(edit, providerName),
+      what: reviewerEditWhat(snapshot),
+      who: reviewerEditWho(snapshot, providerName),
     });
-    if (!ok) return;
+    if (!ok || destroyed || busy || repoId !== targetRepo || number !== targetNum) return;
     busy = true;
     error = null;
     try {
-      await api.put(`/repos/${repoId}/prs/${number}/reviewers`, edit);
-      toasts.success('Reviewers updated', `PR #${number}`);
+      await api.put(`/repos/${encodeURIComponent(targetRepo)}/prs/${encodeURIComponent(String(targetNum))}/reviewers`, snapshot);
+      if (destroyed) return;
+      toasts.success('Reviewers updated', `PR #${targetNum}`);
       onsaved();
     } catch (e) {
-      error = loadErrorText(e);
+      if (!destroyed) error = loadErrorText(e);
     } finally {
-      busy = false;
+      if (!destroyed) busy = false;
     }
   }
 </script>

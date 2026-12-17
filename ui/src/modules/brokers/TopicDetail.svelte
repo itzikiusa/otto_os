@@ -203,7 +203,7 @@
   let fullLoading = $state(false);
   let fullErr = $state<string | null>(null);
   let fullCtl: AbortController | null = null;
-  const consumeUrl = () => `/brokers/clusters/${cluster.id}/topics/${encodeURIComponent(topic)}/consume`;
+  const consumeUrl = () => `/brokers/clusters/${encodeURIComponent(cluster.id)}/topics/${encodeURIComponent(topic)}/consume`;
 
   // A mask switch is a new read boundary, even on the same topic. Stop the
   // previous peek, live read, full-value lookup and any export hydration.
@@ -568,7 +568,7 @@
     detailErr = null;
     detailLoading = true;
     void api
-      .get<TopicDetail>(`/brokers/clusters/${cluster.id}/topics/${encodeURIComponent(topic)}`)
+      .get<TopicDetail>(`/brokers/clusters/${encodeURIComponent(cluster.id)}/topics/${encodeURIComponent(topic)}`)
       .then((d) => {
         if (seq === detailSeq) detail = config !== configSeq && detail ? { ...d, configs: detail.configs } : d;
       })
@@ -866,7 +866,7 @@
 
     // Freeze the exact outgoing payload & summary BEFORE opening any confirm dialog
     // so concurrent edits while the dialog is open cannot alter what gets sent.
-    const frozenUrl = `/brokers/clusters/${cluster.id}/topics/${encodeURIComponent(topic)}/produce`;
+    const frozenUrl = `/brokers/clusters/${encodeURIComponent(cluster.id)}/topics/${encodeURIComponent(topic)}/produce`;
     const frozenHeaders: MessageHeader[] = pHeaders
       .filter((h) => h.key.trim())
       .map((h) => ({ key: h.key, value: h.value }));
@@ -964,7 +964,7 @@
     }
     cfgSaving = true;
     try {
-      const configs = await api.put<TopicDetail['configs']>(`/brokers/clusters/${id}/topics/${encodeURIComponent(target)}/configs`,
+      const configs = await api.put<TopicDetail['configs']>(`/brokers/clusters/${encodeURIComponent(id)}/topics/${encodeURIComponent(target)}/configs`,
         { configs: [{ name, value }], confirm: guarded });
       if (!current()) return;
       configSeq++;
@@ -996,7 +996,7 @@
     if (!ok || !current() || cluster.read_only) return;
     try {
       await api.del(
-        `/brokers/clusters/${targetClusterId}/topics/${encodeURIComponent(targetTopic)}?confirm=${targetGuarded}`,
+        `/brokers/clusters/${encodeURIComponent(targetClusterId)}/topics/${encodeURIComponent(targetTopic)}?confirm=${targetGuarded}`,
       );
       toasts.success(`Deleted ${targetTopic}`);
       if (current()) ondeleted();

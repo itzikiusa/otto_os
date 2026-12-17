@@ -5,7 +5,7 @@
   // the connection). Listing is read-only (process-list.ts); Kill is a write, so it is not
   // offered on a Read-only connection (the server refuses it there too) and a
   // production connection takes the usual typed confirm after this one.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import Modal from '../../lib/components/Modal.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -86,42 +86,62 @@
     return () => { stopSync(); poller.stop(); };
   });
 
-  async function load(): Promise<void> {
-    if (!engine || loading) return;
+  let loadSeq = 0;
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    ++loadSeq;
+  });
+
+  async function load(force = false): Promise<void> {
+    const targetConn = conn;
+    const targetEngine = engine;
+    if (!targetEngine || (!force && loading)) return;
+    const seq = ++loadSeq;
     loading = true;
     try {
-      const res = await api.post<QueryResult>(`/connections/${conn.id}/db/query`, {
-        statement: PROCESS_SQL[engine],
+      const res = await api.post<QueryResult>(`/connections/${encodeURIComponent(targetConn.id)}/db/query`, {
+        statement: PROCESS_SQL[targetEngine],
         read_only: true,
         max_rows: 500,
       });
-      rows = parseProcesses(engine, res.columns, res.rows);
-      notices = processNotices(engine, rows, res.message);
+      if (destroyed || seq !== loadSeq || conn.id !== targetConn.id) return;
+      rows = parseProcesses(targetEngine, res.columns, res.rows);
+      notices = processNotices(targetEngine, rows, res.message);
       error = null;
     } catch (e) {
+      if (destroyed || seq !== loadSeq || conn.id !== targetConn.id) return;
       error = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!destroyed && seq === loadSeq) loading = false;
     }
   }
   // Reload when the panel is pointed at another connection; load() reads its
   // own state, so it runs untracked (else every `loading` flip re-ran it).
   $effect(() => {
     void conn.id;
-    untrack(() => void load());
+    untrack(() => {
+      rows = [];
+      notices = [];
+      error = null;
+      void load(true);
+    });
   });
 
   async function kill(p: ProcessRow, c: KillChoice): Promise<void> {
-    const sql = engine ? killSql(engine, p, c.action) : null;
-    if (!engine || !sql || !canKill) return;
+    const targetConn = conn;
+    const targetEngine = engine;
+    const sql = targetEngine ? killSql(targetEngine, p, c.action) : null;
+    if (!targetEngine || !sql || !canKill || killing) return;
     const shown = p.hidden ? '(query hidden by PostgreSQL)' : queryPreview(p.query);
     const ok = await confirmer.ask(
-      `${c.effect}\n\nOn “${conn.name}”${p.user ? `, run by ${p.user}` : ''}:\n${shown}\n\nOtto sends: ${sql}`,
-      { title: c.title, confirmLabel: c.title, cancelLabel: engine === 'postgres' ? 'Keep running' : undefined, danger: true },
+      `${c.effect}\n\nOn “${targetConn.name}”${p.user ? `, run by ${p.user}` : ''}:\n${shown}\n\nOtto sends: ${sql}`,
+      { title: c.title, confirmLabel: c.title, cancelLabel: targetEngine === 'postgres' ? 'Keep running' : undefined, danger: true },
     );
-    if (!ok) return;
+    if (!ok || destroyed || killing || conn.id !== targetConn.id || !canKill) return;
     killing = p.id;
-    const send = (confirm_write: boolean) => api.post<QueryResult>(`/connections/${conn.id}/db/query`, { statement: sql, confirm_write });
+    const send = (confirm_write: boolean) =>
+      api.post<QueryResult>(`/connections/${encodeURIComponent(targetConn.id)}/db/query`, { statement: sql, confirm_write });
     try {
       let res: QueryResult;
       try {
@@ -129,18 +149,20 @@
       } catch (e) {
         // Production: the server asks for the typed confirmation first.
         if (!isWriteBlocked(e)) throw e;
-        if ((await database.confirmGuardedWrite(conn, e)) !== 'confirmed') return;
+        if ((await database.confirmGuardedWrite(targetConn, e)) !== 'confirmed') return;
+        if (destroyed || conn.id !== targetConn.id || !canKill) return;
         res = await send(true);
       }
-      const notDone = killNotDone(engine, p, res.rows);
+      if (destroyed) return;
+      const notDone = killNotDone(targetEngine, p, res.rows);
       if (notDone) toasts.warn(`${c.title}: nothing to stop`, notDone);
-      else toasts.success(`${c.title} sent`, `${p.id} on ${conn.name}`);
-      await load();
+      else toasts.success(`${c.title} sent`, `${p.id} on ${targetConn.name}`);
+      if (conn.id === targetConn.id) await load(true);
     } catch (e) {
       // A refusal (no privilege, Read-only, production) carries the server's message.
-      toastError(`Couldn’t ${c.label.toLowerCase()} ${p.id}`, e);
+      if (!destroyed) toastError(`Couldn’t ${c.label.toLowerCase()} ${p.id}`, e);
     } finally {
-      killing = null;
+      if (!destroyed && killing === p.id) killing = null;
     }
   }
 

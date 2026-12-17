@@ -10,7 +10,7 @@ export interface SavedTesterInvocation {
 
 class McpUiState {
   wsId = $state<string | null>(null);
-  servers = $state<McpServerDetail[]>([]);
+  servers = $state.raw<McpServerDetail[]>([]);
   loaded = $state(false);
   selectedServerId = $state<string | null>(null);
   expandedServerId = $state<string | null>(null);

@@ -24,18 +24,50 @@ export function diagramLayout(nodes: DiagramNode[], edges: DiagramEdge[], width:
     }
     y = inset + Math.ceil(nodes.length / 2) * (height + rowGap);
   } else {
-    const remaining = new Map(nodes.map(node => [node.id, node]));
-    const known = new Set(remaining.keys()), done = new Set<string>();
+    const byIdIn = new Map(nodes.map((node) => [node.id, node]));
+    const inDeg = new Map<string, number>();
+    const outAdj = new Map<string, string[]>();
+    for (let i = 0; i < nodes.length; i++) inDeg.set(nodes[i].id, 0);
+    for (let i = 0; i < edges.length; i++) {
+      const edge = edges[i];
+      if (edge.feedback || !byIdIn.has(edge.from) || !byIdIn.has(edge.to)) continue;
+      inDeg.set(edge.to, (inDeg.get(edge.to) ?? 0) + 1);
+      let outs = outAdj.get(edge.from);
+      if (!outs) { outs = []; outAdj.set(edge.from, outs); }
+      outs.push(edge.to);
+    }
+    const remaining = new Set(byIdIn.keys());
+    let ready: DiagramNode[] = [];
+    for (let i = 0; i < nodes.length; i++) {
+      if ((inDeg.get(nodes[i].id) ?? 0) === 0) ready.push(nodes[i]);
+    }
+    const orderIdx = new Map(nodes.map((n, i) => [n.id, i]));
     while (remaining.size) {
-      let ready = [...remaining.values()].filter(node => edges.filter(edge => edge.to === node.id && !edge.feedback && known.has(edge.from)).every(edge => done.has(edge.from)));
-      if (!ready.length) ready = [...remaining.values()];
+      if (!ready.length) {
+        ready = [];
+        for (const id of remaining) ready.push(byIdIn.get(id)!);
+      }
       for (let start = 0; start < ready.length; start += columns) {
         const row = ready.slice(start, start + columns);
         const x = (width - (row.length * nodeWidth + (row.length - 1) * gap)) / 2;
         for (let i = 0; i < row.length; i++) placed.push({ ...row[i], x: x + i * (nodeWidth + gap), y, width: nodeWidth, height });
         y += height + rowGap;
       }
-      for (const node of ready) { remaining.delete(node.id); done.add(node.id); }
+      const nextReady: DiagramNode[] = [];
+      for (let i = 0; i < ready.length; i++) remaining.delete(ready[i].id);
+      for (let i = 0; i < ready.length; i++) {
+        const outs = outAdj.get(ready[i].id);
+        if (!outs) continue;
+        for (let j = 0; j < outs.length; j++) {
+          const to = outs[j];
+          if (!remaining.has(to)) continue;
+          const d = (inDeg.get(to) ?? 0) - 1;
+          inDeg.set(to, d);
+          if (d === 0) nextReady.push(byIdIn.get(to)!);
+        }
+      }
+      if (nextReady.length > 1) nextReady.sort((a, b) => (orderIdx.get(a.id) ?? 0) - (orderIdx.get(b.id) ?? 0));
+      ready = nextReady;
     }
   }
   const byId = new Map(placed.map(node => [node.id, node]));

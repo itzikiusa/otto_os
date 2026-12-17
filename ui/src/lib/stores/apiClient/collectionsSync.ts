@@ -89,7 +89,7 @@ export class ApiCollectionsSync {
     if (isImportedEnvironment(parsed)) {
       return { created: await this.importEnvironment(parsed, quiet, targetWid), failed: 0 };
     }
-    const base = `/workspaces/${targetWid}/api-client`;
+    const base = `/workspaces/${encodeURIComponent(targetWid)}/api-client`;
     const root = await this.host.saveCollection({ name: parsed.name, parent_id: null }, undefined, targetWid);
     if (!root) return { created: false, failed: 0 };
     // Create unique folders sequentially in tree order so parents exist before
@@ -183,7 +183,7 @@ export class ApiCollectionsSync {
   async postmanSyncDetailed(apiKey: string, remember: boolean, targetWorkspaceId?: Id): Promise<PostmanSyncSummary> {
     const targetWid = targetWorkspaceId ?? this.host.wsId();
     if (!targetWid) return { ok: false, cols: 0, envs: 0, failed: [] };
-    const base = `/workspaces/${targetWid}/api-client`;
+    const base = `/workspaces/${encodeURIComponent(targetWid)}/api-client`;
     let res: {
       collections: unknown[];
       environments: { name?: string }[];
@@ -255,7 +255,7 @@ export class ApiCollectionsSync {
   async gitPullCollections(repoId: Id, targetWorkspaceId?: Id): Promise<void> {
     const targetWid = targetWorkspaceId ?? this.host.wsId();
     if (!targetWid) throw new Error('No workspace selected.');
-    const res = await api.post<{ files: { name: string; content: string }[] }>(`/repos/${repoId}/api-collections/pull`, {});
+    const res = await api.post<{ files: { name: string; content: string }[] }>(`/repos/${encodeURIComponent(repoId)}/api-collections/pull`, {});
     // Three different outcomes, reported separately: a file that isn't a
     // collection (parse error) is SKIPPED; one whose save failed (API error,
     // read-only — importParsed already toasted the cause) FAILED; only a
@@ -302,7 +302,7 @@ export class ApiCollectionsSync {
     targetWorkspaceId?: Id,
   ): Promise<boolean> {
     const targetWid = targetWorkspaceId ?? this.host.wsId();
-    const base = targetWid ? `/workspaces/${targetWid}/api-client` : null;
+    const base = targetWid ? `/workspaces/${encodeURIComponent(targetWid)}/api-client` : null;
     const collections = this.host.collections;
     const roots = collections.filter((c) => (c.parent_id ?? null) === null);
     if (!base || roots.length === 0) {
@@ -337,7 +337,7 @@ export class ApiCollectionsSync {
       const targetBranch = branch || null;
       let res: { commit?: string; files?: number };
       try {
-        res = await api.post<{ commit?: string; files?: number }>(`/repos/${repoId}/api-collections/push`, {
+        res = await api.post<{ commit?: string; files?: number }>(`/repos/${encodeURIComponent(repoId)}/api-collections/push`, {
           files, message: commitMessage, branch: targetBranch,
         });
       } catch (e) {
@@ -345,19 +345,19 @@ export class ApiCollectionsSync {
         if (targetBranch && ALREADY_EXISTS_RE.test(errText)) {
           // Previous attempt created the branch locally before push failed:
           // check out the existing branch and retry writing/pushing onto it.
-          await api.post(`/repos/${repoId}/checkout`, { branch: targetBranch, create: false });
+          await api.post(`/repos/${encodeURIComponent(repoId)}/checkout`, { branch: targetBranch, create: false });
           try {
-            res = await api.post<{ commit?: string; files?: number }>(`/repos/${repoId}/api-collections/push`, {
+            res = await api.post<{ commit?: string; files?: number }>(`/repos/${encodeURIComponent(repoId)}/api-collections/push`, {
               files, message: commitMessage, branch: null,
             });
           } catch (retryErr) {
             if (!NOTHING_TO_COMMIT_RE.test(loadErrorText(retryErr))) throw retryErr;
-            await api.post(`/repos/${repoId}/push`, { branch: targetBranch });
+            await api.post(`/repos/${encodeURIComponent(repoId)}/push`, { branch: targetBranch });
             res = { files: files.length };
           }
         } else if (NOTHING_TO_COMMIT_RE.test(errText)) {
           // Previous attempt already committed identical files locally; just push.
-          await api.post(`/repos/${repoId}/push`, { branch: targetBranch });
+          await api.post(`/repos/${encodeURIComponent(repoId)}/push`, { branch: targetBranch });
           res = { files: files.length };
         } else {
           throw e;

@@ -60,7 +60,7 @@
 
   let running = $state(false);
   let runError = $state('');
-  let results = $state<K8sPodHttpResult[] | null>(null);
+  let results = $state.raw<K8sPodHttpResult[] | null>(null);
   let openRow = $state<string | null>(null);
   // Latest-wins: switching pod / workload / namespace / cluster or unmounting
   // while a pod-HTTP call is in flight must not write stale responses.
@@ -86,7 +86,7 @@
   });
 
   // --- saved actions ---------------------------------------------------------
-  let saved = $state<K8sPodAction[]>([]);
+  let saved = $state.raw<K8sPodAction[]>([]);
   let savedError = $state('');
   let savedLoading = $state(false);
   // Latest-wins: switching workload / namespace / cluster while a list is in

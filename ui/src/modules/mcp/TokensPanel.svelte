@@ -22,8 +22,8 @@
 
   let { groups }: Props = $props();
 
-  let tokens = $state<McpTokenInfo[]>([]);
-  let users = $state<User[]>([]);
+  let tokens = $state.raw<McpTokenInfo[]>([]);
+  let users = $state.raw<User[]>([]);
   let tokensLoaded = $state(false);
   let showCreate = $state(false);
   let fOwner = $state('');
@@ -39,7 +39,7 @@
     secret: string;
     info: McpTokenInfo;
   }
-  let revealedTokens = $state<RevealedToken[]>([]);
+  let revealedTokens = $state.raw<RevealedToken[]>([]);
   let revealSeq = 0;
 
   /** Failed token-list load — inline with Retry, never "No MCP tokens yet.". */

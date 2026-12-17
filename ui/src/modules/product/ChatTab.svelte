@@ -25,8 +25,8 @@
   import type { DiscoveryChat, RefinementThread } from './types';
 
   // ── State ──────────────────────────────────────────────────────────────────
-  let threads = $state<RefinementThread[]>([]);
-  let earlier = $state<DiscoveryChat[]>([]);
+  let threads = $state.raw<RefinementThread[]>([]);
+  let earlier = $state.raw<DiscoveryChat[]>([]);
   /** The open item: a conversation, or an earlier (read-only) chat. */
   let open = $state<{ kind: 'thread' | 'earlier'; id: string } | null>(null);
   let showEarlier = $state(false);

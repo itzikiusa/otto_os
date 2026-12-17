@@ -83,10 +83,8 @@ export function nowMinute(): number {
 }
 
 function toMs(ts: number | string | Date): number {
-  if (typeof ts === 'number') return ts;
-  if (ts instanceof Date) return ts.getTime();
-  const n = Date.parse(ts);
-  return Number.isNaN(n) ? 0 : n;
+  const n = typeof ts === 'number' ? ts : ts instanceof Date ? ts.getTime() : Date.parse(ts);
+  return Number.isFinite(n) && Math.abs(n) <= 8.64e15 ? n : 0;
 }
 
 export interface RelOptions {

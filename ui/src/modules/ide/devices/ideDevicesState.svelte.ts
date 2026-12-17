@@ -53,14 +53,14 @@ function sortDevices(list: readonly SimDevice[]): SimDevice[] {
 }
 
 class IdeDevicesStore {
-  devices = $state<SimDevice[]>([]);
+  devices = $state.raw<SimDevice[]>([]);
   status = $state<SimulatorsStatus | null>(null);
   loading = $state(false);
   loadedOnce = $state(false);
   error = $state<string | null>(null);
   busyById = $state<Record<string, string>>({});
   portsByDevice = $state<Record<string, SimPortForward[]>>({});
-  mobileProjects = $state<IdeMobileProject[]>([]);
+  mobileProjects = $state.raw<IdeMobileProject[]>([]);
   #selectedDeviceId = $state<string | null>(readSelectedDevice());
   #refreshInflight: Promise<void> | null = null;
   #refreshSeq = 0;

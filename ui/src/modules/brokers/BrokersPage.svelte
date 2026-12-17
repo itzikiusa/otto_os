@@ -187,7 +187,7 @@
     if (!c?.ssh) return;
     warmingId = c.id;
     const id = c.id;
-    void api.post<TestClusterResp>(`/brokers/clusters/${id}/test`, {})
+    void api.post<TestClusterResp>(`/brokers/clusters/${encodeURIComponent(id)}/test`, {})
       .then((r) => {
         if (warmingId === id) tunnelReady = r.ok;
       })

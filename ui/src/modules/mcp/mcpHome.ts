@@ -31,21 +31,32 @@ export interface Sentence {
 const DAY = 86_400_000;
 /** A ULID or a UUID: an id a person cannot read. */
 const OPAQUE_ID = /^(?:[0-9A-HJKMNP-TV-Z]{26}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
-const n = (count: number, one: string, many = `${one}s`) => `${count.toLocaleString('en-US')} ${count === 1 ? one : many}`;
+const US_INT_FMT = new Intl.NumberFormat('en-US');
+const n = (count: number, one: string, many = `${one}s`) => `${US_INT_FMT.format(count)} ${count === 1 ? one : many}`;
 
 /** Pending requests first — newest first, as the list arrives. */
 export const pendingOf = <T extends ApprovalLike>(list: readonly T[]): T[] => list.filter((a) => a.status === 'pending');
 
 /** Denied in the last `days` days. */
 export function recentDenials(list: readonly ApprovalLike[], now: number, days = 7): number {
-  return list.filter((a) => a.status === 'denied' && a.decided_at && now - Date.parse(a.decided_at) <= days * DAY).length;
+  const cutoff = days * DAY;
+  let count = 0;
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (a.status === 'denied' && a.decided_at && now - Date.parse(a.decided_at) <= cutoff) count++;
+  }
+  return count;
 }
+
+const argsLineCache = new WeakMap<object, { tool: string | null; json: string; line: string }>();
 
 /** What a request will do, in words, from its redacted arguments: the tool,
  *  then up to three short top-level values ("otto.git_push · repo otto ·
  *  branch fx/x"). Objects, arrays, long strings and opaque ids (a ULID or
  *  UUID — the title names what they point at) are left out. */
 export function argsLine(a: Pick<ApprovalLike, 'tool' | 'args_redacted_json'>): string {
+  const cached = argsLineCache.get(a);
+  if (cached && cached.tool === a.tool && cached.json === a.args_redacted_json) return cached.line;
   const parts: string[] = [];
   if (a.tool) parts.push(a.tool);
   try {
@@ -58,7 +69,9 @@ export function argsLine(a: Pick<ApprovalLike, 'tool' | 'args_redacted_json'>): 
   } catch {
     /* unparseable args: the tool alone */
   }
-  return parts.join(' · ');
+  const line = parts.join(' · ');
+  argsLineCache.set(a, { tool: a.tool, json: a.args_redacted_json, line });
+  return line;
 }
 
 /** The four sentences under "Nothing waits on you". `null` inputs are

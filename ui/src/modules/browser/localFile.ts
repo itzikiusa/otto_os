@@ -4,9 +4,11 @@ export type LocalDocument = { name: string; text: string; kind: 'HTML' | 'Markdo
 export function localPath(address: string): string {
   if (/^\/(?!\/)/.test(address)) return address;
   if (!/^file:\/\//i.test(address)) throw new Error('Enter an absolute path or local file URL.');
-  const url = new URL(address);
+  let url: URL;
+  try { url = new URL(address); } catch { throw new Error('Enter an absolute path or local file URL.'); }
   if (url.hostname || url.search || url.pathname.startsWith('//')) throw new Error('Choose a local file on this computer.');
-  const path = decodeURIComponent(url.pathname);
+  let path: string;
+  try { path = decodeURIComponent(url.pathname); } catch { throw new Error('Enter a local file path.'); }
   if (!/^\/(?!\/)/.test(path) || path.includes('\0')) throw new Error('Enter a local file path.');
   return path;
 }

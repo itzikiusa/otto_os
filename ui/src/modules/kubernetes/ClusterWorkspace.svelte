@@ -1,4 +1,6 @@
 <script lang="ts">
+  const K8S_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtLoadedAt = (ms: number | null): string => { if (!ms || !Number.isFinite(ms)) return ''; const d = new Date(ms); return Number.isNaN(d.getTime()) ? '' : K8S_TIME_FMT.format(d); };
   import { rightPanel } from '../../lib/stores/rightPanel.svelte';
   import { NO_WORKSPACE } from '../../lib/labels';
   import { toastError } from '../../lib/toastError';
@@ -540,7 +542,7 @@
         <div class="tbl-bar" role="toolbar" aria-label="Resource table">
           <span class="ns-keep"><NamespacePicker allowAll={can(readOperation(kind), '')} bind:this={nsPicker} value={k8s.namespace} namespaces={k8s.namespaces} error={k8s.namespacesError} partial={k8s.namespacesPartial} disabled={clusterScoped} onchange={(ns) => k8s.setNamespace(ns)} /></span>
           {@render filterBox()}
-          <span class="meta dim" role="status" title={k8s.rowsLoadedAt ? new Date(k8s.rowsLoadedAt).toLocaleTimeString() : ''}>
+          <span class="meta dim" role="status" title={fmtLoadedAt(k8s.rowsLoadedAt)}>
             {#if !k8s.rowsLoading && lastLoaded}{k8s.filteredRows.length}{k8s.filter ? `/${rowsForKey.length}` : ''} · {lastLoaded} ago{/if}
           </span>
         </div>

@@ -139,7 +139,7 @@ export class DbSavedQueriesStore {
   ): Promise<DbSavedQuery | null> {
     try {
       const base = this.host.wsBase(), epoch = this.host.accessEpoch();
-      const updated = await api.patch<DbSavedQuery>(`/db/saved-queries/${id}`, patch);
+      const updated = await api.patch<DbSavedQuery>(`/db/saved-queries/${encodeURIComponent(id)}`, patch);
       if (base !== this.host.wsBase() || epoch !== this.host.accessEpoch()) return null;
       if (this.savedQueriesLoading) this.changesDuringLoad.set(updated.id, updated);
       this.savedQueries = this.savedQueries.map((q) => (q.id === updated.id ? updated : q));
@@ -224,7 +224,7 @@ export class DbSavedQueriesStore {
   async deleteSavedQuery(id: Id): Promise<void> {
     try {
       const base = this.host.wsBase(), epoch = this.host.accessEpoch();
-      await api.del(`/db/saved-queries/${id}`);
+      await api.del(`/db/saved-queries/${encodeURIComponent(id)}`);
       if (base !== this.host.wsBase() || epoch !== this.host.accessEpoch()) return;
       if (this.savedQueriesLoading) this.changesDuringLoad.set(id, null);
       this.savedQueries = this.savedQueries.filter((q) => q.id !== id);

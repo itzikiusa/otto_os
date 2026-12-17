@@ -1,4 +1,8 @@
 <script lang="ts">
+  const OV_DATE_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric' });
+  const OV_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtOvDate = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : OV_DATE_FMT.format(d); };
+  const fmtOvFull = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : OV_FULL_FMT.format(d); };
   import { rel } from '../../lib/stores/now.svelte';
   import { formatBytes } from '../../lib/metric-format';
   import { plural } from '../../lib/plural';
@@ -624,7 +628,7 @@
           <option value="">Current ({source ? `v${source.version_no}` : 'none'})</option>
           {#each product.versions as v (v.id)}
             {#if v.id !== source?.id}
-              <option value={v.id}>v{v.version_no} — {kindLabel(v.kind)} ({new Date(v.created_at).toLocaleDateString()})</option>
+              <option value={v.id}>v{v.version_no} — {kindLabel(v.kind)} ({fmtOvDate(v.created_at)})</option>
             {/if}
           {/each}
         </select>
@@ -678,7 +682,7 @@
             {#if viewingVersion}
               <div class="version-banner">
                 Viewing v{viewingVersion.version_no} ({kindLabel(viewingVersion.kind)})
-                — {new Date(viewingVersion.created_at).toLocaleString()}
+                — {fmtOvFull(viewingVersion.created_at)}
                 {#if viewingVersion.change_notes}
                   <span class="change-notes">· {viewingVersion.change_notes}</span>
                 {/if}
@@ -751,7 +755,7 @@
                         <div class="comment-item">
                           <div class="comment-meta">
                             <span class="comment-author">{comment.author}</span>
-                            <span class="comment-date" title={new Date(comment.created).toLocaleString()}>{rel(comment.created)}</span>
+                            <span class="comment-date" title={fmtOvFull(comment.created)}>{rel(comment.created)}</span>
                           </div>
                           <div class="comment-body md-body">{@html renderMarkdown(comment.body_md)}</div>
                         </div>
@@ -800,7 +804,7 @@
                         <div class="history-entry">
                           <div class="history-meta">
                             <span class="history-author">{entry.author}</span>
-                            <span class="history-date" title={new Date(entry.created).toLocaleString()}>{rel(entry.created)}</span>
+                            <span class="history-date" title={fmtOvFull(entry.created)}>{rel(entry.created)}</span>
                           </div>
                           {#each entry.items as item, j (j)}
                             <div class="history-change">

@@ -145,7 +145,7 @@
     statsEpoch++;
     policiesInFlight.clear();
     api
-      .get<TopicSummary[]>(`/brokers/clusters/${clusterId}/topics`)
+      .get<TopicSummary[]>(`/brokers/clusters/${encodeURIComponent(clusterId)}/topics`)
       .then((t) => {
         if (!current()) return;
         topics = t;
@@ -174,7 +174,7 @@
       for (let i = 0; i < missing.length && current(); i += POLICY_BATCH_SIZE) {
         const chunk = missing.slice(i, i + POLICY_BATCH_SIZE);
         const result = await api.post<Record<string, TopicStats>>(
-          `/brokers/clusters/${clusterId}/topics/stats?policies_only=true`,
+          `/brokers/clusters/${encodeURIComponent(clusterId)}/topics/stats?policies_only=true`,
           { names: chunk },
         );
         if (!current()) return;
@@ -213,7 +213,7 @@
     try {
       // Single batch call to replace per-topic N×1 round-trips.
       const result = await api.post<Record<string, TopicStats>>(
-        `/brokers/clusters/${clusterId}/topics/stats`,
+        `/brokers/clusters/${encodeURIComponent(clusterId)}/topics/stats`,
         { names: pending },
       );
       if (!current()) return;
@@ -231,7 +231,7 @@
           const name = queue.shift()!;
           try {
             const s = await api.get<TopicStats>(
-              `/brokers/clusters/${clusterId}/topics/${encodeURIComponent(name)}/stats`,
+              `/brokers/clusters/${encodeURIComponent(clusterId)}/topics/${encodeURIComponent(name)}/stats`,
             );
             if (current()) stats = { ...stats, [name]: s };
           } catch {
@@ -323,7 +323,7 @@
     if (names.length === 0) return;
     try {
       const result = await api.post<Record<string, TopicStats>>(
-        `/brokers/clusters/${cluster.id}/topics/stats`,
+        `/brokers/clusters/${encodeURIComponent(cluster.id)}/topics/stats`,
         { names },
         signal,
       );
@@ -370,7 +370,7 @@
     };
     createBusy = true;
     try {
-      await api.post(`/brokers/clusters/${cluster.id}/topics`, req);
+      await api.post(`/brokers/clusters/${encodeURIComponent(cluster.id)}/topics`, req);
       toasts.success(`Created ${req.name}`);
       creating = false;
       newName = '';

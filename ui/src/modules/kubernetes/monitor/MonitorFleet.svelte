@@ -344,10 +344,10 @@
       evDir = k === 'ts' ? 'desc' : 'asc';
     }
   }
-  function fmtTs(iso: string): string {
-    const d = new Date(iso);
-    return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  }
+  const FLEET_TS_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const FLEET_INT_FMT = new Intl.NumberFormat();
+  const FLEET_COLLATOR = new Intl.Collator();
+  const fmtTs = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : FLEET_TS_FMT.format(d); };
   function eventMsg(e: K8sFleetEvent): string {
     const d = (e.detail ?? {}) as Record<string, unknown>;
     if (e.kind === 'version') return e.reason;
@@ -394,7 +394,7 @@
     const list = [...(reqs?.rows ?? [])];
     const k = reqSort;
     const d = reqDir === 'asc' ? 1 : -1;
-    list.sort((a, b) => (k === 'path' ? d * a.path.localeCompare(b.path) : d * (a[k] - b[k])));
+    list.sort((a, b) => (k === 'path' ? d * FLEET_COLLATOR.compare(a.path, b.path) : d * (a[k] - b[k])));
     return list;
   });
   function reqSortBy(k: typeof reqSort): void {
@@ -563,7 +563,7 @@
           class:on={clusterSet.has(c.id)}
           class:no-data={c.rows === 0}
           onclick={() => toggleCluster(c.id)}
-          title={c.rows === 0 ? `${c.name}: nothing collected in this window` : `${c.name}: ${c.rows.toLocaleString()} rows in ${window}`}
+          title={c.rows === 0 ? `${c.name}: nothing collected in this window` : `${c.name}: ${FLEET_INT_FMT.format(c.rows)} rows in ${window}`}
           aria-pressed={clusterSet.has(c.id)}
           data-testid="k8s-fleet-cluster"
         >
@@ -607,9 +607,9 @@
           {#if tableLoadedAt === null}
             —
           {:else if quickQuery && unfilteredTotal !== null}
-            {total.toLocaleString()} of {unfilteredTotal.toLocaleString()} matching {group === 'pod' ? 'pods' : 'workloads'}
+            {FLEET_INT_FMT.format(total)} of {FLEET_INT_FMT.format(unfilteredTotal)} matching {group === 'pod' ? 'pods' : 'workloads'}
           {:else}
-            {total.toLocaleString()} {group === 'pod' ? 'pods' : 'workloads'}
+            {FLEET_INT_FMT.format(total)} {group === 'pod' ? 'pods' : 'workloads'}
           {/if}
         </span>
       {:else if activeTab === 'events'}
@@ -618,7 +618,7 @@
             <option value={c}>{c === '' ? 'Restarts + churn' : c === 'churn' ? 'Churn only' : c === 'version' ? 'New versions' : c === 'k8s_event' ? 'Raw cluster events' : classLabel(c)}</option>
           {/each}
         </select>
-        <span class="dim small num filter-count" data-testid="k8s-fleet-events-count">{evLoadedAt === null ? '—' : `${evTotal.toLocaleString()} events`}</span>
+        <span class="dim small num filter-count" data-testid="k8s-fleet-events-count">{evLoadedAt === null ? '—' : `${FLEET_INT_FMT.format(evTotal)} events`}</span>
       {/if}
     </div>
   </div>

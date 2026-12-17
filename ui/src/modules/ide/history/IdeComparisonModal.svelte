@@ -1,3 +1,7 @@
+<script lang="ts" module>
+  const COMPARE_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+</script>
+
 <script lang="ts">
   // Interactive Side-by-Side Comparison & Local History Modal (`local-history`,
   // `git-revision`, `git-branch`, `clipboard`, and `file` modes).
@@ -266,7 +270,8 @@
           rightText = openTabBuffer(activeComparePath) ?? rightDisk;
           rightExists = res.current_exists;
           diskStateByPath.set(activeComparePath, { exists: rightExists, disk: rightDisk });
-          const ts = new Date(res.entry.timestamp_ms).toLocaleTimeString();
+          const tsDate = Number.isFinite(res.entry.timestamp_ms) ? new Date(res.entry.timestamp_ms) : null;
+          const ts = tsDate && !Number.isNaN(tsDate.getTime()) ? COMPARE_TIME_FMT.format(tsDate) : '';
           leftLabel = `Before · ${ts} (${res.entry.label || res.entry.event_kind})`;
           loadedSelectionKey = `history:${entry.id}`;
           if (autoPicked) {

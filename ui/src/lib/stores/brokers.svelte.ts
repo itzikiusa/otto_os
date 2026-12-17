@@ -88,7 +88,7 @@ class BrokersStore {
         }
       }
       try {
-        return await api.get<ConnectionSection[]>(`/workspaces/${wsId}/connection-sections`);
+        return await api.get<ConnectionSection[]>(`/workspaces/${encodeURIComponent(wsId)}/connection-sections`);
       } catch {
         return [];
       }
@@ -119,7 +119,7 @@ class BrokersStore {
     this.loading = true;
     // Kick off clusters and sections in parallel (sections coalesced per workspace)
     // instead of serializing sections behind clusters.
-    const clustersP = api.get<BrokerCluster[]>(`/workspaces/${wsId}/brokers/clusters`);
+    const clustersP = api.get<BrokerCluster[]>(`/workspaces/${encodeURIComponent(wsId)}/brokers/clusters`);
     const sectionsP = withSections ? this.loadSectionsFor(wsId) : null;
     try {
       const clusters = await clustersP;
@@ -153,21 +153,21 @@ class BrokersStore {
   async createSection(parentId: Id | null, name: string): Promise<void> {
     if (!ws.currentId) return;
     const sec = await api.post<ConnectionSection>(
-      `/workspaces/${ws.currentId}/connection-sections`,
+      `/workspaces/${encodeURIComponent(ws.currentId)}/connection-sections`,
       { name, parent_id: parentId },
     );
     this.sections = [...this.sections, sec];
   }
 
   async renameSection(id: Id, name: string): Promise<void> {
-    const updated = await api.patch<ConnectionSection>(`/connection-sections/${id}`, {
+    const updated = await api.patch<ConnectionSection>(`/connection-sections/${encodeURIComponent(id)}`, {
       name,
     });
     this.sections = this.sections.map((s) => (s.id === id ? updated : s));
   }
 
   async deleteSection(id: Id): Promise<void> {
-    await api.del(`/connection-sections/${id}`);
+    await api.del(`/connection-sections/${encodeURIComponent(id)}`);
     // Drop the section + descendants locally; ungroup their clusters.
     const removed = new Set<Id>();
     const collect = (sid: Id) => {
@@ -182,7 +182,7 @@ class BrokersStore {
   }
 
   async reparentSection(id: Id, parentId: Id | null): Promise<void> {
-    const updated = await api.post<ConnectionSection>(`/connection-sections/${id}/move`, {
+    const updated = await api.post<ConnectionSection>(`/connection-sections/${encodeURIComponent(id)}/move`, {
       parent_id: parentId,
     });
     this.sections = this.sections.map((s) => (s.id === id ? updated : s));
@@ -193,7 +193,7 @@ class BrokersStore {
   async moveCluster(id: Id, sectionId: Id | null): Promise<void> {
     const c = this.clusters.find((x) => x.id === id);
     if (!c || (c.section_id ?? null) === sectionId) return;
-    const saved = await api.patch<BrokerCluster>(`/brokers/clusters/${id}`, {
+    const saved = await api.patch<BrokerCluster>(`/brokers/clusters/${encodeURIComponent(id)}`, {
       name: c.name,
       bootstrap_servers: c.bootstrap_servers,
       security_protocol: c.security_protocol,
@@ -233,7 +233,7 @@ class BrokersStore {
   async create(req: UpsertClusterReq): Promise<BrokerCluster | null> {
     if (!ws.currentId) return null;
     const cluster = await api.post<BrokerCluster>(
-      `/workspaces/${ws.currentId}/brokers/clusters`,
+      `/workspaces/${encodeURIComponent(ws.currentId)}/brokers/clusters`,
       req,
     );
     this.clusters = [...this.clusters.filter((c) => c.id !== cluster.id), cluster];
@@ -242,7 +242,7 @@ class BrokersStore {
   }
 
   async update(id: Id, req: UpsertClusterReq): Promise<BrokerCluster> {
-    const cluster = await api.patch<BrokerCluster>(`/brokers/clusters/${id}`, req);
+    const cluster = await api.patch<BrokerCluster>(`/brokers/clusters/${encodeURIComponent(id)}`, req);
     this.clusters = this.clusters.some((c) => c.id === id)
       ? this.clusters.map((c) => (c.id === id ? cluster : c))
       : [...this.clusters, cluster];
@@ -250,7 +250,7 @@ class BrokersStore {
   }
 
   async remove(id: Id): Promise<void> {
-    await api.del(`/brokers/clusters/${id}`);
+    await api.del(`/brokers/clusters/${encodeURIComponent(id)}`);
     this.clusters = this.clusters.filter((c) => c.id !== id);
     this.clusterTabs.delete(id);
     if (this.selectedId === id) this.selectedId = null;

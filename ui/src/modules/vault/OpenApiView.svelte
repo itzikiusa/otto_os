@@ -148,6 +148,7 @@
           </summary>
           {#if openOps.has(key)}
           {@const ps = params(o.op, o.item)}
+          {@const ex = example(o.op)}
           <div class="op-body">
             {#if o.op.description}<p class="desc">{o.op.description}</p>{/if}
 
@@ -178,9 +179,9 @@
               {@render schemaTree(b.schema, 0, new Set())}
             {/each}
 
-            {#if example(o.op)}
+            {#if ex}
               <h4>Example</h4>
-              <pre class="ex">{example(o.op)}</pre>
+              <pre class="ex">{ex}</pre>
             {/if}
 
             <h4>Responses</h4>
@@ -253,6 +254,10 @@
     border-radius: var(--radius-m);
     margin: 6px 0;
     overflow: hidden;
+  }
+  .op:not([open]) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 38px;
   }
   .op summary {
     display: flex;

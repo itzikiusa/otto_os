@@ -143,6 +143,7 @@ export function buildSqsMessagePacket(input: SqsMessagePacketInput) {
   const scrubbed = scrubInlineSecrets(input.message.body);
   const capped = capText(scrubbed, input.maxChars ?? MAX_CONTEXT_CHARS, 'head');
   const sentMs = Number(input.message.attributes.SentTimestamp);
+  const sentDt = Number.isFinite(sentMs) && sentMs > 0 ? new Date(sentMs) : null;
   return {
     source: 'aws_sqs' as const,
     account: input.account,
@@ -151,7 +152,7 @@ export function buildSqsMessagePacket(input: SqsMessagePacketInput) {
     queue: input.queueName,
     queue_url: input.queueUrl,
     message_id: input.message.message_id,
-    sent_iso: Number.isFinite(sentMs) && sentMs > 0 ? new Date(sentMs).toISOString() : null,
+    sent_iso: sentDt && !Number.isNaN(sentDt.getTime()) ? sentDt.toISOString() : null,
     receive_count: input.message.attributes.ApproximateReceiveCount ?? null,
     message_attributes: input.message.message_attributes ?? {},
     body: capped.text,

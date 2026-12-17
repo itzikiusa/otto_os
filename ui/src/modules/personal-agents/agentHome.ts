@@ -16,10 +16,14 @@ export function about(a: Pick<PersonalAgent, 'soul_md'>): string {
   return chars.length > 160 ? `${chars.slice(0, 160).join('')}…` : line;
 }
 
+const AGENT_COLLATOR = new Intl.Collator();
+const AGENT_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const AGENT_DATE_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+
 /** Rail order: the main agent first, then by name. Stable — pausing an
  *  agent never moves its row (the selected row used to jump). */
 export function railOrder<T extends Pick<PersonalAgent, 'id' | 'name'>>(agents: T[], isMain: (id: string) => boolean): T[] {
-  return [...agents].sort((a, b) => Number(isMain(b.id)) - Number(isMain(a.id)) || a.name.localeCompare(b.name));
+  return [...agents].sort((a, b) => Number(isMain(b.id)) - Number(isMain(a.id)) || AGENT_COLLATOR.compare(a.name, b.name));
 }
 
 /** Explicit links always win; a missing linked agent must never show another chat. */
@@ -34,13 +38,13 @@ export function nextRunWords(iso: string | Date, now = new Date()): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
   // 24-hour, like every routine's own "at 09:00".
-  const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const time = AGENT_TIME_FMT.format(d);
   const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const days = Math.round((day(d) - day(now)) / 86_400_000);
   if (days === 0) return `Today, ${time}`;
   if (days === 1) return `Tomorrow, ${time}`;
   if (days === -1) return `Yesterday, ${time}`;
-  const date = d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' }).replace(',', '');
+  const date = AGENT_DATE_FMT.format(d).replace(',', '');
   return `${date}, ${time}`;
 }
 

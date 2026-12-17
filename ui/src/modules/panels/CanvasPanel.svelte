@@ -1,3 +1,8 @@
+<script lang="ts" module>
+  const CANVAS_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtSceneTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : CANVAS_FULL_FMT.format(d); };
+</script>
+
 <script lang="ts">
   import { untrack } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
@@ -23,7 +28,7 @@
   const session = $derived(ws.activeSession);
   const sessionId = $derived(session?.id ?? null);
 
-  let refs = $state<CanvasSceneSummary[]>([]);
+  let refs = $state.raw<CanvasSceneSummary[]>([]);
   let loading = $state(false);
   let loadError = $state<string | null>(null);
   // Which session `refs` belongs to. On a session switch the previous
@@ -190,7 +195,7 @@
 
   let attachOpen = $state(false);
   let attachQuery = $state('');
-  let allScenes = $state<CanvasSceneSummary[]>([]);
+  let allScenes = $state.raw<CanvasSceneSummary[]>([]);
   let attachSeq = 0;
   let attachLoading = $state(false);
   let attachError = $state<string | null>(null);
@@ -314,7 +319,7 @@
                     <span class="scene-title">{label(ref)}</span>
                     <span class="scene-meta">
                       <Badge tone={formatOf(ref) === 'd2' ? 'accent' : 'neutral'} label={FORMAT_LABEL[formatOf(ref)]} />
-                      <span class="scene-time mono" title={new Date(ref.updated_at).toLocaleString()}>{rel(ref.updated_at)}</span>
+                      <span class="scene-time mono" title={fmtSceneTime(ref.updated_at)}>{rel(ref.updated_at)}</span>
                     </span>
                   </span>
                 </button>

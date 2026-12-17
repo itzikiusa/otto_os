@@ -55,7 +55,7 @@
   let status = $state<McpOttoServerStatus | null>(null);
   let rules = $state<number | null>(null);
   /** Denied requests (newest 200) — "N calls denied in the last 7 days". */
-  let denied = $state<McpApproval[] | null>(null);
+  let denied = $state.raw<McpApproval[] | null>(null);
   let ownError = $state<string | null>(null);
   let loadGeneration = 0;
   async function load(): Promise<void> {

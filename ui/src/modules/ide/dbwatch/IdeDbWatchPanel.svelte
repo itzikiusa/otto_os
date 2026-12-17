@@ -66,11 +66,13 @@
     if (names.length === 0) return 'Tables';
     return names.length <= 2 ? names.join(', ') : `${names.slice(0, 2).join(', ')} +${names.length - 2}`;
   });
+  const DBW_TIME_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const caption = $derived.by(() => {
     const l = w?.latest;
     if (!l) return '';
     const where = l.file && l.line ? ` · ${ideBasename(l.file)}:${l.line}` : '';
-    const at = new Date(l.captured_at_ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const atDate = Number.isFinite(l.captured_at_ms) ? new Date(l.captured_at_ms) : null;
+    const at = atDate && !Number.isNaN(atDate.getTime()) ? DBW_TIME_FMT.format(atDate) : '';
     const what = l.seq === 0 ? 'Baseline' : l.reason === 'manual' ? `Snapshot ${l.seq}` : l.reason === 'stop' ? `Stop ${l.seq}` : l.reason === 'run_end' ? 'Run ended' : l.reason === 'session_end' ? 'Session ended' : `Checkpoint ${l.seq}`;
     return `${what}${where} · ${at}`;
   });

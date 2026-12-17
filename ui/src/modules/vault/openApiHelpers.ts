@@ -192,20 +192,33 @@ export function openApiParams(
 ): OpenApiParameter[] {
   const ownRaw = Array.isArray(op.parameters) ? op.parameters : [];
   const sharedRaw = Array.isArray(pathItem?.parameters) ? pathItem.parameters : [];
-  const own = ownRaw.map((p) => derefOpenApiParam(spec, p)).filter((p): p is OpenApiParameter => p !== null);
-  const shared = sharedRaw
-    .map((p) => derefOpenApiParam(spec, p))
-    .filter(
-      (s): s is OpenApiParameter =>
-        s !== null && !own.some((o) => o.name === s.name && o.in === s.in),
-    );
-  return [...own, ...shared].filter((p) => p.in !== 'body');
+  const out: OpenApiParameter[] = [];
+  const ownKeys = new Set<string>();
+  for (let i = 0; i < ownRaw.length; i++) {
+    const p = derefOpenApiParam(spec, ownRaw[i]);
+    if (!p) continue;
+    ownKeys.add(`${p.in ?? ''}\0${p.name ?? ''}`);
+    if (p.in !== 'body') out.push(p);
+  }
+  for (let i = 0; i < sharedRaw.length; i++) {
+    const s = derefOpenApiParam(spec, sharedRaw[i]);
+    if (!s || s.in === 'body') continue;
+    if (!ownKeys.has(`${s.in ?? ''}\0${s.name ?? ''}`)) out.push(s);
+  }
+  return out;
 }
+
+const bodySchemasCache = new WeakMap<OpenApiSpec, WeakMap<OpenApiOperation, { mime: string; schema: OpenApiSchema | undefined }[]>>();
+const responsesCache = new WeakMap<OpenApiOperation, { code: string; desc: string; schema: OpenApiSchema | null }[]>();
+const exampleCache = new WeakMap<OpenApiSpec, WeakMap<OpenApiOperation, string | null>>();
 
 export function openApiBodySchemas(
   spec: OpenApiSpec,
   op: OpenApiOperation,
 ): { mime: string; schema: OpenApiSchema | undefined }[] {
+  let byOp = bodySchemasCache.get(spec);
+  const hit = byOp?.get(op);
+  if (hit) return hit;
   const out: { mime: string; schema: OpenApiSchema | undefined }[] = [];
   const content = op.requestBody?.content;
   if (isRecord(content)) {
@@ -219,15 +232,22 @@ export function openApiBodySchemas(
     const p = derefOpenApiParam(spec, raw);
     if (p?.in === 'body' && p.schema) out.push({ mime: 'body', schema: p.schema });
   }
+  if (!byOp) { byOp = new WeakMap(); bodySchemasCache.set(spec, byOp); }
+  byOp.set(op, out);
   return out;
 }
 
 export function openApiResponses(
   op: OpenApiOperation,
 ): { code: string; desc: string; schema: OpenApiSchema | null }[] {
+  const hit = responsesCache.get(op);
+  if (hit) return hit;
   const out: { code: string; desc: string; schema: OpenApiSchema | null }[] = [];
   const respMap = op.responses;
-  if (!isRecord(respMap)) return out;
+  if (!isRecord(respMap)) {
+    responsesCache.set(op, out);
+    return out;
+  }
   for (const [code, raw] of Object.entries(respMap)) {
     const r = isRecord(raw) ? (raw as OpenApiResponse) : undefined;
     let schema: OpenApiSchema | null = r?.schema ?? null; // swagger 2
@@ -238,10 +258,14 @@ export function openApiResponses(
     }
     out.push({ code, desc: String(r?.description ?? ''), schema });
   }
+  responsesCache.set(op, out);
   return out;
 }
 
 export function openApiExample(spec: OpenApiSpec, op: OpenApiOperation): string | null {
+  let byOp = exampleCache.get(spec);
+  if (byOp?.has(op)) return byOp.get(op) ?? null;
+  let result: string | null = null;
   const bodies = openApiBodySchemas(spec, op);
   for (const b of bodies) {
     const c = op.requestBody?.content?.[b.mime];
@@ -249,13 +273,16 @@ export function openApiExample(spec: OpenApiSpec, op: OpenApiOperation): string 
     if (ex !== null && ex !== undefined) {
       const v = isRecord(ex) && 'value' in ex ? ex.value : ex;
       try {
-        return JSON.stringify(v, null, 2);
+        result = JSON.stringify(v, null, 2);
       } catch {
-        return String(v);
+        result = String(v);
       }
+      break;
     }
   }
-  return null;
+  if (!byOp) { byOp = new WeakMap(); exampleCache.set(spec, byOp); }
+  byOp.set(op, result);
+  return result;
 }
 
 /** Drop open-operation keys that no longer exist in the current spec's groups while

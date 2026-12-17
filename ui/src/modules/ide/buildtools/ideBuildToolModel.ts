@@ -31,6 +31,8 @@ export const MAVEN_LIFECYCLE = ['clean', 'validate', 'compile', 'test', 'package
 export const GRADLE_LIFECYCLE = ['clean', 'assemble', 'compileJava', 'classes', 'test', 'check', 'jar', 'build', 'bootRun'];
 
 const XML_TAG_RE = new Map<string, RegExp>();
+const XML_GI_RE = new Map<string, RegExp>();
+const MAX_XML_RE_CACHE = 128;
 const PARENT_BLOCK_RE = /<parent>[\s\S]*?<\/parent>/gi;
 const BUILD_BLOCK_RE = /<build>[\s\S]*?<\/build>/gi;
 const SPRING_PROFILE_RE = /^application-([\w-]+)\.(?:ya?ml|properties)$/i;
@@ -38,9 +40,21 @@ const SPRING_PROFILE_RE = /^application-([\w-]+)\.(?:ya?ml|properties)$/i;
 function xmlTagRe(tag: string): RegExp {
   let re = XML_TAG_RE.get(tag);
   if (!re) {
+    if (XML_TAG_RE.size >= MAX_XML_RE_CACHE) XML_TAG_RE.clear();
     re = new RegExp(`<${tag}>\\s*([^<]+?)\\s*</${tag}>`, 'i');
     XML_TAG_RE.set(tag, re);
   }
+  return re;
+}
+
+function cachedGiRe(source: string): RegExp {
+  let re = XML_GI_RE.get(source);
+  if (!re) {
+    if (XML_GI_RE.size >= MAX_XML_RE_CACHE) XML_GI_RE.clear();
+    re = new RegExp(source, 'gi');
+    XML_GI_RE.set(source, re);
+  }
+  re.lastIndex = 0;
   return re;
 }
 
@@ -58,8 +72,8 @@ function extractXmlList(blockRegex: RegExp, itemRegex: RegExp, xml: string): str
   const out: string[] = [];
   const seen = new Set<string>();
   let bm: RegExpExecArray | null;
-  const bRe = new RegExp(blockRegex.source, 'gi');
-  const iRe = new RegExp(itemRegex.source, 'gi');
+  const bRe = cachedGiRe(blockRegex.source);
+  const iRe = cachedGiRe(itemRegex.source);
   while ((bm = bRe.exec(xml)) !== null) {
     iRe.lastIndex = 0;
     const chunk = bm[1] ?? '';

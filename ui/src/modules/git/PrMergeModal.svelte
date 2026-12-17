@@ -91,12 +91,12 @@
     unseenCommits = null;
     // Unreadable: fall back to the parent's head — the daemon still refuses a
     // merge whose head moved, so this can only fail closed.
-    const head = () => api.get<PrDetail>(`/repos/${id}/prs/${n}?fresh=true`, undefined, { noDedupe: true }).then((r) => r, () => null);
+    const head = () => api.get<PrDetail>(`/repos/${encodeURIComponent(id)}/prs/${n}?fresh=true`, undefined, { noDedupe: true }).then((r) => r, () => null);
     const before = await head();
     if (!alive()) return;
     const [c, r] = await Promise.allSettled([
-      api.get<PrChecksResp>(`/repos/${id}/prs/${n}/checks`, undefined, { noDedupe: true }),
-      api.get<PrReadiness>(`/repos/${id}/prs/${n}/readiness`, undefined, { noDedupe: true }),
+      api.get<PrChecksResp>(`/repos/${encodeURIComponent(id)}/prs/${n}/checks`, undefined, { noDedupe: true }),
+      api.get<PrReadiness>(`/repos/${encodeURIComponent(id)}/prs/${n}/readiness`, undefined, { noDedupe: true }),
     ]);
     if (!alive()) return;
     const after = await head();
@@ -140,7 +140,7 @@
     const id = repoId;
     const n = number;
     let live = true;
-    void api.get<PrCommit[]>(`/repos/${id}/prs/${n}/commits`).then((c) => { if (live && !disposed) unseenCommits = c; }).catch(() => {});
+    void api.get<PrCommit[]>(`/repos/${encodeURIComponent(id)}/prs/${n}/commits`).then((c) => { if (live && !disposed) unseenCommits = c; }).catch(() => {});
     return () => { live = false; };
   });
 
@@ -214,7 +214,7 @@
     try {
       // Pin the merge to the head these checks/readiness rows describe: a push
       // while the modal is open must 409, not merge unreviewed commits.
-      await api.post(`/repos/${repoId}/prs/${number}/merge`, {
+      await api.post(`/repos/${encodeURIComponent(repoId)}/prs/${number}/merge`, {
         strategy,
         delete_source_branch: deleteSource,
         ...(pinSha ? { expected_head_sha: pinSha } : {}),

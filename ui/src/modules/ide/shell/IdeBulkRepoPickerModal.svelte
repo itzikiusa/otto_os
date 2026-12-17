@@ -35,7 +35,7 @@
   const draft = untrack(() => ide.bulkRepoDraft!);
   let resolvedParent = $state('');
   let parentOfParent = $state<string | null>(null);
-  let childDirs = $state<IdeFsEntry[]>([]);
+  let childDirs = $state.raw<IdeFsEntry[]>([]);
   let techByPath = $state<Record<string, RepoTech[]>>({});
   let loading = $state(false);
   let loadErr = $state<string | null>(null);

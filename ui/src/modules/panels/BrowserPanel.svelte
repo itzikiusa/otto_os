@@ -52,7 +52,7 @@
 
   // ── Take-over lazy surface ──────────────────────────────────────────────────
   let takeover = $state(false);
-  let annotations = $state<Annotation[]>([]);
+  let annotations = $state.raw<Annotation[]>([]);
   type TakeoverComponent = typeof import('./BrowserPanelTakeover.svelte').default;
   let TakeoverLayer = $state<TakeoverComponent | null>(null);
   let takeoverLoad: Promise<void> | null = null;

@@ -3,6 +3,7 @@
   // same per-finding endpoints, one after another (each writes its own audit
   // event and declines the finding's draft comment server-side). Findings the
   // action can't apply to are skipped and counted. Wraps at phone width.
+  import { onDestroy } from 'svelte';
   import type { Finding } from '../../lib/api/types';
   import { acceptFinding, falsePositiveFinding, waiveFinding } from '../../lib/api/client';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -19,6 +20,8 @@
   }
   let { selected, hiddenCount = 0, onupdated, onclear }: Props = $props();
   let busy = $state(false);
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; });
   let lastFailedAction = $state<BulkAction | null>(null);
   let lastFailedCount = $state(0);
 
@@ -49,28 +52,34 @@
       `${LABEL[action]}: ${plural(eligible.length, 'finding')}${skipped ? ` (${skipped} skipped — their status doesn’t allow it)` : ''}.${action === 'accept' ? '' : ' Their draft comments are declined, so Post all won’t send them.'}`,
       { title: `${LABEL[action]} — ${plural(eligible.length, 'finding')}?`, confirmLabel: `${LABEL[action]} ${eligible.length}`, danger: false },
     );
-    if (!ok) return;
+    if (!ok || destroyed || busy) return;
     busy = true;
     announce(`Updating ${plural(eligible.length, 'finding')}…`);
     const failedIds: string[] = [];
-    for (const f of eligible) {
-      try {
-        onupdated(await CALL[action](f.id));
-      } catch {
-        failedIds.push(f.id);
+    try {
+      for (const f of eligible) {
+        if (destroyed) return;
+        try {
+          const updated = await CALL[action](f.id);
+          if (!destroyed) onupdated(updated);
+        } catch {
+          failedIds.push(f.id);
+        }
       }
-    }
-    busy = false;
-    if (failedIds.length > 0) {
-      lastFailedAction = action;
-      lastFailedCount = failedIds.length;
-      toasts.error(`${failedIds.length} of ${eligible.length} couldn’t be updated`, 'Failed items stay selected — try again.');
-      onclear(failedIds);
-    } else {
-      lastFailedAction = null;
-      lastFailedCount = 0;
-      toasts.success(`${plural(eligible.length, 'finding')} updated`);
-      onclear();
+      if (destroyed) return;
+      if (failedIds.length > 0) {
+        lastFailedAction = action;
+        lastFailedCount = failedIds.length;
+        toasts.error(`${failedIds.length} of ${eligible.length} couldn’t be updated`, 'Failed items stay selected — try again.');
+        onclear(failedIds);
+      } else {
+        lastFailedAction = null;
+        lastFailedCount = 0;
+        toasts.success(`${plural(eligible.length, 'finding')} updated`);
+        onclear();
+      }
+    } finally {
+      if (!destroyed) busy = false;
     }
   }
 </script>

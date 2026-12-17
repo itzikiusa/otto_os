@@ -20,7 +20,7 @@
 
   let kind = $state<AttachKind>(attachKindFor(ide.activeTab?.language));
   let mode = $state<AttachMode>(attachKindFor(ide.activeTab?.language).modes[0]);
-  let processes = $state<IdeProcessInfo[]>([]);
+  let processes = $state.raw<IdeProcessInfo[]>([]);
   let loading = $state(false);
   let loadError = $state<string | null>(null);
   let filter = $state('');

@@ -194,8 +194,10 @@
     return a.title?.trim() || toolName(a.tool);
   }
 
+  const RUN_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   async function stopRun(run: PersonalAgentRun): Promise<void> {
-    const when = new Date(run.started_at).toLocaleString();
+    const started = new Date(run.started_at);
+    const when = Number.isNaN(started.getTime()) ? run.started_at : RUN_FULL_FMT.format(started);
     const name = run.summary?.trim() || `${modeLabel(run)} run`;
     const ok = await confirmer.ask(
       `Stop “${name}”, started ${when}? Its agent session is stopped and nothing is delivered.`,

@@ -55,7 +55,10 @@ function upsert(map: Map<string, BriefingItem>, item: BriefingItem): void {
 function prKeyFromNotice(notice: WorkNotice): string | null {
   const route = notice.notice.action?.type === 'open_route' ? notice.notice.action.route : '';
   const m = /^git\/([^/]+)\/pr\/(\d+)$/.exec(route);
-  return m ? `pr:${decodeURIComponent(m[1])}:${m[2]}` : null;
+  if (!m) return null;
+  let repo = m[1];
+  try { repo = decodeURIComponent(repo); } catch { /* malformed % — keep raw segment */ }
+  return `pr:${repo}:${m[2]}`;
 }
 
 function scheduledIdFromNotice(notice: WorkNotice): string | null {

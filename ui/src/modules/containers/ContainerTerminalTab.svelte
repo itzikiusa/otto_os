@@ -48,7 +48,7 @@
         command: parsedCmd.length > 0 ? parsedCmd : null,
       });
       if (seq !== openSeq) {
-        void api.del(`/sessions/${session.id}`).catch(() => {});
+        void api.del(`/sessions/${encodeURIComponent(session.id)}`).catch(() => {});
         return;
       }
       sessionId = session.id;
@@ -62,38 +62,39 @@
   async function closeShell(silent = false): Promise<boolean> {
     const id = sessionId;
     if (!id) return true;
+    const seq = openSeq;
     if (silent) {
       sessionId = null;
       status = null;
       closing = false;
       closeError = '';
-      void api.del(`/sessions/${id}`).catch(() => {});
+      void api.del(`/sessions/${encodeURIComponent(id)}`).catch(() => {});
       return true;
     }
     if (closing) return false;
     closing = true;
     closeError = '';
     try {
-      await api.del(`/sessions/${id}`);
-      if (sessionId === id) {
+      await api.del(`/sessions/${encodeURIComponent(id)}`);
+      if (seq === openSeq && sessionId === id) {
         sessionId = null;
         status = null;
       }
       return true;
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) {
-        if (sessionId === id) {
+        if (seq === openSeq && sessionId === id) {
           sessionId = null;
           status = null;
         }
         return true;
       }
-      if (sessionId === id) {
+      if (seq === openSeq && sessionId === id) {
         closeError = loadErrorText(e);
       }
       return false;
     } finally {
-      closing = false;
+      if (seq === openSeq) closing = false;
     }
   }
 

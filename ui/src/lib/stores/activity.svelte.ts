@@ -175,7 +175,7 @@ class ActivityStore {
     this.reads.set(sessionId, read);
     this.loadingBySession[sessionId] = true;
     const current = () => this.reads.get(sessionId) === read && read.token === getToken();
-    const base = `/workspaces/${workspaceId}/sessions/${sessionId}`;
+    const base = `/workspaces/${encodeURIComponent(workspaceId)}/sessions/${encodeURIComponent(sessionId)}`;
     try {
       const [trail, tasks] = await Promise.all([
         api.get<TrailEvent[]>(`${base}/trail`, read.controller.signal),
@@ -220,7 +220,7 @@ class ActivityStore {
     this.summaryDeltas.clear();
     try {
       const rows = await api.get<SessionActivitySummary[]>(
-        `/workspaces/${workspaceId}/activity/summary`,
+        `/workspaces/${encodeURIComponent(workspaceId)}/activity/summary`,
       );
       if (epoch !== this.epoch || token !== getToken() || revision !== this.summaryRead) return;
       const next: Record<string, SessionActivitySummary> = {};
@@ -264,7 +264,7 @@ class ActivityStore {
     delete this.artifactsErrorBySession[sessionId];
     try {
       const snapshot = await api.get<Artifact[]>(
-        `/sessions/${sessionId}/artifacts`,
+        `/sessions/${encodeURIComponent(sessionId)}/artifacts`,
         read.controller.signal,
       );
       if (!current()) return;
@@ -294,7 +294,7 @@ class ActivityStore {
     const token = getToken();
     const removed = this.removedRevision.get(sessionId);
     const body: CreateAgentTaskReq = description ? { title, description } : { title };
-    const task = await api.post<AgentTask>(`/sessions/${sessionId}/tasks`, body);
+    const task = await api.post<AgentTask>(`/sessions/${encodeURIComponent(sessionId)}/tasks`, body);
     if (epoch !== this.epoch || token !== getToken() || removed !== this.removedRevision.get(sessionId)) return task;
     this.reads.get(sessionId)?.addedTasks.set(task.id, task);
     const list = this.tasksBySession[sessionId] ?? [];
@@ -310,7 +310,7 @@ class ActivityStore {
   async addNote(workspaceId: string, sessionId: string, summary: string): Promise<void> {
     const body: AppendTrailReq = { source: 'user', kind: 'note', summary };
     // The WS broadcast echoes it back, so we don't optimistically insert here.
-    await api.post<TrailEvent>(`/workspaces/${workspaceId}/sessions/${sessionId}/trail`, body);
+    await api.post<TrailEvent>(`/workspaces/${encodeURIComponent(workspaceId)}/sessions/${encodeURIComponent(sessionId)}/trail`, body);
   }
 
   /** Apply a coalesced batch of `trail_appended` events in one reactive flush:

@@ -70,7 +70,7 @@
   const fromStory = $derived.by(() => {
     void router.parts;
     const m = /[?&]from=story\/([^&/]+)/.exec(typeof location === 'undefined' ? '' : location.hash);
-    return m ? decodeURIComponent(m[1]) : null;
+    if (!m) return null; try { return decodeURIComponent(m[1]); } catch { return m[1]; }
   });
 
   let detail = $state<DesignArtifactDetail | null>(null);

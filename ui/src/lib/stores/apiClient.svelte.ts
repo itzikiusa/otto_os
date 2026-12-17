@@ -180,7 +180,7 @@ export class ApiClientStore {
   /** The home workspace every call names (see ./apiClient/home.svelte.ts). */
   readonly home = new ApiHome();
   wsId(): Id | null { return this.home.id(); }
-  base(): string | null { const id = this.wsId(); return id ? `/workspaces/${id}/api-client` : null; }
+  base(): string | null { const id = this.wsId(); return id ? `/workspaces/${encodeURIComponent(id)}/api-client` : null; }
 
   /** Capture publication ownership; a server write may finish after this visit
    * ends, but its response/error must not change the newly displayed workspace. */
@@ -307,7 +307,7 @@ export class ApiClientStore {
       } catch {
         /* connectionList unavailable (e.g. isolated unit sandbox) — fall back to direct GET */
       }
-      const all = await api.get<Connection[]>(`/workspaces/${wid}/connections`);
+      const all = await api.get<Connection[]>(`/workspaces/${encodeURIComponent(wid)}/connections`);
       if (current()) {
         this.sshConnections = all.filter((c) => c.kind === 'ssh');
         this.sshLoadedFor = wid;
@@ -361,7 +361,7 @@ export class ApiClientStore {
 
   private historyRefresh = new HistoryRefresh<ApiHistorySummary>({
     workspace: () => this.wsId(),
-    fetch: (wid, signal) => api.get<ApiHistorySummary[]>(`/workspaces/${wid}/api-client/history/summaries`, signal),
+    fetch: (wid, signal) => api.get<ApiHistorySummary[]>(`/workspaces/${encodeURIComponent(wid)}/api-client/history/summaries`, signal),
     publish: (rows) => { this.history = rows; this.historyLoaded = true; this.historyIssue = null; },
     error: (error) => {
       if (this.history.length === 0) this.historyIssue = readIssue('history', error);
@@ -390,7 +390,7 @@ export class ApiClientStore {
     const query = new URLSearchParams({ limit: '500' });
     if (params.q) query.set('q', params.q);
     if (params.status != null) query.set('status', String(params.status));
-    return api.get<ApiHistorySummary[]>(`/workspaces/${wid}/api-client/history/summaries?${query}`, signal);
+    return api.get<ApiHistorySummary[]>(`/workspaces/${encodeURIComponent(wid)}/api-client/history/summaries?${query}`, signal);
   }
 
   private wsHistoryLive = false;
@@ -523,11 +523,11 @@ export class ApiClientStore {
   async saveCollection(req: UpsertApiCollectionReq, id?: Id, targetWid?: Id): Promise<ApiCollection | null> {
     const current = targetWid ? () => this.wsId() === targetWid : this.workspaceOwner();
     const wid = targetWid ?? this.wsId();
-    const base = wid ? `/workspaces/${wid}/api-client` : null;
+    const base = wid ? `/workspaces/${encodeURIComponent(wid)}/api-client` : null;
     if (!base || !wid) return null;
     try {
       const saved = id
-        ? await api.patch<ApiCollection>(`${base}/collections/${id}`, req)
+        ? await api.patch<ApiCollection>(`${base}/collections/${encodeURIComponent(id)}`, req)
         : await api.post<ApiCollection>(`${base}/collections`, req);
       if (!current()) {
         this.invalidateWorkspace(wid);
@@ -561,7 +561,7 @@ export class ApiClientStore {
     const base = this.base();
     if (!base) return;
     try {
-      await api.del(`${base}/collections/${id}`);
+      await api.del(`${base}/collections/${encodeURIComponent(id)}`);
       if (!current()) return;
       const removed = this.sync.removedFolders(id);
       this.tabSet.clearCollectionHints(removed);
@@ -590,7 +590,7 @@ export class ApiClientStore {
     const finish = id ? this.drafts.beginWrite(id) : null;
     try {
       const saved = id
-        ? await api.patch<ApiRequest>(`${base}/requests/${id}`, req)
+        ? await api.patch<ApiRequest>(`${base}/requests/${encodeURIComponent(id)}`, req)
         : await api.post<ApiRequest>(`${base}/requests`, req);
       if (finish && !finish()) return null;
       if (!current()) return saved;
@@ -610,7 +610,7 @@ export class ApiClientStore {
     const base = this.base();
     if (!base || !wid) return;
     try {
-      await api.del(`${base}/requests/${id}`);
+      await api.del(`${base}/requests/${encodeURIComponent(id)}`);
       if (!current()) return;
       this.drafts.recordOwnRequestWrite(this.echoKey(wid, id, true));
       this.dropRequest(id);
@@ -625,11 +625,11 @@ export class ApiClientStore {
   async saveEnvironment(req: UpsertApiEnvironmentReq, id?: Id, targetWid?: Id): Promise<ApiEnvironment | null> {
     const current = targetWid ? () => this.wsId() === targetWid : this.workspaceOwner();
     const wid = targetWid ?? this.wsId();
-    const base = wid ? `/workspaces/${wid}/api-client` : null;
+    const base = wid ? `/workspaces/${encodeURIComponent(wid)}/api-client` : null;
     if (!base || !wid) return null;
     try {
       const saved = id
-        ? await api.patch<ApiEnvironment>(`${base}/environments/${id}`, req)
+        ? await api.patch<ApiEnvironment>(`${base}/environments/${encodeURIComponent(id)}`, req)
         : await api.post<ApiEnvironment>(`${base}/environments`, req);
       if (!current()) {
         this.invalidateWorkspace(wid);
@@ -654,7 +654,7 @@ export class ApiClientStore {
     const base = this.base();
     if (!base) return false;
     try {
-      await api.del(`${base}/environments/${id}`);
+      await api.del(`${base}/environments/${encodeURIComponent(id)}`);
       if (!current()) return true;
       this.environments = this.environments.filter((e) => e.id !== id);
       return true;
@@ -673,7 +673,7 @@ export class ApiClientStore {
       if (previous) await previous;
       if (!current()) return;
       try {
-        await api.post(`${base}/environments/${id}/activate`, {});
+        await api.post(`${base}/environments/${encodeURIComponent(id)}/activate`, {});
         if (!current()) return;
         this.environments = this.environments.map((e) => ({ ...e, is_active: e.id === id }));
       } catch (e) {

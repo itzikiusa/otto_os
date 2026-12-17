@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { plural } from '../../lib/plural';
   // Sync collections with a git repo connected to this workspace, as Postman
   // collection files under collections/. Pull imports them; Commit & push
@@ -28,44 +29,61 @@
   const roots = $derived(apiClient.collections.filter((c) => (c.parent_id ?? null) === null));
   const repo = $derived(repos.find((r) => r.id === repoId) ?? null);
 
+  let loadSeq = 0;
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    ++loadSeq;
+  });
+
   async function load(): Promise<void> {
     const wid = ws.currentId;
     if (!wid) return;
+    const seq = ++loadSeq;
     loading = true;
     loadError = '';
     try {
-      const fetched = await api.get<Repo[]>(`/workspaces/${wid}/repos`);
-      if (ws.currentId !== wid) return;
+      const fetched = await api.get<Repo[]>(`/workspaces/${encodeURIComponent(wid)}/repos`);
+      if (destroyed || seq !== loadSeq || ws.currentId !== wid) return;
       repos = fetched;
       if (repos.length && !repoId) repoId = repos[0].id;
     } catch (e) {
-      if (ws.currentId !== wid) return;
+      if (destroyed || seq !== loadSeq || ws.currentId !== wid) return;
       loadError = loadErrorText(e);
     } finally {
-      if (ws.currentId === wid) loading = false;
+      if (!destroyed && seq === loadSeq && ws.currentId === wid) loading = false;
     }
   }
   $effect(() => { void load(); });
 
   async function pull(): Promise<void> {
+    const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
+    if (busy || !repoId) return;
+    const targetRepo = repoId;
     const targetWorkspaceId = apiClient.wsId?.() ?? undefined;
     busy = true;
     pullError = '';
     try {
-      await apiClient.gitPullCollections(repoId, targetWorkspaceId);
-      onclose();
+      await apiClient.gitPullCollections(targetRepo, targetWorkspaceId);
+      if (!isDestroyed()) onclose();
     } catch (e) {
-      pullError = loadErrorText(e);
+      if (!isDestroyed()) pullError = loadErrorText(e);
     } finally {
-      busy = false;
+      if (!isDestroyed()) busy = false;
     }
   }
   async function push(): Promise<void> {
+    const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
+    if (busy || !repoId) return;
+    const targetRepo = repoId;
     const targetWorkspaceId = apiClient.wsId?.() ?? undefined;
     busy = true;
-    const ok = await apiClient.gitPushCollections(repoId, commitMsg, branch.trim() || null, targetWorkspaceId);
-    busy = false;
-    if (ok) onclose();
+    try {
+      const ok = await apiClient.gitPushCollections(targetRepo, commitMsg, branch.trim() || null, targetWorkspaceId);
+      if (ok && !isDestroyed()) onclose();
+    } finally {
+      if (!isDestroyed()) busy = false;
+    }
   }
 </script>
 

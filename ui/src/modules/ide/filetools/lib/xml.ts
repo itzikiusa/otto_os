@@ -33,6 +33,19 @@ const BLOCK = new Set([
   'svg', 'defs', 'select', 'option',
 ]);
 const INLINE_MAX = 100;
+const OPEN_TAG_RE = /<([A-Za-z_][\w:.-]*)/y;
+const RAW_CLOSE_RE = new Map<string, RegExp>();
+const MAX_RAW_CLOSE_CACHE = 32;
+
+function getRawCloseRe(lname: string): RegExp {
+  let re = RAW_CLOSE_RE.get(lname);
+  if (!re) {
+    if (RAW_CLOSE_RE.size >= MAX_RAW_CLOSE_CACHE) RAW_CLOSE_RE.clear();
+    re = new RegExp(`</${lname}\\s*>`, 'gi');
+    RAW_CLOSE_RE.set(lname, re);
+  }
+  return re;
+}
 
 type Node =
   | { kind: 'el'; name: string; open: string; close: string; children: Node[]; selfClose: boolean; raw?: string }
@@ -115,7 +128,14 @@ function parse(src: string, mode: MarkupMode): Node[] {
       if (e < 0) fail('unterminated end tag', i);
       const name = src.slice(i + 2, e - 1).trim();
       const key = html ? name.toLowerCase() : name;
-      const idx = stack.map((s) => (html ? s.node.name.toLowerCase() : s.node.name)).lastIndexOf(key);
+      let idx = -1;
+      for (let k = stack.length - 1; k >= 0; k--) {
+        const sName = stack[k].node.name;
+        if ((html ? sName.toLowerCase() : sName) === key) {
+          idx = k;
+          break;
+        }
+      }
       if (idx < 0) {
         if (!html) fail(`unexpected </${name}>`, i);
         // Stray end tag in HTML: keep it, verbatim, where it was.
@@ -131,7 +151,8 @@ function parse(src: string, mode: MarkupMode): Node[] {
       i = e;
       continue;
     }
-    const m = /^<([A-Za-z_][\w:.-]*)/.exec(src.slice(i, i + 256));
+    OPEN_TAG_RE.lastIndex = i;
+    const m = OPEN_TAG_RE.exec(src);
     if (!m) {
       // A lone `<` in text (tolerated in HTML, an error in XML).
       if (!html) fail("stray '<'", i);
@@ -150,17 +171,17 @@ function parse(src: string, mode: MarkupMode): Node[] {
     i = e;
     if (selfClose) continue;
     if (html && RAW.has(lname)) {
-      const re = new RegExp(`</${lname}\\s*>`, 'i');
-      const rest = src.slice(i);
-      const mm = re.exec(rest);
+      const re = getRawCloseRe(lname);
+      re.lastIndex = i;
+      const mm = re.exec(src);
       if (!mm) {
-        node.raw = rest;
+        node.raw = src.slice(i);
         node.close = `</${name}>`;
         i = n;
       } else {
-        node.raw = rest.slice(0, mm.index);
+        node.raw = src.slice(i, mm.index);
         node.close = mm[0];
-        i += mm.index + mm[0].length;
+        i = mm.index + mm[0].length;
       }
       continue;
     }
@@ -173,25 +194,49 @@ function parse(src: string, mode: MarkupMode): Node[] {
   return root;
 }
 
-/** One-line rendering of a node, or null when it can't/shouldn't be inline. */
-function inline(node: Node, mode: MarkupMode): string | null {
-  // XML text is data: keep its inner spacing (a newline forces block layout).
-  if (node.kind === 'text') return mode === 'xml' ? (node.text.includes('\n') && node.text.trim() ? null : node.text) : node.text.replace(/\s+/g, ' ');
-  // XML: only text / CDATA stays inline (any child element or comment → block).
-  if (mode === 'xml') return node.kind === 'other' && node.text.startsWith('<![CDATA[') && !node.text.includes('\n') ? node.text : null;
-  if (node.kind === 'other') return node.text.includes('\n') ? null : node.text;
-  if (BLOCK.has(node.name.toLowerCase()) || node.raw !== undefined || node.open.includes('\n')) return null;
-  if (node.selfClose) return node.open;
-  let s = node.open;
-  for (const c of node.children) {
-    const r = inline(c, mode);
-    if (r === null) return null;
-    s += r;
+const NODE_INLINE_CAP = INLINE_MAX + 64;
+
+/** Context-free one-line rendering of a node, or null when it can't/shouldn't be inline.
+ *  Uses a fixed intrinsic cap (never a sibling-depleted ancestor budget) so `memo` is pure. */
+function inline(node: Node, mode: MarkupMode, memo: WeakMap<Node, string | null>): string | null {
+  if (memo.has(node)) return memo.get(node) ?? null;
+  let res: string | null;
+  if (node.kind === 'text') {
+    // XML text is data: keep its inner spacing (a newline forces block layout).
+    res = mode === 'xml' ? (node.text.includes('\n') && node.text.trim() ? null : node.text) : node.text.replace(/\s+/g, ' ');
+  } else if (mode === 'xml') {
+    // XML: only text / CDATA stays inline (any child element or comment → block).
+    res = node.kind === 'other' && node.text.startsWith('<![CDATA[') && !node.text.includes('\n') ? node.text : null;
+  } else if (node.kind === 'other') {
+    res = node.text.includes('\n') ? null : node.text;
+  } else if (BLOCK.has(node.name.toLowerCase()) || node.raw !== undefined || node.open.includes('\n')) {
+    res = null;
+  } else if (node.selfClose) {
+    res = node.open;
+  } else {
+    let s = node.open;
+    let remaining = NODE_INLINE_CAP - node.open.length - node.close.length;
+    if (remaining < 0) {
+      res = null;
+    } else {
+      let failed = false;
+      for (const c of node.children) {
+        const r = inline(c, mode, memo);
+        if (r === null || r.length > remaining) {
+          failed = true;
+          break;
+        }
+        s += r;
+        remaining -= r.length;
+      }
+      res = failed ? null : s + node.close;
+    }
   }
-  return s + node.close;
+  memo.set(node, res);
+  return res;
 }
 
-function print(nodes: Node[], depth: number, unit: string, mode: MarkupMode, out: string[]): void {
+function print(nodes: Node[], depth: number, unit: string, mode: MarkupMode, out: string[], memo: WeakMap<Node, string | null>): void {
   const pad = unit.repeat(depth);
   for (const node of nodes) {
     if (node.kind === 'text') {
@@ -216,21 +261,30 @@ function print(nodes: Node[], depth: number, unit: string, mode: MarkupMode, out
     // Short content with no block children → one line.
     let body = '';
     let ok = true;
-    for (const c of node.children) {
-      const r = inline(c, mode);
-      if (r === null) {
-        ok = false;
-        break;
+    const bodyBudget = INLINE_MAX - node.open.length - node.close.length;
+    if (bodyBudget < 0) {
+      ok = false;
+    } else {
+      for (const c of node.children) {
+        const r = inline(c, mode, memo);
+        if (r === null) {
+          ok = false;
+          break;
+        }
+        body += r;
+        if (body.trimStart().length > bodyBudget + 64) {
+          ok = false;
+          break;
+        }
       }
-      body += r;
     }
     body = body.trim();
-    if (ok && pad.length + node.open.length + body.length + node.close.length <= INLINE_MAX + pad.length) {
+    if (ok && node.open.length + body.length + node.close.length <= INLINE_MAX) {
       out.push(pad + node.open + body + node.close);
       continue;
     }
     out.push(pad + node.open);
-    print(node.children, depth + 1, unit, mode, out);
+    print(node.children, depth + 1, unit, mode, out, memo);
     out.push(pad + node.close);
   }
 }
@@ -239,7 +293,7 @@ function print(nodes: Node[], depth: number, unit: string, mode: MarkupMode, out
 export function formatMarkup(src: string, mode: MarkupMode, indent = 2): string {
   const tree = parse(src, mode);
   const out: string[] = [];
-  print(tree, 0, ' '.repeat(indent), mode, out);
+  print(tree, 0, ' '.repeat(indent), mode, out, new WeakMap());
   return out.join('\n');
 }
 

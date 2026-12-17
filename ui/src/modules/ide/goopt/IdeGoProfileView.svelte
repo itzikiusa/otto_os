@@ -59,8 +59,13 @@
     void ideGoOpt.openProfile(ide.targetPayload);
   }
 
+  const PROFILE_WHEN_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   const pct = (n: number): string => (view && view.total ? `${((n / view.total) * 100).toFixed(1)}%` : '—');
-  const when = (ms: number): string => new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const when = (ms: number): string => {
+    if (!Number.isFinite(ms)) return '';
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? '' : PROFILE_WHEN_FMT.format(d);
+  };
 
   function openRow(r: GoProfileTopRow): void {
     if (r.file?.startsWith('/')) void ide.openFile(r.file, { line: r.line });

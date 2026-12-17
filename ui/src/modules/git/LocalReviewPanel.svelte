@@ -187,7 +187,7 @@
     reviewLoading = true;
     historyError = null;
     try {
-      const runs = await api.get<Review[]>(`/repos/${rid}/local-reviews`);
+      const runs = await api.get<Review[]>(`/repos/${encodeURIComponent(rid)}/local-reviews`);
       if (disposed || !alive || gen !== reviewGen || rid !== repoId) return;
       history = runs;
       // Clean slate by default: a finished run (done/error) is kept in history
@@ -267,7 +267,7 @@
       return;
     }
     try {
-      const r = await api.get<Review>(`/repos/${rid}/local-review`);
+      const r = await api.get<Review>(`/repos/${encodeURIComponent(rid)}/local-review`);
       if (stale()) return;
       review = r;
       if (history.length > 0) {
@@ -302,7 +302,7 @@
     budgetWarned = false;
     checked = {};
     try {
-      const newRun = await api.post<Review>(`/repos/${rid}/local-review`, { base: selectedBase });
+      const newRun = await api.post<Review>(`/repos/${encodeURIComponent(rid)}/local-review`, { base: selectedBase });
       if (disposed || !alive || gen !== reviewGen || rid !== repoId) return;
       // Prepend new run; keep existing runs as history
       review = newRun;
@@ -323,7 +323,7 @@
     if (pollTimer !== null) clearTimeout(pollTimer);
     cancelling = true;
     try {
-      const updated = await api.post<Review>(`/reviews/${review.id}/cancel`, {});
+      const updated = await api.post<Review>(`/reviews/${encodeURIComponent(review.id)}/cancel`, {});
       if (disposed || !alive || rid !== repoId) return;
       reviewGen++;
       review = updated;
@@ -398,7 +398,7 @@
       return;
     }
     try {
-      const session = await api.post<Session>(`/reviews/${review.id}/handoff`, {
+      const session = await api.post<Session>(`/reviews/${encodeURIComponent(review.id)}/handoff`, {
         provider,
         comment_ids: checkedIds,
       });

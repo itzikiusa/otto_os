@@ -523,7 +523,7 @@ class NotificationStore {
   async markRead(id: string): Promise<void> {
     const change = this.optimisticRead([id]);
     if (!change) return;
-    try { await api.post(`/notifications/${id}/read`); }
+    try { await api.post(`/notifications/${encodeURIComponent(id)}/read`); }
     catch { change.rollback(); }
   }
 
@@ -594,7 +594,7 @@ class NotificationStore {
     if (!removed) return;
     this.notices = this.notices.filter((n) => n.id !== id);
     try {
-      await api.del(`/notifications/${id}`);
+      await api.del(`/notifications/${encodeURIComponent(id)}`);
     } catch {
       if (epoch === this.identityEpoch) this.restoreDismissed([removed]);
     }

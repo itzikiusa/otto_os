@@ -94,16 +94,18 @@
     finally { if (alive) busy = false; }
   }
   async function loadHistory(reset = false): Promise<void> {
+    const targetId = id;
     // Kept tips come only with the first page and are not reflog rows (G-005).
     const reflogRows = (list: GitRecoveryEntry[]) => list.filter((e) => !e.kept).length;
     const offset = reset ? 0 : reflogRows(entries);
-    const rows = await api.get<GitRecoveryEntry[]>(`/repos/${id}/reflog?limit=50&skip=${offset}`);
-    if (alive) { entries = reset ? rows : [...entries, ...rows]; more = reflogRows(rows) === 50; }
+    const rows = await api.get<GitRecoveryEntry[]>(`/repos/${encodeURIComponent(targetId)}/reflog?limit=50&skip=${offset}`);
+    if (alive && id === targetId) { entries = reset ? rows : [...entries, ...rows]; more = reflogRows(rows) === 50; }
   }
   async function loadRefs(): Promise<void> {
+    const targetId = id;
     try {
-      const r = await api.get<RefsResp>(`/repos/${id}/refs`);
-      if (!alive) return;
+      const r = await api.get<RefsResp>(`/repos/${encodeURIComponent(targetId)}/refs`);
+      if (!alive || id !== targetId) return;
       refSuggestions = [
         ...r.local.map((b) => b.name),
         ...r.remote.map((b) => b.name),
@@ -114,10 +116,11 @@
     }
   }
   async function refresh(): Promise<void> {
-    await git.refreshStatus(id);
-    const state = await api.get<GitBisectState>(`/repos/${id}/bisect`);
-    if (alive) bisect = state;
-    if (alive && mode === 'history') await loadHistory(true);
+    const targetId = id;
+    await git.refreshStatus(targetId);
+    const state = await api.get<GitBisectState>(`/repos/${encodeURIComponent(targetId)}/bisect`);
+    if (alive && id === targetId) bisect = state;
+    if (alive && id === targetId && mode === 'history') await loadHistory(true);
   }
   onMount(() => {
     void loadRefs();
@@ -125,21 +128,24 @@
   });
 
   async function recover(entry: GitRecoveryEntry): Promise<void> {
+    if (!alive || busy) return;
+    const targetId = id;
     const name = await confirmer.promptText(`Create a branch at ${entry.sha.slice(0, 10)}. Your current branch and files stay in place.`, {
       title: 'Recover a commit', placeholder: `recovery/${entry.sha.slice(0, 8)}`, confirmLabel: 'Create branch',
     });
-    if (!name || !alive) return;
+    if (!name || !alive || busy || id !== targetId) return;
     await run(async () => {
-      const status = await api.post<RepoStatusResp>(`/repos/${id}/branch`, { name, start_point: entry.sha, checkout: false });
-      git.setStatus(id, status); toasts.success('Recovery branch created', name);
+      const status = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(targetId)}/branch`, { name, start_point: entry.sha, checkout: false });
+      git.setStatus(targetId, status); toasts.success('Recovery branch created', name);
     });
   }
   function inspect(sha: string): void { gitBridge.focusCommit(id, sha); onclose(); }
   async function preview(): Promise<void> {
+    const targetId = id;
     await run(async () => {
       plan = null;
-      const result = await api.get<GitInteractivePlan>(`/repos/${id}/rebase/plan?onto=${encodeURIComponent(onto)}`);
-      if (alive) plan = result;
+      const result = await api.get<GitInteractivePlan>(`/repos/${encodeURIComponent(targetId)}/rebase/plan?onto=${encodeURIComponent(onto)}`);
+      if (alive && id === targetId) plan = result;
     });
   }
   function move(index: number, delta: number): void {
@@ -166,41 +172,48 @@
     document.querySelector<HTMLElement>(`[data-plan-row="${index + k.move}"] select`)?.focus();
   }
   async function startRebase(): Promise<void> {
-    if (!plan || invalidFold || firstKept < 0) return;
+    if (!alive || busy || !plan || invalidFold || firstKept < 0) return;
+    const targetId = id;
     const snapshot = $state.snapshot(plan);
-    const st = git.statusById[id];
+    const st = git.statusById[targetId];
     const published = st ? rebasePublishedNote(snapshot.commits.length, st.upstream, st.ahead) : '';
     const yes = await confirmer.ask(`Replay ${plural(snapshot.commits.length, 'commit')} in the displayed order onto ${snapshot.onto_sha.slice(0, 10)}? This rewrites local history.${published}`, {
       title: 'Start interactive rebase', confirmLabel: 'Start rebase', danger: true,
     });
-    if (!yes || !alive) return;
+    if (!yes || !alive || busy || id !== targetId) return;
     await run(async () => {
-      const status = await api.post<RepoStatusResp>(`/repos/${id}/rebase/plan`, snapshot);
-      git.setStatus(id, status); if (alive) plan = null;
+      const status = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(targetId)}/rebase/plan`, snapshot);
+      git.setStatus(targetId, status); if (alive && id === targetId) plan = null;
       await refresh();
-      if (alive && status.changes.some(c => c.kind === 'conflicted')) onresolve();
+      if (alive && id === targetId && status.changes.some(c => c.kind === 'conflicted')) onresolve();
     });
   }
   async function rebaseAction(action: 'continue' | 'skip' | 'abort'): Promise<void> {
+    if (!alive || busy) return;
+    const targetId = id;
     if (action !== 'continue' && !await confirmer.ask(action === 'skip' ? 'Skip the current commit and discard all uncommitted changes in this worktree?' : 'Abort the rebase and restore the original branch?', {
       title: action === 'skip' ? 'Skip commit' : 'Abort rebase', confirmLabel: action === 'skip' ? 'Skip' : 'Abort', danger: true,
     })) return;
+    if (!alive || busy || id !== targetId) return;
     await run(async () => {
       let status: RepoStatusResp;
       if (action === 'continue') {
-        const result = await api.post<MergeResult>(`/repos/${id}/merge/commit`, {}); status = result.repo_status;
-      } else { status = await api.post<RepoStatusResp>(`/repos/${id}/${action === 'skip' ? 'rebase/skip' : 'merge/abort'}`, {}); }
-      git.setStatus(id, status); await refresh();
-      if (alive && status.changes.some(c => c.kind === 'conflicted')) onresolve();
+        const result = await api.post<MergeResult>(`/repos/${encodeURIComponent(targetId)}/merge/commit`, {}); status = result.repo_status;
+      } else { status = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(targetId)}/${action === 'skip' ? 'rebase/skip' : 'merge/abort'}`, {}); }
+      git.setStatus(targetId, status); await refresh();
+      if (alive && id === targetId && status.changes.some(c => c.kind === 'conflicted')) onresolve();
     });
   }
   async function bisectAction(action: 'start' | 'good' | 'bad' | 'skip' | 'reset'): Promise<void> {
+    if (!alive || busy) return;
+    const targetId = id;
     if (action === 'start' && !await confirmer.ask('Start bisect? Git will check out candidate commits for you to test, and End bisect returns to your current branch.', { title: 'Start bisect', confirmLabel: 'Start', danger: false })) return;
+    if (!alive || busy || id !== targetId) return;
     await run(async () => {
-      gitBridge.bisectTargets[id] = { good, bad };
-      const state = await api.post<GitBisectState>(`/repos/${id}/bisect`, { op: action, good, bad, expected_head: bisect?.current_sha });
-      if (alive) bisect = state;
-      await git.refreshStatus(id);
+      gitBridge.bisectTargets[targetId] = { good, bad };
+      const state = await api.post<GitBisectState>(`/repos/${encodeURIComponent(targetId)}/bisect`, { op: action, good, bad, expected_head: bisect?.current_sha });
+      if (alive && id === targetId) bisect = state;
+      await git.refreshStatus(targetId);
     });
   }
 </script>
