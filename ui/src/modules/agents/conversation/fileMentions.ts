@@ -155,6 +155,8 @@ export function removeMentionFromDraft(text: string, relPath: string): string {
   return out + text.slice(cursor);
 }
 
+const MENTION_COLLATOR = new Intl.Collator();
+
 /** Search workspace files/folders under `rootPath` for `@` typeahead. */
 export async function searchWorkspaceFiles(
   rootPath: string,
@@ -174,22 +176,21 @@ export async function searchWorkspaceFiles(
     const leaf = cleanQuery.slice(slashIdx + 1).toLowerCase();
     const targetDir = dirRel ? `${root}/${dirRel}` : root;
     const entries = await listDirCached(targetDir, signal);
-    const mapped = entries
-      .map((e): MentionEntry => ({
-        name: e.name,
-        relPath: toRel(e.path, root),
-        absPath: e.path,
-        isDir: e.is_dir,
-      }))
-      .filter((e) => !leaf || e.name.toLowerCase().includes(leaf));
+    const mapped: Array<{ entry: MentionEntry; starts: number }> = [];
+    for (const e of entries) {
+      const nameLower = e.name.toLowerCase();
+      if (leaf && !nameLower.includes(leaf)) continue;
+      mapped.push({
+        entry: { name: e.name, relPath: toRel(e.path, root), absPath: e.path, isDir: e.is_dir },
+        starts: nameLower.startsWith(leaf) ? 0 : 1,
+      });
+    }
     mapped.sort((a, b) => {
-      const aStarts = a.name.toLowerCase().startsWith(leaf) ? 0 : 1;
-      const bStarts = b.name.toLowerCase().startsWith(leaf) ? 0 : 1;
-      if (aStarts !== bStarts) return aStarts - bStarts;
-      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-      return a.name.localeCompare(b.name);
+      if (a.starts !== b.starts) return a.starts - b.starts;
+      if (a.entry.isDir !== b.entry.isDir) return a.entry.isDir ? -1 : 1;
+      return MENTION_COLLATOR.compare(a.entry.name, b.entry.name);
     });
-    return mapped.slice(0, limit);
+    return mapped.slice(0, limit).map((x) => x.entry);
   }
 
   // Flat query (`@` or `@comp`) → root entries + shallow top-level folders so
@@ -214,22 +215,30 @@ export async function searchWorkspaceFiles(
   }
 
   const needle = cleanQuery.toLowerCase();
-  const candidates = [...pool.values()].filter(
-    (e) => !needle || e.name.toLowerCase().includes(needle) || e.relPath.toLowerCase().includes(needle),
-  );
+  const candidates: Array<{ entry: MentionEntry; nameStart: number; pathStart: number }> = [];
+  for (const e of pool.values()) {
+    if (needle) {
+      const nameLower = e.name.toLowerCase();
+      const pathLower = e.relPath.toLowerCase();
+      if (!nameLower.includes(needle) && !pathLower.includes(needle)) continue;
+      candidates.push({
+        entry: e,
+        nameStart: nameLower.startsWith(needle) ? 0 : 1,
+        pathStart: pathLower.startsWith(needle) ? 0 : 1,
+      });
+    } else {
+      candidates.push({ entry: e, nameStart: 0, pathStart: 0 });
+    }
+  }
   candidates.sort((a, b) => {
     if (needle) {
-      const aNameStart = a.name.toLowerCase().startsWith(needle) ? 0 : 1;
-      const bNameStart = b.name.toLowerCase().startsWith(needle) ? 0 : 1;
-      if (aNameStart !== bNameStart) return aNameStart - bNameStart;
-      const aPathStart = a.relPath.toLowerCase().startsWith(needle) ? 0 : 1;
-      const bPathStart = b.relPath.toLowerCase().startsWith(needle) ? 0 : 1;
-      if (aPathStart !== bPathStart) return aPathStart - bPathStart;
-      if (a.isDir !== b.isDir) return a.isDir ? 1 : -1;
-    } else if (a.isDir !== b.isDir) {
-      return a.isDir ? -1 : 1;
+      if (a.nameStart !== b.nameStart) return a.nameStart - b.nameStart;
+      if (a.pathStart !== b.pathStart) return a.pathStart - b.pathStart;
+      if (a.entry.isDir !== b.entry.isDir) return a.entry.isDir ? 1 : -1;
+    } else if (a.entry.isDir !== b.entry.isDir) {
+      return a.entry.isDir ? -1 : 1;
     }
-    return a.relPath.localeCompare(b.relPath);
+    return a.entry.relPath.localeCompare(b.entry.relPath);
   });
-  return candidates.slice(0, limit);
+  return candidates.slice(0, limit).map((x) => x.entry);
 }

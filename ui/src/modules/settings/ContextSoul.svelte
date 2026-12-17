@@ -40,8 +40,8 @@
   // ---------------------------------------------------------------------------
 
   let cfg: WorkspaceContextConfig | null = $state(null);
-  let skills: LibrarySkill[] = $state([]);
-  let souls: LibrarySoul[] = $state([]);
+  let skills: LibrarySkill[] = $state.raw([]);
+  let souls: LibrarySoul[] = $state.raw([]);
   let loading = $state(false);
   let saving = $state(false);
   let error = $state('');

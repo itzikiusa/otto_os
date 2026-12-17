@@ -380,8 +380,10 @@ fn add_manifest_version_actions(
     let cur = lines[idx];
     if let Some(cap) = re.captures(cur) {
         let m = cap.get(0).unwrap();
-        let patch: u64 = cap[3].parse().unwrap_or(0);
-        let bumped = format!("{}.{}.{}", &cap[1], &cap[2], patch + 1);
+        let Some(next_patch) = cap[3].parse::<u64>().ok().and_then(|p| p.checked_add(1)) else {
+            return;
+        };
+        let bumped = format!("{}.{}.{}", &cap[1], &cap[2], next_patch);
         let mut updated: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
         updated[idx] = format!("{}{}{}", &cur[..m.start()], bumped, &cur[m.end()..]);
         out.push(make_action(
@@ -452,4 +454,18 @@ pub(super) fn build_organize_imports_action(
     rebuilt.extend(sorted.iter().map(|v| (*v).to_string()));
     rebuilt.extend(lines[end + 1..].iter().map(|v| (*v).to_string()));
     Some((sorted.join("\n"), join_preserving_nl(&rebuilt, content)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bump_patch_skips_u64_max_without_overflow() {
+        let content = "pkg = \"1.2.18446744073709551615\"\n";
+        let lines: Vec<&str> = content.lines().collect();
+        let mut out = Vec::new();
+        add_manifest_version_actions("Cargo.toml", &lines, 0, content, &mut out);
+        assert!(out.is_empty(), "u64::MAX patch must not overflow or wrap");
+    }
 }

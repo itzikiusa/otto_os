@@ -160,6 +160,17 @@ function reviewFindingsCount(
   return sum > 0 ? { count: sum, word: 'findings' } : null;
 }
 
+const reviewAssocReCache = new Map<string, RegExp>();
+function getReviewAssocRe(stepId: string): RegExp {
+  let re = reviewAssocReCache.get(stepId);
+  if (!re) {
+    if (reviewAssocReCache.size >= 64) reviewAssocReCache.clear();
+    re = new RegExp(`^${stepId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}#(\\d+)\\.(\\d+)#review\\.(\\d+)$`);
+    reviewAssocReCache.set(stepId, re);
+  }
+  return re;
+}
+
 /** Group a `loop` step's checkpoints and children into per-round blocks in
  *  ascending round order, with inner steps (review, check, fix, …) in their
  *  definition order and each review's reviewers + summarizer nested under that
@@ -193,7 +204,7 @@ export function groupLoopRounds(
     (opts.goal?.max_iterations ? opts.goal.max_iterations : null);
 
   const loopCps = (opts.checkpoints ?? []).filter((cp) => cp.loop_id === step.id);
-  const reviewAssocRe = new RegExp(`^${step.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}#(\\d+)\\.(\\d+)#review\\.(\\d+)$`);
+  const reviewAssocRe = getReviewAssocRe(step.id);
 
   const reviewToSlot = new Map<string, { iteration: number; stepIndex: number }>();
   const threadToSlot = new Map<string, { iteration: number; stepIndex: number }>();
@@ -265,13 +276,20 @@ export function groupLoopRounds(
   // Fallback mapping for review_ids when checkpoint outputs were not loaded yet:
   // match each unique review_id prefix in launch/seen order to successive rounds' review_run step.
   const reviewStepIdx = templateSteps.find((s) => s.kind === 'review_run')?.stepIndex ?? 0;
+  const seenReviewSet = new Set<string>();
   const seenReviews: string[] = [];
   for (const rid of step.node.review_ids ?? []) {
-    if (rid && !seenReviews.includes(rid)) seenReviews.push(rid);
+    if (rid && !seenReviewSet.has(rid)) {
+      seenReviewSet.add(rid);
+      seenReviews.push(rid);
+    }
   }
   for (const c of children) {
     const rid = reviewPrefixOf(rootOf(c).id);
-    if (rid && !seenReviews.includes(rid)) seenReviews.push(rid);
+    if (rid && !seenReviewSet.has(rid)) {
+      seenReviewSet.add(rid);
+      seenReviews.push(rid);
+    }
   }
   const usedReviewIters = new Set<number>();
   for (const slot of reviewToSlot.values()) {
@@ -308,6 +326,9 @@ export function groupLoopRounds(
   if (sortedIters.length === 0) return null;
 
   const childrenBySlot = new Map<string, StepChild[]>();
+  const slotStepsByIter = new Map<number, Set<number>>();
+  const liveIters = new Set<number>();
+  const templateByIndex = new Map(templateSteps.map((t) => [t.stepIndex, t] as const));
   const extraStepMeta = new Map<string, { name: string; kind: string }>();
   const ungrouped: StepChild[] = [];
   const latestIter = sortedIters[sortedIters.length - 1];
@@ -331,7 +352,16 @@ export function groupLoopRounds(
     const k = `${iter}:${stepIndex}`;
     const list = childrenBySlot.get(k);
     if (list) list.push(c);
-    else childrenBySlot.set(k, [c]);
+    else {
+      childrenBySlot.set(k, [c]);
+      let steps = slotStepsByIter.get(iter);
+      if (!steps) {
+        steps = new Set<number>();
+        slotStepsByIter.set(iter, steps);
+      }
+      steps.add(stepIndex);
+    }
+    if (c.status === 'running' || c.status === 'needs_you') liveIters.add(iter);
   };
 
   const findStepIndexInRound = (iter: number, threadId: string | undefined, name: string | null): number => {
@@ -381,10 +411,7 @@ export function groupLoopRounds(
     for (let i = sortedIters.length - 1; i >= 0; i--) {
       const iter = sortedIters[i];
       const hasLiveCp = !!cpsByIter.get(iter)?.some((cp) => cp.status === 'running');
-      const hasLiveKid = [...childrenBySlot.entries()].some(
-        ([k, kids]) => k.startsWith(`${iter}:`) && kids.some((c) => c.status === 'running' || c.status === 'needs_you'),
-      );
-      if (hasLiveCp || hasLiveKid || logPair?.[0] === iter) {
+      if (hasLiveCp || liveIters.has(iter) || logPair?.[0] === iter) {
         currentIteration = iter;
         break;
       }
@@ -395,7 +422,7 @@ export function groupLoopRounds(
     const isCurrent = iteration === currentIteration;
     const stepIndices = new Set<number>();
     for (const cp of cpsByIter.get(iteration) ?? []) stepIndices.add(cp.step_index);
-    for (const [k] of childrenBySlot) if (k.startsWith(`${iteration}:`)) stepIndices.add(Number(k.split(':')[1]));
+    for (const sidx of slotStepsByIter.get(iteration) ?? []) stepIndices.add(sidx);
     if (isCurrent) for (const t of templateSteps) stepIndices.add(t.stepIndex);
     const orderedIndices = [...stepIndices].sort((a, b) => a - b);
 
@@ -410,7 +437,7 @@ export function groupLoopRounds(
       const slotKey = `${iteration}:${stepIndex}`;
       const cp = cpBySlot.get(slotKey);
       const kids = childrenBySlot.get(slotKey) ?? [];
-      const tmpl = templateSteps.find((t) => t.stepIndex === stepIndex);
+      const tmpl = templateByIndex.get(stepIndex);
       const extra = extraStepMeta.get(slotKey);
       const kind = cp?.kind || tmpl?.kind || extra?.kind || (kids.some((c) => reviewPrefixOf(c.id)) ? 'review_run' : 'agent_prompt');
       const name = cp?.name || tmpl?.name || extra?.name || (kind === 'review_run' ? 'review' : kind === 'check' ? 'check' : `step ${stepIndex + 1}`);
@@ -581,16 +608,24 @@ export function waitingThreads(
     seenLabels.add(c.label.toLowerCase());
   }
 
-  for (const sa of node.activity?.subagents ?? []) {
-    if (sa.status !== 'running') continue;
-    if (seenIds.has(sa.id) || seenLabels.has(sa.description.toLowerCase())) continue;
-    const match = source.find((c) => c.id === sa.id || c.thread_id === sa.id);
-    out.push({
-      childId: match?.id ?? null,
-      label: sa.description || sa.id,
-      provider: match?.provider ?? '',
-      ...(sa.started_at ? { startedAt: sa.started_at } : {}),
-    });
+  const subagents = node.activity?.subagents ?? [];
+  if (subagents.length > 0) {
+    const sourceById = new Map<string, StepChild>();
+    for (const c of source) {
+      if (!sourceById.has(c.id)) sourceById.set(c.id, c);
+      if (c.thread_id && !sourceById.has(c.thread_id)) sourceById.set(c.thread_id, c);
+    }
+    for (const sa of subagents) {
+      if (sa.status !== 'running') continue;
+      if (seenIds.has(sa.id) || seenLabels.has(sa.description.toLowerCase())) continue;
+      const match = sourceById.get(sa.id);
+      out.push({
+        childId: match?.id ?? null,
+        label: sa.description || sa.id,
+        provider: match?.provider ?? '',
+        ...(sa.started_at ? { startedAt: sa.started_at } : {}),
+      });
+    }
   }
   return out;
 }

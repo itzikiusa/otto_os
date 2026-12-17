@@ -23,7 +23,7 @@
   let path = $state(row.kubeconfig_path ?? '');
   let defaults = $state(!row.kubeconfig_path);
   let context = $state(row.context_name);
-  let contexts = $state<K8sDiscoveredContext[]>();
+  let contexts = $state.raw<K8sDiscoveredContext[]>();
   let discovering = $state(false);
   let discoverError = $state('');
   let reviewing = $state(false);

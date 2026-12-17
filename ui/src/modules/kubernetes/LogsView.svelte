@@ -1,3 +1,7 @@
+<script lang="ts" module>
+  const LOG_INT_FMT = new Intl.NumberFormat();
+</script>
+
 <script lang="ts">
   // Drawer "Logs" tab: container selector, tail / since / previous, follow
   // (streams `kubectl logs -f` over a fetch ReadableStream, aborted on any
@@ -430,8 +434,8 @@
 
   {#if omittedLines > 0 || truncatedLines > 0}
     <div class="omit-bar" data-testid="k8s-logs-omitted">
-      {#if omittedLines > 0}{omittedLines.toLocaleString()} older {omittedLines === 1 ? 'line' : 'lines'} omitted to stay within the log memory budget.{/if}
-      {#if truncatedLines > 0} {truncatedLines.toLocaleString()} oversized {truncatedLines === 1 ? 'line' : 'lines'} truncated.{/if}
+      {#if omittedLines > 0}{LOG_INT_FMT.format(omittedLines)} older {omittedLines === 1 ? 'line' : 'lines'} omitted to stay within the log memory budget.{/if}
+      {#if truncatedLines > 0} {LOG_INT_FMT.format(truncatedLines)} oversized {truncatedLines === 1 ? 'line' : 'lines'} truncated.{/if}
     </div>
   {/if}
 

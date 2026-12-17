@@ -182,22 +182,26 @@
     }
   }
 
+  const reopeningIds = new Set<string>();
   async function abort(): Promise<void> {
+    if (busy || (typeof disposed === 'boolean' && disposed)) return;
+    const targetRepo = repoId;
     const label = opName ?? 'merge';
     const ok = await confirmer.ask(
       `Abort the ${label} and discard any resolutions made so far?`,
       { title: `Abort ${label}`, confirmLabel: `Abort ${label}`, danger: true }
     );
-    if (!ok) return;
+    if (!ok || busy || (typeof disposed === 'boolean' && disposed) || repoId !== targetRepo) return;
     busy = 'abort';
     try {
-      const s = await git.abortMerge(repoId);
-      dropConflictChoices(repoId);
-      if (git.primary?.id === repoId) git.primaryStatus = s;
+      const s = await git.abortMerge(targetRepo);
+      dropConflictChoices(targetRepo);
+      if (git.primary?.id === targetRepo) git.primaryStatus = s;
+      if ((typeof disposed === 'boolean' && disposed) || repoId !== targetRepo) return;
       toasts.info(`${label[0].toUpperCase()}${label.slice(1)} aborted`);
       onleave();
     } catch (e) {
-      toastError(`Couldn’t abort the ${label}`, e);
+      if (!(typeof disposed === 'boolean' && disposed)) toastError(`Couldn’t abort the ${label}`, e);
     } finally {
       busy = '';
     }
@@ -246,36 +250,44 @@
 
   /** G-260: bring a resolved file's conflict back (`checkout -m`) to resolve it again. */
   async function reopen(path: string): Promise<void> {
+    if (busy || (typeof reopeningIds !== 'undefined' && reopeningIds.has(path)) || (typeof disposed === 'boolean' && disposed)) return;
+    const targetRepo = repoId;
     const ok = await confirmer.ask(`${path} goes back to its conflict markers and your resolution of it is lost.`, { title: 'Reopen conflict?', confirmLabel: 'Reopen', danger: true });
-    if (!ok) return;
+    if (!ok || busy || (typeof reopeningIds !== 'undefined' && reopeningIds.has(path)) || (typeof disposed === 'boolean' && disposed) || repoId !== targetRepo) return;
+    if (typeof reopeningIds !== 'undefined') reopeningIds.add(path);
     try {
-      const s = await api.post<RepoStatusResp>(`/repos/${repoId}/conflict/restore`, { path });
-      if (git.primary?.id === repoId) git.primaryStatus = s;
+      const s = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(targetRepo)}/conflict/restore`, { path });
+      if (git.primary?.id === targetRepo) git.primaryStatus = s;
+      if ((typeof disposed === 'boolean' && disposed) || repoId !== targetRepo) return;
       const next = new Set(resolved);
       next.delete(path);
       resolved = next;
     } catch (e) {
-      toastError('Couldn’t reopen the conflict', e);
+      if (!(typeof disposed === 'boolean' && disposed)) toastError('Couldn’t reopen the conflict', e);
+    } finally {
+      if (typeof reopeningIds !== 'undefined') reopeningIds.delete(path);
     }
   }
 
   /** G-264: skip the rebase's current commit here, not only in Recovery tools. */
   async function skip(): Promise<void> {
-    if (busy) return;
+    if (busy || (typeof disposed === 'boolean' && disposed)) return;
+    const targetRepo = repoId;
     const ok = await confirmer.ask('Skip the current commit and discard all uncommitted changes in this worktree?', { title: 'Skip commit', confirmLabel: 'Skip', danger: true });
-    if (!ok) return;
+    if (!ok || busy || (typeof disposed === 'boolean' && disposed) || repoId !== targetRepo) return;
     busy = 'skip';
     try {
-      const s = await api.post<RepoStatusResp>(`/repos/${repoId}/rebase/skip`, {});
-      if (git.primary?.id === repoId) git.primaryStatus = s;
+      const s = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(targetRepo)}/rebase/skip`, {});
+      if (git.primary?.id === targetRepo) git.primaryStatus = s;
+      if ((typeof disposed === 'boolean' && disposed) || repoId !== targetRepo) return;
       if (s.op_in_progress) reloadKey++;
       else {
-        dropConflictChoices(repoId);
+        dropConflictChoices(targetRepo);
         toasts.success('Rebase completed');
         onleave();
       }
     } catch (e) {
-      toastError('Couldn’t skip the commit', e);
+      if (!(typeof disposed === 'boolean' && disposed)) toastError('Couldn’t skip the commit', e);
     } finally {
       busy = '';
     }

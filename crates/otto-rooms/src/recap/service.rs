@@ -213,7 +213,7 @@ pub async fn summary(ctx: &dyn RoomsCtx, owner: &str, id: String) -> Result<Reca
     .map_err(|e| Error::Internal(e.to_string()))??;
     let through = events.last().and_then(|e| e["seq"].as_u64()).unwrap_or(0);
     let (generation, snapshot) = {
-        let mut s = archive.state.lock().unwrap();
+        let mut s = archive.state.lock().unwrap_or_else(|e| e.into_inner());
         s.summary_generation += 1;
         s.metadata.summary_status = RecapSummaryStatus::Running;
         s.metadata.summary_error = None;
@@ -232,7 +232,7 @@ pub async fn summary(ctx: &dyn RoomsCtx, owner: &str, id: String) -> Result<Reca
         .await;
     });
     {
-        let mut s = archive.state.lock().unwrap();
+        let mut s = archive.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.summary_generation == generation {
             s.summary_task = Some(task.abort_handle());
         } else {
@@ -244,7 +244,7 @@ pub async fn summary(ctx: &dyn RoomsCtx, owner: &str, id: String) -> Result<Reca
 pub async fn cancel_summary(ctx: &dyn RoomsCtx, owner: &str, id: &str) -> Result<()> {
     let a = super::get_archive(ctx, id, owner).await?;
     let (generation, snapshot) = {
-        let mut s = a.state.lock().unwrap();
+        let mut s = a.state.lock().unwrap_or_else(|e| e.into_inner());
         s.summary_generation += 1;
         if let Some(task) = s.summary_task.take() {
             task.abort();
@@ -275,14 +275,20 @@ fn persist_metadata_checked(
     snapshot: RecapMetadata,
 ) -> Result<()> {
     // Skip stale writes if a newer generation already took over before disk I/O.
-    if archive.state.lock().unwrap().summary_generation != generation {
+    if archive
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .summary_generation
+        != generation
+    {
         return Ok(());
     }
     write_metadata_atomic(&archive.path, &snapshot)?;
     // If a newer generation raced with our rename, re-persist the newest
     // metadata so on-disk state always reflects the winning generation.
     let newer = {
-        let s = archive.state.lock().unwrap();
+        let s = archive.state.lock().unwrap_or_else(|e| e.into_inner());
         (s.summary_generation != generation).then(|| s.metadata.clone())
     };
     if let Some(latest) = newer {
@@ -314,7 +320,7 @@ fn persist_summary_outcome(
             // held across blocking disk I/O / fsync.
             let staged = stage_draft_off_lock(archive, generation, &draft);
             let snapshot = {
-                let mut s = archive.state.lock().unwrap();
+                let mut s = archive.state.lock().unwrap_or_else(|e| e.into_inner());
                 if s.summary_generation != generation {
                     if let Ok((temp, _)) = staged {
                         let _ = std::fs::remove_file(temp);
@@ -348,7 +354,7 @@ fn persist_summary_outcome(
         }
         Err(e) => {
             let snapshot = {
-                let mut s = archive.state.lock().unwrap();
+                let mut s = archive.state.lock().unwrap_or_else(|e| e.into_inner());
                 if s.summary_generation != generation {
                     return;
                 }
@@ -367,7 +373,7 @@ fn stage_draft_off_lock(
     draft: &RecapDraft,
 ) -> Result<(std::path::PathBuf, u64)> {
     let (bytes_used, quota_bytes) = {
-        let s = archive.state.lock().unwrap();
+        let s = archive.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.summary_generation != generation {
             return Err(Error::Conflict("Summary was superseded".into()));
         }
@@ -508,5 +514,24 @@ mod tests {
             serde_json::from_slice(&std::fs::read(arch.path.join("metadata.json")).unwrap())
                 .unwrap();
         assert_eq!(on_disk.summary_status, RecapSummaryStatus::Cancelled);
+    }
+
+    #[test]
+    fn persist_summary_outcome_recovers_from_poisoned_state_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = archive::Store::open(dir.path().join("archives")).unwrap();
+        let arch = store.create(sample_metadata("alice")).unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = arch.state.lock().unwrap();
+            panic!("poison recap state");
+        }));
+        persist_summary_outcome(&arch, 0, 1, Err(Error::Internal("boom".into())));
+        let meta = arch
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .metadata
+            .clone();
+        assert_eq!(meta.summary_status, RecapSummaryStatus::Error);
     }
 }

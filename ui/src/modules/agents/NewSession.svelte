@@ -131,7 +131,7 @@
   let modalOpen = true;
   onDestroy(() => { modalOpen = false; submitSeq += 1; });
   let browser = $state(false), supervised = $state(false);
-  let mcpProfileIds = $state<string[]>([]); // [] = the default MCP profile
+  let mcpProfileIds = $state.raw<string[]>([]); // [] = the default MCP profile
   let busy = $state(false);
   interface PendingSpawn {
     provider: string;
@@ -141,7 +141,7 @@
     run: () => Promise<{id: string}>;
   }
   // Only failures survive an attempt; callbacks capture the submitted request.
-  let pendingSpawns = $state<PendingSpawn[]>([]);
+  let pendingSpawns = $state.raw<PendingSpawn[]>([]);
   const retryTarget = $derived(kind === 'terminal' ? pendingSpawns[0] : undefined);
   const launchWorkspace = $derived(retryTarget?.workspace ?? (scratchMode ? 'No workspace' : ws.current!.name));
   const activeFolder = $derived.by(() => {
@@ -159,8 +159,8 @@
     return [provider, login].filter(Boolean).join(' · ');
   });
   const launchFolder = $derived((retryTarget?.cwd ?? cwd.trim()) || (scratchMode ? scratchHome : ws.current!.root_path));
-  let batchFailures = $state<string[]>([]);
-  let batchSuccesses = $state<string[]>([]);
+  let batchFailures = $state.raw<string[]>([]);
+  let batchSuccesses = $state.raw<string[]>([]);
   let preserveBatchSuccesses = $state(false);
   let batchProgress = $state<{ done: number; total: number } | null>(null);
   let savedTerminalCounts: Record<string, number> | null = null;

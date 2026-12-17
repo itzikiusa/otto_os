@@ -147,8 +147,14 @@ async fn fold_budget_status(
 ) -> UsageBudgetStatus {
     let window_days = cfg.window_days;
     let mut rows = budget_rows(&cfg, totals);
+    let ids: Vec<_> = cfg
+        .workspaces
+        .iter()
+        .map(|b| b.workspace_id.clone())
+        .collect();
+    let names = ctx.workspaces.names_by_ids(&ids).await.unwrap_or_default();
     for row in rows.iter_mut().filter(|r| r.scope == "workspace") {
-        row.label = ctx.workspaces.get(&row.key).await.ok().map(|w| w.name);
+        row.label = names.get(&row.key).cloned();
     }
     UsageBudgetStatus {
         config: cfg,
@@ -534,5 +540,36 @@ mod budget_admission_tests {
             .reason
             .unwrap()
             .contains("Budget settings unavailable"));
+    }
+
+    #[tokio::test]
+    async fn perf_guard_fold_budget_status_batches_workspace_lookups() {
+        use crate::routes::browser::tests::{mem_pool, seed_workspace, test_ctx};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pool = mem_pool().await;
+        let mut cfg = UsageBudgetConfig::default();
+        for i in 0..10 {
+            let wid = format!("bws-{i}");
+            seed_workspace(&pool, &wid).await;
+            cfg.workspaces.push(WorkspaceBudget {
+                workspace_id: wid,
+                monthly_usd: 50.0,
+            });
+        }
+        let ctx = test_ctx(&pool, tmp.path().to_path_buf()).await;
+        let probe = pool.statement_probe();
+        probe.reset();
+        let status = fold_budget_status(&ctx, cfg, &[]).await;
+        let ws_queries = probe
+            .take()
+            .into_iter()
+            .filter(|sql| sql.contains("FROM workspaces"))
+            .count();
+        assert_eq!(
+            ws_queries, 1,
+            "10 workspace budget rows must resolve names in 1 SQL query"
+        );
+        assert_eq!(status.rows.len(), 10);
+        assert!(status.rows.iter().all(|r| r.label.is_some()));
     }
 }

@@ -681,7 +681,14 @@ async fn agent_room_briefs(ctx: &dyn AssistantCtx, agent: &PersonalAgent) -> Vec
 
 /// Flatten a user-chosen name onto one line for the instructions file.
 pub(crate) fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    for (i, w) in s.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    out
 }
 
 /// The "Your rooms" section of the agent's CLAUDE.md/AGENTS.md — which rooms

@@ -276,84 +276,85 @@
     return out.length === 0 ? '' : out.join('\n') + (file.trailing_newline ? '\n' : '');
   }
 
+  let destroyed = false;
+  $effect(() => () => { destroyed = true; });
   async function takeSide(side: 'ours' | 'theirs' | 'keep' | 'delete', allowMarkers = false): Promise<void> {
-    if (!file || saving) return;
-    const deleting = side === 'delete' || (side === 'ours' && !file.ours_present) || (side === 'theirs' && !file.theirs_present);
-    if (deleting && !await confirmer.ask(`Resolve ${path} by deleting it?`, { title: 'Resolve as deleted', confirmLabel: 'Delete', danger: true })) return;
+    if (!file || saving || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetRepo = repoId, targetPath = path, targetFile = file;
+    const deleting = side === 'delete' || (side === 'ours' && !targetFile.ours_present) || (side === 'theirs' && !targetFile.theirs_present);
+    if (deleting && !await confirmer.ask(`Resolve ${targetPath} by deleting it?`, { title: 'Resolve as deleted', confirmLabel: 'Delete', danger: true })) return;
+    if (saving || (typeof destroyed === 'boolean' && destroyed) || repoId !== targetRepo || path !== targetPath || !file) return;
     saving = true;
     let markersLeft = false;
     try {
-      const expected_fingerprint = (file as LoadedConflictFile).worktree_fingerprint;
-      await api.post(`/repos/${repoId}/conflict/resolve`, { path, side, expected_fingerprint, allow_markers: allowMarkers || undefined });
-      onresolved(path);
+      const expected_fingerprint = (targetFile as LoadedConflictFile).worktree_fingerprint;
+      await api.post(`/repos/${encodeURIComponent(targetRepo)}/conflict/resolve`, { path: targetPath, side, expected_fingerprint, allow_markers: allowMarkers || undefined });
+      if (!(typeof destroyed === 'boolean' && destroyed) && repoId === targetRepo && path === targetPath) onresolved(targetPath);
     } catch (e) {
       // G-262: the daemon refuses a stale file and leftover conflict markers.
+      if ((typeof destroyed === 'boolean' && destroyed) || repoId !== targetRepo || path !== targetPath) return;
       markersLeft = /conflict markers/.test(loadErrorText(e));
       if (/changed on disk/.test(loadErrorText(e))) staleOnDisk = true;
       if (!markersLeft) toastError('Couldn’t resolve the file', e);
     } finally { saving = false; }
-    if (markersLeft && await confirmer.ask(`${path} still holds conflict markers (<<<<<<< or >>>>>>> lines). Mark it resolved anyway?`, { title: 'Conflict markers left', confirmLabel: 'Mark resolved anyway' })) {
-      await takeSide(side, true);
+    if (markersLeft && await confirmer.ask(`${targetPath} still holds conflict markers (<<<<<<< or >>>>>>> lines). Mark it resolved anyway?`, { title: 'Conflict markers left', confirmLabel: 'Mark resolved anyway' })) {
+      if (!(typeof destroyed === 'boolean' && destroyed) && repoId === targetRepo && path === targetPath) await takeSide(side, true);
     }
   }
 
   /** G-254: put git's conflict markers back (`checkout -m`), over hand edits. */
   async function restoreMarkers(): Promise<void> {
-    if (!await confirmer.ask(`Your edits to ${path} are replaced by git’s conflict markers.`, { title: 'Restore conflict markers?', confirmLabel: 'Restore', danger: true })) return;
+    if (saving || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetRepo = repoId, targetPath = path;
+    if (!await confirmer.ask(`Your edits to ${targetPath} are replaced by git’s conflict markers.`, { title: 'Restore conflict markers?', confirmLabel: 'Restore', danger: true })) return;
+    if (saving || (typeof destroyed === 'boolean' && destroyed) || repoId !== targetRepo || path !== targetPath) return;
     try {
-      await api.post(`/repos/${repoId}/conflict/restore`, { path });
-      reloadKey++;
+      await api.post(`/repos/${encodeURIComponent(targetRepo)}/conflict/restore`, { path: targetPath });
+      if (!(typeof destroyed === 'boolean' && destroyed) && repoId === targetRepo && path === targetPath) reloadKey++;
     } catch (e) {
-      toastError('Couldn’t restore the conflict', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t restore the conflict', e);
     }
   }
 
   async function reloadFromDisk(skipConfirm = false): Promise<void> {
+    const targetRepo = repoId, targetPath = path;
     if (!skipConfirm && choices.some((c) => c !== null)) {
       const ok = await confirmer.ask('Reload from disk and discard your conflict choices for this file?', {
-        title: 'Discard conflict choices?',
-        confirmLabel: 'Reload from disk',
-        danger: true,
+        title: 'Discard conflict choices?', confirmLabel: 'Reload from disk', danger: true,
       });
-      if (!ok) return;
+      if (!ok || (typeof destroyed === 'boolean' && destroyed) || repoId !== targetRepo || path !== targetPath) return;
     }
     staleOnDisk = false;
     reloadKey++;
   }
 
   async function markResolved(): Promise<void> {
-    if (!file || !canMark || saving) return;
+    if (!file || !canMark || saving || (typeof destroyed === 'boolean' && destroyed)) return;
     if (mark === 'keep') return takeSide('keep');
+    const targetRepo = repoId, targetPath = path;
     saving = true;
     try {
       const content = composeContent();
       const fp = (file as LoadedConflictFile).worktree_fingerprint;
-      if (fp) {
-        await api.post(`/repos/${repoId}/conflict/resolve`, {
-          path,
-          content,
-          expected_fingerprint: fp,
-        });
-      } else {
-        await git.resolveConflict(repoId, path, content);
-      }
+      if (fp) await api.post(`/repos/${encodeURIComponent(targetRepo)}/conflict/resolve`, { path: targetPath, content, expected_fingerprint: fp });
+      else await git.resolveConflict(targetRepo, targetPath, content);
+      if ((typeof destroyed === 'boolean' && destroyed) || repoId !== targetRepo || path !== targetPath) return;
       staleOnDisk = false;
-      toasts.success('File resolved', path);
-      onresolved(path);
+      toasts.success('File resolved', targetPath);
+      onresolved(targetPath);
     } catch (e) {
+      if ((typeof destroyed === 'boolean' && destroyed) || repoId !== targetRepo || path !== targetPath) return;
       if ((e as { status?: number } | null)?.status === 409) {
         staleOnDisk = true;
         const reload = await confirmer.ask(
-          `${path} changed on disk (for example in the IDE) since this conflict view opened. Reload it to keep those edits instead of overwriting them?`,
+          `${targetPath} changed on disk (for example in the IDE) since this conflict view opened. Reload it to keep those edits instead of overwriting them?`,
           { title: 'File changed on disk', confirmLabel: 'Reload file', cancelLabel: 'Keep open', danger: false },
         );
-        if (reload) reloadFromDisk(true);
+        if (reload && !(typeof destroyed === 'boolean' && destroyed) && repoId === targetRepo && path === targetPath) void reloadFromDisk(true);
       } else {
         toastError('Couldn’t resolve the file', e);
       }
-    } finally {
-      saving = false;
-    }
+    } finally { saving = false; }
   }
 </script>
 

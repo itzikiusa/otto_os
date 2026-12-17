@@ -7,7 +7,7 @@
 //! "was stopped" reply is dropped (the notice still says it), and replies
 //! already queued for the thread are removed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -42,23 +42,32 @@ fn mark_stopped(ids: &[Id]) {
 /// `id`, then every open thread opened below it, in order — below a closed
 /// one too (it may still have open ones under it).
 pub(super) fn family_ids(id: &Id, rows: &[RuntimeSession]) -> Vec<Id> {
+    let mut children: HashMap<Id, Vec<&Id>> = HashMap::with_capacity(rows.len());
+    let mut closed: HashSet<&Id> = HashSet::new();
+    for r in rows {
+        if r.status == RuntimeSessionStatus::Closed {
+            closed.insert(&r.id);
+        }
+        if let Some(o) = r.child_of() {
+            children.entry(o.id).or_default().push(&r.id);
+        }
+    }
     let mut ids = vec![id.clone()];
+    let mut seen: HashSet<&Id> = HashSet::with_capacity(rows.len() + 1);
+    seen.insert(id);
     let mut i = 0;
     while i < ids.len() {
-        let parent = ids[i].clone();
-        for r in rows {
-            if r.child_of().is_some_and(|o| o.id == parent) && !ids.contains(&r.id) {
-                ids.push(r.id.clone());
+        if let Some(kids) = children.get(&ids[i]) {
+            for &kid in kids {
+                if seen.insert(kid) {
+                    ids.push(kid.clone());
+                }
             }
         }
         i += 1;
     }
-    let closed = |s: &Id| {
-        rows.iter()
-            .any(|r| &r.id == s && r.status == RuntimeSessionStatus::Closed)
-    };
     let mut first = true;
-    ids.retain(|s| std::mem::take(&mut first) || !closed(s));
+    ids.retain(|s| std::mem::take(&mut first) || !closed.contains(s));
     ids
 }
 

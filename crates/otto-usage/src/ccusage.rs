@@ -100,7 +100,13 @@ pub async fn run(npx: &Path, args: &[String]) -> Result<Value, String> {
 fn num(v: &Value, keys: &[&str]) -> u64 {
     keys.iter()
         .find_map(|k| v.get(*k))
-        .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.max(0.0) as u64)))
+        .and_then(|x| {
+            x.as_u64().or_else(|| {
+                x.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0 && *f < u64::MAX as f64)
+                    .map(|f| f as u64)
+            })
+        })
         .unwrap_or(0)
 }
 
@@ -108,6 +114,7 @@ fn cost(v: &Value) -> f64 {
     ["cost", "totalCost", "costUSD"]
         .iter()
         .find_map(|k| v.get(*k).and_then(Value::as_f64))
+        .filter(|c| c.is_finite() && *c >= 0.0)
         .unwrap_or(0.0)
 }
 
@@ -339,5 +346,23 @@ mod tests {
         assert_eq!(d.daily[0].ours.output_tokens, 600_000);
         assert_eq!(d.totals_theirs.input_tokens, 4628 + 9_753_786 + 10);
         assert_eq!(d.rows[0].model, "claude-opus-5-5", "biggest first");
+    }
+
+    #[test]
+    fn num_and_cost_reject_out_of_range_and_negative_floats() {
+        assert_eq!(
+            num(&serde_json::json!({"inputTokens": 42.0}), &["inputTokens"]),
+            42
+        );
+        assert_eq!(
+            num(&serde_json::json!({"inputTokens": 1e30}), &["inputTokens"]),
+            0
+        );
+        assert_eq!(
+            num(&serde_json::json!({"inputTokens": -5.0}), &["inputTokens"]),
+            0
+        );
+        assert_eq!(cost(&serde_json::json!({"cost": -1.0})), 0.0);
+        assert_eq!(cost(&serde_json::json!({"cost": 3.5})), 3.5);
     }
 }

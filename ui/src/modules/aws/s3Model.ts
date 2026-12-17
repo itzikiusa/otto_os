@@ -123,16 +123,21 @@ export async function downloadS3BlobCapped(
   const reader = resp.body.getReader();
   const chunks: BlobPart[] = [];
   let received = 0;
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    received += value.byteLength;
-    if (received > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error(`Object exceeded the ${Math.round(maxBytes / 1_048_576)} MB in-browser download cap.`);
+  let finished = false;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) { finished = true; break; }
+      received += value.byteLength;
+      if (received > maxBytes) {
+        throw new Error(`Object exceeded the ${Math.round(maxBytes / 1_048_576)} MB in-browser download cap.`);
+      }
+      chunks.push(value);
+      onProgress?.(received, total);
     }
-    chunks.push(value);
-    onProgress?.(received, total);
+  } finally {
+    if (!finished) await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
   return { blob: new Blob(chunks, { type: contentType }), filename, contentType };
 }

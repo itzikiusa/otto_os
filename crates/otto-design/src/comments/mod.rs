@@ -601,7 +601,13 @@ impl Store {
 
 /// A pin in words for an agent: "pinned at 42% across, 18% down (frame f2)".
 pub fn pin_words(p: &CommentPin) -> String {
-    let pct = |v: f64| (v * 100.0).round() as i64;
+    let pct = |v: f64| {
+        if v.is_finite() {
+            (v.clamp(-1000.0, 1000.0) * 100.0).round() as i64
+        } else {
+            0
+        }
+    };
     let frame = p
         .frame
         .as_deref()

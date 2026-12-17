@@ -403,7 +403,7 @@
     onstatus(guess);
     void settleFocus(origin, before, `${stage ? 'Staged' : 'Unstaged'} ${pathsLabel(paths)}`);
     try {
-      const fresh = await api.post<RepoStatusResp>(`/repos/${id}/${stage ? 'stage' : 'unstage'}`, { paths });
+      const fresh = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(id)}/${stage ? 'stage' : 'unstage'}`, { paths });
       if (active() && !overlappingStage) onstatus(fresh);
     } catch (e) {
       if (!active()) return;
@@ -449,7 +449,7 @@
     if (!ok || !active()) return;
     try {
       const req: DiscardReq = keepStaged ? { paths, keep_staged: true } : { paths };
-      const s = await api.post<RepoStatusResp>(`/repos/${id}/discard`, req);
+      const s = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(id)}/discard`, req);
       publish(s);
       // An unstaged discard can leave a staged change on the same path.
       const stillChanged = new Set(s.changes.filter((c) => !keepStaged || c.unstaged).map((c) => c.path));
@@ -463,7 +463,7 @@
       } else {
         const action = s.backup_stash ? {
           label: 'Undo',
-          run: () => api.post<RepoStatusResp>(`/repos/${id}/stash`, { op: 'apply', sha: s.backup_stash })
+          run: () => api.post<RepoStatusResp>(`/repos/${encodeURIComponent(id)}/stash`, { op: 'apply', sha: s.backup_stash })
             .then(publish, (e) => void toastError('Couldn’t undo the discard', e)),
         } : undefined;
         toasts.push('info', `Discarded ${plural(paths.length, paths.some(p => p.endsWith('/')) ? 'path' : 'file')}`, undefined, 8000, { action });
@@ -575,7 +575,7 @@
     signCfgError = false;
     signCfgLoading = true;
     return api
-      .get<CommitConfig>(`/repos/${id}/commit-config`)
+      .get<CommitConfig>(`/repos/${encodeURIComponent(id)}/commit-config`)
       .then((c) => {
         if (seq !== signCfgSeq) return;
         signCfg = c;
@@ -599,7 +599,7 @@
     if (!amend) return;
     const id = repoId;
     amendSubject = '';
-    void api.get<CommitInfo[]>(`/repos/${id}/log?limit=1&skip=0`).then((commits) => {
+    void api.get<CommitInfo[]>(`/repos/${encodeURIComponent(id)}/log?limit=1&skip=0`).then((commits) => {
       if (amend && id === repoId) amendSubject = commits[0]?.subject ?? '';
     }).catch(() => {});
   });
@@ -612,7 +612,7 @@
     void status.ahead;
     headRemotes = null;
     let live = true;
-    void api.get<HeadRemotesResp>(`/repos/${id}/head/remotes`).then((r) => {
+    void api.get<HeadRemotesResp>(`/repos/${encodeURIComponent(id)}/head/remotes`).then((r) => {
       if (live && id === repoId) headRemotes = r.remotes;
     }).catch(() => {});
     return () => { live = false; };

@@ -457,6 +457,7 @@ impl Extractor for DittoExtractor {
             .arg("-k")
             .arg(archive)
             .arg(dest)
+            .stdin(std::process::Stdio::null())
             .output()
             .map_err(|e| format!("run ditto: {e}"))?;
         if !out.status.success() {

@@ -52,8 +52,8 @@
 
   let remoteView = $state<ReturnType<typeof RemoteLiveView> | null>(null);
   let capturing = $state(false);
-  let consoleEntries = $state<BrowserConsoleEntry[]>([]);
-  let networkEntries = $state<BrowserNetworkEntry[]>([]);
+  let consoleEntries = $state.raw<BrowserConsoleEntry[]>([]);
+  let networkEntries = $state.raw<BrowserNetworkEntry[]>([]);
   let inspected = $state<BrowserInspectedElement | null>(null);
   let inspectPicking = $state(false);
   let inspectorTab = $state<InspectorTab>('console');

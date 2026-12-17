@@ -556,7 +556,7 @@
   let localCount = $state(0);
 
   /** Server-side ring-buffer matches for the current query. */
-  let serverMatches = $state<TermSearchMatch[]>([]);
+  let serverMatches = $state.raw<TermSearchMatch[]>([]);
   /** Index of the currently highlighted server match (−1 = none). */
   let serverMatchIdx = $state(-1);
   let serverSearchPending = $state(false);

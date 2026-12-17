@@ -847,7 +847,7 @@ pub fn parse_dotnet_deps(content: &str) -> Vec<IdeDepItem> {
                 let mut end_ln = ln;
                 if version.is_empty()
                     && !self_closing
-                    && !line.to_ascii_lowercase().contains("</package")
+                    && !crate::scratches::contains_ascii_ci_lower(line, b"</package")
                 {
                     let mut j = i + 1;
                     while j < lines.len() && j <= i + 10 {
@@ -858,7 +858,7 @@ pub fn parse_dotnet_deps(content: &str) -> Vec<IdeDepItem> {
                             ver_col = (vm.start() + 1) as u32;
                             ver_end_col = (vm.end() + 1) as u32;
                         }
-                        if lines[j].to_ascii_lowercase().contains("</package") {
+                        if crate::scratches::contains_ascii_ci_lower(lines[j], b"</package") {
                             end_ln = (j + 1) as u32;
                             break;
                         }

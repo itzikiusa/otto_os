@@ -49,7 +49,9 @@ function groupByFile(host: IdeBufferHost, edits: IdeTextEdit[]): Map<string, Ide
   const byFile = new Map<string, IdeTextEdit[]>();
   for (const e of edits) {
     const p = host.resolvePath(e.path);
-    byFile.set(p, [...(byFile.get(p) ?? []), { ...e, path: p }]);
+    let bucket = byFile.get(p);
+    if (!bucket) { bucket = []; byFile.set(p, bucket); }
+    bucket.push({ ...e, path: p });
   }
   return byFile;
 }
@@ -158,8 +160,9 @@ export async function runApplyQuickFixEdits(
   const owner = host.target;
   let sources: EditSource[];
   try {
+    const tabByPath = new Map(host.tabs.map((t) => [t.path, t] as const));
     sources = await Promise.all([...byFile.keys()].map(async (path) => {
-      const tab = host.tabs.find((t) => t.path === path);
+      const tab = tabByPath.get(path);
       if (tab?.loading) await host.openFile(path, { background: true });
       const disk = tab ? null : await readDiskFile(host, path);
       if (owner !== host.target || (tab && (!host.tabs.includes(tab) || !editable(tab))) ||

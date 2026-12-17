@@ -1,4 +1,5 @@
 <script lang="ts">
+  const ALLOWED_IDS_COLLATOR = new Intl.Collator();
   // Settings → Channels: the allowed-users list as a LIST (one row per id,
   // with the Slack member's name when the directory knows it) instead of a
   // comma-separated text box. The comma string stays the value — it is what
@@ -48,7 +49,7 @@
     const taken = new Set(ids);
     const items: MenuItem[] = people
       .filter((p) => !taken.has(p.id))
-      .sort((a, b) => a.name.localeCompare(b.name))
+      .sort((a, b) => ALLOWED_IDS_COLLATOR.compare(a.name, b.name))
       .map((p) => ({
         label: p.name,
         hint: p.is_bot ? `@${p.handle} · bot` : `@${p.handle}`,

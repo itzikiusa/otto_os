@@ -413,44 +413,110 @@ pub fn render_value(
         }
         VarType::String => Ok(match engine {
             Engine::Mysql | Engine::Clickhouse => {
-                let inner = if escape {
-                    value.replace('\\', "\\\\").replace('\'', "''")
+                if escape {
+                    quote_escaped_single_pass(value, b'\'', b'\'', b'\'', true)
                 } else {
-                    value.to_string()
-                };
-                format!("'{inner}'")
+                    let mut out = String::with_capacity(value.len() + 2);
+                    out.push('\'');
+                    out.push_str(value);
+                    out.push('\'');
+                    out
+                }
             }
             Engine::Postgres => {
-                let inner = if escape {
-                    value.replace('\'', "''")
+                if escape {
+                    quote_escaped_single_pass(value, b'\'', b'\'', b'\'', false)
                 } else {
-                    value.to_string()
-                };
-                format!("'{inner}'")
+                    let mut out = String::with_capacity(value.len() + 2);
+                    out.push('\'');
+                    out.push_str(value);
+                    out.push('\'');
+                    out
+                }
             }
             Engine::Mongodb => {
                 if escape {
                     serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
                 } else {
-                    format!("\"{value}\"")
+                    let mut out = String::with_capacity(value.len() + 2);
+                    out.push('"');
+                    out.push_str(value);
+                    out.push('"');
+                    out
                 }
             }
             Engine::Redis => {
-                let inner = if escape {
-                    value.replace('\\', "\\\\").replace('"', "\\\"")
+                if escape {
+                    quote_escaped_single_pass(value, b'"', b'\\', b'"', true)
                 } else {
-                    value.to_string()
-                };
-                format!("\"{inner}\"")
+                    let mut out = String::with_capacity(value.len() + 2);
+                    out.push('"');
+                    out.push_str(value);
+                    out.push('"');
+                    out
+                }
             }
         }),
     }
 }
 
+/// Single-pass UTF-8-safe quoted literal escaper (eliminates chained `.replace()`
+/// passes and intermediate `format!()` allocations).
+pub(crate) fn quote_escaped_single_pass(
+    value: &str,
+    quote: u8,
+    esc_prefix: u8,
+    esc_target: u8,
+    escape_backslash: bool,
+) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 2);
+    out.push(quote as char);
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escape_backslash && b == b'\\' {
+            out.push_str(&value[start..i]);
+            out.push_str("\\\\");
+            start = i + 1;
+        } else if b == esc_target {
+            out.push_str(&value[start..i]);
+            out.push(esc_prefix as char);
+            out.push(esc_target as char);
+            start = i + 1;
+        }
+    }
+    out.push_str(&value[start..]);
+    out.push(quote as char);
+    out
+}
+
 /// First `max` chars of `s` (for error messages), with an ellipsis when cut.
+/// Streams whitespace-collapsed tokens and stops after `max` chars (`O(max)`
+/// instead of collapsing an entire multi-MB script).
 pub(crate) fn clip(s: &str, max: usize) -> String {
-    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    otto_core::text::clip_chars(&flat, max)
+    let mut out = String::with_capacity(max.min(256) + 4);
+    let mut chars = 0usize;
+    let mut first_word = true;
+    for word in s.split_whitespace() {
+        if !first_word {
+            if chars == max {
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            chars += 1;
+        }
+        first_word = false;
+        for ch in word.chars() {
+            if chars == max {
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            chars += 1;
+        }
+    }
+    out
 }
 
 /// A valid placeholder name (`[A-Za-z_][A-Za-z0-9_]*`).
@@ -632,5 +698,30 @@ mod tests {
             ),
             "SELECT data #>> '{a}' FROM t WHERE id = 7; DO $$ :inner $$"
         );
+    }
+
+    #[test]
+    fn perf_guard_quote_escaped_single_pass_parity() {
+        let sample = r#"O'Reilly \ "quoted" \ café"#;
+        assert_eq!(
+            render_value("p", sample, VarType::String, true, Engine::Mysql).unwrap(),
+            format!("'{}'", sample.replace('\\', "\\\\").replace('\'', "''"))
+        );
+        assert_eq!(
+            render_value("p", sample, VarType::String, true, Engine::Postgres).unwrap(),
+            format!("'{}'", sample.replace('\'', "''"))
+        );
+        assert_eq!(
+            render_value("p", sample, VarType::String, true, Engine::Redis).unwrap(),
+            format!("\"{}\"", sample.replace('\\', "\\\\").replace('"', "\\\""))
+        );
+    }
+
+    #[test]
+    fn perf_guard_multirun_clip_exact_clip_chars_parity() {
+        assert_eq!(clip("  ab  cd  ef  ", 4), "ab c…");
+        assert_eq!(clip("abcd", 4), "abcd");
+        assert_eq!(clip("abc", 0), "…");
+        assert_eq!(clip("   \t\n ", 0), "");
     }
 }

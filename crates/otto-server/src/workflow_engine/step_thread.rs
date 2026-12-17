@@ -367,7 +367,7 @@ async fn retention_hours(ctx: &ServerCtx) -> (i64, i64) {
             .ok()
             .flatten()
             .and_then(|v| v.as_i64())
-            .map_or(default, |h| h.max(0))
+            .map_or(default, |h| h.clamp(0, 87_600))
     };
     (
         hours("workflow_thread_retention_success_hours", 24).await,

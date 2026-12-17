@@ -217,13 +217,19 @@ fn write_ipc_file_0600(ipc_dir: &Path, dst: &Path, bytes: &[u8]) -> std::io::Res
 
 #[cfg(unix)]
 async fn make_fifo(path: &Path) -> Result<()> {
-    let status = Command::new("mkfifo")
-        .arg("-m")
-        .arg("600")
-        .arg(path)
-        .status()
-        .await
-        .map_err(|e| Error::Internal(format!("mkfifo failed: {e}")))?;
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        Command::new("mkfifo")
+            .arg("-m")
+            .arg("600")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .map_err(|_| Error::Internal(format!("mkfifo timed out for {}", path.display())))?
+    .map_err(|e| Error::Internal(format!("mkfifo failed: {e}")))?;
     if !status.success() {
         return Err(Error::Internal(format!(
             "mkfifo exited with {status} for {}",

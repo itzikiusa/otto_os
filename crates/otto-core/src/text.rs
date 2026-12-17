@@ -195,43 +195,64 @@ pub fn extract_json_where(
 /// characters — including `\n`, `\r`, `\t` and other C0 controls — pass
 /// through untouched.
 pub fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\x1b' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('[') => {
-                for f in chars.by_ref() {
-                    if ('\x40'..='\x7e').contains(&f) {
+    let bytes = s.as_bytes();
+    if !bytes.contains(&0x1b) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut copy_from = 0usize;
+    let mut i = 0usize;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) {
+        let esc = i + rel;
+        out.push_str(&s[copy_from..esc]);
+        i = esc + 1;
+        match bytes.get(i) {
+            Some(b'[') => {
+                i += 1;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    i += 1;
+                    // CSI final bytes are ASCII 0x40..=0x7E, which never collide
+                    // with UTF-8 multi-byte sequences (>= 0x80).
+                    if (0x40..=0x7e).contains(&b) {
                         break;
                     }
                 }
             }
-            Some(']') => {
-                while let Some(f) = chars.next() {
-                    if f == '\x07' {
+            Some(b']') => {
+                i += 1;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    i += 1;
+                    if b == 0x07 {
                         break;
                     }
-                    if f == '\x1b' {
-                        if chars.peek() == Some(&'\\') {
-                            chars.next();
+                    if b == 0x1b {
+                        if bytes.get(i) == Some(&b'\\') {
+                            i += 1;
                         }
                         break;
                     }
                 }
             }
-            // Lone/other escape: the ESC and its one follower are dropped.
-            _ => {}
+            // Lone/other escape: drop the ESC and its one UTF-8 follower char.
+            Some(_) => {
+                let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            None => {}
         }
+        copy_from = i;
     }
+    out.push_str(&s[copy_from..]);
     out
 }
 
 /// [`strip_ansi`] over raw PTY bytes (invalid UTF-8 → U+FFFD).
 pub fn strip_ansi_bytes(raw: &[u8]) -> String {
+    if !raw.contains(&0x1b) {
+        return String::from_utf8_lossy(raw).into_owned();
+    }
     strip_ansi(&String::from_utf8_lossy(raw))
 }
 
@@ -245,9 +266,37 @@ pub fn content_sha256(content: &str) -> String {
 /// trimmed (the Skills Lab drift check's `normalizeBody`). Two copies that
 /// differ only in those read as the same skill.
 pub fn skill_body_hash(body: &str) -> String {
-    let unix = body.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = unix.split('\n').map(str::trim_end).collect();
-    content_sha256(lines.join("\n").trim())
+    use sha2::{Digest, Sha256};
+    let trimmed = body.trim();
+    let mut h = Sha256::new();
+    let bytes = trimmed.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut first_line = true;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' || bytes[i] == b'\n' {
+            if !first_line {
+                h.update(b"\n");
+            }
+            first_line = false;
+            h.update(trimmed[start..i].trim_end().as_bytes());
+            if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if !trimmed.is_empty() {
+        if !first_line {
+            h.update(b"\n");
+        }
+        h.update(trimmed[start..].trim_end().as_bytes());
+    }
+    hex::encode(h.finalize())
 }
 
 /// SHA-256 (lowercase hex) of raw bytes.
@@ -263,48 +312,40 @@ pub fn bytes_sha256(bytes: &[u8]) -> String {
 /// `[A-Z][A-Z0-9]{1,9}-[0-9]{1,7}` token in `text` with a non-alphanumeric
 /// character (or a string edge) on both sides.
 pub fn issue_key(text: &str) -> Option<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
-    let is_alnum = |c: char| c.is_ascii_alphanumeric();
+    let bytes = text.as_bytes();
+    let n = bytes.len();
     for i in 0..n {
-        if !chars[i].is_ascii_uppercase() {
+        if !bytes[i].is_ascii_uppercase() {
             continue;
         }
-        let boundary_before = i == 0 || !is_alnum(chars[i - 1]);
-        if !boundary_before {
+        // UTF-8 continuation/leading bytes have high bit set, so `is_ascii_alphanumeric()`
+        // is false for any non-ASCII char — exact parity with `char::is_ascii_alphanumeric`.
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
             continue;
         }
-        // Consume [A-Z0-9]{1,9} after the leading letter — bounded, and the
-        // char class itself stops the run at the first char that doesn't fit
-        // (e.g. the '-', a lowercase letter, or punctuation), so no
-        // backtracking is needed: whatever `j` lands on after this loop is
-        // where a dash would have to be for this candidate to match.
         let mut j = i + 1;
         let max_j = (i + 1 + 9).min(n);
-        while j < max_j && (chars[j].is_ascii_uppercase() || chars[j].is_ascii_digit()) {
+        while j < max_j && (bytes[j].is_ascii_uppercase() || bytes[j].is_ascii_digit()) {
             j += 1;
         }
         if j <= i + 1 {
-            // Needs at least 1 char after the leading letter (min total 2).
             continue;
         }
-        if j >= n || chars[j] != '-' {
+        if j >= n || bytes[j] != b'-' {
             continue;
         }
         let mut d = j + 1;
         let max_d = (j + 1 + 7).min(n);
-        while d < max_d && chars[d].is_ascii_digit() {
+        while d < max_d && bytes[d].is_ascii_digit() {
             d += 1;
         }
-        let digit_len = d - (j + 1);
-        if digit_len == 0 {
+        if d == j + 1 {
             continue;
         }
-        let boundary_after = d == n || !is_alnum(chars[d]);
-        if !boundary_after {
+        if d < n && bytes[d].is_ascii_alphanumeric() {
             continue;
         }
-        return Some(chars[i..d].iter().collect());
+        return Some(text[i..d].to_string());
     }
     None
 }
@@ -447,5 +488,29 @@ mod tests {
         assert_eq!(strip_ansi("l1\r\nl2\tx"), "l1\r\nl2\tx");
         assert_eq!(strip_ansi("trailing\x1b"), "trailing");
         assert_eq!(strip_ansi_bytes(b"ok\xff\x1b[1m!"), "ok\u{fffd}!");
+        assert_eq!(strip_ansi("a\x1béb"), "ab");
+    }
+
+    #[test]
+    fn perf_guard_strip_ansi_fast_path_and_slice_copy() {
+        let plain = "INFO 2026-12-17 request completed in 12ms status=200\n".repeat(200);
+        assert_eq!(strip_ansi(&plain), plain);
+        assert_eq!(strip_ansi_bytes(plain.as_bytes()), plain);
+
+        let colored = "\x1b[32mPASS\x1b[0m \x1b]0;build\x07unit::test_case 14ms\n".repeat(500);
+        let stripped = strip_ansi(&colored);
+        assert_eq!(stripped, "PASS unit::test_case 14ms\n".repeat(500));
+    }
+
+    #[test]
+    fn perf_guard_streaming_skill_body_hash_and_byte_issue_key() {
+        let crlf = "  \r\n  # Skill  \r\nbody line 1  \rbody line 2\t\r\n  \r\n";
+        let lf = "# Skill\nbody line 1\nbody line 2";
+        assert_eq!(skill_body_hash(crlf), skill_body_hash(lf));
+        assert_eq!(skill_body_hash("   \r\n\t "), skill_body_hash(""));
+        assert_eq!(issue_key("café PROJ-1234 fix"), Some("PROJ-1234".into()));
+        assert_eq!(issue_key("fooPROJ-1234 bar"), None);
+        assert_eq!(issue_key("PROJ-1234x"), None);
+        assert_eq!(issue_key("🎉AB-99!"), Some("AB-99".into()));
     }
 }

@@ -30,12 +30,16 @@ export function fmtTokens(n: number | null | undefined): string {
   return n == null ? '' : formatCount(n);
 }
 
+const CONV_CLOCK_FMT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+const CONV_DAY_SAME_YEAR_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+const CONV_DAY_OTHER_YEAR_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+
 /** Clock time for a turn timestamp ("14:07"), or '' when unknown. */
 export function fmtClock(ts: string | null): string {
   if (!ts) return '';
   const d = new Date(ts);
   if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  return CONV_CLOCK_FMT.format(d);
 }
 
 /** Icon name (lib/components/Icon) + label per tool kind. */
@@ -756,7 +760,7 @@ export function fmtDay(ts: string | null, now: Date = new Date()): string {
   y.setDate(now.getDate() - 1);
   if (k === dayKey(y.toISOString())) return 'Yesterday';
   const sameYear = d.getFullYear() === now.getFullYear();
-  return d.toLocaleDateString(undefined, sameYear ? { weekday: 'short', month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' });
+  return (sameYear ? CONV_DAY_SAME_YEAR_FMT : CONV_DAY_OTHER_YEAR_FMT).format(d);
 }
 
 /** Token line pieces for a response's usage (only the kinds it has). */

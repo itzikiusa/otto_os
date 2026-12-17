@@ -97,10 +97,12 @@ class SftpStore {
 
   /** The remembered local download dir (defaults to ~/Downloads). */
   get localDir(): string {
-    return localStorage.getItem(LOCAL_DIR_KEY) ?? defaultLocalDir();
+    try { return localStorage.getItem(LOCAL_DIR_KEY) ?? defaultLocalDir(); }
+    catch { return defaultLocalDir(); }
   }
   set localDir(dir: string) {
-    if (dir) localStorage.setItem(LOCAL_DIR_KEY, dir);
+    if (!dir) return;
+    try { localStorage.setItem(LOCAL_DIR_KEY, dir); } catch { /* private mode / quota */ }
   }
 
   /** List a remote path (empty/undefined → the server resolves pwd).
@@ -118,7 +120,7 @@ class SftpStore {
     s.error = '';
     try {
       const q = path ? `?path=${encodeURIComponent(path)}` : '';
-      const resp = await api.get<SftpListResp>(`/connections/${connId}/sftp/list${q}`, ac.signal);
+      const resp = await api.get<SftpListResp>(`/connections/${encodeURIComponent(connId)}/sftp/list${q}`, ac.signal);
       if (this.listInFlight.get(connId)?.seq !== seq || ac.signal.aborted) return;
       s.cwd = resp.path;
       s.entries = resp.entries;
@@ -181,7 +183,7 @@ class SftpStore {
     if (inflight) return inflight;
     const pollStartGen = ++this.transferPollSeq;
     const p = (async () => {
-      const list = await api.get<SftpTransfer[]>(`/connections/${connId}/sftp/transfers`);
+      const list = await api.get<SftpTransfer[]>(`/connections/${encodeURIComponent(connId)}/sftp/transfers`);
       this.ensure(connId).transfers = list;
       this.settleWaiters(connId, list, pollStartGen);
     })().finally(() => {
@@ -192,7 +194,7 @@ class SftpStore {
   }
 
   async cancelTransfer(connId: string, id: string): Promise<void> {
-    await api.post(`/connections/${connId}/sftp/transfers/${id}/cancel`, {});
+    await api.post(`/connections/${encodeURIComponent(connId)}/sftp/transfers/${encodeURIComponent(id)}/cancel`, {});
     await this.loadTransfers(connId);
   }
 
@@ -326,7 +328,7 @@ class SftpStore {
   }
 
   private async transfer(connId: string, body: SftpTransferReq): Promise<SftpTransfer> {
-    const started = await api.post<SftpTransfer>(`/connections/${connId}/sftp/transfers`, body);
+    const started = await api.post<SftpTransfer>(`/connections/${encodeURIComponent(connId)}/sftp/transfers`, body);
     const state = this.ensure(connId);
     state.transfers = [...state.transfers, started];
     if (started.status === 'completed') return started;
@@ -346,25 +348,25 @@ class SftpStore {
 
   /** Create a directory under the current cwd. */
   async mkdir(connId: string, name: string): Promise<void> {
-    await api.post(`/connections/${connId}/sftp/mkdir`, { path: this.childPath(connId, name) });
+    await api.post(`/connections/${encodeURIComponent(connId)}/sftp/mkdir`, { path: this.childPath(connId, name) });
   }
 
   /** Remove a remote entry (rmdir for dirs, rm for files). */
   async remove(connId: string, path: string, isDir: boolean): Promise<void> {
-    await api.post(`/connections/${connId}/sftp/remove`, { path, dir: isDir });
+    await api.post(`/connections/${encodeURIComponent(connId)}/sftp/remove`, { path, dir: isDir });
   }
 
   /** Rename/move a remote entry within the current dir (new basename). */
   async rename(connId: string, fromPath: string, toName: string): Promise<void> {
     const dir = parentPath(fromPath) || this.state(connId).cwd;
     const to = dir.endsWith('/') ? `${dir}${toName}` : `${dir}/${toName}`;
-    await api.post(`/connections/${connId}/sftp/rename`, { from: fromPath, to });
+    await api.post(`/connections/${encodeURIComponent(connId)}/sftp/rename`, { from: fromPath, to });
   }
 
   /** Read a small remote file as text for the in-app viewer. */
   async readText(connId: string, path: string): Promise<SftpReadResp> {
     return api.get<SftpReadResp>(
-      `/connections/${connId}/sftp/read?path=${encodeURIComponent(path)}`,
+      `/connections/${encodeURIComponent(connId)}/sftp/read?path=${encodeURIComponent(path)}`,
     );
   }
 

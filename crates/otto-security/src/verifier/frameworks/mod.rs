@@ -21,9 +21,108 @@ pub(crate) mod java;
 pub(crate) mod js_ts;
 pub(crate) mod python;
 pub(crate) mod rust;
+pub(crate) mod svelte;
 pub(crate) mod zig;
 
+use serde::Serialize;
+
 use super::eval::AbstractValue;
+use super::VERIFIER_VERSION;
+
+/// Programmatic coverage summary for a single verifier framework catalog.
+#[derive(Debug, Clone, Serialize)]
+pub struct LanguageCatalogSummary {
+    pub language: &'static str,
+    pub module: &'static str,
+    pub count: usize,
+    pub frameworks: &'static [&'static str],
+}
+
+/// Programmatic, zero-hardcoding coverage summary across all Stage-2 verifier framework catalogs.
+#[derive(Debug, Clone, Serialize)]
+pub struct FrameworkCatalogSummary {
+    pub verifier_version: &'static str,
+    pub total_frameworks: usize,
+    pub c_frameworks: usize,
+    pub cpp_frameworks: usize,
+    pub languages: Vec<LanguageCatalogSummary>,
+}
+
+/// Returns the exact programmatic framework catalog counts across all 9 IDE languages
+/// (including separate `C` and `C++` counts derived directly from each module's active
+/// `CATALOG_FRAMEWORKS` list).
+pub fn framework_catalog_summary() -> FrameworkCatalogSummary {
+    let languages = vec![
+        LanguageCatalogSummary {
+            language: "Java",
+            module: "frameworks/java",
+            count: java::CATALOG_FRAMEWORKS.len(),
+            frameworks: java::CATALOG_FRAMEWORKS,
+        },
+        LanguageCatalogSummary {
+            language: "Python",
+            module: "frameworks/python",
+            count: python::CATALOG_FRAMEWORKS.len(),
+            frameworks: python::CATALOG_FRAMEWORKS,
+        },
+        LanguageCatalogSummary {
+            language: "JS/TS",
+            module: "frameworks/js_ts",
+            count: js_ts::CATALOG_FRAMEWORKS.len(),
+            frameworks: js_ts::CATALOG_FRAMEWORKS,
+        },
+        LanguageCatalogSummary {
+            language: "Svelte",
+            module: "frameworks/svelte",
+            count: svelte::CATALOG_FRAMEWORKS.len(),
+            frameworks: svelte::CATALOG_FRAMEWORKS,
+        },
+        LanguageCatalogSummary {
+            language: "Go",
+            module: "frameworks/go",
+            count: go::CATALOG_FRAMEWORKS.len(),
+            frameworks: go::CATALOG_FRAMEWORKS,
+        },
+        LanguageCatalogSummary {
+            language: "Rust",
+            module: "frameworks/rust",
+            count: rust::CATALOG_FRAMEWORKS.len(),
+            frameworks: rust::CATALOG_FRAMEWORKS,
+        },
+        LanguageCatalogSummary {
+            language: "C#",
+            module: "frameworks/csharp",
+            count: csharp::CATALOG_FRAMEWORKS.len(),
+            frameworks: csharp::CATALOG_FRAMEWORKS,
+        },
+        LanguageCatalogSummary {
+            language: "C",
+            module: "frameworks/c_cpp",
+            count: c_cpp::CATALOG_C_FRAMEWORKS.len(),
+            frameworks: c_cpp::CATALOG_C_FRAMEWORKS,
+        },
+        LanguageCatalogSummary {
+            language: "C++",
+            module: "frameworks/c_cpp",
+            count: c_cpp::CATALOG_CPP_FRAMEWORKS.len(),
+            frameworks: c_cpp::CATALOG_CPP_FRAMEWORKS,
+        },
+        LanguageCatalogSummary {
+            language: "Zig",
+            module: "frameworks/zig",
+            count: zig::CATALOG_FRAMEWORKS.len(),
+            frameworks: zig::CATALOG_FRAMEWORKS,
+        },
+    ];
+    let total_frameworks = languages.iter().map(|l| l.count).sum();
+    FrameworkCatalogSummary {
+        verifier_version: VERIFIER_VERSION,
+        total_frameworks,
+        c_frameworks: c_cpp::CATALOG_C_FRAMEWORKS.len(),
+        cpp_frameworks: c_cpp::CATALOG_CPP_FRAMEWORKS.len(),
+        languages,
+    }
+}
 
 /// Describes which evaluated arguments of a framework sink call must be checked for taint
 /// (and recorded for exact-line Stage-2 refutation).

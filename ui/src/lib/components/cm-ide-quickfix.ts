@@ -48,10 +48,15 @@ const GO_STD_IMPORTS: Record<string, string> = {
   filepath: 'path/filepath', atomic: 'sync/atomic', hex: 'encoding/hex', base64: 'encoding/base64',
 };
 
+const QF_COLLATOR = new Intl.Collator();
 const PY_STD_IMPORTS = new Set([
   'os', 'sys', 'json', 're', 'time', 'math', 'pathlib', 'typing', 'asyncio',
   'logging', 'datetime', 'collections', 'itertools', 'functools', 'subprocess', 'uuid',
 ]);
+
+const PY_IMPORT_RES = new Map<string, RegExp>(
+  [...PY_STD_IMPORTS].map((mod) => [mod, new RegExp(`^\\s*(?:import\\s+${mod}\\b|from\\s+${mod}\\b)`, 'm')]),
+);
 
 /** Apply concrete 1-based line/column edits in a single CodeMirror transaction (`⌘Z` reverts in 1 step!). */
 export function applyConcreteEditsToView(view: EditorView, edits: IdeConcreteTextEdit[], currentPath?: string): boolean {
@@ -159,12 +164,13 @@ export function isGoImportUnusedInDoc(
   // Fallback for import specs past line 300 if any exist.
   const { names } = inferGoImportPkgNames(mImp[2].slice(1, -1), alias);
   if (names.length === 0) return false;
+  const nameRes = names.map((n) => new RegExp(`\\b${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\.`));
   for (let i = 0; i < lines.length; i++) {
     if (i + 1 === line1) continue;
     const raw = lines[i].replace(/\/\/.*$/, '');
     if (/^\s*import\b/.test(raw)) continue;
-    if (names.some((n) => new RegExp(`\\b${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\.`).test(raw))) {
-      return false;
+    for (let j = 0; j < nameRes.length; j++) {
+      if (nameRes[j].test(raw)) return false;
     }
   }
   return true;
@@ -211,7 +217,8 @@ function isImportUnusedInDoc(lang: string, lines: readonly string[], line1: numb
   const names = importedNames(lang, lines[line1 - 1] ?? '');
   if (!names?.length || names.includes('*')) return false;
   const body = lines.filter((_l, i) => i !== line1 - 1 && !/^\s*(?:import|from\s+\S+\s+import|(?:pub\s+)?use)\s/.test(_l)).join('\n');
-  return !names.some((n) => new RegExp(`(?<![\\w$])${n.replace(/\$/g, '\\$')}(?![\\w$])`).test(body));
+  const bodyWords = new Set(body.match(/[\w$]+/g) ?? []);
+  return !names.some((n) => bodyWords.has(n));
 }
 
 /** The server or checker flags something unused on this line (gates the "Prefix with _" fixes). */
@@ -238,9 +245,30 @@ export function computeDeterministicQuickFixes(
   if (lang === 'java') {
     const mImp = /^\s*import\s+(?:static\s+)?([\w.*$]+)\s*;\s*$/.exec(curLine);
     const impName = mImp?.[1].split('.').pop() ?? '';
-    const javaBody = lines.filter((l) => !/^\s*(?:import|package)\s/.test(l)).join('\n');
+    // Collect imports & body once for both single-line removal and "Optimize all imports".
+    const impLines: Array<{ ln: number; text: string; path: string }> = [];
+    const bodyLines: string[] = [];
+    for (let idx = 0; idx < lines.length; idx++) {
+      const l = lines[idx];
+      const m = /^\s*import\s+(?:static\s+)?([\w.*$]+)\s*;\s*$/.exec(l);
+      if (m) impLines.push({ ln: idx + 1, text: l.trim(), path: m[1] });
+      else if (!/^\s*package\s/.test(l)) bodyLines.push(l);
+    }
+    // Single-pass word set over the body: O(|doc| + I) instead of O(I * |doc|) regex scans.
+    let bodyStrCache: string | null = null;
+    let bodyWordsCache: Set<string> | null = null;
+    const bodyHasIdent = (name: string): boolean => {
+      if (bodyStrCache === null) bodyStrCache = bodyLines.join('\n');
+      if (name.includes('$')) {
+        return new RegExp(`\\b${name.replace(/\$/g, '\\$')}\\b`).test(bodyStrCache);
+      }
+      if (bodyWordsCache === null) {
+        bodyWordsCache = new Set(bodyStrCache.match(/[A-Za-z0-9_]+/g) ?? []);
+      }
+      return bodyWordsCache.has(name);
+    };
     // Only an import whose simple name the file never mentions; a wildcard can't be judged.
-    if (mImp && impName !== '*' && !new RegExp(`\\b${impName.replace(/\$/g, '\\$')}\\b`).test(javaBody)) {
+    if (mImp && impName !== '*' && !bodyHasIdent(impName)) {
       const impPath = mImp[1];
       out.push({
         id: `java-remove-import-${line}`,
@@ -253,10 +281,11 @@ export function computeDeterministicQuickFixes(
       });
     }
     // Missing Java import for identifier on current line
+    const importedJavaPaths = new Set(impLines.map((im) => im.path));
     const words = curLine.match(/\b[A-Z][A-Za-z0-9_]*\b/g) ?? [];
     for (const w of new Set(symbol && /^[A-Z]/.test(symbol) ? [symbol, ...words] : words)) {
       const fqn = JAVA_STD_IMPORTS[w];
-      if (fqn && !new RegExp(`^\\s*import\\s+${fqn.replace(/\./g, '\\.')}\\s*;`, 'm').test(docText)) {
+      if (fqn && !importedJavaPaths.has(fqn)) {
         let insertLine = 1;
         for (let i = 0; i < Math.min(lines.length, 60); i++) {
           if (/^\s*package\s+/.test(lines[i])) insertLine = i + 2;
@@ -275,22 +304,14 @@ export function computeDeterministicQuickFixes(
       }
     }
     // Optimize all Java imports if any duplicate/unused exist
-    const impLines: Array<{ ln: number; text: string; path: string }> = [];
-    const bodyLines: string[] = [];
-    lines.forEach((l, idx) => {
-      const m = /^\s*import\s+(?:static\s+)?([\w.*$]+)\s*;\s*$/.exec(l);
-      if (m) impLines.push({ ln: idx + 1, text: l.trim(), path: m[1] });
-      else if (!l.trim().startsWith('package ')) bodyLines.push(l);
-    });
     if (impLines.length > 1) {
-      const bodyStr = bodyLines.join('\n');
       const seen = new Set<string>();
       const kept = impLines.filter((im) => {
         if (seen.has(im.path)) return false;
         seen.add(im.path);
         const last = im.path.split('.').pop() ?? '';
-        return last === '*' || new RegExp(`\\b${last.replace(/\$/g, '\\$')}\\b`).test(bodyStr);
-      }).sort((a, b) => a.path.localeCompare(b.path));
+        return last === '*' || bodyHasIdent(last);
+      }).sort((a, b) => QF_COLLATOR.compare(a.path, b.path));
       if (kept.length !== impLines.length) {
         const firstLn = impLines[0].ln, lastLn = impLines[impLines.length - 1].ln;
         const replacement = kept.map((k) => `import ${k.path};`).join('\n');
@@ -324,7 +345,7 @@ export function computeDeterministicQuickFixes(
     const pkgRefs = [...curLine.matchAll(/\b([a-z][a-z0-9_]*)\.[A-Z]\w*/g)].map((m) => m[1]);
     for (const pkg of new Set(pkgRefs)) {
       const imp = GO_STD_IMPORTS[pkg];
-      if (imp && !new RegExp(`"${imp.replace(/\//g, '\\/')}"`).test(docText)) {
+      if (imp && !docText.includes(`"${imp}"`)) {
         const impBlockIdx = lines.findIndex((l) => /^\s*import\s*\(\s*$/.test(l));
         if (impBlockIdx >= 0) {
           const insLn = impBlockIdx + 2;
@@ -410,7 +431,8 @@ export function computeDeterministicQuickFixes(
     }
     for (const m of curLine.matchAll(/\b([a-z_]\w*)\.[A-Za-z_]\w*/g)) {
       const mod = m[1];
-      if (PY_STD_IMPORTS.has(mod) && !new RegExp(`^\\s*(?:import\\s+${mod}\\b|from\\s+${mod}\\b)`, 'm').test(docText)) {
+      const modRe = PY_IMPORT_RES.get(mod);
+      if (modRe && !modRe.test(docText)) {
         out.push({ id: `py-imp-${mod}`, title: `Import '${mod}'`, kind: 'quickfix', isPreferred: true, edits: [{ path: filePath, start_line: 1, start_col: 1, end_line: 1, end_col: 1, new_text: `import ${mod}\n` }], previewBefore: lines[0] ?? '', previewAfter: `import ${mod}\n${lines[0] ?? ''}` });
       }
     }
@@ -513,7 +535,8 @@ export function hasDeterministicQuickFixAtLine(
     let hdr: string | null = null;
     for (const m of curLine.matchAll(/\b([a-z_]\w*)\.[A-Za-z_]\w*/g)) {
       const mod = m[1];
-      if (PY_STD_IMPORTS.has(mod) && !new RegExp(`^\\s*(?:import\\s+${mod}\\b|from\\s+${mod}\\b)`, 'm').test((hdr ??= headerSlice()))) {
+      const modRe = PY_IMPORT_RES.get(mod);
+      if (modRe && !modRe.test((hdr ??= headerSlice()))) {
         return true;
       }
     }

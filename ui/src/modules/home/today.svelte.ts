@@ -84,10 +84,10 @@ class TodayStore {
   // for the return trip only in this window, never in storage or the route.
   workQuery = $state('');
   expanded = $state<Record<string, boolean>>({});
-  approvals: McpApproval[] = $state([]);
-  designs: DesignArtifact[] = $state([]);
+  approvals: McpApproval[] = $state.raw([]);
+  designs: DesignArtifact[] = $state.raw([]);
   /** Enabled scheduled tasks (their `next_run_at` feeds Up next). */
-  scheduled: ScheduledTask[] = $state([]);
+  scheduled: ScheduledTask[] = $state.raw([]);
   /** First fetch settled (success or not) — the fetched rows stop skeletoning. */
   loaded = $state(false);
   /** Per-source readiness so a failed source never masquerades as "All quiet". */
@@ -266,6 +266,8 @@ class TodayStore {
     const listed = new Set(this.waitingThreads.map((s) => s.id));
     const runtime = runtimeWaiting().filter((w) => !listed.has(w.id));
     for (const w of runtime) {
+      const dt = w.at != null ? new Date(w.at) : null;
+      const atIso = dt && !Number.isNaN(dt.getTime()) ? dt.toISOString() : undefined;
       rows.push({
         id: `thread:${w.id}`,
         title: w.title || 'A thread',
@@ -274,7 +276,7 @@ class TodayStore {
         tone: 'warning',
         word: 'Needs you',
         kind: 'Thread',
-        ...(w.at ? { at: new Date(w.at).toISOString() } : {}),
+        ...(atIso ? { at: atIso } : {}),
         open: () => router.go(threadRoute(w.id)),
       });
     }
@@ -351,23 +353,28 @@ class TodayStore {
   /** What happens next, soonest first: scheduled-task runs due within UP_NEXT_MS. */
   upNext: TodayRow[] = $derived.by(() => {
     const now = Date.now();
-    const runs: TodayRow[] = this.scheduled
-      .filter((t) => {
-        if (!t.enabled || !t.next_run_at) return false;
-        const d = Date.parse(t.next_run_at) - now;
-        return Number.isFinite(d) && d < UP_NEXT_MS;
-      })
-      .map((t) => ({
-        id: `scheduled:${t.id}`,
-        title: t.name,
-        detail: `Scheduled task · ${timeOfDay(t.next_run_at ?? '')}`,
-        icon: 'calendar' as IconName,
-        tone: 'idle' as const,
-        kind: 'Scheduled task',
-        at: t.next_run_at ?? undefined,
-        open: () => router.go('scheduled-tasks'),
-      }));
-    return runs.sort((a, b) => Date.parse(a.at ?? '') - Date.parse(b.at ?? ''));
+    const keyed: { ts: number; row: TodayRow }[] = [];
+    for (let i = 0; i < this.scheduled.length; i++) {
+      const t = this.scheduled[i];
+      if (!t.enabled || !t.next_run_at) continue;
+      const ts = Date.parse(t.next_run_at);
+      if (!Number.isFinite(ts) || ts - now >= UP_NEXT_MS) continue;
+      keyed.push({
+        ts,
+        row: {
+          id: `scheduled:${t.id}`,
+          title: t.name,
+          detail: `Scheduled task · ${timeOfDay(t.next_run_at)}`,
+          icon: 'calendar' as IconName,
+          tone: 'idle' as const,
+          kind: 'Scheduled task',
+          at: t.next_run_at,
+          open: () => router.go('scheduled-tasks'),
+        },
+      });
+    }
+    keyed.sort((a, b) => a.ts - b.ts);
+    return keyed.map((k) => k.row);
   });
 
   private async loadApprovals(signal?: AbortSignal): Promise<boolean> {

@@ -11,8 +11,7 @@ export function refSha(dataURL: unknown): string | null {
   return /^[0-9a-f]{64}$/i.test(sha) ? sha.toLowerCase() : null;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type ExFile = { id: string; dataURL: string; [k: string]: any };
+export type ExFile = { id: string; dataURL: string; [k: string]: unknown };
 
 /** Per board (keyed by its `known` map): ref entries whose fetch failed. The
  *  board shows a placeholder and Excalidraw's `getFiles()` lacks them. */
@@ -25,8 +24,7 @@ export function markUnloaded(known: ReadonlyMap<string, string>, id: string, ref
   m.set(id, ref);
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type SceneElement = { type?: string; fileId?: string | null; isDeleted?: boolean; [k: string]: any };
+type SceneElement = { type?: unknown; fileId?: string | null; isDeleted?: boolean; [k: string]: unknown };
 
 /**
  * The `files` map an autosave sends: every file the server already holds

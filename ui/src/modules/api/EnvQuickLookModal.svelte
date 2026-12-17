@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const ENV_COLLATOR = new Intl.Collator();
+</script>
+
 <script lang="ts">
   // Quick-look modal for inspecting the active environment's variables (secrets
   // stay masked) and session overrides without leaving the current request.
@@ -17,9 +21,9 @@
 
   const env = $derived(apiClient.activeEnv);
   const canEdit = $derived(apiClient.home.canEdit);
-  const envPlain = $derived(env ? Object.entries(env.variables).sort(([a], [b]) => a.localeCompare(b)) : []);
-  const envSecrets = $derived(env ? [...env.secret_keys].sort((a, b) => a.localeCompare(b)) : []);
-  const sessionEntries = $derived(Object.entries(apiClient.runtimeVars).sort(([a], [b]) => a.localeCompare(b)));
+  const envPlain = $derived(env ? Object.entries(env.variables).sort(([a], [b]) => ENV_COLLATOR.compare(a, b)) : []);
+  const envSecrets = $derived(env ? [...env.secret_keys].sort((a, b) => ENV_COLLATOR.compare(a, b)) : []);
+  const sessionEntries = $derived(Object.entries(apiClient.runtimeVars).sort(([a], [b]) => ENV_COLLATOR.compare(a, b)));
 
 
   async function editEnvVar(key: string, currentVal: string): Promise<void> {

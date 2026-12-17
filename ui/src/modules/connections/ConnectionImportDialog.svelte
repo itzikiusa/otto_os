@@ -75,7 +75,7 @@
   let step = $state<Step>('pick');
 
   // Step 1 — tool list.
-  let sources = $state<SourceStatus[]>([]);
+  let sources = $state.raw<SourceStatus[]>([]);
   let loadingSources = $state(true);
   let sourcesError = $state('');
   const scanCache = new Map<ImportSource, ImportScanResult>();
@@ -96,10 +96,10 @@
   let scanError = $state('');
   let scanSeq = 0;
   let scanPath = $state<string | null>(null);
-  let warnings = $state<string[]>([]);
-  let rows = $state<ParsedConnection[]>([]);
+  let warnings = $state.raw<string[]>([]);
+  let rows = $state.raw<ParsedConnection[]>([]);
   let keep = $state<boolean[]>([]);
-  let existing = $state<Connection[]>([]);
+  let existing = $state.raw<Connection[]>([]);
   let actions = $state<ImportRowAction[]>([]);
   let targets = $state<string[]>([]);
   /** A created row's environment: Production when its name or host reads as prod, so prod arrives guarded. */
@@ -114,7 +114,7 @@
   let creating = $state(false);
 
   // Step 4 — created profiles that still need a password.
-  let pwRows = $state<Connection[]>([]);
+  let pwRows = $state.raw<Connection[]>([]);
 
   const sectionIdx = $derived(buildSectionIndex(connectionList.sections));
   const orderedSectionList = $derived(orderedSections(connectionList.sections));
@@ -320,7 +320,7 @@
         [...connectionList.sections, ...createdSections],
         targetSectionId || null,
         async (name, parent_id) => {
-          const sec = await api.post<ConnectionSection>(`/workspaces/${wsId}/connection-sections`, { name, parent_id });
+          const sec = await api.post<ConnectionSection>(`/workspaces/${encodeURIComponent(wsId)}/connection-sections`, { name, parent_id });
           createdSections.push(sec);
           return sec;
         },

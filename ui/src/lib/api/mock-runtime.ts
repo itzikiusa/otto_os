@@ -6,14 +6,51 @@
 // last create / prompt bodies are kept on `window.__mockRuntime` for e2e,
 // with test hooks that seed rows and play live events (`seed`, `say`,
 // `finish`, `queue`) for the Threads specs (e2e/*threads-groups*.spec.ts).
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import { appLive } from '../live';
 import { shellRoutes } from '../events/routes/shell';
 import type { EventOf } from '../events/routes/types';
 import type { ProviderGoal, ProviderThread, QueuedPrompt, RuntimeCapabilities, RuntimeEventBody, RuntimeRequest, RuntimeSession, RuntimeSnapshot, TurnItem } from './types';
 
 type Out = { status?: number; json?: unknown } | undefined;
-type MockRoute = { method: string; re: RegExp; handle: (m: RegExpMatchArray, body: any, q: URLSearchParams) => Out };
+interface MockSeatInput {
+  provider: RuntimeSession['provider'];
+  model?: string;
+  effort?: string;
+  account_id?: string;
+}
+interface MockTargetInput {
+  provider: RuntimeSession['provider'];
+  model?: string | null;
+}
+interface RuntimeMockBody {
+  seats?: MockSeatInput[];
+  targets?: MockTargetInput[];
+  title?: string;
+  cwd?: string;
+  prompt?: string;
+  provider?: RuntimeSession['provider'];
+  access_mode?: RuntimeSession['access_mode'];
+  source?: string;
+  origin?: NonNullable<RuntimeSession['meta']>['origin'];
+  draft?: unknown;
+  text?: string;
+  decision?: RuntimeRequest['decision'];
+  [k: string]: unknown;
+}
+interface MockRuntimeLog {
+  creates: unknown[];
+  prompts: unknown[];
+  councils?: unknown[];
+  councilFail?: string;
+  asks?: unknown[];
+  familyStops?: unknown[];
+  answers?: unknown[];
+  [k: string]: unknown;
+}
+interface MockRuntimeWindow extends Window {
+  __mockRuntime?: MockRuntimeLog;
+}
+type MockRoute = { method: string; re: RegExp; handle: (m: RegExpMatchArray, body: RuntimeMockBody | undefined, q: URLSearchParams) => Out };
 
 // Mirror the daemon's pre-session vocabulary. The model catalog narrows it
 // for each login. A new thread and its first prompt must agree on capabilities.
@@ -37,8 +74,8 @@ const bump = (sid: string): number => {
 let n = 0;
 const now = (): string => new Date().toISOString();
 
-function log(): { creates: any[]; prompts: any[] } {
-  const w = window as any;
+function log(): MockRuntimeLog {
+  const w = window as MockRuntimeWindow;
   return (w.__mockRuntime ??= { creates: [], prompts: [] });
 }
 
@@ -183,9 +220,9 @@ const councilRoutes: MockRoute[] = [
   {
     method: 'POST', re: /^\/workspaces\/([^/]+)\/runtime-sessions\/council$/,
     handle: (m, b) => {
-      const l = log() as any;
+      const l = log();
       (l.councils ??= []).push(b);
-      const seats: any[] = b?.seats ?? [];
+      const seats: MockSeatInput[] = b?.seats ?? [];
       if (seats.length < 2 || seats.length > 10) return { status: 400, json: { code: 'invalid', message: `invalid: a council has 2 to 10 seats, not ${seats.length}` } };
       const bad = seats.findIndex((x) => x.provider === l.councilFail);
       if (bad >= 0) return { status: 400, json: { code: 'invalid', message: `invalid: seat ${bad + 1} (${seats[bad].provider}): could not start ${seats[bad].provider}` } };
@@ -238,17 +275,17 @@ const childRoutes: MockRoute[] = [
   {
     method: 'POST', re: /^\/runtime-sessions\/([^/]+)\/children$/,
     handle: (m, b) => {
-      const l = log() as any;
+      const l = log();
       (l.asks ??= []).push({ id: m[1], ...b });
       const me = find(m[1]);
       if (!me) return { status: 404, json: { code: 'not_found', message: 'thread' } };
-      const targets: any[] = b?.targets ?? [];
+      const targets: MockTargetInput[] = b?.targets ?? [];
       if (targets.length < 1 || targets.length > 4) return { status: 400, json: { code: 'invalid', message: `invalid: ask 1 to 4 agents at once, not ${targets.length}` } };
       const root = me.parent_id ?? me.id;
       const open = threads.filter((t) => t.status !== 'closed' && (t.id === root || t.parent_id === root)).length;
       if (open + targets.length > 9) return { status: 409, json: { code: 'conflict', message: `conflict: this thread already has ${open - 1} open threads beside it (at most 8); there is room for ${Math.max(0, 9 - open)} more — close one before asking another agent` } };
       const kids = targets.map((x) => addThread(me.workspace_id, {
-        provider: x.provider, model: x.model ?? null, title: String(b?.prompt ?? 'Question').split('\n')[0].slice(0, 60), cwd: me.cwd,
+        provider: x.provider, model: x.model ?? undefined, title: String(b?.prompt ?? 'Question').split('\n')[0].slice(0, 60), cwd: me.cwd,
         parent_id: root, access_mode: b?.access_mode ?? me.access_mode, meta: { child_of: { id: me.id, by: 'person' } },
       }, String(b?.prompt ?? ''), `Mock ${x.provider}: here is my answer.`));
       notice(me.id, `You asked ${targets.map((x) => x.provider).join(', ')}: ${String(b?.prompt ?? '').split('\n')[0]} [otto-thread:${kids.map((k) => k.id).join(',')}:started]`);
@@ -306,7 +343,7 @@ export const runtimeMockRoutes: MockRoute[] = [
   {
     method: 'POST', re: /^\/runtime-sessions\/([^/]+)\/stop-family$/,
     handle: (m, b) => {
-      const l = log() as any;
+      const l = log();
       (l.familyStops ??= []).push({ id: m[1], ...b });
       const kids = threads.filter((t) => (t.meta?.child_of as { id?: string } | undefined)?.id === m[1] && t.status !== 'closed');
       const turns = kids.filter((t) => t.status === 'working').length;
@@ -317,7 +354,7 @@ export const runtimeMockRoutes: MockRoute[] = [
   {
     method: 'POST', re: /^\/runtime-sessions\/([^/]+)\/requests\/([^/]+)$/,
     handle: (m, b) => {
-      const l = log() as any;
+      const l = log();
       (l.answers ??= []).push({ id: m[1], request: m[2], ...b });
       requests.set(m[1], (requests.get(m[1]) ?? []).map((r) => (r.id === m[2] ? { ...r, status: 'resolved', decision: b?.decision } : r)));
       const t = find(m[1]);
@@ -356,7 +393,7 @@ export const runtimeMockRoutes: MockRoute[] = [
         cwd: b?.cwd ?? '/Users/dev', status: 'idle', access_mode: b?.access_mode ?? 'approval-required',
         created_by: 'usr_root', created_at: now(), last_active_at: now(), last_sequence: 0,
         meta: b?.source ? { source: b.source, ...(b.origin ? { origin: b.origin } : {}) } : null,
-        capabilities: mockRuntimeCaps[b?.provider] ?? { steer: true, images: true, files: true },
+        capabilities: (b?.provider ? mockRuntimeCaps[b.provider] : undefined) ?? { steer: true, images: true, files: true },
       };
       threads.push(t);
       return { status: 201, json: t };

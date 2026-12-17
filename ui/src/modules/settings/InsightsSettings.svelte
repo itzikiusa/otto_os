@@ -30,13 +30,29 @@
   // layout.md §4.4), next to the heading of the section that changed.
   let savedIn = $state<'schedule' | 'agent' | null>(null);
   let savedTimer: ReturnType<typeof setTimeout> | null = null;
+  let destroyed = false;
   function flashSaved(where: 'schedule' | 'agent'): void {
+    if (typeof destroyed === 'boolean' && destroyed) return;
     savedIn = where;
     // a11y-6-01: announced at the state edge, not by the inserted tick.
     announce('Saved');
     if (savedTimer) clearTimeout(savedTimer);
-    savedTimer = setTimeout(() => (savedIn = null), 2500);
+    savedTimer = setTimeout(() => {
+      savedTimer = null;
+      savedIn = null;
+    }, 2500);
   }
+  $effect(() => () => {
+    destroyed = true;
+    if (savedTimer) {
+      clearTimeout(savedTimer);
+      savedTimer = null;
+    }
+    if (modelSaveTimer) {
+      clearTimeout(modelSaveTimer);
+      modelSaveTimer = null;
+    }
+  });
 
   // Reports are written by the bundled `insights` skill: say whether it's
   // installed instead of only telling people it's required (a schedule with

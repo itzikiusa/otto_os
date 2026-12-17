@@ -252,7 +252,9 @@ export function limitGroups(a: Pick<AccountLimits, 'windows'>, now: number): Lim
   const by = new Map<string, WindowLimit[]>();
   for (const w of a.windows) {
     const g = windowGroup(w);
-    by.set(g, [...(by.get(g) ?? []), w]);
+    let bucket = by.get(g);
+    if (!bucket) { bucket = []; by.set(g, bucket); }
+    bucket.push(w);
   }
   return [...by].map(([g, windows]) => {
     const hit = windows.filter((w) => isExhausted(w, now));

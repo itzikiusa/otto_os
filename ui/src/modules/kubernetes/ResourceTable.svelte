@@ -61,8 +61,17 @@
     const key = scrollKey;
     const top = t.scrollTop;
     if (scrollTimer) clearTimeout(scrollTimer);
-    scrollTimer = setTimeout(() => onscrolled(key, top), 200);
+    scrollTimer = setTimeout(() => {
+      scrollTimer = null;
+      onscrolled(key, top);
+    }, 200);
   }
+  $effect(() => () => {
+    if (scrollTimer) {
+      clearTimeout(scrollTimer);
+      scrollTimer = null;
+    }
+  });
   const errSummary = $derived(kubectlErrorSummary(error));
 
   const ROW_H = 30;
@@ -107,17 +116,19 @@
       }
     }
   }
+  const K8S_SORT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
   const sortedRows = $derived.by(() => {
     if (!sortKey) return rows;
     const col = cols.find((c) => c.key === sortKey);
     if (!col) return rows;
     const dir = sortDir === 'asc' ? 1 : -1;
-    return [...rows].sort((a, b) => {
-      const av = sortMetric(a, col);
-      const bv = sortMetric(b, col);
-      if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * dir;
-      return String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: 'base' }) * dir;
+    const keyed = new Array<{ r: K8sRow; v: number | string }>(rows.length);
+    for (let i = 0; i < rows.length; i++) keyed[i] = { r: rows[i], v: sortMetric(rows[i], col) };
+    keyed.sort((a, b) => {
+      if (typeof a.v === 'number' && typeof b.v === 'number') return (a.v - b.v) * dir;
+      return K8S_SORT_COLLATOR.compare(String(a.v), String(b.v)) * dir;
     });
+    return keyed.map((k) => k.r);
   });
 
   /** Workspace shortcuts use the same order as the arrow keys. */

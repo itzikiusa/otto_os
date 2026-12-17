@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import LoadState from './LoadState.svelte';
   import { announce, announceShown } from '../announce.svelte';
   import { api } from '../api/client';
@@ -10,7 +11,7 @@
     onchecked?: (id: string, signedIn: boolean) => void;
     provider: string; value?: string; workspaceId: string; onchange: (id: string) => void;
   } = $props();
-  let accounts = $state<ProviderAccount[]>([]);
+  let accounts = $state.raw<ProviderAccount[]>([]);
   let adding = $state(false);
   let label = $state('');
   let busy = $state(false);
@@ -20,57 +21,95 @@
   let listLoading = $state(false);
   let listError = $state('');
   let accountLoadSeq = 0;
+  let actionSeq = 0;
+  let destroyed = false;
+  onDestroy(() => {
+    if (typeof destroyed === 'boolean') destroyed = true;
+    ++accountLoadSeq;
+    if (typeof actionSeq === 'number') ++actionSeq;
+  });
   function cancelAccountLoad(): void { ++accountLoadSeq; }
   async function loadAccounts(): Promise<void> {
+    const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
     const currentProvider = provider;
     const seq = ++accountLoadSeq;
     listLoading = true;
     listError = '';
     try {
       const all = await api.get<ProviderAccount[]>('/auth/provider-accounts');
-      if (seq !== accountLoadSeq || provider !== currentProvider) return;
+      if (isDestroyed() || seq !== accountLoadSeq || provider !== currentProvider) return;
       accounts = all.filter((a) => a.provider === currentProvider);
     } catch (e) {
-      if (seq === accountLoadSeq && provider === currentProvider) listError = loadErrorText(e);
+      if (!isDestroyed() && seq === accountLoadSeq && provider === currentProvider) listError = loadErrorText(e);
     } finally {
-      if (seq === accountLoadSeq) listLoading = false;
+      if (!isDestroyed() && seq === accountLoadSeq) listLoading = false;
     }
   }
   $effect(() => {
     void provider;
+    if (typeof actionSeq === 'number') ++actionSeq;
+    busy = false;
     accounts = [];
     void loadAccounts();
     return cancelAccountLoad;
   });
   async function add() {
+    if (busy) return;
+    const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
+    const hasActionSeq = typeof actionSeq === 'number';
+    const targetProvider = provider;
+    const seq = hasActionSeq ? ++actionSeq : 0;
     busy = true; error = '';
     try {
-      const account = await api.post<ProviderAccount>('/auth/provider-accounts', { provider, label });
+      const account = await api.post<ProviderAccount>('/auth/provider-accounts', { provider: targetProvider, label });
+      if (isDestroyed() || (hasActionSeq && seq !== actionSeq) || provider !== targetProvider) return;
+      if (typeof accountLoadSeq === 'number') ++accountLoadSeq;
+      if (typeof listLoading === 'boolean') listLoading = false;
       accounts = [...accounts, account]; onchange(account.id); label = ''; adding = false;
       status = 'Profile created. Sign in to connect its subscription.';
       announce(status);
-    } catch (e) { error = loadErrorText(e); }
-    finally { busy = false; }
+    } catch (e) {
+      if (!isDestroyed() && (!hasActionSeq || seq === actionSeq) && provider === targetProvider) error = loadErrorText(e);
+    } finally {
+      if (!isDestroyed() && (!hasActionSeq || seq === actionSeq)) busy = false;
+    }
   }
   async function login() {
+    if (busy || !value) return;
+    const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
+    const hasActionSeq = typeof actionSeq === 'number';
+    const selected = value;
+    const seq = hasActionSeq ? ++actionSeq : 0;
     busy = true; error = ''; status = '';
     try {
-      loginSession = await api.post<Session>(`/auth/provider-accounts/${value}/login`, { workspace_id: workspaceId });
-      ws.addSession(loginSession);
-    } catch (e) { error = loadErrorText(e); }
-    finally { busy = false; }
+      const sess = await api.post<Session>(`/auth/provider-accounts/${encodeURIComponent(selected)}/login`, { workspace_id: workspaceId });
+      if (isDestroyed() || (hasActionSeq && seq !== actionSeq) || value !== selected) return;
+      loginSession = sess;
+      ws.addSession(sess);
+    } catch (e) {
+      if (!isDestroyed() && (!hasActionSeq || seq === actionSeq) && value === selected) error = loadErrorText(e);
+    } finally {
+      if (!isDestroyed() && (!hasActionSeq || seq === actionSeq)) busy = false;
+    }
   }
   async function check() {
-    busy = true; error = ''; status = '';
+    if (busy || !value) return;
+    const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
+    const hasActionSeq = typeof actionSeq === 'number';
     const selected = value;
+    const seq = hasActionSeq ? ++actionSeq : 0;
+    busy = true; error = ''; status = '';
     try {
       const result = await api.get<{signed_in: boolean}>(`/auth/provider-accounts/${encodeURIComponent(selected)}/status`);
-      if (value !== selected) return;
+      if (isDestroyed() || (hasActionSeq && seq !== actionSeq) || value !== selected) return;
       status = result.signed_in ? 'Signed in' : 'Sign-in required';
       onchecked?.(selected, result.signed_in);
       announce(status);
-    } catch (e) { error = loadErrorText(e); }
-    finally { busy = false; }
+    } catch (e) {
+      if (!isDestroyed() && (!hasActionSeq || seq === actionSeq) && value === selected) error = loadErrorText(e);
+    } finally {
+      if (!isDestroyed() && (!hasActionSeq || seq === actionSeq)) busy = false;
+    }
   }
 </script>
 

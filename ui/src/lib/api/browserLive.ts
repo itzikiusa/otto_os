@@ -33,22 +33,22 @@ export function installEngine(build?: BrowserChromeBuild) {
 
 /** Open (or re-attach to the caller's existing) remote session for a tab. */
 export function openLive(tabId: string, body: BrowserLiveCreateReq) {
-  return api.post<BrowserLiveSession>(`/browser/tabs/${tabId}/live`, { engine: 'remote', ...body });
+  return api.post<BrowserLiveSession>(`/browser/tabs/${encodeURIComponent(tabId)}/live`, { engine: 'remote', ...body });
 }
 
 export function closeLive(tabId: string) {
-  return api.del<void>(`/browser/tabs/${tabId}/live`);
+  return api.del<void>(`/browser/tabs/${encodeURIComponent(tabId)}/live`);
 }
 
 /** Apply device emulation (preset, mobile/touch, UA, color scheme, orientation)
  *  and optionally resize the remote Chromium viewport. */
 export function emulateLive(tabId: string, body: BrowserLiveEmulateReq) {
-  return api.post<BrowserLiveSession>(`/browser/tabs/${tabId}/live/emulate`, body);
+  return api.post<BrowserLiveSession>(`/browser/tabs/${encodeURIComponent(tabId)}/live/emulate`, body);
 }
 
 /** Capture a PNG or JPEG screenshot of the live tab (viewport, full_page, or element). */
 export async function screenshotLive(tabId: string, body: BrowserScreenshotReq = {}): Promise<Blob> {
-  const resp = await authedResponse(`/browser/tabs/${tabId}/live/screenshot`, {
+  const resp = await authedResponse(`/browser/tabs/${encodeURIComponent(tabId)}/live/screenshot`, {
     method: 'POST',
     contentType: 'application/json',
     body: JSON.stringify(body),
@@ -58,7 +58,7 @@ export async function screenshotLive(tabId: string, body: BrowserScreenshotReq =
 
 /** The screencast + input socket (bearer via the subprotocol, never the URL). */
 export function openLiveSocket(tabId: string): WebSocket {
-  const sock = wsConnect(`/ws/browser/${tabId}/live`);
+  const sock = wsConnect(`/ws/browser/${encodeURIComponent(tabId)}/live`);
   sock.binaryType = 'arraybuffer';
   return sock;
 }

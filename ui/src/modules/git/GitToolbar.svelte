@@ -98,7 +98,7 @@
   // What Push sends, read when the button is hovered or focused (G-194); a new HEAD forgets it.
   let outlook = $state.raw<{ key: string; o: PushOutlook } | null>(null);
   const outlookKey = $derived(`${repoId}\0${status.branch}\0${status.ahead}\0${status.upstream}\0${git.refsRev[repoId]}`);
-  const peekOutlook = (): void => { const key = outlookKey; if (outlook?.key !== key) void gitApi.pushOutlook(repoId).then((o) => (outlook = { key, o }), () => {}); };
+  const peekOutlook = (): void => { const key = outlookKey; const rid = repoId; if (outlook?.key !== key) void gitApi.pushOutlook(rid).then((o) => { if (outlookKey === key && repoId === rid) outlook = { key, o }; }, () => {}); };
   const pushTitle = $derived.by(() => {
     if (syncWhy) return syncWhy;
     if (status.upstream) {
@@ -119,9 +119,11 @@
   const stashCount = $derived(gitBridge.stashCount[repoId]);
   const nothingToPop = $derived(stashCount === 0);
   let stashes: StashInfo[] = [];
+  let stashesSeq = 0;
   async function loadStashes(id = repoId): Promise<StashInfo[]> {
-    const list = await api.get<StashInfo[]>(`/repos/${id}/stashes`);
-    if (id === repoId) {
+    const seq = typeof stashesSeq === 'number' ? ++stashesSeq : 0;
+    const list = await api.get<StashInfo[]>(`/repos/${encodeURIComponent(id)}/stashes`);
+    if (id === repoId && (typeof stashesSeq !== 'number' || seq === stashesSeq)) {
       stashes = list;
       gitBridge.stashCount[id] = list.length;
     }
@@ -147,11 +149,12 @@
   }
 
   async function doFetch(): Promise<void> {
-    const done = claimVerb(repoId, 'fetch');
+    const target = repoId;
+    const done = claimVerb(target, 'fetch');
     if (!done) return;
     try {
-      const s = await git.fetchRepo(repoId);
-      onstatus(s); // Store refsRev quietly refreshes the graph without a remount.
+      const s = await git.fetchRepo(target);
+      if (repoId === target) onstatus(s); // Store refsRev quietly refreshes the graph without a remount.
       // Say what the fetch found, not which remote we assume it hit.
       toasts.success(
         'Fetched',
@@ -177,7 +180,7 @@
     pullModeFor = id;
     pullMode = null;
     return api
-      .get<PullModeResp>(`/repos/${id}/pull-mode`)
+      .get<PullModeResp>(`/repos/${encodeURIComponent(id)}/pull-mode`)
       .then((r) => {
         if (pullModeFor === id) pullMode = r.mode;
       })
@@ -189,15 +192,16 @@
 
   /** G-032: stop the running fetch, pull or push (the op then fails as "cancelled"). */
   function cancelNetwork(): void {
-    api.post(`/repos/${repoId}/cancel`).catch((e) => void toastError('Couldn’t cancel', e));
+    api.post(`/repos/${encodeURIComponent(repoId)}/cancel`).catch((e) => void toastError('Couldn’t cancel', e));
   }
 
   async function doPull(mode?: PullMode): Promise<void> {
-    const done = claimVerb(repoId, 'pull');
+    const target = repoId;
+    const done = claimVerb(target, 'pull');
     if (!done) return;
     try {
-      await runPull(repoId, onstatus, { mode });
-      onrefresh?.();
+      await runPull(target, (s) => { if (repoId === target) onstatus(s); }, { mode });
+      if (repoId === target) onrefresh?.();
     } finally {
       done();
     }
@@ -240,11 +244,12 @@
   async function doPush(): Promise<void> {
     // No confirm: push is the most routine git action. A REJECTED push asks
     // Pull vs Force-with-lease (runPush) — force is never sent without that pick.
-    const done = claimVerb(repoId, 'push');
+    const target = repoId;
+    const done = claimVerb(target, 'push');
     if (!done) return;
     try {
-      await runPush(repoId, { branch: status.branch, upstream: status.upstream }, onstatus, { preview: pushTarget, sourceSha: outlook?.key === outlookKey ? outlook.o.target.source_sha : pushTarget?.source_sha });
-      onrefresh?.();
+      await runPush(target, { branch: status.branch, upstream: status.upstream }, (s) => { if (repoId === target) onstatus(s); }, { preview: pushTarget, sourceSha: outlook?.key === outlookKey ? outlook.o.target.source_sha : pushTarget?.source_sha });
+      if (repoId === target) onrefresh?.();
     } finally {
       done();
     }
@@ -270,13 +275,16 @@
         disabled: b.name === status.branch,
         icon: 'branch' as const,
         action: () => {
-          const done = claimVerb(repoId, 'branch');
+          if (repoId !== owner) return;
+          const done = claimVerb(owner, 'branch');
           if (!done) return;
           void git
-            .checkout(repoId, { branch: b.name })
+            .checkout(owner, { branch: b.name })
             .then((s) => {
-              onstatus(s);
-              onrefresh?.();
+              if (repoId === owner) {
+                onstatus(s);
+                onrefresh?.();
+              }
               toasts.success('Switched branch', b.name);
             })
             .catch((err) => toastError('Couldn’t switch branches', err))
@@ -289,8 +297,9 @@
 
   // Same sheet the graph's "Create branch here…" uses.
   async function doCreateBranch(initial?: string): Promise<void> {
+    const target = repoId;
     let taken: string[] = [];
-    void git.refs(repoId).then((r) => { taken = (r.refs?.local ?? []).map((b) => b.name); });
+    void git.refs(target).then((r) => { taken = (r.refs?.local ?? []).map((b) => b.name); });
     const raw = await confirmer.promptText(`New branch from ${status.branch}`, {
       title: 'Create branch',
       confirmLabel: 'Create',
@@ -299,14 +308,16 @@
       validate: (v) => refNameProblem(v, taken), // G-192: inline, before any request
     });
     const name = raw?.trim() ?? '';
-    if (!name) return;
-    const done = claimVerb(repoId, 'branch');
+    if (!name || repoId !== target) return;
+    const done = claimVerb(target, 'branch');
     if (!done) return;
     let failed = false;
     try {
-      const s = await git.checkout(repoId, { branch: name, create: true });
-      onstatus(s);
-      onrefresh?.();
+      const s = await git.checkout(target, { branch: name, create: true });
+      if (repoId === target) {
+        onstatus(s);
+        onrefresh?.();
+      }
       toasts.success('Branch created', name);
     } catch (e) {
       toastError('Couldn’t create the branch', e);
@@ -315,27 +326,30 @@
       done();
     }
     // A bad or taken name: re-open with what was typed, not an empty field.
-    if (failed) await doCreateBranch(name);
+    if (failed && repoId === target) await doCreateBranch(name);
   }
 
   const DONE = { save: 'Stashed', pop: 'Stash popped', apply: 'Stash applied', drop: 'Stash dropped' } as const;
   /** save | pop (the newest) | pop/apply/drop one stash by its SHA. */
   async function stashOp(op: 'save' | 'pop' | 'apply' | 'drop', s?: StashInfo, save?: { message: string; include_untracked: boolean }): Promise<void> {
-    const done = claimVerb(repoId, op === 'save' ? 'stash' : 'pop');
+    const target = repoId;
+    const done = claimVerb(target, op === 'save' ? 'stash' : 'pop');
     if (!done) return;
     try {
-      const st = await api.post<RepoStatusResp>(`/repos/${repoId}/stash`, s ? { op, sha: s.sha } : { op, ...save });
-      onstatus(st);
-      // The graph's STASHES section + stash node reload with it.
-      onrefresh?.();
-      void loadStashes().catch(() => {});
+      const st = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(target)}/stash`, s ? { op, sha: s.sha } : { op, ...save });
+      if (repoId === target) {
+        onstatus(st);
+        // The graph's STASHES section + stash node reload with it.
+        onrefresh?.();
+        void loadStashes(target).catch(() => {});
+      }
       // A conflicting pop/apply is a 200 with unmerged paths (git keeps the
       // stash entry) — guide the user into the resolver instead of claiming success.
       const conflicts = st.changes.filter((c) => c.kind === 'conflicted').length;
       if (conflicts > 0 && op !== 'drop') {
         toasts.warn(`${DONE[op]} with conflicts`, `${needResolution(conflicts)} — open "Resolve conflicts". The stash entry was kept.`);
       } else if (op === 'drop' && s) {
-        toastStashDropped(repoId, s, (u) => { onstatus(u); onrefresh?.(); void loadStashes().catch(() => {}); });
+        toastStashDropped(target, s, (u) => { if (repoId === target) { onstatus(u); onrefresh?.(); void loadStashes(target).catch(() => {}); } });
       } else {
         toasts.success(DONE[op], s?.ref);
       }
@@ -348,11 +362,12 @@
 
   /** G-241: the Stash button stays one click; this names the stash and can leave new files out. */
   async function stashWithMessage(): Promise<void> {
+    const target = repoId;
     const box = { label: 'Include untracked files', checked: true };
     const message = await confirmer.promptText('Stash the working changes as', {
       title: 'Stash changes', confirmLabel: 'Stash', placeholder: `WIP on ${status.branch}`, allowEmpty: true, checkbox: box,
     });
-    if (message !== null) await stashOp('save', undefined, { message, include_untracked: box.checked });
+    if (message !== null && repoId === target) await stashOp('save', undefined, { message, include_untracked: box.checked });
   }
 
   /** Pop's caret: every stash (pop / apply / drop), then the browser. */

@@ -385,9 +385,10 @@ impl TranscriptCache {
                     _ => None,
                 })
                 .collect();
-            if ready.len() <= MAX_ENTRIES
-                && ready.iter().map(|(_, bytes, _)| bytes).sum::<usize>() <= MAX_BYTES
-            {
+            let total_bytes = ready
+                .iter()
+                .fold(0usize, |acc, (_, bytes, _)| acc.saturating_add(*bytes));
+            if ready.len() <= MAX_ENTRIES && total_bytes <= MAX_BYTES {
                 break;
             }
             if let Some((key, _, _)) = ready.into_iter().min_by_key(|(_, _, t)| *t) {
@@ -769,5 +770,54 @@ mod tests {
         .unwrap();
         let third = cache.read_subagents_cached(&parent).unwrap();
         assert_eq!(third.len(), 2);
+    }
+
+    #[test]
+    fn evict_saturates_large_ready_byte_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let stamp = Stamp {
+            target: FileStamp::read(&file).unwrap(),
+            sidecars: None,
+        };
+        let snap = Arc::new(Snapshot {
+            folded: otto_transcript::fold_file(Provider::Claude, &file, Default::default())
+                .unwrap(),
+            subagents: Vec::new(),
+        });
+        let now = Instant::now();
+        let k1: Identity = (dir.path().to_path_buf(), file.clone(), "claude", None);
+        let k2: Identity = (
+            dir.path().to_path_buf(),
+            dir.path().join("b.jsonl"),
+            "claude",
+            None,
+        );
+        let mut entries = HashMap::new();
+        entries.insert(
+            k1.clone(),
+            Entry::Ready {
+                stamp: stamp.clone(),
+                value: Arc::clone(&snap),
+                bytes: usize::MAX,
+                touched: now - Duration::from_secs(10),
+            },
+        );
+        entries.insert(
+            k2.clone(),
+            Entry::Ready {
+                stamp,
+                value: snap,
+                bytes: 64,
+                touched: now,
+            },
+        );
+        TranscriptCache::evict(&mut entries);
+        assert!(
+            !entries.contains_key(&k1),
+            "oldest huge entry must be evicted without overflow panic"
+        );
+        assert!(entries.contains_key(&k2));
     }
 }

@@ -55,7 +55,7 @@
   // First list load: don't flash "No skill reviews yet" before it lands.
   let listLoading = $state(!initialReviewState.loaded);
   let selected = $state<SkillReview | null>(initialReviewState.selected);
-  let skillOpts = $state<SkillOpt[]>([]);
+  let skillOpts = $state.raw<SkillOpt[]>([]);
 
   // New-review form.
   let fSkill = $state(initialReviewState.fSkill);
@@ -94,14 +94,14 @@
   /** Skill sources that failed on the last load ("Library", "Bundled",
    *  "Provider") — named under the picker with Retry instead of a picker that
    *  silently lists fewer skills. */
-  let skillsFailed = $state<string[]>([]);
+  let skillsFailed = $state.raw<string[]>([]);
   let skillsLoading = $state(false);
   // A fulfilled empty list is different from a first-load failure.
   let inventory: { Library?: LibrarySkill[]; Bundled?: BundledSkillView[]; Provider?: ProviderSkillInfo[] } = {};
   let inventoryWorkspace = '';
   let inventorySeq = 0;
-  let staleSources = $state<string[]>([]);
-  const firstFailures = $derived(skillsFailed.filter(source => !staleSources.includes(source)));
+  let staleSources = $state.raw<string[]>([]);
+  const firstFailures = $derived.by(() => { const stale = new Set(staleSources); return skillsFailed.filter(source => !stale.has(source)); });
   const reviewers = $derived(fProviders.size ? [...fProviders] : [defaultAgentProvider()]);
   async function loadSkills(): Promise<void> {
     const seq = ++inventorySeq;

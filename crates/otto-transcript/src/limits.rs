@@ -194,7 +194,7 @@ fn window(slot: &str, w: &Value, taken_at: DateTime<Utc>) -> Option<LimitWindow>
     }
     .or_else(|| {
         let secs = w.get("resets_in_seconds").and_then(Value::as_i64)?;
-        taken_at.checked_add_signed(chrono::Duration::seconds(secs))
+        chrono::Duration::try_seconds(secs).and_then(|d| taken_at.checked_add_signed(d))
     });
     Some(LimitWindow {
         slot: slot.to_string(),
@@ -364,5 +364,16 @@ mod tests {
                 .count();
             assert!(n > 0, "{rel}");
         }
+    }
+
+    #[test]
+    fn extreme_resets_in_seconds_does_not_panic() {
+        let line = format!(
+            r#"{{"timestamp":"2026-11-16T16:44:28Z","type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":12.5,"resets_in_seconds":{}}}}}}}}}"#,
+            i64::MAX
+        );
+        let snap = snapshot(&line);
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(snap.windows[0].resets_at, None);
     }
 }

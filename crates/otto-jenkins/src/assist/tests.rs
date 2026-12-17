@@ -473,6 +473,11 @@ fn env_and_params_complete_inside_a_gstring_interpolation() {
     // Elsewhere in a string: nothing.
     assert!(labels(&a, &with(PIPE, "echo \"plain env.‸\"")).is_empty());
     assert!(labels(&a, &with(PIPE, "echo \"${other.‸}\"")).is_empty());
+    // A mid-character byte offset inside a multi-byte UTF-8 interpolation must never panic.
+    let multi = with(PIPE, "echo \"${/* é */ env.T}\"");
+    let p_multi = crate::dsl::parse(&multi);
+    let e_pos = multi.find('é').unwrap();
+    assert_eq!(spot(&p_multi, e_pos + 1), (Spot::Nothing, e_pos + 1));
 }
 
 /// U20: the Jenkinsfile's own `def` is what Groovy calls, not the library step.

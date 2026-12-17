@@ -97,7 +97,12 @@ pub fn resolve_candidates_blocking(req: FsResolveRequest, restricted: bool) -> F
             } else {
                 let dir_only = trimmed.len() > 1 && trimmed.ends_with('/');
                 let clean = if dir_only {
-                    trimmed.trim_end_matches('/')
+                    let stripped = trimmed.trim_end_matches('/');
+                    if stripped.is_empty() {
+                        "/"
+                    } else {
+                        stripped
+                    }
                 } else {
                     trimmed
                 };
@@ -138,4 +143,31 @@ pub fn resolve_candidates_blocking(req: FsResolveRequest, restricted: bool) -> F
         .collect();
 
     FsResolveResponse { results }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_leading_slashes_resolve_root_not_cwd() {
+        let cwd = std::env::temp_dir();
+        let req = FsResolveRequest {
+            candidates: vec!["//".into(), "///".into()],
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            roots: vec![],
+        };
+        let resp = resolve_candidates_blocking(req, false);
+        assert_eq!(resp.results.len(), 2);
+        for res in &resp.results {
+            assert!(res.exists);
+            assert!(res.is_dir);
+            assert_eq!(
+                res.path.as_deref(),
+                Some("/"),
+                "candidate {:?} must resolve to root, not cwd",
+                res.candidate
+            );
+        }
+    }
 }

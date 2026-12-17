@@ -379,10 +379,10 @@ pub fn validate_args_match(
             "args_match narrows a per-tool rule only".into(),
         ));
     }
-    let specs = crate::outward::otto_tool_specs();
+    let specs = crate::outward::otto_tool_specs_cached();
     let props = specs
         .iter()
-        .find(|s| s["name"] == format!("otto.{target}"))
+        .find(|s| s["name"].as_str().and_then(|n| n.strip_prefix("otto.")) == Some(target))
         .and_then(|s| s.pointer("/inputSchema/properties"))
         .and_then(Value::as_object);
     if want.contains_key(SLACK_MEMBER) {
@@ -686,6 +686,29 @@ mod tests {
         assert!(
             !is_active_catalog_toggle(&rules[1]),
             "a workspace rule is not the global switch"
+        );
+    }
+
+    #[test]
+    fn perf_guard_validate_args_match_uses_cached_tool_specs() {
+        let filter = BTreeMap::from([("connection_id".into(), "c1".into())]);
+        assert!(validate_args_match(TARGET_TOOL, "argocd_action", Some(filter.clone())).is_ok());
+        assert!(validate_args_match(
+            TARGET_TOOL,
+            "argocd_action",
+            Some(BTreeMap::from([("bogus_key".into(), "x".into())]))
+        )
+        .is_err());
+        let start = std::time::Instant::now();
+        for _ in 0..500 {
+            assert!(
+                validate_args_match(TARGET_TOOL, "argocd_action", Some(filter.clone())).is_ok()
+            );
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(100),
+            "500 cached validate_args_match calls took {:?}",
+            start.elapsed()
         );
     }
 }

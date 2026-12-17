@@ -167,9 +167,11 @@ impl StepHost for DaemonStepHost {
             for id in rt.family(thread).await {
                 pending.extend(repo.pending_for_session(&id).await.unwrap_or_default());
             }
+            let reported_ids: std::collections::HashSet<&str> =
+                reported.iter().map(|r| r.id.as_str()).collect();
             for a in pending
                 .iter()
-                .filter(|a| !reported.iter().any(|r| r.id == a.id))
+                .filter(|a| !reported_ids.contains(a.id.as_str()))
             {
                 let mut att = Attention::new(AttentionKind::Approval, &a.title, Utc::now());
                 att.via = Some(otto_core::agent_runtime::AttentionVia::Mcp);
@@ -177,9 +179,11 @@ impl StepHost for DaemonStepHost {
                 att.thread_id = a.requested_by_session_id.clone();
                 let _ = ev.send(StepEvent::NeedsYou(att));
             }
+            let pending_ids: std::collections::HashSet<&str> =
+                pending.iter().map(|a| a.id.as_str()).collect();
             for gone in reported
                 .iter()
-                .filter(|r| !pending.iter().any(|a| a.id == r.id))
+                .filter(|r| !pending_ids.contains(r.id.as_str()))
             {
                 let decided = repo.get(&gone.id).await.ok();
                 let _ = ev.send(StepEvent::Resumed {

@@ -146,6 +146,8 @@ pub(crate) fn sweep_dead_mux_dirs(parent: &Path) {
             || pid == std::process::id().to_string()
             || std::process::Command::new("kill")
                 .args(["-0", pid])
+                .stdin(quiet())
+                .stdout(quiet())
                 .stderr(quiet())
                 .status()
                 .is_ok_and(|s| s.success());

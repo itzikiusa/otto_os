@@ -141,9 +141,25 @@ impl Ctx {
     /// The enable-list read, resolving this connection's profile when set.
     fn enabled_path(&self) -> String {
         match &self.profiles {
-            Some(p) => format!("/mcp/otto-server/enabled?profiles={p}"),
+            Some(p) => format!(
+                "/mcp/otto-server/enabled?profiles={}",
+                Self::encode_query_val(p)
+            ),
             None => "/mcp/otto-server/enabled".to_string(),
         }
+    }
+
+    fn encode_query_val(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b',') {
+                out.push(b as char);
+            } else {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+        out
     }
 
     /// The resolved profile filter of an enable-list answer (only when this
@@ -624,5 +640,15 @@ mod tests {
             crate::mcp_tools::BoundedLine::Line
         );
         assert_eq!(std::str::from_utf8(&buf).unwrap().trim(), "{\"ok\":1}");
+    }
+
+    #[test]
+    fn enabled_path_percent_encodes_profiles_query_param() {
+        let mut c = ctx();
+        c.profiles = Some("git,issues&admin=1#frag 2%".into());
+        assert_eq!(
+            c.enabled_path(),
+            "/mcp/otto-server/enabled?profiles=git,issues%26admin%3D1%23frag%202%25"
+        );
     }
 }

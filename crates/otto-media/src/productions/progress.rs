@@ -94,12 +94,17 @@ pub fn steps_of(it: &Item, moves: bool) -> u32 {
 /// of its `heavy.sh` runs (its work folder `marker` in the arguments) is
 /// alive with no `lockf` holding a slot for it.
 pub async fn waits_for_heavy_slot(marker: &str) -> bool {
-    let ps = tokio::process::Command::new("/bin/ps")
-        .args(["-Aww", "-o", "command="])
-        .kill_on_drop(true)
-        .output()
-        .await;
-    let Ok(out) = ps else {
+    let ps = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::process::Command::new("/bin/ps")
+            .args(["-Aww", "-o", "command="])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    let Ok(Ok(out)) = ps else {
         return false;
     };
     let text = String::from_utf8_lossy(&out.stdout);
@@ -290,5 +295,10 @@ mod tests {
         let sorted = seen.clone();
         seen.sort_by(f64::total_cmp);
         assert_eq!(seen, sorted, "never backwards");
+    }
+
+    #[tokio::test]
+    async fn waits_for_heavy_slot_returns_false_for_absent_marker() {
+        assert!(!super::waits_for_heavy_slot("__otto_absent_heavy_marker_9f8a7b__").await);
     }
 }

@@ -93,13 +93,16 @@
   // Auto-select first matching leaf when searching if activeId is filtered out.
   $effect(() => {
     const q = searchQuery.trim();
-    if (!q) return;
-    const flatIds: string[] = [];
+    if (!q || visibleTree.length === 0) return;
+    let found = false;
     for (const top of visibleTree) {
-      flatIds.push(top.id);
-      for (const c of top.children ?? []) flatIds.push(c.id);
+      if (top.id === activeId) { found = true; break; }
+      for (const c of top.children ?? []) {
+        if (c.id === activeId) { found = true; break; }
+      }
+      if (found) break;
     }
-    if (flatIds.length > 0 && !flatIds.includes(activeId)) {
+    if (!found) {
       const firstLeaf = visibleTree[0]?.children?.[0]?.id ?? visibleTree[0]?.id;
       if (firstLeaf) activeId = firstLeaf;
     }

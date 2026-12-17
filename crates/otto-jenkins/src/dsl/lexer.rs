@@ -4,12 +4,6 @@
 
 use super::{Quote, Span, StrLit, SyntaxError, Token, TokenKind};
 
-/// Multi-character operators, longest first.
-const OPS: &[&str] = &[
-    "==~", "<=>", "..<", "?.", "*.", ".@", ".&", "->", "=~", "==", "!=", "<=", ">=", "&&", "||",
-    "++", "--", "+=", "-=", "*=", "/=", "%=", "**", "?:", "..", "::", "<<",
-];
-
 /// Identifiers after which a `/` starts a slashy string, not a division.
 const SLASHY_AFTER: &[&str] = &["return", "in", "case", "assert", "throw", "else"];
 
@@ -25,7 +19,7 @@ pub(super) fn lex(text: &str) -> Lexed {
         text,
         i: 0,
         out: Lexed {
-            tokens: Vec::new(),
+            tokens: Vec::with_capacity(text.len() / 6),
             comments: Vec::new(),
             errors: Vec::new(),
         },
@@ -134,11 +128,50 @@ impl Lexer<'_> {
                     }
                     self.push(TokenKind::Ident, start);
                 }
-                _ => {
-                    let len = OPS.iter().find(|op| self.starts(op)).map_or_else(
-                        || self.text[self.i..].chars().next().map_or(1, char::len_utf8),
-                        |op| op.len(),
-                    );
+                b => {
+                    let b1 = self.at(1);
+                    let len = match b {
+                        b'=' => {
+                            if b1 == b'=' && self.at(2) == b'~' {
+                                3
+                            } else if matches!(b1, b'=' | b'~') {
+                                2
+                            } else {
+                                1
+                            }
+                        }
+                        b'<' => {
+                            if b1 == b'=' && self.at(2) == b'>' {
+                                3
+                            } else if matches!(b1, b'=' | b'<') {
+                                2
+                            } else {
+                                1
+                            }
+                        }
+                        b'.' => {
+                            if b1 == b'.' && self.at(2) == b'<' {
+                                3
+                            } else if matches!(b1, b'.' | b'@' | b'&') {
+                                2
+                            } else {
+                                1
+                            }
+                        }
+                        b'?' if matches!(b1, b'.' | b':') => 2,
+                        b'*' if matches!(b1, b'.' | b'=' | b'*') => 2,
+                        b'-' if matches!(b1, b'>' | b'-' | b'=') => 2,
+                        b'!' if b1 == b'=' => 2,
+                        b'>' if b1 == b'=' => 2,
+                        b'&' if b1 == b'&' => 2,
+                        b'|' if b1 == b'|' => 2,
+                        b'+' if matches!(b1, b'+' | b'=') => 2,
+                        b'/' if b1 == b'=' => 2,
+                        b'%' if b1 == b'=' => 2,
+                        b':' if b1 == b':' => 2,
+                        0x00..=0x7f => 1,
+                        _ => self.text[self.i..].chars().next().map_or(1, char::len_utf8),
+                    };
                     self.i += len;
                     self.push(TokenKind::Op, start);
                 }

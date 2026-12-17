@@ -20,7 +20,7 @@
   }
   let { sessionId, onclose }: Props = $props();
 
-  let stories = $state<ProductStory[]>([]);
+  let stories = $state.raw<ProductStory[]>([]);
   let loading = $state(true);
   let query = $state('');
   let attaching = $state(false);

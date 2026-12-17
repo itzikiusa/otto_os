@@ -125,15 +125,16 @@ export function parseSection(
  * Display order: by group (GUIDE_GROUPS), then Basics in reading order and
  * modules in sidebar order (`moduleOrder`: sidebar ids), then by title.
  */
+const GUIDE_GROUP_RANK = new Map<GuideGroup, number>(GUIDE_GROUPS.map((g, i) => [g, i]));
+const BASICS_RANK = new Map<string, number>(BASICS_ORDER.map((id, i) => [id, i]));
+
 export function orderSections(sections: GuideSection[], moduleOrder: string[] = []): GuideSection[] {
-  const rank = (s: GuideSection): number => {
-    const list = s.group === 'Basics' ? BASICS_ORDER : moduleOrder;
-    const i = list.indexOf(s.id);
-    return i < 0 ? Number.MAX_SAFE_INTEGER : i;
-  };
+  const modRank = new Map<string, number>(moduleOrder.map((id, i) => [id, i]));
+  const rank = (s: GuideSection): number =>
+    (s.group === 'Basics' ? BASICS_RANK : modRank).get(s.id) ?? Number.MAX_SAFE_INTEGER;
   return [...sections].sort(
     (a, b) =>
-      GUIDE_GROUPS.indexOf(a.group) - GUIDE_GROUPS.indexOf(b.group) ||
+      (GUIDE_GROUP_RANK.get(a.group) ?? -1) - (GUIDE_GROUP_RANK.get(b.group) ?? -1) ||
       rank(a) - rank(b) ||
       a.title.localeCompare(b.title),
   );

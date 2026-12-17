@@ -111,15 +111,18 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
         return false;
     }
     let first = nb[0];
+    let first_is_alpha = first.is_ascii_lowercase();
+    let tail = &nb[1..];
     let limit = hb.len() - nb.len();
     let mut i = 0;
     while i <= limit {
-        if hb[i].to_ascii_lowercase() == first
-            && hb[i + 1..i + nb.len()]
-                .iter()
-                .zip(&nb[1..])
-                .all(|(h, n)| h.to_ascii_lowercase() == *n)
-        {
+        let b = hb[i];
+        let matched = if first_is_alpha {
+            (b | 0x20) == first
+        } else {
+            b == first
+        };
+        if matched && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(tail) {
             return true;
         }
         i += 1;

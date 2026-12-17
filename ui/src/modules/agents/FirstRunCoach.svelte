@@ -7,7 +7,7 @@
   // seeded with a friendly starter prompt. Every step reuses an existing API —
   // no new backend is invented here. Dismissable; the dismissal is remembered
   // per-machine so it doesn't nag after the user has found their footing.
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import { contextApi } from '../../lib/api/context';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { copyWithToast } from '../../lib/clipboard';
@@ -47,6 +47,8 @@
   const hasAgentCli = $derived(agentTools.some((t) => t.found));
   // The provider names whose CLI is actually present.
   const foundProviders = $derived(agentTools.filter((t) => t.found).map((t) => t.name));
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; });
   let checkingProviders = $state(false);
   let providerCheckFailed = $state(false);
 
@@ -55,9 +57,10 @@
     checkingProviders = true;
     providerCheckFailed = false;
     try {
-      providerCheckFailed = !(await auth.refreshMeta());
+      const ok = await auth.refreshMeta();
+      if (!destroyed) providerCheckFailed = !ok;
     } finally {
-      checkingProviders = false;
+      if (!destroyed) checkingProviders = false;
     }
   }
 
@@ -120,7 +123,7 @@
   // We only surface the ones Otto actually ships (matched against /library/bundled),
   // so the list never advertises a skill that isn't installable.
   const RECOMMENDED = ['grill', 'correctness-review', 'security-review', 'insights'];
-  let bundled: BundledSkill[] = $state([]);
+  let bundled: BundledSkill[] = $state.raw([]);
   let skillsLoaded = $state(false);
   let skillsLoading = $state(false);
   let skillsError = $state<string | null>(null);
@@ -141,13 +144,18 @@
     skillsLoading = true;
     skillsError = null;
     try {
-      bundled = await contextApi.listBundled();
+      const list = await contextApi.listBundled();
+      if (destroyed) return;
+      bundled = list;
     } catch (e) {
+      if (destroyed) return;
       // Optional setup must stay recoverable without blocking the first agent.
       skillsError = loadErrorText(e);
     } finally {
-      skillsLoaded = true;
-      skillsLoading = false;
+      if (!destroyed) {
+        skillsLoaded = true;
+        skillsLoading = false;
+      }
     }
   }
 
@@ -159,15 +167,17 @@
   }
 
   async function installSkill(s: BundledSkill): Promise<void> {
+    if (installingAll || skillBusy.has(s.name)) return;
     setSkillBusy(s.name, true);
     try {
       await contextApi.installBundled(s.name);
+      if (destroyed) return;
       toasts.success('Skill installed', s.name);
       await loadSkills();
     } catch (e) {
-      toastError('Couldn’t install the skill', e);
+      if (!destroyed) toastError('Couldn’t install the skill', e);
     } finally {
-      setSkillBusy(s.name, false);
+      if (!destroyed) setSkillBusy(s.name, false);
     }
   }
   const missingSkills = $derived(
@@ -175,19 +185,28 @@
   );
   let installingAll = $state(false);
   async function installAllSkills(): Promise<void> {
-    if (installingAll || missingSkills.length === 0) return;
+    const targets = [...missingSkills];
+    if (installingAll || targets.length === 0) return;
     installingAll = true;
+    let installed = 0;
     try {
-      for (const s of missingSkills) {
+      for (const s of targets) {
+        if (destroyed) return;
         setSkillBusy(s.name, true);
-        try { await contextApi.installBundled(s.name); } finally { setSkillBusy(s.name, false); }
+        try {
+          await contextApi.installBundled(s.name);
+          installed++;
+        } finally {
+          if (!destroyed) setSkillBusy(s.name, false);
+        }
       }
-      toasts.success('Skills installed', `${missingSkills.length} recommended skills installed.`);
+      if (destroyed) return;
+      toasts.success('Skills installed', `${installed} recommended skills installed.`);
       await loadSkills();
     } catch (e) {
-      toastError('Couldn’t install all skills', e);
+      if (!destroyed) toastError('Couldn’t install all skills', e);
     } finally {
-      installingAll = false;
+      if (!destroyed) installingAll = false;
     }
   }
 
@@ -226,12 +245,13 @@
         },
         { route: true },
       );
+      if (destroyed) return;
       remember();
       ondismiss();
     } catch (e) {
-      toastError('Couldn’t start session', e);
+      if (!destroyed) toastError('Couldn’t start session', e);
     } finally {
-      launchBusy = false;
+      if (!destroyed) launchBusy = false;
     }
   }
 

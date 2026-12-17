@@ -66,6 +66,12 @@ async fn reap_orphaned_agents_on_startup_inner(ctx: Arc<dyn ProductRunHost>) {
         agents.len()
     );
 
+    // Multiple unfinished lens agents routinely belong to the same analysis and
+    // story; memoize both lookups across the pass instead of re-querying SQLite
+    // once per agent.
+    let mut analyses_cache = std::collections::HashMap::new();
+    let mut stories_cache = std::collections::HashMap::new();
+
     for agent in agents {
         // The summarizer is not a lens: re-running it through the lens retry
         // would store lens findings on the summarizer row (S4-10).
@@ -82,37 +88,51 @@ async fn reap_orphaned_agents_on_startup_inner(ctx: Arc<dyn ProductRunHost>) {
                 .await;
             continue;
         }
-        let analysis = match ctx.product_repo().get_analysis(&agent.analysis_id).await {
-            Ok(a) => a,
-            Err(_) => {
-                let _ = ctx
-                    .product_repo()
-                    .set_agent_status(
-                        &agent.id,
-                        "error",
-                        None,
-                        Some("interrupted (restart); analysis gone"),
-                        true,
-                    )
-                    .await;
-                continue;
-            }
+        if !analyses_cache.contains_key(&agent.analysis_id) {
+            let fetched = ctx
+                .product_repo()
+                .get_analysis(&agent.analysis_id)
+                .await
+                .ok();
+            analyses_cache.insert(agent.analysis_id.clone(), fetched);
+        }
+        let Some(analysis) = analyses_cache
+            .get(&agent.analysis_id)
+            .and_then(Option::as_ref)
+            .cloned()
+        else {
+            let _ = ctx
+                .product_repo()
+                .set_agent_status(
+                    &agent.id,
+                    "error",
+                    None,
+                    Some("interrupted (restart); analysis gone"),
+                    true,
+                )
+                .await;
+            continue;
         };
-        let story = match ctx.product_repo().get_story(&analysis.story_id).await {
-            Ok(s) => s,
-            Err(_) => {
-                let _ = ctx
-                    .product_repo()
-                    .set_agent_status(
-                        &agent.id,
-                        "error",
-                        None,
-                        Some("interrupted (restart); story gone"),
-                        true,
-                    )
-                    .await;
-                continue;
-            }
+        if !stories_cache.contains_key(&analysis.story_id) {
+            let fetched = ctx.product_repo().get_story(&analysis.story_id).await.ok();
+            stories_cache.insert(analysis.story_id.clone(), fetched);
+        }
+        let Some(story) = stories_cache
+            .get(&analysis.story_id)
+            .and_then(Option::as_ref)
+            .cloned()
+        else {
+            let _ = ctx
+                .product_repo()
+                .set_agent_status(
+                    &agent.id,
+                    "error",
+                    None,
+                    Some("interrupted (restart); story gone"),
+                    true,
+                )
+                .await;
+            continue;
         };
 
         if agent.resume_count >= MAX_RESUME_ATTEMPTS {

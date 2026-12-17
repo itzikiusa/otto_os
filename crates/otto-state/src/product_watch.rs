@@ -33,27 +33,60 @@ impl ProductRepo {
                 .bind(answer).bind(&now).bind(id).bind(story)
                 .execute(&mut *tx).await.map_err(dberr("reconcile answer"))?;
         }
-        for q in questions {
-            if &q.story_id != story {
-                return Err(otto_core::Error::Invalid(
-                    "reconcile question belongs to another story".into(),
-                ));
-            }
-            sqlx::query("INSERT INTO product_questions (id, story_id, analysis_id, text, rationale, category, status, answer, posted_ref, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'open', NULL, NULL, ?, ?, ?)")
-                .bind(new_id()).bind(story).bind(&q.analysis_id).bind(&q.text).bind(&q.rationale)
-                .bind(&q.category).bind(&q.created_by).bind(&now).bind(&now)
-                .execute(&mut *tx).await.map_err(dberr("reconcile new question"))?;
+        // Validate story ownership upfront before batched writes so invalid input fails cleanly.
+        if questions.iter().any(|q| &q.story_id != story) {
+            return Err(otto_core::Error::Invalid(
+                "reconcile question belongs to another story".into(),
+            ));
         }
-        for event in events {
-            if &event.story_id != story {
-                return Err(otto_core::Error::Invalid(
-                    "reconcile event belongs to another story".into(),
-                ));
-            }
-            sqlx::query("INSERT INTO product_events (id, story_id, section, kind, summary, actor_id, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-                .bind(new_id()).bind(story).bind(&event.section).bind(&event.kind).bind(&event.summary)
-                .bind(&event.actor_id).bind(&event.meta_json).bind(&now)
-                .execute(&mut *tx).await.map_err(dberr("reconcile event"))?;
+        if events.iter().any(|e| &e.story_id != story) {
+            return Err(otto_core::Error::Invalid(
+                "reconcile event belongs to another story".into(),
+            ));
+        }
+        for chunk in questions.chunks(80) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO product_questions \
+                 (id, story_id, analysis_id, text, rationale, category, status, answer, posted_ref, created_by, created_at, updated_at) ",
+            );
+            qb.push_values(chunk, |mut b, q| {
+                b.push_bind(new_id())
+                    .push_bind(story)
+                    .push_bind(&q.analysis_id)
+                    .push_bind(&q.text)
+                    .push_bind(&q.rationale)
+                    .push_bind(&q.category)
+                    .push("'open'")
+                    .push("NULL")
+                    .push("NULL")
+                    .push_bind(&q.created_by)
+                    .push_bind(&now)
+                    .push_bind(&now);
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("reconcile new question"))?;
+        }
+        for chunk in events.chunks(100) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO product_events \
+                 (id, story_id, section, kind, summary, actor_id, meta_json, created_at) ",
+            );
+            qb.push_values(chunk, |mut b, event| {
+                b.push_bind(new_id())
+                    .push_bind(story)
+                    .push_bind(&event.section)
+                    .push_bind(&event.kind)
+                    .push_bind(&event.summary)
+                    .push_bind(&event.actor_id)
+                    .push_bind(&event.meta_json)
+                    .push_bind(&now);
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("reconcile event"))?;
         }
         tx.commit()
             .await

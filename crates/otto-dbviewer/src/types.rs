@@ -1044,13 +1044,31 @@ pub fn label_batch_entry(result: &mut QueryResult, statement: &str) {
 /// single spaces and appends `…` (keeping the whole string ≤80 chars) when clipped.
 pub fn statement_preview(statement: &str) -> String {
     const MAX: usize = 80;
-    let collapsed = statement.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() > MAX {
-        let kept: String = collapsed.chars().take(MAX - 1).collect();
-        format!("{kept}…")
-    } else {
-        collapsed
+    let mut out = String::with_capacity(MAX + 4);
+    let mut chars = 0usize;
+    let mut first_word = true;
+    for word in statement.split_whitespace() {
+        if !first_word {
+            if chars == MAX {
+                out.pop();
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            chars += 1;
+        }
+        first_word = false;
+        for ch in word.chars() {
+            if chars == MAX {
+                out.pop();
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            chars += 1;
+        }
     }
+    out
 }
 
 // --- Autocomplete -----------------------------------------------------------
@@ -1804,14 +1822,13 @@ pub fn approx_json_len(v: &serde_json::Value) -> usize {
         Value::Null => 4,
         Value::Bool(_) => 5,
         Value::Number(_) => 12,
-        Value::String(s) => s.len() + 2,
-        Value::Array(a) => 2 + a.iter().map(|x| approx_json_len(x) + 1).sum::<usize>(),
-        Value::Object(o) => {
-            2 + o
-                .iter()
-                .map(|(k, x)| k.len() + 4 + approx_json_len(x))
-                .sum::<usize>()
-        }
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(a) => a.iter().fold(2usize, |acc, x| {
+            acc.saturating_add(approx_json_len(x).saturating_add(1))
+        }),
+        Value::Object(o) => o.iter().fold(2usize, |acc, (k, x)| {
+            acc.saturating_add(k.len().saturating_add(4).saturating_add(approx_json_len(x)))
+        }),
     }
 }
 
@@ -1874,11 +1891,13 @@ pub fn cap_cell_tracked(v: serde_json::Value, truncated: &mut bool) -> serde_jso
     use serde_json::Value;
     match v {
         Value::String(s) => {
-            let len = s.chars().count();
-            if len > MAX_CELL_CHARS {
+            if s.len() <= MAX_CELL_CHARS {
+                return Value::String(s);
+            }
+            if let Some((at, _)) = s.char_indices().nth(MAX_CELL_CHARS) {
                 *truncated = true;
-                let kept: String = s.chars().take(MAX_CELL_CHARS).collect();
-                Value::String(format!("{kept}…[truncated {} chars]", len - MAX_CELL_CHARS))
+                let rest = s[at..].chars().count();
+                Value::String(format!("{}…[truncated {rest} chars]", &s[..at]))
             } else {
                 Value::String(s)
             }
@@ -3253,5 +3272,54 @@ mod tests {
             baseline,
             "transient ClickHouse session params must not invalidate cache_key"
         );
+    }
+
+    #[test]
+    fn perf_guard_statement_preview_bounded_streaming_parity() {
+        assert_eq!(
+            statement_preview("  SELECT\n\t1  FROM   t  "),
+            "SELECT 1 FROM t"
+        );
+        // Exact 80-char boundary (no ellipsis)
+        let exact_80 = format!("{} a", "x".repeat(78));
+        assert_eq!(statement_preview(&exact_80), exact_80);
+        // 81 chars across space boundary -> 79 chars + ellipsis
+        let over_80_space = format!("{} a", "x".repeat(79));
+        assert_eq!(
+            statement_preview(&over_80_space),
+            format!("{}…", "x".repeat(79))
+        );
+        // 82 chars where first word is 80 chars -> 79 chars + ellipsis
+        let over_80_word = format!("{} a", "x".repeat(80));
+        assert_eq!(
+            statement_preview(&over_80_word),
+            format!("{}…", "x".repeat(79))
+        );
+        // 1 MiB bulk statement stops in O(80)
+        let huge = format!("INSERT INTO t VALUES {}", "(1,2,3),".repeat(130_000));
+        let preview = statement_preview(&huge);
+        assert_eq!(preview.chars().count(), 80);
+        assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn perf_guard_cap_cell_tracked_parity() {
+        let mut trunc = false;
+        let short = cap_cell_tracked(serde_json::Value::String("café".into()), &mut trunc);
+        assert!(!trunc);
+        assert_eq!(short, serde_json::Value::String("café".into()));
+
+        // Multi-byte UTF-8 string whose byte length exceeds MAX_CELL_CHARS but char count does not.
+        let exact_chars = "é".repeat(MAX_CELL_CHARS);
+        assert!(exact_chars.len() > MAX_CELL_CHARS);
+        let kept = cap_cell_tracked(serde_json::Value::String(exact_chars.clone()), &mut trunc);
+        assert!(!trunc);
+        assert_eq!(kept, serde_json::Value::String(exact_chars));
+
+        // 3 chars over the cap must truncate with exact remaining char count.
+        let over = format!("{}xyz", "é".repeat(MAX_CELL_CHARS));
+        let capped = cap_cell_tracked(serde_json::Value::String(over), &mut trunc);
+        assert!(trunc);
+        assert!(capped.as_str().unwrap().ends_with("…[truncated 3 chars]"));
     }
 }

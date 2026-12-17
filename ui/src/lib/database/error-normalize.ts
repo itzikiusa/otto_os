@@ -94,8 +94,10 @@ function capital(s: string): string {
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
 }
 
+const ERR_US_INT_FMT = new Intl.NumberFormat('en-US');
+
 function fmtCount(n: number): string {
-  return n.toLocaleString('en-US');
+  return ERR_US_INT_FMT.format(n);
 }
 
 /** 1-based character offset (Postgres POSITION) → line/col in `statement`. */

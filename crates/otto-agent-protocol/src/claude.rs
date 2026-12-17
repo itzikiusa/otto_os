@@ -207,7 +207,7 @@ pub struct ClaudeDriver {
     /// Root tool calls that asked for `run_in_background`: (tool, label).
     bg_inputs: tasks::BgInputs,
     /// Task ids already finished (a late duplicate frame is ignored).
-    finished: Vec<String>,
+    finished: std::collections::VecDeque<String>,
     /// The background list last reported.
     reported_background: Vec<BackgroundTask>,
     /// This process's running `result.total_cost_usd` (it sums every turn
@@ -263,7 +263,7 @@ impl ClaudeDriver {
             agents: HashMap::new(),
             sub_tools: HashMap::new(),
             bg_inputs: HashMap::new(),
-            finished: Vec::new(),
+            finished: std::collections::VecDeque::new(),
             reported_background: Vec::new(),
             cost_total: 0.0,
             plan: false,

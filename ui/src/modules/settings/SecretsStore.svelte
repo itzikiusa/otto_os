@@ -8,7 +8,7 @@
   // secret is copied into secrets.enc (sealed with one master key kept in the
   // macOS Keychain), verified to read back, and only then is the plaintext
   // file wiped and deleted. Never automatic — the Keychain may prompt.
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { api } from '../../lib/api/client';
   import type { SecretsStatus, SecretsMigrationReport, SecretsResetStoreResp } from '../../lib/api/types';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -26,20 +26,28 @@
   let actionError = $state('');
   const msg = (e: unknown): string => loadErrorText(e);
 
+  let loadSeq = 0;
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; ++loadSeq; });
+
   async function load(): Promise<boolean> {
+    const seq = ++loadSeq;
     loading = true;
     loadError = '';
     try {
-      status = await api.get<SecretsStatus>('/admin/secrets/status');
+      const next = await api.get<SecretsStatus>('/admin/secrets/status');
+      if (destroyed || seq !== loadSeq) return false;
+      status = next;
       // The status bar chip and the nav dot read the shared copy: a Secure
       // here clears them without another read.
-      daemonStatus.setSecrets(status);
+      daemonStatus.setSecrets(next);
       return true;
     } catch (e) {
+      if (destroyed || seq !== loadSeq) return false;
       loadError = loadErrorText(e);
       return false;
     } finally {
-      loading = false;
+      if (!destroyed && seq === loadSeq) loading = false;
     }
   }
   onMount(load);
@@ -57,7 +65,7 @@
   };
 
   async function secure() {
-    if (!status) return;
+    if (!status || securing || resetting) return;
     const n = status.plaintext_entries;
     const ok = await confirmer.ask(
       `Encrypt ${plural(n, 'stored secret')} (connection passwords, Slack/Telegram tokens, accounts)? ` +
@@ -66,19 +74,22 @@
         'If anything fails, nothing changes. Integrations keep working; no restart needed.',
       { title: 'Secure secrets', confirmLabel: 'Encrypt secrets' },
     );
-    if (!ok) return;
+    if (!ok || destroyed || securing || resetting) return;
     securing = true;
     actionError = '';
     try {
       const r = await api.post<SecretsMigrationReport>('/admin/secrets/secure', { confirm: true });
+      if (destroyed) return;
       toasts.success('Secrets encrypted', `${plural(r.migrated, 'secret')} moved; the plaintext file was deleted.`);
       await load();
     } catch (e) {
+      if (destroyed) return;
       // A failure AFTER the switch (final live check) leaves the daemon on the
       // encrypted store with the plaintext already removed — "not changed"
       // would be false there. Re-read the status to tell the two apart, and
       // never make a definitive claim if the status re-read itself failed.
       const confirmed = await load();
+      if (destroyed) return;
       const after = status as SecretsStatus | null;
       if (!confirmed) {
         actionError = `Secret migration outcome could not be confirmed (${loadError}). Retry reading status before trying again. ${msg(e)}`;
@@ -91,7 +102,7 @@
             : `Secrets were not changed. ${msg(e)}`;
       }
     } finally {
-      securing = false;
+      if (!destroyed) securing = false;
     }
   }
 
@@ -99,6 +110,7 @@
   // from the Keychain, so every secret save fails. The daemon refuses (409)
   // while the file is still readable, so this can't discard working secrets.
   async function resetStore() {
+    if (resetting || securing) return;
     const ok = await confirmer.ask(
       'Use this only when saving a secret fails because the encryption key is missing from your macOS Keychain. ' +
         'Otto moves the unreadable secrets.enc aside to secrets.enc.orphaned-<time> in its data folder. The file is kept, ' +
@@ -106,20 +118,21 @@
         'until you enter them again. If the store is still readable, nothing changes.',
       { title: 'Reset secret store', confirmLabel: 'Move file aside', danger: true },
     );
-    if (!ok) return;
+    if (!ok || destroyed || resetting || securing) return;
     resetting = true;
     actionError = '';
     try {
       const r = await api.post<SecretsResetStoreResp>('/admin/secrets/reset-store', { confirm: true });
+      if (destroyed) return;
       toasts.success(
         'Secret store reset',
         r.set_aside ? `The unreadable file was kept at ${r.set_aside}. Re-enter your secrets.` : 'There was no secret file to move.',
       );
       await load();
     } catch (e) {
-      actionError = `The secret store was not changed. ${msg(e)}`;
+      if (!destroyed) actionError = `The secret store was not changed. ${msg(e)}`;
     } finally {
-      resetting = false;
+      if (!destroyed) resetting = false;
     }
   }
 </script>

@@ -1061,3 +1061,29 @@ async fn after_a_restart_a_queued_reviewer_honors_configured_max_attempts() {
         "max_attempts: Some(1) must cap queued reviewer launches to 1 attempt on restart"
     );
 }
+
+#[tokio::test]
+async fn keep_periods_clamps_extreme_settings_without_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = otto_state::open(&dir.path().join("otto.db")).await.unwrap();
+    let settings = otto_state::SettingsRepo::new(pool);
+    settings
+        .put(
+            "workflow_thread_retention_success_hours",
+            &serde_json::json!(i64::MAX),
+        )
+        .await
+        .unwrap();
+    settings
+        .put(
+            "workflow_thread_retention_failed_hours",
+            &serde_json::json!(-50),
+        )
+        .await
+        .unwrap();
+    let (keep_success, keep_failed) = keep_periods(&settings).await;
+    assert_eq!(keep_success, chrono::Duration::hours(MAX_RETENTION_HOURS));
+    assert_eq!(keep_failed, chrono::Duration::hours(168));
+    // Must not overflow when added to Utc::now().
+    assert!(Utc::now().checked_add_signed(keep_success).is_some());
+}

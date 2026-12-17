@@ -2,10 +2,12 @@
   // "Run on…" saved target groups: pick a saved set of targets in one click,
   // save the current selection under a name, or delete one. Per workspace, in
   // localStorage; a member connection deleted since is dropped, never run on.
+  import { onDestroy } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { plural } from '../../lib/plural';
+  import { lsGet, lsSet } from '../../lib/storage';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { groupsKey, liveGroup, readGroups, withGroup, type TargetGroup, type TargetSelection } from './multi-run';
 
@@ -17,23 +19,28 @@
   }
   let { selection, live, onapply }: Props = $props();
 
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; });
   const key = $derived(groupsKey(ws.currentId ?? ''));
   let groups = $state.raw<TargetGroup[]>([]);
   $effect(() => {
-    groups = readGroups(localStorage.getItem(key));
+    groups = readGroups(lsGet(key));
   });
-  function store(next: TargetGroup[]): void {
-    groups = next;
-    localStorage.setItem(key, JSON.stringify(next));
+  function store(next: TargetGroup[], targetKey = key): void {
+    if (targetKey === key) groups = next;
+    lsSet(targetKey, JSON.stringify(next));
   }
 
   async function saveAs(): Promise<void> {
+    const targetKey = key;
+    const snap = $state.snapshot(selection);
     const name = (await confirmer.promptText('Pick these targets again in one click from Groups.', {
       title: 'Save targets as a group',
       confirmLabel: 'Save',
       placeholder: 'All staging shards',
     }))?.trim();
-    if (name) store(withGroup(groups, { name, ...$state.snapshot(selection) }));
+    if (!name || destroyed || key !== targetKey) return;
+    store(withGroup(groups, { name, ...snap }), targetKey);
   }
 
   function open(e: MouseEvent): void {

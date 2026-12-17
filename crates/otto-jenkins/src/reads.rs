@@ -82,10 +82,44 @@ pub struct JobList {
     pub next_offset: Option<usize>,
 }
 
+pub(crate) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let first_is_alpha = first.is_ascii_lowercase();
+    let last = hb.len() - nb.len();
+    for i in 0..=last {
+        let b = hb[i];
+        let matched = if first_is_alpha {
+            (b | 0x20) == first
+        } else {
+            b == first
+        };
+        if matched && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(&nb[1..]) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The tree depth-first, filtered by `q` (case-insensitive, in the full name).
 pub fn flatten(nodes: Vec<JobNode>, q: &str, out: &mut Vec<JobRow>) {
+    let ascii_lower_q = q.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase());
     for n in nodes {
-        if n.full_name.to_lowercase().contains(q) {
+        let matches = if q.is_empty() {
+            true
+        } else if ascii_lower_q {
+            contains_ascii_ci(&n.full_name, q)
+        } else {
+            n.full_name.to_lowercase().contains(q)
+        };
+        if matches {
             out.push(JobRow {
                 full_name: n.full_name,
                 kind: n.kind,

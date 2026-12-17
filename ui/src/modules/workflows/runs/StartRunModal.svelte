@@ -272,7 +272,7 @@
         return;
       }
       const body: RunWorkflowReq = { input: snapInput, ...(snapReviewMode ? { review_mode: snapReviewMode } : {}) };
-      const started = await post(() => api.post<WorkflowRun>(`/workflows/${targetId}/run`, body),
+      const started = await post(() => api.post<WorkflowRun>(`/workflows/${encodeURIComponent(targetId)}/run`, body),
         () => !disposed && wf?.id === targetId);
       if (disposed) return;
       saveRecentInput(targetId, snapInput);

@@ -130,6 +130,24 @@
   $effect(() => {
     if (needsAuth && !waitingForDaemon) untrack(() => void startBoot());
   });
+  // Arm the bounded startup-readiness warming window once the authenticated
+  // shell mounts (or when standalone guest/desktop routes open) so fast UI
+  // mounts never flash premature error banners while ottod / alt_loopback_base
+  // finishes warming up.
+  let armedReadyWarm = false;
+  $effect.pre(() => {
+    if (auth.phase === 'ready') {
+      if (!armedReadyWarm) {
+        armedReadyWarm = true;
+        daemonReads.warming();
+      }
+    } else {
+      armedReadyWarm = false;
+    }
+  });
+  if (['bar', 'tray', 's', 'room', 'pair'].includes(router.module) || initialIdeGuest) {
+    daemonReads.warming();
+  }
 
   // Device telemetry is administrator opt-in. Capture no guest/member activity.
   $effect(() => {

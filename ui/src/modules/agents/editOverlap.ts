@@ -138,6 +138,8 @@ export function localEditFiles(
   return { loaded, files };
 }
 
+const EDIT_OVERLAP_COLLATOR = new Intl.Collator();
+
 export function sharedEdits(
   rows: readonly { session: Session; stale: boolean }[], repos: readonly Pick<Repo, 'workspace_id' | 'path'>[], records: Input, now: number,
 ) {
@@ -148,6 +150,6 @@ export function sharedEdits(
     const owners = [...file.owners.values()];
     shared.push({ key, path: file.path, checkout: file.checkout, owners, range: overlap(owners) });
   }
-  shared.sort((a, b) => Number(!!b.range) - Number(!!a.range) || a.path.localeCompare(b.path));
+  shared.sort((a, b) => Number(!!b.range) - Number(!!a.range) || EDIT_OVERLAP_COLLATOR.compare(a.path, b.path));
   return { loaded, shared };
 }

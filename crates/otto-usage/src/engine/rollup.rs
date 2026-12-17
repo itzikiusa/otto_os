@@ -392,9 +392,10 @@ impl UsageEngine {
             return Ok(());
         }
 
-        let retention_days = self.config().retention_days.max(1);
-        let raw_ttl_cutoff =
-            chrono::Local::now().date_naive() - chrono::Duration::days(i64::from(retention_days));
+        let raw_ttl_cutoff = raw_ttl_cutoff_date(
+            chrono::Local::now().date_naive(),
+            self.config().retention_days,
+        );
 
         for chunk in dirty_snap.chunks(ROLLUP_REFRESH_CHUNK) {
             let mut replace_dates = Vec::new();
@@ -674,6 +675,16 @@ fn push_dates_from_ts(out: &mut BTreeSet<String>, ts: Option<&str>) {
     out.insert(event_date_from_ts(ts));
 }
 
+/// Safe raw-TTL cutoff date clamped to `1..=36_500` days (100 years) so
+/// extreme `u32` retention settings never overflow `NaiveDate` subtraction.
+fn raw_ttl_cutoff_date(today: chrono::NaiveDate, retention_days: u32) -> chrono::NaiveDate {
+    const MAX_RETENTION_DAYS: u32 = 36_500;
+    let days = i64::from(retention_days.clamp(1, MAX_RETENTION_DAYS));
+    chrono::Duration::try_days(days)
+        .and_then(|d| today.checked_sub_signed(d))
+        .unwrap_or(chrono::NaiveDate::MIN)
+}
+
 /// Fast zero-DOM scan of a `JSONEachRow` payload for `"event_date"` / `"ts"`
 /// values, returning the distinct `YYYY-MM-DD` dates touched by the batch
 /// (falling back to today in the host timezone when a line carries neither).
@@ -685,7 +696,7 @@ pub(super) fn extract_dates_from_ndjson(payload: &str) -> Vec<String> {
             continue;
         }
         if let Some(val) = extract_json_string_field(trimmed, "\"event_date\"") {
-            if val.len() >= 10 && is_valid_ymd(&val[..10]) {
+            if val.len() >= 10 && val.is_char_boundary(10) && is_valid_ymd(&val[..10]) {
                 dates.insert(val[..10].to_string());
                 continue;
             }
@@ -883,5 +894,26 @@ mod tests {
         assert_eq!(c("2026-06-11"), RollupDateClass::VerifyRaw);
         assert_eq!(c("2026-06-20"), RollupDateClass::Replace);
         assert_eq!(c("garbage"), RollupDateClass::Skip);
+    }
+
+    #[test]
+    fn extract_dates_from_ndjson_handles_multibyte_utf8_at_byte_10_without_panicking() {
+        let payload = "{\"event_date\":\"2026-06-1🔥\",\"ts\":\"2026-06-15T12:00:00Z\"}\n";
+        let dates = extract_dates_from_ndjson(payload);
+        assert_eq!(dates.len(), 1);
+    }
+
+    #[test]
+    fn raw_ttl_cutoff_date_clamps_extreme_retention_days_without_panicking() {
+        use chrono::NaiveDate;
+        let today = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        assert_eq!(
+            raw_ttl_cutoff_date(today, 0),
+            NaiveDate::from_ymd_opt(2026, 6, 14).unwrap()
+        );
+        assert_eq!(
+            raw_ttl_cutoff_date(today, u32::MAX),
+            today - chrono::Duration::days(36_500)
+        );
     }
 }

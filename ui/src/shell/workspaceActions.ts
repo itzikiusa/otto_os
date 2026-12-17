@@ -55,7 +55,7 @@ export async function changeWorkspaceDir(w: WorkspaceWithRole): Promise<void> {
  *  a failed read proves nothing either way and must fail closed on removal. */
 async function liveSessions(id: string): Promise<{ sessions: Session[] } | { error: unknown }> {
   try {
-    return { sessions: await api.get<Session[]>(`/workspaces/${id}/sessions?archived=false`) };
+    return { sessions: await api.get<Session[]>(`/workspaces/${encodeURIComponent(id)}/sessions?archived=false`) };
   } catch (error) {
     return { error };
   }

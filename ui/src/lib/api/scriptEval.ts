@@ -52,16 +52,16 @@ function isSafeProp(key: unknown): boolean {
   return !BLOCKED_PROPS.has(String(key));
 }
 
-function safeGet(obj: any, key: unknown): unknown {
+function safeGet(obj: unknown, key: unknown): unknown {
   if (obj == null) throw new TypeError(`Cannot read properties of ${obj} (reading '${String(key)}')`);
   if (!isSafeProp(key)) return undefined;
-  return obj[key as PropertyKey];
+  return (obj as Record<PropertyKey, unknown>)[key as PropertyKey];
 }
 
-function safeSet(obj: any, key: unknown, val: unknown): unknown {
+function safeSet(obj: unknown, key: unknown, val: unknown): unknown {
   if (obj == null) throw new TypeError(`Cannot set properties of ${obj} (setting '${String(key)}')`);
   if (!isSafeProp(key)) throw new TypeError(`Cannot set property '${String(key)}' in script runtime`);
-  obj[key as PropertyKey] = val;
+  (obj as Record<PropertyKey, unknown>)[key as PropertyKey] = val;
   return val;
 }
 
@@ -232,17 +232,17 @@ export function evalScript(code: string, globals: Record<string, unknown>, maxSt
     }
   };
 
-  const applyAssignOp = (op: string, cur: any, rhs: () => unknown): unknown => {
+  const applyAssignOp = (op: string, cur: unknown, rhs: () => unknown): unknown => {
     if (op === '=') return rhs();
     if (op === '??=') return cur ?? rhs();
     if (op === '||=') return cur || rhs();
     if (op === '&&=') return cur && rhs();
-    const r: any = rhs();
-    if (op === '+=') return cur + r;
-    if (op === '-=') return cur - r;
-    if (op === '*=') return cur * r;
-    if (op === '/=') return cur / r;
-    if (op === '%=') return cur % r;
+    const r = rhs();
+    if (op === '+=') return typeof cur === 'string' || typeof r === 'string' ? String(cur) + String(r) : Number(cur) + Number(r);
+    if (op === '-=') return Number(cur) - Number(r);
+    if (op === '*=') return Number(cur) * Number(r);
+    if (op === '/=') return Number(cur) / Number(r);
+    if (op === '%=') return Number(cur) % Number(r);
     return r;
   };
 
@@ -256,7 +256,7 @@ export function evalScript(code: string, globals: Record<string, unknown>, maxSt
     return out;
   };
 
-  const evalExpr = (e: AstNode, env: Env): any => {
+  const evalExpr = (e: AstNode, env: Env): unknown => {
     tick();
     switch (e.t) {
       case 'lit': return e.val;
@@ -264,7 +264,7 @@ export function evalScript(code: string, globals: Record<string, unknown>, maxSt
       case 'tmpl': return e.parts.map((p: string | AstNode) => typeof p === 'string' ? p : String(evalExpr(p, env))).join('');
       case 'id': return env.get(e.name);
       case 'fn': return makeFn(e, env);
-      case 'seq': { let r; for (const x of e.exprs) r = evalExpr(x, env); return r; }
+      case 'seq': { let r: unknown; for (const x of e.exprs) r = evalExpr(x, env); return r; }
       case 'arr': return evalArgs(e.items, env);
       case 'obj': {
         const o: Record<string, unknown> = {};
@@ -301,7 +301,7 @@ export function evalScript(code: string, globals: Record<string, unknown>, maxSt
       case 'new': {
         const Ctor = evalExpr(e.callee, env);
         if (typeof Ctor !== 'function') throw new TypeError('Constructor is not a function');
-        return new Ctor(...evalArgs(e.args, env));
+        return new (Ctor as new (...a: unknown[]) => unknown)(...evalArgs(e.args, env));
       }
       case 'unary': {
         if (e.op === 'typeof') {
@@ -313,15 +313,15 @@ export function evalScript(code: string, globals: Record<string, unknown>, maxSt
             const o = evalExpr(e.arg.obj, env);
             const k = e.arg.computed ? evalExpr(e.arg.prop, env) : e.arg.prop;
             if (!isSafeProp(k)) return false;
-            return delete o[k];
+            return delete (o as Record<PropertyKey, unknown>)[k as PropertyKey];
           }
           return true;
         }
         const v = evalExpr(e.arg, env);
         if (e.op === '!') return !v;
-        if (e.op === '-') return -v;
-        if (e.op === '+') return +v;
-        if (e.op === '~') return ~v;
+        if (e.op === '-') return -Number(v);
+        if (e.op === '+') return +Number(v);
+        if (e.op === '~') return ~Number(v);
         if (e.op === 'void') return undefined;
         return v;
       }
@@ -365,28 +365,28 @@ export function evalScript(code: string, globals: Record<string, unknown>, maxSt
         if (e.op === '??') { const l = evalExpr(e.left, env); return l ?? evalExpr(e.right, env); }
         const l = evalExpr(e.left, env), r = evalExpr(e.right, env);
         switch (e.op) {
-          case '+': return l + r;
-          case '-': return l - r;
-          case '*': return l * r;
-          case '/': return l / r;
-          case '%': return l % r;
-          case '**': return l ** r;
+          case '+': return typeof l === 'string' || typeof r === 'string' ? String(l) + String(r) : Number(l) + Number(r);
+          case '-': return Number(l) - Number(r);
+          case '*': return Number(l) * Number(r);
+          case '/': return Number(l) / Number(r);
+          case '%': return Number(l) % Number(r);
+          case '**': return Number(l) ** Number(r);
           case '===': return l === r;
           case '!==': return l !== r;
           case '==': return l == r;
           case '!=': return l != r;
-          case '<': return l < r;
-          case '<=': return l <= r;
-          case '>': return l > r;
-          case '>=': return l >= r;
-          case '<<': return l << r;
-          case '>>': return l >> r;
-          case '>>>': return l >>> r;
-          case '&': return l & r;
-          case '|': return l | r;
-          case '^': return l ^ r;
-          case 'in': return l in r;
-          case 'instanceof': return l instanceof r;
+          case '<': return typeof l === 'string' && typeof r === 'string' ? l < r : Number(l) < Number(r);
+          case '<=': return typeof l === 'string' && typeof r === 'string' ? l <= r : Number(l) <= Number(r);
+          case '>': return typeof l === 'string' && typeof r === 'string' ? l > r : Number(l) > Number(r);
+          case '>=': return typeof l === 'string' && typeof r === 'string' ? l >= r : Number(l) >= Number(r);
+          case '<<': return Number(l) << Number(r);
+          case '>>': return Number(l) >> Number(r);
+          case '>>>': return Number(l) >>> Number(r);
+          case '&': return Number(l) & Number(r);
+          case '|': return Number(l) | Number(r);
+          case '^': return Number(l) ^ Number(r);
+          case 'in': return (l as PropertyKey) in (r as object);
+          case 'instanceof': return l instanceof (r as new (...a: unknown[]) => unknown);
         }
       }
     }

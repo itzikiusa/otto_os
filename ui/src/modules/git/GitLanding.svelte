@@ -63,29 +63,41 @@
     return accountsPromise;
   }
 
+  const removingIds = new Set<string>();
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
+
   /** (Re)bind a repo to a hosting account. Registration resolves the account
    *  once, so a repo added before its account existed needs this — otherwise
    *  every provider call fails with "repo has no git account". */
   async function setRepoAccount(r: Repo, accountId: string | null): Promise<void> {
+    if (typeof destroyed === 'boolean' && destroyed) return;
     try {
-      const updated = await api.patch<Repo>(`/repos/${r.id}`, { git_account_id: accountId });
+      const updated = await api.patch<Repo>(`/repos/${encodeURIComponent(r.id)}`, { git_account_id: accountId });
       await git.loadAllRepos(true);
-      toasts.success(updated.git_account_id ? 'Account linked' : 'Account unlinked', r.name);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toasts.success(updated.git_account_id ? 'Account linked' : 'Account unlinked', r.name);
     } catch (e) {
-      toastError('Couldn’t link account', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t link account', e);
     }
   }
 
   async function removeRepo(r: Repo): Promise<void> {
+    if ((typeof removingIds !== 'undefined' && removingIds.has(r.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
     if (!(await confirmer.ask(`Remove “${r.name}” from Otto? Its tab closes and its saved review findings are deleted. The folder and its git history on disk are not touched, so you can add it again later.`, { title: 'Remove repository', confirmLabel: 'Remove', danger: true }))) return;
+    if ((typeof removingIds !== 'undefined' && removingIds.has(r.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (typeof removingIds !== 'undefined') removingIds.add(r.id);
     try {
-      await api.del(`/repos/${r.id}`);
+      await api.del(`/repos/${encodeURIComponent(r.id)}`);
       git.closeRepoTab(r.id);
       graphCache.drop(r.id);
       await git.loadAllRepos(true);
-      toasts.info('Repository removed', r.name);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toasts.info('Repository removed', r.name);
     } catch (e) {
-      toastError('Couldn’t remove the repository', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t remove the repository', e);
+    } finally {
+      if (typeof removingIds !== 'undefined') removingIds.delete(r.id);
     }
   }
 

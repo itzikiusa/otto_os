@@ -42,7 +42,8 @@ export function profileSummary(groups: McpToolGroup[], p: McpProfile): string {
   if (p.all_tools) {
     return p.exclude_tools.length ? `All tools except ${p.exclude_tools.length}` : 'All tools';
   }
-  const labels = p.groups.map((id) => groups.find((g) => g.id === id)?.label ?? id);
+  const groupLabelById = new Map(groups.map((g) => [g.id, g.label]));
+  const labels = p.groups.map((id) => groupLabelById.get(id) ?? id);
   const extra = p.include_tools.length ? [`+${plural(p.include_tools.length, 'tool')}`] : [];
   const head = [...labels, ...extra].join(', ') || 'No groups';
   return `${head} · ${plural(profileTools(groups, p).length, 'tool')}`;
@@ -67,23 +68,27 @@ export function toggleProfile(ids: string[], id: string, defaultId: string): str
  *  (so it follows a later default change, like sessions created before
  *  profiles existed), else the pick with unknown ids dropped. */
 export function storedProfileIds(ids: string[], profiles: McpProfile[], defaultId: string): string[] {
-  const known = ids.filter((id) => profiles.some((p) => p.id === id));
+  const knownIds = new Set(profiles.map((p) => p.id));
+  const known = ids.filter((id) => knownIds.has(id));
   return known.length === 0 || (known.length === 1 && known[0] === defaultId) ? [] : known;
 }
 
 /** What a session runs under, spelled out: "Database + Issues", or
  *  "Full (default)" when it stores nothing. */
 export function selectionLabel(ids: string[], profiles: McpProfile[], defaultId: string): string {
-  const named = ids.map((id) => profiles.find((p) => p.id === id)?.name).filter((n): n is string => !!n);
+  const nameById = new Map(profiles.map((p) => [p.id, p.name]));
+  const named = ids.map((id) => nameById.get(id)).filter((n): n is string => !!n);
   if (named.length) return named.join(' + ');
-  const d = profiles.find((p) => p.id === defaultId);
-  return d ? `${d.name} (default)` : 'Default';
+  const d = nameById.get(defaultId);
+  return d ? `${d} (default)` : 'Default';
 }
 
 /** A note when the pick is redundant: Full already contains every tool. */
 export function selectionHint(ids: string[], profiles: McpProfile[]): string {
-  const full = profiles.find((p) => ids.includes(p.id) && p.all_tools && p.exclude_tools.length === 0);
-  return full && ids.length > 1 ? `${full.name} already includes every tool.` : '';
+  if (ids.length <= 1) return '';
+  const idSet = new Set(ids);
+  const full = profiles.find((p) => idSet.has(p.id) && p.all_tools && p.exclude_tools.length === 0);
+  return full ? `${full.name} already includes every tool.` : '';
 }
 
 // ── The editor ──────────────────────────────────────────────────────────────

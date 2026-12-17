@@ -137,9 +137,21 @@ function normalizedDigestOnce(s: string): string {
   return digest;
 }
 
+const SOURCE_RANK = new Map<VariantSource, number>(SOURCE_ORDER.map((s, i) => [s, i]));
+const SKILL_COLLATOR = new Intl.Collator();
+const skillHaystackCache = new WeakMap<SkillGroup, string>();
+
+function skillHaystack(g: SkillGroup): string {
+  let hay = skillHaystackCache.get(g);
+  if (hay === undefined) {
+    hay = `${g.name}\0${g.description}`.toLowerCase();
+    skillHaystackCache.set(g, hay);
+  }
+  return hay;
+}
+
 function orderOf(s: VariantSource): number {
-  const i = SOURCE_ORDER.indexOf(s);
-  return i < 0 ? SOURCE_ORDER.length : i;
+  return SOURCE_RANK.get(s) ?? SOURCE_ORDER.length;
 }
 
 /** A frontmatter block-scalar marker (`|`, `>`) leaks through as the
@@ -196,10 +208,21 @@ export function groupSkills(
   const out: SkillGroup[] = [];
   for (const [name, raw] of byName) {
     const variants = [...raw].sort((a, b) => orderOf(a.source) - orderOf(b.source));
-    const first = (pick: (v: SkillVariant) => string) =>
-      variants.map(pick).find((x) => x && x !== 'uncategorized') ?? variants.map(pick).find(Boolean) ?? '';
-    const category = first((v) => v.category) || 'uncategorized';
-    const description = first((v) => v.description);
+    let category = '';
+    let description = '';
+    let fallbackCategory = '';
+    for (let i = 0; i < variants.length; i++) {
+      const v = variants[i];
+      if (!category && v.category && v.category !== 'uncategorized') category = v.category;
+      else if (!fallbackCategory && v.category) fallbackCategory = v.category;
+      if (!description && v.description && v.description !== 'uncategorized') description = v.description;
+    }
+    if (!description) {
+      for (let i = 0; i < variants.length; i++) {
+        if (variants[i].description) { description = variants[i].description; break; }
+      }
+    }
+    category = category || fallbackCategory || 'uncategorized';
 
     const drift: string[] = [];
     const driftedSources: VariantSource[] = [];
@@ -259,7 +282,7 @@ export function groupSkills(
     else sync = unknown ? 'unknown' : 'in_sync';
     out.push({ name, category, description, variants, sync, drift, driftedSources, reference });
   }
-  out.sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+  out.sort((a, b) => SKILL_COLLATOR.compare(a.category, b.category) || SKILL_COLLATOR.compare(a.name, b.name));
   return out;
 }
 
@@ -277,7 +300,7 @@ export function filterGroups(groups: SkillGroup[], f: GroupFilter): SkillGroup[]
   const q = (f.query ?? '').trim().toLowerCase();
   return groups.filter(
     (g) =>
-      (!q || g.name.toLowerCase().includes(q) || g.description.toLowerCase().includes(q)) &&
+      (!q || skillHaystack(g).includes(q)) &&
       (!f.category || g.category === f.category) &&
       (!f.source || f.source === 'all' || g.variants.some((v) => v.source === f.source)) &&
       (!f.driftedOnly || g.sync === 'drifted'),
@@ -288,7 +311,7 @@ export function filterGroups(groups: SkillGroup[], f: GroupFilter): SkillGroup[]
 export function categoryCounts(groups: SkillGroup[]): [string, number][] {
   const m = new Map<string, number>();
   for (const g of groups) m.set(g.category, (m.get(g.category) ?? 0) + 1);
-  return [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  return [...m.entries()].sort((a, b) => b[1] - a[1] || SKILL_COLLATOR.compare(a[0], b[0]));
 }
 
 /** Which sources occur at all, in display order, with counts. */

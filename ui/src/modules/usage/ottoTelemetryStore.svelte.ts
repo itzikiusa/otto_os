@@ -24,7 +24,7 @@ class OttoTelemetryStore {
     return !!this.config && JSON.stringify(this.config) !== this.savedConfig;
   }
 
-  status = $state<TelemetryStatus | null>(null);
+  status = $state.raw<TelemetryStatus | null>(null);
   // Snapshots are replaced wholesale. Keep thousands of historical points
   // out of deep proxies and retain the settings used to read each snapshot.
   overview = $state.raw<TelemetryOverview | null>(null);
@@ -32,7 +32,7 @@ class OttoTelemetryStore {
   slowThresholdMs = $state(0);
   operationModule = $state('');
   slowOnly = $state(false);
-  suggestions = $state<TelemetrySuggestion[]>([]);
+  suggestions = $state.raw<TelemetrySuggestion[]>([]);
   loading = $state(true);
   loadedOnce = $state(false);
 
@@ -57,11 +57,11 @@ class OttoTelemetryStore {
   loadError = $state('');
   message = $state('');
 
-  trace = $state<TelemetrySpan[] | null>(null);
+  trace = $state.raw<TelemetrySpan[] | null>(null);
   traceBusy = $state(false);
   traceError = $state('');
   traceId = $state<string | null>(null);
-  profile = $state<TelemetryProfile | null>(null);
+  profile = $state.raw<TelemetryProfile | null>(null);
 
   hours = $state(24);
   operationPage = $state(0);

@@ -69,10 +69,10 @@
   // Kept view (argoViewState), mirrored here for rendering.
   let q = $state('');
   let chip = $state<AppChip>('all');
-  let folded = $state<string[]>([]);
+  let folded = $state.raw<string[]>([]);
   let selKey = $state<string | null>(null);
   let tab = $state<ArgoTab>('resources');
-  let closed = $state<string[]>([]);
+  let closed = $state.raw<string[]>([]);
   let listScroll = $state(0);
   let tabScroll = $state<Partial<Record<ArgoTab, number>>>({});
   let logPod = $state<string | null>(null);
@@ -291,9 +291,13 @@
     const out: MenuItem[] = [];
     const toMenu = (it: (typeof items)[number]): MenuItem => ({ label: it.label, icon: it.icon, danger: it.danger, disabled: !!it.disabled, title: it.disabled, action: it.run });
     const groups = new Map<string, MenuItem[]>();
-    for (const it of items.filter((i) => i.id !== 'sync')) {
+    for (const it of items) {
+      if (it.id === 'sync') continue;
       if (!it.group) out.push(toMenu(it));
-      else groups.set(it.group, [...(groups.get(it.group) ?? []), toMenu(it)]);
+      else {
+        const b = groups.get(it.group);
+        if (b) b.push(toMenu(it)); else groups.set(it.group, [toMenu(it)]);
+      }
     }
     for (const [label, children] of groups) out.push({ label, icon: 'layers', children });
     if (out.length) out.push({ separator: true });

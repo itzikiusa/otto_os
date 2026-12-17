@@ -149,11 +149,9 @@ fn fence_closes(trimmed: &str, fence: Fence) -> bool {
     run >= fence.len && trimmed[run..].trim().is_empty()
 }
 
-/// For a backtick run starting at `i`, the byte index just past its matching
-/// closing run (same length), or `None` when unmatched — an unmatched run is
-/// literal text, not the start of a code span.
-fn code_span_end(b: &[u8], i: usize) -> Option<usize> {
-    let run = backtick_run(b, i);
+/// For a backtick run of length `run` starting at `i`, the byte index just past
+/// its matching closing run (same length), or `None` when unmatched.
+fn code_span_end_with_run(b: &[u8], i: usize, run: usize) -> Option<usize> {
     let mut j = i + run;
     while j < b.len() {
         if b[j] == b'`' {
@@ -171,6 +169,81 @@ fn code_span_end(b: &[u8], i: usize) -> Option<usize> {
 
 fn backtick_run(b: &[u8], i: usize) -> usize {
     b[i..].iter().take_while(|c| **c == b'`').count()
+}
+
+/// Cursor-cached state preventing O(n^2) rescans on lines containing many
+/// unmatched `` ` ``, `[[`, or `[` delimiters.
+#[derive(Default)]
+struct LineScanGuard {
+    failed_bt_mask: u64,
+    no_more_wiki_close: bool,
+    no_more_close_bracket: bool,
+    no_more_close_paren: bool,
+    /// Cached byte index of the next `]` strictly after the last probed `[`.
+    next_close_bracket: Option<usize>,
+}
+
+impl LineScanGuard {
+    #[inline]
+    fn code_span_end(&mut self, b: &[u8], i: usize) -> Option<usize> {
+        let run = backtick_run(b, i);
+        let bit = (run <= 64).then(|| 1u64 << (run - 1));
+        if bit.is_some_and(|m| self.failed_bt_mask & m != 0) {
+            return None;
+        }
+        let end = code_span_end_with_run(b, i, run);
+        if end.is_none() {
+            if let Some(m) = bit {
+                self.failed_bt_mask |= m;
+            }
+        }
+        end
+    }
+
+    #[inline]
+    fn find_wiki_close(&mut self, line: &str, from: usize) -> Option<usize> {
+        if self.no_more_wiki_close {
+            return None;
+        }
+        match line[from..].find("]]") {
+            Some(rel) => Some(rel),
+            None => {
+                self.no_more_wiki_close = true;
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn find_md_link(&mut self, line: &str, i: usize) -> Option<(Option<OutgoingLink>, usize)> {
+        if self.no_more_close_bracket || self.no_more_close_paren {
+            return None;
+        }
+        let b = line.as_bytes();
+        let close = match self.next_close_bracket {
+            Some(c) if c > i => c,
+            _ => match b[i + 1..].iter().position(|&x| x == b']') {
+                Some(rel) => {
+                    let c = i + 1 + rel;
+                    self.next_close_bracket = Some(c);
+                    c
+                }
+                None => {
+                    self.no_more_close_bracket = true;
+                    return None;
+                }
+            },
+        };
+        if b.get(close + 1) != Some(&b'(') {
+            return None;
+        }
+        let rest = &line[close + 2..];
+        let Some(end) = rest.find(')') else {
+            self.no_more_close_paren = true;
+            return None;
+        };
+        md_link_from_parts(&line[i + 1..close], &rest[..end], close + 2 + end + 1 - i)
+    }
 }
 
 /// Scan the body for headings, links and inline tags, honoring fenced code
@@ -224,12 +297,25 @@ fn scan_line(
     seen_tags: &mut std::collections::HashSet<String>,
 ) {
     let b = line.as_bytes();
+    let len = b.len();
     let mut i = 0usize;
-    while i < b.len() {
+    let mut guard = LineScanGuard::default();
+    while i < len {
+        // Skip runs of non-trigger bytes in one tight loop (all 4 triggers are
+        // ASCII < 0x80, so UTF-8 multi-byte bytes are skipped safely on whole
+        // boundaries without per-character decoding).
+        while i < len && !matches!(b[i], b'`' | b'%' | b'[' | b'#') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
         let c = b[i];
         if c == b'`' {
             // Skip a whole code span; an unmatched run is literal backticks.
-            i = code_span_end(b, i).unwrap_or(i + backtick_run(b, i));
+            i = guard
+                .code_span_end(b, i)
+                .unwrap_or_else(|| i + backtick_run(b, i));
             continue;
         }
         // %%comment%% — skip to the closing marker (Obsidian comments).
@@ -243,7 +329,7 @@ fn scan_line(
         // Embed / wikilink.
         if c == b'[' && b.get(i + 1) == Some(&b'[') {
             let embed = i > 0 && b[i - 1] == b'!';
-            if let Some(end) = line[i + 2..].find("]]") {
+            if let Some(end) = guard.find_wiki_close(line, i + 2) {
                 let inner = &line[i + 2..i + 2 + end];
                 if let Some(link) = wikilink(inner, embed) {
                     out.links.push(link);
@@ -254,7 +340,7 @@ fn scan_line(
         }
         // Markdown link [text](target)
         if c == b'[' {
-            if let Some((link, consumed)) = md_link(&line[i..]) {
+            if let Some((link, consumed)) = guard.find_md_link(line, i) {
                 if let Some(l) = link {
                     out.links.push(l);
                 }
@@ -294,13 +380,8 @@ fn scan_line(
                 }
             }
         }
-        // Advance one CHARACTER (not byte) to stay on UTF-8 boundaries.
-        let ch_len = line[i..]
-            .chars()
-            .next()
-            .map(|ch| ch.len_utf8())
-            .unwrap_or(1);
-        i += ch_len;
+        // Trigger byte (`%`, `[`, `#`) is ASCII (1 byte).
+        i += 1;
     }
 }
 
@@ -332,21 +413,13 @@ fn wikilink(inner: &str, embed: bool) -> Option<OutgoingLink> {
     })
 }
 
-/// Try to parse a markdown link starting at `[`. Returns
-/// `Some((Some(link)|None, consumed_bytes))` when the `[text](target)` shape
-/// matched (link None when the target is external/non-note), or `None` when it
-/// isn't a markdown link (caller advances one char).
-fn md_link(s: &str) -> Option<(Option<OutgoingLink>, usize)> {
-    // Find the closing ']' allowing no nested '['.
-    let close = s[1..].find(']')? + 1;
-    if s.as_bytes().get(close + 1) != Some(&b'(') {
-        return None;
-    }
-    let rest = &s[close + 2..];
-    let end = rest.find(')')?;
-    let target_raw = rest[..end].trim();
-    let text = &s[1..close];
-    let consumed = close + 2 + end + 1;
+/// Build the parsed markdown link from pre-split `[text](target_raw)` slices.
+fn md_link_from_parts(
+    text: &str,
+    target_raw: &str,
+    consumed: usize,
+) -> Option<(Option<OutgoingLink>, usize)> {
+    let target_raw = target_raw.trim();
 
     // External / non-file targets are ignored (not vault edges), zero-alloc.
     let tb = target_raw.as_bytes();
@@ -458,47 +531,59 @@ pub fn rewrite_links(content: &str, mut f: impl FnMut(&str, &str) -> Option<Stri
             out.push_str(nl);
             continue;
         }
-        out.push_str(&rewrite_line(text, &mut f));
+        rewrite_line_into(text, &mut f, &mut out);
         out.push_str(nl);
     }
     out
 }
 
-fn rewrite_line(line: &str, f: &mut impl FnMut(&str, &str) -> Option<String>) -> String {
+fn rewrite_line_into(
+    line: &str,
+    f: &mut impl FnMut(&str, &str) -> Option<String>,
+    out: &mut String,
+) {
     let b = line.as_bytes();
-    let mut out = String::with_capacity(line.len() + 32);
+    let len = b.len();
     let mut i = 0usize;
-    while i < b.len() {
+    let mut copy_from = 0usize;
+    let mut guard = LineScanGuard::default();
+    while i < len {
+        while i < len && !matches!(b[i], b'`' | b'%' | b'[') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
         let c = b[i];
         if c == b'`' {
-            // Copy a whole code span verbatim; an unmatched run is literal.
-            let end = code_span_end(b, i).unwrap_or(i + backtick_run(b, i));
-            out.push_str(&line[i..end]);
-            i = end;
+            // Keep the whole code span verbatim as part of the copied run.
+            i = guard
+                .code_span_end(b, i)
+                .unwrap_or_else(|| i + backtick_run(b, i));
             continue;
         }
         if c == b'%' && b.get(i + 1) == Some(&b'%') {
             if let Some(end) = line[i + 2..].find("%%") {
-                out.push_str(&line[i..i + 2 + end + 2]);
                 i += 2 + end + 2;
                 continue;
             }
-            out.push_str(&line[i..]);
-            break;
+            break; // unterminated comment — copy rest of line verbatim
         }
         if c == b'[' && b.get(i + 1) == Some(&b'[') {
             let embed = i > 0 && b[i - 1] == b'!';
-            if let Some(end) = line[i + 2..].find("]]") {
+            if let Some(end) = guard.find_wiki_close(line, i + 2) {
                 let inner = &line[i + 2..i + 2 + end];
+                out.push_str(&line[copy_from..i]);
                 out.push_str("[[");
                 out.push_str(&rewrite_wikilink_inner(inner, embed, f));
                 out.push_str("]]");
                 i += 2 + end + 2;
+                copy_from = i;
                 continue;
             }
         }
         if c == b'[' {
-            if let Some((maybe, consumed)) = md_link(&line[i..]) {
+            if let Some((maybe, consumed)) = guard.find_md_link(line, i) {
                 let chunk = &line[i..i + consumed];
                 if let Some(link) = maybe {
                     if let Some(new_raw) = f("md", &link.raw_target) {
@@ -513,23 +598,23 @@ fn rewrite_line(line: &str, f: &mut impl FnMut(&str, &str) -> Option<String>) ->
                         } else {
                             percent_encode_spaces(&new_raw)
                         };
+                        out.push_str(&line[copy_from..i]);
                         out.push_str(&chunk[..dest_start + start]);
                         out.push_str(&enc);
                         out.push_str(&chunk[dest_start + end..]);
                         i += consumed;
+                        copy_from = i;
                         continue;
                     }
                 }
-                out.push_str(chunk);
                 i += consumed;
                 continue;
             }
         }
-        let ch = line[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        // Trigger byte (`%` or `[`) is ASCII (1 byte).
+        i += 1;
     }
-    out
+    out.push_str(&line[copy_from..]);
 }
 
 /// Byte span of the path inside a markdown link destination `dest` (the text
@@ -865,5 +950,27 @@ mod tests {
         assert_eq!(derive_title(&root, "index.md"), "index");
         let concept = parse_note("no frontmatter, no h1\n");
         assert_eq!(derive_title(&concept, "services/auth.md"), "auth");
+    }
+
+    #[test]
+    fn perf_guard_unmatched_delimiters_stay_linear_on_parse_and_rewrite() {
+        // Pathological line with 12,000 unmatched `[[`, `[`, and backticks —
+        // old O(n^2) scanner rescanned the tail on every opener (~70M ops);
+        // LineScanGuard makes both parse_note and rewrite_links strictly O(n).
+        let mut line = String::with_capacity(64 * 1024);
+        for _ in 0..4_000 {
+            line.push_str("[[a [b `c ");
+        }
+        line.push_str("] tail");
+        let t0 = std::time::Instant::now();
+        let parsed = parse_note(&line);
+        let rewritten = rewrite_links(&line, |_, _| Some("x.md".into()));
+        let elapsed = t0.elapsed();
+        assert!(parsed.links.is_empty());
+        assert_eq!(rewritten, line);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "parse_note + rewrite_links took {elapsed:?} (expected O(n) << 500ms)"
+        );
     }
 }

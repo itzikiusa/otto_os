@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import tempfile
 import time
@@ -431,12 +432,13 @@ class DeployLock(unittest.TestCase):
         for _ in range(5):
             dead = subprocess.Popen(["/usr/bin/true"])
             dead.wait()
-            if self.lock.exists():
-                subprocess.run(["rm", "-rf", str(self.lock)])
+            for leftover in self.root.glob("deploy.lock*"):
+                subprocess.run(["rm", "-rf", str(leftover)], check=False)
             self.write_lock(f"{dead.pid} Thu Jan  1 00:00:00 2026\n")
             (self.root / "functions.sh").write_text(functions_script())
-            # Hold the lock long enough (5s) that the loser always sees a live
-            # winner even under heavy CI CPU load, then release once both finish.
+            # Hold the lock with `exec sleep 30` so the winner stays alive even
+            # under heavy CI CPU load while still terminating immediately when
+            # signalled once the loser exits (no 5s bash-child-wait stall).
             go_file = self.root / "go"
             if go_file.exists():
                 go_file.unlink()
@@ -444,11 +446,11 @@ class DeployLock(unittest.TestCase):
                 'source "$FN"\n'
                 'LOCK_DIR="$T/deploy.lock"\n'
                 'while [[ ! -f "$T/go" ]]; do sleep 0.01; done\n'
-                'if lock_acquire; then echo ACQUIRED; sleep 5; fi'
+                'if lock_acquire; then echo ACQUIRED; exec sleep 30; fi'
             )
             env = {**os.environ, "FN": str(self.root / "functions.sh"), "T": str(self.root)}
             procs = [subprocess.Popen(["/bin/bash", "-c", body], env=env, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE, text=True) for _ in range(2)]
+                                      stderr=subprocess.PIPE, text=True, start_new_session=True) for _ in range(2)]
             go_file.write_text("1")
             outs = []
             # Wait briefly for the non-winner to exit quickly, then stop the sleeping winner.
@@ -460,10 +462,53 @@ class DeployLock(unittest.TestCase):
             time.sleep(0.2)
             for p in procs:
                 if p.poll() is None:
-                    p.terminate()
+                    try:
+                        os.killpg(p.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
             for p in procs:
                 outs.append(p.communicate(timeout=5)[0])
             self.assertEqual(sum("ACQUIRED" in o for o in outs), 1, outs)
+
+    def test_two_deploys_racing_a_stale_sweep_lock_never_both_win(self):
+        dead = subprocess.Popen(["/usr/bin/true"])
+        dead.wait()
+        for leftover in self.root.glob("deploy.lock*"):
+            subprocess.run(["rm", "-rf", str(leftover)], check=False)
+        self.write_lock(f"{dead.pid} Thu Jan  1 00:00:00 2026\n")
+        sweep = self.root / "deploy.lock.sweep"
+        sweep.mkdir()
+        (sweep / "pid").write_text(f"{dead.pid} Thu Jan  1 00:00:00 2026\n")
+        past = time.time() - 60
+        os.utime(sweep, (past, past))
+        (self.root / "functions.sh").write_text(functions_script())
+        go_file = self.root / "go"
+        if go_file.exists():
+            go_file.unlink()
+        body = (
+            'source "$FN"\n'
+            'LOCK_DIR="$T/deploy.lock"\n'
+            'while [[ ! -f "$T/go" ]]; do sleep 0.01; done\n'
+            'if lock_acquire; then echo ACQUIRED; exec sleep 30; fi'
+        )
+        env = {**os.environ, "FN": str(self.root / "functions.sh"), "T": str(self.root)}
+        procs = [subprocess.Popen(["/bin/bash", "-c", body], env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, start_new_session=True) for _ in range(2)]
+        go_file.write_text("1")
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if any(p.poll() is not None for p in procs):
+                break
+            time.sleep(0.05)
+        time.sleep(0.2)
+        for p in procs:
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        outs = [p.communicate(timeout=5)[0] for p in procs]
+        self.assertEqual(sum("ACQUIRED" in o for o in outs), 1, outs)
 
     def test_release_only_removes_our_own_lock(self):
         result = self.acquire(body='lock_acquire && lock_release && [[ ! -d "$LOCK_DIR" ]] && echo RELEASED')

@@ -264,7 +264,7 @@
   }
 
   // ---- slash-command & @file mention completion --------------------------------
-  let cmds = $state<SlashCommand[] | null>(null);
+  let cmds = $state.raw<SlashCommand[] | null>(null);
   let cmdsFor = '';
   let cmdIdx = $state(0);
   let cmdDismissed = $state(false);
@@ -280,16 +280,16 @@
   });
   const suggestions = $derived.by(() => {
     if (cmdPrefix == null || cmdDismissed) return [] as ComposerSlashCommand[];
-    const starts = allSlashCmds.filter((c) => c.name.toLowerCase().startsWith(cmdPrefix));
-    const within = allSlashCmds.filter((c) => !c.name.toLowerCase().startsWith(cmdPrefix) && c.name.toLowerCase().includes(cmdPrefix));
-    return [...starts, ...within].slice(0, 12);
+    const starts: ComposerSlashCommand[] = [], within: ComposerSlashCommand[] = [];
+    for (const c of allSlashCmds) { const low = c.name.toLowerCase(); if (low.startsWith(cmdPrefix)) { if (starts.length < 12) starts.push(c); } else if (low.includes(cmdPrefix) && starts.length + within.length < 12) within.push(c); }
+    return starts.length >= 12 ? starts : [...starts, ...within].slice(0, 12);
   });
   const cmdOpen = $derived(suggestions.length > 0);
   const popId = $props.id();
 
   let caret = $state(0);
   let mentionDismissed = $state(false);
-  let fileHits = $state<MentionEntry[]>([]);
+  let fileHits = $state.raw<MentionEntry[]>([]);
   let fileSearching = $state(false);
   let fileError = $state<string | null>(null);
   let fileRetryTick = $state(0);

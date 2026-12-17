@@ -130,7 +130,7 @@
     selected.click(e, path, selectablePaths);
   }
 
-  let trashFailures = $state<{ path: string; reason: string }[]>([]);
+  let trashFailures = $state.raw<{ path: string; reason: string }[]>([]);
   let trashingBulk = $state(false);
 
   $effect(() => {

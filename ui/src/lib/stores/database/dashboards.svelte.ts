@@ -155,7 +155,7 @@ export class DbDashboardsStore {
 
   async renameDashboard(id: Id, name: string): Promise<void> {
     try {
-      const d = await api.patch<DbDashboard>(`/db/dashboards/${id}`, { name });
+      const d = await api.patch<DbDashboard>(`/db/dashboards/${encodeURIComponent(id)}`, { name });
       this.dashboards = this.dashboards.map((x) => (x.id === id ? d : x));
     } catch (e) {
       toastError('Couldn’t rename dashboard', e);
@@ -164,7 +164,7 @@ export class DbDashboardsStore {
 
   async setDashboardRefresh(id: Id, refresh_secs: number | null): Promise<void> {
     try {
-      const d = await api.patch<DbDashboard>(`/db/dashboards/${id}`, { refresh_secs });
+      const d = await api.patch<DbDashboard>(`/db/dashboards/${encodeURIComponent(id)}`, { refresh_secs });
       this.dashboards = this.dashboards.map((x) => (x.id === id ? d : x));
     } catch (e) {
       toastError('Couldn’t update the dashboard', e);
@@ -173,7 +173,7 @@ export class DbDashboardsStore {
 
   async deleteDashboard(id: Id): Promise<void> {
     try {
-      await api.del(`/db/dashboards/${id}`);
+      await api.del(`/db/dashboards/${encodeURIComponent(id)}`);
       this.dashboards = this.dashboards.filter((d) => d.id !== id);
       this.widgets = this.widgets.filter((w) => w.dashboard_id !== id);
       if (this.selectedDashboardId === id) {
@@ -226,7 +226,7 @@ export class DbDashboardsStore {
   async updateWidget(id: Id, patch: Partial<Pick<DbWidget, 'title' | 'statement' | 'viz' | 'mapping' | 'options' | 'dashboard_id'>>): Promise<DbWidget | null> {
     if (patch.statement !== undefined && !widgetStatementOk(patch.statement)) return null;
     try {
-      const w = await api.patch<DbWidget>(`/db/widgets/${id}`, patch);
+      const w = await api.patch<DbWidget>(`/db/widgets/${encodeURIComponent(id)}`, patch);
       this.widgets = this.widgets.map((x) => (x.id === id ? w : x));
       return w;
     } catch (e) {
@@ -237,7 +237,7 @@ export class DbDashboardsStore {
 
   async deleteWidget(id: Id): Promise<void> {
     try {
-      await api.del(`/db/widgets/${id}`);
+      await api.del(`/db/widgets/${encodeURIComponent(id)}`);
       this.widgets = this.widgets.filter((w) => w.id !== id);
     } catch (e) {
       toastError('Couldn’t delete widget', e);
@@ -246,7 +246,7 @@ export class DbDashboardsStore {
 
   async runWidget(id: Id): Promise<QueryResult | null> {
     try {
-      return await api.post<QueryResult>(`/db/widgets/${id}/run`, {});
+      return await api.post<QueryResult>(`/db/widgets/${encodeURIComponent(id)}/run`, {});
     } catch (e) {
       toastError('Couldn’t run the widget query', e);
       return null;

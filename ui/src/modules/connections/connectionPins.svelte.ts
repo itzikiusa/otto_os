@@ -40,7 +40,7 @@ export function createConnectionPins() {
     const workspace = ws.currentId;
     pending[item.id] = true;
     try {
-      const saved = await api.patch<Connection>(`/connections/${item.id}/pin`, { pinned });
+      const saved = await api.patch<Connection>(`/connections/${encodeURIComponent(item.id)}/pin`, { pinned });
       // An overlapping edit or deletion must not be undone by an older reply.
       const row = connectionList.rows.find(c => c.id === item.id);
       if (workspace === ws.currentId && row && !!row.pinned !== !!saved.pinned) {

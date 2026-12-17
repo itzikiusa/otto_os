@@ -1110,7 +1110,12 @@ fn check_override_vars(vars: &Value) -> Result<(), String> {
         .as_object()
         .ok_or_else(|| "argument `vars` must be an object".to_string())?;
     for (key, value) in vars {
-        if value.as_str().is_some_and(|value| value.contains("{{")) {
+        let text = match value {
+            Value::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
+            Value::Null => std::borrow::Cow::Borrowed(""),
+            other => std::borrow::Cow::Owned(other.to_string()),
+        };
+        if text.contains("{{") {
             return Err(format!("vars override '{key}' must not contain '{{{{'"));
         }
     }
@@ -4584,5 +4589,19 @@ mod tests {
             None,
             false,
         )
+    }
+
+    #[test]
+    fn check_override_vars_rejects_braces_in_non_string_json_values() {
+        assert!(check_override_vars(&json!({"a": "ok", "n": 42})).is_ok());
+        assert!(check_override_vars(&json!({"a": "{{secret}}"})).is_err());
+        assert!(
+            check_override_vars(&json!({"arr": ["{{secret}}"]})).is_err(),
+            "array containing '{{{{' must be rejected"
+        );
+        assert!(
+            check_override_vars(&json!({"obj": {"k": "{{secret}}"}})).is_err(),
+            "object containing '{{{{' must be rejected"
+        );
     }
 }

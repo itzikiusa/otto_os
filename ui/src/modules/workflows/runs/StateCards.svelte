@@ -69,12 +69,18 @@
   const waitName = $derived(wait ? (wait.name && wait.name !== wait.node_id ? wait.name : nodeName(wait.node_id)) : '');
   let busy = $state<'approve' | 'deny' | null>(null);
 
+  function failureEndedIso(startedAt: string | null | undefined, durationMs: number | null | undefined, fallback: string | null | undefined): string | null | undefined {
+    const endedMs = startedAt && durationMs != null ? Date.parse(startedAt) + durationMs : NaN;
+    const endedDt = Number.isFinite(endedMs) ? new Date(endedMs) : null;
+    return endedDt && !Number.isNaN(endedDt.getTime()) ? endedDt.toISOString() : fallback;
+  }
+
   const failure = $derived.by(() => {
     const fs = run.overview?.failed_step;
     const node = run.nodes.find((n) => n.node_id === fs?.node_id) ?? run.nodes.find((n) => n.status === 'error');
     const error = fs?.error ?? node?.error ?? run.error ?? 'The run failed.';
     const child = node?.children?.find((c) => c.status === 'error');
-    const ended = node?.started_at && node.duration_ms != null ? new Date(Date.parse(node.started_at) + node.duration_ms).toISOString() : run.finished_at;
+    const ended = failureEndedIso(node?.started_at, node?.duration_ms, run.finished_at);
     const meta = [node ? nodeName(node.node_id) : fs?.name, child?.label, child ? null : node?.thread?.provider, ended ? `failed at ${clockTime(ended)}` : null];
     return { ...errorParts(error), rawError: error, nodeId: node?.node_id ?? fs?.node_id ?? null, meta: meta.filter(Boolean).join(' · ') };
   });

@@ -314,18 +314,18 @@ pub(super) async fn should_auto_resume_bp<W: AsyncWrite + Unpin>(
         }
     }
     if let Some(msg_tpl) = log_msg {
-        let mut rendered = msg_tpl;
-        while let Some(open) = rendered.find('{') {
-            let Some(rel_close) = rendered[open + 1..].find('}') else {
-                break;
-            };
-            let close = open + 1 + rel_close;
-            let inner = rendered[open + 1..close].trim().to_string();
-            let repl = evaluate_java_expr(client, st, 1, &inner)
-                .await
-                .map(|(v, _, _)| v.trim_matches('"').to_string())
-                .unwrap_or_else(|| format!("<{inner}>"));
-            rendered.replace_range(open..=close, &repl);
+        let mut rendered = String::with_capacity(msg_tpl.len());
+        for part in parse_logpoint_template(&msg_tpl) {
+            match part {
+                LogpointPart::Literal(s) => rendered.push_str(s),
+                LogpointPart::Expr(inner) => {
+                    let repl = evaluate_java_expr(client, st, 1, inner)
+                        .await
+                        .map(|(v, _, _)| v.trim_matches('"').to_string())
+                        .unwrap_or_else(|| format!("<{inner}>"));
+                    rendered.push_str(&repl);
+                }
+            }
         }
         dap_w
             .send_event(
@@ -336,6 +336,36 @@ pub(super) async fn should_auto_resume_bp<W: AsyncWrite + Unpin>(
         return Ok(true);
     }
     Ok(false)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LogpointPart<'a> {
+    Literal(&'a str),
+    Expr(&'a str),
+}
+
+/// Split a DAP Java logpoint template (`{expr}`) in a single forward pass so
+/// evaluated outputs containing `{...}` (e.g. `Map.toString()` or JSON) are
+/// never re-scanned or infinitely re-evaluated.
+fn parse_logpoint_template(msg_tpl: &str) -> Vec<LogpointPart<'_>> {
+    let mut parts = Vec::new();
+    let mut rest = msg_tpl;
+    while let Some(open) = rest.find('{') {
+        if open > 0 {
+            parts.push(LogpointPart::Literal(&rest[..open]));
+        }
+        let after_open = &rest[open + 1..];
+        let Some(rel_close) = after_open.find('}') else {
+            parts.push(LogpointPart::Literal(&rest[open..]));
+            return parts;
+        };
+        parts.push(LogpointPart::Expr(after_open[..rel_close].trim()));
+        rest = &after_open[rel_close + 1..];
+    }
+    if !rest.is_empty() {
+        parts.push(LogpointPart::Literal(rest));
+    }
+    parts
 }
 
 pub(super) async fn register_step_request(
@@ -400,5 +430,35 @@ pub(super) fn pretty_java_type(sig: &str) -> String {
         "Z" => "boolean".into(),
         "V" => "void".into(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logpoint_template_single_pass_preserves_braces_in_evaluated_values() {
+        let mut rendered = String::new();
+        let mut calls = 0usize;
+        for part in parse_logpoint_template("map={m} json={j} tail={missing} open={unclosed") {
+            match part {
+                LogpointPart::Literal(s) => rendered.push_str(s),
+                LogpointPart::Expr(expr) => {
+                    calls += 1;
+                    let repl = match expr {
+                        "m" => "{a=1, nested={x}}",
+                        "j" => "{\"k\":\"{v}\"}",
+                        _ => "<missing>",
+                    };
+                    rendered.push_str(repl);
+                }
+            }
+        }
+        assert_eq!(calls, 3);
+        assert_eq!(
+            rendered,
+            "map={a=1, nested={x}} json={\"k\":\"{v}\"} tail=<missing> open={unclosed"
+        );
     }
 }

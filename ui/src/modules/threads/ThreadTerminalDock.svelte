@@ -148,7 +148,12 @@
     }
   }
 
+  const killingIds = new Set<string>();
+  let destroyed = false;
+  $effect(() => () => { destroyed = true; });
+
   async function kill(id: string): Promise<void> {
+    if ((typeof killingIds !== 'undefined' && killingIds.has(id)) || (typeof destroyed === 'boolean' && destroyed)) return;
     const t = terms.find((x) => x.id === id);
     const label = t ? tabLabel(t, terms.indexOf(t)) : 'this terminal';
     const ok = await confirmer.ask(`Kill “${label}”? Any running shell process in it will terminate.`, {
@@ -156,12 +161,15 @@
       confirmLabel: 'Kill',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || (typeof killingIds !== 'undefined' && killingIds.has(id)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (typeof killingIds !== 'undefined') killingIds.add(id);
     try {
       await ws.killSession(id);
       threadsChrome.dropTerminal(id);
     } catch (e) {
-      toastError('Couldn’t kill the terminal', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t kill the terminal', e);
+    } finally {
+      if (typeof killingIds !== 'undefined') killingIds.delete(id);
     }
   }
 

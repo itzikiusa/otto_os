@@ -33,7 +33,7 @@
   let all = $state(false);
   /** The folder "All run files" shows ('' = the run's root). */
   let dir = $state('');
-  let files = $state<FsEntry[] | null>(null);
+  let files = $state.raw<FsEntry[] | null>(null);
   let error = $state<string | null>(null);
   let open = $state<{ path: string; read: FsRead | null; error: string | null } | null>(null);
   let reload = $state(0);

@@ -86,7 +86,9 @@ export function originGroups(list: readonly Session[]): OriginGroup[] {
     if (o === 'run') runs.push(s);
     else if (o === 'helper') {
       const label = HELPER_LABELS[sourceOf(s) ?? ''] ?? 'Helpers';
-      helpers.set(label, [...(helpers.get(label) ?? []), s]);
+      let bucket = helpers.get(label);
+      if (!bucket) { bucket = []; helpers.set(label, bucket); }
+      bucket.push(s);
     }
   }
   const out: OriginGroup[] = runs.length ? [{ key: 'agent-runs', label: 'Agent runs', items: runs.sort(byRecent) }] : [];

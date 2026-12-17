@@ -24,7 +24,11 @@ const PS_ARGS: [&str; 3] = ["-ax", "-o", "pid=,ppid=,time="];
 /// (the sweep then behaves exactly as before the guard existed).
 #[allow(clippy::disallowed_methods)] // sync helper: blocking by contract — async callers offload it
 pub(super) fn process_table() -> Vec<ProcRow> {
-    let out = match std::process::Command::new("ps").args(PS_ARGS).output() {
+    let out = match std::process::Command::new("ps")
+        .args(PS_ARGS)
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
         Ok(o) if o.status.success() => o.stdout,
         _ => return Vec::new(),
     };
@@ -119,7 +123,17 @@ pub(super) fn parse_ps_time_ms(s: &str) -> Option<u64> {
         [m, s] => (0, m.parse::<u64>().ok()?, s.parse::<f64>().ok()?),
         _ => return None,
     };
-    Some((days * 86_400_000) + (h * 3_600_000) + (m * 60_000) + (sec * 1000.0) as u64)
+    if !sec.is_finite() || sec < 0.0 {
+        return None;
+    }
+    let sec_ms_f = sec * 1000.0;
+    if !sec_ms_f.is_finite() || sec_ms_f >= u64::MAX as f64 {
+        return None;
+    }
+    days.checked_mul(86_400_000)?
+        .checked_add(h.checked_mul(3_600_000)?)?
+        .checked_add(m.checked_mul(60_000)?)?
+        .checked_add(sec_ms_f as u64)
 }
 
 /// The descendant-CPU guard's verdict for one session in one sweep.
@@ -223,4 +237,19 @@ impl SweepCpu {
 /// redrawing; its tool subprocesses are what indicate in-flight work).
 pub(super) fn descendant_cpu_ms(root: u32, table: &[ProcRow]) -> u64 {
     ProcIndex::from_table(table).descendant_cpu_ms(root)
+}
+
+#[cfg(test)]
+mod parse_time_tests {
+    use super::parse_ps_time_ms;
+
+    #[test]
+    fn parse_ps_time_ms_rejects_overflow_negative_and_non_finite() {
+        assert_eq!(parse_ps_time_ms("1-02:03:04.5"), Some(93_784_500));
+        assert_eq!(parse_ps_time_ms("0:01.25"), Some(1_250));
+        assert_eq!(parse_ps_time_ms("0:NaN"), None);
+        assert_eq!(parse_ps_time_ms("0:inf"), None);
+        assert_eq!(parse_ps_time_ms("0:-5.0"), None);
+        assert_eq!(parse_ps_time_ms("99999999999999-00:00:00"), None);
+    }
 }

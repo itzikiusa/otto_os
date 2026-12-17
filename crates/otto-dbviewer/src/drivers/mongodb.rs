@@ -242,7 +242,7 @@ impl Driver for MongoDriver {
                     .filter(|(name, _)| {
                         filter_lower
                             .as_deref()
-                            .is_none_or(|f| name.to_lowercase().contains(f))
+                            .is_none_or(|f| counts_search::contains_ci_lower(name, f))
                     })
                     .map(|(name, ty)| {
                         let id = parent.child("field", &name).to_id();
@@ -258,7 +258,7 @@ impl Driver for MongoDriver {
                 let mut nodes = Vec::with_capacity(names.len());
                 for name in names {
                     if let Some(f) = &filter_lower {
-                        if !name.to_lowercase().contains(f.as_str()) {
+                        if !counts_search::contains_ci_lower(&name, f.as_str()) {
                             continue;
                         }
                     }
@@ -371,18 +371,10 @@ impl Driver for MongoDriver {
                     s.insert(k.to_string(), bson_to_json(v));
                 }
             }
-            avg_obj_size = match stats.get("avgObjSize") {
-                Some(Bson::Int64(n)) => Some(*n),
-                Some(Bson::Int32(n)) => Some(*n as i64),
-                Some(Bson::Double(n)) => Some(*n as i64),
-                _ => None,
-            };
+            avg_obj_size = stats.get("avgObjSize").and_then(bson_nonneg_i64);
             // Surface the exact collStats document count as the row count.
-            match stats.get("count") {
-                Some(Bson::Int64(c)) => detail.row_count = Some(*c),
-                Some(Bson::Int32(c)) => detail.row_count = Some(*c as i64),
-                Some(Bson::Double(c)) => detail.row_count = Some(*c as i64),
-                _ => {}
+            if let Some(count) = stats.get("count").and_then(bson_nonneg_i64) {
+                detail.row_count = Some(count);
             }
             if !s.is_empty() {
                 extra.insert("stats".into(), Value::Object(s));
@@ -3825,18 +3817,19 @@ const OFF_RUNTIME_CELLS: usize = 16 * 1024;
 /// Cheap estimate of a document's JSON size for the response byte budget (no
 /// escaping; scalars at a typical width) — never used where exactness matters.
 fn approx_doc_len(doc: &Document) -> usize {
-    2 + doc
-        .iter()
-        .map(|(k, v)| k.len() + 4 + approx_bson_len(v))
-        .sum::<usize>()
+    doc.iter().fold(2usize, |acc, (k, v)| {
+        acc.saturating_add(k.len().saturating_add(4).saturating_add(approx_bson_len(v)))
+    })
 }
 
 fn approx_bson_len(v: &Bson) -> usize {
     match v {
-        Bson::String(s) => s.len() + 2,
+        Bson::String(s) => s.len().saturating_add(2),
         Bson::Document(d) => approx_doc_len(d),
-        Bson::Array(a) => 2 + a.iter().map(|x| approx_bson_len(x) + 1).sum::<usize>(),
-        Bson::Binary(b) => b.bytes.len() * 4 / 3 + 40,
+        Bson::Array(a) => a.iter().fold(2usize, |acc, x| {
+            acc.saturating_add(approx_bson_len(x).saturating_add(1))
+        }),
+        Bson::Binary(b) => b.bytes.len().saturating_mul(4) / 3 + 40,
         Bson::Null | Bson::Undefined => 4,
         Bson::Boolean(_) => 5,
         _ => 24,
@@ -4706,6 +4699,15 @@ mod perf_tests {
     }
 }
 
+fn bson_nonneg_i64(v: &Bson) -> Option<i64> {
+    match v {
+        Bson::Int64(n) if *n >= 0 => Some(*n),
+        Bson::Int32(n) if *n >= 0 => Some(i64::from(*n)),
+        Bson::Double(n) if n.is_finite() && *n >= 0.0 && *n < (i64::MAX as f64) => Some(*n as i64),
+        _ => None,
+    }
+}
+
 /// Shaping timing for materialised Mongo documents (DB2-04).
 #[cfg(test)]
 mod perf_bench {
@@ -4801,5 +4803,17 @@ mod perf_bench {
             d.run_script(&cfg, &req, false).await,
             Err(otto_core::Error::Forbidden(_))
         ));
+    }
+
+    #[test]
+    fn bson_nonneg_i64_rejects_nan_infinity_and_negatives() {
+        assert_eq!(bson_nonneg_i64(&Bson::Double(42.5)), Some(42));
+        assert_eq!(bson_nonneg_i64(&Bson::Int32(7)), Some(7));
+        assert_eq!(bson_nonneg_i64(&Bson::Int64(9)), Some(9));
+        assert_eq!(bson_nonneg_i64(&Bson::Double(f64::NAN)), None);
+        assert_eq!(bson_nonneg_i64(&Bson::Double(f64::INFINITY)), None);
+        assert_eq!(bson_nonneg_i64(&Bson::Double(-1.0)), None);
+        assert_eq!(bson_nonneg_i64(&Bson::Double(1e25)), None);
+        assert_eq!(bson_nonneg_i64(&Bson::Int64(-5)), None);
     }
 }

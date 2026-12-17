@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const REF_COLLATOR = new Intl.Collator();
+</script>
+
 <script lang="ts">
   import { announceShown } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
@@ -48,7 +52,7 @@
   let error = $state<string | null>(null);
   let ctl: AbortController | null = null;
 
-  const stories = $derived(Object.values(library.stories).sort((a, b) => a.source_key.localeCompare(b.source_key)));
+  const stories = $derived(Object.values(library.stories).sort((a, b) => REF_COLLATOR.compare(a.source_key, b.source_key)));
 
   async function run(): Promise<void> {
     ctl?.abort();
@@ -91,9 +95,15 @@
   const lineage = $derived(buildLineage(uses, seqOf));
   /** artifact id → its citation label (R1…) when this design already borrows from it. */
   const cited = $derived(new Map(lineage.filter((l) => l.cite && l.artifactId).map((l) => [l.artifactId!, l.cite!])));
-  const referenced = (id: string) =>
-    cited.has(id) ||
-    uses.some((u) => u.other?.id === id && (u.link.rel === 'references' || u.link.rel === 'derived_from'));
+  /** Pre-indexed O(1) lookup of already-referenced / derived artifact IDs (avoids O(H*U) uses.some per hit). */
+  const referencedIds = $derived.by(() => {
+    const ids = new Set<string>(cited.keys());
+    for (const u of uses) {
+      if (u.other?.id && (u.link.rel === 'references' || u.link.rel === 'derived_from')) ids.add(u.other.id);
+    }
+    return ids;
+  });
+  const referenced = (id: string) => referencedIds.has(id);
 
   let busyId = $state<string | null>(null);
 

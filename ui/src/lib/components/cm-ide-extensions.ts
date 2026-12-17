@@ -602,13 +602,20 @@ const shellVarMark = Decoration.mark({ class: 'cm-ide-shell-var-hit' });
 function createShellVarHighlightExtension(): Extension {
   return ViewPlugin.fromClass(class {
     decorations: DecorationSet = Decoration.none;
+    private lastSym = '';
+    private lastRe: RegExp | null = null;
     constructor(v: EditorView) { this.decorations = this.compute(v); }
     update(u: ViewUpdate) { if (u.docChanged || u.selectionSet || u.viewportChanged) this.decorations = this.compute(u.view); }
     compute(view: EditorView): DecorationSet {
       const sym = wordAtCursor(view.state).word.replace(/^\$/, '');
       if (!sym || sym.length < 2 || !/^[A-Za-z_]\w*$/.test(sym)) return Decoration.none;
-      const re = new RegExp(`(?:\\$\\{?${sym}\\}?|\\b${sym}(?==))`, 'g'), ranges: Range<Decoration>[] = [];
+      if (sym !== this.lastSym || !this.lastRe) {
+        this.lastSym = sym;
+        this.lastRe = new RegExp(`(?:\\$\\{?${sym}\\}?|\\b${sym}(?==))`, 'g');
+      }
+      const re = this.lastRe, ranges: Range<Decoration>[] = [];
       for (const { from, to } of view.visibleRanges) {
+        re.lastIndex = 0;
         const txt = view.state.sliceDoc(from, to); let m: RegExpExecArray | null;
         while ((m = re.exec(txt)) !== null) ranges.push(shellVarMark.range(from + m.index, from + m.index + m[0].length));
       }

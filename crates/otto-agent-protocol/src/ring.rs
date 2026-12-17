@@ -79,7 +79,10 @@ impl EventRing {
             .events
             .partition_point(|(e, _)| e.sequence <= after_seq);
         let tail = self.events.range(start..);
-        if tail.len() > max_events || tail.clone().map(|(_, s)| s).sum::<usize>() > max_bytes {
+        let tail_bytes = tail
+            .clone()
+            .fold(0usize, |acc, (_, s)| acc.saturating_add(*s));
+        if tail.len() > max_events || tail_bytes > max_bytes {
             return None;
         }
         Some(tail.map(|(e, _)| (**e).clone()).collect())
@@ -410,5 +413,19 @@ mod tests {
         assert_eq!(ring.first_seq(), Some(2), "byte budget evicted seq 1");
         ring.push(ev(3, &"c".repeat(10_000)));
         assert_eq!((ring.len(), ring.last_seq()), (1, Some(3)));
+    }
+
+    #[test]
+    fn replayable_saturates_large_event_sizes_without_overflow() {
+        let mut ring = EventRing::new(RingLimits {
+            max_events: 16,
+            max_bytes: usize::MAX,
+        });
+        ring.events.push_back((ev(1, "a"), usize::MAX));
+        ring.events.push_back((ev(2, "b"), 128));
+        assert!(
+            ring.replayable(0, 16, usize::MAX - 1).is_none(),
+            "saturated sum must exceed max_bytes rather than wrapping or panicking"
+        );
     }
 }

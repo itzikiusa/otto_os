@@ -533,7 +533,11 @@ fn assemble(
                                 .map(|(n, b)| {
                                     let inner: u64 = claimed
                                         .iter()
-                                        .filter(|p| **p == n || p.starts_with(&format!("{n}/")))
+                                        .filter(|p| {
+                                            **p == n
+                                                || p.strip_prefix(n.as_str())
+                                                    .is_some_and(|r| r.starts_with('/'))
+                                        })
                                         .map(|p| path_bytes(p))
                                         .sum();
                                     part(n, b.saturating_sub(inner))

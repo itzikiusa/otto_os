@@ -57,7 +57,7 @@ pub(super) async fn repo_collaborators(
     let cached = bound.as_ref().and_then(|a| {
         collaborators_cache()
             .lock()
-            .expect("collaborators cache poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get(&collaborators_key(&id, &a.id))
             .filter(|(at, _)| at.elapsed() < COLLABORATORS_TTL)
             .map(|(_, list)| list.clone())
@@ -70,7 +70,7 @@ pub(super) async fn repo_collaborators(
             let list = provider.list_collaborators(&remote, "").await?;
             collaborators_cache()
                 .lock()
-                .expect("collaborators cache poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(
                     collaborators_key(&id, &account.id),
                     (std::time::Instant::now(), list.clone()),
@@ -79,13 +79,72 @@ pub(super) async fn repo_collaborators(
         }
     };
     let needle = query.to_ascii_lowercase();
+    let nb = needle.as_bytes();
     Ok(Json(
         all.into_iter()
             .filter(|c| {
-                needle.is_empty()
-                    || c.name.to_ascii_lowercase().contains(&needle)
-                    || c.display_name.to_ascii_lowercase().contains(&needle)
+                nb.is_empty()
+                    || contains_ascii_ci_lower(&c.name, nb)
+                    || contains_ascii_ci_lower(&c.display_name, nb)
             })
             .collect(),
     ))
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` is
+/// already ASCII-lowercased bytes).
+pub(crate) fn contains_ascii_ci_lower(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if needle_lower.len() > hb.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = hb.len() - needle_lower.len();
+    let mut i = 0usize;
+    while i <= end {
+        let b = hb[i];
+        if (b == first || b == first_upper)
+            && hb[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod perf_guard_tests {
+    use super::*;
+
+    #[test]
+    fn perf_guard_collaborator_ascii_ci_zero_alloc_parity() {
+        assert!(contains_ascii_ci_lower("Alice-Dev", b"alice"));
+        assert!(contains_ascii_ci_lower("Alice-Dev", b"dev"));
+        assert!(!contains_ascii_ci_lower("Alice-Dev", b"bob"));
+        assert!(contains_ascii_ci_lower("Alice", b""));
+    }
+
+    #[test]
+    fn collaborators_cache_recovers_from_poisoned_mutex() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = collaborators_cache().lock().unwrap();
+            panic!("poison collaborators cache");
+        }));
+        let mut guard = collaborators_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            "repo-poison-test".into(),
+            (std::time::Instant::now(), vec![]),
+        );
+        assert!(guard.contains_key("repo-poison-test"));
+        guard.remove("repo-poison-test");
+        drop(guard);
+        collaborators_cache().clear_poison();
+    }
 }

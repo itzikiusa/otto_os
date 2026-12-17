@@ -422,8 +422,10 @@ impl DbViewerService {
             crate::import::SqlFlavor::Mysql | crate::import::SqlFlavor::MysqlNoBackslashEscapes
         ) {
             let status = run(format!(
-                "SHOW TABLE STATUS LIKE '{}'",
-                table.replace('\\', "\\\\").replace('\'', "''")
+                "SHOW TABLE STATUS LIKE {}",
+                crate::multirun::params::quote_escaped_single_pass(
+                    table, b'\'', b'\'', b'\'', true
+                )
             ))
             .await
             .ok()?;

@@ -116,7 +116,7 @@ pub fn codex_rollout_path_under(root: &std::path::Path, psid: &str) -> Option<st
                 _ => {}
             }
         }
-        subdirs.sort_by_key(|(name, _)| std::cmp::Reverse(name.clone()));
+        subdirs.sort_by(|a, b| b.0.cmp(&a.0));
         for (_, sub) in subdirs {
             if let Some(p) = walk(&sub, suffix, depth + 1) {
                 return Some(p);

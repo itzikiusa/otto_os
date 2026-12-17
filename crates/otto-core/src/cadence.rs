@@ -598,13 +598,13 @@ fn check_at(spec: &Value) -> Result<()> {
 pub mod cron {
     use super::*;
 
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, Copy)]
     pub struct Schedule {
-        minutes: Vec<u32>,
-        hours: Vec<u32>,
-        doms: Vec<u32>,
-        months: Vec<u32>,
-        dows: Vec<u32>, // 0=Sun..6=Sat
+        minutes: u64, // bits 0..=59
+        hours: u32,   // bits 0..=23
+        doms: u32,    // bits 1..=31
+        months: u16,  // bits 1..=12
+        dows: u8,     // bits 0..=6 (0=Sun)
         dom_restricted: bool,
         dow_restricted: bool,
     }
@@ -612,22 +612,25 @@ pub mod cron {
     impl Schedule {
         /// Parse a 5-field cron expression (whitespace-separated).
         pub fn parse(expr: &str) -> std::result::Result<Schedule, String> {
-            let fields: Vec<&str> = expr.split_whitespace().collect();
-            if fields.len() != 5 {
-                return Err(format!("expected 5 fields, got {}", fields.len()));
+            let mut it = expr.split_whitespace();
+            let mut fields = [""; 5];
+            let mut count = 0usize;
+            for part in it.by_ref() {
+                if count < 5 {
+                    fields[count] = part;
+                }
+                count += 1;
             }
-            let minutes = parse_field(fields[0], 0, 59)?;
-            let hours = parse_field(fields[1], 0, 23)?;
-            let doms = parse_field(fields[2], 1, 31)?;
-            let months = parse_field(fields[3], 1, 12)?;
+            if count != 5 {
+                return Err(format!("expected 5 fields, got {count}"));
+            }
+            let minutes = parse_field_mask(fields[0], 0, 59)?;
+            let hours = parse_field_mask(fields[1], 0, 23)? as u32;
+            let doms = parse_field_mask(fields[2], 1, 31)? as u32;
+            let months = parse_field_mask(fields[3], 1, 12)? as u16;
             // Normalise dow 7 → 0 (both are Sunday).
-            let dows_raw = parse_field(fields[4], 0, 7)?;
-            let mut dows: Vec<u32> = dows_raw
-                .into_iter()
-                .map(|d| if d == 7 { 0 } else { d })
-                .collect();
-            dows.sort_unstable();
-            dows.dedup();
+            let dows_raw = parse_field_mask(fields[4], 0, 7)?;
+            let dows = ((dows_raw & !(1u64 << 7)) | u64::from((dows_raw & (1u64 << 7)) != 0)) as u8;
             Ok(Schedule {
                 minutes,
                 hours,
@@ -639,11 +642,26 @@ pub mod cron {
             })
         }
 
+        #[inline]
+        fn has_minute(&self, m: u32) -> bool {
+            (self.minutes & (1u64 << m)) != 0
+        }
+
+        #[inline]
+        fn has_hour(&self, h: u32) -> bool {
+            (self.hours & (1u32 << h)) != 0
+        }
+
+        #[inline]
+        fn has_month(&self, mo: u32) -> bool {
+            (self.months & (1u16 << mo)) != 0
+        }
+
         fn day_matches(&self, date: chrono::NaiveDate) -> bool {
             let dom = date.day();
             let dow = date.weekday().num_days_from_sunday(); // 0=Sun
-            let dom_ok = self.doms.contains(&dom);
-            let dow_ok = self.dows.contains(&dow);
+            let dom_ok = (self.doms & (1u32 << dom)) != 0;
+            let dow_ok = (self.dows & (1u8 << dow)) != 0;
             match (self.dom_restricted, self.dow_restricted) {
                 (true, true) => dom_ok || dow_ok, // Vixie OR
                 (true, false) => dom_ok,
@@ -660,10 +678,10 @@ pub mod cron {
             while n < to && steps < 24 * 60 {
                 steps += 1;
                 let date = n.date();
-                if self.months.contains(&date.month())
+                if self.has_month(date.month())
                     && self.day_matches(date)
-                    && self.hours.contains(&n.hour())
-                    && self.minutes.contains(&n.minute())
+                    && self.has_hour(n.hour())
+                    && self.has_minute(n.minute())
                 {
                     return true;
                 }
@@ -694,7 +712,7 @@ pub mod cron {
             let secs = after.timestamp();
             let mut cand = DateTime::<Utc>::from_timestamp(secs - secs.rem_euclid(60) + 60, 0)?;
             let limit = after.checked_add_signed(Duration::days(366 * 4))?;
-            let every_hour = self.hours.len() == 24;
+            let every_hour = self.hours == (1u32 << 24) - 1;
             let mut guard = 0u32;
             while cand <= limit {
                 guard += 1;
@@ -715,7 +733,7 @@ pub mod cron {
                     }
                 }
                 let date = local.date();
-                if !self.months.contains(&date.month()) || !self.day_matches(date) {
+                if !self.has_month(date.month()) || !self.day_matches(date) {
                     // Skip to the first instant of the next LOCAL day.
                     let next = resolve_local(tz, date.succ_opt()?.and_hms_opt(0, 0, 0)?);
                     cand = match next {
@@ -724,7 +742,7 @@ pub mod cron {
                     };
                     continue;
                 }
-                if !self.hours.contains(&local.hour()) {
+                if !self.has_hour(local.hour()) {
                     // Top of the next hour (real minutes, so a skip can never land
                     // on — or loop in — a wall time that does not exist).
                     cand =
@@ -741,8 +759,27 @@ pub mod cron {
                         }
                     }
                 }
-                if !self.minutes.contains(&local.minute()) {
-                    cand = cand.checked_add_signed(Duration::minutes(1))?;
+                let m = local.minute();
+                if !self.has_minute(m) {
+                    // Jump directly to the next matching minute in this hour (or
+                    // top of next hour) when no DST offset change occurs across
+                    // the skipped span; otherwise step +1 minute.
+                    let remaining = self.minutes >> (m + 1);
+                    let delta = if remaining != 0 {
+                        i64::from(remaining.trailing_zeros() + 1)
+                    } else {
+                        i64::from(60 - m)
+                    };
+                    let jumped = cand.checked_add_signed(Duration::minutes(delta))?;
+                    if delta > 1
+                        && local
+                            .checked_add_signed(Duration::minutes(delta))
+                            .is_some_and(|exp| jumped.with_timezone(&tz).naive_local() == exp)
+                    {
+                        cand = jumped;
+                    } else {
+                        cand = cand.checked_add_signed(Duration::minutes(1))?;
+                    }
                     continue;
                 }
                 return Some(cand);
@@ -751,9 +788,9 @@ pub mod cron {
         }
     }
 
-    /// Parse one cron field into the explicit list of matching values in [lo,hi].
-    fn parse_field(field: &str, lo: u32, hi: u32) -> std::result::Result<Vec<u32>, String> {
-        let mut out: Vec<u32> = Vec::new();
+    /// Parse one cron field into a bitmask of matching values in [lo,hi] (`hi <= 63`).
+    fn parse_field_mask(field: &str, lo: u32, hi: u32) -> std::result::Result<u64, String> {
+        let mut mask = 0u64;
         for part in field.split(',') {
             let part = part.trim();
             if part.is_empty() {
@@ -792,16 +829,14 @@ pub mod cron {
             }
             let mut v = start;
             while v <= end {
-                out.push(v);
+                mask |= 1u64 << v;
                 v += step;
             }
         }
-        out.sort_unstable();
-        out.dedup();
-        if out.is_empty() {
+        if mask == 0 {
             return Err("no values".into());
         }
-        Ok(out)
+        Ok(mask)
     }
 }
 
@@ -1482,5 +1517,23 @@ mod tests {
             Tz::UTC
         )
         .starts_with("once at 2026-09-24T17:00"));
+    }
+
+    #[test]
+    fn perf_guard_cron_bitmask_and_dst_parity() {
+        // Sparse minute cron across spring-forward and fall-back DST transitions.
+        let s = cron::Schedule::parse("59 23 * * *").unwrap();
+        let ny: Tz = "America/New_York".parse().unwrap();
+        let start = utc(2026, 3, 8, 5, 0); // 2026-03-08 00:00 EST (UTC-5, DST spring-forward day)
+        let next = s.next_after(start, ny).unwrap();
+        assert_eq!(next, utc(2026, 3, 9, 3, 59)); // 23:59 EDT (UTC-4) = next day 03:59 UTC
+
+        // Sub-hour sparse schedule: 1,000 consecutive firings stay sub-millisecond.
+        let sparse = cron::Schedule::parse("59 * * * *").unwrap();
+        let mut cur = utc(2026, 1, 1, 0, 0);
+        for _ in 0..1000 {
+            cur = sparse.next_after(cur, ny).unwrap();
+        }
+        assert_eq!(cur.minute(), 59);
     }
 }

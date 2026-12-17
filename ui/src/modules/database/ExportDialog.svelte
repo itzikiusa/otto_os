@@ -71,7 +71,12 @@
       statement, mask, current: conn && connectionList.captureRevision(conn) };
   });
   let closed = false;
-  onDestroy(() => { closed = true; });
+  function cleanupExport(): void {
+    closed = true;
+    exportAbort?.abort();
+    exportAbort = null;
+  }
+  onDestroy(cleanupExport);
   function sourceCurrent(): boolean {
     const scope = node === undefined ? database.activeDb : node;
     return !closed && canExport && !writeVerb && connectionId === source.id && scope === source.node &&
@@ -216,7 +221,7 @@
       }
       exportAbort.signal.throwIfAborted();
       if (!sourceCurrent()) throw new Error('The export source changed. Reopen the dialog.');
-      const resp = await rawRequest('long', `/connections/${connectionId}/db/export`, {
+      const resp = await rawRequest('long', `/connections/${encodeURIComponent(connectionId)}/db/export`, {
         method: 'POST',
         body: JSON.stringify({
           statement,
@@ -241,14 +246,20 @@
       } else if (resp.body) {
         const reader = resp.body.getReader();
         const parts: BlobPart[] = [];
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            parts.push(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
-            totalBytes += value.byteLength;
-            exportProgress = { bytes: totalBytes };
+        let finished = false;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) { finished = true; break; }
+            if (value) {
+              parts.push(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+              totalBytes += value.byteLength;
+              exportProgress = { bytes: totalBytes };
+            }
           }
+        } finally {
+          if (!finished) void reader.cancel().catch(() => {});
+          reader.releaseLock();
         }
         const blob = new Blob(parts, { type: resp.headers.get('content-type') || 'application/octet-stream' });
         totalBytes = blob.size;

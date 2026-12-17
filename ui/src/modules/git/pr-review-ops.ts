@@ -38,7 +38,7 @@ export async function withdrawMyReview(kind: Exclude<MyReview, null>, d: Withdra
   if (!ok || !d.setBusy('withdraw')) return;
   try {
     invalidatePr(d.repoId, d.number);
-    await api.del(`/repos/${d.repoId}/prs/${d.number}/${approval ? 'approve' : 'request-changes'}`);
+    await api.del(`/repos/${encodeURIComponent(d.repoId)}/prs/${d.number}/${approval ? 'approve' : 'request-changes'}`);
     d.onConfirmed?.();
     toasts.success(approval ? 'Approval withdrawn' : 'Change request withdrawn', `PR #${d.number}`);
     const pr = d.get();

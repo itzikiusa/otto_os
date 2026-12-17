@@ -102,13 +102,23 @@
     );
   }
 
+  let destroyed = false;
+  $effect(() => () => { destroyed = true; });
+
   // A fresh PNG from the device (the live frame is a JPEG), as the Browser stage saves it.
   async function saveScreenshot(): Promise<void> {
+    if (typeof destroyed === 'boolean' && destroyed) return;
+    const targetId = device.id;
+    const targetName = device.name;
     try {
-      const blobUrl = await simulatorsApi.screenshotBlobUrl(device.id, 'png');
-      downloadBlobUrl(blobUrl, `${device.name.replace(/[^a-z0-9_-]+/gi, '-').toLowerCase()}-screenshot.png`);
+      const blobUrl = await simulatorsApi.screenshotBlobUrl(targetId, 'png');
+      if ((typeof destroyed === 'boolean' && destroyed) || device.id !== targetId) {
+        URL.revokeObjectURL(blobUrl);
+        return;
+      }
+      downloadBlobUrl(blobUrl, `${targetName.replace(/[^a-z0-9_-]+/gi, '-').toLowerCase()}-screenshot.png`);
     } catch (e) {
-      frameError = loadErrorText(e);
+      if (!(typeof destroyed === 'boolean' && destroyed) && device.id === targetId) frameError = loadErrorText(e);
     }
   }
 

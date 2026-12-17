@@ -9,6 +9,7 @@
   // consent dialog offers to run the checks again in it. The user never
   // leaves the page; Detach moves the thread to Threads.
   // State + rules: diagnose.svelte.ts, diagnose-prompt.ts.
+  import { onDestroy } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -37,20 +38,31 @@
   // "Test again" after the agent finished: the connection's own Test probe.
   let retest = $state<{ ok: boolean; text: string } | null>(null);
   let retesting = $state(false);
+  let retestSeq = 0;
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; ++retestSeq; });
   $effect(() => {
+    void a?.conn.id;
     void a?.sessionId;
+    ++retestSeq;
     retest = null;
+    retesting = false;
   });
   async function testAgain(): Promise<void> {
     if (!a || retesting) return;
+    const connId = a.conn.id;
+    const sessionId = a.sessionId;
+    const seq = ++retestSeq;
     retesting = true;
     try {
-      const r = await api.post<TestConnectionResp>(`/connections/${a.conn.id}/test`, {});
+      const r = await api.post<TestConnectionResp>(`/connections/${encodeURIComponent(connId)}/test`, {});
+      if (destroyed || seq !== retestSeq || a?.conn.id !== connId || a?.sessionId !== sessionId) return;
       retest = { ok: r.ok, text: r.ok ? `Connected${r.latency_ms != null ? ` (${r.latency_ms} ms)` : ''}` : r.message };
     } catch (e) {
+      if (destroyed || seq !== retestSeq || a?.conn.id !== connId || a?.sessionId !== sessionId) return;
       retest = { ok: false, text: loadErrorText(e) };
     } finally {
-      retesting = false;
+      if (!destroyed && seq === retestSeq) retesting = false;
     }
   }
 

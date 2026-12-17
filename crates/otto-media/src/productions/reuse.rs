@@ -66,6 +66,16 @@ pub fn pieces(project: &[Production], except: &str) -> Vec<Piece> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for p in project.iter().filter(|p| p.id != except) {
+        let mut first_clip_by_speaker: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        for l in &p.plan.items {
+            if let (Some(speaker), Some(clip_id)) = (
+                l.details.speaker.as_deref(),
+                l.result.as_ref().and_then(|r| r.clip_id.as_deref()),
+            ) {
+                first_clip_by_speaker.entry(speaker).or_insert(clip_id);
+            }
+        }
         for it in &p.plan.items {
             let model = matches!(it.kind.as_str(), "character" | "object");
             let made = it.result.as_ref().filter(|_| model && it.status == "done");
@@ -75,10 +85,7 @@ pub fn pieces(project: &[Production], except: &str) -> Vec<Piece> {
             if !seen.insert(aid.clone()) {
                 continue;
             }
-            let spoken = p.plan.items.iter().find(|l| {
-                l.details.speaker.as_deref() == Some(it.id.as_str())
-                    && l.result.as_ref().is_some_and(|r| r.clip_id.is_some())
-            });
+            let spoken_clip = first_clip_by_speaker.get(it.id.as_str()).copied();
             let was = it.details.reuse.clone().unwrap_or_default();
             let d = &it.details;
             let details = Details {
@@ -96,9 +103,7 @@ pub fn pieces(project: &[Production], except: &str) -> Vec<Piece> {
                     from: was.from.or(Some(p.plan.title.clone())),
                     name: was.name.or(Some(it.name.clone())),
                     rig: r.rig.clone().or(was.rig),
-                    line: was
-                        .line
-                        .or(spoken.and_then(|l| l.result.as_ref()?.clip_id.clone())),
+                    line: was.line.or_else(|| spoken_clip.map(str::to_string)),
                 }),
                 ..Default::default()
             };
@@ -119,18 +124,23 @@ pub fn pieces(project: &[Production], except: &str) -> Vec<Piece> {
 /// of the project (or of another kind) is dropped: that item is made. The
 /// ids of the dropped ones.
 pub fn resolve(plan: &mut Plan, pieces: &[Piece]) -> Vec<String> {
+    let mut piece_by_key: std::collections::HashMap<(&str, &str), &Piece> =
+        std::collections::HashMap::with_capacity(pieces.len());
+    for p in pieces {
+        if let Some(r) = p.details.reuse.as_ref() {
+            piece_by_key
+                .entry((p.kind.as_str(), r.artifact_id.as_str()))
+                .or_insert(p);
+        }
+    }
     let (mut dropped, mut notes) = (Vec::new(), Vec::new());
     for it in &mut plan.items {
         let Some(asked) = it.details.reuse.take() else {
             continue;
         };
-        let piece = pieces.iter().find(|p| {
-            p.kind == it.kind
-                && p.details
-                    .reuse
-                    .as_ref()
-                    .is_some_and(|r| r.artifact_id == asked.artifact_id)
-        });
+        let piece = piece_by_key
+            .get(&(it.kind.as_str(), asked.artifact_id.as_str()))
+            .copied();
         let Some(from) = piece.map(|p| &p.details) else {
             dropped.push(it.id.clone());
             continue;

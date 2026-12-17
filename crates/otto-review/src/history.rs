@@ -120,10 +120,12 @@ pub async fn load_prior_review(
     if let Some(plan) = &review.scope_plan {
         let mut seen_ids: std::collections::HashSet<String> =
             findings.iter().map(|f| f.id.clone()).collect();
+        let inherited_by_id: std::collections::HashMap<&str, _> =
+            inherited.iter().map(|f| (f.id.as_str(), f)).collect();
         let mut missing_ids: Vec<&str> = Vec::new();
         for prior in &plan.prior_findings {
             let pid = prior.finding_id.as_str();
-            if !seen_ids.contains(pid) && !inherited.iter().any(|f| f.id == pid) {
+            if !seen_ids.contains(pid) && !inherited_by_id.contains_key(pid) {
                 missing_ids.push(pid);
             }
         }
@@ -137,8 +139,8 @@ pub async fn load_prior_review(
             if !seen_ids.insert(pid.to_string()) {
                 continue;
             }
-            let found = match inherited.iter().find(|f| f.id == pid) {
-                Some(f) => f.clone(),
+            let found = match inherited_by_id.get(pid) {
+                Some(f) => (*f).clone(),
                 None => fetched
                     .get(pid)
                     .cloned()

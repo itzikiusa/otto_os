@@ -34,7 +34,7 @@
     lsSet(KEY, open ? '1' : '0');
   }
 
-  let artifacts = $state<DesignArtifact[]>([]);
+  let artifacts = $state.raw<DesignArtifact[]>([]);
   let uses = $state<Record<string, { rel: string; target: DesignArtifact }[]>>({});
   let phase = $state<'loading' | 'ready' | 'unavailable' | 'error'>('loading');
   let seq = 0;

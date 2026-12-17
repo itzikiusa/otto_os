@@ -308,7 +308,7 @@
     const gb = resolvedGitBaseFor(t);
     return gb !== undefined ? (gb ?? null) : t.savedContent;
   };
-  let activeGitHunks = $state<IdeGutterHunk[]>([]);
+  let activeGitHunks = $state.raw<IdeGutterHunk[]>([]);
   let lastHunkPath = '';
   $effect(() => {
     const tab = ide.activeTab, gh = gutterHunksMod, base = tab ? diffBaseFor(tab) : null;

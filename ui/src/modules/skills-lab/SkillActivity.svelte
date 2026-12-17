@@ -1,3 +1,11 @@
+<script module lang="ts">
+  const SKILL_COLLATOR = new Intl.Collator();
+  const SKILL_DATE_FMT = new Intl.DateTimeFormat();
+  const SKILL_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  const fmtSkillDate = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : SKILL_DATE_FMT.format(d); };
+  const fmtSkillFull = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : SKILL_FULL_FMT.format(d); };
+</script>
+
 <script lang="ts">
   // Skills Lab → Skills → Evals / Usage for one skill, from data Otto already
   // keeps (no new API):
@@ -106,7 +114,18 @@
     return s == null || !Number.isFinite(s) ? null : s;
   }
   // Oldest → newest for the trend.
-  const chrono = $derived([...myEvals].sort((a, b) => a.created_at.localeCompare(b.created_at)));
+  const chrono = $derived([...myEvals].sort((a, b) => SKILL_COLLATOR.compare(a.created_at, b.created_at)));
+  const chronoDesc = $derived([...chrono].reverse());
+  const evalStats = $derived.by(() => {
+    let pass = 0, fail = 0, scored = 0;
+    for (let i = 0; i < chrono.length; i++) {
+      const e = chrono[i];
+      if (e.status === 'done') pass++;
+      else if (e.status === 'error') fail++;
+      if (scoreOf(e) != null) scored++;
+    }
+    return { pass, fail, scored };
+  });
   const latest = $derived(chrono.at(-1) ?? null);
   let evaluatedHash = $state<string | null>(null);
   let checkingVersion = $state(false);
@@ -121,15 +140,18 @@
     // run, and compare its original input rather than an improved iteration.
     void skillsEvalApi.get(id).then(run => {
       if (stale) return;
-      const first = [...run.iterations].sort((a, b) => a.iter - b.iter)[0];
+      let first = run.iterations[0];
+      for (let i = 1; i < run.iterations.length; i++) {
+        if (run.iterations[i].iter < first.iter) first = run.iterations[i];
+      }
       if (first?.skill_before) evaluatedHash = sha256Hex(first.skill_before);
     }).catch(() => {}).finally(() => { if (!stale) checkingVersion = false; });
     return () => { stale = true; };
   });
   const versionMatches = $derived(savedBody != null && evaluatedHash === sha256Hex(savedBody));
   const latestScore = $derived(latest ? scoreOf(latest) : null);
-  const passCount = $derived(myEvals.filter((e) => e.status === 'done').length);
-  const failCount = $derived(myEvals.filter((e) => e.status === 'error').length);
+  const passCount = $derived(evalStats.pass);
+  const failCount = $derived(evalStats.fail);
 
   // The shared run vocabulary (lib/status.ts). A `done` run finished — it
   // didn't necessarily *pass* (a 20/100 run is still `done`), so it must not
@@ -208,8 +230,8 @@
           {:else}Input version unavailable{/if}
         </div>
         <div class="stat-value">{latestScore != null ? fmtScore(latestScore) : '—'}<span class="dim unit">{latestScore != null ? ' / 100' : ''}</span></div>
-        {#if chrono.filter((e) => scoreOf(e) != null).length >= 2}
-          <Sparkline values={chrono.map(scoreOf)} labels={chrono.map((e) => new Date(e.created_at).toLocaleDateString())} name="Evaluation score" format={fmtScore} width={140} height={26} />
+        {#if evalStats.scored >= 2}
+          <Sparkline values={chrono.map(scoreOf)} labels={chrono.map((e) => fmtSkillDate(e.created_at))} name="Evaluation score" format={fmtScore} width={140} height={26} />
         {/if}
       </div>
       <div class="card stat">
@@ -219,7 +241,7 @@
       </div>
       <div class="card stat">
         <div class="stat-label">Last run</div>
-        <div class="stat-value small" title={latest ? new Date(latest.created_at).toLocaleString() : ''}>{latest ? rel(latest.created_at) : '—'}</div>
+        <div class="stat-value small" title={latest ? fmtSkillFull(latest.created_at) : ''}>{latest ? rel(latest.created_at) : '—'}</div>
         {#if latest}<div class="stat-sub"><StatusBadge status={runStatus(latest.status)} /></div>{/if}
       </div>
     </div>
@@ -228,14 +250,14 @@
       <button class="btn small" onclick={onevaluate}><Icon name="play" size={12} /> New evaluation</button>
     </div>
     <ul class="rows">
-      {#each [...chrono].reverse() as e (e.id)}
+      {#each chronoDesc as e (e.id)}
         <li>
           <button class="rowi run-row" onclick={() => onopenrun?.(e.id)} title="Open this run in the Evaluator" disabled={!onopenrun}>
             <StatusBadge status={runStatus(e.status)} variant="text" />
             <span class="grow ellipsis" title={e.task}>{e.task || e.summary || 'Evaluation'}</span>
             <span class="dim mono">{e.impl_cli}</span>
             <span class="score">{scoreOf(e) != null ? fmtScore(scoreOf(e)!) : '—'}</span>
-            <span class="dim when" title={new Date(e.created_at).toLocaleString()}>{rel(e.created_at)}</span>
+            <span class="dim when" title={fmtSkillFull(e.created_at)}>{rel(e.created_at)}</span>
             <Icon name="chevronRight" size={12} />
           </button>
         </li>

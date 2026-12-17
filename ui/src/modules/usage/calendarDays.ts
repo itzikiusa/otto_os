@@ -19,7 +19,8 @@ export function parseUtcDay(day: string): number | null {
 
 /** Format a UTC midnight timestamp as `YYYY-MM-DD`. */
 export function formatUtcDay(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 10);
+  const dt = new Date(ms);
+  return Number.isNaN(dt.getTime()) ? '' : dt.toISOString().slice(0, 10);
 }
 
 /** Build a contiguous ascending list of `YYYY-MM-DD` calendar dates spanning

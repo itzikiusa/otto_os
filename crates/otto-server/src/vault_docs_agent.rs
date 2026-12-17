@@ -75,6 +75,10 @@ const DRAFT_INLINE_CAP: usize = 60_000;
 /// Chars of the current note inlined into the FIRST refine turn.
 const REFINE_INLINE_CAP: usize = 30_000;
 
+pub(super) fn lock_ok<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 // ---------------------------------------------------------------------------
 // DTOs — exactly the shapes in the binding contract (serde snake_case).
 // ---------------------------------------------------------------------------
@@ -411,7 +415,7 @@ pub fn sweep_idle_refine(registry: &RefineRegistry) -> usize {
     static IDLE: std::sync::OnceLock<Mutex<HashMap<RefineKey, std::time::Instant>>> =
         std::sync::OnceLock::new();
     let now = std::time::Instant::now();
-    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = lock_ok(registry);
     let mut idle = IDLE
         .get_or_init(Default::default)
         .lock()
@@ -442,7 +446,7 @@ fn update_refine_entry(
     session: Option<&Id>,
     finished: bool,
 ) {
-    let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+    let mut registry = lock_ok(registry);
     let Some(entry) = registry
         .get_mut(key)
         .filter(|entry| entry.turn_id.as_deref() == Some(turn_id))
@@ -459,11 +463,7 @@ fn update_refine_entry(
 
 /// Mutate one run's snapshot under the registry lock (no-op when gone).
 fn with_run(reg: &RunRegistry, run_id: &str, f: impl FnOnce(&mut VaultDocsRun)) {
-    if let Some(e) = reg
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_mut(run_id)
-    {
+    if let Some(e) = lock_ok(reg).get_mut(run_id) {
         if !is_terminal(&e.run.state) {
             f(&mut e.run);
         }
@@ -538,11 +538,7 @@ fn spawn_persister(
 /// Signal the run's persister (sync + non-blocking, so callable from
 /// `on_ready` closures). No-op once the run is evicted or in unit tests.
 fn persist(reg: &RunRegistry, run_id: &str) {
-    let tx = reg
-        .lock()
-        .unwrap()
-        .get(run_id)
-        .and_then(|e| e.persist_tx.clone());
+    let tx = lock_ok(reg).get(run_id).and_then(|e| e.persist_tx.clone());
     if let Some(tx) = tx {
         let _ = tx.send(None);
     }
@@ -564,7 +560,7 @@ async fn flush_persister(tx: &PersistTx) {
 /// the registry stays bounded for the daemon's life.
 async fn finalize_run(reg: &RunRegistry, repo: &otto_state::VaultDocsRunsRepo, run_id: &str) {
     let (snap, tx) = {
-        let reg = reg.lock().unwrap_or_else(|e| e.into_inner());
+        let reg = lock_ok(reg);
         let e = reg.get(run_id);
         (
             e.map(|e| e.run.clone()),
@@ -582,7 +578,7 @@ async fn finalize_run(reg: &RunRegistry, repo: &otto_state::VaultDocsRunsRepo, r
         }
     }
     // Dropping the entry drops its sender → the persister task exits.
-    reg.lock().unwrap_or_else(|e| e.into_inner()).remove(run_id);
+    lock_ok(reg).remove(run_id);
 }
 
 /// Set a terminal run state + `finished_at`, unless one already landed.
@@ -784,24 +780,18 @@ async fn start_run(
         let reg = ctx.vault_docs_runs.clone();
         let snap_id = run_id.clone();
         spawn_persister(repo.clone(), move || {
-            reg.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&snap_id)
-                .map(|e| e.run.clone())
+            lock_ok(&reg).get(&snap_id).map(|e| e.run.clone())
         })
     };
-    ctx.vault_docs_runs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            run_id.clone(),
-            RunEntry {
-                run: run.clone(),
-                cancel: Arc::new(AtomicBool::new(false)),
-                retries: Default::default(),
-                persist_tx: Some(persist_tx),
-            },
-        );
+    lock_ok(&ctx.vault_docs_runs).insert(
+        run_id.clone(),
+        RunEntry {
+            run: run.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            retries: Default::default(),
+            persist_tx: Some(persist_tx),
+        },
+    );
     // Awaited (not fire-and-forget): the row must exist before the response so
     // an immediate runs-list reload in another tab already sees this run.
     if let Err(e) = repo.upsert(&run_row(&run)).await {
@@ -851,10 +841,7 @@ async fn get_run(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<VaultDocsRun>> {
-    let mem = ctx
-        .vault_docs_runs
-        .lock()
-        .unwrap()
+    let mem = lock_ok(&ctx.vault_docs_runs)
         .get(&run_id)
         .map(|e| e.run.clone());
     let run = match mem {
@@ -959,10 +946,7 @@ async fn delete_run(
     )
     .await?;
     // The registry snapshot is fresher than the row while a run is live.
-    let live_state = ctx
-        .vault_docs_runs
-        .lock()
-        .unwrap()
+    let live_state = lock_ok(&ctx.vault_docs_runs)
         .get(&run_id)
         .map(|e| e.run.state.clone());
     let state = live_state.unwrap_or_else(|| row.state.clone());
@@ -972,10 +956,7 @@ async fn delete_run(
         )));
     }
     repo.delete(&run_id).await.map_err(ApiError)?;
-    ctx.vault_docs_runs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&run_id);
+    lock_ok(&ctx.vault_docs_runs).remove(&run_id);
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -1024,10 +1005,7 @@ async fn list_runs(
 
     let mut runs: Vec<VaultDocsRun> = Vec::with_capacity(rows.len());
     {
-        let reg = ctx
-            .vault_docs_runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let reg = lock_ok(&ctx.vault_docs_runs);
         let mut seen: HashSet<String> = HashSet::new();
         for row in &rows {
             seen.insert(row.id.clone());
@@ -1065,10 +1043,7 @@ async fn cancel_run(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<axum::http::StatusCode> {
     let (ws_id, cancel, session_ids) = {
-        let reg = ctx
-            .vault_docs_runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let reg = lock_ok(&ctx.vault_docs_runs);
         let e = reg
             .get(&run_id)
             .ok_or_else(|| ApiError(Error::NotFound(format!("docs run {run_id}"))))?;
@@ -1426,3 +1401,81 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests/unit/vault_refine_scope.rs"]
 mod refine_scope_tests;
+
+#[cfg(test)]
+mod lock_ok_tests {
+    use super::*;
+
+    #[test]
+    fn lock_ok_recovers_poisoned_mutex() {
+        let m = Arc::new(Mutex::new(41usize));
+        let m2 = Arc::clone(&m);
+        let _ = std::thread::spawn(move || {
+            let mut g = m2.lock().unwrap();
+            *g = 42;
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*lock_ok(&m), 42);
+    }
+
+    #[tokio::test]
+    async fn finalize_run_evicts_registry_entry_and_drops_persister() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("test.db")).await.unwrap();
+        let repo = otto_state::VaultDocsRunsRepo::new(pool);
+        let reg: RunRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let run_id = "run-finalize-test".to_string();
+        let run = VaultDocsRun {
+            id: run_id.clone(),
+            ws_id: "ws-1".into(),
+            vault_id: 1,
+            kind: "docs".into(),
+            prompt: "p".into(),
+            target_dir: "docs".into(),
+            note_path: String::new(),
+            state: "done".into(),
+            agents: Vec::new(),
+            summarizer: VaultDocsSummarizer {
+                provider: "claude".into(),
+                model: None,
+                state: "skipped".into(),
+                session_id: None,
+                error: None,
+            },
+            review: Default::default(),
+            written: Vec::new(),
+            error: None,
+            started_at: chrono::Utc::now().to_rfc3339(),
+            finished_at: Some(chrono::Utc::now().to_rfc3339()),
+        };
+        lock_ok(&reg).insert(
+            run_id.clone(),
+            RunEntry {
+                run,
+                cancel: Arc::new(AtomicBool::new(false)),
+                retries: Default::default(),
+                persist_tx: Some(tx),
+            },
+        );
+        // Respond to flush_persister so finalize_run proceeds immediately.
+        let responder = tokio::spawn(async move {
+            if let Some(Some(ack)) = rx.recv().await {
+                let _ = ack.send(());
+            }
+            // Must see None once finalize_run drops the RunEntry's persist_tx.
+            rx.recv().await.is_none()
+        });
+        finalize_run(&reg, &repo, &run_id).await;
+        assert!(
+            !lock_ok(&reg).contains_key(&run_id),
+            "finalize_run must evict run_id from RunRegistry"
+        );
+        assert!(
+            responder.await.unwrap(),
+            "persister receiver must close when RunEntry is evicted"
+        );
+    }
+}

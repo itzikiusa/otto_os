@@ -298,15 +298,19 @@
     }
   }
 
+  let clearing = false, panelDestroyed = false;
+  $effect(() => () => { panelDestroyed = true; });
   async function clearHistory(): Promise<void> {
-    const ok = await confirmer.ask('Every entry, pinned ones too, is deleted from this Mac.', {
-      title: 'Clear clipboard history?',
-      confirmLabel: 'Clear history',
-      danger: true,
-    });
-    if (!ok) return;
-    forgetBlobs();
-    await run(() => clip.clear());
+    if ((typeof clearing === 'boolean' && clearing) || (typeof panelDestroyed === 'boolean' && panelDestroyed)) return;
+    clearing = true;
+    try {
+      const ok = await confirmer.ask('Every entry, pinned ones too, is deleted from this Mac.', {
+        title: 'Clear clipboard history?', confirmLabel: 'Clear history', danger: true,
+      });
+      if (!ok || (typeof panelDestroyed === 'boolean' && panelDestroyed)) return;
+      forgetBlobs();
+      await run(() => clip.clear());
+    } finally { clearing = false; }
   }
 
   function openActions(): void {
@@ -380,8 +384,10 @@
     filterEl?.focus();
   }
 
+  const CLIP_TIME_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
   function fullTime(ms: number): string {
-    const time = new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const d = Number.isFinite(ms) ? new Date(ms) : null;
+    const time = d && !Number.isNaN(d.getTime()) ? CLIP_TIME_FMT.format(d) : '';
     return `${dayLabel(ms, Date.now())} at ${time}`;
   }
 

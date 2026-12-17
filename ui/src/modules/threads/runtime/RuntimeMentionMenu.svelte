@@ -45,7 +45,7 @@
   let dismissedKey = $state<string | null>(null);
   let activeIdx = $state(0);
   let loadingFiles = $state(false);
-  let fileResults = $state<RankedFileMention[]>([]);
+  let fileResults = $state.raw<RankedFileMention[]>([]);
   let fileResultsFor = $state('');
   let caretPos = $state<number | null>(null);
   let composerFocused = $state(false);

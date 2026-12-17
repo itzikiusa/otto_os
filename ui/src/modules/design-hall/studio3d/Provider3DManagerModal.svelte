@@ -181,32 +181,40 @@
     }
   }
 
+  const removingIds = new Set<string>();
+  let destroyed = false;
+  $effect(() => () => { destroyed = true; });
+
   async function removeProvider(p: Media3dProvider): Promise<void> {
-    if (!canAdmin || p.builtin) return;
+    if (!canAdmin || p.builtin || (typeof removingIds !== 'undefined' && removingIds.has(p.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask(`Delete the 3D provider “${p.name}”? Its Keychain key will also be removed.`, {
       title: 'Delete 3D provider',
       confirmLabel: 'Delete',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || (typeof removingIds !== 'undefined' && removingIds.has(p.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (typeof removingIds !== 'undefined') removingIds.add(p.id);
     try {
       await mapi.delete3dProvider(p.id);
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toasts.success('Deleted provider', p.name);
       await load();
-      onchanged?.();
+      if (!(typeof destroyed === 'boolean' && destroyed)) onchanged?.();
     } catch (e) {
-      toastError('Couldn’t delete the provider', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t delete the provider', e);
+    } finally {
+      if (typeof removingIds !== 'undefined') removingIds.delete(p.id);
     }
   }
 
   async function runTest(p: Media3dProvider): Promise<void> {
-    if (!canAdmin || testingId) return;
+    if (!canAdmin || testingId || (typeof destroyed === 'boolean' && destroyed)) return;
     testingId = p.id;
     try {
       const res = await mapi.test3dProvider(p.id);
-      testResults = { ...testResults, [p.id]: res };
+      if (!(typeof destroyed === 'boolean' && destroyed)) testResults = { ...testResults, [p.id]: res };
     } catch (e) {
-      testResults = { ...testResults, [p.id]: { ok: false, latency_ms: null, message: loadErrorText(e) } };
+      if (!(typeof destroyed === 'boolean' && destroyed)) testResults = { ...testResults, [p.id]: { ok: false, latency_ms: null, message: loadErrorText(e) } };
     } finally {
       testingId = null;
     }

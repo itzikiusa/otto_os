@@ -125,52 +125,33 @@
     return -1;
   }
 
+  let loadSeq = 0;
   async function loadImage(): Promise<void> {
-    loading = true;
-    missing = false;
-    loadError = '';
+    const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;
+    const stale = () => destroyed || (typeof loadSeq === 'number' && seq !== loadSeq);
+    loading = true; missing = false; loadError = '';
     let acquiredUrl: string | null = null;
     try {
-      // Load the annotation engine in parallel with the image fetch (0 ms wait).
+      // Load annotation engine in parallel with image fetch; prefer annotated copy if present.
       const modPromise = ensureAnnoMod();
-      // Load the previously saved annotated image when present (404 = never
-      // annotated yet → fall back to the original capture) so reopening a snip
-      // preserves prior annotations instead of overwriting them on next save.
-      try {
-        acquiredUrl = await authedBlobUrl(`/snips/${encodeURIComponent(snipId)}/annotated`);
-      } catch (e) {
-        if (e instanceof ApiError && e.status === 404) {
-          acquiredUrl = await snipApi.imageUrl(snipId);
-        } else {
-          throw e;
-        }
+      try { acquiredUrl = await authedBlobUrl(`/snips/${encodeURIComponent(snipId)}/annotated`); }
+      catch (e) {
+        if (e instanceof ApiError && e.status === 404) acquiredUrl = await snipApi.imageUrl(snipId);
+        else throw e;
       }
       await modPromise;
-      if (destroyed) {
-        URL.revokeObjectURL(acquiredUrl);
-        acquiredUrl = null;
-        return;
-      }
+      if (stale()) { URL.revokeObjectURL(acquiredUrl); acquiredUrl = null; return; }
       const nextUrl = acquiredUrl;
       acquiredUrl = null;
       if (imageUrl) URL.revokeObjectURL(imageUrl);
       imageUrl = nextUrl;
       const el = new Image();
-      el.onload = () => {
-        if (destroyed) return;
-        img = el;
-        loading = false;
-        queueMicrotask(redraw);
-      };
-      el.onerror = () => {
-        if (destroyed) return;
-        loadError = 'The image couldn’t be decoded. Retry loading the snip.';
-        loading = false;
-      };
+      el.onload = () => { if (stale()) return; img = el; loading = false; queueMicrotask(redraw); };
+      el.onerror = () => { if (stale()) return; loadError = 'The image couldn’t be decoded. Retry loading the snip.'; loading = false; };
       el.src = nextUrl;
     } catch (e) {
       if (acquiredUrl) URL.revokeObjectURL(acquiredUrl);
-      if (destroyed) return;
+      if (stale()) return;
       missing = e instanceof ApiError && e.status === 404;
       loadError = missing ? '' : e instanceof Error ? e.message : 'Couldn’t load the image. Try again.';
       loading = false;
@@ -839,22 +820,22 @@
   }
 
   async function deleteSnip(): Promise<void> {
-    const ok = await confirmer.ask('Delete this snip and its annotations? This can’t be undone.', {
-      title: 'Delete snip',
-      danger: true, confirmLabel: 'Delete snip',
-    });
-    if (!ok) return;
+    if (deleting || destroyed) return;
+    const ok = await confirmer.ask('Delete this snip and its annotations? This can’t be undone.', { title: 'Delete snip', danger: true, confirmLabel: 'Delete snip' });
+    if (!ok || deleting || destroyed) return;
     if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
     deleting = true;
     while (copyInFlight) await copyInFlight;
+    if (destroyed) { deleting = false; return; }
     try {
       await snipApi.remove(snipId);
+      if (destroyed) return;
       allowClose = true;
       toasts.info('Snip deleted');
       await close();
     } catch (e) {
       deleting = false;
-      toastError('Couldn’t delete', e);
+      if (!destroyed) toastError('Couldn’t delete', e);
     }
   }
 

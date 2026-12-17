@@ -15,7 +15,7 @@
 
   let { tab }: { tab: IdeOpenTab } = $props();
 
-  let records = $state<IdeLspRecord[]>(recentLspLinks().reduce(applyIdeLspLink, [] as IdeLspRecord[]));
+  let records = $state.raw<IdeLspRecord[]>(recentLspLinks().reduce(applyIdeLspLink, [] as IdeLspRecord[]));
   $effect(() => {
     const onLink = (e: Event): void => {
       const d = (e as CustomEvent<IdeLspLinkDetail>).detail;

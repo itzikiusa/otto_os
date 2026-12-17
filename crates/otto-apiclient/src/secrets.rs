@@ -255,11 +255,13 @@ pub fn resolve_auth_markers(
         return Ok(());
     }
     // All markers in one auth object share one ref; load each blob once.
+    let allowed: std::collections::HashSet<&str> =
+        allowed_request_ids.iter().map(String::as_str).collect();
     let mut blobs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (field, r) in &marked {
         let rid = parse_request_ref(r)
             .ok_or_else(|| format!("auth member '{field}' has an unsupported secret ref"))?;
-        if !allowed_request_ids.iter().any(|a| a == rid) {
+        if !allowed.contains(rid) {
             return Err(format!(
                 "auth member '{field}' references a secret outside this workspace"
             ));
@@ -375,23 +377,115 @@ pub fn mask_variables(vars: &Value) -> Value {
     )
 }
 
+/// Compiled single-pass multi-needle scrubber indexed by first byte.
+/// Scans each string once (`O(|text|)`) with zero allocations when clean,
+/// replacing `O(S * |text|)` repeated `.contains`/`.replace` passes.
+struct SecretScrubber<'a> {
+    /// Grouped by first byte (`b -> (start, len)` into `needles`), sorted longest-first
+    /// within each bucket so longer secrets win at the same start offset.
+    buckets: [(u32, u32); 256],
+    needles: Vec<&'a [u8]>,
+    min_len: usize,
+}
+
+impl<'a> SecretScrubber<'a> {
+    fn new(secrets: &'a [String]) -> Option<Self> {
+        let mut filtered: Vec<&'a [u8]> = secrets
+            .iter()
+            .filter(|s| s.len() >= 4)
+            .map(|s| s.as_bytes())
+            .collect();
+        if filtered.is_empty() {
+            return None;
+        }
+        // Group by first byte, longest needle first within each bucket, then dedup.
+        filtered.sort_unstable_by(|a, b| {
+            a[0].cmp(&b[0])
+                .then_with(|| b.len().cmp(&a.len()))
+                .then_with(|| a.cmp(b))
+        });
+        filtered.dedup();
+        let min_len = filtered.iter().map(|n| n.len()).min().unwrap_or(4);
+        let mut buckets = [(0u32, 0u32); 256];
+        let mut idx = 0usize;
+        while idx < filtered.len() {
+            let b = filtered[idx][0] as usize;
+            let start = idx;
+            while idx < filtered.len() && filtered[idx][0] as usize == b {
+                idx += 1;
+            }
+            buckets[b] = (start as u32, (idx - start) as u32);
+        }
+        Some(Self {
+            buckets,
+            needles: filtered,
+            min_len,
+        })
+    }
+
+    /// Returns `Some(scrubbed)` if at least one secret matched, or `None` (0 allocs) if clean.
+    fn scrub_opt(&self, input: &str) -> Option<String> {
+        let bytes = input.as_bytes();
+        if bytes.len() < self.min_len {
+            return None;
+        }
+        let limit = bytes.len() - self.min_len;
+        let mut out: Option<String> = None;
+        let mut last = 0usize;
+        let mut i = 0usize;
+        while i <= limit {
+            let (start, count) = self.buckets[bytes[i] as usize];
+            if count == 0 {
+                i += 1;
+                continue;
+            }
+            let bucket = &self.needles[start as usize..(start + count) as usize];
+            let tail = &bytes[i..];
+            let mut matched = 0usize;
+            for &needle in bucket {
+                if tail.len() >= needle.len() && tail[..needle.len()] == *needle {
+                    matched = needle.len();
+                    break;
+                }
+            }
+            if matched > 0 {
+                // Every needle is valid UTF-8, so `i` and `i + matched` are char boundaries.
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[last..i]);
+                buf.push_str(MASK);
+                i += matched;
+                last = i;
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(mut buf) = out {
+            buf.push_str(&input[last..]);
+            Some(buf)
+        } else {
+            None
+        }
+    }
+
+    fn scrub_in_place(&self, text: &mut String) {
+        if let Some(replaced) = self.scrub_opt(text) {
+            *text = replaced;
+        }
+    }
+}
+
 /// Replace every resolved secret (four or more characters) in a string,
 /// avoiding redundant allocations when secrets do not match.
 pub fn scrub_str(input: &str, secrets: &[String]) -> String {
-    if input.is_empty() || !secrets.iter().any(|s| s.len() >= 4) {
+    if input.is_empty() {
+        return String::new();
+    }
+    let Some(scrubber) = SecretScrubber::new(secrets) else {
         return input.to_string();
-    }
-    let mut out: Option<String> = None;
-    for secret in secrets {
-        if secret.len() < 4 {
-            continue;
-        }
-        let cur = out.as_deref().unwrap_or(input);
-        if cur.contains(secret.as_str()) {
-            out = Some(cur.replace(secret.as_str(), MASK));
-        }
-    }
-    out.unwrap_or_else(|| input.to_string())
+    };
+    scrubber
+        .scrub_opt(input)
+        .unwrap_or_else(|| input.to_string())
 }
 
 /// In-place variant of [`scrub_str`]: zero allocations when no secret matches.
@@ -399,35 +493,33 @@ pub fn scrub_string_in_place(text: &mut String, secrets: &[String]) {
     if text.is_empty() {
         return;
     }
-    for secret in secrets {
-        if secret.len() >= 4 && text.contains(secret.as_str()) {
-            *text = text.replace(secret.as_str(), MASK);
-        }
+    if let Some(scrubber) = SecretScrubber::new(secrets) {
+        scrubber.scrub_in_place(text);
     }
 }
 
 /// Remove resolved secrets from every response echo channel.
 /// Scrub every output field, including script labels/errors and nested metadata.
 pub fn scrub_json(value: &mut Value, secrets: &[String]) {
-    if !secrets.iter().any(|s| s.len() >= 4) {
+    let Some(scrubber) = SecretScrubber::new(secrets) else {
         return;
-    }
-    scrub_json_inner(value, secrets);
+    };
+    scrub_json_inner(value, &scrubber);
 }
 
-fn scrub_json_inner(value: &mut Value, secrets: &[String]) {
+fn scrub_json_inner(value: &mut Value, scrubber: &SecretScrubber<'_>) {
     match value {
-        Value::String(text) => scrub_string_in_place(text, secrets),
-        Value::Array(items) => items.iter_mut().for_each(|v| scrub_json_inner(v, secrets)),
-        Value::Object(map) => map.values_mut().for_each(|v| scrub_json_inner(v, secrets)),
+        Value::String(text) => scrubber.scrub_in_place(text),
+        Value::Array(items) => items.iter_mut().for_each(|v| scrub_json_inner(v, scrubber)),
+        Value::Object(map) => map.values_mut().for_each(|v| scrub_json_inner(v, scrubber)),
         _ => {}
     }
 }
 
 pub fn scrub_secrets(resp: &mut ApiResponse, secrets: &[String]) {
-    let has_secrets = secrets.iter().any(|s| s.len() >= 4);
-    if has_secrets {
-        scrub_string_in_place(&mut resp.body, secrets);
+    let scrubber = SecretScrubber::new(secrets);
+    if let Some(ref sc) = scrubber {
+        sc.scrub_in_place(&mut resp.body);
     }
     if let Some(headers) = resp.headers.as_array_mut() {
         for header in headers {
@@ -438,17 +530,17 @@ pub fn scrub_secrets(resp: &mut ApiResponse, secrets: &[String]) {
             if let Some(obj) = header.as_object_mut() {
                 if set_cookie {
                     obj.insert("value".into(), Value::String(MASK.into()));
-                } else if has_secrets {
+                } else if let Some(ref sc) = scrubber {
                     if let Some(Value::String(value)) = obj.get_mut("value") {
-                        scrub_string_in_place(value, secrets);
+                        sc.scrub_in_place(value);
                     }
                 }
             }
         }
     }
-    if has_secrets {
+    if let Some(ref sc) = scrubber {
         for step in &mut resp.trace {
-            scrub_string_in_place(&mut step.detail, secrets);
+            sc.scrub_in_place(&mut step.detail);
         }
     }
 }
@@ -459,10 +551,10 @@ pub fn scrub_response_json(resp: &mut Value, secrets: &[String]) {
     let Some(obj) = resp.as_object_mut() else {
         return;
     };
-    let has_secrets = secrets.iter().any(|s| s.len() >= 4);
-    if has_secrets {
+    let scrubber = SecretScrubber::new(secrets);
+    if let Some(ref sc) = scrubber {
         if let Some(Value::String(body)) = obj.get_mut("body") {
-            scrub_string_in_place(body, secrets);
+            sc.scrub_in_place(body);
         }
     }
     if let Some(headers) = obj.get_mut("headers").and_then(Value::as_array_mut) {
@@ -474,19 +566,19 @@ pub fn scrub_response_json(resp: &mut Value, secrets: &[String]) {
             if let Some(h) = header.as_object_mut() {
                 if set_cookie {
                     h.insert("value".into(), Value::String(MASK.into()));
-                } else if has_secrets {
+                } else if let Some(ref sc) = scrubber {
                     if let Some(Value::String(value)) = h.get_mut("value") {
-                        scrub_string_in_place(value, secrets);
+                        sc.scrub_in_place(value);
                     }
                 }
             }
         }
     }
-    if has_secrets {
+    if let Some(ref sc) = scrubber {
         if let Some(trace) = obj.get_mut("trace").and_then(Value::as_array_mut) {
             for step in trace {
                 if let Some(Value::String(detail)) = step.get_mut("detail") {
-                    scrub_string_in_place(detail, secrets);
+                    sc.scrub_in_place(detail);
                 }
             }
         }
@@ -532,37 +624,57 @@ fn safe_jwt_claims(token: &str) -> Option<Value> {
         }
         safe.insert(
             "expires_in_s".into(),
-            Value::Number((exp - Utc::now().timestamp()).into()),
+            Value::Number(exp.saturating_sub(Utc::now().timestamp()).into()),
         );
     }
     Some(Value::Object(safe))
 }
 
-fn pointer_segment(segment: &str) -> String {
-    segment.replace('~', "~0").replace('/', "~1")
+fn push_pointer_segment(out: &mut String, segment: &str) {
+    let mut start = 0usize;
+    for (i, &b) in segment.as_bytes().iter().enumerate() {
+        let rep = match b {
+            b'~' => "~0",
+            b'/' => "~1",
+            _ => continue,
+        };
+        out.push_str(&segment[start..i]);
+        out.push_str(rep);
+        start = i + 1;
+    }
+    out.push_str(&segment[start..]);
 }
 
-fn walk_json_jwts(value: &Value, path: &str, found: &mut Map<String, Value>) {
+fn walk_json_jwts(value: &Value, path: &mut String, found: &mut Map<String, Value>) {
+    use std::fmt::Write as _;
     if found.len() >= 8 {
         return;
     }
     match value {
         Value::String(token) => {
             if let Some(claims) = safe_jwt_claims(token) {
-                found.insert(path.to_string(), claims);
+                found.insert(path.clone(), claims);
             }
         }
         Value::Array(items) => {
+            let base_len = path.len();
             for (index, item) in items.iter().enumerate() {
-                walk_json_jwts(item, &format!("{path}/{index}"), found);
+                path.push('/');
+                let _ = write!(path, "{index}");
+                walk_json_jwts(item, path, found);
+                path.truncate(base_len);
                 if found.len() >= 8 {
                     break;
                 }
             }
         }
         Value::Object(obj) => {
+            let base_len = path.len();
             for (key, item) in obj {
-                walk_json_jwts(item, &format!("{path}/{}", pointer_segment(key)), found);
+                path.push('/');
+                push_pointer_segment(path, key);
+                walk_json_jwts(item, path, found);
+                path.truncate(base_len);
                 if found.len() >= 8 {
                     break;
                 }
@@ -579,7 +691,8 @@ pub fn jwt_claims(body: &str) -> Option<Value> {
     }
     let mut found = Map::new();
     if let Ok(value) = serde_json::from_str::<Value>(body) {
-        walk_json_jwts(&value, "", &mut found);
+        let mut path = String::with_capacity(64);
+        walk_json_jwts(&value, &mut path, &mut found);
     } else {
         let mut number = 0;
         for token in
@@ -712,12 +825,15 @@ pub async fn resolve_auth_markers_async(
                 .collect()
         })
         .unwrap_or_default();
+    let allowed: std::collections::HashSet<&str> =
+        allowed_request_ids.iter().map(String::as_str).collect();
     let mut snap = Prefetched::default();
     // Only prefetch refs the resolver will accept — a foreign ref is rejected
     // below without its value ever being read.
-    for r in refs.into_iter().filter(|r| {
-        parse_request_ref(r).is_some_and(|rid| allowed_request_ids.iter().any(|a| a == rid))
-    }) {
+    for r in refs
+        .into_iter()
+        .filter(|r| parse_request_ref(r).is_some_and(|rid| allowed.contains(rid)))
+    {
         if let std::collections::btree_map::Entry::Vacant(slot) = snap.0.entry(r) {
             let v = otto_core::secrets::get_async(secrets, slot.key()).await;
             slot.insert(v);
@@ -766,9 +882,11 @@ pub fn strip_secret_variables(variables: &Value, secret_keys: &[String]) -> Valu
     let Some(obj) = variables.as_object() else {
         return variables.clone();
     };
-    let mut out = Map::new();
+    let secret_set: std::collections::HashSet<&str> =
+        secret_keys.iter().map(String::as_str).collect();
+    let mut out = Map::with_capacity(obj.len());
     for (k, v) in obj {
-        if !secret_keys.iter().any(|s| s == k) {
+        if !secret_set.contains(k.as_str()) {
             out.insert(k.clone(), v.clone());
         }
     }

@@ -79,10 +79,13 @@ export function restoreBlobDraft(source: string, draft: string): string {
   return draft.replace(/\r\n?|\n/g, () => breaks[i++] ?? breaks[0]);
 }
 
+const BLOB_ENCODER = new TextEncoder();
+const BLOB_INT_FMT = new Intl.NumberFormat();
+
 export function blobDraftError(draft: string, json: boolean, type?: string | null): string | null {
   if (controls.test(draft)) return 'Text must contain valid UTF-8 without binary controls.';
   if (json && !validJson(draft)) return 'Invalid JSON. Fix the value or choose Text to save plain text.';
   const limit = type?.toUpperCase() === 'TINYBLOB' ? 255 : type?.toUpperCase() === 'BLOB' ? 65535 : null;
-  return limit && new TextEncoder().encode(draft).length > limit
-    ? `This column holds up to ${limit.toLocaleString()} bytes. Shorten the value.` : null;
+  return limit && BLOB_ENCODER.encode(draft).length > limit
+    ? `This column holds up to ${BLOB_INT_FMT.format(limit)} bytes. Shorten the value.` : null;
 }

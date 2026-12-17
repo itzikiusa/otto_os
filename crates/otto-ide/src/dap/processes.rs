@@ -1,15 +1,32 @@
 //! "Attach to process…": the caller's own local processes (`ps x`: every
 //! process of this user, with or without a terminal), newest first.
 
+use std::process::Stdio;
+use std::time::Duration;
+
 use otto_core::{Error, Result};
 
 use crate::types::IdeProcessInfo;
 
+const PS_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub async fn list_own_processes() -> Result<Vec<IdeProcessInfo>> {
-    let out = tokio::process::Command::new("ps")
-        .args(["x", "-ww", "-o", "pid=", "-o", "command="])
-        .output()
+    list_own_processes_with_timeout(PS_LIST_TIMEOUT).await
+}
+
+async fn list_own_processes_with_timeout(timeout: Duration) -> Result<Vec<IdeProcessInfo>> {
+    let mut cmd = tokio::process::Command::new("ps");
+    cmd.args(["x", "-ww", "-o", "pid=", "-o", "command="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| Error::Upstream(format!("ps: {e}")))?;
+    let out = tokio::time::timeout(timeout, child.wait_with_output())
         .await
+        .map_err(|_| Error::Upstream("ps timed out".into()))?
         .map_err(|e| Error::Upstream(format!("ps: {e}")))?;
     Ok(parse_ps(
         &String::from_utf8_lossy(&out.stdout),
@@ -79,5 +96,13 @@ mod tests {
             (me.name.as_str(), me.command.as_str()),
             ("sleep", "sleep 30")
         );
+    }
+
+    #[tokio::test]
+    async fn list_own_processes_enforces_timeout() {
+        let err = list_own_processes_with_timeout(Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 }

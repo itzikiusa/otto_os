@@ -169,6 +169,7 @@ async fn discover_docker_testcontainers() -> Vec<VerifiedEphemeralEntry> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -197,6 +198,7 @@ async fn discover_docker_testcontainers() -> Vec<VerifiedEphemeralEntry> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -229,7 +231,7 @@ fn parse_docker_inspect_json(raw: &str) -> Vec<VerifiedEphemeralEntry> {
             .pointer("/Config/Labels/org.testcontainers")
             .and_then(Value::as_str)
             == Some("true")
-            || image.to_ascii_lowercase().contains("testcontainers");
+            || crate::scratches::contains_ascii_ci_lower(&image, b"testcontainers");
         let env_map = parse_container_env(item.pointer("/Config/Env"));
         let Some(ports_obj) = item
             .pointer("/NetworkSettings/Ports")
@@ -403,6 +405,7 @@ async fn discover_child_miniredis(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -474,6 +477,7 @@ async fn collect_process_tree_pids(seeds: &[u32]) -> Vec<u32> {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
+                .kill_on_drop(true)
                 .output(),
         )
         .await

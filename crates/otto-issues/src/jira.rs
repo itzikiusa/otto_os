@@ -2401,25 +2401,32 @@ pub fn parse_issue_full(
 
 /// Extract the best available estimate (story points first, then time tracking).
 fn parse_issue_estimate(fields: &serde_json::Value, names: &serde_json::Value) -> Option<String> {
-    // 1. Story points: scan all fields whose display name (from `names`) contains
-    //    "story point" (case-insensitive), and take the first numeric value.
+    // 1. Story points: scan numeric fields first (skips 95%+ non-numeric Jira
+    //    fields without touching `names` or allocating) and match "story point"
+    //    case-insensitively with zero String allocations.
     if let Some(fields_obj) = fields.as_object() {
+        const NEEDLE: &[u8] = b"story point";
         for (fkey, fval) in fields_obj {
-            let display_name = names
-                .get(fkey)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if display_name.contains("story point") {
-                if let Some(n) = fval.as_f64() {
-                    // Drop trailing ".0" for whole numbers.
-                    let formatted = if n.fract() == 0.0 {
-                        format!("{} pts", n as i64)
-                    } else {
-                        format!("{} pts", n)
-                    };
-                    return Some(formatted);
-                }
+            let Some(n) = fval.as_f64() else {
+                continue;
+            };
+            let Some(display_name) = names.get(fkey).and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let hb = display_name.as_bytes();
+            let has_story_point = hb.len() >= NEEDLE.len()
+                && (0..=hb.len() - NEEDLE.len()).any(|i| {
+                    (hb[i] | 0x20) == b's'
+                        && hb[i + 1..i + NEEDLE.len()].eq_ignore_ascii_case(&NEEDLE[1..])
+                });
+            if has_story_point {
+                // Drop trailing ".0" for whole numbers.
+                let formatted = if n.fract() == 0.0 {
+                    format!("{} pts", n as i64)
+                } else {
+                    format!("{} pts", n)
+                };
+                return Some(formatted);
             }
         }
     }

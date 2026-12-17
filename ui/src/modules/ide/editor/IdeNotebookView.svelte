@@ -49,8 +49,8 @@
   let parseError = $state<string | null>(null);
   let lastSerialized = '';
   let lastParsedPath = '';
-  let kernels = $state<IdeNotebookKernelInfo[]>([]);
-  let accelerators = $state<IdeMlAcceleratorInfo[]>([]);
+  let kernels = $state.raw<IdeNotebookKernelInfo[]>([]);
+  let accelerators = $state.raw<IdeMlAcceleratorInfo[]>([]);
   let selectedKernelId = $state('');
   let kernelsLoading = $state(false);
   let kernelStatus = $state<IdeNotebookKernelStatus | null>(null);
@@ -58,10 +58,10 @@
   let runningCellId = $state<string | null>(null);
   let runningAll = $state(false);
   let liveRunId = $state<string | null>(null);
-  let liveOutputs = $state<NotebookOutput[]>([]);
+  let liveOutputs = $state.raw<NotebookOutput[]>([]);
   let inputReq = $state<{ prompt: string; password: boolean } | null>(null);
   let inputValue = $state('');
-  let variables = $state<IdeNotebookVariable[]>([]);
+  let variables = $state.raw<IdeNotebookVariable[]>([]);
   let varsOpen = $state(false);
   let activeSessionId = $state<string | null>(null);
   let focusedCellId = $state<string | null>(null);
@@ -82,6 +82,7 @@
   const trustedKernels = new Set<string>();
   let disposed = false;
   let viewToken = 0;
+  let kernelReqSeq = 0;
   let streamCtl: AbortController | null = null;
   let pendingSerializeTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingSerializeDoc: NotebookDoc | null = null;
@@ -97,8 +98,13 @@
     return hit;
   }
 
-  const jupyterKernels = $derived(kernels.filter((k) => k.kind === 'jupyter'));
-  const builtinKernels = $derived(kernels.filter((k) => k.kind === 'builtin'));
+  const kernelGroups = $derived.by(() => {
+    const jupyter: typeof kernels = [], builtin: typeof kernels = [];
+    for (const k of kernels) (k.kind === 'jupyter' ? jupyter : k.kind === 'builtin' ? builtin : null)?.push(k);
+    return { jupyter, builtin };
+  });
+  const jupyterKernels = $derived(kernelGroups.jupyter);
+  const builtinKernels = $derived(kernelGroups.builtin);
 
   const selected = $derived(kernels.find((k) => k.id === selectedKernelId));
   const isJupyter = $derived(selected?.kind === 'jupyter');
@@ -130,10 +136,9 @@
 
   onDestroy(() => {
     flushPendingCommit();
-    disposed = true;
-    viewToken += 1;
-    runningAll = false;
+    disposed = true; viewToken += 1; kernelReqSeq += 1; runningAll = false;
     streamCtl?.abort();
+    if (nbScrollRaf) { cancelAnimationFrame(nbScrollRaf); nbScrollRaf = 0; }
   });
 
   function switchToRawText(): void {
@@ -162,8 +167,7 @@
     untrack(() => {
       if (p === effectPath) return;
       flushPendingCommit();
-      effectPath = p;
-      viewToken += 1;
+      effectPath = p; viewToken += 1; kernelReqSeq += 1;
       runningCellId = null;
       runningAll = false;
       liveRunId = null;
@@ -242,13 +246,14 @@
 
   async function refreshKernels(targetPath: string = path): Promise<void> {
     if (!ide.hasTarget) return;
+    const seq = ++kernelReqSeq;
     kernelsLoading = true;
     try {
       const resp = await api.post<IdeNotebookKernelsResp>('/ide/notebooks/kernels', {
         target: ide.target,
         notebook_path: targetPath,
       } satisfies IdeNotebookKernelsReq);
-      if (path !== targetPath) return;
+      if (disposed || seq !== kernelReqSeq || path !== targetPath) return;
       kernels = resp.kernels ?? [];
       accelerators = resp.accelerators ?? [];
       activeSessionId = resp.active_session_id ?? null;
@@ -259,7 +264,7 @@
     } catch {
       /* kernels optional while offline or SSH */
     } finally {
-      if (path === targetPath) kernelsLoading = false;
+      if (!disposed && seq === kernelReqSeq && path === targetPath) kernelsLoading = false;
     }
   }
 

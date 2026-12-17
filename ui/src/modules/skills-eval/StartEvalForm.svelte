@@ -47,7 +47,7 @@
   // Agent CLIs available for implementation / validation / improvement.
   const providerOpts = $derived(agentProviders());
 
-  let sources: SkillSourceInfo[] = $state([]);
+  let sources: SkillSourceInfo[] = $state.raw([]);
   // 'custom' = the path/archive branch; otherwise an index into `sources`.
   let sourceSel = $state<'custom' | number>('custom');
   let customPath = $state('');

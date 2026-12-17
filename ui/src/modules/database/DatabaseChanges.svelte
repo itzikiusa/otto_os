@@ -19,14 +19,15 @@
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import { connectionName, executeMessage, personName } from './database-changes';
   let {connectionId,node=null}:{connectionId:string;node?:string|null}=$props();
-  let changes:DatabaseChange[]=$state([]);
-  let detail:ChangeDetail|null=$state(null);
+  let changes:DatabaseChange[]=$state.raw([]);
+  let detail:ChangeDetail|null=$state.raw(null);
   let title=$state(''), description=$state(''), script=$state(''), targetDb=$state('');
   let draftTargets:ChangeTarget[]=$state([]);
   let nextDraftTargetKey=1;
-  let draftTargetKeys:number[]=$state([]);
-  const sqlConnections=$derived(database.connections.filter(c=>['mysql','postgres'].includes(c.kind)));
-  let executors:{id:string;display_name:string;username:string}[]=$state([]);
+  let draftTargetKeys:number[]=$state.raw([]);
+  const connById=$derived(new Map(database.connections.map(c=>[c.id,c])));
+  const sqlConnections=$derived(database.connections.filter(c=>c.kind==='mysql'||c.kind==='postgres'));
+  let executors:{id:string;display_name:string;username:string}[]=$state.raw([]);
   let executor=$state(''), note=$state(''), error=$state(''), busy=$state(false), editing=$state(false);
   // `loadError` is the LIST load (inline, with Retry); `error` is the last failed ACTION.
   let loading=$state(true), loadError=$state('');
@@ -37,9 +38,14 @@
   // The unselected main pane summarises the collection instead of a bare "pick one":
   // "5 changes · 2 awaiting review · 1 approved".
   const changesSummary=$derived.by(()=>{
-    const count=(status:string)=>changes.filter(c=>c.status===status).length;
+    let review=0, approved=0, unknown=0;
+    for(let i=0;i<changes.length;i++){
+      const st=changes[i].status;
+      if(st==='awaiting_review')review++;
+      else if(st==='approved')approved++;
+      else if(st==='outcome_unknown')unknown++;
+    }
     const parts=[plural(changes.length,'change')];
-    const review=count('awaiting_review'), approved=count('approved'), unknown=count('outcome_unknown');
     if(review)parts.push(`${review} awaiting review`);
     if(approved)parts.push(`${approved} approved`);
     if(unknown)parts.push(`${unknown} outcome unknown`);
@@ -208,7 +214,10 @@
         <p>{selected.description}</p>
         <p class="hint">Revision {selected.revision} · Author {who(selected.author_id)}</p>
         <div class="targets">
-          {#each selected.targets as target, ti (`${target.connection_id}:${target.node}:${ti}`)}<span>{target.node.replace(/^db:/,'')} <small>{connectionName(database.connections,target.connection_id)}</small> <EnvBadge env={database.connections.find(c=>c.id===target.connection_id)?.environment} /></span>{/each}
+          {#each selected.targets as target, ti (`${target.connection_id}:${target.node}:${ti}`)}
+            {@const targetConn = connById.get(target.connection_id)}
+            <span>{target.node.replace(/^db:/,'')} <small>{targetConn?.name ?? target.connection_id}</small> <EnvBadge env={targetConn?.environment} /></span>
+          {/each}
         </div>
         <pre class="approved-script">{selected.script}</pre>
         {#if selected.content_hash}

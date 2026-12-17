@@ -40,12 +40,21 @@
     { value: 'network_listener.toggle', label: 'Network listener toggled' },
     { value: 'db.write_confirmed', label: 'DB write confirmed' },
   ];
+  const KNOWN_ACTION_LABELS = new Map(KNOWN_ACTIONS.map((k) => [k.value, k.label]));
+  const AUDIT_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
 
   let posture: SecurityPostureResp | null = $state(null);
   let postureLoading = $state(true);
   let postureError = $state('');
 
-  let entries: AuditEntry[] = $state([]);
+  let entries: AuditEntry[] = $state.raw([]);
   let total = $state(0);
   let logLoading = $state(true);
   let logError = $state('');
@@ -63,7 +72,7 @@
   let offset = $state(0);
 
   // user_id -> username, populated from /users (best-effort; root sees all).
-  let usernames: Record<string, string> = $state({});
+  let usernames: Record<string, string> = $state.raw({});
 
   $effect(() => {
     void loadPosture();
@@ -107,11 +116,13 @@
 
   function startOfDayIso(d: string): string | undefined {
     if (!d) return undefined;
-    return new Date(`${d}T00:00:00`).toISOString();
+    const dt = new Date(`${d}T00:00:00`);
+    return Number.isNaN(dt.getTime()) ? undefined : dt.toISOString();
   }
   function endOfDayIso(d: string): string | undefined {
     if (!d) return undefined;
-    return new Date(`${d}T23:59:59.999`).toISOString();
+    const dt = new Date(`${d}T23:59:59.999`);
+    return Number.isNaN(dt.getTime()) ? undefined : dt.toISOString();
   }
 
   // Filters change faster than the log answers: only the latest filter's
@@ -210,12 +221,12 @@
   }
 
   function actionLabel(a: string): string {
-    return KNOWN_ACTIONS.find((k) => k.value === a)?.label ?? a;
+    return KNOWN_ACTION_LABELS.get(a) ?? a;
   }
 
   function fmtTime(ts: string): string {
     const d = new Date(ts);
-    return Number.isNaN(d.getTime()) ? ts : d.toLocaleString();
+    return Number.isNaN(d.getTime()) ? ts : AUDIT_TIME_FMT.format(d);
   }
 
   function detailText(e: AuditEntry): string {
@@ -407,6 +418,7 @@
         </thead>
         <tbody>
           {#each entries as e (e.id)}
+            {@const detail = detailText(e)}
             <tr>
               <td class="col-time mono">{fmtTime(e.ts)}</td>
               <td class="col-action">
@@ -415,7 +427,7 @@
               <td class="col-actor mono" title={e.user_id ?? undefined}>{actorLabel(e)}</td>
               <td class="col-target mono" title={e.target ?? ''}>{e.target ?? '—'}</td>
               <td class="col-ip mono">{e.ip ?? '—'}</td>
-              <td class="col-detail mono" title={detailText(e)}>{detailText(e) || '—'}</td>
+              <td class="col-detail mono" title={detail}>{detail || '—'}</td>
               <td class="col-copy">
                 <button
                   class="icon-btn copy-btn"

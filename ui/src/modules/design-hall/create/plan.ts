@@ -403,9 +403,13 @@ export type CreateRoute =
   | { view: 'sound' }
   | { view: 'mine' };
 
+function safeDecodeSegment(s: string): string {
+  try { return decodeURIComponent(s); } catch { return s; }
+}
+
 /** `parts` = the router parts after `design/create`. */
 export function parseCreateRoute(parts: string[]): CreateRoute {
-  const [a, b, c, d] = parts.map((p) => decodeURIComponent(p.split('?')[0]));
+  const [a, b, c, d] = parts.map((p) => safeDecodeSegment(p.split('?')[0]));
   switch (a) {
     case 'p':
       return b ? { view: 'production', id: b, ...(c === 'scene' ? { scene: true } : {}) } : { view: 'home' };

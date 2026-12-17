@@ -6,6 +6,7 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import ListPane from '../../../lib/components/side/ListPane.svelte';
   import SideRow from '../../../lib/components/side/SideRow.svelte';
+  import { ListWindow } from '../../../lib/listWindow.svelte';
   import type { IdeCompareMode, IdeLocalHistoryEntry } from './ideComparisonLoader';
 
   interface Props {
@@ -68,16 +69,24 @@
     return 'Change';
   }
 
+  const HIST_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  const entryLw = new ListWindow('.side-row', { min: 50, overscan: 12, rowH: 48 });
+  const branchLw = new ListWindow('.side-row', { min: 50, overscan: 12, rowH: 34 });
+  const commitLw = new ListWindow('.side-row', { min: 50, overscan: 12, rowH: 48 });
+  const entryWin = $derived(entryLw.range(filteredEntries.length));
+  const branchWin = $derived(branchLw.range(branches.length));
+  const commitWin = $derived(commitLw.range(commits.length));
+
   function formatTime(ms: number): string {
     const d = new Date(ms);
     if (Number.isNaN(d.getTime())) return '';
-    return d.toLocaleString(undefined, {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
+    return HIST_TIME_FMT.format(d);
   }
 </script>
 
@@ -115,18 +124,22 @@
             headingLevel={3}
           />
         {/snippet}
-        {#each filteredEntries as item (item.id)}
-          {@const kind = item.label || kindLabel(item.event_kind)}
-          {@const when = `${formatTime(item.timestamp_ms)} · ${item.size_bytes < 1024 ? `${item.size_bytes} B` : `${(item.size_bytes / 1024).toFixed(1)} KB`}`}
-          <div class="side-row two-line" class:selected={selectedEntryId === item.id}>
-            <button type="button" class="side-row-main" data-side-row aria-current={selectedEntryId === item.id ? 'true' : undefined} onclick={() => onSelectEntry(item.id)} data-testid="ide-local-history-row">
-              <span class="side-row-text">
-                <span class="side-row-title" dir={isDir ? 'ltr' : 'auto'}>{isDir ? item.rel_path : kind}</span>
-                <span class="side-row-meta">{isDir ? `${kind} · ${when}` : when}</span>
-              </span>
-            </button>
-          </div>
-        {/each}
+        <div {@attach entryLw.attach}>
+          {#if entryWin.top}<div style:height="{entryWin.top}px" aria-hidden="true"></div>{/if}
+          {#each filteredEntries.slice(entryWin.start, entryWin.end) as item (item.id)}
+            {@const kind = item.label || kindLabel(item.event_kind)}
+            {@const when = `${formatTime(item.timestamp_ms)} · ${item.size_bytes < 1024 ? `${item.size_bytes} B` : `${(item.size_bytes / 1024).toFixed(1)} KB`}`}
+            <div class="side-row two-line" class:selected={selectedEntryId === item.id}>
+              <button type="button" class="side-row-main" data-side-row aria-current={selectedEntryId === item.id ? 'true' : undefined} onclick={() => onSelectEntry(item.id)} data-testid="ide-local-history-row">
+                <span class="side-row-text">
+                  <span class="side-row-title" dir={isDir ? 'ltr' : 'auto'}>{isDir ? item.rel_path : kind}</span>
+                  <span class="side-row-meta">{isDir ? `${kind} · ${when}` : when}</span>
+                </span>
+              </button>
+            </div>
+          {/each}
+          {#if entryWin.bottom}<div style:height="{entryWin.bottom}px" aria-hidden="true"></div>{/if}
+        </div>
       </LoadState>
     </ListPane>
   {:else}
@@ -146,15 +159,23 @@
       {/snippet}
       <LoadState what={mode === 'git-branch' ? 'branches' : 'revisions'} {loading} {error} empty={mode === 'git-branch' ? branches.length === 0 : commits.length === 0} variant="compact">
         {#if mode === 'git-branch'}
-          {#each branches as br (br.remote ? `r:${br.name}` : `l:${br.name}`)}
-            <SideRow icon={br.remote ? 'globe' : 'branch'} title={br.name} selected={selectedRef === br.name} onclick={() => onSelectRef(br.name)} testid="ide-compare-branch-row">
-              {#snippet trailing()}{#if br.is_current}HEAD{/if}{/snippet}
-            </SideRow>
-          {/each}
+          <div {@attach branchLw.attach}>
+            {#if branchWin.top}<div style:height="{branchWin.top}px" aria-hidden="true"></div>{/if}
+            {#each branches.slice(branchWin.start, branchWin.end) as br (br.remote ? `r:${br.name}` : `l:${br.name}`)}
+              <SideRow icon={br.remote ? 'globe' : 'branch'} title={br.name} selected={selectedRef === br.name} onclick={() => onSelectRef(br.name)} testid="ide-compare-branch-row">
+                {#snippet trailing()}{#if br.is_current}HEAD{/if}{/snippet}
+              </SideRow>
+            {/each}
+            {#if branchWin.bottom}<div style:height="{branchWin.bottom}px" aria-hidden="true"></div>{/if}
+          </div>
         {:else}
-          {#each commits as c (c.sha)}
-            <SideRow title={c.subject || c.short_sha} meta={`${c.author} · ${c.short_sha}`} selected={selectedRef === c.sha} onclick={() => onSelectRef(c.sha)} testid="ide-compare-revision-row" />
-          {/each}
+          <div {@attach commitLw.attach}>
+            {#if commitWin.top}<div style:height="{commitWin.top}px" aria-hidden="true"></div>{/if}
+            {#each commits.slice(commitWin.start, commitWin.end) as c (c.sha)}
+              <SideRow title={c.subject || c.short_sha} meta={`${c.author} · ${c.short_sha}`} selected={selectedRef === c.sha} onclick={() => onSelectRef(c.sha)} testid="ide-compare-revision-row" />
+            {/each}
+            {#if commitWin.bottom}<div style:height="{commitWin.bottom}px" aria-hidden="true"></div>{/if}
+          </div>
         {/if}
       </LoadState>
     </ListPane>

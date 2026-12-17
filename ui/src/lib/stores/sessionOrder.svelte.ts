@@ -9,7 +9,7 @@ import { LS_SESSION_ORDER, reorder, type OrderMode } from './sessionOrder';
 
 class SessionOrderStore {
   mode: OrderMode = $state('recent');
-  order: Id[] = $state([]);
+  order: Id[] = $state.raw([]);
   private wsKey = 'scratch';
 
   /** Accepts only `{ mode ∈ {'recent','manual','tokens'}, order: string[] }`; anything else → defaults. */

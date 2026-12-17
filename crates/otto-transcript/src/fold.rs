@@ -63,7 +63,7 @@ fn count_str_lines(s: &str) -> usize {
     if s.is_empty() {
         0
     } else {
-        1 + s.bytes().filter(|&b| b == b'\n').count() + s.len() / 120
+        1 + memchr::memchr_iter(b'\n', s.as_bytes()).count() + s.len() / 120
     }
 }
 
@@ -1648,5 +1648,15 @@ mod tests {
         } else {
             panic!("expected tool call");
         }
+    }
+
+    #[test]
+    fn perf_guard_count_str_lines_simd_parity() {
+        assert_eq!(count_str_lines(""), 0);
+        assert_eq!(count_str_lines("hello"), 1);
+        assert_eq!(count_str_lines("a\nb\nc"), 3);
+        let big = "line of tool output with some text\n".repeat(4_000);
+        let expected = 1 + big.bytes().filter(|&b| b == b'\n').count() + big.len() / 120;
+        assert_eq!(count_str_lines(&big), expected);
     }
 }

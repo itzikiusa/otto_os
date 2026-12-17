@@ -1,8 +1,8 @@
 <script module lang="ts">
+  import type { ExcalidrawApi } from '../../lib/excalidraw/excalidraw-build';
   // The currently-mounted Excalidraw API, held at MODULE scope (only one canvas
   // is open) so an in-flight generate() survives a brief component remount.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let liveApi: any = null;
+  let liveApi: ExcalidrawApi | null = null;
 </script>
 
 <script lang="ts">
@@ -28,7 +28,17 @@
   import { toasts } from '../../lib/toast.svelte';
   import type { CanvasDoc } from '../../lib/canvas/types';
   import { docFromAssist } from './assistDoc';
-  import { buildExcalidrawElements, isSimplified } from '../../lib/excalidraw/excalidraw-build';
+  import {
+    buildExcalidrawElements,
+    isSimplified,
+    type ExcalidrawAppStateLike,
+    type ExcalidrawElementLike,
+    type ExcalidrawFilesArg,
+    type ExcalidrawModuleLike,
+    type ExcalidrawSceneRaw,
+    type ExcalidrawWindow,
+  } from '../../lib/excalidraw/excalidraw-build';
+  import type { Root } from 'react-dom/client';
   import { announceShown } from '../../lib/announce.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -50,12 +60,9 @@
   const saveContext = canvas.saveContext;
 
   let host = $state<HTMLDivElement | null>(null);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let root: any = null;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let excaliApi: any = null;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let restore: ((els: any[], local: any) => any[]) | null = null;
+  let root: Root | null = null;
+  let excaliApi: ExcalidrawApi | null = null;
+  let restore: ((els: ExcalidrawElementLike[], local: null) => ExcalidrawElementLike[]) | null = null;
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let suppressTimer: ReturnType<typeof setTimeout> | null = null;
   let apiReady = $state(false);
@@ -63,7 +70,7 @@
   let mountError = $state<string | null>(null);
   let parseError = $state<string | null>(null);
   let rawSourceOpen = $state(false);
-  let failedFileIds = $state<string[]>([]);
+  let failedFileIds = $state.raw<string[]>([]);
   let retryingFiles = $state(false);
   let lastRawFiles: Record<string, ExFile> | null = null;
   let destroyed = false;
@@ -81,8 +88,7 @@
   const fileOwner = {};
   const inlineOf = new WeakMap<CanvasDoc, ExFile[]>();
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  function center(e: any): { x: number; y: number } {
+  function center(e: ExcalidrawElementLike): { x: number; y: number } {
     return {
       x: (Number(e.x) || 0) + (Number(e.width) || 0) / 2,
       y: (Number(e.y) || 0) + (Number(e.height) || 0) / 2,
@@ -94,10 +100,8 @@
   // scene goes through restoreElements (which doesn't auto-route). Give each such
   // arrow explicit x/y + points between the two nodes' centres + bindings, and pull
   // any bound text onto the arrow midpoint.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  function routeArrows(els: any[]): any[] {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const byId = new Map<string, any>();
+  function routeArrows(els: ExcalidrawElementLike[]): ExcalidrawElementLike[] {
+    const byId = new Map<string, ExcalidrawElementLike>();
     for (const e of els) if (e && typeof e.id === 'string') byId.set(e.id, e);
     for (const a of els) {
       if (!a || a.type !== 'arrow') continue;
@@ -156,8 +160,7 @@
     toasts.warn('Part of this drawing couldn’t be laid out', 'Showing it as saved — some shapes or labels may be out of place. Ask Otto to redraw it, or restore a previous version.');
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  function safeRestore(arr: any[]): any[] {
+  function safeRestore(arr: ExcalidrawElementLike[]): ExcalidrawElementLike[] {
     if (!restore) return arr;
     try {
       return restore(arr, null);
@@ -173,10 +176,8 @@
   //     which scattered labels to 0,0).
   //   full (re-loading a saved doc) → rescue any origin-collapsed labels + route
   //     id-only arrows, then restoreElements.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  function normalizeScene(raw: any): any[] {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const els: any[] = Array.isArray(raw)
+  function normalizeScene(raw: ExcalidrawSceneRaw | ExcalidrawElementLike[] | null): ExcalidrawElementLike[] {
+    const els: ExcalidrawElementLike[] = Array.isArray(raw)
       ? raw
       : Array.isArray(raw?.elements)
         ? raw.elements
@@ -185,8 +186,7 @@
     // Mixed: an Ask Otto turn rewrites the shapes in the simplified form while the
     // daemon merges the elements it set aside (images, freehand, lines, frames)
     // back in their FULL form — build the former, restore the latter.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const isFull = (e: any) => e && (e.versionNonce != null || e.seed != null);
+    const isFull = (e: ExcalidrawElementLike) => Boolean(e && (e.versionNonce != null || e.seed != null));
     const full = els.filter(isFull);
     if (full.length && full.length < els.length) {
       try {
@@ -233,17 +233,21 @@
     const ex = liveApi;
     if (!ex) return;
     const trimmed = (source ?? '').trim();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let raw: any = null;
+    let raw: ExcalidrawSceneRaw | null = null;
     if (trimmed) {
       try {
-        const parsed = JSON.parse(trimmed);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || ('elements' in parsed && !Array.isArray(parsed.elements))) {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (
+          !parsed ||
+          typeof parsed !== 'object' ||
+          Array.isArray(parsed) ||
+          ('elements' in parsed && !Array.isArray((parsed as { elements?: unknown }).elements))
+        ) {
           parseError = 'Malformed Excalidraw scene: expected a JSON object with an elements array.';
           lastApplied = source;
           return;
         }
-        raw = parsed;
+        raw = parsed as ExcalidrawSceneRaw;
       } catch (e) {
         parseError = `Malformed Excalidraw JSON: ${loadErrorText(e)}`;
         lastApplied = source;
@@ -339,12 +343,13 @@
   // Keep mounted Excalidraw in sync when the user switches light/dark scheme.
   $effect(() => {
     const theme = ui.resolvedScheme;
-    if (!apiReady || !excaliApi) return;
+    const api = excaliApi;
+    if (!apiReady || !api) return;
     untrack(() => {
-      if (excaliApi.getAppState?.()?.theme === theme) return;
+      if (api.getAppState?.()?.theme === theme) return;
       suppressSave = 'transient';
       try {
-        excaliApi.updateScene({ appState: { theme } });
+        api.updateScene({ appState: { theme } });
       } finally {
         if (suppressTimer) clearTimeout(suppressTimer);
         suppressTimer = setTimeout(() => {
@@ -378,7 +383,7 @@
     // small however big the pasted screenshots are.
     const elements = excaliApi.getSceneElements();
     // Elements too: an image whose file failed to load keeps its ref.
-    const { files, inline } = filesForSave(excaliApi.getFiles?.() ?? {}, knownFiles, elements);
+    const { files, inline } = filesForSave((excaliApi.getFiles?.() ?? {}) as Record<string, ExFile>, knownFiles, elements);
     const doc: CanvasDoc = {
       type: 'otto-canvas', version: 1, format: 'excalidraw',
       source: JSON.stringify({
@@ -410,8 +415,7 @@
   // and a MB of garbage per frame. Instead: a cheap fingerprint (element
   // version sum + file count + persisted background/grid) drops no-op changes, and the
   // snapshot is taken once, when the 700 ms save timer fires (or on unmount).
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let sceneVersionOf: ((els: readonly any[]) => number) | null = null;
+  let sceneVersionOf: ((els: readonly ExcalidrawElementLike[]) => number) | null = null;
   let lastFingerprint: string | null = null;
   let changePending = false;
 
@@ -421,8 +425,11 @@
     onSceneChange(excaliApi.getSceneElements(), excaliApi.getAppState(), excaliApi.getFiles?.() ?? {});
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  function onSceneChange(elements: readonly any[], appState: any, files: any): void {
+  function onSceneChange(
+    elements: readonly ExcalidrawElementLike[],
+    appState: ExcalidrawAppStateLike,
+    files: ExcalidrawFilesArg,
+  ): void {
     const newFilesCount = files ? Object.keys(files).filter((id) => !knownFiles.has(id)).length : 0;
     const fp = sceneVersionOf
       ? `${sceneVersionOf(elements)}:${newFilesCount}:${appState?.viewBackgroundColor ?? ''}:${appState?.gridSize ?? 20}:${appState?.gridModeEnabled ?? false}`
@@ -512,18 +519,22 @@
 
   function initialData() {
     const trimmed = (canvas.source ?? '').trim();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let raw: any = null;
+    let raw: ExcalidrawSceneRaw | null = null;
     if (trimmed) {
       try {
-        const parsed = JSON.parse(trimmed);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || ('elements' in parsed && !Array.isArray(parsed.elements))) {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (
+          !parsed ||
+          typeof parsed !== 'object' ||
+          Array.isArray(parsed) ||
+          ('elements' in parsed && !Array.isArray((parsed as { elements?: unknown }).elements))
+        ) {
           parseError = 'Malformed Excalidraw scene: expected a JSON object with an elements array.';
           lastApplied = canvas.source ?? '';
           pendingInitialFiles = null;
           return { elements: [], appState: persistedAppState(null), scrollToContent: false };
         }
-        raw = parsed;
+        raw = parsed as ExcalidrawSceneRaw;
       } catch (e) {
         parseError = `Malformed Excalidraw JSON: ${loadErrorText(e)}`;
         lastApplied = canvas.source ?? '';
@@ -559,8 +570,7 @@
     mountPhase = 'loading';
     mountError = null;
     try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const w = window as any;
+      const w = window as ExcalidrawWindow;
       if (!w.EXCALIDRAW_ASSET_PATH) {
         // Fonts are served by Otto (vite.config.ts `excalidrawFonts`), not a CDN.
         w.EXCALIDRAW_ASSET_PATH = `${import.meta.env.BASE_URL}assets/excalidraw/`;
@@ -571,27 +581,26 @@
         import('@excalidraw/excalidraw'),
         import('@excalidraw/excalidraw/index.css'),
       ]);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      restore = (Ex as any).restoreElements ?? null;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      sceneVersionOf = (Ex as any).getSceneVersion ?? null;
+      const exMod = Ex as unknown as ExcalidrawModuleLike;
+      restore = exMod.restoreElements ?? null;
+      sceneVersionOf = exMod.getSceneVersion ?? null;
       if (destroyed || !host) return;
       root?.unmount();
       root = createRoot(host);
       const init = initialData();
       root.render(
         React.createElement(Ex.Excalidraw, {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          excalidrawAPI: (a: any) => {
-            excaliApi = a;
-            liveApi = a;
-            apiReady = !!a;
-            if (a && pendingInitialFiles) {
+          excalidrawAPI: (a: unknown) => {
+            const api = (a as ExcalidrawApi | null) ?? null;
+            excaliApi = api;
+            liveApi = api;
+            apiReady = !!api;
+            if (api && pendingInitialFiles) {
               pendingInitialFiles = null;
             }
           },
-          initialData: init,
-          onChange: onSceneChange,
+          initialData: init as never,
+          onChange: onSceneChange as never,
           theme: ui.resolvedScheme,
           name: canvas.scene?.title ?? 'Canvas',
           viewModeEnabled: readonly,

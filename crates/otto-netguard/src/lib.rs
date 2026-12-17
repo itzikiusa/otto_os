@@ -374,6 +374,7 @@ pub fn is_explicit_local_target(url: &reqwest::Url) -> bool {
         return true;
     }
     match host.parse::<IpAddr>() {
+        Ok(ip) if is_metadata_ip(ip) => false,
         Ok(IpAddr::V4(v4)) => {
             let o = v4.octets();
             v4.is_loopback() || v4.is_private() || (o[0] == 100 && (o[1] & 0xC0) == 0x40)
@@ -1160,6 +1161,8 @@ mod tests {
         }
         for u in [
             "http://169.254.169.254/latest/meta-data/", // metadata stays out
+            "http://100.100.100.200/latest/meta-data/", // Alibaba metadata inside CGNAT
+            "http://[fd00:ec2::254]/latest/meta-data/", // AWS IMDSv2 IPv6 inside ULA
             "http://[fe80::1]/",
             "http://0.0.0.0/",
             "http://224.0.0.1/",

@@ -226,4 +226,69 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn perf_guard_iter1_index_plans_zero_temp_btree_and_use_partial_indexes() {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(false);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        crate::migrator().run(&pool).await.unwrap();
+
+        let checks: [(&str, &str, &str); 6] = [
+            (
+                "audit_log_target_ts",
+                "SELECT action FROM audit_log WHERE target = 't1' ORDER BY ts, rowid",
+                "idx_audit_log_target_ts",
+            ),
+            (
+                "sessions_working_exists",
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE status = 'working')",
+                "idx_sessions_working",
+            ),
+            (
+                "agent_runtime_sessions_open",
+                "SELECT id FROM agent_runtime_sessions WHERE closed = 0",
+                "idx_agent_runtime_sessions_open",
+            ),
+            (
+                "agent_runtime_entities_raw",
+                "SELECT kind, entity_id, payload_json FROM agent_runtime_entities \
+                 WHERE session_id = 's1' ORDER BY sequence ASC",
+                "idx_agent_runtime_entities_session_seq",
+            ),
+            (
+                "api_history_ws_offset",
+                "SELECT id FROM api_history WHERE workspace_id = 'w1' \
+                 ORDER BY executed_at DESC, id DESC LIMIT 1 OFFSET 10",
+                "idx_api_history_ws_exec_id",
+            ),
+            (
+                "database_changes_recent",
+                "SELECT id FROM database_changes ORDER BY created_at DESC, id DESC LIMIT 50",
+                "idx_database_changes_created_id",
+            ),
+        ];
+
+        for (name, sql, expected_index) in checks {
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            let joined: Vec<&str> = plan.iter().map(|(.., d)| d.as_str()).collect();
+            assert!(
+                joined.iter().any(|d| d.contains(expected_index)),
+                "iter1 query [{name}] did not use expected index {expected_index}: {joined:?}"
+            );
+            assert!(
+                !joined.iter().any(|d| d.contains("USE TEMP B-TREE")),
+                "iter1 query [{name}] regressed to TEMP B-TREE: {joined:?}"
+            );
+        }
+    }
 }

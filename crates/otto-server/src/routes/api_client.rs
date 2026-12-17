@@ -216,9 +216,11 @@ pub(crate) fn build_overview(
     let needle = q.unwrap_or_default().to_ascii_lowercase();
     let matches = |values: &[&str]| {
         needle.is_empty()
-            || values
-                .iter()
-                .any(|value| value.to_ascii_lowercase().contains(&needle))
+            || values.iter().any(|v| {
+                v.as_bytes()
+                    .windows(needle.len())
+                    .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+            })
     };
     let include_requests = matches!(kind, "all" | "requests");
     let include_environments = matches!(kind, "all" | "environments");

@@ -164,8 +164,12 @@ impl<'a> JdwpCursor<'a> {
         Self { data, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
-        if self.pos + n > self.data.len() {
+        if n > self.remaining() {
             return Err(io::Error::new(
                 ErrorKind::UnexpectedEof,
                 "truncated JDWP payload",
@@ -174,6 +178,20 @@ impl<'a> JdwpCursor<'a> {
         let slice = &self.data[self.pos..self.pos + n];
         self.pos += n;
         Ok(slice)
+    }
+
+    /// Read a non-negative JDWP item count (`i32`), rejecting negative values
+    /// instead of sign-extending them into `usize::MAX`.
+    pub fn count(&mut self) -> io::Result<usize> {
+        let raw = self.i32()?;
+        usize::try_from(raw).map_err(|_| {
+            io::Error::new(ErrorKind::InvalidData, format!("negative JDWP count {raw}"))
+        })
+    }
+
+    /// Safe bounded pre-allocation hint for a JDWP list of `cnt` items.
+    pub fn capped_capacity(&self, cnt: usize) -> usize {
+        cnt.min(self.remaining()).min(4096)
     }
 
     pub fn u8(&mut self) -> io::Result<u8> {
@@ -471,8 +489,8 @@ impl JdwpClient {
             return Ok(Vec::new());
         }
         let mut cur = JdwpCursor::new(&data);
-        let cnt = cur.i32()? as usize;
-        let mut out = Vec::with_capacity(cnt.min(4096));
+        let cnt = cur.count()?;
+        let mut out = Vec::with_capacity(cur.capped_capacity(cnt));
         for _ in 0..cnt {
             let tag = cur.u8()?;
             let tid = cur.id(self.sizes.ref_type_id)?;
@@ -491,8 +509,8 @@ impl JdwpClient {
             return Ok(Vec::new());
         }
         let mut cur = JdwpCursor::new(&data);
-        let cnt = cur.i32()? as usize;
-        let mut out = Vec::with_capacity(cnt);
+        let cnt = cur.count()?;
+        let mut out = Vec::with_capacity(cur.capped_capacity(cnt));
         for _ in 0..cnt {
             let mid = cur.id(self.sizes.method_id)?;
             let name = cur.string()?;
@@ -517,8 +535,8 @@ impl JdwpClient {
         let mut cur = JdwpCursor::new(&data);
         let _start = cur.i64()?;
         let _end = cur.i64()?;
-        let cnt = cur.i32()? as usize;
-        let mut out = Vec::with_capacity(cnt);
+        let cnt = cur.count()?;
+        let mut out = Vec::with_capacity(cur.capped_capacity(cnt));
         for _ in 0..cnt {
             let idx = cur.i64()?;
             let line = cur.i32()?;
@@ -543,8 +561,8 @@ impl JdwpClient {
         }
         let mut cur = JdwpCursor::new(&data);
         let _arg_cnt = cur.i32()?;
-        let slots = cur.i32()? as usize;
-        let mut out = Vec::with_capacity(slots);
+        let slots = cur.count()?;
+        let mut out = Vec::with_capacity(cur.capped_capacity(slots));
         for _ in 0..slots {
             let code_index = cur.u64()?;
             let name = cur.string()?;
@@ -570,8 +588,8 @@ impl JdwpClient {
             return Ok(Vec::new());
         }
         let mut cur = JdwpCursor::new(&data);
-        let cnt = cur.i32()? as usize;
-        let mut out = Vec::with_capacity(cnt);
+        let cnt = cur.count()?;
+        let mut out = Vec::with_capacity(cur.capped_capacity(cnt));
         for _ in 0..cnt {
             out.push(JdwpFieldInfo {
                 field_id: cur.id(self.sizes.field_id)?,
@@ -619,8 +637,8 @@ impl JdwpClient {
             return Ok(Vec::new());
         }
         let mut cur = JdwpCursor::new(&data);
-        let cnt = cur.i32()? as usize;
-        let mut out = Vec::with_capacity(cnt);
+        let cnt = cur.count()?;
+        let mut out = Vec::with_capacity(cur.capped_capacity(cnt));
         for _ in 0..cnt {
             let tag = cur.u8()?;
             let id = cur.id(self.sizes.ref_type_id)?;
@@ -657,8 +675,8 @@ impl JdwpClient {
     pub fn parse_composite(&self, body: &[u8]) -> io::Result<(u8, Vec<JdwpEvent>)> {
         let mut cur = JdwpCursor::new(body);
         let suspend_policy = cur.u8()?;
-        let count = cur.i32()? as usize;
-        let mut events = Vec::with_capacity(count);
+        let count = cur.count()?;
+        let mut events = Vec::with_capacity(cur.capped_capacity(count));
         for _ in 0..count {
             let ek = cur.u8()?;
             let req_id = cur.i32()?;
@@ -799,5 +817,27 @@ mod tests {
             "drained {drained} > {JDWP_EVENT_CHANNEL_CAP}"
         );
         drop(server);
+    }
+
+    #[test]
+    fn jdwp_cursor_rejects_negative_count_and_bounds_prealloc() {
+        let neg = (-1i32).to_be_bytes();
+        let mut cur = JdwpCursor::new(&neg);
+        let err = cur.count().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+        let huge = i32::MAX.to_be_bytes();
+        let mut cur = JdwpCursor::new(&huge);
+        let cnt = cur.count().unwrap();
+        assert_eq!(cnt, i32::MAX as usize);
+        assert_eq!(cur.capped_capacity(cnt), 0);
+
+        // Overflow in take() must return UnexpectedEof, not wrap/panic.
+        let mut cur = JdwpCursor::new(&[1, 2, 3, 4]);
+        let _ = cur.u8().unwrap();
+        assert_eq!(
+            cur.take(usize::MAX).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
     }
 }

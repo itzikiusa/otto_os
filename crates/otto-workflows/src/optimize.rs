@@ -567,19 +567,20 @@ fn asks_gotchas(p: &str) -> bool {
 
 /// The closest `review_run` ancestor (fewest edges back).
 fn nearest_review(g: &WorkflowGraph, id: &str) -> Option<String> {
-    let mut seen = HashSet::new();
-    let mut frontier = vec![id.to_string()];
+    let idx = GraphIndex::new(g);
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut frontier: Vec<&str> = vec![id];
     while !frontier.is_empty() {
         let mut next = Vec::new();
         for t in frontier {
-            for e in g.edges.iter().filter(|e| e.target == t) {
-                if !seen.insert(e.source.clone()) {
+            for e in idx.incoming_of(t) {
+                if !seen.insert(e.source.as_str()) {
                     continue;
                 }
-                if node(g, &e.source).is_some_and(|n| n.kind == "review_run") {
+                if idx.node(&e.source).is_some_and(|n| n.kind == "review_run") {
                     return Some(e.source.clone());
                 }
-                next.push(e.source.clone());
+                next.push(e.source.as_str());
             }
         }
         frontier = next;
@@ -962,12 +963,105 @@ fn build(base: &WorkflowGraph, history: &[WorkflowRun], opts: &Options<'_>) -> B
 
 // --------------------------------------------------------------- checks --
 
-fn triggers(g: &WorkflowGraph) -> BTreeSet<String> {
-    g.nodes
-        .iter()
-        .filter(|n| incoming(g, &n.id).is_empty())
-        .map(|n| n.id.clone())
-        .collect()
+struct GraphIndex<'a> {
+    nodes: HashMap<&'a str, &'a WorkflowNode>,
+    incoming: HashMap<&'a str, Vec<&'a WorkflowEdge>>,
+    outgoing_count: HashMap<&'a str, usize>,
+}
+
+impl<'a> GraphIndex<'a> {
+    fn new(g: &'a WorkflowGraph) -> Self {
+        let mut nodes = HashMap::with_capacity(g.nodes.len());
+        for n in &g.nodes {
+            nodes.insert(n.id.as_str(), n);
+        }
+        let mut incoming: HashMap<&'a str, Vec<&'a WorkflowEdge>> =
+            HashMap::with_capacity(g.nodes.len());
+        let mut outgoing_count: HashMap<&'a str, usize> = HashMap::with_capacity(g.nodes.len());
+        for e in &g.edges {
+            incoming.entry(e.target.as_str()).or_default().push(e);
+            *outgoing_count.entry(e.source.as_str()).or_insert(0) += 1;
+        }
+        Self {
+            nodes,
+            incoming,
+            outgoing_count,
+        }
+    }
+
+    fn node(&self, id: &str) -> Option<&'a WorkflowNode> {
+        self.nodes.get(id).copied()
+    }
+
+    fn name_of(&self, id: &str) -> String {
+        self.node(id)
+            .map_or_else(|| id.to_string(), |n| n.name.clone())
+    }
+
+    fn incoming_of(&self, id: &str) -> &[&'a WorkflowEdge] {
+        self.incoming.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    fn outgoing_count_of(&self, id: &str) -> usize {
+        self.outgoing_count.get(id).copied().unwrap_or(0)
+    }
+
+    fn walk_back(&self, id: &str, follow: impl Fn(&WorkflowEdge) -> bool) -> HashSet<&'a str> {
+        let mut seen: HashSet<&'a str> = HashSet::new();
+        let mut stack: Vec<&str> = vec![id];
+        while let Some(t) = stack.pop() {
+            for e in self.incoming_of(t) {
+                if follow(e) && seen.insert(e.source.as_str()) {
+                    stack.push(e.source.as_str());
+                }
+            }
+        }
+        seen.remove(id);
+        seen
+    }
+
+    fn ancestors(&self, id: &str) -> HashSet<&'a str> {
+        self.walk_back(id, |_| true)
+    }
+
+    fn triggers(&self) -> BTreeSet<String> {
+        self.nodes
+            .values()
+            .filter(|n| self.incoming_of(&n.id).is_empty())
+            .map(|n| n.id.clone())
+            .collect()
+    }
+
+    /// Serial step numbers (`node_id -> step_no` and 1-based `step_no -> node_id`)
+    /// using pre-indexed incoming edges (O(V + E) instead of O(V * E)).
+    fn numbering_with_reverse(
+        &self,
+        order: &[String],
+        inactive: &HashSet<String>,
+    ) -> (HashMap<&'a str, u32>, Vec<&'a str>) {
+        let mut ran: HashMap<&'a str, u32> = HashMap::with_capacity(order.len());
+        let mut by_step: Vec<&'a str> = Vec::with_capacity(order.len());
+        for id in order {
+            let inc = self.incoming_of(id);
+            let runs = inc.is_empty()
+                || inc
+                    .iter()
+                    .any(|e| ran.contains_key(e.source.as_str()) && !inactive.contains(&e.id));
+            if runs {
+                let key = self.node(id).map_or("", |n| n.id.as_str());
+                let k = by_step.len() as u32 + 1;
+                by_step.push(key);
+                ran.insert(key, k);
+            }
+        }
+        (ran, by_step)
+    }
+}
+
+fn step_owner<'a>(by_step: &[&'a str], step_no: u32) -> Option<&'a str> {
+    step_no
+        .checked_sub(1)
+        .and_then(|i| by_step.get(i as usize).copied())
 }
 
 fn check(
@@ -982,8 +1076,11 @@ fn check(
     let Ok(order) = topo_order(draft) else {
         return Err("the draft has a cycle".into());
     };
-    let new_roots: Vec<String> = triggers(draft)
-        .difference(&triggers(base))
+    let base_idx = GraphIndex::new(base);
+    let draft_idx = GraphIndex::new(draft);
+    let new_roots: Vec<String> = draft_idx
+        .triggers()
+        .difference(&base_idx.triggers())
         .cloned()
         .collect();
     if !new_roots.is_empty() {
@@ -992,82 +1089,102 @@ fn check(
             new_roots.join(", ")
         ));
     }
-    numbering_check(base, draft, &order).map_err(|(n, id, by)| {
-        format!("it would give step{n} (which “{by}” refers to) to another step than “{id}”")
-    })?;
+    numbering_check_indexed(base, draft, &base_idx, &draft_idx, &order).map_err(
+        |(n, id, by)| {
+            format!("it would give step{n} (which “{by}” refers to) to another step than “{id}”")
+        },
+    )?;
     // Reads: every writer a step read from is still before it.
     let draft_io = build_io_map(draft);
-    let draft_files = step_files(draft);
+    let draft_files = step_files_indexed(&draft_idx, &order);
     for x in &draft.nodes {
-        let Some(_) = node(base, &x.id) else { continue };
-        let base_anc = ancestors(base, &x.id);
-        let now = ancestors(draft, &x.id);
+        if base_idx.node(&x.id).is_none() {
+            continue;
+        }
+        let base_anc = base_idx.ancestors(&x.id);
+        let now = draft_idx.ancestors(&x.id);
         for w in writers_of_with(draft, x, &draft_io, &draft_files)
             .into_iter()
-            .filter(|w| base_anc.contains(w))
+            .filter(|w| base_anc.contains(w.as_str()))
         {
-            if !now.contains(&w) {
+            if !now.contains(w.as_str()) {
                 return Err(format!(
                     "“{}” reads what “{}” writes but would start before it",
                     x.name,
-                    name_of(draft, &w)
+                    draft_idx.name_of(&w)
                 ));
             }
         }
     }
     // Outward steps keep their order.
     let out: Vec<&WorkflowNode> = base.nodes.iter().filter(|n| outward(n)).collect();
+    let out_ids: HashSet<&str> = out.iter().map(|n| n.id.as_str()).collect();
     for b in &out {
-        let now = ancestors(draft, &b.id);
-        for a in ancestors(base, &b.id)
-            .iter()
-            .filter(|a| out.iter().any(|o| o.id == **a))
+        let now = draft_idx.ancestors(&b.id);
+        for a in base_idx
+            .ancestors(&b.id)
+            .into_iter()
+            .filter(|a| out_ids.contains(a))
         {
             if !now.contains(a) {
                 return Err(format!(
                     "“{}” would no longer wait for “{}”",
                     b.name,
-                    name_of(base, a)
+                    base_idx.name_of(a)
                 ));
             }
         }
     }
-    never_changed(base, draft, edits)
-}
-
-fn name_of(g: &WorkflowGraph, id: &str) -> String {
-    node(g, id).map_or_else(|| id.to_string(), |n| n.name.clone())
+    never_changed_indexed(base, &draft_idx, edits)
 }
 
 /// Ids and names of every base node stay; kept nodes keep kind and params,
 /// except what a chosen change itself sets.
-fn never_changed(
+fn never_changed_indexed(
     base: &WorkflowGraph,
-    draft: &WorkflowGraph,
+    draft_idx: &GraphIndex<'_>,
     edits: &[Edit],
 ) -> Result<(), String> {
+    let mut replaced: HashSet<&str> = HashSet::new();
+    let mut param_edits: HashMap<&str, Vec<(&str, &Value)>> = HashMap::new();
+    for e in edits {
+        match e {
+            Edit::Replace { node, .. } | Edit::Post { node, .. } => {
+                replaced.insert(node.as_str());
+            }
+            Edit::SetParam { node, key, value } => {
+                param_edits
+                    .entry(node.as_str())
+                    .or_default()
+                    .push((*key, value));
+            }
+            _ => {}
+        }
+    }
     for b in &base.nodes {
-        let Some(d) = node(draft, &b.id) else {
+        let Some(d) = draft_idx.node(&b.id) else {
             return Err(format!("“{}” would be removed", b.name));
         };
         if d.name != b.name {
             return Err(format!("“{}” would be renamed", b.name));
         }
-        let replaced = edits.iter().any(
-            |e| matches!(e, Edit::Replace { node, .. } | Edit::Post { node, .. } if *node == b.id),
-        );
-        if replaced {
+        if replaced.contains(b.id.as_str()) {
             continue;
         }
-        let mut allowed = b.params.clone();
-        for e in edits {
-            if let (Edit::SetParam { node, key, value }, Value::Object(m)) = (e, &mut allowed) {
-                if *node == b.id {
+        if d.kind != b.kind {
+            return Err(format!("“{}” would change beyond this change", b.name));
+        }
+        if let Some(patches) = param_edits.get(b.id.as_str()) {
+            let mut allowed = b.params.clone();
+            if let Value::Object(m) = &mut allowed {
+                for &(key, value) in patches {
                     m.insert(key.to_string(), value.clone());
                 }
             }
-        }
-        if d.kind != b.kind || d.params != allowed {
+            if d.params != allowed {
+                return Err(format!("“{}” would change beyond this change", b.name));
+            }
+        } else if d.params != b.params {
             return Err(format!("“{}” would change beyond this change", b.name));
         }
     }
@@ -1078,13 +1195,14 @@ fn never_changed(
 /// graph) on or off; at most 64, else the first 64 plus all-on and all-off.
 fn combinations(base: &WorkflowGraph, draft: &WorkflowGraph) -> Vec<HashSet<String>> {
     let mut vars: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for e in base
         .edges
         .iter()
         .chain(&draft.edges)
         .filter(|e| e.condition.is_some())
     {
-        if !vars.contains(&e.id) {
+        if seen.insert(e.id.as_str()) {
             vars.push(e.id.clone());
         }
     }
@@ -1105,28 +1223,6 @@ fn combinations(base: &WorkflowGraph, draft: &WorkflowGraph) -> Vec<HashSet<Stri
         .collect()
 }
 
-/// The serial step numbers (engine.md §3.2) with `inactive` edges not taken
-/// and every step succeeding.
-fn numbering(
-    g: &WorkflowGraph,
-    order: &[String],
-    inactive: &HashSet<String>,
-) -> HashMap<String, u32> {
-    let mut ran: HashMap<String, u32> = HashMap::new();
-    for id in order {
-        let inc = incoming(g, id);
-        let runs = inc.is_empty()
-            || inc
-                .iter()
-                .any(|e| ran.contains_key(&e.source) && !inactive.contains(&e.id));
-        if runs {
-            let k = ran.len() as u32 + 1;
-            ran.insert(id.clone(), k);
-        }
-    }
-    ran
-}
-
 /// Step numbers the draft's prompts refer to (`step4`, `step-1`, `step 3`).
 fn referenced(g: &WorkflowGraph) -> Vec<(u32, String)> {
     let mut out = Vec::new();
@@ -1138,24 +1234,57 @@ fn referenced(g: &WorkflowGraph) -> Vec<(u32, String)> {
     out
 }
 
+/// The serial step numbers (engine.md §3.2) with `inactive` edges not taken
+/// and every step succeeding.
+fn numbering(
+    g: &WorkflowGraph,
+    order: &[String],
+    inactive: &HashSet<String>,
+) -> HashMap<String, u32> {
+    let idx = GraphIndex::new(g);
+    idx.numbering_with_reverse(order, inactive)
+        .0
+        .into_iter()
+        .map(|(id, k)| (id.to_string(), k))
+        .collect()
+}
+
 /// `Err((N, node it had, referring step's name))` when a referenced number
 /// moves to another node in some combination.
+#[cfg(test)]
 fn numbering_check(
     base: &WorkflowGraph,
     draft: &WorkflowGraph,
     order: &[String],
 ) -> Result<(), (u32, String, String)> {
-    let base_order = topo_order(base).unwrap_or_default();
+    let base_idx = GraphIndex::new(base);
+    let draft_idx = GraphIndex::new(draft);
+    numbering_check_indexed(base, draft, &base_idx, &draft_idx, order)
+}
+
+/// `Err((N, node it had, referring step's name))` when a referenced number
+/// moves to another node in some combination.
+fn numbering_check_indexed(
+    base: &WorkflowGraph,
+    draft: &WorkflowGraph,
+    base_idx: &GraphIndex<'_>,
+    draft_idx: &GraphIndex<'_>,
+    order: &[String],
+) -> Result<(), (u32, String, String)> {
     let refs = referenced(draft);
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let base_order = topo_order(base).unwrap_or_default();
     for inactive in combinations(base, draft) {
-        let b = numbering(base, &base_order, &inactive);
-        let d = numbering(draft, order, &inactive);
+        let (_, b_steps) = base_idx.numbering_with_reverse(&base_order, &inactive);
+        let (_, d_steps) = draft_idx.numbering_with_reverse(order, &inactive);
         for (k, by) in &refs {
-            let had = b.iter().find(|(_, n)| *n == k).map(|(id, _)| id);
-            let has = d.iter().find(|(_, n)| *n == k).map(|(id, _)| id);
+            let had = step_owner(&b_steps, *k);
+            let has = step_owner(&d_steps, *k);
             if let Some(had) = had {
                 if has != Some(had) {
-                    return Err((*k, name_of(base, had), name_of(draft, by)));
+                    return Err((*k, base_idx.name_of(had), draft_idx.name_of(by)));
                 }
             }
         }
@@ -1166,43 +1295,69 @@ fn numbering_check(
 /// The step file names of a graph with every edge taken.
 fn step_files(g: &WorkflowGraph) -> HashMap<String, (u32, String)> {
     let order = topo_order(g).unwrap_or_default();
-    numbering(g, &order, &HashSet::new())
-        .into_iter()
+    let idx = GraphIndex::new(g);
+    step_files_indexed(&idx, &order)
+}
+
+fn step_files_indexed(idx: &GraphIndex<'_>, order: &[String]) -> HashMap<String, (u32, String)> {
+    let empty = HashSet::new();
+    let (ran, _) = idx.numbering_with_reverse(order, &empty);
+    ran.into_iter()
         .map(|(id, k)| {
-            let file = format!("step{k}-{}.md", slug(&name_of(g, &id)));
-            (id, (k, file))
+            let file = format!("step{k}-{}.md", slug(&idx.name_of(id)));
+            (id.to_string(), (k, file))
         })
         .collect()
 }
 
 fn report(base: &WorkflowGraph, draft: &WorkflowGraph, opts: &Options<'_>) -> Checks {
-    let (bf, df) = (step_files(base), step_files(draft));
-    let refs = referenced(draft);
-    let order = topo_order(draft).unwrap_or_default();
+    let base_idx = GraphIndex::new(base);
+    let draft_idx = GraphIndex::new(draft);
     let base_order = topo_order(base).unwrap_or_default();
-    let mut numbering_rows: Vec<NumberingCheck> = Vec::new();
-    for (k, _) in &refs {
-        if numbering_rows.iter().any(|r| r.step_no == *k) {
-            continue;
-        }
-        let all = combinations(base, draft).into_iter().all(|inactive| {
-            let b = numbering(base, &base_order, &inactive);
-            let d = numbering(draft, &order, &inactive);
-            let had = b.iter().find(|(_, n)| *n == k).map(|(id, _)| id);
-            had.is_none() || had == d.iter().find(|(_, n)| *n == k).map(|(id, _)| id)
-        });
-        let id = bf
-            .iter()
-            .find(|(_, (n, _))| n == k)
-            .map(|(id, _)| id.clone())
-            .unwrap_or_default();
-        numbering_rows.push(NumberingCheck {
-            step_no: *k,
-            node_id: id,
-            ok: all,
-        });
-    }
-    numbering_rows.sort_by_key(|r| r.step_no);
+    let order = topo_order(draft).unwrap_or_default();
+    let bf = step_files_indexed(&base_idx, &base_order);
+    let df = step_files_indexed(&draft_idx, &order);
+    let refs = referenced(draft);
+
+    // Precompute every combination's step-number -> node mapping ONCE instead of
+    // recomputing up to 65 topological walks for every referenced step number.
+    let mut unique_refs: Vec<u32> = refs
+        .iter()
+        .map(|(k, _)| *k)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    unique_refs.sort_unstable();
+    let combo_steps: Vec<(Vec<&str>, Vec<&str>)> = if unique_refs.is_empty() {
+        Vec::new()
+    } else {
+        combinations(base, draft)
+            .into_iter()
+            .map(|inactive| {
+                let (_, b_steps) = base_idx.numbering_with_reverse(&base_order, &inactive);
+                let (_, d_steps) = draft_idx.numbering_with_reverse(&order, &inactive);
+                (b_steps, d_steps)
+            })
+            .collect()
+    };
+    let bf_by_step: HashMap<u32, &str> = bf.iter().map(|(id, (n, _))| (*n, id.as_str())).collect();
+    let ref_set: HashSet<u32> = unique_refs.iter().copied().collect();
+    let numbering_rows: Vec<NumberingCheck> = unique_refs
+        .into_iter()
+        .map(|k| {
+            let all = combo_steps.iter().all(|(b_steps, d_steps)| {
+                let had = step_owner(b_steps, k);
+                had.is_none() || had == step_owner(d_steps, k)
+            });
+            let id = bf_by_step.get(&k).copied().unwrap_or_default().to_string();
+            NumberingCheck {
+                step_no: k,
+                node_id: id,
+                ok: all,
+            }
+        })
+        .collect();
+
     let mut renumbered: Vec<Renumbered> = order
         .iter()
         .filter_map(|id| {
@@ -1214,32 +1369,28 @@ fn report(base: &WorkflowGraph, draft: &WorkflowGraph, opts: &Options<'_>) -> Ch
             })
         })
         .collect();
-    renumbered.retain(|r| {
-        !refs
-            .iter()
-            .any(|(k, _)| bf.get(&r.node_id).is_some_and(|f| f.0 == *k))
-    });
+    renumbered.retain(|r| !bf.get(&r.node_id).is_some_and(|f| ref_set.contains(&f.0)));
+
     let files = order
         .iter()
         .filter_map(|id| {
-            let d = node(draft, id)?;
+            let d = draft_idx.node(id)?;
             let now = io(d);
-            let was = node(base, id).map(io).unwrap_or_default();
+            let was = base_idx.node(id).map(io).unwrap_or_default();
             let mut writes: Vec<String> = now.writes.iter().cloned().collect();
             writes.extend(df.get(id).map(|f| f.1.clone()));
-            let listed =
-                |g: &WorkflowGraph, files: &HashMap<String, (u32, String)>| -> BTreeSet<String> {
-                    ancestors(g, id)
-                        .iter()
-                        .filter_map(|a| files.get(a).map(|f| f.1.clone()))
-                        .collect()
-                };
-            let (lb, ld) = (listed(base, &bf), listed(draft, &df));
-            let mut removed_ids: Vec<String> = ancestors(base, id)
-                .difference(&ancestors(draft, id))
-                .cloned()
+            let base_anc = base_idx.ancestors(id);
+            let draft_anc = draft_idx.ancestors(id);
+            let lb: BTreeSet<&str> = base_anc
+                .iter()
+                .filter_map(|a| bf.get(*a).map(|f| f.1.as_str()))
                 .collect();
-            removed_ids.sort_by_key(|a| bf.get(a).map(|f| f.0));
+            let ld: BTreeSet<&str> = draft_anc
+                .iter()
+                .filter_map(|a| df.get(*a).map(|f| f.1.as_str()))
+                .collect();
+            let mut removed_ids: Vec<&str> = base_anc.difference(&draft_anc).copied().collect();
+            removed_ids.sort_by_key(|a| bf.get(*a).map(|f| f.0));
             Some(FileCheck {
                 node_id: id.clone(),
                 reads: now.reads.iter().cloned().collect(),
@@ -1248,15 +1399,16 @@ fn report(base: &WorkflowGraph, draft: &WorkflowGraph, opts: &Options<'_>) -> Ch
                 reads_lost: was.reads.difference(&now.reads).cloned().collect(),
                 listing_removed: removed_ids
                     .iter()
-                    .filter_map(|a| bf.get(a).map(|f| f.1.clone()))
+                    .filter_map(|a| bf.get(*a).map(|f| f.1.as_str()))
                     .filter(|f| lb.contains(f) && !ld.contains(f))
+                    .map(str::to_string)
                     .collect(),
             })
         })
         .collect();
     let mut warnings = Vec::new();
     for n in &draft.nodes {
-        let fork = draft.edges.iter().filter(|e| e.source == n.id).count();
+        let fork = draft_idx.outgoing_count_of(&n.id);
         if fork > opts.max_parallel_steps {
             warnings.push(format!(
                 "{fork} steps start after “{}”; at most {} run at once",
@@ -1479,25 +1631,11 @@ fn writers_of_with(
 // The run order and ancestors are the engine's (`crate::graph`).
 
 fn unconditional_ancestors(g: &WorkflowGraph, id: &str) -> HashSet<String> {
-    walk_back(g, id, |e| e.condition.is_none())
-}
-
-fn walk_back(
-    g: &WorkflowGraph,
-    id: &str,
-    follow: impl Fn(&WorkflowEdge) -> bool,
-) -> HashSet<String> {
-    let mut seen = HashSet::new();
-    let mut stack = vec![id.to_string()];
-    while let Some(t) = stack.pop() {
-        for e in g.edges.iter().filter(|e| e.target == t && follow(e)) {
-            if seen.insert(e.source.clone()) {
-                stack.push(e.source.clone());
-            }
-        }
-    }
-    seen.remove(id);
-    seen
+    GraphIndex::new(g)
+        .walk_back(id, |e| e.condition.is_none())
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 // ------------------------------------------------------------- estimate --

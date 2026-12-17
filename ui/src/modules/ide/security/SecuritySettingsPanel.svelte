@@ -10,6 +10,7 @@
     SecurityCheck,
     SecurityEngineVersion,
     SecuritySchedule,
+    SecurityVerifierCatalog,
   } from '../../../lib/api/types';
   import { repoDisplayName } from './securityViewModel';
   import SecurityEdgePosturePanel from './SecurityEdgePosturePanel.svelte';
@@ -18,6 +19,8 @@
     id: string;
     name: string;
   }
+
+  const CATALOG_NUM_FMT = new Intl.NumberFormat();
 
   const checkLabels: [SecurityCheck, string][] = [
     ['vulnerability', 'Dependencies'], ['secret', 'Secrets'], ['misconfiguration', 'Misconfiguration'],
@@ -49,6 +52,7 @@
     auditUrl: string;
     auditError: string;
     zapVersion: SecurityEngineVersion | null;
+    verifierCatalog?: SecurityVerifierCatalog | null;
     when: (date: string, timeZone?: string) => string;
     onChangeCheck: (check: SecurityCheck, checked: boolean) => void;
     onPreviewSchedule: () => void;
@@ -92,6 +96,7 @@
     auditUrl = $bindable(),
     auditError,
     zapVersion,
+    verifierCatalog = null,
     when,
     onChangeCheck,
     onPreviewSchedule,
@@ -404,6 +409,30 @@
     </section>
   </details>
 
+  {#if verifierCatalog}
+    <details class="sec-settings-card" data-testid="security-verifier-catalog">
+      <summary class="sec-settings-summary">
+        <span>Static Verifier Coverage</span>
+        <span class="sec-muted">
+          {CATALOG_NUM_FMT.format(verifierCatalog.total_frameworks)} frameworks · {verifierCatalog.languages.length} ecosystems · {verifierCatalog.verifier_version}
+        </span>
+      </summary>
+      <div class="sec-settings-body">
+        <p class="sec-muted">
+          Deterministic Stage-2 AST &amp; dataflow verification runs locally with zero network egress.
+        </p>
+        <div class="sec-catalog-grid">
+          {#each verifierCatalog.languages as entry (entry.module)}
+            <div class="sec-catalog-item">
+              <span class="sec-catalog-lang">{entry.language}</span>
+              <strong class="sec-catalog-count">{entry.count}</strong>
+            </div>
+          {/each}
+        </div>
+      </div>
+    </details>
+  {/if}
+
   <SecurityEdgePosturePanel {base} {acting} {active} {when} onAuditDone={onEdgeAuditDone} />
 </div>
 
@@ -564,6 +593,30 @@
   .sec-moments {
     margin: 0;
     padding-inline-start: var(--sp-6);
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .sec-catalog-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: var(--sp-3);
+  }
+  .sec-catalog-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    padding: var(--sp-3) var(--sp-4);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    font-size: var(--fs-s);
+  }
+  .sec-catalog-lang {
+    color: var(--text);
+  }
+  .sec-catalog-count {
+    font-family: var(--font-mono);
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }

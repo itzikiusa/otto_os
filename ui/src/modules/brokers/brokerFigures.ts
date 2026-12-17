@@ -3,11 +3,13 @@
 // consumer group's lag that could not be (or is not yet) computed. Unknown
 // must never render as a hard 0 — that read as "no traffic" / "caught up".
 
+const BROKER_INT_FMT = new Intl.NumberFormat();
+
 /** Overview throughput: `null` rate → "measuring…" while samples are still
  *  arriving, "—" when the metrics request failed. */
 export function rateText(rate: number | null | undefined, failed: boolean): string {
   if (rate == null) return failed ? '—' : 'measuring…';
-  return Math.round(rate).toLocaleString();
+  return BROKER_INT_FMT.format(Math.round(rate));
 }
 
 /** Why per-broker CPU / RAM is missing when the cluster HAS a Metrics URL:
@@ -22,13 +24,13 @@ export function metricsUnreachable(metricsUrl: string | null | undefined): strin
 
 /** Overview total: `null` until the first sweep lands. */
 export function totalText(total: number | null | undefined): string {
-  return total == null ? '—' : total.toLocaleString();
+  return total == null ? '—' : BROKER_INT_FMT.format(total);
 }
 
 /** One group row's lag badge: the text and its tooltip. */
 export function lagBadge(lag: number | null | undefined, pending: boolean | undefined, protocolType: string): { text: string; title: string } {
   // In words ("1,500 behind", "Caught up"), never a bare "lag N".
-  if (lag != null) return { text: lag > 0 ? `${lag.toLocaleString()} behind` : 'Caught up', title: 'Total lag across the group’s committed partitions' };
+  if (lag != null) return { text: lag > 0 ? `${BROKER_INT_FMT.format(lag)} behind` : 'Caught up', title: 'Total lag across the group’s committed partitions' };
   if (pending) return { text: 'Measuring lag…', title: 'Computing lag…' };
   if (protocolType !== 'consumer' && protocolType !== '') {
     return { text: 'No lag to measure', title: `Not a consumer group (${protocolType}) — no committed offsets to measure` };

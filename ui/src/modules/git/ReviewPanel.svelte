@@ -204,7 +204,7 @@
     if (reviewFetchInflight) return reviewFetchInflight;
     const ctl = new AbortController();
     reviewFetchAbort = ctl;
-    const p = api.get<Review>(`/repos/${repoId}/prs/${prNumber}/review`, ctl.signal)
+    const p = api.get<Review>(`/repos/${encodeURIComponent(repoId)}/prs/${prNumber}/review`, ctl.signal)
       .then((r) => (disposed || generation !== reviewGeneration || ctl.signal.aborted ? null : r))
       .finally(() => {
         if (reviewFetchAbort === ctl) reviewFetchAbort = null;
@@ -252,7 +252,7 @@
     }
     try {
       // A failed triage read only loses the badges / Post-all skips, never readiness.
-      const [tr, mr] = await Promise.all([fetchTriage(reviewId).catch(() => null), api.get<MergeReadiness>(`/reviews/${reviewId}/merge-readiness`)]);
+      const [tr, mr] = await Promise.all([fetchTriage(reviewId).catch(() => null), api.get<MergeReadiness>(`/reviews/${encodeURIComponent(reviewId)}/merge-readiness`)]);
       if (!current()) return;
       triage = tr;
       mergeReadiness = mr;
@@ -282,7 +282,7 @@
     readinessError = null;
     triage = null;
     try {
-      const runs = await api.get<Review[]>(`/repos/${rid}/prs/${num}/reviews`);
+      const runs = await api.get<Review[]>(`/repos/${encodeURIComponent(rid)}/prs/${num}/reviews`);
       if (disposed || generation !== reviewGeneration) return;
       history = runs;
       review = runs.length > 0 ? runs[0] : null;
@@ -395,7 +395,7 @@
     }
     pollCount++;
     try {
-      const r = await api.get<Review>(`/repos/${repoId}/prs/${prNumber}/review`);
+      const r = await api.get<Review>(`/repos/${encodeURIComponent(repoId)}/prs/${prNumber}/review`);
       if (disposed || generation !== reviewGeneration) return;
       pollStale = false;
       // Update the latest run within history (skipped when nothing changed).
@@ -450,7 +450,7 @@
       }
       const trimmedContext = reviewContext.trim();
       if (trimmedContext) body.context = trimmedContext;
-      const newRun = await api.post<Review>(`/repos/${repoId}/prs/${prNumber}/review`, body);
+      const newRun = await api.post<Review>(`/repos/${encodeURIComponent(repoId)}/prs/${prNumber}/review`, body);
       if (disposed || generation !== reviewGeneration) return;
       // Prepend new run; keep old runs in history
       review = newRun;
@@ -472,7 +472,7 @@
     if (pollTimer !== null) clearTimeout(pollTimer);
     cancelling = true;
     try {
-      const updated = await api.post<Review>(`/reviews/${review.id}/cancel`, {});
+      const updated = await api.post<Review>(`/reviews/${encodeURIComponent(review.id)}/cancel`, {});
       if (disposed) return;
       reviewGeneration++;
       review = updated;
@@ -547,7 +547,7 @@
     }
     actionBusy = { ...actionBusy, [c.id]: 'approve' };
     try {
-      const updated = await api.post<ReviewComment>(`/pr-review-comments/${c.id}/approve`);
+      const updated = await api.post<ReviewComment>(`/pr-review-comments/${encodeURIComponent(c.id)}/approve`);
       if (review) {
         review = patchCommentInReview(review, updated);
         if (history.length > 0) history = [review, ...history.slice(1)];
@@ -574,14 +574,14 @@
   /** Retry guard: true when a copy of `c` is already on the PR (`reconciled.hit = true`) or lookup failed. */
   async function lookupOnPr(c: ReviewComment, quiet: boolean, reconciled?: { hit: boolean }): Promise<boolean> {
     try {
-      const pr = await api.get<PrDetail>(`/repos/${repoId}/prs/${prNumber}`);
+      const pr = await api.get<PrDetail>(`/repos/${encodeURIComponent(repoId)}/prs/${prNumber}`);
       if (alreadyOnPr(c, pr.comments ?? [])) {
         if (reconciled) reconciled.hit = true;
         if (!quiet) toasts.info('Already on the PR', 'The earlier attempt did post this comment — not posting it again.');
         // Record it posted (nothing is sent), or it stays "postable" forever
         // and every Post-all re-runs this lookup (S15-302).
         try {
-          const updated = await api.patch<ReviewComment>(`/pr-review-comments/${c.id}`, { mark_posted: true });
+          const updated = await api.patch<ReviewComment>(`/pr-review-comments/${encodeURIComponent(c.id)}`, { mark_posted: true });
           if (review) {
             review = patchCommentInReview(review, updated);
             if (history.length > 0) history = [review, ...history.slice(1)];
@@ -623,12 +623,11 @@
     postingAll = true;
     let posted = 0;
     try {
-      // Re-read each comment's CURRENT state: one declined mid-run is skipped.
+      let indexedList = review?.comments, byId = new Map((indexedList ?? []).map((x) => [x.id, x]));
       for (const d of drafts) {
         if (typeof disposed !== 'undefined' && disposed) break;
-        const c = review?.comments.find((x) => x.id === d.id);
-        if (!c || !isPostable(c)) continue;
-        if (await postComment(c, true, true)) posted++;
+        if (review?.comments !== indexedList) { indexedList = review?.comments; byId = new Map((indexedList ?? []).map((x) => [x.id, x])); }
+        const c = byId.get(d.id); if (c && isPostable(c) && await postComment(c, true, true)) posted++;
       }
     } finally {
       postingAll = false;
@@ -652,7 +651,7 @@
     if (!req) return;
     actionBusy = { ...actionBusy, [c.id]: 'decline' };
     try {
-      const updated = await api.post<ReviewComment>(`/pr-review-comments/${c.id}/decline`, req);
+      const updated = await api.post<ReviewComment>(`/pr-review-comments/${encodeURIComponent(c.id)}/decline`, req);
       if (review) {
         review = patchCommentInReview(review, updated);
         if (history.length > 0) history = [review, ...history.slice(1)];
@@ -673,7 +672,7 @@
   async function editComment(c: ReviewComment, req: EditReviewCommentReq): Promise<boolean> {
     actionBusy = { ...actionBusy, [c.id]: 'edit' };
     try {
-      const updated = await api.patch<ReviewComment>(`/pr-review-comments/${c.id}`, req);
+      const updated = await api.patch<ReviewComment>(`/pr-review-comments/${encodeURIComponent(c.id)}`, req);
       if (review) {
         review = patchCommentInReview(review, updated);
         if (history.length > 0) history = [review, ...history.slice(1)];
@@ -721,7 +720,7 @@
     let live = true;
     repoCfg = null;
     void api
-      .get<RepoReviewConfigResp>(`/repos/${rid}/review-config`)
+      .get<RepoReviewConfigResp>(`/repos/${encodeURIComponent(rid)}/review-config`)
       .then((r) => { if (live && !disposed && rid === repoId) repoCfg = r; })
       .catch(() => {});
     return () => { live = false; };

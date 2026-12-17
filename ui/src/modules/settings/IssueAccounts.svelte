@@ -1,4 +1,6 @@
 <script lang="ts">
+  const IA_DATE_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric' });
+  import { onDestroy } from 'svelte';
   import { nowMinute } from '../../lib/stores/now.svelte';
   import { originChanged } from './credentialOrigin';
   import { announceShown } from '../../lib/announce.svelte';
@@ -20,12 +22,15 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
 
-  let accounts: IssueAccount[] = $state([]);
+  let accounts: IssueAccount[] = $state.raw([]);
   let loading = $state(true);
   let loadError = $state('');
   let addOpen = $state(false);
   let modalId = 0;
   let busy = $state(false);
+  let loadSeq = 0;
+  let disposed = false;
+  onDestroy(() => { disposed = true; ++loadSeq; });
 
   // Edit state — null means "Add" mode, non-null means "Edit" mode.
   let editing: IssueAccount | null = $state(null);
@@ -70,7 +75,10 @@
   }
   /** yyyy-mm-dd from the date input → ISO timestamp (or null when cleared). */
   function fromDateInput(d: string): string | null {
-    return d.trim() === '' ? null : new Date(`${d}T00:00:00Z`).toISOString();
+    const trimmed = d.trim();
+    if (trimmed === '') return null;
+    const dt = new Date(`${trimmed}T00:00:00Z`);
+    return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
   }
   /** Human-friendly expiry label, e.g. "expired", "expires today", "expires in 5 days". */
   function expiryLabel(iso: string): string {
@@ -83,7 +91,7 @@
     if (days === 0) return 'expires today';
     if (days === 1) return 'expires in 1 day';
     if (days <= 30) return `expires in ${days} days`;
-    return `expires ${new Date(iso).toLocaleDateString()}`;
+    return `expires ${Number.isNaN(expiry.getTime()) ? iso : IA_DATE_FMT.format(expiry)}`;
   }
 
   /** Returns 'expired', 'soon' (within 14 days), or '' for no warning. */
@@ -112,10 +120,10 @@
     testResults = { ...testResults, [a.id]: 'busy' };
     try {
       const projects = await listIssueProjects(a.id, { meta: false });
-      if (!accounts.includes(a)) return;
+      if ((typeof disposed === 'boolean' && disposed) || !accounts.includes(a)) return;
       testResults = { ...testResults, [a.id]: { ok: true, projects: projects.items.length } };
     } catch (e) {
-      if (!accounts.includes(a)) return;
+      if ((typeof disposed === 'boolean' && disposed) || !accounts.includes(a)) return;
       testResults = { ...testResults, [a.id]: { ok: false, error: loadErrorText(e) } };
     }
   }
@@ -127,15 +135,19 @@
   }
 
   async function load(): Promise<void> {
+    const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;
     loading = true;
     loadError = '';
     try {
-      accounts = await issueAccounts.load(true);
+      const next = await issueAccounts.load(true);
+      if ((typeof disposed === 'boolean' && disposed) || (typeof loadSeq === 'number' && seq !== loadSeq)) return;
+      accounts = next;
       testResults = {};
     } catch (e) {
+      if ((typeof disposed === 'boolean' && disposed) || (typeof loadSeq === 'number' && seq !== loadSeq)) return;
       loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!(typeof disposed === 'boolean' && disposed) && (typeof loadSeq !== 'number' || seq === loadSeq)) loading = false;
     }
   }
 
@@ -201,14 +213,17 @@
         token,
         token_expires_at: fromDateInput(tokenExpiresAt),
       });
+      if (typeof disposed === 'boolean' && disposed) return;
+      if (typeof loadSeq === 'number') ++loadSeq;
+      if (typeof loading === 'boolean') loading = false;
       accounts = [...accounts, a];
       issueAccounts.upsert(a);
       finishSave(a, submitted);
       toasts.success(`${providerName(a.provider)} account added`, a.label);
     } catch (e) {
-      toasts.error(`Couldn’t add the ${providerName(submitted.provider)} account`, loadErrorText(e));
+      if (!(typeof disposed === 'boolean' && disposed)) toasts.error(`Couldn’t add the ${providerName(submitted.provider)} account`, loadErrorText(e));
     } finally {
-      busy = false;
+      if (!(typeof disposed === 'boolean' && disposed)) busy = false;
     }
   }
 
@@ -226,6 +241,9 @@
       if (tokenExpiresAt !== toDateInput(editing.token_expires_at)) body.token_expires_at = fromDateInput(tokenExpiresAt);
       if (token !== '') body.token = token;
       const updated = await updateIssueAccount(editing.id, body);
+      if (typeof disposed === 'boolean' && disposed) return;
+      if (typeof loadSeq === 'number') ++loadSeq;
+      if (typeof loading === 'boolean') loading = false;
       accounts = accounts.map((x) => (x.id === updated.id ? updated : x));
       issueAccounts.upsert(updated);
       // A changed token/URL makes an earlier verdict stale.
@@ -234,9 +252,9 @@
       finishSave(updated, submitted);
       toasts.success(`${providerName(updated.provider)} account updated`, updated.label);
     } catch (e) {
-      toasts.error(`Couldn’t save the ${providerName(submitted.provider)} account`, loadErrorText(e));
+      if (!(typeof disposed === 'boolean' && disposed)) toasts.error(`Couldn’t save the ${providerName(submitted.provider)} account`, loadErrorText(e));
     } finally {
-      busy = false;
+      if (!(typeof disposed === 'boolean' && disposed)) busy = false;
     }
   }
 
@@ -246,9 +264,13 @@
   async function remove(a: IssueAccount): Promise<void> {
     if (deleting[a.id]) return;
     if (!(await confirmer.ask(`Delete account “${a.label}”? Its token is removed from the Keychain.`, { title: 'Delete account?', danger: true, confirmLabel: 'Delete account' }))) return;
+    if ((typeof disposed === 'boolean' && disposed) || deleting[a.id]) return;
     deleting = { ...deleting, [a.id]: true };
     try {
       await deleteIssueAccount(a.id);
+      if (typeof disposed === 'boolean' && disposed) return;
+      if (typeof loadSeq === 'number') ++loadSeq;
+      if (typeof loading === 'boolean') loading = false;
       accounts = accounts.filter((x) => x.id !== a.id);
       issueAccounts.remove(a.id);
       // A pending test drops its result once the row is gone. Retire its busy flag too.
@@ -256,11 +278,13 @@
       testResults = rest;
       toasts.success(`${providerName(a.provider)} account deleted`, a.label);
     } catch (e) {
-      toasts.error(`Couldn’t delete the ${providerName(a.provider)} account`, loadErrorText(e));
+      if (!(typeof disposed === 'boolean' && disposed)) toasts.error(`Couldn’t delete the ${providerName(a.provider)} account`, loadErrorText(e));
     } finally {
-      const next = { ...deleting };
-      delete next[a.id];
-      deleting = next;
+      if (!(typeof disposed === 'boolean' && disposed)) {
+        const next = { ...deleting };
+        delete next[a.id];
+        deleting = next;
+      }
     }
   }
 </script>

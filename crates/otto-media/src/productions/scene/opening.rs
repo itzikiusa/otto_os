@@ -1,4 +1,6 @@
 //! Select and frame the default camera view from the placed models.
+use std::collections::{HashMap, HashSet};
+
 use super::*;
 
 /// One placed piece as the camera sees it: where its surface is (see
@@ -393,11 +395,17 @@ pub(super) fn scene_doc(
             }
         }
         // A piece in or on one that shows comes along with it.
+        let out_set: HashSet<&str> = out.iter().copied().collect();
+        let mut in_shown_group: HashSet<&str> = HashSet::new();
+        for (t, kids) in groups {
+            if !out_set.contains(t.as_str()) {
+                for k in kids {
+                    in_shown_group.insert(k.as_str());
+                }
+            }
+        }
         for &id in &out {
-            let with = groups
-                .iter()
-                .any(|(t, kids)| kids.iter().any(|k| k == id) && !out.contains(&t.as_str()));
-            match with {
+            match in_shown_group.contains(id) {
                 true => corners.push(near_of(&spots[id])),
                 false => notes.push(format!(
                     "The {} is outside the first view; drag the view to look around.",
@@ -410,42 +418,53 @@ pub(super) fn scene_doc(
         let (dir, dist) = (dir_of(az, el), reach(&corners, az, el));
         [0, 1, 2].map(|k| target[k] + dir[k] * dist)
     };
+    // Precompute the O(1) ownership/attachment matrix once across all candidate
+    // camera angles so the innermost ray-casting loop avoids HashMap + Vec scans.
+    let n_pieces = pieces.len();
+    let group_sets: HashMap<&str, HashSet<&str>> = groups
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.iter().map(String::as_str).collect()))
+        .collect();
+    let is_fist: Vec<bool> = ids.iter().map(|id| spots[*id].tilt.is_some()).collect();
+    let mut own_matrix = vec![false; n_pieces * n_pieces];
+    for i in 0..n_pieces {
+        let kids_i = group_sets.get(ids[i]);
+        for j in 0..n_pieces {
+            let of_ij = kids_i.is_some_and(|s| s.contains(ids[j]));
+            let of_ji = group_sets.get(ids[j]).is_some_and(|s| s.contains(ids[i]));
+            own_matrix[i * n_pieces + j] = of_ij || (of_ji && (is_fist[i] || is_fist[j]));
+        }
+    }
     // How much of each piece the camera sees.
     let seen_each = |cam: [f64; 3]| -> Vec<f64> {
         pieces
             .iter()
             .enumerate()
             .map(|(i, p)| {
+                let row = &own_matrix[i * n_pieces..(i + 1) * n_pieces];
                 // The points on its side that faces the camera (all, if none do).
-                let toward = |(q, n): &&([f64; 3], [f64; 3])| {
-                    dot(*n, [0, 1, 2].map(|k| cam[k] - q[k])) > 0.0
-                };
-                let mut pts: Vec<&([f64; 3], [f64; 3])> = p.samples.iter().filter(toward).collect();
-                if pts.is_empty() {
-                    pts = p.samples.iter().collect();
-                }
-                // What it wears, holds or carries never hides it (a suit, a coat).
-                // Nor does a fist hide what it holds, nor a stick held in one
-                // what is on its end (a marshmallow).
-                let own = |j: usize| {
-                    let of = |a: usize, b: usize| {
-                        groups
-                            .get(ids[a])
-                            .is_some_and(|k| k.iter().any(|c| c == ids[b]))
-                    };
-                    let fist = |a: usize| spots[ids[a]].tilt.is_some();
-                    of(i, j) || (of(j, i) && (fist(i) || fist(j)))
-                };
-                let seen = pts.iter().filter(|(q, _)| {
+                let toward =
+                    |(q, n): &([f64; 3], [f64; 3])| dot(*n, [0, 1, 2].map(|k| cam[k] - q[k])) > 0.0;
+                let any_toward = p.samples.iter().any(toward);
+                let mut total = 0usize;
+                let mut visible = 0usize;
+                for s @ (q, _) in &p.samples {
+                    if any_toward && !toward(s) {
+                        continue;
+                    }
+                    total += 1;
                     let d = [0, 1, 2].map(|k| q[k] - cam[k]);
-                    !pieces.iter().enumerate().any(|(j, o)| {
+                    let hidden = pieces.iter().enumerate().any(|(j, o)| {
                         j != i
-                            && !own(j)
+                            && !row[j]
                             && meets_box(cam, d, o.min, o.max)
                             && o.grid.crosses(cam, d)
-                    })
-                });
-                seen.count() as f64 / pts.len().max(1) as f64
+                    });
+                    if !hidden {
+                        visible += 1;
+                    }
+                }
+                visible as f64 / total.max(1) as f64
             })
             .collect()
     };
@@ -772,6 +791,10 @@ impl Opening<'_> {
             .windows(2)
             .map(|pair| (*pair[0], *pair[1]))
             .collect::<Vec<_>>();
+        let group_sets: HashMap<&str, HashSet<&str>> = groups
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.iter().map(String::as_str).collect()))
+            .collect();
         let score = |turn: f64, el: f64| {
             let cam = view(az0 + turn, el);
             // A backdrop (a room, an "Earth") between the camera and the
@@ -825,9 +848,7 @@ impl Opening<'_> {
                             let d = [0, 1, 2].map(|k| p[k] - cam[k]);
                             pieces.iter().enumerate().any(|(i, obstacle)| {
                                 ids[i] != id
-                                    && !groups
-                                        .get(id)
-                                        .is_some_and(|kids| kids.iter().any(|c| c == ids[i]))
+                                    && !group_sets.get(id).is_some_and(|kids| kids.contains(ids[i]))
                                     && meets_box(cam, d, obstacle.min, obstacle.max)
                                     && obstacle.grid.crosses(cam, d)
                             })

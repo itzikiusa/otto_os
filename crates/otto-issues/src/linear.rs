@@ -323,7 +323,7 @@ impl LinearClient {
                     .collect()
             })
             .unwrap_or_default();
-        teams.sort_by_key(|t| t.name.to_lowercase());
+        teams.sort_by_cached_key(|t| t.name.to_lowercase());
         let more = data["teams"]["pageInfo"]["hasNextPage"]
             .as_bool()
             .unwrap_or(false);
@@ -656,15 +656,17 @@ impl LinearClient {
     /// The "issue types" a create form offers: the generic type plus the
     /// labels usable in the team (team labels + workspace labels).
     pub async fn list_issue_types(&self, team_key: &str) -> Result<Vec<String>> {
-        let mut names: Vec<String> = self
+        let mut labels: Vec<String> = self
             .team_labels(team_key)
             .await?
             .into_iter()
             .map(|(_, n)| n)
             .collect();
-        names.sort_by_key(|n| n.to_lowercase());
-        names.dedup();
-        names.insert(0, GENERIC_TYPE.to_string());
+        labels.sort_by_cached_key(|n| n.to_lowercase());
+        labels.dedup();
+        let mut names = Vec::with_capacity(labels.len() + 1);
+        names.push(GENERIC_TYPE.to_string());
+        names.extend(labels);
         Ok(names)
     }
 

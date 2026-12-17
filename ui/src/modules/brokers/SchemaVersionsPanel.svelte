@@ -20,7 +20,7 @@
   }
   let { cluster, subject }: Props = $props();
 
-  let versions = $state<SchemaVersion[]>([]);
+  let versions = $state.raw<SchemaVersion[]>([]);
   let loading = $state(true);
   /** Failed load — inline with Retry (it used to toast AND claim "No versions found."). */
   let loadError = $state<string | null>(null);

@@ -783,19 +783,21 @@ impl Mux {
                 } else if norm_lang == "java" && (section.is_empty() || section.starts_with("java"))
                 {
                     let settings = jdtls_settings();
-                    let ptr = format!("/{}", section.replace('.', "/"));
                     let found = if section.is_empty() {
                         Some(&settings)
                     } else {
+                        let ptr = dotted_section_json_pointer(section);
                         settings.pointer(&ptr)
                     };
                     found.cloned().unwrap_or(Value::Null)
                 } else if norm_lang == eslint::ESLINT_LANG {
-                    let folder = &self.workspace_folders_json()[0];
-                    eslint::eslint_settings(
-                        &self.primary_root_uri(),
-                        folder["name"].as_str().unwrap_or(""),
-                    )
+                    let folder_name = self
+                        .workspace_folders_json()
+                        .first()
+                        .and_then(|f| f["name"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    eslint::eslint_settings(&self.primary_root_uri(), &folder_name)
                 } else {
                     Value::Null
                 }
@@ -1541,6 +1543,21 @@ mod python_path_tests {
     }
 }
 
+fn dotted_section_json_pointer(section: &str) -> String {
+    let mut ptr = String::with_capacity(section.len() + 1);
+    for seg in section.split('.') {
+        ptr.push('/');
+        for ch in seg.chars() {
+            match ch {
+                '~' => ptr.push_str("~0"),
+                '/' => ptr.push_str("~1"),
+                c => ptr.push(c),
+            }
+        }
+    }
+    ptr
+}
+
 #[cfg(test)]
 mod rust_settings_tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -1599,5 +1616,18 @@ mod rust_settings_tests {
         // A second editor of the project sends the same settings: rust-analyzer is not asked to reload.
         mux.on_client(1, &change);
         assert!(sent(&mut w_rx).is_empty());
+    }
+
+    #[test]
+    fn dotted_section_json_pointer_escapes_rfc6901_chars() {
+        assert_eq!(
+            super::dotted_section_json_pointer("java.a/b.c~d"),
+            "/java/a~1b/c~0d"
+        );
+        let doc = serde_json::json!({ "java": { "a/b": { "c~d": 42 } } });
+        assert_eq!(
+            doc.pointer(&super::dotted_section_json_pointer("java.a/b.c~d")),
+            Some(&serde_json::json!(42))
+        );
     }
 }

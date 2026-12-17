@@ -60,7 +60,7 @@ function writeStored(wsId: string, list: BrowserBookmark[]): void {
 
 class BookmarksStore {
   private wsId = '';
-  items: BrowserBookmark[] = $state([]);
+  items: BrowserBookmark[] = $state.raw([]);
 
   load(wsId: string): void {
     if (this.wsId === wsId) return;

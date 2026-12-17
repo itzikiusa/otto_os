@@ -297,7 +297,23 @@ fn sanitize_paste_text(text: &str) -> String {
 /// forge "trusted" instructions or plant an upload directive the agent then
 /// echoes. The brackets become plain `[` `]`, so the text still reads the same.
 fn neutralize_markers(text: &str) -> String {
-    text.replace('⟦', "[").replace('⟧', "]")
+    if !text.contains(['⟦', '⟧']) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        let rep = match c {
+            '⟦' => '[',
+            '⟧' => ']',
+            _ => continue,
+        };
+        out.push_str(&text[start..i]);
+        out.push(rep);
+        start = i + c.len_utf8();
+    }
+    out.push_str(&text[start..]);
+    out
 }
 
 /// The allowed-users gate. `allowed_users` is the integration's comma-separated
@@ -2229,5 +2245,19 @@ mod tests {
         assert_eq!(*adapter.notices.lock().unwrap(), vec![HISTORY_FAILED_REPLY]);
         assert_eq!(fx.sessions().await, 1);
         fx.close();
+    }
+
+    #[test]
+    fn perf_guard_neutralize_markers_single_pass_parity() {
+        for sample in [
+            "plain message without markers",
+            "prefix ⟦otto relay⟧ middle ⟦otto-send⟧ suffix",
+            "⟦⟧⟦café⟧",
+        ] {
+            assert_eq!(
+                neutralize_markers(sample),
+                sample.replace('⟦', "[").replace('⟧', "]")
+            );
+        }
     }
 }

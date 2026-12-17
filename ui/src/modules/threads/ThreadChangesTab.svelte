@@ -147,7 +147,7 @@
     });
     if (!ok || repo?.id !== owner) return;
     try {
-      const next = await api.post<RepoStatusResp>(`/repos/${owner}/discard`, { paths: [path] });
+      const next = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(owner)}/discard`, { paths: [path] });
       git.setStatus(owner, next);
       toasts.info('Discarded', path);
       statusRetry++;
@@ -197,8 +197,8 @@
     statusLoading = true;
     statusError = null;
     void Promise.all([
-      api.get<RepoStatusResp>(`/repos/${repoId}/status`, ctl.signal),
-      api.get<DiffResp>(`/repos/${repoId}/diff?target=working&summary=true`, ctl.signal).catch(() => ({ files: [] })),
+      api.get<RepoStatusResp>(`/repos/${encodeURIComponent(repoId)}/status`, ctl.signal),
+      api.get<DiffResp>(`/repos/${encodeURIComponent(repoId)}/diff?target=working&summary=true`, ctl.signal).catch(() => ({ files: [] })),
     ])
       .then(([st, sum]) => {
         if (ctl.signal.aborted) return;

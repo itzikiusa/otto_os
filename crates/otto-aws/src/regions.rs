@@ -243,18 +243,21 @@ fn estimate_json_bytes(v: &serde_json::Value) -> usize {
     match v {
         serde_json::Value::Null | serde_json::Value::Bool(_) => 8,
         serde_json::Value::Number(_) => 16,
-        serde_json::Value::String(s) => std::mem::size_of::<String>() + s.len(),
-        serde_json::Value::Array(items) => {
-            std::mem::size_of::<Vec<serde_json::Value>>()
-                + items.iter().map(estimate_json_bytes).sum::<usize>()
-        }
-        serde_json::Value::Object(map) => {
-            std::mem::size_of::<serde_json::Map<String, serde_json::Value>>()
-                + map
-                    .iter()
-                    .map(|(k, val)| k.len() + 24 + estimate_json_bytes(val))
-                    .sum::<usize>()
-        }
+        serde_json::Value::String(s) => std::mem::size_of::<String>().saturating_add(s.len()),
+        serde_json::Value::Array(items) => items.iter().fold(
+            std::mem::size_of::<Vec<serde_json::Value>>(),
+            |acc, item| acc.saturating_add(estimate_json_bytes(item)),
+        ),
+        serde_json::Value::Object(map) => map.iter().fold(
+            std::mem::size_of::<serde_json::Map<String, serde_json::Value>>(),
+            |acc, (k, val)| {
+                acc.saturating_add(
+                    k.len()
+                        .saturating_add(24)
+                        .saturating_add(estimate_json_bytes(val)),
+                )
+            },
+        ),
     }
 }
 
@@ -611,5 +614,18 @@ mod tests {
         assert!(state.entries.contains_key("k2"));
         assert!(state.entries.contains_key("k3"));
         assert!(state.total_bytes <= budget);
+    }
+
+    #[test]
+    fn estimate_json_bytes_counts_nested_structures() {
+        let v = serde_json::json!({
+            "items": ["hello", 42, true, null, { "k": "world" }]
+        });
+        let est = estimate_json_bytes(&v);
+        assert!(
+            est > 64,
+            "nested JSON estimate must include children: {est}"
+        );
+        assert_eq!(estimate_json_bytes(&serde_json::Value::Null), 8);
     }
 }

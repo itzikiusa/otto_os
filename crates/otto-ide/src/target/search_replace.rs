@@ -89,15 +89,39 @@ pub(super) fn replace_local_sync(
     let mut scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
 
     let mut seen = HashSet::new();
+    // Cache `parent.canonicalize() == parent` per directory so a 10,000-file
+    // scan across 50 directories performs ~50 `realpath(3)` chains instead of
+    // 10,000. Leaf symlinks are rejected via `symlink_metadata` (1 `lstat`) and
+    // verified against the opened file descriptor's (dev, ino) before reading;
+    // any matched file still undergoes full `p.canonicalize()` verification.
+    let mut parent_canon_cache: std::collections::HashMap<PathBuf, bool> =
+        std::collections::HashMap::new();
     for full_path in candidates.into_iter().filter(|p| seen.insert(p.clone())) {
         let p = Path::new(&full_path);
         let rel = display_rel_path(p, root, additional_roots);
         if !compiled_glob.matches(&rel) {
             continue;
         }
-        // Cached walks contain regular files under canonical roots. A later
-        // link at this path must not redirect a masked edit to another file.
-        if !p.canonicalize().is_ok_and(|actual| actual == p) {
+        let Ok(lmeta) = std::fs::symlink_metadata(p) else {
+            continue;
+        };
+        if !lmeta.file_type().is_file()
+            || lmeta.len() > MAX_SEARCH_FILE_BYTES
+            || lmeta.permissions().readonly()
+        {
+            continue;
+        }
+        let Some(parent) = p.parent() else {
+            continue;
+        };
+        let parent_ok = if let Some(&ok) = parent_canon_cache.get(parent) {
+            ok
+        } else {
+            let ok = parent.canonicalize().is_ok_and(|actual| actual == parent);
+            parent_canon_cache.insert(parent.to_path_buf(), ok);
+            ok
+        };
+        if !parent_ok {
             continue;
         }
         let Ok(f) = std::fs::File::open(p) else {
@@ -108,6 +132,16 @@ pub(super) fn replace_local_sync(
         };
         if meta.len() > MAX_SEARCH_FILE_BYTES || !meta.is_file() || meta.permissions().readonly() {
             continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != lmeta.dev() || meta.ino() != lmeta.ino() {
+                // Path changed between lstat and open (possible symlink swap).
+                if !p.canonicalize().is_ok_and(|actual| actual == p) {
+                    continue;
+                }
+            }
         }
         scratch.clear();
         let want = meta.len() as usize;
@@ -133,6 +167,9 @@ pub(super) fn replace_local_sync(
             else {
                 continue;
             };
+            if !p.canonicalize().is_ok_and(|actual| actual == p) {
+                continue;
+            }
             preview
         } else {
             let rem_batch = MAX_REPLACE_BATCH_OUTPUT_BYTES.saturating_sub(total_generated_bytes);
@@ -1066,6 +1103,58 @@ mod tests {
             std::fs::read(&file).unwrap(),
             content,
             "file with NUL byte after 4 KiB must never be overwritten"
+        );
+    }
+
+    #[test]
+    fn perf_guard_replace_local_sync_skips_symlinks_and_scans_many_files_fast() {
+        use crate::types::IdeTargetSpec;
+        let dir = tempfile::tempdir().unwrap();
+        let canon_dir = dir.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("outside.txt");
+        std::fs::write(&secret, "needle secret\n").unwrap();
+
+        let sub = canon_dir.join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, sub.join("escape.txt")).unwrap();
+
+        for i in 0..300 {
+            let body = if i == 150 {
+                "target needle here\n"
+            } else {
+                "ordinary source line without match\n"
+            };
+            std::fs::write(sub.join(format!("f_{i:03}.rs")), body).unwrap();
+        }
+
+        let req = IdeReplaceReq {
+            target: IdeTargetSpec::local(canon_dir.to_string_lossy().into_owned()),
+            query: "needle".into(),
+            replacement: "UPDATED".into(),
+            case_sensitive: true,
+            regex: false,
+            whole_word: false,
+            file_glob: None,
+            scope_path: None,
+            paths: None,
+            dry_run: true,
+        };
+        let matcher = Regex::new("needle").unwrap();
+        let started = std::time::Instant::now();
+        let resp = replace_local_sync(&canon_dir, &[], false, &req, &matcher, None).unwrap();
+        assert_eq!(resp.files_changed, 1);
+        assert_eq!(resp.replacements, 1);
+        assert_eq!(
+            std::fs::read_to_string(&secret).unwrap(),
+            "needle secret\n",
+            "symlink pointing outside workspace must never be matched or touched"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "300-file dry-run replace took {:?}",
+            started.elapsed()
         );
     }
 }

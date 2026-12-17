@@ -24,8 +24,16 @@ export interface MetricChartSeries {
   color?: string;
 }
 
+const numFmtByDigits = new Map<number, Intl.NumberFormat>();
+const USD_INT_FMT = new Intl.NumberFormat('en-US');
+
 function trim(n: number, digits: number): string {
-  return n.toLocaleString(undefined, { maximumFractionDigits: digits });
+  let fmt = numFmtByDigits.get(digits);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat(undefined, { maximumFractionDigits: digits });
+    numFmtByDigits.set(digits, fmt);
+  }
+  return fmt.format(n);
 }
 
 export interface FormatBytesOptions {
@@ -72,7 +80,7 @@ export function formatUsd(n: number | null | undefined, opts: FormatUsdOptions =
   const sign = n < 0 ? '−' : '';
   const a = Math.abs(n);
   if (a < 0.01) return `${sign}<$0.01`;
-  if (a >= 1000) return `${sign}$${Math.round(a).toLocaleString('en-US')}`;
+  if (a >= 1000) return `${sign}$${USD_INT_FMT.format(Math.round(a))}`;
   return `${sign}$${a.toFixed(2)}`;
 }
 

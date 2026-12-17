@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -9,12 +9,33 @@
   let {onclose}: {onclose: () => void} = $props();
   let loading = $state(true), busy = $state(false), error = $state(''), loaded = $state(false), loadError = $state('');
   let origin = $state(''), stun = $state(''), turn = $state(''), secret = $state(''), configured = $state(false), relayOnly = $state(false), clearSecret = $state(false);
+  let loadSeq = 0;
+  let loadAbort: AbortController | null = null;
   onMount(() => { void load(); });
+  onDestroy(() => {
+    loadSeq++;
+    loadAbort?.abort();
+    loadAbort = null;
+  });
   async function load() {
+    const seq = ++loadSeq;
+    loadAbort?.abort();
+    const ac = new AbortController();
+    loadAbort = ac;
     loading = true; error = ''; loadError = '';
-    try { const settings = await api.get<RoomSettings>('/room-settings'); origin = settings.public_origin; stun = settings.stun_urls.join('\n'); turn = settings.turn_urls.join('\n'); configured = settings.turn_secret_configured; relayOnly = settings.relay_only; loaded = true; }
-    catch (e) { loadError = loadErrorText(e); }
-    finally { loading = false; }
+    try {
+      const settings = await api.get<RoomSettings>('/room-settings', ac.signal);
+      if (seq !== loadSeq || ac.signal.aborted) return;
+      origin = settings.public_origin; stun = settings.stun_urls.join('\n'); turn = settings.turn_urls.join('\n'); configured = settings.turn_secret_configured; relayOnly = settings.relay_only; loaded = true;
+    } catch (e) {
+      if (seq !== loadSeq || ac.signal.aborted) return;
+      loadError = loadErrorText(e);
+    } finally {
+      if (seq === loadSeq) {
+        loading = false;
+        if (loadAbort === ac) loadAbort = null;
+      }
+    }
   }
   async function save() {
     busy = true; error = '';

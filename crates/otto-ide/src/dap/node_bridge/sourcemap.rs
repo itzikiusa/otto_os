@@ -179,27 +179,33 @@ fn decode_mappings(mappings: &str) -> Option<Vec<Seg>> {
     let mut segs = Vec::with_capacity(mappings.len() / 5);
     let (mut src, mut src_line, mut src_col, mut name) = (0i64, 0i64, 0i64, 0i64);
     for (gen_line, line) in mappings.split(';').enumerate() {
+        let gen_line = u32::try_from(gen_line).ok()?;
         let mut gen_col = 0i64;
         for seg in line.split(',').filter(|s| !s.is_empty()) {
             let (f, len) = decode_vlq_stack(seg)?;
             if len == 0 {
                 return None;
             }
-            gen_col += f[0];
+            gen_col = gen_col.checked_add(f[0])?;
             if len >= 4 {
-                src += f[1];
-                src_line += f[2];
-                src_col += f[3];
+                src = src.checked_add(f[1])?;
+                src_line = src_line.checked_add(f[2])?;
+                src_col = src_col.checked_add(f[3])?;
                 if len >= 5 {
-                    name += f[4];
+                    name = name.checked_add(f[4])?;
                 }
-                if gen_col >= 0 && src >= 0 && src_line >= 0 && src_col >= 0 {
+                if let (Ok(gc), Ok(s), Ok(sl), Ok(sc)) = (
+                    u32::try_from(gen_col),
+                    u32::try_from(src),
+                    u32::try_from(src_line),
+                    u32::try_from(src_col),
+                ) {
                     segs.push(Seg {
-                        gen_line: gen_line as u32,
-                        gen_col: gen_col as u32,
-                        src: src as u32,
-                        src_line: src_line as u32,
-                        src_col: src_col as u32,
+                        gen_line,
+                        gen_col: gc,
+                        src: s,
+                        src_line: sl,
+                        src_col: sc,
                     });
                 }
             }
@@ -213,20 +219,29 @@ fn decode_mappings(mappings: &str) -> Option<Vec<Seg>> {
 fn decode_vlq_stack(seg: &str) -> Option<([i64; 5], usize)> {
     let mut out = [0i64; 5];
     let mut len = 0usize;
-    let (mut value, mut shift) = (0i64, 0u32);
+    let (mut value, mut shift) = (0u64, 0u32);
+    let mut in_progress = false;
     for c in seg.bytes() {
-        let digit = i64::from(b64(c)?);
-        value += (digit & 31) << shift;
+        let digit = u64::from(b64(c)?);
+        let chunk = digit & 31;
+        let shifted = chunk.checked_shl(shift)?;
+        if (shifted >> shift) != chunk {
+            return None;
+        }
+        value = value.checked_add(shifted)?;
         if digit & 32 != 0 {
+            in_progress = true;
             shift += 5;
-            if shift > 60 {
+            if shift >= 64 {
                 return None;
             }
         } else {
+            in_progress = false;
+            let mag = i64::try_from(value >> 1).ok()?;
             let decoded = if value & 1 == 1 {
-                -(value >> 1)
+                mag.checked_neg()?
             } else {
-                value >> 1
+                mag
             };
             if len < 5 {
                 out[len] = decoded;
@@ -234,6 +249,9 @@ fn decode_vlq_stack(seg: &str) -> Option<([i64; 5], usize)> {
             }
             (value, shift) = (0, 0);
         }
+    }
+    if in_progress {
+        return None;
     }
     Some((out, len))
 }
@@ -255,6 +273,16 @@ pub(super) mod tests {
         assert_eq!(decode_vlq("D"), Some(vec![-1]));
         assert_eq!(decode_vlq("gB"), Some(vec![16]));
         assert_eq!(decode_base64("eyJhIjoxfQ==").unwrap(), br#"{"a":1}"#);
+    }
+
+    #[test]
+    fn decode_vlq_and_mappings_reject_overflow_and_truncated_sequences() {
+        // 13-byte VLQ shifting past bit 63 (`Q` = 16 << 60) must return None instead of panicking.
+        assert_eq!(decode_vlq("////////////Q"), None);
+        // Truncated continuation bit at EOF must return None.
+        assert_eq!(decode_vlq("g"), None);
+        // Cumulative i64 addition overflow across segments (`-i64::MAX + -i64::MAX`) must return None cleanly.
+        assert_eq!(decode_mappings("////////////P,////////////P"), None);
     }
 
     /// The map Vitest 5.1.2 (Vite's SSR transform) wrote for a test whose `interface`

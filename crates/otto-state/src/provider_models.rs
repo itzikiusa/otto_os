@@ -83,22 +83,25 @@ impl ProviderModelsRepo {
             .execute(&mut *tx)
             .await
             .map_err(dberr("clear fetched models"))?;
-        for (id, label) in models {
-            // INSERT OR IGNORE: a manual row with the same id keeps the user's
-            // label/notes (the PK collision is the shadowing rule, not an error).
-            sqlx::query(
-                "INSERT OR IGNORE INTO provider_models
-                     (provider, model_id, label, notes, source, fetched_at)
-                 VALUES (?, ?, ?, '', ?, ?)",
-            )
-            .bind(provider)
-            .bind(id)
-            .bind(label)
-            .bind(source)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("insert model"))?;
+        // Batch INSERT OR IGNORE (150 rows × 5 binds = 750 < 999 SQLite limit);
+        // a manual row with the same id keeps the user's label/notes.
+        for chunk in models.chunks(150) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT OR IGNORE INTO provider_models \
+                 (provider, model_id, label, notes, source, fetched_at) ",
+            );
+            qb.push_values(chunk, |mut b, (id, label)| {
+                b.push_bind(provider)
+                    .push_bind(id)
+                    .push_bind(label)
+                    .push("''")
+                    .push_bind(source)
+                    .push_bind(&now);
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("insert model"))?;
         }
         tx.commit().await.map_err(dberr("commit models upsert"))
     }

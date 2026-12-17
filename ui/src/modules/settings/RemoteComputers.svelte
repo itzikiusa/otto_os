@@ -38,14 +38,14 @@
   let errorOrigin = $state('');
   const addressError = $derived(errorOrigin ? '' : error);
   let field: HTMLInputElement;
-  let saved = $state<SavedComputer[]>([]);
+  let saved = $state.raw<SavedComputer[]>([]);
   const canPair = $derived(!!key && isTauri && !phoneDevice.isPairedPhone);
   const paired = $derived(saved.some(item => item.origin === target.origin && item.fingerprint));
   const serve = $derived(!paired && isTailscaleServe(target.origin));
   let opening = $state('');
   let removing = $state(false);
   let forgottenProfile = $state('');
-  let peers = $state<string[]>([]);
+  let peers = $state.raw<string[]>([]);
   let setup = $state<PhoneAccessStatus | null>(null);
   const direct = $derived(setup?.logged_in ? tailnetDirect(setup, current) : []);
   let loading = $state(false);

@@ -56,7 +56,16 @@ pub fn matches(f: &BuildFacts, q: &str) -> Vec<&'static str> {
     if ql.is_empty() {
         return Vec::new();
     }
-    let has = |s: Option<&str>| s.is_some_and(|s| s.to_lowercase().contains(&ql));
+    let ascii_q = ql.is_ascii();
+    let has = |s: Option<&str>| {
+        s.is_some_and(|s| {
+            if ascii_q {
+                crate::reads::contains_ascii_ci(s, &ql)
+            } else {
+                s.to_lowercase().contains(&ql)
+            }
+        })
+    };
     let mut out = Vec::new();
     let tag = image_tag(&ql);
     if has(f.version.as_deref())
@@ -71,9 +80,9 @@ pub fn matches(f: &BuildFacts, q: &str) -> Vec<&'static str> {
     }
     if ql.len() >= 4
         && ql.bytes().all(|b| b.is_ascii_hexdigit())
-        && f.commit
-            .as_deref()
-            .is_some_and(|c| c.to_lowercase().starts_with(&ql))
+        && f.commit.as_deref().is_some_and(|c| {
+            c.len() >= ql.len() && c.as_bytes()[..ql.len()].eq_ignore_ascii_case(ql.as_bytes())
+        })
     {
         out.push("commit");
     }

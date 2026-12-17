@@ -335,10 +335,11 @@
   // ── environment switcher (header) ─────────────────────────────────────────
   async function newEnvironment(): Promise<void> {
     if (view.kind === 'environments' && environmentEditor) return environmentEditor.create();
+    const current = apiClient.workspaceOwner();
     const name = await confirmer.promptText('Name', { title: 'New environment', confirmLabel: 'Create', initial: '' });
-    if (!name) return;
+    if (!name || !current()) return;
     const saved = await apiClient.saveEnvironment({ name }, undefined);
-    if (saved) openEnvironments(saved.id);
+    if (saved && current()) openEnvironments(saved.id);
   }
   function envMenu(e: MouseEvent): void {
     const canEdit = apiClient.home.canEdit;

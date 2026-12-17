@@ -7,6 +7,8 @@
 // exported for the thread details card.
 import type { McpServerStatus } from '../../../lib/api/types.ts';
 
+const MCP_SERVER_COLLATOR = new Intl.Collator();
+
 export type McpTone = 'success' | 'warning' | 'danger' | 'dim';
 
 export interface McpServerRow {
@@ -74,7 +76,7 @@ export function mcpServerRows(
   }
   const bad = (r: McpServerRow) => (r.tone === 'danger' || r.tone === 'warning' ? 0 : 1);
   return rows
-    .sort((a, b) => bad(a) - bad(b) || a.rank - b.rank || a.name.localeCompare(b.name))
+    .sort((a, b) => bad(a) - bad(b) || a.rank - b.rank || MCP_SERVER_COLLATOR.compare(a.name, b.name))
     .map(({ rank: _rank, ...r }) => r);
 }
 

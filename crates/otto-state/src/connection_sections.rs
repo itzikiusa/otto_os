@@ -177,17 +177,41 @@ impl ConnectionSectionsRepo {
 
     /// Reassign positions 0..n in the given order (ids outside `ws` are ignored).
     pub async fn reorder(&self, ws: &Id, ids: &[Id]) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(dberr("reorder begin"))?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // Preserve last-position-wins if an id ever appears twice, matching sequential UPDATEs.
+        let mut last_pos: std::collections::HashMap<&str, i64> =
+            std::collections::HashMap::with_capacity(ids.len());
         for (i, id) in ids.iter().enumerate() {
-            sqlx::query(
-                "UPDATE connection_sections SET position = ? WHERE id = ? AND workspace_id = ?",
-            )
-            .bind(i as i64)
-            .bind(id)
-            .bind(ws)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("reorder section"))?;
+            last_pos.insert(id.as_str(), i as i64);
+        }
+        let entries: Vec<(&str, i64)> = last_pos.into_iter().collect();
+        let mut tx = self.pool.begin().await.map_err(dberr("reorder begin"))?;
+        // 250 entries × 3 binds (WHEN id, THEN pos, IN id) + 1 (ws) = 751 < 999 SQLite limit.
+        for chunk in entries.chunks(250) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "UPDATE connection_sections SET position = CASE id ",
+            );
+            for (id, pos) in chunk {
+                qb.push("WHEN ")
+                    .push_bind(*id)
+                    .push(" THEN ")
+                    .push_bind(*pos)
+                    .push(" ");
+            }
+            qb.push("END WHERE workspace_id = ")
+                .push_bind(ws)
+                .push(" AND id IN (");
+            let mut sep = qb.separated(", ");
+            for (id, _) in chunk {
+                sep.push_bind(*id);
+            }
+            qb.push(")");
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("reorder section"))?;
         }
         tx.commit().await.map_err(dberr("reorder commit"))?;
         Ok(())

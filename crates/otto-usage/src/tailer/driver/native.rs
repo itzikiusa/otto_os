@@ -307,9 +307,11 @@ impl NativeState {
         // Match Grok's 1e-10 USD precision. Integer checkpoints avoid phantom
         // positive corrections caused by JSON float round-off after restart.
         const TICKS_PER_USD: f64 = 10_000_000_000.0;
-        let cost = cost
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(|v| (v * TICKS_PER_USD).round() as u64);
+        let cost = cost.and_then(|v| {
+            let scaled = v * TICKS_PER_USD;
+            (v.is_finite() && v >= 0.0 && scaled.is_finite() && scaled < u64::MAX as f64)
+                .then(|| scaled.round() as u64)
+        });
         let cost_delta =
             cost.map(|v| v.saturating_sub(old.cost_ticks.unwrap_or(0)) as f64 / TICKS_PER_USD);
         old.usage.input = old.usage.input.max(usage.input);

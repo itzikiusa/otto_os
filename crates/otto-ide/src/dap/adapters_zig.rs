@@ -32,6 +32,8 @@ use crate::types::{
 const ZIG_LLDB_FORMATTERS_PY: &str = r#"# Otto IDE Zig LLDB pretty-printers (auto-generated)
 import lldb
 
+_ZIG_ESC = str.maketrans({'\\': '\\\\', '"': '\\"', '\n': '\\n', '\r': '\\r', '\t': '\\t'})
+
 def _val_text(v):
     if not v or not v.IsValid():
         return ''
@@ -78,7 +80,7 @@ def zig_slice_summary(valobj, internal_dict):
                 try:
                     text = data.decode('utf-8')
                     if all(ch.isprintable() or ch in '\t\r\n' for ch in text):
-                        esc = text.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
+                        esc = text.translate(_ZIG_ESC)
                         suffix = '...' if length > read_len else ''
                         return f'"{esc}{suffix}" (len={length})'
                 except Exception:
@@ -1025,6 +1027,7 @@ pub(crate) fn parse_build_zig_module_graph(build_zig: &str, zig_cwd: &Path) -> Z
     static RE_CREATE: OnceLock<Regex> = OnceLock::new();
     static RE_ADD_MOD_VAR: OnceLock<Regex> = OnceLock::new();
     static RE_ADD_MOD: OnceLock<Regex> = OnceLock::new();
+    static RE_ROOT_SRC: OnceLock<Regex> = OnceLock::new();
     static RE_ADD_IMPORT: OnceLock<Regex> = OnceLock::new();
     static RE_INLINE_IMPORT: OnceLock<Regex> = OnceLock::new();
 
@@ -1042,7 +1045,9 @@ pub(crate) fn parse_build_zig_module_graph(build_zig: &str, zig_cwd: &Path) -> Z
         Regex::new(r#"(?s)b\.addModule\(\s*"([^"]+)"\s*,\s*\.\{[^}]*?\.root_source_file\s*=\s*b\.path\(\s*"([^"]+)"\s*\)"#)
             .unwrap()
     });
-    let re_root_src = Regex::new(r#"\.root_source_file\s*=\s*b\.path\(\s*"([^"]+)"\s*\)"#).unwrap();
+    let re_root_src = RE_ROOT_SRC.get_or_init(|| {
+        Regex::new(r#"\.root_source_file\s*=\s*b\.path\(\s*"([^"]+)"\s*\)"#).unwrap()
+    });
     let re_add_import = RE_ADD_IMPORT.get_or_init(|| {
         Regex::new(r#"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.addImport\(\s*"([^"]+)"\s*,\s*([A-Za-z_]\w*)\s*\)"#)
             .unwrap()

@@ -121,7 +121,18 @@ const FALLBACK: Rates = Rates::new(5.0, 25.0);
 /// the generic gpt tier). Returns `None` for unknown models so the caller can
 /// apply the non-zero [`FALLBACK`] and flag the estimate.
 fn lookup(model: &str) -> Option<Rates> {
-    let m = model.to_lowercase();
+    let mut stack_buf = [0u8; 128];
+    let heap_buf: String;
+    let m: &str = if model.len() <= stack_buf.len() && model.is_ascii() {
+        for (dst, &src) in stack_buf.iter_mut().zip(model.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        // SAFETY: `model.is_ascii()` guarantees every byte is valid ASCII/UTF-8.
+        std::str::from_utf8(&stack_buf[..model.len()]).expect("ascii lowercase")
+    } else {
+        heap_buf = model.to_lowercase();
+        &heap_buf
+    };
 
     // ── Anthropic ──────────────────────────────────────────────────────────
     // Fable / Mythos — flagship tier. Match before "opus"/"sonnet" so the
@@ -154,7 +165,7 @@ fn lookup(model: &str) -> Option<Rates> {
             return Some(Rates::with_cache_read(4.0, 20.0, 0.20));
         }
         // Opus 4 / 4.1 and Claude 3 Opus kept the old $15/$75 card.
-        if is_legacy_opus(&m) {
+        if is_legacy_opus(m) {
             return Some(Rates::new(15.0, 75.0));
         }
         return Some(Rates::new(5.0, 25.0));
@@ -393,5 +404,21 @@ mod tests {
         assert!(is_priced("gpt-4o-mini"));
         // -mini must beat the generic gpt tier.
         assert!(cost("gpt-4o-mini") < cost("gpt-4o"));
+    }
+
+    #[test]
+    fn perf_guard_lookup_stack_ascii_fast_path() {
+        assert!(lookup("CLAUDE-SONNET-5-20260101").is_some());
+        assert!(lookup("CLAUDE-OPUS-4-6").is_some());
+        assert!(lookup("unknown-model-xyz").is_none());
+        let start = std::time::Instant::now();
+        for _ in 0..20_000 {
+            assert!(lookup("Claude-Sonnet-4-5-20250929").is_some());
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "20,000 stack-buffered pricing lookups took {:?}",
+            start.elapsed()
+        );
     }
 }

@@ -1154,17 +1154,18 @@ async fn list_sections(
             visible.insert(section.id.clone());
         }
     }
-    loop {
-        let mut changed = false;
-        for section in &sections {
-            if visible.contains(&section.id) {
-                if let Some(parent) = &section.parent_id {
-                    changed |= visible.insert(parent.clone());
-                }
+    let parent_of: std::collections::HashMap<&Id, &Id> = sections
+        .iter()
+        .filter_map(|s| s.parent_id.as_ref().map(|p| (&s.id, p)))
+        .collect();
+    let seeds: Vec<Id> = visible.iter().cloned().collect();
+    for start in seeds {
+        let mut cur = &start;
+        while let Some(&parent) = parent_of.get(cur) {
+            if !visible.insert(parent.clone()) {
+                break;
             }
-        }
-        if !changed {
-            break;
+            cur = parent;
         }
     }
     Ok(Json(

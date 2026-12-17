@@ -5,6 +5,14 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.8.3
+
+#### 0.8.3-rc.1
+
+- **End-to-end performance overhaul (5 full iterations across Rust and UI):** 313 verified optimization groups (171 Rust + 142 UI) eliminating SQLite N+1 query loops with chunked batching and partial indexes, replacing quadratic $O(N^2)$ scans with $O(N)$ maps/heaps, introducing zero-allocation ASCII case-insensitive and streaming UTF-8 helpers, hoisting `Intl` formatters and `RegExp` caches, migrating immutable UI arrays to `$state.raw`, and tightening startup readiness so the UI waits cleanly for the daemon without premature error banners.
+- **Broad reliability and correctness hardening (5 full iterations across Rust and UI):** 397 verified bug fixes (166 Rust + 231 UI) covering async race conditions and cross-workspace confirmation guards, stream reader cleanup, UTF-8 char-boundary slicing panics, poisoned mutex recovery, subprocess stdin/timeout/kill-on-drop hardening, saturating byte-budget arithmetic, non-finite float guards, and macOS `flock` ownership-lock release under concurrent child spawns.
+- **IDE Security analyzer expanded to 1,288 generic frameworks across 10 language ecosystems:** Every supported language now includes more than 110 active, locally verified framework definitions (`otto-verifier-9`) exposed via `GET /ide/projects/{id}/security` and the IDE Security panel, achieving 100% F1 on the 285-case 9-language adversarial benchmark in 66 ms locally.
+
 ### What's new in 0.8.2
 
 - **Git** can discard untracked folders from Changes and restore their files from Recovery. Ignored files and tracked edits stay in place. Undo no longer replays unrelated staged edits. Unchecking a file in Included stages the remaining selection correctly.

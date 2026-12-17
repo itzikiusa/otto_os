@@ -37,16 +37,46 @@ pub fn is_wide_counter(metric: &str) -> bool {
         || LATENCY_COUNTS.contains(&metric)
 }
 
+/// Write the series key into a reusable scratch buffer (avoids per-sample
+/// heap allocations on steady-state counter scrapes).
+fn series_key_into(
+    buf: &mut String,
+    ns: &str,
+    pod: &str,
+    metric: &str,
+    labels: &BTreeMap<String, String>,
+) {
+    buf.clear();
+    let needed = ns.len()
+        + 1
+        + pod.len()
+        + 1
+        + metric.len()
+        + labels
+            .iter()
+            .map(|(a, b)| a.len() + b.len() + 2)
+            .sum::<usize>();
+    if buf.capacity() < needed {
+        buf.reserve(needed - buf.len());
+    }
+    buf.push_str(ns);
+    buf.push('/');
+    buf.push_str(pod);
+    buf.push('\u{1f}');
+    buf.push_str(metric);
+    for (a, b) in labels {
+        buf.push('\u{1f}');
+        buf.push_str(a);
+        buf.push('=');
+        buf.push_str(b);
+    }
+}
+
 /// Identity of one counter series — the same `(pod, metric, label set)` the
 /// raw table's series are (labels as written, extra pod labels included).
 pub fn series_key(ns: &str, pod: &str, metric: &str, labels: &BTreeMap<String, String>) -> String {
-    let mut k = format!("{ns}/{pod}\u{1f}{metric}");
-    for (a, b) in labels {
-        k.push('\u{1f}');
-        k.push_str(a);
-        k.push('=');
-        k.push_str(b);
-    }
+    let mut k = String::new();
+    series_key_into(&mut k, ns, pod, metric, labels);
     k
 }
 
@@ -61,13 +91,38 @@ pub struct Counters {
 impl Counters {
     /// Reset-aware increment: first sighting 0, a drop = reset → the new value.
     pub fn increment(&mut self, key: String, v: f64) -> f64 {
-        let inc = match self.last.get(&key) {
-            None => 0.0,
-            Some(&p) if v >= p => v - p,
-            Some(_) => v,
-        };
-        self.last.insert(key, v);
-        inc
+        match self.last.entry(key) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(v);
+                0.0
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let p = *e.get();
+                *e.get_mut() = v;
+                if v >= p {
+                    v - p
+                } else {
+                    v
+                }
+            }
+        }
+    }
+
+    /// Borrowed-key variant of [`Self::increment`]: 0 heap allocations on
+    /// steady-state scrapes once a series has been seen.
+    fn increment_ref(&mut self, key: &str, v: f64) -> f64 {
+        if let Some(prev) = self.last.get_mut(key) {
+            let p = *prev;
+            *prev = v;
+            if v >= p {
+                v - p
+            } else {
+                v
+            }
+        } else {
+            self.last.insert(key.to_owned(), v);
+            0.0
+        }
     }
 
     /// Seed a series' previous value (never overrides a live one).
@@ -189,6 +244,7 @@ pub struct PodRow {
 pub fn pod_row(c: &mut Counters, pod: &PodSnap, samples: &[Sample]) -> PodRow {
     let mut row = PodRow::default();
     let mut best: Option<(usize, f64)> = None;
+    let mut key_buf = String::with_capacity(128);
     for s in samples {
         if let Some(rank) = MEMORY_GAUGES.iter().position(|g| *g == s.metric) {
             best = match best {
@@ -202,10 +258,14 @@ pub fn pod_row(c: &mut Counters, pod: &PodSnap, samples: &[Sample]) -> PodRow {
             continue;
         }
         row.has_counters = true;
-        let inc = c.increment(
-            series_key(&pod.namespace, &pod.name, &s.metric, &s.labels),
-            s.value,
+        series_key_into(
+            &mut key_buf,
+            &pod.namespace,
+            &pod.name,
+            &s.metric,
+            &s.labels,
         );
+        let inc = c.increment_ref(&key_buf, s.value);
         let m = s.metric.as_str();
         if REQUEST_COUNTERS.contains(&m) {
             row.req += inc;
@@ -433,5 +493,47 @@ mod tests {
             &[s("http_requests_total", &[("code", "200")], 45.0)],
         );
         assert_eq!(r.req, 5.0, "seeded series continues across a restart");
+    }
+
+    #[test]
+    fn perf_guard_wide_pod_row_steady_state_and_glob() {
+        let mut c = Counters::default();
+        let p = pod();
+        let samples: Vec<Sample> = (0..500)
+            .map(|i| {
+                s(
+                    "http_requests_total",
+                    &[("route", &format!("/v1/item/{i}")), ("code", "200")],
+                    10.0,
+                )
+            })
+            .collect();
+        // Prime steady-state counter map once, then verify 20 scrape cycles stay fast.
+        let _ = pod_row(&mut c, &p, &samples);
+        let next: Vec<Sample> = samples
+            .iter()
+            .map(|x| Sample {
+                value: x.value + 1.0,
+                ..x.clone()
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            let r = pod_row(&mut c, &p, &next);
+            assert!(r.has_counters);
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(250),
+            "20 steady-state wide pod_row cycles (10k samples) took {:?}",
+            start.elapsed()
+        );
+        assert!(super::super::probes::glob_match(
+            "http_*_total",
+            "http_requests_total"
+        ));
+        assert!(!super::super::probes::glob_match(
+            "http_*_total",
+            "grpc_requests_count"
+        ));
     }
 }

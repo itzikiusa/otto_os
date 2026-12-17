@@ -15,6 +15,7 @@
   }
   const { epicId, onaddchild }: Props = $props();
 
+  const FOLDER_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' });
   const children = $derived<ProductStory[]>(product.childrenOf(epicId));
   /** Folder → children (unfiled `''` first, then A→Z). */
   const folders = $derived.by(() => {
@@ -25,7 +26,7 @@
       map.set(c.folder ?? '', list);
     }
     return [...map.entries()]
-      .sort(([a], [b]) => (a === '' ? -1 : b === '' ? 1 : a.localeCompare(b, undefined, { sensitivity: 'base' })))
+      .sort(([a], [b]) => (a === '' ? -1 : b === '' ? 1 : FOLDER_COLLATOR.compare(a, b)))
       .map(([name, list]) => ({ name, list }));
   });
   const rollup = $derived.by(() => {

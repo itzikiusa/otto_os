@@ -45,7 +45,7 @@ interface Timer {
 }
 
 class ToastStore {
-  toasts: Toast[] = $state([]);
+  toasts: Toast[] = $state.raw([]);
   /** px the toast stack rises to clear the in-app floating command bar. */
   lift = $state(0);
   /** px the toast stack rises on desktop/tablet to clear a bottom composer (e.g. Threads). */

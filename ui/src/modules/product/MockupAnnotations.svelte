@@ -27,7 +27,7 @@
   const { attachmentId, box }: Props = $props();
 
   // ── State ─────────────────────────────────────────────────────────────────
-  let notes = $state<MockupAnnotation[]>([]);
+  let notes = $state.raw<MockupAnnotation[]>([]);
   let loading = $state(false);
   /** Why the last annotations load failed — shown inline with Retry, never as
    *  "No annotations yet" (which invited re-adding pins that already exist). */

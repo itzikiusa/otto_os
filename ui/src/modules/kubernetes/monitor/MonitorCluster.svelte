@@ -1,4 +1,5 @@
 <script lang="ts">
+  const MON_COLLATOR = new Intl.Collator();
   import { rel } from '../../../lib/stores/now.svelte';
   import { rowMenu as rowMenuKeys } from '../../../lib/rowMenu';
   import { loadErrorText } from '../../../lib/loadError';
@@ -70,9 +71,9 @@
 
   // --- workloads ---------------------------------------------------------------
   let rows = $state.raw<K8sMonitorWorkloadRow[]>([]); // replaced per poll, never mutated
-  let status = $state<K8sMonitorStatus | null>(null);
+  let status = $state.raw<K8sMonitorStatus | null>(null);
   let enabled = $state(true);
-  let allNamespaces = $state<string[]>([]);
+  let allNamespaces = $state.raw<string[]>([]);
   let loading = $state(true);
   let error = $state('');
   // Remembered view (K-1): seeded from the store, written back as it moves.
@@ -156,12 +157,16 @@
   function scrollHost(): HTMLElement | null {
     return monEl?.closest<HTMLElement>('.page-body') ?? null;
   }
+  let scrollRaf = 0;
   function restoreScroll(): void {
     if (scrollRestored) return;
     scrollRestored = true;
     const top = untrack(() => k8s.monitorUi(cluster.id).scrollTop);
     const host = scrollHost();
-    if (host && top > 0) requestAnimationFrame(() => (host.scrollTop = top));
+    if (host && top > 0) {
+      if (scrollRaf) cancelAnimationFrame(scrollRaf);
+      scrollRaf = requestAnimationFrame(() => { scrollRaf = 0; host.scrollTop = top; });
+    }
   }
   $effect(() => {
     const host = scrollHost();
@@ -191,28 +196,22 @@
 
   async function loadWorkloads(quiet = false): Promise<void> {
     abort?.abort();
-    abort = new AbortController();
+    const ac = (abort = new AbortController());
     if (!quiet) loading = true;
     try {
-      const r = await k8sApi.monitorWorkloads(cluster.id, window, ns, abort.signal);
-      rows = r.workloads;
-      status = r.status;
-      enabled = r.enabled;
-      allNamespaces = r.namespaces ?? [];
-      error = '';
+      const r = await k8sApi.monitorWorkloads(cluster.id, window, ns, ac.signal);
+      if (abort !== ac || ac.signal.aborted) return;
+      rows = r.workloads; status = r.status; enabled = r.enabled; allNamespaces = r.namespaces ?? []; error = '';
       if (trendsPending) {
         trendsPending = false;
         const row = expanded ? r.workloads.find((w) => `${w.namespace}/${w.workload}` === expanded) : undefined;
-        if (row) void loadTrends(row);
-        else expanded = null;
+        if (row) void loadTrends(row); else expanded = null;
       }
       restoreScroll();
     } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return;
+      if (abort !== ac || ac.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
       error = loadErrorText(e);
-    } finally {
-      loading = false;
-    }
+    } finally { if (abort === ac) loading = false; }
   }
 
   $effect(() => {
@@ -274,7 +273,7 @@
     return [...list].sort((a, b) => {
       const av = key === 'restarts_total' ? restartsTotal(a) : (a[key] as number | string);
       const bv = key === 'restarts_total' ? restartsTotal(b) : (b[key] as number | string);
-      if (typeof av === 'string' && typeof bv === 'string') return dir * av.localeCompare(bv);
+      if (typeof av === 'string' && typeof bv === 'string') return dir * MON_COLLATOR.compare(av, bv);
       return dir * ((av as number) - (bv as number));
     });
   });
@@ -355,11 +354,11 @@
   });
 
   onDestroy(() => {
-    abort?.abort();
-    eventsAbort?.abort();
-    seriesAbort?.abort();
-    eventsRequest++;
-    seriesRequest++;
+    if (scrollRaf) cancelAnimationFrame(scrollRaf);
+    abort?.abort(); abort = null;
+    eventsAbort?.abort(); eventsAbort = null;
+    seriesAbort?.abort(); seriesAbort = null;
+    eventsRequest++; seriesRequest++;
   });
 
   // --- workloads table windowing (perf K8s R5) ------------------------------------

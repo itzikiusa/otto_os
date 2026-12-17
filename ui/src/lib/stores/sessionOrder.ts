@@ -5,6 +5,7 @@ import type { Id } from '../api/types';
 
 export type OrderMode = 'recent' | 'manual' | 'tokens';
 export const LS_SESSION_ORDER = 'otto_session_order_'; // + ws key → { mode, order: Id[] }
+export const SESSION_COLLATOR = new Intl.Collator();
 
 /** Manual order: ids NOT in `order` (new sessions) go on TOP, newest `last_active_at` first (string compare — ISO);
  *  then the known ids in `order`'s sequence. Ids in `order` with no session are ignored. */
@@ -13,7 +14,7 @@ export function applyOrder<T extends { id: Id; last_active_at: string }>(session
   const known = new Set(order.filter((id) => byId.has(id)));
   const fresh = sessions
     .filter((s) => !known.has(s.id))
-    .sort((a, b) => b.last_active_at.localeCompare(a.last_active_at));
+    .sort((a, b) => SESSION_COLLATOR.compare(b.last_active_at, a.last_active_at));
   const seen = new Set<Id>();
   const rest: T[] = [];
   for (const id of order) {

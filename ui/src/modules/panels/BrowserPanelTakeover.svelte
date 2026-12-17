@@ -251,9 +251,11 @@
             .map((g) => `Page: ${g.url}\n${g.items.map((a, i) => `${i + 1}. ${a.desc} — ${a.comment}`).join('\n')}`)
             .join('\n\n')}\n\nPlease inspect each and propose fixes.`;
     const sent = new Set(batch);
+    const targetSession = ws.activeSessionId;
+    if (!targetSession) return;
     sending = true;
     try {
-      await api.post(`/sessions/${ws.activeSessionId}/input`, { text, submit: true });
+      await api.post(`/sessions/${encodeURIComponent(targetSession)}/input`, { text, submit: true });
       const remaining = annotations.filter((a) => !sent.has(a));
       if (typeof onannotations === 'function') onannotations(remaining);
       else annotations = remaining;

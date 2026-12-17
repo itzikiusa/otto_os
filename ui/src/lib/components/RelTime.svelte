@@ -4,6 +4,15 @@
   // shared clock (stores/now.svelte.ts). Never render a raw ISO string.
   import { rel } from '../stores/now.svelte';
 
+  const REL_FULL_FMT = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+
   interface Props {
     iso: string | number | null | undefined;
     /** Shown when `iso` is missing/unparseable. */
@@ -14,10 +23,13 @@
 
   const ms = $derived(iso == null || iso === '' ? NaN : typeof iso === 'number' ? iso : Date.parse(iso));
   const valid = $derived(Number.isFinite(ms) && ms > 0);
+  const dt = $derived(valid ? new Date(ms) : null);
+  const isoAttr = $derived(dt && !Number.isNaN(dt.getTime()) ? dt.toISOString() : '');
+  const fullTitle = $derived(dt && !Number.isNaN(dt.getTime()) ? REL_FULL_FMT.format(dt) : '');
 </script>
 
-{#if valid}
-  <time class={klass} datetime={new Date(ms).toISOString()} title={new Date(ms).toLocaleString()}>{rel(ms)}</time>
+{#if valid && isoAttr}
+  <time class={klass} datetime={isoAttr} title={fullTitle}>{rel(ms)}</time>
 {:else}
   <span class={klass}>{fallback}</span>
 {/if}

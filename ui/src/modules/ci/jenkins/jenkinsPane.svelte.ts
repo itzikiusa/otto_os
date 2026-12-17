@@ -21,7 +21,7 @@ import {
 
 export class JenkinsPane {
   filter = $state('');
-  collapsed = $state<JobGroup[]>([]);
+  collapsed = $state.raw<JobGroup[]>([]);
   listScroll = $state(0);
   recents = $state.raw<RecentJob[]>([]);
   pins = $state.raw<JenkinsPin[]>(pinMemory.pins ?? []);

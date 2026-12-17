@@ -8,7 +8,7 @@ import type { GoalLoop, GoalLoopDetail, GoalLoopIteration } from '../api/types';
 import { latestOnly } from '../latest';
 
 class LoopsStore {
-  list: GoalLoop[] = $state([]);
+  list: GoalLoop[] = $state.raw([]);
   /** Raw: replaced wholesale per fetch. The detail is the SUMMARY shape — older iterations' `plan`/`context_*` are blank and
    *  read on expand via {@link loadIteration} (backlog B6 / SE-08). */
   detail: GoalLoopDetail | null = $state.raw(null);
@@ -41,7 +41,7 @@ class LoopsStore {
     this.listWs = workspaceId;
     this.loadingList = true;
     try {
-      const list = await api.get<GoalLoop[]>(`/workspaces/${workspaceId}/goal-loops`);
+      const list = await api.get<GoalLoop[]>(`/workspaces/${encodeURIComponent(workspaceId)}/goal-loops`);
       // A slower load for a workspace we've since left must not land here.
       if (this.listWs !== workspaceId || generation !== this.listGeneration) return;
       this.list = list.filter(l => !this.deletedDuringRead.has(l.id));
@@ -100,7 +100,7 @@ class LoopsStore {
     const hit = this.fullIterations[key];
     if (hit) return hit;
     const generation = this.detailGeneration;
-    const full = await api.get<GoalLoopIteration>(`/goal-loops/${loopId}/iterations/${it.idx}`, signal);
+    const full = await api.get<GoalLoopIteration>(`/goal-loops/${encodeURIComponent(loopId)}/iterations/${it.idx}`, signal);
     if (generation === this.detailGeneration) this.fullIterations = { ...this.fullIterations, [key]: full };
     return full;
   }
@@ -116,7 +116,7 @@ class LoopsStore {
   }
 
   async remove(id: string): Promise<void> {
-    await api.del(`/goal-loops/${id}`);
+    await api.del(`/goal-loops/${encodeURIComponent(id)}`);
     if (this.loadingList) this.deletedDuringRead.add(id);
     this.list = this.list.filter((l) => l.id !== id);
     if (this.detailId === id) this.closeDetail();

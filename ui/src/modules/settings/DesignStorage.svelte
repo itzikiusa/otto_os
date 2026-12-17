@@ -1,3 +1,9 @@
+<script module lang="ts">
+  const DS_INT_FMT = new Intl.NumberFormat();
+  const DS_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  const fmtDsTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : DS_FULL_FMT.format(d); };
+</script>
+
 <script lang="ts">
   import { plural } from '../../lib/plural';
   // Settings → Backup & restore → "Design Hall storage" (root only).
@@ -8,7 +14,7 @@
   // OPT-IN: off by default, and this card shows what it would reclaim right
   // now so the person decides with the number in front of them
   // (GET /design/admin/storage, PUT /design/admin/auto-tidy).
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { api } from '../../lib/api/client';
   import type { DesignStorageReport, DesignAutoTidyReq } from '../../lib/api/types';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -24,15 +30,23 @@
   let loadError = $state('');
   let saving = $state(false);
 
+  let loadSeq = 0;
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; ++loadSeq; });
+
   async function load() {
+    const seq = ++loadSeq;
     loading = true;
     loadError = '';
     try {
-      report = await api.get<DesignStorageReport>('/design/admin/storage');
+      const next = await api.get<DesignStorageReport>('/design/admin/storage');
+      if (destroyed || seq !== loadSeq) return;
+      report = next;
     } catch (e) {
+      if (destroyed || seq !== loadSeq) return;
       loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!destroyed && seq === loadSeq) loading = false;
     }
   }
   onMount(load);
@@ -42,7 +56,7 @@
   const forcedOn = $derived(report?.auto_tidy_forced === true);
 
   async function toggle(on: boolean): Promise<void> {
-    if (!report) return;
+    if (!report || saving) return;
     if (on) {
       const r = report.reclaimable;
       const ok = await confirmer.ask(
@@ -52,16 +66,20 @@
           `and free about ${formatBytes(r.bytes)}. Deleted autosaves can’t be restored.`,
         { title: 'Turn on auto-tidy', confirmLabel: 'Turn on', danger: true },
       );
-      if (!ok) return;
+      if (!ok || destroyed || saving) return;
     }
     saving = true;
     try {
-      report = await api.put<DesignStorageReport>('/design/admin/auto-tidy', { enabled: on } satisfies DesignAutoTidyReq);
+      const next = await api.put<DesignStorageReport>('/design/admin/auto-tidy', { enabled: on } satisfies DesignAutoTidyReq);
+      if (destroyed) return;
+      ++loadSeq;
+      loading = false;
+      report = next;
       toasts.success(on ? 'Design auto-tidy is on' : 'Design auto-tidy is off');
     } catch (e) {
-      toastError('Couldn’t change auto-tidy', e);
+      if (!destroyed) toastError('Couldn’t change auto-tidy', e);
     } finally {
-      saving = false;
+      if (!destroyed) saving = false;
     }
   }
 </script>
@@ -75,12 +93,12 @@
   {:else}
     <dl class="facts">
       <div><dt>On disk</dt><dd data-testid="design-storage-bytes">{formatBytes(report.blob_bytes)}</dd></div>
-      <div><dt>Versions</dt><dd>{report.version_count.toLocaleString()}</dd></div>
+      <div><dt>Versions</dt><dd>{DS_INT_FMT.format(report.version_count)}</dd></div>
       <div>
         <dt>Auto-tidy would free</dt>
         <dd data-testid="design-storage-reclaim">
           {formatBytes(report.reclaimable.bytes)}
-          <span class="dim">({report.reclaimable.versions.toLocaleString()} {report.reclaimable.versions === 1 ? 'old autosave' : 'old autosaves'})</span>
+          <span class="dim">({DS_INT_FMT.format(report.reclaimable.versions)} {report.reclaimable.versions === 1 ? 'old autosave' : 'old autosaves'})</span>
         </dd>
       </div>
     </dl>
@@ -103,7 +121,7 @@
     />
     {#if report.last_prune}
       <p class="dim">
-        Last tidy {new Date(report.last_prune.at).toLocaleString()}: removed {plural(report.last_prune.versions_removed, 'version')}.
+        Last tidy {fmtDsTime(report.last_prune.at)}: removed {plural(report.last_prune.versions_removed, 'version')}.
       </p>
     {/if}
   {/if}

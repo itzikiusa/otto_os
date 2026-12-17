@@ -37,19 +37,24 @@ export interface PluginRecord {
 
 class PluginsStore {
   /** Enabled plugins for the current user's sidebar (UI filters by canPlugin). */
-  list = $state<PluginNav[]>([]);
+  list = $state.raw<PluginNav[]>([]);
+  private bySlug = new Map<string, PluginNav>();
 
   /** Refresh the enabled-plugin list (non-fatal on error). */
   async load(): Promise<void> {
     try {
       const raw = await api.get<(Omit<PluginNav, 'icon'> & { icon: string })[]>('/plugins');
-      this.list = raw.map((p) => ({ ...p, icon: asIcon(p.icon, 'box') }));
+      const next = raw.map((p) => ({ ...p, icon: asIcon(p.icon, 'box') }));
+      this.bySlug = new Map(next.map((p) => [p.slug, p]));
+      this.list = next;
     } catch {
       // non-fatal: keep the previous list (or empty)
     }
   }
 
   get(slug: string): PluginNav | undefined {
+    const hit = this.bySlug.get(slug);
+    if (hit) return hit;
     return this.list.find((p) => p.slug === slug);
   }
 }

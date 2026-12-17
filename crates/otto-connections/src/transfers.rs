@@ -37,7 +37,7 @@ impl Transfers {
         connection: Id,
         snapshot: SftpTransfer,
     ) -> Result<watch::Receiver<bool>, Error> {
-        let mut jobs = self.0.lock().unwrap();
+        let mut jobs = self.0.lock().unwrap_or_else(|e| e.into_inner());
         jobs.retain(|_, j| {
             j.snapshot.status == "running"
                 || j.snapshot.status == "finalizing"
@@ -69,7 +69,12 @@ impl Transfers {
         Ok(rx)
     }
     fn update(&self, snapshot: &SftpTransfer) {
-        if let Some(job) = self.0.lock().unwrap().get_mut(&snapshot.id) {
+        if let Some(job) = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&snapshot.id)
+        {
             job.snapshot = snapshot.clone();
             job.touched = Instant::now();
         }
@@ -77,14 +82,14 @@ impl Transfers {
     fn list(&self, user: &str, conn: &str) -> Vec<SftpTransfer> {
         self.0
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|j| j.user == user && j.connection == conn)
             .map(|j| j.snapshot.clone())
             .collect()
     }
     fn cancel(&self, user: &str, conn: &str, id: &str) -> Result<(), Error> {
-        let jobs = self.0.lock().unwrap();
+        let jobs = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let job = jobs
             .get(id)
             .filter(|j| j.user == user && j.connection == conn)
@@ -242,7 +247,7 @@ async fn start_with_overwrite(
         }
         Some(metadata.len())
     } else {
-        if tokio::fs::try_exists(&local).await.unwrap_or(false) {
+        if tokio::fs::symlink_metadata(&local).await.is_ok() {
             return Err(Error::Conflict(
                 "download destination already exists; choose a new filename".into(),
             )
@@ -1107,5 +1112,30 @@ for line in sys.stdin:
             .is_err(),
             "legacy mode must still reject a disabled initiating actor"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_rejects_dangling_symlink_destination_upfront() {
+        let fixture = Fixture::new().await;
+        std::fs::write(fixture.root.join("src.txt"), b"hello").unwrap();
+        let dangling = fixture.root.join("dangling-dest");
+        std::os::unix::fs::symlink(fixture.root.join("does-not-exist"), &dangling).unwrap();
+        let res = start(
+            State(Arc::new(fixture.ctx.clone()) as Arc<dyn ConnectionsCtx>),
+            Extension(AuthUser(fixture.user.clone())),
+            Path(fixture.connection.id.clone()),
+            Json(SftpTransferReq {
+                direction: "download".into(),
+                local_path: dangling.to_string_lossy().into_owned(),
+                remote_path: fixture.root.join("src.txt").to_string_lossy().into_owned(),
+                timeout_secs: Some(30),
+            }),
+        )
+        .await;
+        let Err(ApiErr(Error::Conflict(msg))) = res else {
+            panic!("expected Conflict for dangling symlink destination");
+        };
+        assert!(msg.contains("already exists"), "{msg}");
     }
 }

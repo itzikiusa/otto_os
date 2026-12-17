@@ -37,19 +37,20 @@ export interface ArenaRow {
   owner: ProductStory | null;
 }
 
+const GROUP_RANK = new Map<string, number>(GROUP_ORDER.map((g, i) => [g, i]));
+const ARENA_COLLATOR = new Intl.Collator();
+const ARENA_NUM_FMT = new Intl.NumberFormat();
+
 export function groupArenaRows(visibleRows: ArenaRow[]): { name: string; rows: ArenaRow[] }[] {
   const byName = new Map<string, ArenaRow[]>();
   for (const r of visibleRows) {
     const g = groupOf(r.att);
-    const list = byName.get(g) ?? [];
+    let list = byName.get(g);
+    if (!list) { list = []; byName.set(g, list); }
     list.push(r);
-    byName.set(g, list);
   }
-  const names = [...byName.keys()].sort((a, b) => {
-    const ia = GROUP_ORDER.indexOf(a);
-    const ib = GROUP_ORDER.indexOf(b);
-    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
-  });
+  const names = [...byName.keys()].sort((a, b) =>
+    (GROUP_RANK.get(a) ?? 99) - (GROUP_RANK.get(b) ?? 99) || ARENA_COLLATOR.compare(a, b));
   return names.map((name) => ({ name, rows: byName.get(name)! }));
 }
 
@@ -117,7 +118,7 @@ export function formatArenaCountLabel(
       return 'board';
     }
   }
-  if (isText) return `${source.length.toLocaleString()} chars`;
+  if (isText) return `${ARENA_NUM_FMT.format(source.length)} chars`;
   return `${(att.size_bytes / 1024).toFixed(1)} KB`;
 }
 
@@ -145,6 +146,18 @@ export function buildArenaAiMenuItems(createWithAi: (f: DesignFormat) => void): 
   }));
 }
 
+export interface ArenaSceneViewHandle {
+  snapshotPng?: () => Promise<Blob | null>;
+}
+
+function getSnapshotFn(view: unknown): (() => Promise<Blob | null>) | null {
+  if (view && typeof view === 'object' && 'snapshotPng' in view) {
+    const fn = (view as ArenaSceneViewHandle).snapshotPng;
+    if (typeof fn === 'function') return fn.bind(view);
+  }
+  return null;
+}
+
 export function buildArenaExportMenuItems(opts: {
   att: ProductAttachment;
   kind: ArtifactKind;
@@ -152,8 +165,7 @@ export function buildArenaExportMenuItems(opts: {
   source: string;
   scheme: 'light' | 'dark';
   sceneDoc: Scene3dDoc | null;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  sceneView: any;
+  sceneView: unknown;
   viewportEl: HTMLDivElement | null;
   resolveAttachment: (aid: string) => Promise<string>;
   downloadBlenderScript: () => Promise<void>;
@@ -172,8 +184,9 @@ export function buildArenaExportMenuItems(opts: {
       label: 'PNG (viewport snapshot)',
       icon: 'image',
       action: () => {
-        if (sceneView?.snapshotPng) {
-          void (sceneView.snapshotPng() as Promise<Blob | null>)
+        const snapshot = getSnapshotFn(sceneView);
+        if (snapshot) {
+          void snapshot()
             .then((b) => {
               if (b) downloadBlob(b, withExt(a, 'png'));
               else if (!viewportEl || !canvasToPng(viewportEl, withExt(a, 'png'))) toasts.warn('No viewport to snapshot yet');

@@ -2,7 +2,7 @@
 // Playwright) as one table, failures first and open, the passing rows folded;
 // frontend builds as their chunk table and diagnostics with file:line.
 import type { BodyRow, Cell } from '../logRows';
-import { arr, count, num, outputFold, secs, str, type PartRenderer } from './common.ts';
+import { arr, BLOCK_INT_FMT, count, num, outputFold, secs, str, type PartRenderer } from './common.ts';
 
 interface TestRow {
   name: string;
@@ -43,7 +43,7 @@ export const tests: PartRenderer = (p, i) => {
     out.push({ r: 'cells', line: p.lines[0], cols, head: true, cells: [{ text: 'Test' }, { text: 'Result' }, { text: 'Time' }, ...(withCov ? [{ text: 'Coverage' }] : [])] });
     out.push(...failed.map(row));
     if (rest.length) {
-      const label = [passed ? `${passed.toLocaleString()} passed` : '', skipped ? `${skipped.toLocaleString()} skipped` : ''].filter(Boolean).join(' · ') || count(rest.length, 'row');
+      const label = [passed ? `${BLOCK_INT_FMT.format(passed)} passed` : '', skipped ? `${BLOCK_INT_FMT.format(skipped)} skipped` : ''].filter(Boolean).join(' · ') || count(rest.length, 'row');
       // With no failure the table is the point: open.
       out.push({ r: 'fold', line: p.lines[0], id: `p${i}.ok`, label, open: failed.length === 0 && rest.length <= 50, rows: rest.map(row) });
     }

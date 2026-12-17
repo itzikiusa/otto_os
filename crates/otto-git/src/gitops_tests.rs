@@ -553,3 +553,21 @@ async fn submodule_update_rejects_empty_and_control_char_paths() {
         );
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worktree_create_rejects_dangling_symlink_at_destination() {
+    let (_tmp, repo) = fixture();
+    let dest = sibling_worktree_path(&repo, "feat/dangling");
+    std::os::unix::fs::symlink(repo.parent().unwrap().join("nonexistent-target"), &dest).unwrap();
+    let git = LocalGit::new(&repo);
+    let err = git
+        .worktree_create("feat/dangling", None)
+        .await
+        .expect_err("dangling symlink must conflict");
+    assert!(matches!(err, Error::Conflict(_)), "got {err:?}");
+    assert!(
+        std::fs::symlink_metadata(&dest).is_ok(),
+        "pre-existing dangling symlink must remain untouched"
+    );
+}

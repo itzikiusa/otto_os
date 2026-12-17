@@ -141,20 +141,46 @@
   }
 
   // ── Views ────────────────────────────────────────────────────────────────
+  let viewConfirming = false;
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
+
   async function addView(): Promise<void> {
-    const name = await confirmer.promptText('Space name', { title: `New space ${spaceNumber(home.views.length)}`, confirmLabel: 'Create', initial: spaces.label(home.views.length) });
-    if (name) home.addView(name);
+    if ((typeof viewConfirming === 'boolean' && viewConfirming) || (typeof destroyed === 'boolean' && destroyed) || home.views.length >= MAX_VIEWS) return;
+    if (typeof viewConfirming === 'boolean') viewConfirming = true;
+    let name: string | null = null;
+    try {
+      name = await confirmer.promptText('Space name', { title: `New space ${spaceNumber(home.views.length)}`, confirmLabel: 'Create', initial: spaces.label(home.views.length) });
+    } finally {
+      if (typeof viewConfirming === 'boolean') viewConfirming = false;
+    }
+    if (name && !(typeof destroyed === 'boolean' && destroyed) && home.views.length < MAX_VIEWS) home.addView(name);
   }
   async function renameView(): Promise<void> {
     const v = home.active;
-    if (!v) return;
-    const name = await confirmer.promptText('Space name', { title: 'Rename space', confirmLabel: 'Rename', initial: v.name });
-    if (name && name !== v.name) home.renameView(v.id, name);
+    if (!v || (typeof viewConfirming === 'boolean' && viewConfirming) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (typeof viewConfirming === 'boolean') viewConfirming = true;
+    let name: string | null = null;
+    try {
+      name = await confirmer.promptText('Space name', { title: 'Rename space', confirmLabel: 'Rename', initial: v.name });
+    } finally {
+      if (typeof viewConfirming === 'boolean') viewConfirming = false;
+    }
+    if (name && name !== v.name && !(typeof destroyed === 'boolean' && destroyed) && home.views.some((x) => x.id === v.id)) home.renameView(v.id, name);
   }
   async function removeView(): Promise<void> {
     const v = home.active;
-    if (!v) return;
-    if (await confirmer.ask(`Delete space “${v.name}” and its ${plural(v.boxes.length, 'widget')}?`, { title: 'Delete space', confirmLabel: 'Delete', danger: true })) {
+    if (!v || home.views.length <= 1 || (typeof viewConfirming === 'boolean' && viewConfirming) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (typeof viewConfirming === 'boolean') viewConfirming = true;
+    let ok = false;
+    try {
+      ok = await confirmer.ask(`Delete space “${v.name}” and its ${plural(v.boxes.length, 'widget')}?`, { title: 'Delete space', confirmLabel: 'Delete', danger: true });
+    } finally {
+      if (typeof viewConfirming === 'boolean') viewConfirming = false;
+    }
+    if (ok && !(typeof destroyed === 'boolean' && destroyed) && home.views.length > 1 && home.views.some((x) => x.id === v.id)) {
       home.removeView(v.id);
     }
   }

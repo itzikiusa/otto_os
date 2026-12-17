@@ -39,7 +39,7 @@ export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffA
   async function load(rid: string, num: number): Promise<void> {
     const mySeq = ++seq;
     try {
-      const r = await api.get<Review>(`/repos/${rid}/prs/${num}/review`);
+      const r = await api.get<Review>(`/repos/${encodeURIComponent(rid)}/prs/${num}/review`);
       if (mySeq !== seq) return;
       reviewId = r.id;
       comments = r.comments ?? [];
@@ -77,9 +77,12 @@ export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffA
   });
 
   async function onEditComment(c: ReviewComment, body: string): Promise<boolean> {
+    const rid = host.repoId(), num = host.prNumber();
     try {
-      const updated = await api.patch<ReviewComment>(`/pr-review-comments/${c.id}`, { body });
-      comments = comments.map((x) => (x.id === updated.id ? updated : x));
+      const updated = await api.patch<ReviewComment>(`/pr-review-comments/${encodeURIComponent(c.id)}`, { body });
+      if (host.repoId() === rid && host.prNumber() === num) {
+        comments = comments.map((x) => (x.id === updated.id ? updated : x));
+      }
       toasts.success('Draft comment updated');
       return true;
     } catch (e) {
@@ -89,19 +92,22 @@ export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffA
   }
 
   async function onPostComment(c: ReviewComment): Promise<boolean> {
+    const rid = host.repoId(), num = host.prNumber();
     const loc = c.path !== null ? `${c.path}${c.line !== null ? `:${c.line}` : ''} — ` : '';
     const where = host.where();
     const ok = await confirmOutward({
       verb: 'Post to PR',
-      title: `Post comment to PR #${host.prNumber()}?`,
+      title: `Post comment to PR #${num}?`,
       where,
       what: `${loc}${c.body}`,
       who: PR_WHO,
     });
-    if (!ok) return false;
+    if (!ok || host.repoId() !== rid || host.prNumber() !== num) return false;
     try {
-      const updated = await api.post<ReviewComment>(`/pr-review-comments/${c.id}/approve`);
-      comments = comments.map((x) => (x.id === updated.id ? updated : x));
+      const updated = await api.post<ReviewComment>(`/pr-review-comments/${encodeURIComponent(c.id)}/approve`);
+      if (host.repoId() === rid && host.prNumber() === num) {
+        comments = comments.map((x) => (x.id === updated.id ? updated : x));
+      }
       if (!updated.posted) {
         toasts.error(
           'Couldn’t post the comment',
@@ -110,7 +116,7 @@ export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffA
         return false;
       }
       toasts.success('Comment posted', where);
-      host.onPosted?.();
+      if (host.repoId() === rid && host.prNumber() === num) host.onPosted?.();
       return true;
     } catch (e) {
       toastError('Couldn’t post the comment', e);
@@ -120,15 +126,18 @@ export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffA
 
   async function onDismissItem(item: AiOverlayItem): Promise<boolean> {
     if (item.kind === 'comment') {
+      const rid = host.repoId(), num = host.prNumber(), curRev = reviewId;
       const req = await askDismissal(item.comment);
-      if (!req) return false;
+      if (!req || host.repoId() !== rid || host.prNumber() !== num) return false;
       try {
-        const updated = await api.post<ReviewComment>(`/pr-review-comments/${item.comment.id}/decline`, req);
-        comments = comments.map((x) => (x.id === updated.id ? updated : x));
-        if (reviewId) {
-          listFindings(reviewId)
-            .then((fs) => { findings = fs; })
-            .catch(() => {});
+        const updated = await api.post<ReviewComment>(`/pr-review-comments/${encodeURIComponent(item.comment.id)}/decline`, req);
+        if (host.repoId() === rid && host.prNumber() === num) {
+          comments = comments.map((x) => (x.id === updated.id ? updated : x));
+          if (curRev && reviewId === curRev) {
+            listFindings(curRev)
+              .then((fs) => { if (host.repoId() === rid && host.prNumber() === num && reviewId === curRev) findings = fs; })
+              .catch(() => {});
+          }
         }
         toasts.info(req.dismiss === 'waived' ? 'Declined — won’t fix' : 'Declined — not a problem');
         return true;

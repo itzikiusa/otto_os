@@ -30,7 +30,8 @@ function isolateSymbolFromGoGroupBlock(code: string, targetSymbol: string): { si
   const kwMatch = /^(var|const)\s*\(/m.exec(code);
   const kw = kwMatch ? kwMatch[1] : 'var';
   const lines = code.split(/\r?\n/);
-  const symRe = new RegExp(`^\\s*${targetSymbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+  const esc = targetSymbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const symRe = cachedHoverRe(`iso:${esc}`, `^\\s*${esc}\\b`);
   const idx = lines.findIndex((l) => !l.trim().startsWith('//') && symRe.test(l));
   if (idx < 0) return null;
   const docLines: string[] = [];
@@ -172,8 +173,15 @@ export interface MemberAccessContext {
   inferredTargetType: string | null;
 }
 
+const HOVER_RE_CACHE = new Map<string, RegExp>();
+function cachedHoverRe(key: string, pattern: string): RegExp {
+  let re = HOVER_RE_CACHE.get(key);
+  if (!re) { if (HOVER_RE_CACHE.size >= 256) HOVER_RE_CACHE.clear(); re = new RegExp(pattern); HOVER_RE_CACHE.set(key, re); }
+  return re;
+}
+
 function inferGoQualifierTargetType(
-  docText: string,
+  lines: readonly string[],
   qualifierChain: string | null,
   enclosingReceiverIdent: string | null,
   enclosingReceiverType: string | null,
@@ -181,25 +189,17 @@ function inferGoQualifierTargetType(
   identLine: number,
 ): string | null {
   if (!qualifierChain) return null;
-  if (enclosingReceiverIdent && qualifierChain === enclosingReceiverIdent) {
-    return enclosingReceiverType;
-  }
-  const lines = docText.split(/\r?\n/);
+  if (enclosingReceiverIdent && qualifierChain === enclosingReceiverIdent) return enclosingReceiverType;
   // Field access on enclosing receiver (`g.pool` inside `func (g *GoRoutineConcurrencyHelper) ...`)
-  if (
-    enclosingReceiverIdent &&
-    enclosingReceiverType &&
-    qualifierChain.startsWith(`${enclosingReceiverIdent}.`)
-  ) {
+  if (enclosingReceiverIdent && enclosingReceiverType && qualifierChain.startsWith(`${enclosingReceiverIdent}.`)) {
     const rest = qualifierChain.slice(enclosingReceiverIdent.length + 1);
     if (/^[A-Za-z_]\w*$/.test(rest)) {
-      const structRe = new RegExp(`^\\s*type\\s+${enclosingReceiverType}\\s+struct\\s*\\{`);
+      const structRe = cachedHoverRe(`gs:${enclosingReceiverType}`, `^\\s*type\\s+${enclosingReceiverType}\\s+struct\\s*\\{`);
       const sIdx = lines.findIndex((l) => structRe.test(l));
       if (sIdx >= 0) {
-        const fieldRe = new RegExp(`^\\s*${rest}\\s+(?:\\*|\\[\\])*([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\b`);
+        const fieldRe = cachedHoverRe(`gfl:${rest}`, `^\\s*${rest}\\s+(?:\\*|\\[\\])*([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\b`);
         for (let i = sIdx + 1; i < lines.length; i++) {
-          const t = lines[i].trim();
-          if (t.startsWith('}')) break;
+          if (lines[i].trim().startsWith('}')) break;
           const mField = fieldRe.exec(lines[i]);
           if (mField) return mField[1];
         }
@@ -211,14 +211,11 @@ function inferGoQualifierTargetType(
   if (/^[A-Za-z_]\w*$/.test(qualifierChain) && enclosingFuncDeclLine != null) {
     const startIdx = Math.max(0, enclosingFuncDeclLine - 1);
     const endIdx = Math.min(lines.length - 1, Math.max(startIdx, identLine - 1));
-    const headerLine = lines[startIdx] ?? '';
-    const paramRe = new RegExp(`\\b${qualifierChain}\\s+\\*?([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\b`);
-    const mParam = paramRe.exec(headerLine);
-    if (mParam && mParam[1] !== 'func' && mParam[1] !== 'interface' && mParam[1] !== 'struct') {
-      return mParam[1];
-    }
-    const varRe = new RegExp(`^\\s*var\\s+${qualifierChain}\\s+\\*?([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\b`);
-    const litRe = new RegExp(`\\b${qualifierChain}\\s*:=\\s*&?([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\s*\\{`);
+    const paramRe = cachedHoverRe(`gp:${qualifierChain}`, `\\b${qualifierChain}\\s+\\*?([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\b`);
+    const mParam = paramRe.exec(lines[startIdx] ?? '');
+    if (mParam && mParam[1] !== 'func' && mParam[1] !== 'interface' && mParam[1] !== 'struct') return mParam[1];
+    const varRe = cachedHoverRe(`gv:${qualifierChain}`, `^\\s*var\\s+${qualifierChain}\\s+\\*?([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\b`);
+    const litRe = cachedHoverRe(`gl:${qualifierChain}`, `\\b${qualifierChain}\\s*:=\\s*&?([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?)\\s*\\{`);
     for (let i = startIdx + 1; i <= endIdx; i++) {
       const mv = varRe.exec(lines[i]);
       if (mv) return mv[1];
@@ -233,6 +230,7 @@ export function inspectMemberAccessAtOffset(
   docText: string,
   identFrom: number,
   lang: SemanticLangKind,
+  preSplitLines?: readonly string[],
 ): MemberAccessContext {
   let p = identFrom - 1;
   while (p >= 0 && (docText[p] === ' ' || docText[p] === '\t')) p--;
@@ -282,14 +280,7 @@ export function inspectMemberAccessAtOffset(
   }
   const inferredTargetType =
     lang === 'go' && isDot
-      ? inferGoQualifierTargetType(
-          docText,
-          qualifierChain,
-          enclosingReceiverIdent,
-          enclosingReceiverType,
-          enclosingFuncDeclLine,
-          identLine,
-        )
+      ? inferGoQualifierTargetType(preSplitLines ?? docText.split(/\r?\n/), qualifierChain, enclosingReceiverIdent, enclosingReceiverType, enclosingFuncDeclLine, identLine)
       : null;
   return {
     isSelector: isDot,
@@ -353,23 +344,28 @@ export function extractCleanSymbolHoverFromSource(
   identFrom?: number,
 ): ParsedQuickDoc | null {
   if (!docText || !symbol) return null;
-  const access: MemberAccessContext = identFrom != null
-    ? inspectMemberAccessAtOffset(docText, identFrom, lang)
-    : {
-        isSelector: false,
-        qualifierChain: null,
-        enclosingReceiverIdent: null,
-        enclosingReceiverType: null,
-        enclosingFuncDeclLine: null,
-        inferredTargetType: null,
-      };
   const lines = docText.split(/\r?\n/);
+  const access: MemberAccessContext = identFrom != null
+    ? inspectMemberAccessAtOffset(docText, identFrom, lang, lines)
+    : { isSelector: false, qualifierChain: null, enclosingReceiverIdent: null, enclosingReceiverType: null, enclosingFuncDeclLine: null, inferredTargetType: null };
   const esc = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  let pkgName: string | null = null;
-  let inGoGroup: 'var' | 'const' | null = null;
-  let declIdx = -1;
-  let sig = '';
-  let kind = 'symbol';
+  // Cached per-(kind, symbol) RegExps: 0 compilations on repeated hovers and 0 inside the line scan.
+  const goGroupRe = lang === 'go' && !access.isSelector ? cachedHoverRe(`gg:${esc}`, `^${esc}\\b`) : null;
+  const goMethRe = lang === 'go' ? cachedHoverRe(`gm:${esc}`, `^func\\s*\\(\\s*(?:[A-Za-z_]\\w*\\s+)?\\*?([A-Za-z_]\\w*)(?:\\[[^\\]]*\\])?\\s*\\)\\s*${esc}\\s*(?:\\[[^\\]]*\\])?\\s*\\(`) : null;
+  const goFnRe = lang === 'go' && !access.isSelector ? cachedHoverRe(`gf:${esc}`, `^func\\s+${esc}\\s*(?:\\[[^\\]]*\\])?\\s*\\(`) : null;
+  const goTopRe = lang === 'go' && !access.isSelector ? cachedHoverRe(`gt:${esc}`, `^(var|const|type)\\s+${esc}\\b`) : null;
+  const javaTypeRe = lang === 'java' && !access.isSelector ? cachedHoverRe(`jt:${esc}`, `\\b(?:class|interface|enum|record)\\s+${esc}\\b`) : null;
+  const javaMethRe = lang === 'java' ? cachedHoverRe(`jm:${esc}`, `^(?:public|protected|private|static|final|synchronized|default|abstract|\\s)+(?:<[^>{};]+>\\s+)?(?:[\\w.$?[\\]]+(?:<[^>{};]+>)?(?:\\[\\])*)\\s+${esc}\\s*\\(`) : null;
+  const javaFieldRe = lang === 'java' ? cachedHoverRe(`jf:${esc}`, `^(?:private|protected|public)\\s+(?:static\\s+|final\\s+)*(?:[\\w.$?[\\]]+(?:<[^>{};]+>)?(?:\\[\\])*)\\s+${esc}\\s*[;=]`) : null;
+  const genDeclRe = lang !== 'go' && lang !== 'java' && !access.isSelector
+    ? cachedHoverRe(`gd:${esc}`, `^(?:export\\s+)?(?:pub\\s+)?(?:async\\s+)?(?:function|fn|def|class|interface|type|struct|enum|trait|const|let)\\s+${esc}\\b`)
+    : null;
+  const memberRe = lang !== 'go' && lang !== 'java' && access.isSelector
+    ? (lang === 'python' ? cachedHoverRe(`mp:${esc}`, `^(?:async\\s+)?def\\s+${esc}\\s*\\(`)
+      : lang === 'rust' ? cachedHoverRe(`mr:${esc}`, `^(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?fn\\s+${esc}\\b`)
+        : lang === 'ts' ? cachedHoverRe(`mt:${esc}`, `^(?:public|private|protected|readonly|static|async|\\s)*${esc}\\s*(?:<[^>]*>)?\\s*\\(`) : null)
+    : null;
+  let pkgName: string | null = null, inGoGroup: 'var' | 'const' | null = null, declIdx = -1, sig = '', kind = 'symbol';
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
@@ -384,72 +380,42 @@ export function extractCleanSymbolHoverFromSource(
       const mGrp = /^(var|const)\s*\(\s*$/.exec(trimmed);
       if (mGrp) { inGoGroup = mGrp[1] as 'var' | 'const'; continue; }
       if (inGoGroup && trimmed.startsWith(')')) { inGoGroup = null; continue; }
+      if (!raw.includes(symbol)) continue;
       if (inGoGroup) {
-        if (!access.isSelector && new RegExp(`^${esc}\\b`).test(trimmed)) {
-          declIdx = i;
-          sig = `${inGoGroup} ${trimmed.replace(/\s*\/\/.*$/, '')}`;
-          kind = inGoGroup === 'const' ? 'constant' : 'variable';
-          break;
+        if (goGroupRe?.test(trimmed)) {
+          declIdx = i; sig = `${inGoGroup} ${trimmed.replace(/\s*\/\/.*$/, '')}`; kind = inGoGroup === 'const' ? 'constant' : 'variable'; break;
         }
         continue;
       }
-      const mMeth = new RegExp(`^func\\s*\\(\\s*(?:[A-Za-z_]\\w*\\s+)?\\*?([A-Za-z_]\\w*)(?:\\[[^\\]]*\\])?\\s*\\)\\s*${esc}\\s*(?:\\[[^\\]]*\\])?\\s*\\(`).exec(trimmed);
+      const mMeth = goMethRe!.exec(trimmed);
       if (mMeth) {
         if (canSelectorMatchSameFileDecl(access, lang, 'method', mMeth[1], i + 1)) {
-          declIdx = i;
-          sig = trimmed.replace(/\s*\{\s*$/, '');
-          kind = 'method';
-          break;
-        }
-        continue;
-      }
-      const mFn = new RegExp(`^func\\s+${esc}\\s*(?:\\[[^\\]]*\\])?\\s*\\(`).exec(trimmed);
-      if (mFn && !access.isSelector) { declIdx = i; sig = trimmed.replace(/\s*\{\s*$/, ''); kind = 'function'; break; }
-      const mTop = new RegExp(`^(var|const|type)\\s+${esc}\\b`).exec(trimmed);
-      if (mTop && !access.isSelector) {
-        declIdx = i;
-        sig = trimmed.replace(/\s*\{\s*$/, '').replace(/\s*\/\/.*$/, '');
-        kind = mTop[1] === 'type' ? 'type' : mTop[1] === 'const' ? 'constant' : 'variable';
-        break;
-      }
-    } else if (lang === 'java') {
-      if (!access.isSelector && new RegExp(`\\b(?:class|interface|enum|record)\\s+${esc}\\b`).test(trimmed)) {
-        declIdx = i; sig = trimmed.replace(/\s*\{\s*$/, ''); kind = 'type'; break;
-      }
-      if (new RegExp(`^(?:public|protected|private|static|final|synchronized|default|abstract|\\s)+(?:<[^>{};]+>\\s+)?(?:[\\w.$?[\\]]+(?:<[^>{};]+>)?(?:\\[\\])*)\\s+${esc}\\s*\\(`).test(trimmed)) {
-        if (canSelectorMatchSameFileDecl(access, lang, 'method', null, i + 1)) {
           declIdx = i; sig = trimmed.replace(/\s*\{\s*$/, ''); kind = 'method'; break;
         }
         continue;
       }
-      if (new RegExp(`^(?:private|protected|public)\\s+(?:static\\s+|final\\s+)*(?:[\\w.$?[\\]]+(?:<[^>{};]+>)?(?:\\[\\])*)\\s+${esc}\\s*[;=]`).test(trimmed)) {
-        if (canSelectorMatchSameFileDecl(access, lang, 'field', null, i + 1)) {
-          declIdx = i; sig = trimmed.replace(/;\s*$/, ''); kind = 'field'; break;
-        }
+      if (goFnRe?.test(trimmed)) { declIdx = i; sig = trimmed.replace(/\s*\{\s*$/, ''); kind = 'function'; break; }
+      const mTop = goTopRe?.exec(trimmed);
+      if (mTop) {
+        declIdx = i; sig = trimmed.replace(/\s*\{\s*$/, '').replace(/\s*\/\/.*$/, '');
+        kind = mTop[1] === 'type' ? 'type' : mTop[1] === 'const' ? 'constant' : 'variable'; break;
+      }
+    } else if (!raw.includes(symbol)) {
+      continue;
+    } else if (lang === 'java') {
+      if (javaTypeRe?.test(trimmed)) { declIdx = i; sig = trimmed.replace(/\s*\{\s*$/, ''); kind = 'type'; break; }
+      if (javaMethRe!.test(trimmed)) {
+        if (canSelectorMatchSameFileDecl(access, lang, 'method', null, i + 1)) { declIdx = i; sig = trimmed.replace(/\s*\{\s*$/, ''); kind = 'method'; break; }
         continue;
       }
-    } else if (!access.isSelector) {
-      const mGen = new RegExp(
-        `^(?:export\\s+)?(?:pub\\s+)?(?:async\\s+)?(?:function|fn|def|class|interface|type|struct|enum|trait|const|let)\\s+${esc}\\b`,
-      ).exec(trimmed);
-      if (mGen) { declIdx = i; sig = trimmed.replace(/\s*[:{]\s*$/, ''); kind = inferKindFromSignature(sig); break; }
-    } else {
-      const mMember =
-        lang === 'python'
-          ? new RegExp(`^(?:async\\s+)?def\\s+${esc}\\s*\\(`).exec(trimmed)
-          : lang === 'rust'
-            ? new RegExp(`^(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?fn\\s+${esc}\\b`).exec(trimmed)
-            : lang === 'ts'
-              ? new RegExp(`^(?:public|private|protected|readonly|static|async|\\s)*${esc}\\s*(?:<[^>]*>)?\\s*\\(`).exec(trimmed)
-              : null;
-      if (mMember && !/^(?:if|for|while|switch|catch|return)\b/.test(trimmed)) {
-        if (canSelectorMatchSameFileDecl(access, lang, 'method', null, i + 1)) {
-          declIdx = i;
-          sig = trimmed.replace(/\s*[:{]\s*$/, '');
-          kind = 'method';
-          break;
-        }
+      if (javaFieldRe!.test(trimmed)) {
+        if (canSelectorMatchSameFileDecl(access, lang, 'field', null, i + 1)) { declIdx = i; sig = trimmed.replace(/;\s*$/, ''); kind = 'field'; break; }
+        continue;
       }
+    } else if (genDeclRe) {
+      if (genDeclRe.test(trimmed)) { declIdx = i; sig = trimmed.replace(/\s*[:{]\s*$/, ''); kind = inferKindFromSignature(sig); break; }
+    } else if (memberRe && memberRe.test(trimmed) && !/^(?:if|for|while|switch|catch|return)\b/.test(trimmed)) {
+      if (canSelectorMatchSameFileDecl(access, lang, 'method', null, i + 1)) { declIdx = i; sig = trimmed.replace(/\s*[:{]\s*$/, ''); kind = 'method'; break; }
     }
   }
 

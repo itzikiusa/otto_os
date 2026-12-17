@@ -8,7 +8,7 @@
   let { workspaceId, value = '', onchange, onprofilesaved, editable = false, disabled = false }: {
     workspaceId: string; value?: string; onchange: (id: string) => void; onprofilesaved?: (profile: NetworkProfile) => void; editable?: boolean; disabled?: boolean;
   } = $props();
-  let profiles = $state<NetworkProfile[]>([]);
+  let profiles = $state.raw<NetworkProfile[]>([]);
   let loading = $state(false);
   let error = $state('');
   let managing = $state(false);
@@ -17,7 +17,7 @@
     const scope = workspaceId; void reload;
     let alive = true;
     profiles = []; loading = true; error = ''; managing = false;
-    void api.get<NetworkProfile[]>(`/workspaces/${scope}/network-profiles`).then((rows) => { if (alive) profiles = rows; })
+    void api.get<NetworkProfile[]>(`/workspaces/${encodeURIComponent(scope)}/network-profiles`).then((rows) => { if (alive) profiles = rows; })
       .catch((e) => { if (alive) error = loadErrorText(e); }).finally(() => { if (alive) loading = false; });
     return () => { alive = false; };
   });

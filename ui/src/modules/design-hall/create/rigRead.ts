@@ -25,6 +25,7 @@ async function fetchRig(id: string, versionId?: string | null): Promise<GlbRig |
   if (!resp.ok || !resp.body) return null;
   const reader = resp.body.getReader();
   let buf = new Uint8Array(0);
+  let finished = false;
   try {
     for (;;) {
       const { value, done } = await reader.read();
@@ -37,9 +38,10 @@ async function fetchRig(id: string, versionId?: string | null): Promise<GlbRig |
         if (json) return rigFromGltf(json as Parameters<typeof rigFromGltf>[0]);
         if (buf.length >= 20 && new DataView(buf.buffer).getUint32(0, true) !== 0x46546c67) return null;
       }
-      if (done) return null;
+      if (done) { finished = true; return null; }
     }
   } finally {
-    void reader.cancel().catch(() => {});
+    if (!finished) void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }

@@ -2,12 +2,12 @@
   // Sound & music inside Create: where are we, what should we hear, make it.
   // The made sounds play right here with plain names, and a background sound
   // can repeat. When the sound maker isn't set up, one calm state says so.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import * as mapi from '../../../lib/api/media';
   import type { AudioJob, TtsClip } from '../../../lib/api/types';
-  import { pollWhileVisible } from '../../../lib/poll';
+  import { pollWhileVisible, type Poller } from '../../../lib/poll';
   import { router } from '../../../lib/router.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { toasts } from '../../../lib/toast.svelte';
@@ -23,25 +23,45 @@
   let hear = $state('');
   let repeat = $state(true);
   let job = $state<AudioJob | null>(null);
-  let clips = $state<TtsClip[]>([]);
+  let clips = $state.raw<TtsClip[]>([]);
   let starting = $state(false);
   let repeating = $state<Record<string, boolean>>({});
+  let clipsSeq = 0;
+  let activePoller: Poller | null = null;
+  let destroyed = false;
   const ready = $derived(createStore.soundReady);
   const can = $derived(!!hear.trim() && !starting && !(job && (job.status === 'queued' || job.status === 'running')));
+
+  function stopPoller(): void {
+    activePoller?.stop();
+    activePoller = null;
+  }
+
+  onDestroy(() => {
+    destroyed = true;
+    clipsSeq++;
+    stopPoller();
+  });
 
   $effect(() => {
     const id = ws.currentId;
     untrack(() => {
+      stopPoller();
+      job = null;
+      clips = [];
       void createStore.loadSoundEngine();
       if (id) void loadClips(id);
     });
+    return () => stopPoller();
   });
 
   async function loadClips(wsId: string): Promise<void> {
+    const seq = ++clipsSeq;
     const [s, m] = await Promise.all([
       mapi.listTtsClips({ workspace_id: wsId, kind: 'sound', limit: 30 }).catch(() => []),
       mapi.listTtsClips({ workspace_id: wsId, kind: 'music', limit: 30 }).catch(() => []),
     ]);
+    if (seq !== clipsSeq || destroyed || ws.currentId !== wsId) return;
     clips = [...s, ...m].sort((a, b) => b.created_at.localeCompare(a.created_at));
   }
 
@@ -51,7 +71,7 @@
     starting = true;
     const words = place.trim() ? `${hear.trim()}, in ${place.trim().replace(/^an? /i, 'a ')}` : hear.trim();
     try {
-      job = await mapi.startAudioJob({
+      const started = await mapi.startAudioJob({
         workspace_id: wsId,
         kind: what,
         prompt: words.slice(0, 500),
@@ -59,19 +79,34 @@
         loop: repeat,
         title: hear.trim().slice(0, 60),
       });
+      if (destroyed || ws.currentId !== wsId) return;
+      job = started;
+      stopPoller();
+      const jobId = started.id;
       const poller = pollWhileVisible(async () => {
-        if (!job) return;
-        job = await mapi.getAudioJob(job.id);
-        if (job.status !== 'queued' && job.status !== 'running') {
+        if (destroyed || ws.currentId !== wsId || activePoller !== poller) {
           poller.stop();
-          if (job.status === 'succeeded') {
+          return;
+        }
+        const next = await mapi.getAudioJob(jobId);
+        if (destroyed || ws.currentId !== wsId || activePoller !== poller) {
+          poller.stop();
+          return;
+        }
+        job = next;
+        if (next.status !== 'queued' && next.status !== 'running') {
+          stopPoller();
+          if (next.status === 'succeeded') {
             hear = '';
             await loadClips(wsId);
           }
         }
       }, { ms: 2000, immediate: false });
+      activePoller = poller;
     } catch {
-      toasts.warn('I couldn’t start that', 'Please try again in a moment.');
+      if (!destroyed && ws.currentId === wsId) {
+        toasts.warn('I couldn’t start that', 'Please try again in a moment.');
+      }
     } finally {
       starting = false;
     }

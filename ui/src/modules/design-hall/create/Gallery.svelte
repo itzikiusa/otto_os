@@ -28,8 +28,8 @@
     | { key: string; at: string; type: 'model'; a: DesignArtifact }
     | { key: string; at: string; type: 'clip'; c: TtsClip };
 
-  let entries = $state<Entry[]>([]);
-  let summaries = $state<ProductionSummary[]>([]);
+  let entries = $state.raw<Entry[]>([]);
+  let summaries = $state.raw<ProductionSummary[]>([]);
   let loading = $state(true);
   let error = $state<string | null>(null);
   const making = $derived(Object.values(createStore.jobs).filter((j) => j.status === 'queued' || j.status === 'running'));

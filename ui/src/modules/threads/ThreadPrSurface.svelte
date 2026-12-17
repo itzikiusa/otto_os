@@ -101,7 +101,7 @@
     if (!rid || !number) return;
     const ctl = new AbortController();
     loading = true;
-    void api.get<PrDetail>(`/repos/${rid}/prs/${number}`, ctl.signal)
+    void api.get<PrDetail>(`/repos/${encodeURIComponent(rid)}/prs/${number}`, ctl.signal)
       .then((result) => { if (!ctl.signal.aborted) detail = result; })
       .catch((e) => { if (!ctl.signal.aborted && !isAbortError(e)) error = loadErrorText(e); })
       .finally(() => { if (!ctl.signal.aborted) loading = false; });

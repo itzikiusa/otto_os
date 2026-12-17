@@ -448,9 +448,9 @@ impl ClaudeDriver {
     ) {
         let task = self.tasks.remove(task_id);
         if !self.finished.iter().any(|f| f == task_id) {
-            self.finished.push(task_id.to_string());
+            self.finished.push_back(task_id.to_string());
             if self.finished.len() > 256 {
-                self.finished.remove(0);
+                self.finished.pop_front();
             }
         }
         let tu = tool_use_id.or_else(|| task.as_ref().and_then(|t| t.tool_use_id.clone()));

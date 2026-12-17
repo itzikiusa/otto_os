@@ -115,7 +115,7 @@ impl Bitbucket {
     }
 
     async fn read_rules(&self, r: &RemoteRef) -> otto_core::Result<Rules> {
-        let repo = format!("/repositories/{}/{}", r.owner, r.repo);
+        let repo = Self::repo_path(r);
         let restrictions: Vec<Value> = self
             .paginate_values_with(&format!("{repo}/branch-restrictions?pagelen=100"), false)
             .await?

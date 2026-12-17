@@ -20,7 +20,7 @@
 
   let { onopenrun }: { onopenrun?: (e: SkillEval) => void } = $props();
 
-  let tasks: GoldenTask[] = $state([]);
+  let tasks: GoldenTask[] = $state.raw([]);
   let loading = $state(true);
   // Inline load failure + Retry (a failed load used to fall through to the
   // "No golden tasks" empty state, which reads as "you have none").
@@ -138,6 +138,12 @@
   });
 
   let listGeneration = 0;
+  const deletingIds = new Set<string>();
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+    listGeneration++;
+  });
   async function load(wsId: string): Promise<void> {
     const generation = ++listGeneration;
     loading = true;
@@ -325,15 +331,29 @@
   }
 
   async function remove(t: GoldenTask): Promise<void> {
+    if (
+      t.workspace_id !== ws.currentId ||
+      (typeof deletingIds !== 'undefined' && deletingIds.has(t.id)) ||
+      (typeof destroyed === 'boolean' && destroyed)
+    ) return;
     if (!(await confirmer.ask(`Delete golden task “${t.name}”? This cannot be undone.`, { title: 'Delete golden task' }))) return;
-    if (t.workspace_id !== ws.currentId) return;
+    if (
+      t.workspace_id !== ws.currentId ||
+      (typeof deletingIds !== 'undefined' && deletingIds.has(t.id)) ||
+      (typeof destroyed === 'boolean' && destroyed)
+    ) return;
+    const workspace = t.workspace_id;
+    if (typeof deletingIds !== 'undefined') deletingIds.add(t.id);
     try {
       await skillsEvalApi.deleteGolden(t.id);
+      if ((typeof destroyed === 'boolean' && destroyed) || ws.currentId !== workspace) return;
       tasks = tasks.filter((x) => x.id !== t.id);
       if (editingId === t.id) closeForm();
       toasts.success('Golden task deleted', t.name);
     } catch (e) {
-      toastError('Couldn’t delete the golden task', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t delete the golden task', e);
+    } finally {
+      if (typeof deletingIds !== 'undefined') deletingIds.delete(t.id);
     }
   }
 

@@ -262,10 +262,11 @@ export async function followLogs(
   }
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
+  let finished = false;
   try {
     for (;;) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) { finished = true; break; }
       const text = decoder.decode(value, { stream: true });
       if (text) onChunk(text);
     }
@@ -274,5 +275,8 @@ export async function followLogs(
   } catch (e) {
     if (signal?.aborted) return;
     throw e;
+  } finally {
+    if (!finished) void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }

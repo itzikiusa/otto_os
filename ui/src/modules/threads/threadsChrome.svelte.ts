@@ -39,7 +39,7 @@ function read(): Persisted {
 
 class ThreadsChrome {
   /** Surfaces open as tabs in the right panel; empty = the launcher. */
-  surfaces = $state<ThreadsInspectorTab[]>([]);
+  surfaces = $state.raw<ThreadsInspectorTab[]>([]);
   /** The right panel takes the whole content area. */
   maximized = $state(false);
   /** A sheet over the page (Settings / Usage). */
@@ -61,7 +61,7 @@ class ThreadsChrome {
   }
   /** Bottom terminal drawer under the stage. */
   terminalOpen = $state(false);
-  terminalIds = $state<string[]>([]);
+  terminalIds = $state.raw<string[]>([]);
   terminalActive = $state<string | null>(null);
   terminalSplit = $state(false);
   /** Folder of the last thread started per workspace (Scratch included): the

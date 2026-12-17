@@ -43,6 +43,10 @@
   let phoneOpen = $state(false);
   let editor = $state<{ editing: McpProfile | null; initial: ProfileDraft } | null>(null);
   let busy = $state(false);
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
   const CONFIG_TABS = [
     { id: 'stdio', label: '.mcp.json' },
     { id: 'http', label: 'HTTP' },
@@ -96,16 +100,19 @@
   let moreBtn = $state<HTMLButtonElement | null>(null);
 
   async function makeDefault(p: McpProfile, refocus = false): Promise<void> {
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     busy = true;
     try {
       await mcpCpApi.cpSetDefaultProfile(p.id);
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toasts.success(`${p.name} is the default`, 'New sessions preselect it; sessions without a profile use it on their next start.');
       await reload(p.id);
-      if (refocus) {
+      if (refocus && !(typeof destroyed === 'boolean' && destroyed)) {
         await tick();
         moreBtn?.focus();
       }
     } catch (e) {
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toastError('Couldn’t change the default', e);
     } finally {
       busy = false;
@@ -113,6 +120,7 @@
   }
 
   async function remove(p: McpProfile): Promise<void> {
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     const tail = p.is_default ? ' It is the default — Full becomes the default again.' : '';
     if (
       !(await confirmer.ask(
@@ -121,13 +129,16 @@
       ))
     )
       return;
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     busy = true;
     try {
       await mcpCpApi.cpDeleteProfile(p.id);
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toasts.success('Profile deleted', p.name);
       selectedId = null;
       await reload();
     } catch (e) {
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toastError('Couldn’t delete the profile', e);
     } finally {
       busy = false;

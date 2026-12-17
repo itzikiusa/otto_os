@@ -119,7 +119,7 @@ export class ApiAutomations {
     const editing = id && this.automations.some(a => a.id === id);
     try {
       const saved = id
-        ? await api.patch<ApiAutomation>(`${base}/automations/${id}`, req)
+        ? await api.patch<ApiAutomation>(`${base}/automations/${encodeURIComponent(id)}`, req)
         : await api.post<ApiAutomation>(`${base}/automations`, req);
       if (!current()) return saved;
       if (editing && !this.automations.some(a => a.id === id)) return null;
@@ -139,7 +139,7 @@ export class ApiAutomations {
     const base = this.host.base();
     if (!base) return false;
     try {
-      await api.del(`${base}/automations/${id}`);
+      await api.del(`${base}/automations/${encodeURIComponent(id)}`);
       if (!current()) return false;
       this.automations = this.automations.filter((a) => a.id !== id);
       if (this.lastRun?.automation_id === id) this.lastRun = null;
@@ -203,7 +203,7 @@ export class ApiAutomations {
   /** One whole run (every step + snapshot) — run-list rows carry neither. */
   async getAutomationRun(id: Id): Promise<ApiAutomationRun | null> {
     const base = this.host.base(); if (!base) return null;
-    try {return await api.get<ApiAutomationRun>(`${base}/automation-runs/${id}`);}
+    try {return await api.get<ApiAutomationRun>(`${base}/automation-runs/${encodeURIComponent(id)}`);}
     catch (e) {toasts.error('Couldn’t load run',loadErrorText(e)); return null;}
   }
 
@@ -257,7 +257,7 @@ export class ApiAutomations {
 
   async cancelAutomationRun(id: Id): Promise<void> {
     const base = this.host.base(); if (!base) return;
-    try {await api.post(`${base}/automation-runs/${id}/cancel`,{});}
+    try {await api.post(`${base}/automation-runs/${encodeURIComponent(id)}/cancel`,{});}
     catch (e) {toasts.error('Couldn’t cancel run',loadErrorText(e));}
   }
   async runAutomation(id: Id, options: StartApiAutomationRunReq = {}): Promise<ApiRunResult | null> {
@@ -269,7 +269,7 @@ export class ApiAutomations {
     this.running = true;
     this.runLost = null;
     try {
-      let run = await api.post<ApiAutomationRun>(`${base}/automations/${id}/runs`,options);
+      let run = await api.post<ApiAutomationRun>(`${base}/automations/${encodeURIComponent(id)}/runs`,options);
       if (!current()) return null;
       this.currentRun = run; this.lastRun = run.report;
       this.runPending = null;
@@ -285,7 +285,7 @@ export class ApiAutomations {
         lastFetch = performance.now();
         let delta: ApiAutomationRun;
         try {
-          delta = await api.get<ApiAutomationRun>(`${base}/automation-runs/${run.id}?after=${have}`);
+          delta = await api.get<ApiAutomationRun>(`${base}/automation-runs/${encodeURIComponent(run.id)}?after=${have}`);
           pollFailures = 0;
         } catch (e) {
           // One failed poll (a daemon blip, a timeout, a 5xx) is not a failed

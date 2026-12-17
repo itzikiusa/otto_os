@@ -22,6 +22,7 @@ import type {
 /** Keep each session's trail bounded in memory (LRU 12 sessions × 200 events). */
 const TRAIL_CAP = 200;
 const MAX_TRAIL_SESSIONS = 12;
+const ACTIVITY_COLLATOR = new Intl.Collator();
 
 /** Snapshot requests own their deltas and may commit only while still current. */
 interface ActivityRead {
@@ -43,7 +44,7 @@ function mergeArtifacts(snapshot: Artifact[], deltas: Iterable<Artifact>): Artif
     const old = byId.get(a.id);
     if (!old || (a.produced_at ?? '') >= (old.produced_at ?? '')) byId.set(a.id, a);
   }
-  return [...byId.values()].sort((a, b) => (b.produced_at ?? '').localeCompare(a.produced_at ?? ''));
+  return [...byId.values()].sort((a, b) => ACTIVITY_COLLATOR.compare(b.produced_at ?? '', a.produced_at ?? ''));
 }
 
 class ActivityStore {
@@ -175,7 +176,7 @@ class ActivityStore {
     this.reads.set(sessionId, read);
     this.loadingBySession[sessionId] = true;
     const current = () => this.reads.get(sessionId) === read && read.token === getToken();
-    const base = `/workspaces/${workspaceId}/sessions/${sessionId}`;
+    const base = `/workspaces/${encodeURIComponent(workspaceId)}/sessions/${encodeURIComponent(sessionId)}`;
     try {
       const [trail, tasks] = await Promise.all([
         api.get<TrailEvent[]>(`${base}/trail`, read.controller.signal),
@@ -186,7 +187,7 @@ class ActivityStore {
       for (const e of read.trail) merged.set(e.id, e);
       this.commitTrail(
         sessionId,
-        [...merged.values()].sort((a, b) => a.ts.localeCompare(b.ts)).slice(-TRAIL_CAP),
+        [...merged.values()].sort((a, b) => ACTIVITY_COLLATOR.compare(a.ts, b.ts)).slice(-TRAIL_CAP),
       );
       const taskRows = new Map((read.tasks ?? tasks).map(t => [t.id, t]));
       for (const task of read.addedTasks.values()) if (!taskRows.has(task.id)) taskRows.set(task.id, task);
@@ -220,7 +221,7 @@ class ActivityStore {
     this.summaryDeltas.clear();
     try {
       const rows = await api.get<SessionActivitySummary[]>(
-        `/workspaces/${workspaceId}/activity/summary`,
+        `/workspaces/${encodeURIComponent(workspaceId)}/activity/summary`,
       );
       if (epoch !== this.epoch || token !== getToken() || revision !== this.summaryRead) return;
       const next: Record<string, SessionActivitySummary> = {};
@@ -264,7 +265,7 @@ class ActivityStore {
     delete this.artifactsErrorBySession[sessionId];
     try {
       const snapshot = await api.get<Artifact[]>(
-        `/sessions/${sessionId}/artifacts`,
+        `/sessions/${encodeURIComponent(sessionId)}/artifacts`,
         read.controller.signal,
       );
       if (!current()) return;
@@ -294,7 +295,7 @@ class ActivityStore {
     const token = getToken();
     const removed = this.removedRevision.get(sessionId);
     const body: CreateAgentTaskReq = description ? { title, description } : { title };
-    const task = await api.post<AgentTask>(`/sessions/${sessionId}/tasks`, body);
+    const task = await api.post<AgentTask>(`/sessions/${encodeURIComponent(sessionId)}/tasks`, body);
     if (epoch !== this.epoch || token !== getToken() || removed !== this.removedRevision.get(sessionId)) return task;
     this.reads.get(sessionId)?.addedTasks.set(task.id, task);
     const list = this.tasksBySession[sessionId] ?? [];
@@ -310,7 +311,7 @@ class ActivityStore {
   async addNote(workspaceId: string, sessionId: string, summary: string): Promise<void> {
     const body: AppendTrailReq = { source: 'user', kind: 'note', summary };
     // The WS broadcast echoes it back, so we don't optimistically insert here.
-    await api.post<TrailEvent>(`/workspaces/${workspaceId}/sessions/${sessionId}/trail`, body);
+    await api.post<TrailEvent>(`/workspaces/${encodeURIComponent(workspaceId)}/sessions/${encodeURIComponent(sessionId)}/trail`, body);
   }
 
   /** Apply a coalesced batch of `trail_appended` events in one reactive flush:

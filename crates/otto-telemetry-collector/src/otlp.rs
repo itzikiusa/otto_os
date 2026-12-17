@@ -9,6 +9,8 @@ fn attributes(s: &SpanRecord) -> Vec<Value> {
     out.extend(s.attributes.iter().map(|(k, v)| {
         let value = if let Some(s) = v.as_str() {
             json!({"stringValue": s})
+        } else if let Some(b) = v.as_bool() {
+            json!({"boolValue": b})
         } else if let Some(i) = v.as_i64() {
             json!({"intValue": i.to_string()})
         } else if let Some(u) = v.as_u64() {
@@ -64,7 +66,10 @@ pub(crate) fn metrics(points: &[ResourcePoint]) -> Value {
     let mut rss = Vec::new();
     let mut load = Vec::new();
     for point in points {
-        let time = ((point.timestamp as u64) * 1_000_000_000).to_string();
+        let time = u64::try_from(point.timestamp)
+            .unwrap_or(0)
+            .saturating_mul(1_000_000_000)
+            .to_string();
         let dp = |value: f64| {
             json!({
                 "timeUnixNano": &time,
@@ -143,4 +148,63 @@ pub(crate) fn spike(point: &ResourcePoint) -> Value {
 
 pub(crate) fn profile(profile: &crate::NativeProfile) -> Value {
     json!({"resourceLogs":[{"resource":resource(),"scopeLogs":[{"scope":{"name":"otto.profiles"},"logRecords":[{"timeUnixNano":now_nanos().to_string(),"severityNumber":9,"severityText":"INFO","body":{"stringValue":"profile.captured"},"attributes":[{"key":"otto.profile.format","value":{"stringValue":profile.format}},{"key":"otto.profile.duration_seconds","value":{"intValue":profile.duration_seconds.to_string()}},{"key":"otto.profile.frame_count","value":{"intValue":profile.frames.len().to_string()}}]}]}]}]})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn attributes_encode_booleans_as_bool_value() {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("flag_true".to_string(), Value::Bool(true));
+        attrs.insert("flag_false".to_string(), Value::Bool(false));
+        let span = SpanRecord {
+            trace_id: "t1".into(),
+            span_id: "s1".into(),
+            parent_span_id: None,
+            name: "op".into(),
+            kind: "internal".into(),
+            component: "test".into(),
+            start_unix_nano: 1,
+            duration_ms: 1.0,
+            status: "ok".into(),
+            attributes: attrs,
+        };
+        let encoded = attributes(&span);
+        assert!(encoded
+            .iter()
+            .any(|a| a["key"] == "flag_true" && a["value"] == json!({"boolValue": true})));
+        assert!(encoded
+            .iter()
+            .any(|a| a["key"] == "flag_false" && a["value"] == json!({"boolValue": false})));
+    }
+
+    #[test]
+    fn metrics_handles_negative_and_overflowing_timestamps_without_panicking() {
+        let points = vec![
+            ResourcePoint {
+                timestamp: -10,
+                process: "ottod".into(),
+                cpu_percent: Some(1.0),
+                rss_mb: None,
+                host_load: None,
+            },
+            ResourcePoint {
+                timestamp: i64::MAX,
+                process: "ottod".into(),
+                cpu_percent: Some(2.0),
+                rss_mb: None,
+                host_load: None,
+            },
+        ];
+        let payload = metrics(&points);
+        let dps = payload["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["gauge"]
+            ["dataPoints"]
+            .as_array()
+            .unwrap();
+        assert_eq!(dps[0]["timeUnixNano"], "0");
+        assert_eq!(dps[1]["timeUnixNano"], u64::MAX.to_string());
+    }
 }

@@ -19,7 +19,7 @@
   }
   let { workspaceId, focusedSessionId }: Props = $props();
 
-  let connections = $state<Connection[]>([]);
+  let connections = $state.raw<Connection[]>([]);
   let loading = $state(false);
   let error = $state<string | null>(null);
   let retryCount = $state(0);

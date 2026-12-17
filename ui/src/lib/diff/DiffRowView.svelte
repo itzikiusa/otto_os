@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const DIFF_INT_FMT = new Intl.NumberFormat();
+</script>
+
 <script lang="ts">
   // Individual virtualized row renderer (unified, split, hunk header, file header,
   // lazy/pending/error states) for `DiffViewer.svelte`.
@@ -219,7 +223,7 @@
 {:else if r.kind === 'more'}
   <div class="hunk-cap-cell" data-rk={r.key} use:measure={[r.key, i]}>
     <button type="button" class="btn small ghost hunk-cap-btn" onclick={() => onshowmore(r.file, r.hi)}>
-      Show {r.remaining.toLocaleString()} more {r.remaining === 1 ? 'line' : 'lines'}
+      Show {DIFF_INT_FMT.format(r.remaining)} more {r.remaining === 1 ? 'line' : 'lines'}
     </button>
   </div>
 {:else if r.kind === 'note'}
@@ -227,7 +231,7 @@
 {:else if r.kind === 'large'}
   <div class="drow inf dfile-large" data-rk={r.key} use:measure={[r.key, i]}>
     <Icon name="file" size={13} />
-    <span>Large file — {r.lines.toLocaleString()} changed lines</span>
+    <span>Large file — {DIFF_INT_FMT.format(r.lines)} changed lines</span>
     {#if r.canLoad}
       <span aria-hidden="true">·</span>
       <button type="button" class="btn small" onclick={() => onloadanyway(r.file)}>Load anyway</button>

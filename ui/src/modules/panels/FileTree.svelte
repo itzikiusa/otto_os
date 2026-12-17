@@ -383,7 +383,7 @@
     if (!sid || ws.activeSession?.kind !== 'agent') return;
     const rel = relPathOf(fullPath);
     try {
-      await api.post(`/sessions/${sid}/input`, { text: `@${rel} `, submit: false });
+      await api.post(`/sessions/${encodeURIComponent(sid)}/input`, { text: `@${rel} `, submit: false });
       toasts.info('Sent to agent', `@${rel}`);
     } catch (e) {
       toastError('Couldn’t send path to agent', e);

@@ -173,10 +173,32 @@ pub fn resolve_point(
             }
         });
     let (px, py) = if normalized {
+        if !w.is_finite()
+            || !h.is_finite()
+            || w <= 0.0
+            || h <= 0.0
+            || w > MAX_INPUT_COORD_PX
+            || h > MAX_INPUT_COORD_PX
+        {
+            return Err(otto_core::Error::Invalid(
+                "screen dimensions must be finite positive pixels".into(),
+            ));
+        }
         (vx * w, vy * h)
     } else {
         (vx, vy)
     };
+    if !px.is_finite()
+        || !py.is_finite()
+        || px < 0.0
+        || py < 0.0
+        || px >= i64::MAX as f64
+        || py >= i64::MAX as f64
+    {
+        return Err(otto_core::Error::Invalid(
+            "resolved point out of range".into(),
+        ));
+    }
     Ok((px.round() as i64, py.round() as i64))
 }
 
@@ -350,5 +372,18 @@ mod tests {
             (1080.0, 2400.0)
         )
         .is_err());
+        // Non-finite or oversized fallback screen dimensions must not saturate `as i64`.
+        assert!(resolve_point(
+            0.5,
+            0.5,
+            true,
+            None,
+            Orientation::Portrait,
+            (f64::INFINITY, 2400.0)
+        )
+        .is_err());
+        assert!(
+            resolve_point(0.5, 0.5, true, None, Orientation::Portrait, (1e25, 2400.0)).is_err()
+        );
     }
 }

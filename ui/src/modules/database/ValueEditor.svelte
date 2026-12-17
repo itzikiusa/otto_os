@@ -63,8 +63,9 @@
         return { kind, raw: t.toLowerCase() };
       case 'date': {
         const ms = Date.parse(t);
-        if (!Number.isFinite(ms)) return fail('a parseable date (ISO 8601)');
-        return { kind, raw: new Date(ms).toISOString() };
+        const dt = new Date(ms);
+        if (!Number.isFinite(ms) || Number.isNaN(dt.getTime())) return fail('a parseable date (ISO 8601)');
+        return { kind, raw: dt.toISOString() };
       }
       case 'long':
         if (!/^-?\d+$/.test(t)) return fail('an integer');

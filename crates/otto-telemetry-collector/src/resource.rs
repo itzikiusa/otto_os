@@ -32,13 +32,13 @@ impl CollectorRegistration {
                     start_time: process.start_time(),
                 })
         });
-        *registry.lock().unwrap() = identity;
+        *registry.lock().unwrap_or_else(|e| e.into_inner()) = identity;
         Self { registry, identity }
     }
 }
 impl Drop for CollectorRegistration {
     fn drop(&mut self) {
-        let mut current = self.registry.lock().unwrap();
+        let mut current = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         if *current == self.identity {
             *current = None;
         }
@@ -372,4 +372,21 @@ fn resource_coalition(pid: u32) -> Option<u64> {
         )
     };
     (size == std::mem::size_of_val(&info) as i32 && info[0] != 0).then_some(info[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collector_registration_drop_survives_poisoned_registry() {
+        let reg: CollectorProcess = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = reg.lock().unwrap();
+            panic!("poison registry");
+        }));
+        let guard = CollectorRegistration::new(std::sync::Arc::clone(&reg), None);
+        drop(guard);
+        assert!(reg.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    }
 }

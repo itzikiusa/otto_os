@@ -81,7 +81,7 @@
     }
     topicNames = [];
     void api
-      .get<TopicSummary[]>(`/brokers/clusters/${cid}/topics`)
+      .get<TopicSummary[]>(`/brokers/clusters/${encodeURIComponent(cid)}/topics`)
       .then((list) => {
         if (alive && cluster.id === cid) {
           topicNames = list.filter((t) => !t.internal).map((t) => t.name).sort((a, b) => a.localeCompare(b));
@@ -186,7 +186,7 @@
       if (!ok || !running) return;
       if (target() !== reviewed) return void toasts.info('Cluster settings changed. Review the replay again.');
 
-      const resp = await api.post<ReplayResp>(`/brokers/clusters/${clusterId}/replay`, body);
+      const resp = await api.post<ReplayResp>(`/brokers/clusters/${encodeURIComponent(clusterId)}/replay`, body);
       if (cluster.id !== clusterId) return;
       result = resp;
       if (resp.error) {

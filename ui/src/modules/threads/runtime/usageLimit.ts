@@ -75,9 +75,19 @@ export function resetFromLimits(
   return exhausted ? latest : fallback;
 }
 
+const LIMIT_HM_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
+const LIMIT_WD_FMT = new Intl.DateTimeFormat([], { weekday: 'short' });
+
 /** "14:00", or "Tue 14:00" when it is not today. */
 export function resetClock(at: number, now: number): string {
+  if (!Number.isFinite(at)) return '';
   const d = new Date(at);
-  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  return new Date(now).toDateString() === d.toDateString() ? hm : `${d.toLocaleDateString([], { weekday: 'short' })} ${hm}`;
+  if (Number.isNaN(d.getTime())) return '';
+  const hm = LIMIT_HM_FMT.format(d);
+  const nowD = new Date(now);
+  const sameDay = !Number.isNaN(nowD.getTime())
+    && nowD.getFullYear() === d.getFullYear()
+    && nowD.getMonth() === d.getMonth()
+    && nowD.getDate() === d.getDate();
+  return sameDay ? hm : `${LIMIT_WD_FMT.format(d)} ${hm}`;
 }

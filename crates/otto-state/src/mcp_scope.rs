@@ -135,15 +135,17 @@ impl McpRegistryRepo {
             .execute(&mut *tx)
             .await
             .map_err(dberr("mcp scope"))?;
-        for ws in &shared {
-            sqlx::query(
-                "INSERT INTO mcp_server_workspaces (server_id, workspace_id) VALUES (?, ?)",
-            )
-            .bind(id)
-            .bind(ws)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("mcp scope"))?;
+        for chunk in shared.chunks(300) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+                "INSERT INTO mcp_server_workspaces (server_id, workspace_id) ",
+            );
+            qb.push_values(chunk, |mut b, ws| {
+                b.push_bind(id).push_bind(ws);
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("mcp scope"))?;
         }
         tx.commit().await.map_err(dberr("mcp scope"))?;
         self.get(id).await
@@ -446,5 +448,30 @@ mod tests {
         repo.set_scope(&s.id, false, &[]).await.unwrap();
         del(a).await.unwrap();
         assert!(repo.get(&s.id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn perf_guard_set_scope_batches_shared_workspace_inserts() {
+        let (pool, repo, home, _) = setup().await;
+        let s = server(&repo, &home, "batched").await;
+        let mut shared = Vec::new();
+        for i in 0..15 {
+            let ws_id = format!("ws-batch-{i}");
+            sqlx::query(
+                "INSERT INTO workspaces (id, name, root_path, settings_json, archived, created_at)
+                 VALUES (?, ?, '/tmp', '{}', 0, '2026-01-01T00:00:00Z')",
+            )
+            .bind(&ws_id)
+            .bind(format!("Batch {i}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+            shared.push(ws_id);
+        }
+        let detail = repo.set_scope(&s.id, false, &shared).await.unwrap();
+        assert_eq!(detail.shared_workspace_ids.len(), 15);
+        for ws in &shared {
+            assert!(repo.is_available(&s.id, ws).await.unwrap());
+        }
     }
 }

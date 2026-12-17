@@ -54,7 +54,7 @@ class IdeGitController {
   selectedRepoId = $state<string | null>(null);
   detectingCount = $state(0);
   activeSubTab = $state<string>('changes');
-  historyTabs = $state<IdeGitHistoryTab[]>([]);
+  historyTabs = $state.raw<IdeGitHistoryTab[]>([]);
   focusedChangePath = $state<string | null>(null);
   focusCommitSeq = $state(0);
 

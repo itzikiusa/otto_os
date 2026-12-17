@@ -16,7 +16,7 @@ class CouncilStore {
   /** "Ask several" is on in the new-thread stage. */
   on = $state(false);
   /** The seats picked there (2–10 to send). */
-  seats = $state<CouncilSeat[]>([]);
+  seats = $state.raw<CouncilSeat[]>([]);
   /** ⌘ / Shift was held on the last click in the model picker. */
   private multi = false;
   /** The stage's pick when the picker opened (a ⌘-click adds to it). */
@@ -97,7 +97,7 @@ class CouncilStore {
       })),
       ...(req.images?.length ? { images: req.images } : {}),
     };
-    const resp = await api.post<CouncilResp>(`/workspaces/${workspaceId}/runtime-sessions/council`, body);
+    const resp = await api.post<CouncilResp>(`/workspaces/${encodeURIComponent(workspaceId)}/runtime-sessions/council`, body);
     for (const s of resp.seats) runtimeThreads.put(s);
     if (this.seats === submittedSeats) {
       this.on = false;

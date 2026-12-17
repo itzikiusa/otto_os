@@ -42,7 +42,7 @@
       const nextRows = await api.post<LimitsResp>('/usage/limits/claude-check/run', { key: row.key });
       if (!closed) onresp(nextRows);
     } catch (e) {
-      toasts.error('Couldn’t check with Anthropic', loadErrorText(e));
+      if (!closed) toasts.error('Couldn’t check with Anthropic', loadErrorText(e));
     } finally {
       busy = false;
     }
@@ -57,7 +57,7 @@
       const nextRows = await api.put<LimitsResp>('/usage/limits/claude-check', { key: row.key, enabled: next });
       if (!closed) onresp(nextRows);
     } catch (e) {
-      toasts.error(next ? 'Couldn’t turn on the check' : 'Couldn’t turn off the check', loadErrorText(e));
+      if (!closed) toasts.error(next ? 'Couldn’t turn on the check' : 'Couldn’t turn off the check', loadErrorText(e));
       return;
     } finally {
       busy = false;

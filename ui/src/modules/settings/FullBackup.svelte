@@ -18,13 +18,16 @@
   let reviewed = $state(false);
   let downloaded: { records: number; files: number; excluded: string[]; reconnect: string[] } | null = $state(null);
   let generation = 0;
+  let exportSeq = 0;
+  let destroyed = false;
   let fileEl: HTMLInputElement | null = $state(null);
-  onDestroy(() => { generation++; });
+  onDestroy(() => { destroyed = true; generation++; exportSeq++; });
   // Inline errors say which step failed, then the daemon's reason.
   const msg = (e: unknown): string => loadErrorText(e);
 
   async function exportArchive() {
-    const seq = generation;
+    if (exporting) return;
+    const seq = ++exportSeq;
     exporting = true;
     error = '';
     try {
@@ -44,7 +47,7 @@
         throw new ApiError(resp.status, problem);
       }
       const blob = await resp.blob();
-      if (seq !== generation) return;
+      if (destroyed || seq !== exportSeq) return;
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -52,13 +55,13 @@
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       const data = JSON.parse(await blob.text()) as StateArchive;
-      if (seq !== generation) return;
+      if (destroyed || seq !== exportSeq) return;
       downloaded = {
         records: Object.values(data.records).reduce((sum, rows) => sum + rows.length, 0),
         files: data.files.length, excluded: data.excluded, reconnect: data.reconnect,
       };
-    } catch (e) { if (seq === generation) error = `Couldn’t prepare the data archive. ${msg(e)}`; }
-    finally { if (seq === generation) exporting = false; }
+    } catch (e) { if (!destroyed && seq === exportSeq) error = `Couldn’t prepare the data archive. ${msg(e)}`; }
+    finally { if (!destroyed && seq === exportSeq) exporting = false; }
   }
 
   async function readArchive(event: Event) {
@@ -75,40 +78,40 @@
       if (!data || typeof data !== 'object' || !('archive_format' in data) || data.archive_format !== 2) {
         throw new Error('Choose an Otto data archive (format 2). Older settings backups use the settings restore section below.');
       }
-      if (seq === generation) archive = data as StateArchive;
-    } catch (e) { if (seq === generation) error = `Couldn’t read “${file.name}”. ${msg(e)}`; }
-    finally { if (seq === generation) busy = false; }
+      if (!destroyed && seq === generation) archive = data as StateArchive;
+    } catch (e) { if (!destroyed && seq === generation) error = `Couldn’t read “${file.name}”. ${msg(e)}`; }
+    finally { if (!destroyed && seq === generation) busy = false; }
   }
 
   function changePolicy() { preview = null; result = null; reviewed = false; }
 
   async function inspectArchive() {
-    if (!archive) return;
+    if (!archive || busy) return;
     const seq = generation;
     busy = true; error = ''; preview = null; result = null; reviewed = false;
     try {
       const data = await api.post<RestorePreview>('/state/archive/preview', { archive, conflicts });
-      if (seq === generation) preview = data;
-    } catch (e) { if (seq === generation) error = `Couldn’t preview the restore. ${msg(e)}`; }
-    finally { if (seq === generation) busy = false; }
+      if (!destroyed && seq === generation) preview = data;
+    } catch (e) { if (!destroyed && seq === generation) error = `Couldn’t preview the restore. ${msg(e)}`; }
+    finally { if (!destroyed && seq === generation) busy = false; }
   }
 
   async function restoreArchive() {
-    if (!archive || !preview?.can_restore || !reviewed) return;
+    if (!archive || !preview?.can_restore || !reviewed || busy) return;
     const seq = generation;
     busy = true; error = '';
     try {
       const data = await api.post<RestoreResult>('/state/archive/restore', {
         archive, conflicts, preview_token: preview.preview_token, confirm: true,
       });
-      if (seq !== generation) return;
+      if (destroyed || seq !== generation) return;
       result = data; preview = null; reviewed = false;
     } catch (e) {
-      if (seq === generation) {
+      if (!destroyed && seq === generation) {
         error = `Couldn’t restore the archive. ${msg(e)} Preview it again to retry.`;
         preview = null; reviewed = false; // A failed/stale preview must be checked again.
       }
-    } finally { if (seq === generation) busy = false; }
+    } finally { if (!destroyed && seq === generation) busy = false; }
   }
 
   // a11y-6-01: announce at the state edge — a status element inserted

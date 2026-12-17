@@ -411,8 +411,8 @@
             })
           : !launchScratch && ws.currentId !== launchWs
             ? firstMsg
-              ? (await api.post<{ session: Session }>(`/workspaces/${launchWs}/sessions/open`, { provider, title, cwd: dir || null, prompt: firstMsg, meta: { ...meta, work: { origin: 'manual' } } })).session
-              : await api.post<Session>(`/workspaces/${launchWs}/sessions`, { kind: 'agent', provider, title, cwd: dir || null, meta })
+              ? (await api.post<{ session: Session }>(`/workspaces/${encodeURIComponent(launchWs)}/sessions/open`, { provider, title, cwd: dir || null, prompt: firstMsg, meta: { ...meta, work: { origin: 'manual' } } })).session
+              : await api.post<Session>(`/workspaces/${encodeURIComponent(launchWs)}/sessions`, { kind: 'agent', provider, title, cwd: dir || null, meta })
             : firstMsg
               ? await ws.openSessionWithPrompt({ provider, title, cwd: dir || null, prompt: firstMsg, meta }, opts)
               : await ws.createSessionQuiet({ kind: 'agent', provider, title, cwd: dir || null, meta }, opts);

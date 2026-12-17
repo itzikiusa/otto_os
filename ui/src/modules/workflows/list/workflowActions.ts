@@ -14,7 +14,7 @@ import { canSeeScheduledBy } from '../scheduledBy';
 
 export async function createBlankWorkflow(wsId: string): Promise<Workflow | null> {
   try {
-    return await api.post<Workflow>(`/workspaces/${wsId}/workflows`, {
+    return await api.post<Workflow>(`/workspaces/${encodeURIComponent(wsId)}/workflows`, {
       name: 'Untitled workflow',
       graph: { nodes: [{ id: 'trigger', kind: 'manual_trigger', name: 'Start', x: 60, y: 80, params: null }], edges: [] },
     });
@@ -27,8 +27,8 @@ export async function createBlankWorkflow(wsId: string): Promise<Workflow | null
 /** A full copy of the current graph and instructions (fetched fresh, not the list row's). */
 export async function duplicateWorkflow(wsId: string, wf: Pick<Workflow, 'id'>): Promise<Workflow | null> {
   try {
-    const src = await api.get<Workflow>(`/workflows/${wf.id}`);
-    const copy = await api.post<Workflow>(`/workspaces/${wsId}/workflows`, {
+    const src = await api.get<Workflow>(`/workflows/${encodeURIComponent(wf.id)}`);
+    const copy = await api.post<Workflow>(`/workspaces/${encodeURIComponent(wsId)}/workflows`, {
       name: `${src.name} (copy)`,
       description: src.description,
       instructions: src.instructions,
@@ -61,7 +61,7 @@ export async function renameWorkflow(wf: Pick<Workflow, 'id' | 'name'>, expected
 }
 
 const isLive = (r: { status: string }) => r.status === 'pending' || r.status === 'running';
-const liveRuns = async (id: string) => (await api.get<Pick<RunListItem, 'id' | 'status'>[]>(`/workflows/${id}/runs?summary=true`)).filter(isLive).map((r) => r.id);
+const liveRuns = async (id: string) => (await api.get<Pick<RunListItem, 'id' | 'status'>[]>(`/workflows/${encodeURIComponent(id)}/runs?summary=true`)).filter(isLive).map((r) => r.id);
 
 /** The server refuses (409) to delete a workflow with live runs, so with runs
  *  going the confirm offers "Cancel N runs and delete": it cancels each, waits
@@ -109,7 +109,7 @@ export async function deleteWorkflow(wf: Pick<Workflow, 'id' | 'name'> & { works
     }
   }
   try {
-    await api.del(`/workflows/${wf.id}`);
+    await api.del(`/workflows/${encodeURIComponent(wf.id)}`);
     toasts.success('Workflow deleted', wf.name);
     return true;
   } catch (e) {

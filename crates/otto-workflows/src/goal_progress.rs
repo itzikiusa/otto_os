@@ -736,7 +736,12 @@ pub fn format_num(v: f64) -> String {
         return "0".into();
     }
     if (v - v.round()).abs() < 1e-9 {
-        format!("{}", v.round() as i64)
+        if v >= i64::MIN as f64 && v < i64::MAX as f64 {
+            format!("{}", v.round() as i64)
+        } else {
+            // Beyond i64: `as i64` would saturate to 9223372036854775807.
+            format!("{v:.0}")
+        }
     } else {
         let s = format!("{v:.1}");
         s.trim_end_matches('0').trim_end_matches('.').to_string()

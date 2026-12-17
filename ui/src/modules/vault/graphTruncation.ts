@@ -3,6 +3,10 @@
 // edge budget. Say how much is shown instead of silently drawing a part.
 import type { VaultGraphPayload } from '../../lib/api/types';
 
+/** Cached locale formatters shared by Vault graph/note views (zero per-render Intl churn). */
+export const VAULT_COLLATOR = new Intl.Collator();
+export const VAULT_INT_FMT = new Intl.NumberFormat();
+
 export interface TruncationNote {
   label: string;
   title: string;

@@ -2,7 +2,7 @@
   // Memory inspector: what the agent has learned, item by item, with where it
   // learned it (chat / Slack / Telegram / vault / run). Edit or forget one
   // item; the raw notes file stays editable below (AgentDocuments).
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { personalAgentsApi } from '../../lib/api/personalAgents';
   import { confirmer } from '../../lib/confirm.svelte';
   import { guardUnsaved } from '../../lib/leaveGuard';
@@ -48,20 +48,27 @@
 
   /** The agent `data` belongs to. */
   let dataFor = '';
+  let loadSeq = 0;
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    loadSeq++;
+  });
   async function load(): Promise<void> {
-    // After a fast switch an older agent's answer lands late: drop it.
+    // After a fast switch or overlapping reload an older answer lands late: drop it.
     const id = agentId;
+    const seq = ++loadSeq;
     loading = true;
     try {
       const next = await personalAgentsApi.memories(id);
-      if (id !== agentId) return;
+      if (destroyed || seq !== loadSeq || id !== agentId) return;
       data = next;
       dataFor = id;
       error = null;
     } catch (e) {
-      if (id === agentId) error = loadErrorText(e);
+      if (!destroyed && seq === loadSeq && id === agentId) error = loadErrorText(e);
     } finally {
-      if (id === agentId) loading = false;
+      if (!destroyed && seq === loadSeq && id === agentId) loading = false;
     }
   }
   $effect(() => {
@@ -91,7 +98,7 @@
   $effect(() => guardUnsaved(() => !!editingItem && draft !== editingItem.text, { what: 'a memory' }));
 
   async function submit(item: PersonalAgentMemoryItem, text: string | null): Promise<void> {
-    if (!data || dataFor !== agentId) return;
+    if (!data || dataFor !== agentId || busy) return;
     const id = agentId;
     busy = true;
     try {
@@ -101,27 +108,34 @@
         raw: item.raw,
         text,
       });
-      if (id !== agentId) return;
+      if (destroyed || id !== agentId) return;
+      loadSeq++;
+      loading = false;
       data = next;
       dataFor = id;
       editingKey = null;
       draft = '';
     } catch (e) {
-      if (id !== agentId) return;
+      if (destroyed || id !== agentId) return;
       toasts.error(text === null ? 'Couldn’t forget that memory' : 'Couldn’t save that memory', loadErrorText(e));
       void load();
     } finally {
-      if (id === agentId) busy = false;
+      if (!destroyed && id === agentId) busy = false;
     }
   }
 
   async function forget(item: PersonalAgentMemoryItem): Promise<void> {
+    const targetAgent = agentId;
+    const targetVersion = data?.version;
+    if (!targetAgent || targetVersion === undefined || dataFor !== targetAgent) return;
     const ok = await confirmer.ask(`Forget “${item.text}”? The agent won’t see it in its next run or chat.`, {
       title: 'Forget memory',
       confirmLabel: 'Forget',
       danger: true,
     });
-    if (ok) await submit(item, null);
+    if (ok && !destroyed && agentId === targetAgent && dataFor === targetAgent && data?.version === targetVersion) {
+      await submit(item, null);
+    }
   }
 </script>
 

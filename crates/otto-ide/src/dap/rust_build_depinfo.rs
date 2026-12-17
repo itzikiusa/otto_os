@@ -46,7 +46,34 @@ pub(super) fn find_workspace_root(
 /// Parse Cargo/rustc Makefile-style `.d` dep-info content into prerequisite paths,
 /// handling `\ ` escaped spaces, `\#`, `\:`, and `\` line continuations.
 pub(super) fn parse_cargo_dep_info(raw: &str) -> Vec<PathBuf> {
-    let joined = raw.replace("\\\r\n", " ").replace("\\\n", " ");
+    let joined: std::borrow::Cow<'_, str> = if raw.contains("\\\n") || raw.contains("\\\r\n") {
+        let b = raw.as_bytes();
+        let mut s = String::with_capacity(raw.len());
+        let (mut i, mut start) = (0, 0);
+        while i < b.len() {
+            if b[i] == b'\\' {
+                let skip = if b.get(i + 1) == Some(&b'\n') {
+                    2
+                } else if b.get(i + 1) == Some(&b'\r') && b.get(i + 2) == Some(&b'\n') {
+                    3
+                } else {
+                    0
+                };
+                if skip > 0 {
+                    s.push_str(&raw[start..i]);
+                    s.push(' ');
+                    i += skip;
+                    start = i;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        s.push_str(&raw[start..]);
+        std::borrow::Cow::Owned(s)
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
     let mut out = BTreeSet::new();
     for line in joined.lines() {
         let trimmed = line.trim();
@@ -235,5 +262,28 @@ pub(super) fn hash_single_file(h: &mut Sha256, path: &Path) {
             h.update(mt.as_secs().to_le_bytes());
             h.update(mt.subsec_nanos().to_le_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perf_guard_parse_cargo_dep_info_continuations_parity() {
+        let plain = "target/debug/app: src/main.rs src/lib.rs\n";
+        assert_eq!(
+            parse_cargo_dep_info(plain),
+            vec![PathBuf::from("src/lib.rs"), PathBuf::from("src/main.rs")]
+        );
+        let continued = "target/debug/app: src/a.rs \\\n src/b.rs \\\r\n src/with\\ space.rs\n";
+        assert_eq!(
+            parse_cargo_dep_info(continued),
+            vec![
+                PathBuf::from("src/a.rs"),
+                PathBuf::from("src/b.rs"),
+                PathBuf::from("src/with space.rs"),
+            ]
+        );
     }
 }

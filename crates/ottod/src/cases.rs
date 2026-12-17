@@ -488,9 +488,11 @@ fn load_cases(path: &Path, has_subject: bool) -> Result<Vec<CaseSpec>, String> {
         }
         if spec
             .timeout_secs
-            .is_some_and(|t| !(t > 0.0 && t.is_finite()))
+            .is_some_and(|t| !(t > 0.0 && t <= 86_400.0 && Duration::try_from_secs_f64(t).is_ok()))
         {
-            return Err(bad("timeout_secs must be a number above 0".into()));
+            return Err(bad(
+                "timeout_secs must be a finite number in (0, 86400]".into()
+            ));
         }
         if spec.cmd.contains("{subject}") && !has_subject {
             return Err(bad("cmd uses {subject}: pass --subject <command>".into()));
@@ -548,14 +550,19 @@ fn run_case(cmd: &str, stdin: Option<&str>, timeout_secs: f64, cwd: &Path) -> Re
     let pid = Pid::from_raw(child.id() as i32);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || tx.send(child.wait()));
-    let status = rx.recv_timeout(Duration::from_secs_f64(timeout_secs));
+    let timeout = Duration::try_from_secs_f64(timeout_secs)
+        .unwrap_or_else(|_| Duration::from_secs(86_400))
+        .min(Duration::from_secs(86_400));
+    let status = rx.recv_timeout(timeout);
     let ms = (start.elapsed().as_secs_f64() * 1_000_000.0).round() / 1000.0;
     if let Some(pid) = pid {
         let _ = kill_process_group(pid, Signal::KILL);
     }
     // A detached descendant (its own session) can hold the pipes open past the
     // group kill: the readers get until the timeout (at least 1 s), no longer.
-    let deadline = (start + Duration::from_secs_f64(timeout_secs))
+    let deadline = start
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(1))
         .max(Instant::now() + Duration::from_secs(1));
     let mut held = false;
     let mut take = |rx: Option<mpsc::Receiver<(Vec<u8>, bool)>>| {
@@ -1497,6 +1504,10 @@ mod tests {
         );
         refused(
             "{\"name\": \"a\", \"cmd\": \"true\", \"timeout_secs\": 0}\n",
+            "timeout_secs must be",
+        );
+        refused(
+            "{\"name\": \"a\", \"cmd\": \"true\", \"timeout_secs\": 1e20}\n",
             "timeout_secs must be",
         );
         refused(

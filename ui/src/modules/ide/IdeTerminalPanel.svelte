@@ -1,7 +1,7 @@
 <script module lang="ts">
   import { pruneIdeTerminalTabs, type IdeTerminalTabEntry as IdeTermTab } from './store/ideTerminalTabs';
 
-  let savedTabs = $state<IdeTermTab[]>([]);
+  let savedTabs = $state.raw<IdeTermTab[]>([]);
   // The selected shell per project (I3-19): coming back to A selects A's shell, not its first.
   let savedActiveByTarget = $state<Record<string, string | null>>({});
   let savedSplit = $state(false);
@@ -89,11 +89,17 @@
     }
   });
 
+  const TAB_NUM_RE = /(\d+)/;
   const targetTabs = $derived(savedTabs.filter((t) => t.targetKey === targetKey));
   /** Next tab number: one past the highest shown, so Kill + New never repeats a label. */
-  const nextTabNumber = $derived(
-    1 + Math.max(0, ...targetTabs.map((t) => Number(/(\d+)/.exec(t.label)?.[1] ?? 0))),
-  );
+  const nextTabNumber = $derived.by(() => {
+    let max = 0;
+    for (const t of targetTabs) {
+      const n = Number(TAB_NUM_RE.exec(t.label)?.[1] ?? 0);
+      if (n > max) max = n;
+    }
+    return 1 + max;
+  });
   const activeTab = $derived(
     targetTabs.find((t) => t.id === savedActiveByTarget[targetKey]) ?? targetTabs[0] ?? null,
   );

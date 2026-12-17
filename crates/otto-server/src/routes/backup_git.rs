@@ -158,8 +158,11 @@ impl Snapshot {
                 .ok_or_else(|| invalid("Invalid file entry"))?
                 .remove("content_base64");
         }
+        let files_bytes = files
+            .values()
+            .fold(0usize, |acc, v| acc.saturating_add(v.len()));
         if files.len() > files::MAX_ENTRIES
-            || files.values().map(Vec::len).sum::<usize>() > files::MAX_TOTAL
+            || files_bytes > files::MAX_TOTAL
             || files.values().any(|v| v.len() > files::MAX_FILE)
         {
             return Err(invalid("Snapshot exceeds file count or size limits"));
@@ -171,7 +174,7 @@ impl Snapshot {
             entries,
         })?;
         if manifest_bytes.len() > files::MAX_FILE
-            || manifest_bytes.len() + files.values().map(Vec::len).sum::<usize>() > files::MAX_TOTAL
+            || manifest_bytes.len().saturating_add(files_bytes) > files::MAX_TOTAL
         {
             return Err(invalid("Snapshot manifest or total exceeds size limits"));
         }

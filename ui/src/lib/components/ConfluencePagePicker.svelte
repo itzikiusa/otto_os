@@ -27,7 +27,7 @@
   } = $props();
 
   let q = $state('');
-  let hits = $state<ConfluencePageSummary[]>([]);
+  let hits = $state.raw<ConfluencePageSummary[]>([]);
   let searching = $state(false);
   let error = $state('');
   let open = $state(false);

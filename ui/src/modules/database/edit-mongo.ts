@@ -54,12 +54,14 @@ function mongoCall(source: string): { args: string[]; rest: string } | null {
   return null;
 }
 
+const MONGO_PROJ_KEY = `(?:[A-Za-z_][\\w-]*|"[^".$\\\\]*"|'[^'.$\\\\]*')`;
+const MONGO_PROJ_FIELD = `${MONGO_PROJ_KEY}\\s*:\\s*(?:0|1|true|false)`;
+const DIRECT_MONGO_PROJ_RE = new RegExp(`^\\{\\s*(?:${MONGO_PROJ_FIELD}(?:\\s*,\\s*${MONGO_PROJ_FIELD})*\\s*,?)?\\s*\\}$`);
+
 /** Only direct inclusion/exclusion projections preserve field provenance.
  * Computed expressions can replace _id with another document's key. */
 function directMongoProjection(source: string): boolean {
-  const key = `(?:[A-Za-z_][\\w-]*|"[^".$\\\\]*"|'[^'.$\\\\]*')`;
-  const field = `${key}\\s*:\\s*(?:0|1|true|false)`;
-  return new RegExp(`^\\{\\s*(?:${field}(?:\\s*,\\s*${field})*\\s*,?)?\\s*\\}$`).test(source);
+  return DIRECT_MONGO_PROJ_RE.test(source);
 }
 
 /** Prove a complete single-collection find and direct projection before any

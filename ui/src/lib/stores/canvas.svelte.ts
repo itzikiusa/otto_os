@@ -153,7 +153,7 @@ class CanvasStore {
       // List row back, not the doc (SD-22); guarded by the last stamp seen.
       const guard = this.#stamps.get(id);
       const body = guard ? { doc, expect_updated_at: guard } : { doc };
-      const row = await api.put<{ updated_at?: string } | null>(`/canvas/scenes/${id}?summary=true`, body);
+      const row = await api.put<{ updated_at?: string } | null>(`/canvas/scenes/${encodeURIComponent(id)}?summary=true`, body);
       sent = true;
       if (context !== this.#saveContext) return;
       if (row?.updated_at) this.#stamps.set(id, row.updated_at);
@@ -212,7 +212,7 @@ class CanvasStore {
     if (!wsId) throw new Error(NO_WORKSPACE);
     const title = `${row?.title ?? this.scene?.title ?? 'Canvas'} (my copy)`;
     const context = this.#saveContext, visit = this.#openSequence;
-    const copy = await api.post<CanvasScene>(`/workspaces/${wsId}/canvas/scenes`, { title, doc: c.doc });
+    const copy = await api.post<CanvasScene>(`/workspaces/${encodeURIComponent(wsId)}/canvas/scenes`, { title, doc: c.doc });
     if (context !== this.#saveContext) return null;
     await this.loadScenes().catch(() => {});
     if (this.conflict !== c || this.#openSequence !== visit) return copy;
@@ -246,7 +246,7 @@ class CanvasStore {
   async create(title: string, doc?: unknown, storyId?: string | null): Promise<CanvasScene> {
     const wsId = ws.currentId;
     if (!wsId) throw new Error(NO_WORKSPACE);
-    const created = await api.post<CanvasScene>(`/workspaces/${wsId}/canvas/scenes`, {
+    const created = await api.post<CanvasScene>(`/workspaces/${encodeURIComponent(wsId)}/canvas/scenes`, {
       title,
       doc: doc ?? emptyScene(title),
       story_id: storyId ?? null,
@@ -262,7 +262,7 @@ class CanvasStore {
     try {
       // `?files=ref`: Excalidraw images stay `otto-canvas-file:<sha>` refs —
       // the board fetches each once (immutable) instead of a multi-MB doc.
-      const row = await api.get<CanvasScene>(`/canvas/scenes/${id}?files=ref`);
+      const row = await api.get<CanvasScene>(`/canvas/scenes/${encodeURIComponent(id)}?files=ref`);
       if (sequence !== this.#openSequence) return;
       // Reload theirs commits the discard only after a successful read, and
       // only for the exact draft the person chose to discard.
@@ -315,7 +315,7 @@ class CanvasStore {
     const context = this.#saveContext;
     await this.#writes.get(id)?.catch(() => {});
     if (context !== this.#saveContext) return;
-    await api.del(`/canvas/scenes/${id}`);
+    await api.del(`/canvas/scenes/${encodeURIComponent(id)}`);
     this.#drafts.delete(id);
     this.#stamps.delete(id);
     this.#clearConflict(id);
@@ -335,7 +335,7 @@ class CanvasStore {
     // scene's agent session to it (same guard `open()` uses).
     const seq = this.#openSequence;
     try {
-      const row = await api.get<CanvasScene>(`/canvas/scenes/${id}?files=ref`);
+      const row = await api.get<CanvasScene>(`/canvas/scenes/${encodeURIComponent(id)}?files=ref`);
       if (id !== this.currentId || seq !== this.#openSequence) return;
       this.sessionId = row.session_id;
     } catch {
@@ -504,7 +504,7 @@ class CanvasStore {
 
   /** A scene's version history, newest first (C5; no documents). */
   async listVersions(id: string): Promise<CanvasSceneVersion[]> {
-    return api.get<CanvasSceneVersion[]>(`/canvas/scenes/${id}/versions`);
+    return api.get<CanvasSceneVersion[]>(`/canvas/scenes/${encodeURIComponent(id)}/versions`);
   }
 
   /** Restore a version. Pending saves land first (so they can't overwrite the
@@ -520,7 +520,7 @@ class CanvasStore {
     const dropped = this.#drafts.get(id); // the unsaved edits the restore replaces
     const posted = (async () => {
       await previous?.catch(() => {});
-      return api.post<CanvasScene>(`/canvas/scenes/${id}/versions/${versionId}/restore?files=ref`, {});
+      return api.post<CanvasScene>(`/canvas/scenes/${encodeURIComponent(id)}/versions/${encodeURIComponent(versionId)}/restore?files=ref`, {});
     })();
     const write = posted.then(() => {});
     write.catch(() => {}); // the failure surfaces via `posted`; the chain link must not go unhandled
@@ -578,7 +578,7 @@ class CanvasStore {
       if (context !== this.#saveContext) return;
       const guard = this.#stamps.get(id);
       const body = guard ? { ...patch, expect_updated_at: guard } : patch;
-      const row = await api.put<{ updated_at?: string } | null>(`/canvas/scenes/${id}?summary=true`, body);
+      const row = await api.put<{ updated_at?: string } | null>(`/canvas/scenes/${encodeURIComponent(id)}?summary=true`, body);
       if (context !== this.#saveContext) return;
       if (row?.updated_at && guard && this.#stamps.get(id) === guard) this.#stamps.set(id, row.updated_at);
       if (this.currentId === id) {
@@ -609,7 +609,7 @@ class CanvasStore {
     this.#pinnedSource = null;
     const body = { prompt, mode };
     if (this.currentId) {
-      return api.post<AssistResult>(`/canvas/scenes/${this.currentId}/assist`, body);
+      return api.post<AssistResult>(`/canvas/scenes/${encodeURIComponent(this.currentId)}/assist`, body);
     }
     return api.post<AssistResult>(`/canvas/assist/preview`, body);
   }
@@ -620,7 +620,7 @@ class CanvasStore {
    *  of the agent's PTY. */
   async stopAssist(): Promise<boolean> {
     if (!this.currentId) return false;
-    const r = await api.post<{ stopping: boolean }>(`/canvas/scenes/${this.currentId}/assist/stop`, {});
+    const r = await api.post<{ stopping: boolean }>(`/canvas/scenes/${encodeURIComponent(this.currentId)}/assist/stop`, {});
     return r.stopping;
   }
 
@@ -639,7 +639,7 @@ class CanvasStore {
       if (context !== this.#saveContext || this.currentId !== sceneId) return false;
       const epoch = this.#saveEpoch;
       const pending = this.#drafts.get(sceneId);
-      const row = await api.get<CanvasScene>(`/canvas/scenes/${sceneId}?files=ref`);
+      const row = await api.get<CanvasScene>(`/canvas/scenes/${encodeURIComponent(sceneId)}?files=ref`);
       if (context !== this.#saveContext || this.currentId !== sceneId) return false;
       if (this.#saveEpoch !== epoch || this.dirty || this.#drafts.get(sceneId) !== pending) {
         if (this.#savedSource !== null) this.#pinnedSource = this.#savedSource;

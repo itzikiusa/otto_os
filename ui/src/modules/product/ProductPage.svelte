@@ -7,7 +7,7 @@
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import { storyStage } from '../../lib/status';
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { recallSelection, rememberSelection } from '../../lib/lastSelection';
   import { router } from '../../lib/router.svelte'; import { usePageActive } from '../../lib/pageActive.svelte';
@@ -24,6 +24,7 @@
     buildMoveToEpicMenuItems,
     buildStoryMenuItems,
     buildStoryTagsMap,
+    captureSubMenuTarget,
     collectAllTags,
     filterStories,
     flattenTreeOrder,
@@ -113,12 +114,13 @@
     else ctxMenu.showAt(e, items);
   }
 
+  let subMenuTimer: ReturnType<typeof setTimeout> | null = null;
+  onDestroy(() => { if (subMenuTimer) { clearTimeout(subMenuTimer); subMenuTimer = null; } });
+  const deferSubMenu = (fn: () => void) => { if (subMenuTimer) clearTimeout(subMenuTimer); subMenuTimer = setTimeout(() => { subMenuTimer = null; fn(); }, 0); };
   /** Inside an epic: **Add child ▾** → Story · Doc (a folder is asked for). */
-  function addChildMenu(e: MouseEvent, epic: ProductStory): void {
-    ctxMenu.show(e, [
-      { label: 'Story (full tab strip)', icon: 'file', action: () => void addChild(epic, 'story') },
-      { label: 'Doc (lightweight note / spec section)', icon: 'note', action: () => void addChild(epic, 'doc') },
-    ]);
+  function addChildMenu(e: MouseEvent | KeyboardEvent | Element | null, epic: ProductStory): void {
+    const items = [{ label: 'Story (full tab strip)', icon: 'file' as const, action: () => void addChild(epic, 'story') }, { label: 'Doc (lightweight note / spec section)', icon: 'note' as const, action: () => void addChild(epic, 'doc') }];
+    if (e instanceof Element || e === null) ctxMenu.showAt(e, items); else ctxMenu.show(e, items);
   }
   async function addChild(epic: ProductStory, kind: TreeKind): Promise<void> {
     if (!(await product.mayLeaveDraft())) return;
@@ -145,22 +147,17 @@
   /** Right-click / ⋯ on a story row: Move to epic… · Set folder… · Mark as epic ·
    *  Detach from epic · Delete. */
   function storyMenu(e: MouseEvent | KeyboardEvent, s: ProductStory, node?: TreeNode): void {
-    // Nested menus: ContextMenu runs `action()` THEN closes, so defer sub-menus.
+    const target = captureSubMenuTarget(e);
     ctxMenu.show(e, buildStoryMenuItems({
-      story: s, node,
-      onAddChild: () => setTimeout(() => addChildMenu(e as MouseEvent, s), 0),
-      onMoveToEpic: () => setTimeout(() => moveToEpicMenu(e, s), 0),
-      onSetFolder: () => void setFolder(s),
-      onDetach: () => void detach(s),
-      onMark: (kind) => void mark(s, kind),
-      onDelete: () => void deleteStory(s),
+      story: s, node, onAddChild: () => deferSubMenu(() => addChildMenu(target, s)), onMoveToEpic: () => deferSubMenu(() => moveToEpicMenu(target, s)),
+      onSetFolder: () => void setFolder(s), onDetach: () => void detach(s), onMark: (kind) => void mark(s, kind), onDelete: () => void deleteStory(s),
     }));
   }
   /** Picker: every top-level row can become the parent (epics first). */
-  function moveToEpicMenu(e: MouseEvent | KeyboardEvent, s: ProductStory): void {
-    ctxMenu.show(e, buildMoveToEpicMenuItems(product.tree, s, (epic) => void moveTo(s, epic)), {
-      filter: true, filterPlaceholder: 'Find an epic…', maxVisible: 12,
-    });
+  function moveToEpicMenu(e: MouseEvent | KeyboardEvent | Element | null, s: ProductStory): void {
+    const items = buildMoveToEpicMenuItems(product.tree, s, (epic) => void moveTo(s, epic));
+    const opts = { filter: true, filterPlaceholder: 'Find an epic…', maxVisible: 12 };
+    if (e instanceof Element || e === null) ctxMenu.showAt(e, items, opts); else ctxMenu.show(e, items, opts);
   }
   async function moveTo(s: ProductStory, epic: ProductStory): Promise<void> {
     try {

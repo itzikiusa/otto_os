@@ -157,7 +157,7 @@ pub async fn start(
     if let Some(scope) = auth["scope"].as_str().filter(|s| !s.is_empty()) {
         url.query_pairs_mut().append_pair("scope", scope);
     }
-    let mut map = flows().lock().unwrap();
+    let mut map = lock_flows();
     purge(&mut map);
     if map.len() >= 256 {
         return Err(invalid(
@@ -195,7 +195,7 @@ pub async fn callback(
     State(ctx): State<ServerCtx>,
 ) -> Html<&'static str> {
     let flow = {
-        let mut map = flows().lock().unwrap();
+        let mut map = lock_flows();
         purge(&mut map);
         match claim(&mut map,&q.state) {
             Some(flow) => flow,
@@ -214,7 +214,7 @@ pub async fn callback(
             Err("Provider returned no authorization code.".into())
         };
         let success = result.is_ok();
-        if let Some(flow) = flows().lock().unwrap().get_mut(&q.state) {
+        if let Some(flow) = lock_flows().get_mut(&q.state) {
             flow.status = if success { "completed" } else { "failed" }.into();
             flow.error = result.err();
             flow.verifier.clear();
@@ -406,7 +406,7 @@ pub async fn status(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Value>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
-    let map = flows().lock().unwrap();
+    let map = lock_flows();
     let flow = map
         .get(&id)
         .filter(|f| {
@@ -417,6 +417,11 @@ pub async fn status(
         json!({"status":flow.status,"error":flow.error,"request_id":flow.request_id}),
     ))
 }
+
+fn lock_flows() -> std::sync::MutexGuard<'static, HashMap<String, Flow>> {
+    flows().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,5 +502,18 @@ mod tests {
             .await
             .unwrap();
         assert!(fresh_actor(&pool, &"u".into()).await.is_err());
+    }
+
+    #[test]
+    fn lock_flows_recovers_after_poison() {
+        let _ = std::thread::spawn(|| {
+            let _g = flows().lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(flows().is_poisoned());
+        let guard = lock_flows();
+        drop(guard);
+        flows().clear_poison();
     }
 }

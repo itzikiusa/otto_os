@@ -32,7 +32,14 @@
   const devStatus = $derived(issue.dev);
   const devLoading = $derived(issue.devLoading);
   const devError = $derived(issue.devError);
-  const checked = $derived(issue.checkedAt ? new Date(issue.checkedAt).toLocaleString() : '');
+  const JIRA_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtFull = (v: string | number | null | undefined): string => {
+    if (v == null || v === '') return '';
+    if (typeof v === 'number' && !Number.isFinite(v)) return '';
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? '' : JIRA_FULL_FMT.format(d);
+  };
+  const checked = $derived(fmtFull(issue.checkedAt));
 
   async function retryIssue(): Promise<void> {
     await issue.load();
@@ -90,7 +97,7 @@
     {:else if issueError}
       <LoadState what="Jira details" variant="compact" error={issueError} empty onretry={() => void retryIssue()} />
       <p class="jira-source" data-testid="jira-source">
-        Saved story may be out of date. {checked ? 'Last Jira check' : 'Story saved'} · {checked || new Date(story.updated_at).toLocaleString()}
+        Saved story may be out of date. {checked ? 'Last Jira check' : 'Story saved'} · {checked || fmtFull(story.updated_at)}
       </p>
     {:else if issueFull}
       {#if checked}<p class="jira-source" data-testid="jira-source">Jira checked · {checked}</p>{/if}

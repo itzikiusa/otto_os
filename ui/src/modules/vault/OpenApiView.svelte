@@ -5,10 +5,27 @@
   // $ref resolution. Deliberately dependency-free (no swagger-ui) so it stays
   // light and matches the app's look.
 
-  /* eslint-disable @typescript-eslint/no-explicit-any */
+  import { untrack } from 'svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import {
+    OPENAPI_METHODS,
+    derefOpenApiSchema,
+    hasExpandableSchemaChildren,
+    openApiBodySchemas,
+    openApiExample,
+    openApiParams,
+    openApiResponses,
+    openApiTypeLabel,
+    pruneOpenOps,
+    type OpenApiInfo,
+    type OpenApiOpEntry,
+    type OpenApiOperation,
+    type OpenApiPathItem,
+    type OpenApiSchema,
+    type OpenApiSpec,
+  } from './openApiHelpers';
 
-  let { spec }: { spec: Record<string, any> } = $props();
+  let { spec }: { spec: OpenApiSpec } = $props();
 
   // Operation bodies (parameter tables, request/response schema trees up to 5
   // deep) are built only for the operations the user has OPENED. A 300–500
@@ -24,34 +41,23 @@
     openOps = next;
   }
 
-  const METHODS = ['get', 'post', 'put', 'patch', 'delete', 'options', 'head'] as const;
-
-  interface Op {
-    method: string;
-    path: string;
-    summary: string;
-    deprecated: boolean;
-    op: any;
-    /** Owning path item — carries shared (path-level) parameters. */
-    item: any;
-  }
-
-  const info = $derived((spec.info ?? {}) as Record<string, any>);
+  const info = $derived<OpenApiInfo>(spec.info ?? {});
   const servers = $derived.by(() => {
-    if (Array.isArray(spec.servers)) return spec.servers.map((s: any) => String(s?.url ?? ''));
-    if (spec.host) return [`${(spec.schemes?.[0] as string) ?? 'https'}://${spec.host}${spec.basePath ?? ''}`];
+    if (Array.isArray(spec.servers)) return spec.servers.map((s) => String(s?.url ?? ''));
+    if (spec.host) return [`${spec.schemes?.[0] ?? 'https'}://${spec.host}${spec.basePath ?? ''}`];
     return [];
   });
 
   /** tag → operations (spec order preserved; untagged land in 'default'). */
   const groups = $derived.by(() => {
-    const out = new Map<string, Op[]>();
-    const paths = (spec.paths ?? {}) as Record<string, any>;
+    const out = new Map<string, OpenApiOpEntry[]>();
+    const paths = spec.paths ?? {};
     for (const [p, item] of Object.entries(paths)) {
       if (!item || typeof item !== 'object') continue;
-      for (const m of METHODS) {
-        const op = item[m];
-        if (!op || typeof op !== 'object') continue;
+      for (const m of OPENAPI_METHODS) {
+        const rawOp = (item as OpenApiPathItem)[m];
+        if (!rawOp || typeof rawOp !== 'object') continue;
+        const op = rawOp as OpenApiOperation;
         const tag = Array.isArray(op.tags) && op.tags.length ? String(op.tags[0]) : 'default';
         if (!out.has(tag)) out.set(tag, []);
         out.get(tag)!.push({
@@ -60,112 +66,32 @@
           summary: String(op.summary ?? op.operationId ?? ''),
           deprecated: !!op.deprecated,
           op,
-          item,
+          item: item as OpenApiPathItem,
         });
       }
     }
     return out;
   });
 
-  /** Resolve a local $ref against components.schemas / definitions. */
-  function deref(s: any, seen: Set<string>): { schema: any; name: string | null } {
-    if (s && typeof s === 'object' && typeof s.$ref === 'string') {
-      const name = s.$ref.split('/').pop() ?? '';
-      if (seen.has(s.$ref)) return { schema: null, name }; // cycle — show the name only
-      const target = spec.components?.schemas?.[name] ?? spec.definitions?.[name];
-      if (target) {
-        seen.add(s.$ref);
-        return { schema: target, name };
-      }
-      return { schema: null, name };
-    }
-    return { schema: s, name: null };
-  }
+  const deref = (s: OpenApiSchema | null | undefined, seen: Set<string>) => derefOpenApiSchema(spec, s, seen);
+  const typeLabel = openApiTypeLabel;
+  const bodySchemas = (op: OpenApiOperation) => openApiBodySchemas(spec, op);
+  const responses = openApiResponses;
+  const params = (op: OpenApiOperation, pathItem: OpenApiPathItem | undefined) => openApiParams(spec, op, pathItem);
+  const example = (op: OpenApiOperation) => openApiExample(spec, op);
 
-  function typeLabel(s: any): string {
-    if (!s || typeof s !== 'object') return '';
-    if (s.$ref) return String(s.$ref).split('/').pop() ?? 'object';
-    let t = String(s.type ?? (s.properties ? 'object' : s.items ? 'array' : ''));
-    if (t === 'array' && s.items) t = `${typeLabel(s.items)}[]`;
-    if (s.format) t += ` (${s.format})`;
-    if (Array.isArray(s.enum)) t += ` ∈ {${s.enum.slice(0, 6).join(', ')}${s.enum.length > 6 ? ', …' : ''}}`;
-    return t;
-  }
-
-  function bodySchemas(op: any): { mime: string; schema: any }[] {
-    const out: { mime: string; schema: any }[] = [];
-    const content = op.requestBody?.content;
-    if (content && typeof content === 'object') {
-      for (const [mime, c] of Object.entries(content as Record<string, any>)) {
-        out.push({ mime, schema: c?.schema });
-      }
-    }
-    // swagger 2: body parameter
-    for (const raw of op.parameters ?? []) {
-      const p = derefParam(raw);
-      if (p?.in === 'body' && p.schema) out.push({ mime: 'body', schema: p.schema });
-    }
-    return out;
-  }
-
-  function responses(op: any): { code: string; desc: string; schema: any }[] {
-    const out: { code: string; desc: string; schema: any }[] = [];
-    for (const [code, r] of Object.entries((op.responses ?? {}) as Record<string, any>)) {
-      let schema = r?.schema ?? null; // swagger 2
-      const content = r?.content;
-      if (!schema && content && typeof content === 'object') {
-        const first = Object.values(content as Record<string, any>)[0];
-        schema = first?.schema ?? null;
-      }
-      out.push({ code, desc: String(r?.description ?? ''), schema });
-    }
-    return out;
-  }
-
-  /** Resolve a parameter-level $ref (components.parameters / swagger-2 root
-   *  `parameters`) — schema deref alone left ref'd params as blank rows with
-   *  the ref tail leaking into the type column. */
-  function derefParam(p: any): any {
-    if (p && typeof p === 'object' && typeof p.$ref === 'string') {
-      const name = p.$ref.split('/').pop() ?? '';
-      return spec.components?.parameters?.[name] ?? spec.parameters?.[name] ?? p;
-    }
-    return p;
-  }
-
-  /** Operation + path-item level parameters, $ref-resolved; op-level wins on
-   *  (name, in) collisions per the OpenAPI merge rule. */
-  function params(op: any, pathItem: any): any[] {
-    const own = ((op.parameters ?? []) as any[]).map(derefParam);
-    const shared = ((pathItem?.parameters ?? []) as any[])
-      .map(derefParam)
-      .filter((s: any) => s && !own.some((o: any) => o?.name === s.name && o?.in === s.in));
-    return [...own, ...shared].filter((p: any) => p && p.in !== 'body');
-  }
-
-  function example(op: any): string | null {
-    const bodies = bodySchemas(op);
-    for (const b of bodies) {
-      const c = op.requestBody?.content?.[b.mime];
-      const ex = c?.example ?? (c?.examples ? Object.values(c.examples)[0] : null);
-      if (ex !== null && ex !== undefined) {
-        const v = (ex as any)?.value ?? ex;
-        try {
-          return JSON.stringify(v, null, 2);
-        } catch {
-          return String(v);
-        }
-      }
-    }
-    return null;
-  }
+  $effect(() => {
+    const currentGroups = groups;
+    const pruned = untrack(() => pruneOpenOps(openOps, currentGroups));
+    if (pruned) openOps = pruned;
+  });
 </script>
 
-{#snippet schemaTree(raw: any, depth: number, seen: Set<string>)}
+{#snippet schemaTree(raw: OpenApiSchema | null | undefined, depth: number, seen: Set<string>)}
   {@const r = deref(raw, seen)}
   {#if r.schema && typeof r.schema === 'object' && depth <= 5}
-    {@const props = (r.schema.properties ?? {}) as Record<string, any>}
-    {@const required = new Set((r.schema.required ?? []) as string[])}
+    {@const props = r.schema.properties ?? {}}
+    {@const required = new Set(Array.isArray(r.schema.required) ? r.schema.required : [])}
     {#if Object.keys(props).length > 0}
       <ul class="schema">
         {#each Object.entries(props) as [k, v] (k)}
@@ -174,7 +100,7 @@
             <span class="pname" class:req={required.has(k)}>{k}</span>
             <span class="ptype">{typeLabel(v)}</span>
             {#if v?.description}<span class="pdesc">— {v.description}</span>{/if}
-            {#if child.schema?.properties || v?.items}
+            {#if hasExpandableSchemaChildren(child.schema, v)}
               {@render schemaTree(v?.items ?? v, depth + 1, new Set(seen))}
             {/if}
           </li>
@@ -214,7 +140,7 @@
       <h3>{tag}</h3>
       {#each ops as o (o.method + o.path)}
         {@const key = `${tag}\u0001${o.method} ${o.path}`}
-        <details class="op" ontoggle={(e) => toggleOp(key, e)}>
+        <details class="op" open={openOps.has(key)} ontoggle={(e) => toggleOp(key, e)}>
           <summary>
             <span class="method {o.method}">{o.method.toUpperCase()}</span>
             <code class="path" class:deprecated={o.deprecated}>{o.path}</code>
@@ -222,6 +148,7 @@
           </summary>
           {#if openOps.has(key)}
           {@const ps = params(o.op, o.item)}
+          {@const ex = example(o.op)}
           <div class="op-body">
             {#if o.op.description}<p class="desc">{o.op.description}</p>{/if}
 
@@ -252,9 +179,9 @@
               {@render schemaTree(b.schema, 0, new Set())}
             {/each}
 
-            {#if example(o.op)}
+            {#if ex}
               <h4>Example</h4>
-              <pre class="ex">{example(o.op)}</pre>
+              <pre class="ex">{ex}</pre>
             {/if}
 
             <h4>Responses</h4>
@@ -327,6 +254,10 @@
     border-radius: var(--radius-m);
     margin: 6px 0;
     overflow: hidden;
+  }
+  .op:not([open]) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 38px;
   }
   .op summary {
     display: flex;

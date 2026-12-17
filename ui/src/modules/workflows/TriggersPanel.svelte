@@ -259,7 +259,7 @@
     const before = mutationSeq, seq = ++loadSeq;
     loading = true;
     try {
-      const ts = await api.get<WorkflowTrigger[]>(`/workflows/${workflowId}/triggers`);
+      const ts = await api.get<WorkflowTrigger[]>(`/workflows/${encodeURIComponent(workflowId)}/triggers`);
       if (!alive || before !== mutationSeq || seq !== loadSeq) return;
       triggers = ts;
       loadError = null;
@@ -295,7 +295,7 @@
       run: async (signal) => {
         if (loading) return;
         const before = mutationSeq, seq = loadSeq;
-        const ts = await api.bg.get<WorkflowTrigger[]>(`/workflows/${id}/triggers`, signal);
+        const ts = await api.bg.get<WorkflowTrigger[]>(`/workflows/${encodeURIComponent(id)}/triggers`, signal);
         if (signal.aborted || !alive || before !== mutationSeq || seq !== loadSeq) return;
         triggers = ts;
         ontriggers?.(ts);
@@ -386,8 +386,8 @@
       if (!ok || !alive) return;
     }
     await receiveTrigger(saveTriggerOnce(workflowId, () => editingId
-      ? api.patch<WorkflowTrigger>(`/workflow-triggers/${editingId}`, { spec, expected_revision: originalRevision })
-      : api.post<WorkflowTrigger>(`/workflows/${workflowId}/triggers`, { kind: form.kind, spec, enabled: true })));
+      ? api.patch<WorkflowTrigger>(`/workflow-triggers/${encodeURIComponent(editingId)}`, { spec, expected_revision: originalRevision })
+      : api.post<WorkflowTrigger>(`/workflows/${encodeURIComponent(workflowId)}/triggers`, { kind: form.kind, spec, enabled: true })));
   }
 
   async function receiveTrigger(request: Promise<WorkflowTrigger>): Promise<void> {
@@ -419,7 +419,7 @@
 
   async function toggle(t: WorkflowTrigger): Promise<void> {
     try {
-      const updated = await api.patch<WorkflowTrigger>(`/workflow-triggers/${t.id}`, {
+      const updated = await api.patch<WorkflowTrigger>(`/workflow-triggers/${encodeURIComponent(t.id)}`, {
         enabled: !t.enabled, expected_revision: t.revision,
       });
       if (!alive) return;
@@ -440,7 +440,7 @@
     );
     if (!ok) return;
     try {
-      await api.del(`/workflow-triggers/${t.id}`);
+      await api.del(`/workflow-triggers/${encodeURIComponent(t.id)}`);
       if (!alive) return;
       mutationSeq++;
       triggers = triggers.filter((x) => x.id !== t.id);

@@ -227,8 +227,10 @@
   const phoneHistory = $derived(viewport.isPhone && !viewport.short && repoView?.viewState().tab === 'graph' && !repoView?.viewState().resolving);
   /** Phone: the title's repo switcher — Focus, the open repos, any other, add. */
   function phoneRepoMenu(e: MouseEvent): void {
-    const open = git.openRepoIds.map((id) => git.allRepos.find((r) => r.id === id)).filter((r) => !!r);
-    const rest = git.allRepos.filter((r) => !git.openRepoIds.includes(r.id));
+    const byId = new Map(git.allRepos.map((r) => [r.id, r]));
+    const openIds = new Set(git.openRepoIds);
+    const open = git.openRepoIds.map((id) => byId.get(id)).filter((r): r is NonNullable<typeof r> => !!r);
+    const rest = git.allRepos.filter((r) => !openIds.has(r.id));
     ctxMenu.show(e, [
       { label: 'Focus', icon: 'zap', checked: focusView, pinned: true, action: () => setFocus(true) },
       ...open.map((r) => ({ label: r.name, icon: 'branch', checked: !focusView && r.id === git.activeRepoId, pinned: true, action: () => openRepo(r.id) })),
@@ -244,7 +246,8 @@
   // header's tabs slot keeps the view switch reachable.
   $effect(() =>
     gitPhoneMenu.set(() => {
-      const open = git.openRepoIds.map((id) => git.allRepos.find((r) => r.id === id)).filter((r) => !!r);
+      const byId = new Map(git.allRepos.map((r) => [r.id, r]));
+      const open = git.openRepoIds.map((id) => byId.get(id)).filter((r): r is NonNullable<typeof r> => !!r);
       return [
         {
           label: 'Repository',

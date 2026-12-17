@@ -86,7 +86,7 @@ export function withRecent(list: readonly IdeRecentTarget[], t: IdeRecentTarget,
 }
 
 class IdeProjectRecents {
-  list = $state<IdeRecentTarget[]>(parseRecents(lsGet(IDE_RECENTS_KEY)));
+  list = $state.raw<IdeRecentTarget[]>(parseRecents(lsGet(IDE_RECENTS_KEY)));
 
   /** Record an opened target (the target switch calls this). SSH needs its connection id. */
   record(target: Pick<IdeTargetSpec, 'kind' | 'root' | 'connection_id' | 'connection_name' | 'workspace_id'>): void {
@@ -142,7 +142,9 @@ export function disambiguateLabels<T extends { name: string; path: string }>(row
   const groups = new Map<string, number[]>();
   rows.forEach((r, i) => {
     const k = r.name.trim().toLowerCase();
-    groups.set(k, [...(groups.get(k) ?? []), i]);
+    let bucket = groups.get(k);
+    if (!bucket) { bucket = []; groups.set(k, bucket); }
+    bucket.push(i);
   });
   for (const idx of groups.values()) {
     const distinctPaths = new Set(idx.map((i) => sameRootKey(rows[i].path)));

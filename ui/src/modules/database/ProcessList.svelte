@@ -5,7 +5,7 @@
   // the connection). Listing is read-only (process-list.ts); Kill is a write, so it is not
   // offered on a Read-only connection (the server refuses it there too) and a
   // production connection takes the usual typed confirm after this one.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import Modal from '../../lib/components/Modal.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -14,6 +14,7 @@
   import { api } from '../../lib/api/client';
   import { copyWithToast } from '../../lib/clipboard';
   import { pollWhileVisible } from '../../lib/poll';
+  import { TableWindow } from '../../lib/tableWindow.svelte';
   import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
   import type { Connection, QueryResult } from '../../lib/api/types';
@@ -30,8 +31,8 @@
   const engine = $derived(processEngine(conn.kind));
   const canKill = $derived(!conn.read_only);
   const choices = $derived(engine ? killChoices(engine) : []);
-  let rows = $state<ProcessRow[]>([]);
-  let notices = $state<string[]>([]);
+  let rows = $state.raw<ProcessRow[]>([]);
+  let notices = $state.raw<string[]>([]);
   let loading = $state(false);
   let error = $state<string | null>(null);
   let killing = $state<string | null>(null);
@@ -44,20 +45,36 @@
     if (expandedIds.has(id)) expandedIds.delete(id);
     else expandedIds.add(id);
   }
+  const procHaystackCache = new WeakMap<ProcessRow, string>();
+  function procHaystack(p: ProcessRow): string {
+    let h = procHaystackCache.get(p);
+    if (h === undefined) {
+      h = `${p.id}\0${p.user ?? ''}\0${p.database ?? ''}\0${p.state ?? ''}\0${p.query ?? ''}`.toLowerCase();
+      procHaystackCache.set(p, h);
+    }
+    return h;
+  }
+  const sortedRows = $derived(engine ? byRunningTime(engine, rows) : rows);
   const filteredRows = $derived.by(() => {
     const q = search.trim().toLowerCase();
     if (!engine) return rows;
-    return byRunningTime(engine, rows).filter((p) => {
+    if (!activeOnly && !q) return sortedRows;
+    return sortedRows.filter((p) => {
       if (activeOnly && !isRunning(engine, p)) return false;
-      if (!q) return true;
-      return (
-        p.id.toLowerCase().includes(q) ||
-        (p.user ?? '').toLowerCase().includes(q) ||
-        (p.database ?? '').toLowerCase().includes(q) ||
-        (p.state ?? '').toLowerCase().includes(q) ||
-        (p.query ?? '').toLowerCase().includes(q)
-      );
+      return !q || procHaystack(p).includes(q);
     });
+  });
+  const tw = new TableWindow(150, 15);
+  const win = $derived(tw.range(filteredRows.length));
+  let scrollEl = $state<HTMLDivElement>();
+  $effect(() => {
+    void win;
+    tw.measure(scrollEl);
+  });
+  $effect(() => {
+    void search;
+    void activeOnly;
+    tw.reset(scrollEl);
   });
 
   $effect(() => {
@@ -69,42 +86,62 @@
     return () => { stopSync(); poller.stop(); };
   });
 
-  async function load(): Promise<void> {
-    if (!engine || loading) return;
+  let loadSeq = 0;
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    ++loadSeq;
+  });
+
+  async function load(force = false): Promise<void> {
+    const targetConn = conn;
+    const targetEngine = engine;
+    if (!targetEngine || (!force && loading)) return;
+    const seq = ++loadSeq;
     loading = true;
     try {
-      const res = await api.post<QueryResult>(`/connections/${conn.id}/db/query`, {
-        statement: PROCESS_SQL[engine],
+      const res = await api.post<QueryResult>(`/connections/${encodeURIComponent(targetConn.id)}/db/query`, {
+        statement: PROCESS_SQL[targetEngine],
         read_only: true,
         max_rows: 500,
       });
-      rows = parseProcesses(engine, res.columns, res.rows);
-      notices = processNotices(engine, rows, res.message);
+      if (destroyed || seq !== loadSeq || conn.id !== targetConn.id) return;
+      rows = parseProcesses(targetEngine, res.columns, res.rows);
+      notices = processNotices(targetEngine, rows, res.message);
       error = null;
     } catch (e) {
+      if (destroyed || seq !== loadSeq || conn.id !== targetConn.id) return;
       error = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!destroyed && seq === loadSeq) loading = false;
     }
   }
   // Reload when the panel is pointed at another connection; load() reads its
   // own state, so it runs untracked (else every `loading` flip re-ran it).
   $effect(() => {
     void conn.id;
-    untrack(() => void load());
+    untrack(() => {
+      rows = [];
+      notices = [];
+      error = null;
+      void load(true);
+    });
   });
 
   async function kill(p: ProcessRow, c: KillChoice): Promise<void> {
-    const sql = engine ? killSql(engine, p, c.action) : null;
-    if (!engine || !sql || !canKill) return;
+    const targetConn = conn;
+    const targetEngine = engine;
+    const sql = targetEngine ? killSql(targetEngine, p, c.action) : null;
+    if (!targetEngine || !sql || !canKill || killing) return;
     const shown = p.hidden ? '(query hidden by PostgreSQL)' : queryPreview(p.query);
     const ok = await confirmer.ask(
-      `${c.effect}\n\nOn “${conn.name}”${p.user ? `, run by ${p.user}` : ''}:\n${shown}\n\nOtto sends: ${sql}`,
-      { title: c.title, confirmLabel: c.title, cancelLabel: engine === 'postgres' ? 'Keep running' : undefined, danger: true },
+      `${c.effect}\n\nOn “${targetConn.name}”${p.user ? `, run by ${p.user}` : ''}:\n${shown}\n\nOtto sends: ${sql}`,
+      { title: c.title, confirmLabel: c.title, cancelLabel: targetEngine === 'postgres' ? 'Keep running' : undefined, danger: true },
     );
-    if (!ok) return;
+    if (!ok || destroyed || killing || conn.id !== targetConn.id || !canKill) return;
     killing = p.id;
-    const send = (confirm_write: boolean) => api.post<QueryResult>(`/connections/${conn.id}/db/query`, { statement: sql, confirm_write });
+    const send = (confirm_write: boolean) =>
+      api.post<QueryResult>(`/connections/${encodeURIComponent(targetConn.id)}/db/query`, { statement: sql, confirm_write });
     try {
       let res: QueryResult;
       try {
@@ -112,18 +149,20 @@
       } catch (e) {
         // Production: the server asks for the typed confirmation first.
         if (!isWriteBlocked(e)) throw e;
-        if ((await database.confirmGuardedWrite(conn, e)) !== 'confirmed') return;
+        if ((await database.confirmGuardedWrite(targetConn, e)) !== 'confirmed') return;
+        if (destroyed || conn.id !== targetConn.id || !canKill) return;
         res = await send(true);
       }
-      const notDone = killNotDone(engine, p, res.rows);
+      if (destroyed) return;
+      const notDone = killNotDone(targetEngine, p, res.rows);
       if (notDone) toasts.warn(`${c.title}: nothing to stop`, notDone);
-      else toasts.success(`${c.title} sent`, `${p.id} on ${conn.name}`);
-      await load();
+      else toasts.success(`${c.title} sent`, `${p.id} on ${targetConn.name}`);
+      if (conn.id === targetConn.id) await load(true);
     } catch (e) {
       // A refusal (no privilege, Read-only, production) carries the server's message.
-      toastError(`Couldn’t ${c.label.toLowerCase()} ${p.id}`, e);
+      if (!destroyed) toastError(`Couldn’t ${c.label.toLowerCase()} ${p.id}`, e);
     } finally {
-      killing = null;
+      if (!destroyed && killing === p.id) killing = null;
     }
   }
 
@@ -177,13 +216,14 @@
     <LoadState what="the process list" {loading} {error} empty={rows.length === 0} onretry={() => void load()} rows={4}>
       {#snippet emptyView()}<EmptyState title="Nothing running" body="Refresh to check again." />{/snippet}
       {#each notices as n (n)}<p class="pl-notice" role="note" data-testid="db-processes-notice"><Icon name="info" size={13} /> {n}</p>{/each}
-      <div class="pl-scroll">
+      <div class="pl-scroll" bind:this={scrollEl} bind:clientHeight={tw.viewH} onscroll={tw.onscroll}>
         <table class="pl-table" data-testid="db-processes">
           <thead>
             <tr><th>Id</th><th>User</th>{#if hasDb}<th>{engine === 'mongodb' ? 'Namespace' : 'Database'}</th>{/if}<th>Time</th><th>State</th><th>Query</th>{#if canKill}<th><span class="sr-only">Kill</span></th>{/if}</tr>
           </thead>
           <tbody>
-            {#each filteredRows as p (p.id)}
+            {#if win.top}<tr class="tw-spacer" aria-hidden="true"><td colspan={hasDb ? (canKill ? 7 : 6) : (canKill ? 6 : 5)} style="height:{win.top}px"></td></tr>{/if}
+            {#each filteredRows.slice(win.start, win.end) as p (p.id)}
               {@const isExpanded = expandedIds.has(p.id)}
               <tr>
                 <td class="mono">{p.id}</td>
@@ -231,6 +271,7 @@
                 {/if}
               </tr>
             {/each}
+            {#if win.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan={hasDb ? (canKill ? 7 : 6) : (canKill ? 6 : 5)} style="height:{win.bottom}px"></td></tr>{/if}
             {#if filteredRows.length === 0}
               <tr><td colspan={hasDb ? (canKill ? 7 : 6) : (canKill ? 6 : 5)} class="pl-hidden">No processes match this filter.</td></tr>
             {/if}
@@ -357,5 +398,9 @@
   }
   .pl-copy {
     flex-shrink: 0;
+  }
+  .pl-table .tw-spacer td {
+    padding: 0;
+    border: 0;
   }
 </style>

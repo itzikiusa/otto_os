@@ -1420,7 +1420,11 @@ fn prepend_path(dirs: &[String]) {
 // blocking pool after the listener starts.
 #[allow(clippy::disallowed_methods)]
 fn probe_cmd(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(cmd).args(args).output().ok()?;
+    let out = std::process::Command::new(cmd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())

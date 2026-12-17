@@ -397,15 +397,19 @@ async fn namespaces(
         }
         Err(e) => return Err(e.into()),
     };
-    for known in &c.known_namespaces {
-        if !listed.iter().any(|n| &n.name == known) {
-            listed.push(resources::NamespaceRow {
-                name: known.clone(),
-                status: String::new(),
-                age_seconds: 0,
-            });
-        }
-    }
+    let mut seen_ns: std::collections::HashSet<&str> =
+        listed.iter().map(|n| n.name.as_str()).collect();
+    let missing_ns: Vec<resources::NamespaceRow> = c
+        .known_namespaces
+        .iter()
+        .filter(|known| seen_ns.insert(known.as_str()))
+        .map(|known| resources::NamespaceRow {
+            name: known.clone(),
+            status: String::new(),
+            age_seconds: 0,
+        })
+        .collect();
+    listed.extend(missing_ns);
     let names: Vec<String> = listed.iter().map(|n| n.name.clone()).collect();
     let visible = crate::access::namespaces_allowing_any(
         &ctx.pool(),

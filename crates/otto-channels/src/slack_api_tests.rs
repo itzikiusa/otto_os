@@ -456,3 +456,18 @@ async fn ambiguous_dm_never_opens_a_conversation_regardless_of_order() {
     assert!(error.code.contains("Incomplete"));
     assert!(mock::methods(&calls).iter().all(|m| m == "users.list"));
 }
+
+#[test]
+fn parse_when_rejects_negative_relative_offsets() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-04-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    for bad in ["-30m", "-1h", "-2d", "-1w"] {
+        assert!(
+            parse_when(bad, now).is_err(),
+            "negative offset {bad} must be rejected"
+        );
+    }
+    assert!(parse_when("30m", now).is_ok());
+    assert!(parse_when("0m", now).is_ok());
+}

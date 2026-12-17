@@ -36,6 +36,8 @@ export const POLY_BUDGET_PRESETS = [
   { id: 'hero_mesh', label: 'Hero Mesh', maxTris: 60_000 },
 ] as const;
 
+const MESH_INT_FMT = new Intl.NumberFormat();
+
 export function polyBudgetStatus(
   triangles: number,
   maxTris: number,
@@ -46,7 +48,7 @@ export function polyBudgetStatus(
   return {
     pct,
     tone,
-    label: `${triangles.toLocaleString()} / ${safeMax.toLocaleString()} tris (${pct}%)`,
+    label: `${MESH_INT_FMT.format(triangles)} / ${MESH_INT_FMT.format(safeMax)} tris (${pct}%)`,
   };
 }
 

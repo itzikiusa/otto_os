@@ -20,7 +20,7 @@ export async function promptConnection(
 ): Promise<void> {
   if (request.action === 'duplicate') {
     try {
-      const copy = await api.post<Connection>(`/connections/${request.profile.id}/duplicate`, {});
+      const copy = await api.post<Connection>(`/connections/${encodeURIComponent(request.profile.id)}/duplicate`, {});
       if (!current()) return;
       connectionList.upsert(copy);
       request.edit(copy);
@@ -37,7 +37,7 @@ export async function promptConnection(
     });
     if (!ok || !current()) return;
     try {
-      await api.del(`/connections/${c.id}`);
+      await api.del(`/connections/${encodeURIComponent(c.id)}`);
       if (current()) connectionList.remove(c.id);
     } catch (e) {
       toastError(`Couldn’t delete ${c.name}`, e);
@@ -64,7 +64,7 @@ export async function promptConnection(
     });
     if (!name || !current()) return;
     try {
-      const sec = await api.post<ConnectionSection>(`/workspaces/${workspace}/connection-sections`, { name, parent_id: parentId });
+      const sec = await api.post<ConnectionSection>(`/workspaces/${encodeURIComponent(workspace)}/connection-sections`, { name, parent_id: parentId });
       if (current()) connectionList.sections = [...connectionList.sections, sec];
     } catch (e) {
       toastError('Couldn’t create the section', e);
@@ -72,7 +72,7 @@ export async function promptConnection(
     return;
   }
   const sec = request.section;
-  const path = `/connection-sections/${sec.id}`;
+  const path = `/connection-sections/${encodeURIComponent(sec.id)}`;
   if (request.action === 'rename') {
     const name = await confirmer.promptText('Rename section', { title: 'Rename section', confirmLabel: 'Rename', initial: sec.name });
     if (!name || name === sec.name || !current()) return;

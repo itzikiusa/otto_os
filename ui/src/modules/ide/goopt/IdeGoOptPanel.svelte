@@ -1,3 +1,7 @@
+<script lang="ts" module>
+  const GOOPT_US_INT_FMT = new Intl.NumberFormat('en-US');
+</script>
+
 <script lang="ts">
   // Go Optimization tool window (GoLand's "Go Optimization"): escape analysis, struct
   // field order and pprof profiles for the open Go project. Runs only on a click; the
@@ -96,8 +100,15 @@
   function onListScroll(e: Event): void {
     const top = (e.target as HTMLElement).scrollTop;
     clearTimeout(scrollTimer);
-    scrollTimer = setTimeout(() => ideGoOpt.patch({ escapeScroll: top }), 150);
+    scrollTimer = setTimeout(() => {
+      scrollTimer = undefined;
+      ideGoOpt.patch({ escapeScroll: top });
+    }, 150);
   }
+  $effect(() => () => {
+    clearTimeout(scrollTimer);
+    scrollTimer = undefined;
+  });
 
   function openItem(row: Extract<EscapeRow, { kind: 'item' }>): void {
     ideGoOpt.patch({ escapeSel: escapeKey(row.item) });
@@ -158,7 +169,7 @@
               {k.label} <span class="gopt-count">{kindCounts[k.id] ?? 0}</span>
             </button>
           {/each}
-          {#if v.escape.truncated}<span class="gopt-note">Showing the first {v.escape.items.length.toLocaleString('en-US')} — narrow the scope for the rest.</span>{/if}
+          {#if v.escape.truncated}<span class="gopt-note">Showing the first {GOOPT_US_INT_FMT.format(v.escape.items.length)} — narrow the scope for the rest.</span>{/if}
         </div>
         {#if v.escape.error}<p class="gopt-note warn">Part of the scope didn’t build: {v.escape.error.split('\n')[0]}</p>{/if}
         {#if rows.length === 0}

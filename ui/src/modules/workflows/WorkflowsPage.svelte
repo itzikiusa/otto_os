@@ -103,7 +103,7 @@
     const seq = ++loadSeq;
     loading = true;
     try {
-      const rows = await api.get<Workflow[]>(`/workspaces/${wsId}/workflows`, ac.signal);
+      const rows = await api.get<Workflow[]>(`/workspaces/${encodeURIComponent(wsId)}/workflows`, ac.signal);
       if (seq !== loadSeq || ac.signal.aborted || ws.currentId !== wsId) return;
       workflows = rows;
       error = null;
@@ -287,12 +287,12 @@
         const post = intended({ kind: 'workflow', workflow: id });
         try {
           const wf = await api.get<Workflow>(`/workflows/${encodeURIComponent(id)}`);
-          const check = await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${id}/validate`, { graph: wf.graph });
+          const check = await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${encodeURIComponent(id)}/validate`, { graph: wf.graph });
           if (!check.valid) {
             toasts.error('The workflow has problems', check.issues[0]?.message ?? 'Open the workflow to fix them.');
             return null;
           }
-          const run = await post(() => api.post<WorkflowRun>(`/workflows/${id}/run`, body), () => id === routeWorkflowId);
+          const run = await post(() => api.post<WorkflowRun>(`/workflows/${encodeURIComponent(id)}/run`, body), () => id === routeWorkflowId);
           router.go(runRoutePath(id, run.id));
           return run;
         } catch (e) {

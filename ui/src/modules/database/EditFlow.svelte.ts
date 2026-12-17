@@ -83,10 +83,10 @@ export class EditFlow {
 
   editDb: string | null = $state(null);
   editTable: string | null = $state(null);
-  editPkCols: string[] = $state([]); // pk column name(s) (when editable)
+  editPkCols: string[] = $state.raw([]); // pk column name(s) (when editable)
   editByUniqueKey: boolean = $state(false); // editPkCols is a unique NOT NULL index, not the PK
   editReason: string | null = $state(null);
-  editFks: DbForeignKey[] = $state([]);
+  editFks: DbForeignKey[] = $state.raw([]);
   editSchema: DbColumnDef[] = $state.raw([]);
   private targetGen = 0;
   private deferredTarget = $state(false);

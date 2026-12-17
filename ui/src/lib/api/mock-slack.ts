@@ -2,10 +2,20 @@
 // connected Slack workspaces, a per-person default with a workspace
 // override, a small directory, and a send log the e2e reads back
 // (`window.__mockSlackSent`). Nothing here talks to Slack.
-/* eslint-disable @typescript-eslint/no-explicit-any */
 
 type Out = { status?: number; json?: unknown } | undefined;
-type MockRoute = { method: string; re: RegExp; handle: (m: RegExpMatchArray, body: any, q: URLSearchParams) => Out };
+interface SlackMockBody {
+  team_id?: string | null;
+  as?: string;
+  channel?: string;
+  text?: string;
+  team?: string | null;
+  slack_member_id?: string;
+}
+type MockRoute = { method: string; re: RegExp; handle: (m: RegExpMatchArray, body: SlackMockBody | undefined, q: URLSearchParams) => Out };
+interface SlackMockWindow extends Window {
+  __mockSlackSent?: Array<{ team: string; slack_member_id?: string; channel: string; text: string }>;
+}
 
 const teams = [
   { team_id: 'T1', team: 'Acme', url: 'https://acme.slack.com/', user_id: 'U1', user: 'dana', scopes: [], added_at: '', missing_scopes: [] },
@@ -27,8 +37,8 @@ const view = (ws?: string) => {
   const w = ws ? live(defaults.ws[ws]) : null;
   return { global: g, ...(ws ? { workspace: w } : {}), effective: w ?? g };
 };
-function sentLog(): any[] {
-  const w = window as any;
+function sentLog(): Array<{ team: string; slack_member_id?: string; channel: string; text: string }> {
+  const w = window as SlackMockWindow;
   return (w.__mockSlackSent ??= []);
 }
 

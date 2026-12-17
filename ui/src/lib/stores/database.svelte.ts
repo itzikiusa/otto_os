@@ -766,9 +766,7 @@ export class DatabaseStore {
   /** Set + persist the default row cap (used when a query has no own LIMIT). */
   setRowLimit(n: number): void {
     this.rowLimit = n > 0 ? n : DEFAULT_ROW_LIMIT;
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(ROW_LIMIT_KEY, String(this.rowLimit));
-    }
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem(ROW_LIMIT_KEY, String(this.rowLimit)); } catch { /* ignore */ }
   }
 
   /** Query scopes at the root. PostgreSQL exposes schemas within the connected database. */

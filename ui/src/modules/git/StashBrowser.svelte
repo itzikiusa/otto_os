@@ -69,12 +69,12 @@
   }
   let { repoId, initialSha = null, onclose, onchanged }: Props = $props();
 
-  let stashes = $state<StashInfo[]>([]);
+  let stashes = $state.raw<StashInfo[]>([]);
   let filter = $state('');
   let listLoading = $state(true);
   let listError = $state<string | null>(null);
   let selected = $state<string | null>(null);
-  let detail = $state<StashDetail | null>(null);
+  let detail = $state.raw<StashDetail | null>(null);
   let detailLoading = $state(false);
   let detailError = $state<string | null>(null);
   let busy = $state<'' | 'apply' | 'pop' | 'drop'>('');
@@ -114,29 +114,37 @@
   }
 
   const listReads = latestOnly();
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+    ++seq;
+    listReads.cancel();
+  });
   async function loadList(keep?: string | null): Promise<void> {
+    const targetRepo = repoId;
     const ticket = listReads.begin();
     listLoading = true;
     listError = null;
     try {
-      const rows = await api.get<StashInfo[]>(`/repos/${repoId}/stashes`, ticket.signal);
-      if (!ticket.current) return;
+      const rows = await api.get<StashInfo[]>(`/repos/${encodeURIComponent(targetRepo)}/stashes`, ticket.signal);
+      if (destroyed || !ticket.current || repoId !== targetRepo) return;
       stashes = rows;
-      gitBridge.stashCount[repoId] = stashes.length; // the header's Pop follows a pop/drop here
+      gitBridge.stashCount[targetRepo] = stashes.length; // the header's Pop follows a pop/drop here
       const want = keep ?? selected ?? initialSha;
       const next = filteredStashes.find((s) => s.sha === want)?.sha ?? filteredStashes[0]?.sha ?? null;
       if (next !== selected || !detail) void select(next);
     } catch (e) {
-      if (!ticket.current) return;
+      if (destroyed || !ticket.current || repoId !== targetRepo) return;
       listError = loadErrorText(e);
       phoneOpen = false;
     } finally {
-      if (ticket.current) listLoading = false;
+      if (!destroyed && ticket.current) listLoading = false;
     }
   }
 
   let seq = 0;
   async function select(sha: string | null): Promise<void> {
+    const targetRepo = repoId;
     selected = sha;
     detail = null;
     openFile = null;
@@ -148,15 +156,15 @@
       return;
     }
     try {
-      const d = await api.get<StashDetail>(`/repos/${repoId}/stashes/${encodeURIComponent(sha)}`);
-      if (mine === seq) {
+      const d = await api.get<StashDetail>(`/repos/${encodeURIComponent(targetRepo)}/stashes/${encodeURIComponent(sha)}`);
+      if (!destroyed && mine === seq && repoId === targetRepo) {
         detail = d;
         openFile = d.files[0]?.path ?? null;
       }
     } catch (e) {
-      if (mine === seq) detailError = loadErrorText(e);
+      if (!destroyed && mine === seq && repoId === targetRepo) detailError = loadErrorText(e);
     } finally {
-      if (mine === seq) detailLoading = false;
+      if (!destroyed && mine === seq) detailLoading = false;
     }
   }
 
@@ -168,7 +176,8 @@
 
   async function run(op: 'apply' | 'pop' | 'drop'): Promise<void> {
     const s = current;
-    if (!s) return;
+    if (!s || busy) return;
+    const targetRepo = repoId;
     const label = stashTitle(s.message);
     const files = s.files != null ? ` (${plural(s.files, 'file')})` : '';
     if (op === 'drop') {
@@ -176,28 +185,34 @@
         `Drop ${s.ref} — “${label}”${files}? Its changes leave the stash list; the toast offers Undo.`,
         { title: 'Drop stash', confirmLabel: 'Drop', danger: true },
       );
-      if (!ok) return;
+      if (!ok || destroyed || busy || repoId !== targetRepo) return;
     } else if (op === 'pop') {
       const ok = await confirmer.ask(
         `Apply “${label}”${files} to your working tree and remove it from the stash list? If it conflicts, the stash is kept.`,
         { title: 'Pop stash', confirmLabel: 'Pop', danger: false },
       );
-      if (!ok) return;
+      if (!ok || destroyed || busy || repoId !== targetRepo) return;
     }
     busy = op;
     try {
-      const status = await api.post<RepoStatusResp>(`/repos/${repoId}/stash`, { op, sha: s.sha });
-      onchanged(status);
+      const status = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(targetRepo)}/stash`, { op, sha: s.sha });
+      if (destroyed) return;
+      if (repoId === targetRepo) onchanged(status);
       if (op === 'drop') {
-        toastStashDropped(repoId, s, async (st) => { onchanged(st); await loadList(s.sha); });
+        toastStashDropped(targetRepo, s, async (st) => {
+          if (!destroyed && repoId === targetRepo) {
+            onchanged(st);
+            await loadList(s.sha);
+          }
+        });
       } else if (!warnStashConflicts(op, status)) {
         toasts.success(op === 'apply' ? 'Stash applied' : 'Stash popped', label);
       }
-      await loadList(op === 'apply' ? s.sha : null);
+      if (repoId === targetRepo) await loadList(op === 'apply' ? s.sha : null);
     } catch (e) {
-      toastError(`Couldn’t ${op} the stash`, e);
+      if (!destroyed) toastError(`Couldn’t ${op} the stash`, e);
     } finally {
-      busy = '';
+      if (!destroyed && busy === op) busy = '';
     }
   }
 

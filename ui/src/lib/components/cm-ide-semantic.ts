@@ -680,7 +680,7 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
           const rawTo = Math.max(rawFrom + 1, Math.min(endLnObj.to, endLnObj.from + Math.max(0, d.endColumn - 1)));
           const clampedFrom = Math.max(0, Math.min(doc.length, rawFrom));
           const clampedTo = Math.max(clampedFrom, Math.min(doc.length, rawTo));
-          if (d.quickFixes.length) fixMap.set(d.line, [...(fixMap.get(d.line) ?? []), ...d.quickFixes]);
+          if (d.quickFixes.length) { const b = fixMap.get(d.line); if (b) b.push(...d.quickFixes); else fixMap.set(d.line, [...d.quickFixes]); }
           const actions: LintAction[] = d.quickFixes.map((qf) => ({ name: qf.title, apply: (v) => applyClientQuickFix(v, qf) }));
           if (d.code === 'otto_go_build_tag') {
             const fileTags = extractGoBuildTagsFromSource(docText);

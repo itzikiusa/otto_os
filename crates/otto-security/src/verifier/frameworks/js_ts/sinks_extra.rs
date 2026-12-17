@@ -1,0 +1,552 @@
+//! Command execution, code/template/VM evaluation, filesystem/path traversal, weak cryptography,
+//! deserialization, XML/XXE, XPath, and LDAP sinks for the JS / TS / Angular catalog.
+//!
+//! Soundness rules:
+//! - `RegExp.prototype.exec` (`/re/.exec(s)`, `pattern.exec(s)`) is NEVER a command sink.
+//! - Template engines check ONLY the template source (arg 0), never the auto-escaped data object.
+//! - Playwright/Puppeteer `page.evaluate(fn, arg)` with a function literal is NEVER code injection.
+//! - `js-yaml` v4 `yaml.load(str)` without an unsafe schema (`DEFAULT_FULL_SCHEMA`/`FULL_SCHEMA`)
+//!   is safe and returns `None`.
+//! - Weak cryptography (CWE-327/328) uses `MASK_NONE` (mask 0) and `Unconditional` scope.
+
+use super::super::super::eval::{
+    is_weak_hash_algorithm, AbstractValue, CWE_MASK_CMDI, CWE_MASK_CODE, CWE_MASK_DESER,
+    CWE_MASK_LDAPI, CWE_MASK_PATH, CWE_MASK_XPATHI, CWE_MASK_XXE,
+};
+use super::super::{FrameworkSinkHit, SinkArgScope};
+use super::callee::{
+    arg_text, const_str, hit, is_function_literal, is_object_or_array_literal, squash_ws, Callee,
+    MASK_NONE, RES_ROOTS,
+};
+
+const CHILD_PROCESS_ROOTS: &[&str] = &[
+    "child_process",
+    "childProcess",
+    "cp",
+    "childprocess",
+    "shell",
+    "shelljs",
+];
+
+const FS_METHODS_ONE: &[&str] = &[
+    "readFile",
+    "readFileSync",
+    "writeFile",
+    "writeFileSync",
+    "appendFile",
+    "appendFileSync",
+    "createReadStream",
+    "createWriteStream",
+    "unlink",
+    "unlinkSync",
+    "rm",
+    "rmSync",
+    "rmdir",
+    "rmdirSync",
+    "readdir",
+    "readdirSync",
+    "open",
+    "openSync",
+    "opendir",
+    "truncate",
+    "truncateSync",
+    "mkdir",
+    "mkdirSync",
+    "readJson",
+    "readJsonSync",
+    "writeJson",
+    "writeJsonSync",
+    "outputFile",
+    "outputFileSync",
+    "outputJson",
+    "remove",
+    "removeSync",
+];
+
+const FS_METHODS_TWO: &[&str] = &[
+    "copyFile",
+    "copyFileSync",
+    "cp",
+    "cpSync",
+    "rename",
+    "renameSync",
+    "copy",
+    "copySync",
+    "move",
+    "moveSync",
+    "symlink",
+    "symlinkSync",
+    "link",
+    "linkSync",
+];
+
+/// Distinctive fs names that are also matched when imported bare (`import { readFile }`).
+const FS_BARE_OK: &[&str] = &[
+    "readFile",
+    "readFileSync",
+    "writeFile",
+    "writeFileSync",
+    "appendFile",
+    "appendFileSync",
+    "createReadStream",
+    "createWriteStream",
+    "unlink",
+    "unlinkSync",
+    "readdir",
+    "readdirSync",
+    "rmSync",
+    "copyFile",
+    "copyFileSync",
+    "renameSync",
+    "outputFile",
+];
+
+/// CWE-78: child_process, execa, shelljs, zx, cross-spawn, Bun, Deno, ssh2.
+/// Never `RegExp.exec`, `db.exec`, `qb.execute`.
+pub(super) fn command_sink(c: &Callee, m: &str) -> Option<FrameworkSinkHit> {
+    const RULE: &str = "otto.verifier.js.command-injection";
+    let cp_receiver = c.root_in(CHILD_PROCESS_ROOTS)
+        || c.lower.starts_with("require('child_process')")
+        || c.lower.starts_with("require(\"child_process\")")
+        || c.lower.starts_with("require('node:child_process')")
+        || c.lower.starts_with("require(\"node:child_process\")");
+    let recv_l = c.recv().to_ascii_lowercase();
+    let ssh_receiver =
+        !c.bare() && (recv_l.contains("ssh") || matches!(recv_l.as_str(), "conn" | "connection"));
+    match m {
+        "exec" | "execSync" if c.bare() || (cp_receiver && c.n() == 2) => hit(
+            "CWE-78",
+            CWE_MASK_CMDI,
+            RULE,
+            "Tainted input reaches child_process shell execution.",
+            SinkArgScope::Index(0),
+        ),
+        // `ssh2` `conn.exec(cmd, cb)` / `ssh.exec(cmd, cb)` executes remote shell commands.
+        "exec" if ssh_receiver => hit(
+            "CWE-78",
+            CWE_MASK_CMDI,
+            RULE,
+            "Tainted input reaches SSH remote command execution.",
+            SinkArgScope::Index(0),
+        ),
+        // Check ALL args (executable + arg vector) so `spawnSync("sh", ["-c", tainted])` is never
+        // refuted on its constant arg 0!
+        "spawn" | "spawnSync" | "execFile" | "execFileSync" | "fork"
+            if c.bare() || (cp_receiver && c.n() == 2) =>
+        {
+            hit(
+                "CWE-78",
+                CWE_MASK_CMDI,
+                RULE,
+                "Tainted executable or command arguments reach child_process spawn.",
+                SinkArgScope::All,
+            )
+        }
+        "execa" | "execaSync" | "execaCommand" | "execaCommandSync" if c.bare() => hit(
+            "CWE-78",
+            CWE_MASK_CMDI,
+            RULE,
+            "Tainted command or arguments reach execa.",
+            SinkArgScope::All,
+        ),
+        "command" | "commandSync" | "$" if c.root() == "execa" => hit(
+            "CWE-78",
+            CWE_MASK_CMDI,
+            RULE,
+            "Tainted command string reaches execa.",
+            SinkArgScope::All,
+        ),
+        // `cross-spawn`: `crossSpawn(cmd, args)` / `crossSpawn.sync(cmd, args)`.
+        "crossSpawn" if c.bare() => hit(
+            "CWE-78",
+            CWE_MASK_CMDI,
+            RULE,
+            "Tainted command reaches cross-spawn.",
+            SinkArgScope::All,
+        ),
+        "sync" if c.root() == "crossSpawn" => hit(
+            "CWE-78",
+            CWE_MASK_CMDI,
+            RULE,
+            "Tainted command reaches cross-spawn.sync.",
+            SinkArgScope::All,
+        ),
+        // `zx`: `zx.$` / `zx.exec` (never bare `$`, which is jQuery!).
+        "$" | "exec" if c.root() == "zx" => hit(
+            "CWE-78",
+            CWE_MASK_CMDI,
+            RULE,
+            "Tainted shell command reaches zx.",
+            SinkArgScope::All,
+        ),
+        // Bun: `Bun.spawn`, `Bun.spawnSync`, `Bun.$`.
+        "spawn" | "spawnSync" | "$" if c.root() == "Bun" => hit(
+            "CWE-78",
+            CWE_MASK_CMDI,
+            RULE,
+            "Tainted command reaches Bun process execution.",
+            SinkArgScope::All,
+        ),
+        // Deno: `new Deno.Command(cmd, opts)`, `Deno.run({ cmd })`.
+        "Command" | "run" if c.root() == "Deno" => hit(
+            "CWE-78",
+            CWE_MASK_CMDI,
+            RULE,
+            "Tainted command reaches Deno.Command/run.",
+            SinkArgScope::All,
+        ),
+        _ => None,
+    }
+}
+
+/// CWE-94: eval / Function / timers with string code / vm / vm2 / isolated-vm / dynamic require /
+/// Playwright-Puppeteer string `evaluate` / server-side template injection (SSTI).
+pub(super) fn code_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
+    const RULE: &str = "otto.verifier.js.code-injection";
+    let global = c.bare() || (c.n() == 2 && c.root_in(&["window", "globalThis", "global", "self"]));
+    let recv_l = c.recv().to_ascii_lowercase();
+    let vm_receiver = c.root_in(&["vm", "vm2"])
+        || c.lower.starts_with("require('vm')")
+        || c.lower.starts_with("require(\"vm\")")
+        || c.lower.starts_with("require('node:vm')")
+        || c.lower.starts_with("require(\"node:vm\")");
+    let code = |msg: &'static str, scope| hit("CWE-94", CWE_MASK_CODE, RULE, msg, scope);
+    match m {
+        "eval" if global => code("Tainted input reaches dynamic eval().", SinkArgScope::All),
+        "Function" if global => code(
+            "Tainted input reaches dynamic Function() constructor.",
+            SinkArgScope::All,
+        ),
+        "setTimeout" | "setInterval" if global => {
+            // Only string-literal / concatenated code: an identifier or `.bind(...)` callback
+            // (`setTimeout(this.tick.bind(this, id), 50)`) is a function, not code.
+            let first = arg_text(raw, 0)?;
+            let stringy = first.starts_with(['\'', '"', '`']) || first.contains('+');
+            if !stringy || is_function_literal(&first) || first.contains(".bind(") {
+                return None;
+            }
+            code(
+                "Tainted string evaluated as code by a timer.",
+                SinkArgScope::Index(0),
+            )
+        }
+        "require" | "import" if c.bare() => code(
+            "Tainted module specifier reaches dynamic require/import.",
+            SinkArgScope::Index(0),
+        ),
+        "runInContext" | "runInNewContext" | "runInThisContext" if c.bare() || vm_receiver => code(
+            "Tainted code reaches Node.js vm execution.",
+            SinkArgScope::Index(0),
+        ),
+        "compileFunction" if c.bare() || vm_receiver => code(
+            "Tainted code or parameter names reach vm.compileFunction.",
+            SinkArgScope::All,
+        ),
+        "Script" | "SourceTextModule" | "run"
+            if (vm_receiver || c.root_in(&["VM", "NodeVM"])) && c.n() == 2 =>
+        {
+            code(
+                "Tainted code reaches Node.js vm/vm2 execution.",
+                SinkArgScope::Index(0),
+            )
+        }
+        // `isolated-vm`: `isolate.compileScript(code)` / `compileModule(code)`.
+        "compileScript" | "compileScriptSync" | "compileModule" | "compileModuleSync"
+            if recv_l.contains("isolate") || c.root_in(&["ivm", "isolatedVm"]) =>
+        {
+            code(
+                "Tainted code reaches isolated-vm script compilation.",
+                SinkArgScope::Index(0),
+            )
+        }
+        // Playwright / Puppeteer `page.evaluate(code)` / `evaluateOnNewDocument` / `addInitScript`:
+        // static function literals `page.evaluate((x) => ..., tainted)` are safe data passing.
+        "evaluate" | "evaluateOnNewDocument" | "addInitScript"
+            if c.n() >= 2
+                && (recv_l == "page"
+                    || recv_l == "frame"
+                    || recv_l.ends_with("page")
+                    || recv_l.ends_with("frame")) =>
+        {
+            if arg_text(raw, 0).is_some_and(|a| is_function_literal(&a)) {
+                return None;
+            }
+            code(
+                "Tainted JavaScript string evaluated in Playwright/Puppeteer page.",
+                SinkArgScope::Index(0),
+            )
+        }
+        _ => template_source_sink(c, m, raw),
+    }
+}
+
+/// Server-side template injection: the TEMPLATE SOURCE (arg 0) is checked, never the data /
+/// context object (which these engines escape on `<%= %>` / `#{}` / `{{ }}`).
+fn template_source_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
+    let recv_l = c.recv().to_ascii_lowercase();
+    let raw_l = squash_ws(raw).to_ascii_lowercase();
+    let first = arg_text(raw, 0).unwrap_or_default();
+    let engine = match (c.root(), m) {
+        ("ejs", "render" | "compile") => true,
+        ("pug" | "jade", "render" | "compile" | "compileClient") => true,
+        ("Handlebars" | "handlebars" | "hbs", "compile" | "precompile") => true,
+        ("nunjucks", "renderString" | "compile") => true,
+        ("_" | "lodash" | "underscore", "template") => true,
+        ("doT" | "dot", "template" | "compile") => true,
+        ("eta", "compile" | "renderString" | "renderStringAsync") => true,
+        ("swig", "render" | "compile") => true,
+        ("marko" | "markoCompiler", "compile") => true,
+        ("Twig" | "twig", "twig") => raw_l.contains("data:") || !is_object_or_array_literal(&first),
+        (_, "parseAndRender" | "parseAndRenderSync" | "parse") if recv_l.contains("liquid") => true,
+        (_, "renderString" | "renderStringAsync") => c.n() == 2,
+        // AdonisJS Edge `view.renderRaw(src)` / `edge.renderRaw(src)`.
+        (_, "renderRaw" | "renderRawSync") => c.n() == 2,
+        _ => false,
+    };
+    if !engine {
+        return None;
+    }
+    hit(
+        "CWE-94",
+        CWE_MASK_CODE,
+        "otto.verifier.js.template-injection",
+        "Tainted template source compiled by a server-side template engine.",
+        SinkArgScope::Index(0),
+    )
+}
+
+/// CWE-22: fs / fs-extra / fs.promises, Express/Adonis `sendFile`/`download`/`attachment`/`render`,
+/// Fastify `reply.sendFile`, EJS/Pug/Eta/LiquidJS/Twig/Swig/Marko template file loaders,
+/// `@angular/ssr` `CommonEngine.render({ documentFilePath })`, Cloudflare R2 `env.BUCKET.*`,
+/// Bun/Deno file APIs.
+pub(super) fn path_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
+    const RULE: &str = "otto.verifier.js.path-traversal";
+    let path = |msg: &'static str, scope| hit("CWE-22", CWE_MASK_PATH, RULE, msg, scope);
+    let recv_l = c.recv().to_ascii_lowercase();
+    let fs_receiver = c.root_in(&["fs", "fsp", "fsPromises", "fse", "fsExtra", "fs_extra"])
+        || recv_l.contains("fs")
+        || recv_l == "promises"
+        || c.lower.starts_with("require('fs")
+        || c.lower.starts_with("require(\"fs")
+        || c.lower.starts_with("require('node:fs");
+    let fs_ok = fs_receiver || (c.bare() && FS_BARE_OK.contains(&m));
+    if fs_ok && FS_METHODS_ONE.contains(&m) {
+        return path(
+            "Tainted path reaches Node.js filesystem API.",
+            SinkArgScope::Index(0),
+        );
+    }
+    if fs_ok && FS_METHODS_TWO.contains(&m) {
+        return path(
+            "Tainted path reaches Node.js filesystem API.",
+            SinkArgScope::FirstN(2),
+        );
+    }
+    let squashed = squash_ws(raw);
+    match m {
+        // Express `send` blocks `..` escapes when a `root` option is supplied.
+        "sendFile" | "download" | "attachment" if c.root_in(RES_ROOTS) => {
+            if squashed.contains("root:") {
+                return None;
+            }
+            path(
+                "Tainted path reaches Express/AdonisJS sendFile/download/attachment.",
+                SinkArgScope::Index(0),
+            )
+        }
+        "sendFile" | "download" if c.root() == "reply" => path(
+            "Tainted path reaches Fastify reply.sendFile.",
+            SinkArgScope::Index(0),
+        ),
+        // `res.render(view, data)`: only the VIEW NAME is checked; `data` is auto-escaped.
+        "render" if c.root_in(RES_ROOTS) && c.n() == 2 => path(
+            "Tainted view name reaches Express res.render.",
+            SinkArgScope::Index(0),
+        ),
+        // `@angular/ssr` `CommonEngine.render({ documentFilePath: tainted })`.
+        "render" if recv_l.contains("commonengine") && squashed.contains("documentFilePath") => {
+            path(
+                "Tainted template file path reaches Angular SSR CommonEngine.render.",
+                SinkArgScope::Index(0),
+            )
+        }
+        // Template file loaders: EJS, Pug, Eta, LiquidJS, Twig, Swig, Marko.
+        "renderFile" | "compileFile"
+            if c.root_in(&["ejs", "pug", "jade", "Twig", "twig", "swig"]) =>
+        {
+            path(
+                "Tainted template path reaches a template engine.",
+                SinkArgScope::Index(0),
+            )
+        }
+        "renderFile" | "renderFileSync" if recv_l.contains("liquid") => path(
+            "Tainted template path reaches LiquidJS renderFile.",
+            SinkArgScope::Index(0),
+        ),
+        "render" if c.root() == "eta" => path(
+            "Tainted template path reaches Eta render.",
+            SinkArgScope::Index(0),
+        ),
+        "load" if c.root() == "marko" => path(
+            "Tainted template path reaches Marko load.",
+            SinkArgScope::Index(0),
+        ),
+        // Cloudflare Workers R2 bucket object key traversal.
+        "get" | "put" | "delete" | "head" if c.root() == "env" && recv_l.contains("bucket") => {
+            path(
+                "Tainted object key reaches Cloudflare Workers R2 bucket.",
+                SinkArgScope::Index(0),
+            )
+        }
+        "file" | "write" if c.root() == "Bun" => {
+            path("Tainted path reaches Bun file API.", SinkArgScope::Index(0))
+        }
+        "readTextFile" | "readFile" | "writeTextFile" | "writeFile" | "remove" | "open"
+        | "mkdir" | "rename" | "copyFile"
+            if c.root() == "Deno" =>
+        {
+            path(
+                "Tainted path reaches Deno file API.",
+                SinkArgScope::Index(0),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// CWE-328 / CWE-327: Node.js `crypto` and `crypto-js` weak hash and cipher algorithms.
+pub(super) fn crypto_sink(
+    c: &Callee,
+    m: &str,
+    args: &[AbstractValue],
+    raw: &str,
+) -> Option<FrameworkSinkHit> {
+    if c.root_in(&["CryptoJS", "cryptoJs", "cryptoJS"]) {
+        return cryptojs_sink(c, m, raw);
+    }
+    match m {
+        "createHash" => {
+            let alg = const_str(args.first())?;
+            is_weak_hash_algorithm(alg).then_some(())?;
+            hit(
+                "CWE-328",
+                MASK_NONE,
+                "otto.verifier.js.weak-hash",
+                "Weak cryptographic hash (MD5/SHA-1) passed to crypto.createHash.",
+                SinkArgScope::Unconditional,
+            )
+        }
+        "createCipher" | "createDecipher" => hit(
+            "CWE-327",
+            MASK_NONE,
+            "otto.verifier.js.weak-cipher",
+            "Deprecated crypto.createCipher (MD5 key derivation, no IV).",
+            SinkArgScope::Unconditional,
+        ),
+        "createCipheriv" | "createDecipheriv" => {
+            let alg = const_str(args.first())?.to_ascii_lowercase();
+            let weak = alg.starts_with("des")
+                || alg.starts_with("rc2")
+                || alg.starts_with("rc4")
+                || alg.starts_with("bf")
+                || alg.starts_with("blowfish")
+                || alg.ends_with("-ecb");
+            weak.then_some(())?;
+            hit(
+                "CWE-327",
+                MASK_NONE,
+                "otto.verifier.js.weak-cipher",
+                "Weak cipher algorithm or ECB mode passed to crypto.createCipheriv.",
+                SinkArgScope::Unconditional,
+            )
+        }
+        _ => None,
+    }
+}
+
+fn cryptojs_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
+    if matches!(m, "MD5" | "SHA1" | "RIPEMD160") {
+        return hit(
+            "CWE-328",
+            MASK_NONE,
+            "otto.verifier.js.weak-hash",
+            "Weak cryptographic hash (MD5/SHA-1/RIPEMD160) in crypto-js.",
+            SinkArgScope::Unconditional,
+        );
+    }
+    let weak_cipher = matches!(m, "DES" | "TripleDES" | "RC4" | "RC4Drop" | "Rabbit")
+        || (matches!(m, "encrypt" | "decrypt")
+            && matches!(c.recv(), "DES" | "TripleDES" | "RC4" | "RC4Drop" | "Rabbit"))
+        || (matches!(m, "encrypt" | "decrypt")
+            && c.recv() == "AES"
+            && squash_ws(raw).contains("mode.ECB"));
+    if weak_cipher {
+        return hit(
+            "CWE-327",
+            MASK_NONE,
+            "otto.verifier.js.weak-cipher",
+            "Weak cipher algorithm or ECB mode in crypto-js.",
+            SinkArgScope::Unconditional,
+        );
+    }
+    None
+}
+
+/// CWE-502 (`node-serialize`, `js-yaml` unsafe schema), CWE-643 (`xpath`), CWE-611 (`libxmljs`
+/// with `noent: true`), CWE-90 (`ldapjs` search filter/base injection).
+pub(super) fn misc_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
+    let recv_l = c.recv().to_ascii_lowercase();
+    let sq = squash_ws(raw);
+    match m {
+        "unserialize" if c.bare() || c.root_in(&["serialize", "nodeSerialize", "serializer"]) => {
+            hit(
+                "CWE-502",
+                CWE_MASK_DESER,
+                "otto.verifier.js.unsafe-deserialization",
+                "Tainted data reaches node-serialize unserialize (IIFE execution).",
+                SinkArgScope::Index(0),
+            )
+        }
+        // `js-yaml`: v4 `yaml.load` uses `DEFAULT_SCHEMA` (safe); ONLY explicit unsafe schemas
+        // (`DEFAULT_FULL_SCHEMA` / `FULL_SCHEMA`) allow JS function/RegExp deserialization.
+        "load" | "loadAll"
+            if (c.root_in(&["yaml", "jsYaml", "YAML"]) || recv_l.contains("yaml"))
+                && (sq.contains("DEFAULT_FULL_SCHEMA") || sq.contains("FULL_SCHEMA")) =>
+        {
+            hit(
+                "CWE-502",
+                CWE_MASK_DESER,
+                "otto.verifier.js.unsafe-deserialization",
+                "Tainted YAML deserialized with unsafe js-yaml FULL_SCHEMA.",
+                SinkArgScope::Index(0),
+            )
+        }
+        "select" | "select1" | "evaluate" | "parse"
+            if c.root() == "xpath" || (m == "evaluate" && c.root() == "document") =>
+        {
+            hit(
+                "CWE-643",
+                CWE_MASK_XPATHI,
+                "otto.verifier.js.xpath-injection",
+                "Tainted XPath expression evaluated.",
+                SinkArgScope::Index(0),
+            )
+        }
+        "parseXml" | "parseXmlString" | "parseXmlAsync" if sq.contains("noent:true") => hit(
+            "CWE-611",
+            CWE_MASK_XXE,
+            "otto.verifier.js.xxe",
+            "Tainted XML parsed with external entity expansion (noent: true).",
+            SinkArgScope::Index(0),
+        ),
+        // `ldapjs`: `client.search(base, { filter }, cb)` checks base DN and options (FirstN(2)).
+        "search" if recv_l.contains("ldap") => hit(
+            "CWE-90",
+            CWE_MASK_LDAPI,
+            "otto.verifier.js.ldap-injection",
+            "Tainted LDAP search base or filter reaches ldapjs client.search.",
+            SinkArgScope::FirstN(2),
+        ),
+        _ => None,
+    }
+}

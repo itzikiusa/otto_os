@@ -91,14 +91,39 @@ pub fn select(rows: &[Value], prefixes: &[&str]) -> Vec<OldPartition> {
 
 /// `ALTER TABLE `db`.`table` DROP PARTITION ID '…'`, every name quoted.
 pub fn drop_sql(p: &OldPartition) -> String {
-    let ident = |s: &str| format!("`{}`", s.replace('`', "``"));
     let (db, table) = p.table.split_once('.').unwrap_or(("default", &p.table));
-    format!(
-        "ALTER TABLE {}.{} DROP PARTITION ID '{}'",
-        ident(db),
-        ident(table),
-        p.id.replace('\\', "\\\\").replace('\'', "\\'")
-    )
+    let mut out = String::with_capacity(db.len() + table.len() + p.id.len() + 40);
+    out.push_str("ALTER TABLE ");
+    push_backtick_ident(&mut out, db);
+    out.push('.');
+    push_backtick_ident(&mut out, table);
+    out.push_str(" DROP PARTITION ID '");
+    let mut start = 0usize;
+    for (i, &b) in p.id.as_bytes().iter().enumerate() {
+        if b == b'\\' || b == b'\'' {
+            out.push_str(&p.id[start..i]);
+            out.push('\\');
+            out.push(b as char);
+            start = i + 1;
+        }
+    }
+    out.push_str(&p.id[start..]);
+    out.push('\'');
+    out
+}
+
+fn push_backtick_ident(out: &mut String, s: &str) {
+    out.push('`');
+    let mut start = 0usize;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        if b == b'`' {
+            out.push_str(&s[start..i]);
+            out.push_str("``");
+            start = i + 1;
+        }
+    }
+    out.push_str(&s[start..]);
+    out.push('`');
 }
 
 pub async fn partitions(

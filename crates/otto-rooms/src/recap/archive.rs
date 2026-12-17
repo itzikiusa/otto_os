@@ -131,7 +131,7 @@ impl Store {
                     continue;
                 }
             };
-            let mut s = a.state.lock().unwrap();
+            let mut s = a.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut dirty = false;
             if s.metadata.status != RecapState::Stopped {
                 s.metadata.status = RecapState::Stopped;
@@ -161,7 +161,12 @@ impl Store {
     }
     fn load(&self, id: &str) -> Result<Arc<Archive>> {
         valid_id(id)?;
-        let cached = self.archives.lock().unwrap().get(id).cloned();
+        let cached = self
+            .archives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned();
         if let Some(a) = cached {
             regular(&self.root)?;
             regular(&a.path)?;
@@ -194,14 +199,14 @@ impl Store {
                 summary_generation: 0,
             }),
         });
-        let mut all = self.archives.lock().unwrap();
+        let mut all = self.archives.lock().unwrap_or_else(|e| e.into_inner());
         Ok(all.entry(id.into()).or_insert(a).clone())
     }
     /// Deliberately bypass get/ensure_index: polling a cold archive must remain
     /// independent of its transcript size and must not read the draft body.
     pub fn revision(&self, id: &str, owner: &str) -> Result<RecapRevision> {
         let archive = self.load(id)?;
-        let state = archive.state.lock().unwrap();
+        let state = archive.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.metadata.owner_id != owner {
             return Err(Error::Forbidden(
                 "This recap belongs to another owner".into(),
@@ -219,7 +224,13 @@ impl Store {
     }
     pub fn get(&self, id: &str, owner: &str) -> Result<Arc<Archive>> {
         let a = self.load(id)?;
-        if a.state.lock().unwrap().metadata.owner_id != owner {
+        if a.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .metadata
+            .owner_id
+            != owner
+        {
             return Err(Error::Forbidden(
                 "This recap belongs to another owner".into(),
             ));
@@ -230,7 +241,7 @@ impl Store {
     pub fn get_summary(&self, id: &str, owner: &str) -> Result<Arc<Archive>> {
         let a = self.load(id)?;
         {
-            let s = a.state.lock().unwrap();
+            let s = a.state.lock().unwrap_or_else(|e| e.into_inner());
             if s.metadata.owner_id != owner {
                 return Err(Error::Forbidden(
                     "This recap belongs to another owner".into(),
@@ -244,11 +255,22 @@ impl Store {
         Ok(a)
     }
     pub fn list(&self, owner: &str) -> Vec<RecapMetadata> {
-        let archives: Vec<Arc<Archive>> = self.archives.lock().unwrap().values().cloned().collect();
+        let archives: Vec<Arc<Archive>> = self
+            .archives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
         let mut result: Vec<_> = archives
             .into_iter()
             .filter_map(|a| {
-                let m = a.state.lock().unwrap().metadata.clone();
+                let m = a
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .metadata
+                    .clone();
                 (m.owner_id == owner).then_some(m)
             })
             .collect();
@@ -279,7 +301,7 @@ impl Store {
                 summary_generation: 0,
             }),
         });
-        a.save(&a.state.lock().unwrap())?;
+        a.save(&a.state.lock().unwrap_or_else(|e| e.into_inner()))?;
         private_options()
             .create_new(true)
             .write(true)
@@ -287,15 +309,23 @@ impl Store {
             .map_err(disk)?;
         self.archives
             .lock()
-            .unwrap()
-            .insert(a.state.lock().unwrap().metadata.id.clone(), a.clone());
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                a.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .metadata
+                    .id
+                    .clone(),
+                a.clone(),
+            );
         Ok(a)
     }
 }
 impl Archive {
     #[allow(clippy::disallowed_methods)] // sync store: rooms::recap drives it via spawn_blocking
     pub fn ensure_index(&self) -> Result<()> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.indexed {
             return Ok(());
         }
@@ -303,7 +333,7 @@ impl Archive {
         let file = fs::File::open(self.path.join("events.jsonl")).map_err(disk)?;
         #[cfg(test)]
         {
-            let mut io = self.io.lock().unwrap();
+            let mut io = self.io.lock().unwrap_or_else(|e| e.into_inner());
             io.event_opens += 1;
             io.index_builds += 1;
         }
@@ -363,7 +393,7 @@ impl Archive {
         Ok(())
     }
     pub fn export_extent(&self) -> Result<(u64, Vec<u8>)> {
-        let s = self.state.lock().unwrap();
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut tail = if let Some(gap) = &s.recovery_gap {
             serde_json::to_vec(gap).map_err(disk)?
         } else {
@@ -395,7 +425,11 @@ impl Archive {
         )
     }
     pub fn metadata(&self) -> RecapMetadata {
-        self.state.lock().unwrap().metadata.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .metadata
+            .clone()
     }
     pub fn append(&self, epoch: u64, payload: RecapEventData) -> Result<()> {
         self.append_if(epoch, payload, || true).map(|_| ())
@@ -406,7 +440,7 @@ impl Archive {
         payload: RecapEventData,
         valid: impl Fn() -> bool,
     ) -> Result<bool> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !valid() || (!matches!(payload, RecapEventData::Capture { .. }) && !self.accepts(epoch))
         {
             return Ok(false);
@@ -459,7 +493,7 @@ impl Archive {
     }
     pub fn transition(&self, view: &RecapCapture) -> Result<()> {
         {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.metadata.status = view.state;
             s.metadata.capture_epoch = view.epoch;
             s.metadata.updated_at = chrono::Utc::now().to_rfc3339();
@@ -477,7 +511,7 @@ impl Archive {
     }
     pub fn detail(&self, after: u64, limit: usize) -> Result<RecapDetail> {
         let (metadata, offset, extent, recovery_gap) = {
-            let s = self.state.lock().unwrap();
+            let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let ix = s
                 .offsets
                 .partition_point(|(seq, _)| *seq <= after.saturating_add(1));
@@ -492,7 +526,10 @@ impl Archive {
         let mut file = fs::File::open(self.path.join("events.jsonl")).map_err(disk)?;
         #[cfg(test)]
         {
-            self.io.lock().unwrap().event_opens += 1;
+            self.io
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .event_opens += 1;
         }
         file.seek(SeekFrom::Start(offset)).map_err(disk)?;
         let mut events = vec![];
@@ -519,7 +556,10 @@ impl Archive {
             regular(&self.path.join("draft.json"))?;
             #[cfg(test)]
             {
-                self.io.lock().unwrap().draft_reads += 1;
+                self.io
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .draft_reads += 1;
             }
             Some(
                 serde_json::from_slice(&fs::read(self.path.join("draft.json")).map_err(disk)?)
@@ -585,7 +625,7 @@ impl Archive {
         fs::read(path).map_err(disk)
     }
     pub fn put_image(&self, bytes: &[u8], valid: impl Fn() -> bool) -> Result<Option<String>> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !valid() {
             return Ok(None);
         }
@@ -601,7 +641,7 @@ impl Archive {
     }
     pub fn discard_image(&self, id: &str, size: u64) -> Result<()> {
         valid_id(id)?;
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         fs::remove_file(self.path.join("images").join(format!("{id}.jpg"))).map_err(disk)?;
         s.metadata.bytes_used = s.metadata.bytes_used.saturating_sub(size);
         self.save(&s)
@@ -679,6 +719,30 @@ mod tests {
             summary_error: None,
             summary_through_seq: None,
         }
+    }
+    #[test]
+    fn store_and_archive_survive_poisoned_state_and_registry_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("archives")).unwrap();
+        let a = store.create(metadata("alice")).unwrap();
+        let id = a.metadata().id;
+        for poison in [true, false] {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if poison {
+                    let _g = a.state.lock().unwrap();
+                    panic!("poison archive state");
+                } else {
+                    let _g = store.archives.lock().unwrap();
+                    panic!("poison archive registry");
+                }
+            }));
+        }
+        assert!(a.state.is_poisoned() && store.archives.is_poisoned());
+        // Every live path keeps answering instead of panicking forever.
+        assert_eq!(a.metadata().owner_id, "alice");
+        a.append(2, event()).unwrap();
+        assert_eq!(store.get(&id, "alice").unwrap().metadata().last_seq, 1);
+        assert_eq!(store.list("alice").len(), 1);
     }
     fn event() -> RecapEventData {
         RecapEventData::Gap {

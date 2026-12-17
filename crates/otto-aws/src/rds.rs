@@ -107,9 +107,27 @@ pub fn normalize_instances(v: &Value) -> Vec<RdsInstance> {
         .unwrap_or_default()
 }
 
-/// Client-side free-text filter over identifier / engine / class / endpoint.
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    let first = nb[0].to_ascii_lowercase();
+    let limit = hb.len() - nb.len();
+    for i in 0..=limit {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Client-side free-text filter over identifier / engine / class / endpoint (zero heap allocations).
 pub fn matches_query(i: &RdsInstance, q: &str) -> bool {
-    let q = q.to_ascii_lowercase();
     if q.is_empty() {
         return true;
     }
@@ -122,7 +140,7 @@ pub fn matches_query(i: &RdsInstance, q: &str) -> bool {
     ]
     .into_iter()
     .flatten()
-    .any(|f| f.to_ascii_lowercase().contains(&q))
+    .any(|f| contains_ascii_ci(f, q))
 }
 
 /// RDS identifiers: 1–63 chars, letters / digits / hyphens, starting with a

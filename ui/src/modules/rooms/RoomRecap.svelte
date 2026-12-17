@@ -81,29 +81,44 @@
       if (!capability.speech_ready) announce('Speech recognition is not ready. You can continue without a spoken transcript.');
     } catch (e) { if (prepare && (!hasSeq || seq === prepareSeq)) fail('Couldn’t check the local recap engines.', e, true); } finally { if (!hasSeq || seq === prepareSeq) busy = false; }
   }
-  async function create() { busy = true; error = null; try { await recapRequest(`/rooms/${room.room_id}/recaps`, {allow_unavailable_speech: partial}); prepare = false; } catch (e) { fail('Couldn’t prepare the recap.', e, false); } finally { busy = false; } }
+  async function create() { busy = true; error = null; try { await recapRequest(`/rooms/${encodeURIComponent(room.room_id)}/recaps`, {allow_unavailable_speech: partial}); prepare = false; } catch (e) { fail('Couldn’t prepare the recap.', e, false); } finally { busy = false; } }
   // Speech-capture trouble is announced at its edge; the visible line is not a live region.
   $effect(() => { const issue = captureStatus.speechIssue; if (issue) announce(`Speech capture is paused: ${issue}`); });
+  let withdrawing = false;
+  let destroyed = false;
+  $effect(() => () => { destroyed = true; });
   async function withdraw(): Promise<void> {
-    if (!room.recap) return;
+    if (!room.recap || (typeof withdrawing === 'boolean' && withdrawing) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetRoom = room.room_id;
+    const targetEpoch = room.recap.epoch;
     if (!consented && !capturing) {
-      send({type: 'recap_consent', epoch: room.recap.epoch, allow: false});
+      send({type: 'recap_consent', epoch: targetEpoch, allow: false});
       return;
     }
-    const ok = await confirmer.ask('The host stops capturing speech, chat and screens until everyone consents again.', {
-      title: 'Pause capture for everyone?',
-      confirmLabel: 'Pause capture',
-      danger: true,
-    });
-    if (!ok) return;
+    if (typeof withdrawing === 'boolean') withdrawing = true;
+    let ok = false;
+    try {
+      ok = await confirmer.ask('The host stops capturing speech, chat and screens until everyone consents again.', {
+        title: 'Pause capture for everyone?',
+        confirmLabel: 'Pause capture',
+        danger: true,
+      });
+    } finally {
+      if (typeof withdrawing === 'boolean') withdrawing = false;
+    }
+    if (!ok || (typeof destroyed === 'boolean' && destroyed) || room.room_id !== targetRoom || !room.recap || room.recap.epoch !== targetEpoch) return;
     capture?.cancelCapture();
-    send({type: 'recap_consent', epoch: room.recap.epoch, allow: false});
+    send({type: 'recap_consent', epoch: targetEpoch, allow: false});
   }
   /** One always-mounted consent button: the server echo swaps its label and action
    *  instead of unmounting the focused control. */
   function consentButton() { if (consented) void withdraw(); else send({type: 'recap_consent', epoch: room.recap!.epoch, allow: true}); }
   /** One always-mounted capture toggle (Start ↔ Pause), for the same reason. */
   const capturing = $derived(room.recap?.state === 'capturing');
+  const consentedNames = $derived.by(() => {
+    const ids = new Set(room.recap?.consented_member_ids ?? []);
+    return (room.members ?? []).filter((m) => ids.has(m.id)).map((m) => m.name).join(', ');
+  });
   function captureToggle() { if (capturing) void stop(false); else start(); }
   /** The one status for capture edges (the visible lines are inserted with their text). */
   const recapAnnouncement = $derived(!room.recap ? '' : room.recap.state === 'finalizing' ? 'Recap finishing. No new content is being captured.' : room.recap.state === 'paused' ? 'Capture paused.' : `Recap ${recapStateLabel(room.recap.state).toLowerCase()}.`);
@@ -128,7 +143,7 @@
           <button class="btn small" disabled={busy || (!capturing && !connected)} onclick={() => stop(true)}>Finish recap</button>
         {/if}
       </div>
-      <p class="hint">Consented: {room.members?.filter(m => room.recap?.consented_member_ids.includes(m.id)).map(m => m.name).join(', ') || 'Waiting for everyone'}</p>
+      <p class="hint">Consented: {consentedNames || 'Waiting for everyone'}</p>
     {/if}
     {#if host}<div class="actions"><button class="btn small" onclick={() => panel = true}>Open recap</button>{#if room.recap.state === 'stopped'}<button class="btn small" onclick={() => openPrepare()}>Prepare another recap…</button>{/if}</div>
       {#if room.recap.state === 'capturing'}<p class="hint">Capturing {captureStatus.audioSources} microphone {captureStatus.audioSources === 1 ? 'source' : 'sources'} and sampling {captureStatus.screenSources} shared {captureStatus.screenSources === 1 ? 'screen' : 'screens'}. Hidden or unavailable screens have reduced coverage.</p>

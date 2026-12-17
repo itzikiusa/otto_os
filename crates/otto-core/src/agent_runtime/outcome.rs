@@ -179,7 +179,12 @@ pub fn reset_in_text(
     let after = |lead: &str| text.find(lead).map(|i| &text[i + lead.len()..]);
     if let Some(rest) = after("try again in ").or_else(|| after("retry in ")) {
         let secs = relative_secs(rest)?;
-        return Some(now.to_utc() + chrono::Duration::milliseconds((secs * 1000.0) as i64));
+        let ms = secs * 1000.0;
+        if !ms.is_finite() || ms <= 0.0 || ms > i64::MAX as f64 {
+            return None;
+        }
+        let delta = chrono::Duration::try_milliseconds(ms as i64)?;
+        return now.to_utc().checked_add_signed(delta);
     }
     let rest = after("resets at ").or_else(|| after("resets "))?;
     let (h, rest) = leading_number(rest)?;
@@ -439,6 +444,8 @@ mod tests {
             "usage limit reached",
             "resets 3",
             "You've hit your usage limit. Try again later.",
+            "rate limit reached, try again in 999999999999999999 days",
+            "rate limit reached, retry in 100000000000 days",
         ] {
             assert_eq!(at(none), None, "{none}");
         }

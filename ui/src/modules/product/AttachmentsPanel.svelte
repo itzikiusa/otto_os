@@ -32,7 +32,7 @@
 
   // ── Local state (names prefixed to avoid collisions with OverviewTab state) ──
 
-  let localAtts = $state<ProductAttachment[]>([]);
+  let localAtts = $state.raw<ProductAttachment[]>([]);
   let localAttLoading = $state(false);
 
   const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;

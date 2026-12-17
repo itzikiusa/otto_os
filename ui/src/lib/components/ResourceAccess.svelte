@@ -23,8 +23,12 @@
   let { kind, resourceId }: { kind: ResourceKind; resourceId: string } = $props();
   let policy = $state<AccessPolicy | null>(null);
   let original = $state('');
+  let originalMode = $state<AccessPolicy['mode'] | ''>('');
   let subjects = $state<AccessSubjects>({ users: [], groups: [], roles: [] });
-  let credentials = $state<Connection[]>([]);
+  let credentials = $state.raw<Connection[]>([]);
+  const rolesForKind = $derived(subjects.roles.filter((r) => r.kind === kind));
+  const otherCredentials = $derived(credentials.filter((c) => c.id !== resourceId));
+  const credentialIdSet = $derived(new Set(credentials.map((c) => c.id)));
   let preview = $state<AccessPreview | null>(null);
   let previewSnapshot = $state('');
   let error = $state('');
@@ -53,14 +57,15 @@
       if (g !== generation) return;
       policy = p;
       original = JSON.stringify(p);
+      originalMode = p.mode;
       subjects = s;
       userId = s.users[0]?.id ?? '';
       if (k === 'connection' && auth.isRoot) {
         try {
-          const profiles = await api.get<Connection[]>(`/workspaces/${ws.currentId}/connections`);
+          const profiles = await api.get<Connection[]>(`/workspaces/${encodeURIComponent(ws.currentId ?? '')}/connections`);
           if (g === generation && auth.isRoot) credentials = profiles;
         } catch {
-          credentials = [];
+          if (g === generation) credentials = [];
         }
       }
     } catch (e) {
@@ -78,9 +83,12 @@
     return () => {
       generation++;
       effectiveGeneration++;
+      busy = false;
     };
   });
   async function reload() {
+    if (busy) return;
+    const g = generation;
     if (
       dirty &&
       !(await confirmer.ask('Discard unsaved access edits and reload the saved policy?', {
@@ -89,6 +97,7 @@
       }))
     )
       return;
+    if (g !== generation || busy) return;
     await load(kind, resourceId);
   }
   $effect(() => {
@@ -126,7 +135,8 @@
     rule.grantable_operations = rule.effect === 'allow' ? [...role.grantable_operations] : [];
   }
   async function review() {
-    if (!policy) return;
+    if (!policy || busy) return;
+    const g = generation;
     busy = true;
     error = '';
     notice = '';
@@ -134,34 +144,40 @@
     const snapshot = JSON.stringify(policy);
     try {
       const result = await accessApi.preview(JSON.parse(snapshot));
+      if (g !== generation) return;
       if (snapshot === JSON.stringify(policy)) {
         preview = result;
         previewSnapshot = snapshot;
       }
     } catch (e) {
-      error = String(e);
+      if (g === generation) error = String(e);
     } finally {
-      busy = false;
+      if (g === generation) busy = false;
     }
   }
   async function save() {
-    if (!policy || !previewCurrent || preview?.issues.length) return;
+    if (!policy || busy || !previewCurrent || preview?.issues.length) return;
+    const g = generation;
     busy = true;
     error = '';
     try {
       const saved = await accessApi.save(JSON.parse(JSON.stringify(policy)), preview?.token);
+      if (g !== generation) return;
       policy = saved;
       original = JSON.stringify(saved);
+      if (typeof originalMode === 'string') originalMode = saved.mode;
       preview = null;
       notice = 'Access saved.';
       announce(notice);
       toasts.success('Access saved');
       resourceAccess.invalidate();
     } catch (e) {
-      error = String(e);
-      preview = null;
+      if (g === generation) {
+        error = String(e);
+        preview = null;
+      }
     } finally {
-      busy = false;
+      if (g === generation) busy = false;
     }
   }
   async function inspect() {
@@ -308,7 +324,7 @@
                   e.currentTarget.value = '';
                 }}
                 ><option value="">Choose preset…</option
-                >{#each subjects.roles.filter((r) => r.kind === kind) as role}<option
+                >{#each rolesForKind as role}<option
                     value={role.id}>{role.name}</option
                   >{/each}</select
               ></label
@@ -350,9 +366,9 @@
                     bind:value={rule.credential_connection_id}
                     disabled={!auth.isRoot}
                     ><option value={null}>Connection’s saved credentials</option
-                    >{#each credentials.filter((c) => c.id !== resourceId) as c}<option value={c.id}
+                    >{#each otherCredentials as c}<option value={c.id}
                         >{c.name}</option
-                      >{/each}{#if rule.credential_connection_id && !credentials.some((c) => c.id === rule.credential_connection_id)}<option
+                      >{/each}{#if rule.credential_connection_id && !credentialIdSet.has(rule.credential_connection_id)}<option
                         value={rule.credential_connection_id}>Assigned profile</option
                       >{/if}</select
                   ></label
@@ -375,7 +391,7 @@
           class="btn primary"
           disabled={busy || !dirty || !previewCurrent || !!preview?.issues.length}
           onclick={save}
-          >{policy.mode === 'enforced' && JSON.parse(original).mode === 'legacy'
+          >{policy.mode === 'enforced' && originalMode === 'legacy'
             ? 'Activate enforced access'
             : 'Save access'}</button
         >
@@ -444,7 +460,9 @@
         Saved permissions for this user and scope. Native credential and operation approval checks
         also run when executing.
       </p>
-      {#if effective}<div class="decisions">
+      {#if effective}
+        {@const ruleIdxById = new Map((policy?.rules ?? []).map((r, idx) => [r.id, idx]))}
+        <div class="decisions">
           {#each Object.entries(effective.operations) as [op, decision]}<div class="decision">
               <strong>{operationLabel(op)}</strong><span class:allowed={decision.allowed}
                 >{decision.allowed ? 'Allowed' : 'Denied'}</span
@@ -453,7 +471,7 @@
               {#if decision.matched_rule_ids.length}<small
                   >Matching rules: {decision.matched_rule_ids
                     .map((id) => {
-                      const index = policy?.rules.findIndex((r) => r.id === id) ?? -1;
+                      const index = ruleIdxById.get(id) ?? -1;
                       return index < 0 ? id : `Rule ${index + 1}`;
                     })
                     .join(', ')}</small

@@ -20,7 +20,9 @@ pub fn topo_order(graph: &WorkflowGraph) -> Result<Vec<String>, String> {
     let mut indeg: HashMap<&str, usize> = HashMap::new();
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
     for n in &graph.nodes {
-        indeg.entry(&n.id).or_insert(0);
+        if indeg.insert(n.id.as_str(), 0).is_some() {
+            return Err(format!("workflow graph has duplicate node id: {}", n.id));
+        }
         adj.entry(&n.id).or_default();
     }
     for e in &graph.edges {
@@ -674,5 +676,18 @@ mod tests {
         assert_eq!(inactive, HashSet::from(["c-f".to_string()]));
         assert!(errored.contains("y"), "skipped below an error is poison");
         assert!(!errored.contains("f"), "an untaken branch is not");
+    }
+
+    #[test]
+    fn topo_order_rejects_duplicate_node_ids_without_underflow_panic() {
+        let g = WorkflowGraph {
+            nodes: vec![node("a", "log"), node("a", "log"), node("b", "log")],
+            edges: vec![edge("a", "b")],
+        };
+        let err = topo_order(&g).unwrap_err();
+        assert!(
+            err.contains("duplicate node id"),
+            "expected duplicate-id error, got: {err}"
+        );
     }
 }

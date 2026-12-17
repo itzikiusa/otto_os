@@ -67,6 +67,7 @@
 
   const esc = escapeHtml;
   const LEVEL_RE = /(^|\s)(ERROR|WARN|WARNING)(?=\s)/g;
+  const COUNT_FMT = new Intl.NumberFormat();
   /** `raw` (search, Copy) keeps the whole line; only the rendered html is
    *  clipped at MAX_LINE_CHARS. The byte budget bounds the total. */
   function makeLogLine(raw: string, id = nextLineId++): LogLine {
@@ -129,11 +130,10 @@
   const status = $derived.by(() => {
     if (!payload) return '';
     const fileCount = payload.files.length;
-    const nf = new Intl.NumberFormat();
     const linesText = filter.trim()
-      ? `${nf.format(shownCount)} of ${nf.format(lineCount)} lines match`
-      : `${nf.format(lineCount)} lines`;
-    const clip = clipped ? ` (newest ${nf.format(mode === 'tail' ? Math.min(tailLines, MAX_LINES) : MAX_LINES)} kept)` : '';
+      ? `${COUNT_FMT.format(shownCount)} of ${COUNT_FMT.format(lineCount)} lines match`
+      : `${COUNT_FMT.format(lineCount)} lines`;
+    const clip = clipped ? ` (newest ${COUNT_FMT.format(mode === 'tail' ? Math.min(tailLines, MAX_LINES) : MAX_LINES)} kept)` : '';
     return `${linesText}${clip} · ${plural(fileCount, 'file')} in the log folder`;
   });
 

@@ -2343,6 +2343,7 @@ async fn mongosh_info(
         // without it the `mongosh` process would keep running unsupervised.
         tokio::process::Command::new("mongosh")
             .arg("--version")
+            .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output(),
     )

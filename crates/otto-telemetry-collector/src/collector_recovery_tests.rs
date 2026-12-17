@@ -265,6 +265,33 @@ async fn ownership_lock_excludes_concurrent_starts_and_releases_on_drop() {
 }
 
 #[tokio::test]
+async fn ownership_lock_releases_immediately_under_concurrent_child_spawns() {
+    let temp = tempfile::tempdir().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = std::sync::Arc::clone(&stop);
+    let spawner = std::thread::spawn(move || {
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = std::process::Command::new("/usr/bin/true")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    });
+    for _ in 0..25 {
+        let guard = acquire_owner_lock(temp.path()).await.unwrap();
+        drop(guard);
+        let reacquired = acquire_owner_lock(temp.path()).await;
+        assert!(
+            reacquired.is_ok(),
+            "OwnerLock drop must unlock BSD flock immediately even during concurrent spawns"
+        );
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    spawner.join().unwrap();
+}
+
+#[tokio::test]
 #[ignore = "isolated lifecycle fixture compiles a tiny C executable; run serially"]
 async fn relative_data_directory_launches_with_recoverable_absolute_config() {
     // Keep cwd unchanged: a relative fixture path exercises the actual setting

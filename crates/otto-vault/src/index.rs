@@ -249,12 +249,22 @@ impl IndexState {
     pub async fn ensure(&self, store: &Store, vault: i64) -> Result<()> {
         self.touch();
         self.check_active()?;
-        if self.cache.read().unwrap().is_some() {
+        if self
+            .cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
             return Ok(());
         }
         let _guard = self.publication.lock().await;
         self.check_active()?;
-        if self.cache.read().unwrap().is_some() {
+        if self
+            .cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
             return Ok(());
         }
         store.get_vault_metadata(vault).await?;
@@ -310,11 +320,14 @@ impl IndexState {
         .map_err(|e| Error::Internal(format!("Vault index hydration: {e}")))?;
         // Clean cold hydration preserves `links_dirty` as-is (interrupted scans
         // are flagged by `scan()` when `scan_state != "idle"` or by `IndexRepair`).
-        *self.cache.write().unwrap() = Some(cache);
+        *self.cache.write().unwrap_or_else(|e| e.into_inner()) = Some(cache);
         Ok(())
     }
     pub fn mark_links_dirty_full(&self) {
-        *self.dirty_link_scope.lock().unwrap() = DirtyLinkScope::Full;
+        *self
+            .dirty_link_scope
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = DirtyLinkScope::Full;
         self.links_dirty.store(true, Ordering::Release);
     }
     pub fn mark_links_added(&self, paths: impl IntoIterator<Item = String>) {
@@ -328,7 +341,10 @@ impl IndexState {
         added_iter: impl IntoIterator<Item = String>,
         removed_iter: impl IntoIterator<Item = String>,
     ) {
-        let mut scope = self.dirty_link_scope.lock().unwrap();
+        let mut scope = self
+            .dirty_link_scope
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut any = false;
         if matches!(*scope, DirtyLinkScope::Clean) {
             *scope = DirtyLinkScope::Targeted {
@@ -363,7 +379,11 @@ impl IndexState {
         }
     }
     pub fn dirty_link_scope(&self) -> DirtyLinkScope {
-        let scope = self.dirty_link_scope.lock().unwrap().clone();
+        let scope = self
+            .dirty_link_scope
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if matches!(scope, DirtyLinkScope::Clean) && self.links_dirty.load(Ordering::Acquire) {
             DirtyLinkScope::Full
         } else {
@@ -371,7 +391,10 @@ impl IndexState {
         }
     }
     pub fn clear_links_dirty(&self) {
-        *self.dirty_link_scope.lock().unwrap() = DirtyLinkScope::Clean;
+        *self
+            .dirty_link_scope
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = DirtyLinkScope::Clean;
         self.links_dirty.store(false, Ordering::Release);
     }
 
@@ -381,7 +404,7 @@ impl IndexState {
     pub async fn reconcile_full(&self, store: &Store, id: i64) -> Result<bool> {
         let rows = store.all_links_full(id).await?;
         let resolver = {
-            let cache = self.cache.read().unwrap();
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
             let index = cache
                 .as_ref()
                 .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
@@ -488,7 +511,7 @@ impl IndexState {
         }
 
         let resolver = {
-            let cache = self.cache.read().unwrap();
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
             let index = cache
                 .as_ref()
                 .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
@@ -522,13 +545,13 @@ impl IndexState {
         Ok(true)
     }
     pub fn start_scan(&self) -> u64 {
-        let mut fence = self.fence.lock().unwrap();
+        let mut fence = self.fence.lock().unwrap_or_else(|e| e.into_inner());
         fence.active = true;
         fence.paths.clear();
         self.epoch.load(Ordering::Relaxed)
     }
     pub fn finish_scan(&self) {
-        let mut fence = self.fence.lock().unwrap();
+        let mut fence = self.fence.lock().unwrap_or_else(|e| e.into_inner());
         fence.active = false;
         fence.paths.clear();
     }
@@ -536,7 +559,7 @@ impl IndexState {
     /// and include rewritten sources outside the moved directory.
     pub fn mutated(&self, paths: &[&str]) {
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut fence = self.fence.lock().unwrap();
+        let mut fence = self.fence.lock().unwrap_or_else(|e| e.into_inner());
         if fence.active {
             for path in paths {
                 fence.paths.insert((*path).into(), epoch);
@@ -546,7 +569,7 @@ impl IndexState {
     pub fn changed_since(&self, path: &str, epoch: u64) -> bool {
         self.fence
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .paths
             .iter()
             .any(|(prefix, version)| {
@@ -567,7 +590,7 @@ impl IndexState {
         if !self.disk_dirs_scanned.load(Ordering::Acquire) {
             return;
         }
-        let mut dirs = self.disk_dirs.lock().unwrap();
+        let mut dirs = self.disk_dirs.lock().unwrap_or_else(|e| e.into_inner());
         let mut inserted = Vec::new();
         for (i, _) in rel.match_indices('/') {
             let p = &rel[..i];
@@ -579,7 +602,10 @@ impl IndexState {
             inserted.push(rel.to_string());
         }
         if !inserted.is_empty() {
-            let mut children = self.disk_dir_children.lock().unwrap();
+            let mut children = self
+                .disk_dir_children
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for d in inserted {
                 let parent = d.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
                 let list = children.entry(parent.to_string()).or_default();
@@ -595,12 +621,18 @@ impl IndexState {
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         self.disk_dirs_scanned.store(false, Ordering::Release);
-        self.disk_dirs.lock().unwrap().clear();
-        self.disk_dir_children.lock().unwrap().clear();
+        self.disk_dirs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.disk_dir_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.invalidate();
     }
     pub fn invalidate(&self) {
-        *self.cache.write().unwrap() = None;
+        *self.cache.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn touch(&self) {
@@ -623,7 +655,7 @@ impl IndexState {
         if last_now == 0 || monotonic_ms().saturating_sub(last_now) < ttl_ms {
             return false;
         }
-        let mut cache = self.cache.write().unwrap();
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
         if cache.is_some() {
             *cache = None;
             true
@@ -640,4 +672,31 @@ fn monotonic_ms() -> u64 {
 }
 fn db_error(e: sqlx::Error) -> Error {
     Error::Internal(format!("Vault index: {e}"))
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+
+    #[test]
+    fn index_state_recovers_after_poisoned_locks() {
+        let state = Arc::new(IndexState::default());
+        let poison = state.clone();
+        let _ = std::thread::spawn(move || {
+            let _f = poison.fence.lock().unwrap();
+            let _c = poison.cache.write().unwrap();
+            let _d = poison.disk_dirs.lock().unwrap();
+            let _s = poison.dirty_link_scope.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        let epoch = state.start_scan();
+        state.mutated(&["notes/a.md"]);
+        assert!(state.changed_since("notes/a.md", epoch));
+        state.finish_scan();
+        state.mark_links_dirty_full();
+        assert!(matches!(state.dirty_link_scope(), DirtyLinkScope::Full));
+        state.clear_links_dirty();
+        state.retire();
+    }
 }

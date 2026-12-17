@@ -61,7 +61,7 @@ fn like_pattern(term: &str) -> String {
 /// chars. `400` beyond those bounds rather than silently truncating.
 pub fn terms(q: Option<&str>) -> Result<Vec<String>> {
     let q = q.map(str::trim).unwrap_or_default();
-    if q.chars().count() > MAX_Q {
+    if q.len() > MAX_Q && q.chars().nth(MAX_Q).is_some() {
         return Err(Error::Invalid(format!(
             "q must be at most {MAX_Q} characters"
         )));
@@ -213,10 +213,12 @@ pub async fn search_runs(pool: &DbPool, s: &RunSearch) -> Result<RunListPage> {
 
 fn clip(s: &str, n: usize) -> String {
     let t = s.trim();
-    if t.chars().count() <= n {
-        t.to_string()
-    } else {
-        format!("{}…", t.chars().take(n).collect::<String>())
+    if t.len() <= n {
+        return t.to_string();
+    }
+    match t.char_indices().nth(n) {
+        Some((at, _)) => format!("{}…", &t[..at]),
+        None => t.to_string(),
     }
 }
 

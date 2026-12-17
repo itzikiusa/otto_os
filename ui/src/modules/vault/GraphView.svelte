@@ -31,7 +31,7 @@
   import { DetailOpen } from '../../lib/components/side/detailOpen.svelte';
   import type { GraphWorkerIn, GraphWorkerOut } from './graph.worker';
   import { carrySeed } from './graphSeed';
-  import { buildCsrAdjacency, buildGroupColors, EMPTY_GRAPH_PAYLOAD, payloadSig, truncationNote, type TruncationNote } from './graphTruncation';
+  import { buildCsrAdjacency, buildGroupColors, EMPTY_GRAPH_PAYLOAD, payloadSig, truncationNote, VAULT_COLLATOR, VAULT_INT_FMT, type TruncationNote } from './graphTruncation';
   import GraphAccessList, { type GraphListItem } from './GraphAccessList.svelte';
 
   let { onNewNote }: { onNewNote?: () => void } = $props();
@@ -125,26 +125,26 @@
 
   // ── Focus filters (client-side — every toggle re-projects, never refetches).
   // AND across axes, OR within an axis; an empty axis means "no constraint".
-  let selServices = $state<string[]>([]);
-  let selTypes = $state<string[]>([]);
-  let selTags = $state<string[]>([]);
-  let anchorPaths = $state<string[]>([]); // BFS seeds; survive the axes above
+  let selServices = $state.raw<string[]>([]);
+  let selTypes = $state.raw<string[]>([]);
+  let selTags = $state.raw<string[]>([]);
+  let anchorPaths = $state.raw<string[]>([]); // BFS seeds; survive the axes above
   let hops = $state(1);
   let rollup = $state<'none' | 'service' | 'type'>('none');
-  let expandedGroups = $state<string[]>([]); // rolled groups drilled open
+  let expandedGroups = $state.raw<string[]>([]); // rolled groups drilled open
   let colorBy = $state<'service' | 'type'>('service');
 
   // Facet lists for the rail (label + how many raw nodes carry it).
   type Facet = { label: string; count: number };
-  let serviceFacets = $state<Facet[]>([]);
-  let typeFacets = $state<Facet[]>([]);
-  let tagFacets = $state<Facet[]>([]);
+  let serviceFacets = $state.raw<Facet[]>([]);
+  let typeFacets = $state.raw<Facet[]>([]);
+  let tagFacets = $state.raw<Facet[]>([]);
   let svcQuery = $state('');
   let tagQuery = $state('');
 
   // Anchor typeahead.
   let anchorQuery = $state('');
-  let anchorHits = $state<VaultSwitchHit[]>([]);
+  let anchorHits = $state.raw<VaultSwitchHit[]>([]);
 
   const hasFocus = $derived(
     selServices.length > 0 ||
@@ -321,7 +321,7 @@
       return labels
         .map((label, i) => ({ label, count: c[i] }))
         .filter((f) => f.count > 0)
-        .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+        .sort((a, b) => b.count - a.count || VAULT_COLLATOR.compare(a.label, b.label));
     };
     serviceFacets = count(rawServices, serviceLabels);
     typeFacets = count(rawTypes, typeLabels);
@@ -330,7 +330,7 @@
     tagFacets = tagLabels
       .map((label, i) => ({ label, count: tc[i] }))
       .filter((f) => f.count > 0)
-      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+      .sort((a, b) => b.count - a.count || VAULT_COLLATOR.compare(a.label, b.label));
   }
 
   // ── Projection: focus filters + rollup → the rendered graph ─────────────
@@ -488,8 +488,8 @@
         if (!(pFlags[i] & F_GROUP)) continue;
         const inner = internal.get(pPaths[i]) ?? 0;
         pMetas[i] =
-          `${pWeight[i].toLocaleString()} notes` +
-          (inner ? ` · ${inner.toLocaleString()} internal links` : '');
+          `${VAULT_INT_FMT.format(pWeight[i])} notes` +
+          (inner ? ` · ${VAULT_INT_FMT.format(inner)} internal links` : '');
       }
     }
 
@@ -891,9 +891,9 @@
     if (item.isGroup) toggleGroup(item.title);
     else if (item.isTag) vault.searchTag(item.title.replace(/^#/, ''));
     else if (item.isGhost) {
-      const p = item.path.endsWith('.md') ? item.path : `${item.path}.md`;
+      const p = item.path.endsWith('.md') ? item.path : `${item.path}.md`, targetVault = vault.current?.id, targetWs = vault.wsId;
       void confirmer.ask(`Create “${p}”?`, { title: 'Create note', confirmLabel: 'Create', danger: false }).then((ok) => {
-        if (ok) void vault.createNote(p, `# ${item.title}\n\n`);
+        if (ok && vault.current?.id === targetVault && vault.wsId === targetWs) void vault.createNote(p, `# ${item.title}\n\n`);
       });
     } else void vault.open(item.path, { newTab });
   }
@@ -1200,9 +1200,9 @@
       } else if (f & F_GHOST) {
         const raw = (titles[dragI] || paths[dragI] || '').trim();
         if (raw) {
-          const p = raw.endsWith('.md') ? raw : `${raw}.md`;
+          const p = raw.endsWith('.md') ? raw : `${raw}.md`, targetVault = vault.current?.id, targetWs = vault.wsId;
           void confirmer.ask(`Create “${p}”?`, { title: 'Create note', confirmLabel: 'Create', danger: false }).then((ok) => {
-            if (ok) void vault.createNote(p, `# ${raw}\n\n`);
+            if (ok && vault.current?.id === targetVault && vault.wsId === targetWs) void vault.createNote(p, `# ${raw}\n\n`);
           });
         }
       } else if (!(f & F_TAG)) {
@@ -1367,7 +1367,7 @@
   {:else if !loading && nodeCount === 0}
     <div class="empty empty-error">
       {#if hasFocus && rawNodeCount > 0}
-        <EmptyState icon="filter" title="Nothing matches this focus" body={`${rawNodeCount.toLocaleString()} nodes are filtered out.`} actionLabel="Reset focus" onaction={resetFocus} />
+        <EmptyState icon="filter" title="Nothing matches this focus" body={`${VAULT_INT_FMT.format(rawNodeCount)} nodes are filtered out.`} actionLabel="Reset focus" onaction={resetFocus} />
       {:else}
         <EmptyState icon="note" title="Nothing to graph yet" body="This vault has no notes to link together yet." actionLabel={onNewNote ? 'New note' : undefined} actionIcon={onNewNote ? 'plus' : undefined} onaction={onNewNote} />
       {/if}
@@ -1488,7 +1488,7 @@
                 onchange={() => (selServices = toggleIn(selServices, f.label))}
               />
               <span class="fl" title={f.label}>{f.label}</span>
-              <span class="fc">{f.count.toLocaleString()}</span>
+              <span class="fc">{VAULT_INT_FMT.format(f.count)}</span>
             </label>
           {/each}
         </div>
@@ -1511,7 +1511,7 @@
                 onchange={() => (selTypes = toggleIn(selTypes, f.label))}
               />
               <span class="fl" title={f.label}>{f.label}</span>
-              <span class="fc">{f.count.toLocaleString()}</span>
+              <span class="fc">{VAULT_INT_FMT.format(f.count)}</span>
             </label>
           {/each}
         </div>
@@ -1537,7 +1537,7 @@
                 onchange={() => (selTags = toggleIn(selTags, f.label))}
               />
               <span class="fl" title={f.label}>#{f.label}</span>
-              <span class="fc">{f.count.toLocaleString()}</span>
+              <span class="fc">{VAULT_INT_FMT.format(f.count)}</span>
             </label>
           {/each}
         </div>

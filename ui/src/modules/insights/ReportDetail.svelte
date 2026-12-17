@@ -154,12 +154,11 @@
   function kindLabel(k: string): string {
     return k === 'adhoc' ? 'Ad-hoc' : k ? k[0].toUpperCase() + k.slice(1) : '';
   }
-  function dateLabel(iso: string): string {
-    const d = new Date(`${iso}T00:00:00`);
-    return Number.isNaN(d.getTime())
-      ? iso
-      : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
-  }
+  const REPORT_DATE_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+  const REPORT_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const REPORT_INT_FMT = new Intl.NumberFormat();
+  const dateLabel = (iso: string): string => { const d = new Date(`${iso}T00:00:00`); return Number.isNaN(d.getTime()) ? iso : REPORT_DATE_FMT.format(d); };
+  const fullDate = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : REPORT_FULL_FMT.format(d); };
   const periodText = $derived(
     report.period_start === report.period_end
       ? dateLabel(report.period_start)
@@ -167,9 +166,9 @@
   );
 
   function fmt(key: Kpi['key'], v: number): string {
-    if (key === 'spend') return v >= 1000 ? `$${Math.round(v).toLocaleString()}` : `$${v.toFixed(2)}`;
+    if (key === 'spend') return v >= 1000 ? `$${REPORT_INT_FMT.format(Math.round(v))}` : `$${v.toFixed(2)}`;
     if (key === 'achievement') return `${Math.round(v)}%`;
-    return Math.round(v).toLocaleString();
+    return REPORT_INT_FMT.format(Math.round(v));
   }
   function deltaText(k: Kpi): string {
     const d = k.delta;
@@ -251,7 +250,7 @@
       <Badge label={kindLabel(report.kind)} />
       <span class="r-period">{periodText}</span>
       {#if report.created_at}
-        <span class="dim r-created" title={new Date(report.created_at).toLocaleString()}>· generated {rel(report.created_at)}</span>
+        <span class="dim r-created" title={fullDate(report.created_at)}>· generated {rel(report.created_at)}</span>
       {/if}
       <span class="grow"></span>
       <div class="segmented" role="group" aria-label="Report view">

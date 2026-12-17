@@ -20,7 +20,7 @@
   }
   let { storyId }: Props = $props();
 
-  let scenes = $state<CanvasSceneSummary[]>([]);
+  let scenes = $state.raw<CanvasSceneSummary[]>([]);
   let loading = $state(false);
   let creating = $state(false);
   let picking = $state(false);

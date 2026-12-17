@@ -145,10 +145,12 @@
     }
   }
 
+  const AGENT_RUN_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   /** Stop a running run — asks first, naming the schedule or the start time. */
   async function stopRun(r: PersonalAgentRun): Promise<void> {
     const what = scheduleName(r);
-    const when = new Date(r.started_at).toLocaleString();
+    const started = new Date(r.started_at);
+    const when = Number.isNaN(started.getTime()) ? r.started_at : AGENT_RUN_FULL_FMT.format(started);
     const ok = await confirmer.ask(
       `Stop the ${what} run that started ${when}? Its agent session is stopped and nothing is delivered. Its routines keep running.`,
       { title: `Stop ${what}?`, danger: true, confirmLabel: 'Stop run' },

@@ -14,14 +14,19 @@ export interface UsageHealthLine {
 
 type HealthFields = Pick<UsageStatus, 'tailer' | 'outage_since' | 'journal_fill'>;
 
+const OUTAGE_HM_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
+const OUTAGE_DAY_FMT = new Intl.DateTimeFormat([], { day: 'numeric', month: 'short' });
+
 /** "14:05" today, "12 Nov 14:05" on another day; the raw value if unparsable. */
 export function outageTime(iso: string, now: Date = new Date()): string {
   const t = new Date(iso);
   if (Number.isNaN(t.getTime())) return iso;
-  const time = t.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  return t.toDateString() === now.toDateString()
-    ? time
-    : `${t.toLocaleDateString([], { day: 'numeric', month: 'short' })} ${time}`;
+  const time = OUTAGE_HM_FMT.format(t);
+  const sameDay = !Number.isNaN(now.getTime())
+    && t.getFullYear() === now.getFullYear()
+    && t.getMonth() === now.getMonth()
+    && t.getDate() === now.getDate();
+  return sameDay ? time : `${OUTAGE_DAY_FMT.format(t)} ${time}`;
 }
 
 /** What is wrong, one line each (empty = healthy). */

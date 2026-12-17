@@ -27,8 +27,8 @@ const REFRESH_COALESCE_MS = 1_500;
 
 class TriageStore {
   open = $state(false);
-  approvals: McpApproval[] = $state([]);
-  fetchedSessions: TriageSessionSummary[] = $state([]);
+  approvals: McpApproval[] = $state.raw([]);
+  fetchedSessions: TriageSessionSummary[] = $state.raw([]);
   loading = $state(false);
   sessionsLoading = $state(false);
   error = $state('');

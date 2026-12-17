@@ -105,7 +105,7 @@ export class Conversation {
   /** Bumped when turns are appended by the live tail (auto-follow / "↓ new"). */
   tailTick = $state(0);
   /** Artifacts pushed by `artifact_added` since the load (chips at the tail). */
-  liveArtifacts: Artifact[] = $state([]);
+  liveArtifacts: Artifact[] = $state.raw([]);
   /** The in-progress response read off the terminal screen (`transcript_live`);
    *  "" when nothing is streaming. Rendered as a draft under the last turn. */
   liveDraft = $state('');

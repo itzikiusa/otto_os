@@ -55,15 +55,18 @@
   const badgeTone = (t: string | undefined): BadgeTone => (t === 'danger' ? 'bad' : t === 'warning' ? 'warn' : t === 'success' ? 'ok' : t === 'info' ? 'info' : 'neutral');
   const blockTone = (b: JenkinsLogBlock) => (b.status === 'failed' ? 'danger' : b.status === 'warning' ? 'warning' : b.status === 'running' ? 'info' : b.status === 'waiting' ? 'warning' : '');
 
+  const LOG_TIME_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  const LOG_INT_FMT = new Intl.NumberFormat();
   function clock(ms: number | undefined): string {
-    if (ms === undefined) return '';
+    if (ms === undefined || !Number.isFinite(ms)) return '';
     if (ctx.time === 'elapsed' && ctx.start !== undefined) {
       const s = Math.max(0, Math.round((ms - ctx.start) / 1000));
       const h = Math.floor(s / 3600);
       const m = Math.floor((s % 3600) / 60);
       return `+${h ? `${h}:${String(m).padStart(2, '0')}` : m}:${String(s % 60).padStart(2, '0')}`;
     }
-    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? '' : LOG_TIME_FMT.format(d);
   }
 
   function spans(text: string): Span[] {
@@ -139,7 +142,7 @@
         {#if b.errors}<span class="count danger">{b.errors} err</span>{/if}
         {#if b.warnings}<span class="count warning">{b.warnings} warn</span>{/if}
         {#if b.summary}<span class="summary mono tone-{blockTone(b)}">{b.summary}</span>{/if}
-        <span class="dur">{(b.lines[1] - b.lines[0]).toLocaleString()} {pluralNoun(b.lines[1] - b.lines[0], 'line')}{b.duration_ms ? ` · ${durationText(b.duration_ms)}` : ''}</span>
+        <span class="dur">{LOG_INT_FMT.format(b.lines[1] - b.lines[0])} {pluralNoun(b.lines[1] - b.lines[0], 'line')}{b.duration_ms ? ` · ${durationText(b.duration_ms)}` : ''}</span>
       </span>
     </button>
     {#if b.oversize && !model.forced.has(b.id)}

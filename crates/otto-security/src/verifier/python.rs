@@ -1740,7 +1740,12 @@ impl<'a> PyEvaluator<'a> {
                 let ft = self.text(fn_n).trim();
                 matches!(
                     ft,
-                    "os.path.realpath" | "realpath" | "os.path.normpath" | "normpath"
+                    "os.path.realpath"
+                        | "realpath"
+                        | "os.path.normpath"
+                        | "normpath"
+                        | "os.path.abspath"
+                        | "abspath"
                 ) || (fn_n.kind() == "attribute"
                     && fn_n.child_by_field_name("attribute").map(|n| self.text(n))
                         == Some("resolve"))
@@ -1918,10 +1923,16 @@ impl<'a> PyEvaluator<'a> {
                     | "get_data"
             ) {
                 // Non-identifier receiver mutation (`o["a"].append(t)`, `self.items.append(t)`):
-                // widen the root container/variable and disable refutation.
+                // widen the root container/variable and disable refutation — but never treat
+                // module-qualified calls (`os.path.realpath`, `urllib.parse.quote`) as mutations!
                 if let Some(root) = root_identifier(obj) {
                     let rname = self.text(root);
-                    if !matches!(rname, "self" | "cls" | "request" | "req") {
+                    if !matches!(rname, "self" | "cls" | "request" | "req")
+                        && !self.import_bindings.contains_key(rname)
+                        && (env.vars.contains_key(rname)
+                            || env.lists.contains_key(rname)
+                            || env.maps.contains_key(rname))
+                    {
                         let arg_join = pos_args
                             .iter()
                             .chain(kw_args.values())
@@ -2056,9 +2067,49 @@ impl<'a> PyEvaluator<'a> {
 
         // 6. Conservative taint propagation for unmodeled calls: never preserve `Sanitized` masks
         //    through unknown calls, and widen an untracked mutable identifier receiver (e.g. a
-        //    user object or set mutated via `obj.add(tainted)`).
+        //    user object or set mutated via `obj.add(tainted)`). Never widen immutable `str`
+        //    read-only predicates/transforms (e.g. `resolved.startswith("/srv/")` MUST NOT wipe
+        //    `normalized_vars` during `if` condition evaluation!).
         if let Some(obj) = obj_opt {
-            if obj.kind() == "identifier" {
+            if obj.kind() == "identifier"
+                && !matches!(
+                    mname,
+                    "startswith"
+                        | "endswith"
+                        | "find"
+                        | "rfind"
+                        | "index"
+                        | "rindex"
+                        | "count"
+                        | "isdigit"
+                        | "isalnum"
+                        | "isalpha"
+                        | "isascii"
+                        | "isdecimal"
+                        | "isnumeric"
+                        | "islower"
+                        | "isupper"
+                        | "isspace"
+                        | "strip"
+                        | "lstrip"
+                        | "rstrip"
+                        | "lower"
+                        | "upper"
+                        | "title"
+                        | "casefold"
+                        | "split"
+                        | "rsplit"
+                        | "splitlines"
+                        | "partition"
+                        | "rpartition"
+                        | "replace"
+                        | "encode"
+                        | "decode"
+                        | "format"
+                        | "removeprefix"
+                        | "removesuffix"
+                )
+            {
                 let var = self.text(obj);
                 if env.vars.contains_key(var) {
                     let arg_join = pos_args

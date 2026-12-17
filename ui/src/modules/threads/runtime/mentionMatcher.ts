@@ -229,6 +229,17 @@ function fuzzySubsequenceScore(haystack: string, needle: string): number {
   return 260 + Math.min(180, bonus) - Math.min(80, haystack.length * 0.4);
 }
 
+function hasDelimiterBoundaryMatch(haystack: string, needle: string): boolean {
+  if (!needle) return false;
+  let pos = haystack.indexOf(needle, 1);
+  while (pos !== -1) {
+    const prev = haystack.charCodeAt(pos - 1);
+    if (prev === 95 /* _ */ || prev === 46 /* . */ || prev === 45 /* - */) return true;
+    pos = haystack.indexOf(needle, pos + 1);
+  }
+  return false;
+}
+
 export function rankFileMentionItems(
   items: readonly RawFsCompletionItem[],
   query: string,
@@ -241,6 +252,10 @@ export function rankFileMentionItems(
   const leafQuery = slashIdx >= 0 ? qLower.slice(slashIdx + 1) : qLower;
   const dirQuery = slashIdx >= 0 ? qLower.slice(0, slashIdx) : '';
   const isNavQuery = /^(?:~\/|\.\.?\/|\/)/.test(qClean) || slashIdx >= 0;
+  const prefixProbe = trimSlash(qLower);
+  const prefixProbeBare = prefixProbe.replace(/^[.~]+/, '');
+  const targetLeaf = leafQuery || qLower;
+  const cleanDirQ = dirQuery ? dirQuery.replace(/^(?:~\/|\.\.?\/)+/, '') : '';
 
   const byKey = new Map<string, RankedFileMention>();
 
@@ -267,20 +282,18 @@ export function rankFileMentionItems(
       score = raw.activeTab ? 980 : raw.openTab ? 920 - i : isDir ? 520 - i : 560 - i;
     } else if (isNavQuery && leafQuery === '') {
       // Drilled into a directory (`@~/go_admission/` or `@../`): keep server entries that match prefix, or all returned entries from `/ide/fs/complete`.
-      const prefixProbe = trimSlash(qLower);
       if (
         !raw.openTab ||
         tokenLower.startsWith(prefixProbe) ||
         dispLower.startsWith(prefixProbe) ||
-        cleanPath.toLowerCase().includes(prefixProbe.replace(/^[.~]+/, ''))
+        cleanPath.toLowerCase().includes(prefixProbeBare)
       ) {
         score = (isDir ? 760 : 740) - Math.min(100, i);
       }
     } else {
-      const targetLeaf = leafQuery || qLower;
       if (nameLower === targetLeaf) score = 1000;
       else if (nameLower.startsWith(targetLeaf)) score = 860 - Math.min(60, name.length * 0.5);
-      else if (new RegExp(`[_.-]${targetLeaf.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`).test(nameLower)) {
+      else if (hasDelimiterBoundaryMatch(nameLower, targetLeaf)) {
         score = 750;
       } else if (nameLower.includes(targetLeaf)) {
         score = 660 - Math.min(40, nameLower.indexOf(targetLeaf) * 2);
@@ -298,9 +311,7 @@ export function rankFileMentionItems(
       }
       // If user typed a path prefix like `promo/main`, ensure directory prefix also matches when not already server-filtered.
       if (score > 0 && dirQuery && raw.openTab) {
-        const hay = `${tokenLower} ${cleanPath.toLowerCase()}`;
-        const cleanDirQ = dirQuery.replace(/^(?:~\/|\.\.?\/)+/, '');
-        if (cleanDirQ && !hay.includes(cleanDirQ)) score = -1;
+        if (cleanDirQ && !tokenLower.includes(cleanDirQ) && !cleanPath.toLowerCase().includes(cleanDirQ)) score = -1;
       }
     }
 

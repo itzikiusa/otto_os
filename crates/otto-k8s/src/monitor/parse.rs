@@ -42,52 +42,68 @@ fn name_selected(name: &str, include: &[String], exclude: &[String]) -> bool {
 /// Handles `\"`, `\\` and `\n` escapes; returns `None` on malformed input.
 fn parse_labels(s: &str) -> Option<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
+    let b = s.as_bytes();
+    let mut i = 0usize;
     loop {
-        while i < chars.len() && (chars[i] == ' ' || chars[i] == ',') {
+        while i < b.len() && matches!(b[i], b' ' | b',') {
             i += 1;
         }
-        if i >= chars.len() {
+        if i >= b.len() {
             return Some(out);
         }
         let ks = i;
-        while i < chars.len() && chars[i] != '=' {
+        while i < b.len() && b[i] != b'=' {
             i += 1;
         }
-        if i >= chars.len() {
+        if i >= b.len() {
             return None;
         }
-        let key: String = chars[ks..i].iter().collect::<String>().trim().to_string();
+        let key = s[ks..i].trim();
         i += 1; // '='
-        if i >= chars.len() || chars[i] != '"' {
+        if i >= b.len() || b[i] != b'"' {
             return None;
         }
-        i += 1;
-        let mut val = String::new();
+        i += 1; // opening '"'
+        let vs = i;
+        let mut unescaped: Option<String> = None;
         loop {
-            if i >= chars.len() {
+            if i >= b.len() {
                 return None;
             }
-            match chars[i] {
-                '\\' => {
+            match b[i] {
+                b'\\' => {
+                    let buf = unescaped.get_or_insert_with(|| String::from(&s[vs..i]));
                     i += 1;
-                    match chars.get(i) {
-                        Some('n') => val.push('\n'),
-                        Some(c) => val.push(*c),
-                        None => return None,
+                    if i >= b.len() {
+                        return None;
+                    }
+                    if b[i] == b'n' {
+                        buf.push('\n');
+                        i += 1;
+                    } else {
+                        let ch = s[i..].chars().next()?;
+                        buf.push(ch);
+                        i += ch.len_utf8();
                     }
                 }
-                '"' => break,
-                c => val.push(c),
+                b'"' => break,
+                _ => {
+                    if let Some(buf) = unescaped.as_mut() {
+                        let ch = s[i..].chars().next()?;
+                        buf.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        i += 1;
+                    }
+                }
             }
-            i += 1;
         }
-        i += 1; // closing quote
+        let val = unescaped.unwrap_or_else(|| s[vs..i].to_owned());
+        i += 1; // closing '"'
         if key.is_empty() {
             return None;
         }
-        out.insert(key, val);
+        out.insert(key.to_owned(), val);
     }
 }
 
@@ -122,6 +138,30 @@ pub fn parse_prometheus(text: &str, include: &[String], exclude: &[String], cap:
     p
 }
 
+/// Find the byte index of the closing `}` of a Prometheus label list,
+/// ignoring `}` characters inside double-quoted label values (handling `\"`
+/// and `\\` escapes).
+fn find_labels_close(body: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, b) in body.bytes().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b'}' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 fn parse_prometheus_all(
     text: &str,
     include: &[String],
@@ -151,7 +191,7 @@ fn parse_prometheus_all(
             continue;
         }
         let (labels, tail) = if let Some(body) = rest.strip_prefix('{') {
-            match body.find('}') {
+            match find_labels_close(body) {
                 Some(end) => match parse_labels(&body[..end]) {
                     Some(l) => (l, &body[end + 1..]),
                     None => {
@@ -277,8 +317,10 @@ pub fn collapse_labels(samples: Vec<Sample>) -> Vec<Sample> {
 /// [`super::fleet::keeps_request_labels`]) — histogram buckets are always
 /// collapsed, they are the bulk of any per-route exporter.
 pub fn collapse_labels_with(samples: Vec<Sample>, request_labels: bool) -> Vec<Sample> {
-    let mut index: BTreeMap<(String, Vec<(String, String)>), usize> = BTreeMap::new();
-    let mut out: Vec<Sample> = Vec::new();
+    use std::collections::hash_map::Entry;
+    let mut index: std::collections::HashMap<(String, BTreeMap<String, String>), usize> =
+        std::collections::HashMap::with_capacity(samples.len().min(256));
+    let mut out: Vec<Sample> = Vec::with_capacity(samples.len().min(256));
     for s in samples {
         let keep_req = request_labels && super::fleet::keeps_request_labels(&s.metric);
         let mut kept: BTreeMap<String, String> = BTreeMap::new();
@@ -290,19 +332,17 @@ pub fn collapse_labels_with(samples: Vec<Sample>, request_labels: bool) -> Vec<S
                 kept.entry("path".to_string()).or_insert(v);
             }
         }
-        let key = (
-            s.metric.clone(),
-            kept.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        );
-        match index.get(&key) {
-            Some(&i) => out[i].value += s.value,
-            None => {
-                index.insert(key, out.len());
+        match index.entry((s.metric, kept)) {
+            Entry::Occupied(e) => out[*e.get()].value += s.value,
+            Entry::Vacant(e) => {
+                let (metric, labels) = e.key();
+                let idx = out.len();
                 out.push(Sample {
-                    metric: s.metric,
-                    labels: kept,
+                    metric: metric.clone(),
+                    labels: labels.clone(),
                     value: s.value,
                 });
+                e.insert(idx);
             }
         }
     }
@@ -349,7 +389,7 @@ fn split_num_suffix(s: &str) -> Option<(f64, String)> {
 /// binary multiples whether spelled `MB` or `MiB` (the Go runtime prints
 /// `"27 MB"` for 27·2²⁰); durations accept `1h2m3s`, `250ms`, bare seconds.
 pub fn parse_unit(raw: &Value, unit: &Unit) -> Option<f64> {
-    match unit {
+    let val = match unit {
         Unit::Number | Unit::Bytes => match raw {
             Value::Number(n) => n.as_f64(),
             Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
@@ -382,7 +422,8 @@ pub fn parse_unit(raw: &Value, unit: &Unit) -> Option<f64> {
             Value::String(s) => parse_duration_secs(s),
             _ => None,
         },
-    }
+    };
+    val.filter(|v| v.is_finite())
 }
 
 fn parse_duration_secs(s: &str) -> Option<f64> {
@@ -759,5 +800,66 @@ nan_metric NaN
             .samples
             .iter()
             .any(|s| s.metric == "up" && s.value == 1.0));
+    }
+
+    #[test]
+    fn prometheus_labels_with_braces_in_quoted_values_parse_cleanly() {
+        let body = "http_requests_total{uri=\"/api/v1/users/{id}\",status=\"200\"} 42\n\
+                    http_requests_total{msg=\"escaped \\\"}\\\" brace\",status=\"500\"} 3\n";
+        let p = parse_prometheus(body, &[], &[], 100);
+        assert_eq!(p.parse_errors, 0);
+        assert_eq!(p.samples.len(), 2);
+        assert_eq!(p.samples[0].labels["uri"], "/api/v1/users/{id}");
+        assert_eq!(p.samples[0].value, 42.0);
+        assert_eq!(p.samples[1].labels["msg"], "escaped \"}\" brace");
+        assert_eq!(p.samples[1].value, 3.0);
+    }
+
+    #[test]
+    fn parse_unit_rejects_non_finite_values() {
+        assert_eq!(
+            parse_unit(&Value::String("NaN".into()), &Unit::Number),
+            None
+        );
+        assert_eq!(
+            parse_unit(&Value::String("inf%".into()), &Unit::Percent),
+            None
+        );
+        assert_eq!(
+            parse_unit(&Value::String("-inf".into()), &Unit::DurationHuman),
+            None
+        );
+        assert_eq!(
+            parse_unit(&Value::String("1e308GiB".into()), &Unit::BytesHuman),
+            None
+        );
+        assert_eq!(
+            parse_unit(&Value::String("42.5%".into()), &Unit::Percent),
+            Some(42.5)
+        );
+    }
+
+    #[test]
+    fn perf_guard_collapse_labels_with_preserves_order_and_sums_duplicates() {
+        let mut samples = Vec::new();
+        for i in 0..500 {
+            let mut labels = BTreeMap::new();
+            labels.insert(
+                "status".into(),
+                if i % 2 == 0 { "200" } else { "500" }.into(),
+            );
+            labels.insert("instance".into(), format!("pod-{i}")); // dropped label -> collapses!
+            samples.push(Sample {
+                metric: "http_requests_total".into(),
+                labels,
+                value: 1.0,
+            });
+        }
+        let collapsed = collapse_labels_with(samples, false);
+        assert_eq!(collapsed.len(), 2);
+        assert_eq!(collapsed[0].labels["status"], "200");
+        assert_eq!(collapsed[0].value, 250.0);
+        assert_eq!(collapsed[1].labels["status"], "500");
+        assert_eq!(collapsed[1].value, 250.0);
     }
 }

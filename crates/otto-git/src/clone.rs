@@ -85,7 +85,7 @@ async fn read_clone_stderr_capped<R: AsyncRead + Unpin>(
 
         let mut slice = &chunk[..take];
         while !slice.is_empty() {
-            if let Some(pos) = slice.iter().position(|&b| b == b'\n' || b == b'\r') {
+            if let Some(pos) = memchr::memchr2(b'\n', b'\r', slice) {
                 if !skipping_line {
                     let room = line_cap.saturating_sub(buf.len());
                     buf.extend_from_slice(&slice[..pos.min(room)]);

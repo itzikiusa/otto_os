@@ -1758,11 +1758,23 @@ impl MediaService {
     /// A line spoken before its speaker's model was made joins that model
     /// once it exists (the clip's `artifact_id`).
     async fn link_clips(&self, p: &Production) {
+        let artifact_by_item: HashMap<&str, &str> = p
+            .plan
+            .items
+            .iter()
+            .filter_map(|i| {
+                i.result
+                    .as_ref()
+                    .and_then(|r| r.artifact_id.as_deref())
+                    .map(|aid| (i.id.as_str(), aid))
+            })
+            .collect();
         for it in p.plan.items.iter().filter(|i| i.kind == "voice_line") {
-            let speaker = it.details.speaker.as_deref();
-            let model = speaker
-                .and_then(|s| p.plan.items.iter().find(|i| i.id == s))
-                .and_then(|s| s.result.as_ref()?.artifact_id.clone());
+            let model = it
+                .details
+                .speaker
+                .as_deref()
+                .and_then(|s| artifact_by_item.get(s).copied());
             let clip = it.result.as_ref().and_then(|r| r.clip_id.as_deref());
             let (Some(model), Some(clip)) = (model, clip) else {
                 continue;
@@ -1770,8 +1782,8 @@ impl MediaService {
             let Ok(rec) = self.store().require_tts_clip(clip).await else {
                 continue;
             };
-            if rec.clip.artifact_id.as_deref() != Some(model.as_str()) {
-                let _ = self.store().set_tts_clip_artifact(clip, &model).await;
+            if rec.clip.artifact_id.as_deref() != Some(model) {
+                let _ = self.store().set_tts_clip_artifact(clip, model).await;
             }
         }
     }
@@ -2658,26 +2670,23 @@ fn apply_revision(
     draft: RevisionDraft,
     comment: String,
 ) -> Revision {
-    let content = |i: &Item| {
-        (
-            i.kind.clone(),
-            i.name.clone(),
-            i.description.clone(),
-            i.enabled,
-            i.details.clone(),
-        )
+    let content_eq = |a: &Item, b: &Item| {
+        a.kind == b.kind
+            && a.name == b.name
+            && a.description == b.description
+            && a.enabled == b.enabled
+            && a.details == b.details
     };
     // What the 3D maker is given: a model whose input is the same (only its
     // size, place or words changed) keeps its result, and the scene shows it
     // at the new size; making it again would give the same model.
-    let model_input = |i: &Item| {
-        let prompt = i.details.prompt.as_ref().unwrap_or(&i.description);
-        (
-            i.kind.clone(),
-            prompt.clone(),
-            picture_body(i),
-            i.details.moves.clone(),
-        )
+    let model_input_eq = |a: &Item, b: &Item| {
+        let pa = a.details.prompt.as_deref().unwrap_or(&a.description);
+        let pb = b.details.prompt.as_deref().unwrap_or(&b.description);
+        a.kind == b.kind
+            && pa == pb
+            && a.details.moves == b.details.moves
+            && picture_body(a) == picture_body(b)
     };
     new.scene_notes = old.scene_notes.clone();
     let new_ids: HashSet<String> = new.items.iter().map(|i| i.id.clone()).collect();
@@ -2686,21 +2695,29 @@ fn apply_revision(
         .iter()
         .map(|i| (i.id.clone(), size_m(&new, i)))
         .collect();
-    let placed = |plan: &Plan, id: &str| plan.layout.iter().find(|l| l.item == id).cloned();
+    let mut old_layout: HashMap<&str, _> = HashMap::with_capacity(old.layout.len());
+    for l in &old.layout {
+        old_layout.entry(l.item.as_str()).or_insert(l);
+    }
+    let mut new_layout: HashMap<&str, _> = HashMap::with_capacity(new.layout.len());
+    for l in &new.layout {
+        new_layout.entry(l.item.as_str()).or_insert(l);
+    }
     let moved: HashSet<String> = new
         .items
         .iter()
-        .filter(|i| placed(old, &i.id) != placed(&new, &i.id))
+        .filter(|i| old_layout.get(i.id.as_str()) != new_layout.get(i.id.as_str()))
         .map(|i| i.id.clone())
         .collect();
+    let old_by_id: HashMap<&str, &Item> = old.items.iter().map(|o| (o.id.as_str(), o)).collect();
     let (mut changed, mut added, mut before, mut done) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for it in &mut new.items {
-        let Some(prev) = old.items.iter().find(|o| o.id == it.id) else {
+        let Some(&prev) = old_by_id.get(it.id.as_str()) else {
             added.push(it.id.clone());
             continue;
         };
-        let same = content(prev) == content(it);
+        let same = content_eq(prev, it);
         // Its picture count goes on (a new picture never reads as an old one).
         it.preview_rev = prev.preview_rev;
         if same && !draft.changed.contains(&it.id) {
@@ -2713,7 +2730,8 @@ fn apply_revision(
         changed.push(it.id.clone());
         before.push(prev.clone());
         let model = matches!(it.kind.as_str(), "character" | "object");
-        if model && prev.result.is_some() && model_input(prev) == model_input(it) {
+        let same_model_input = model && model_input_eq(prev, it);
+        if same_model_input && prev.result.is_some() {
             (it.status, it.progress_pct, it.message) =
                 (prev.status.clone(), prev.progress_pct, prev.message.clone());
             (it.result, it.made, it.has_preview) =
@@ -2738,7 +2756,7 @@ fn apply_revision(
             // Changed again before it was remade: the last made one stays.
             it.previous_result = prev.result.clone().or(prev.previous_result.clone());
             // A reused piece whose look changes is made anew.
-            if model && model_input(prev) != model_input(it) {
+            if model && !same_model_input {
                 it.details.reuse = None;
             }
         }

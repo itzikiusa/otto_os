@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { plural } from '../../lib/plural';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   // The Review Findings workflow board. For a completed review it lists the
@@ -43,7 +44,7 @@
   }
   let { reviewId, workspaceId, readOnly = false }: Props = $props();
 
-  let findings: Finding[] = $state([]);
+  let findings: Finding[] = $state.raw([]);
   let loading = $state(true);
   /** Failed list load — inline with Retry, never "No tracked findings". */
   let loadError = $state<string | null>(null);
@@ -52,7 +53,7 @@
   /** Per-finding failed detail/timeline load → "Couldn’t load the timeline · Retry". */
   let detailError: Record<string, boolean> = $state({});
   let expanded: Record<string, boolean> = $state({});
-  let details: Record<string, FindingDetail> = $state({});
+  let details: Record<string, FindingDetail> = $state.raw({});
   let detailLoading: Record<string, boolean> = $state({});
 
   // Filters
@@ -199,15 +200,23 @@
     for (const id of keepIds) next[id] = true;
     selected = next;
   }
+  const triagingIds = new Set<string>();
+  let boardDestroyed = false;
+  onDestroy(() => { boardDestroyed = true; });
   /** One-key triage on the focused card: a = accept, d = not a problem. */
   async function quick(f: Finding, action: 'accept' | 'false_positive'): Promise<void> {
-    if (readOnly || !canBulk(f, action)) return;
+    if (readOnly || !canBulk(f, action) || triagingIds.has(f.id)) return;
     const title = f.title || f.body.split('\n')[0];
     if (action === 'false_positive' && !(await confirmer.ask(`Mark “${title}” not a problem? Its draft comment is declined.`, { title: 'Not a problem', confirmLabel: 'Not a problem', danger: false }))) return;
+    if (boardDestroyed || readOnly || triagingIds.has(f.id)) return;
+    triagingIds.add(f.id);
     try {
-      patchFinding(await (action === 'accept' ? acceptFinding(f.id) : falsePositiveFinding(f.id, 'Keyboard triage: not a problem')));
+      const updated = await (action === 'accept' ? acceptFinding(f.id) : falsePositiveFinding(f.id, 'Keyboard triage: not a problem'));
+      if (!boardDestroyed) patchFinding(updated);
     } catch (e) {
-      toastError(action === 'accept' ? 'Couldn’t accept the finding' : 'Couldn’t dismiss the finding', e);
+      if (!boardDestroyed) toastError(action === 'accept' ? 'Couldn’t accept the finding' : 'Couldn’t dismiss the finding', e);
+    } finally {
+      triagingIds.delete(f.id);
     }
   }
   function ideRouteFor(f: Finding): string | null {

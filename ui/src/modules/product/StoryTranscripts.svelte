@@ -1,3 +1,8 @@
+<script lang="ts" module>
+  const TRANSCRIPT_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtFull = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : TRANSCRIPT_FULL_FMT.format(d); };
+</script>
+
 <script lang="ts">
   // The draft story's transcripts (Overview, right column): the paged list
   // with lazily loaded bodies, ⌘F over every transcript (collapsed ones too),
@@ -44,17 +49,25 @@
     }
   }
 
+  const deletingIds = new Set<string>();
+  let destroyed = false;
+  $effect(() => () => { destroyed = true; });
+
   async function doDeleteTranscript(t: ProductTranscriptSummary): Promise<void> {
+    if ((typeof deletingIds !== 'undefined' && deletingIds.has(t.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask(
       `Remove transcript “${t.title || 'untitled'}”?`,
       { title: 'Remove transcript', confirmLabel: 'Remove', danger: true },
     );
-    if (!ok) return;
+    if (!ok || (typeof deletingIds !== 'undefined' && deletingIds.has(t.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (typeof deletingIds !== 'undefined') deletingIds.add(t.id);
     try {
       await product.deleteTranscript(t.id);
-      toasts.info('Transcript removed');
+      if (!(typeof destroyed === 'boolean' && destroyed)) toasts.info('Transcript removed');
     } catch (e) {
-      toastError('Couldn’t remove the transcript', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t remove the transcript', e);
+    } finally {
+      if (typeof deletingIds !== 'undefined') deletingIds.delete(t.id);
     }
   }
 
@@ -139,7 +152,7 @@
             >
               <span class="coll-arrow" aria-hidden="true"><Icon name={expandedTranscripts[t.id] ? 'chevronDown' : 'chevronRight'} size={12} /></span>
               <span class="transcript-title">{t.title || 'Untitled transcript'}</span>
-              <span class="transcript-date" data-find-skip title={new Date(t.created_at).toLocaleString()}>{rel(t.created_at)}</span>
+              <span class="transcript-date" data-find-skip title={fmtFull(t.created_at)}>{rel(t.created_at)}</span>
             </button>
             <button
               class="del-transcript-btn"

@@ -129,25 +129,73 @@ impl McpProfileRepo {
     /// ids — e.g. a deleted profile a session still names — are skipped).
     /// `"default"` names the current default. Nothing left ⇒ the default.
     pub async fn resolve(&self, ids: &[String]) -> Result<Vec<McpProfile>> {
-        let mut out: Vec<McpProfile> = Vec::new();
+        if ids.is_empty() {
+            return Ok(vec![self.default_profile().await?]);
+        }
+        let mut by_id: std::collections::HashMap<String, McpProfile> =
+            std::collections::HashMap::new();
+        let mut default_prof: Option<McpProfile> = None;
+        let mut explicit_ids: Vec<&str> = Vec::with_capacity(ids.len());
+        let mut seen_explicit: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(ids.len());
+        for id in ids {
+            if id != "default" && seen_explicit.insert(id.as_str()) {
+                explicit_ids.push(id.as_str());
+            }
+        }
+        // Fetch all requested ids PLUS the default/full fallback in 1 query
+        // (or chunked by 500) instead of N+1 point queries.
+        if explicit_ids.is_empty() {
+            let d = self.default_profile().await?;
+            default_prof = Some(d);
+        } else {
+            for (chunk_idx, chunk) in explicit_ids.chunks(500).enumerate() {
+                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "SELECT * FROM mcp_profiles WHERE id IN (",
+                );
+                let mut sep = qb.separated(", ");
+                for id in chunk {
+                    sep.push_bind(*id);
+                }
+                qb.push(")");
+                if chunk_idx == 0 {
+                    qb.push(" OR is_default = 1 OR id = ");
+                    qb.push_bind(FULL_PROFILE_ID);
+                }
+                let rows = qb
+                    .build()
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(dberr("resolve mcp profiles"))?;
+                for r in &rows {
+                    let p = row_to_profile(r);
+                    if p.is_default || (default_prof.is_none() && p.id == FULL_PROFILE_ID) {
+                        default_prof = Some(p.clone());
+                    }
+                    by_id.insert(p.id.clone(), p);
+                }
+            }
+        }
+        let mut out: Vec<McpProfile> = Vec::with_capacity(ids.len().max(1));
+        let mut seen_out: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(ids.len().max(1));
         for id in ids {
             let found = if id == "default" {
-                Some(self.default_profile().await?)
+                default_prof.as_ref()
             } else {
-                match self.get(id).await {
-                    Ok(p) => Some(p),
-                    Err(Error::NotFound(_)) => None,
-                    Err(e) => return Err(e),
-                }
+                by_id.get(id.as_str())
             };
             if let Some(p) = found {
-                if !out.iter().any(|o| o.id == p.id) {
-                    out.push(p);
+                if seen_out.insert(p.id.clone()) {
+                    out.push(p.clone());
                 }
             }
         }
         if out.is_empty() {
-            out.push(self.default_profile().await?);
+            out.push(match default_prof {
+                Some(d) => d,
+                None => self.default_profile().await?,
+            });
         }
         Ok(out)
     }
@@ -404,6 +452,36 @@ mod tests {
         assert_eq!(
             repo.resolve(&ids(&["default"])).await.unwrap()[0].id,
             "cloud"
+        );
+    }
+
+    #[tokio::test]
+    async fn perf_guard_resolve_batches_profiles_in_one_query() {
+        let pool = mem_pool().await;
+        let repo = McpProfileRepo::new(pool.clone());
+        let mut created_ids = Vec::with_capacity(20);
+        for i in 0..20 {
+            let p = repo
+                .create(&fields(&format!("Perf Profile {i}"), &["git"]), None)
+                .await
+                .unwrap();
+            created_ids.push(p.id);
+        }
+        let probe = pool.statement_probe();
+        probe.reset();
+        let resolved = repo.resolve(&created_ids).await.unwrap();
+        assert_eq!(resolved.len(), 20);
+        for (got, want) in resolved.iter().zip(created_ids.iter()) {
+            assert_eq!(&got.id, want);
+        }
+        let stmts = probe.take();
+        let selects = stmts
+            .iter()
+            .filter(|s| s.contains("FROM mcp_profiles"))
+            .count();
+        assert_eq!(
+            selects, 1,
+            "resolve(20 ids) must run in 1 SQL query, got {selects}: {stmts:#?}"
         );
     }
 }

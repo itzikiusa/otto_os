@@ -93,6 +93,9 @@ pub(crate) fn parse_percent_hint(line: &str) -> Option<u8> {
         .rev()
         .collect();
     let val: f32 = num_str.parse().ok()?;
+    if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+        return None;
+    }
     Some((val.round() as u32).min(99) as u8)
 }
 
@@ -104,5 +107,10 @@ mod tests {
     fn parses_percent_hints() {
         assert_eq!(parse_percent_hint("Downloading: 42.6% complete"), Some(43));
         assert_eq!(parse_percent_hint("No percent here"), None);
+        assert_eq!(
+            parse_percent_hint("Corrupt: 10000000000000000000000000000000000000000%"),
+            None
+        );
+        assert_eq!(parse_percent_hint("Overflow: 250%"), None);
     }
 }

@@ -47,7 +47,7 @@
   const id = $derived(mcpServersSheet.id);
   const session = $derived(id ? runtimeThreads.get(id) : undefined);
   const agent = $derived(session ? harnessLabel(sessionProviderSlug(session)).replace(/ Code$/, '') : 'The agent');
-  let governed = $state<GovernedServer[]>([]);
+  let governed = $state.raw<GovernedServer[]>([]);
   let lastServers = $state<McpServerDetail[] | null>(null);
   let lastTools = $state<{ server_name: string }[] | null>(null);
   let loadingGoverned = $state(false);
@@ -56,10 +56,15 @@
   let serverList = $state<HTMLUListElement>();
   let reconnectButton = $state<HTMLButtonElement>();
   let lastWsId: string | null = null;
+  let governedSeq = 0;
 
   $effect(() => {
     const open = id;
-    if (!open) return;
+    if (!open) {
+      governedSeq++;
+      loadingGoverned = false;
+      return;
+    }
     const ws = untrack(() => session?.workspace_id ?? null);
     if (ws !== lastWsId) {
       lastWsId = ws;
@@ -70,7 +75,12 @@
     serversError = null;
     toolsError = null;
     if (ws && auth.can('mcp', 'view')) void loadGoverned(open, ws);
-    return untrack(() => runtimeViews.open(open));
+    const stopView = untrack(() => runtimeViews.open(open));
+    return () => {
+      governedSeq++;
+      loadingGoverned = false;
+      stopView();
+    };
   });
 
   const view = $derived(id ? runtimeViews.projections[id] : undefined);
@@ -128,36 +138,40 @@
 
   /** The workspace's governed servers and how many of their tools are on. */
   async function loadGoverned(open: string, ws: string): Promise<void> {
+    const seq = ++governedSeq;
     loadingGoverned = true;
     serversError = null;
     toolsError = null;
     const q = encodeURIComponent(ws);
-    const [srvRes, toolRes] = await Promise.allSettled([
-      api.get<McpServerDetail[]>(`/workspaces/${q}/mcp/servers`),
-      api.get<{ tools: { server_name: string }[] }>(`/mcp/gateway/tools?workspace_id=${q}`),
-    ]);
-    if (mcpServersSheet.id !== open) return;
-    loadingGoverned = false;
-    if (srvRes.status === 'fulfilled') {
-      lastServers = srvRes.value;
-    } else {
-      serversError = loadErrorText(srvRes.reason);
+    try {
+      const [srvRes, toolRes] = await Promise.allSettled([
+        api.get<McpServerDetail[]>(`/workspaces/${q}/mcp/servers`),
+        api.get<{ tools: { server_name: string }[] }>(`/mcp/gateway/tools?workspace_id=${q}`),
+      ]);
+      if (seq !== governedSeq || mcpServersSheet.id !== open) return;
+      if (srvRes.status === 'fulfilled') {
+        lastServers = srvRes.value;
+      } else {
+        serversError = loadErrorText(srvRes.reason);
+      }
+      if (toolRes.status === 'fulfilled') {
+        lastTools = toolRes.value.tools;
+      } else {
+        toolsError = loadErrorText(toolRes.reason);
+      }
+      const baseServers = lastServers ?? [];
+      const baseTools = lastTools;
+      governed = baseServers
+        .filter((s) => s.managed && s.enabled)
+        .map((s) => ({
+          name: s.name,
+          health_status: s.health_status,
+          health_error: s.health_error,
+          tools: baseTools ? baseTools.filter((t) => t.server_name === s.name).length : 0,
+        }));
+    } finally {
+      if (seq === governedSeq) loadingGoverned = false;
     }
-    if (toolRes.status === 'fulfilled') {
-      lastTools = toolRes.value.tools;
-    } else {
-      toolsError = loadErrorText(toolRes.reason);
-    }
-    const baseServers = lastServers ?? [];
-    const baseTools = lastTools;
-    governed = baseServers
-      .filter((s) => s.managed && s.enabled)
-      .map((s) => ({
-        name: s.name,
-        health_status: s.health_status,
-        health_error: s.health_error,
-        tools: baseTools ? baseTools.filter((t) => t.server_name === s.name).length : 0,
-      }));
   }
 
   function retryGoverned(): void {

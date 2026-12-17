@@ -23,7 +23,7 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { loadErrorText } from '../../lib/loadError';
 
-  let users: User[] = $state([]);
+  let users: User[] = $state.raw([]);
   let loading = $state(true);
   let loadError = $state('');
   let createOpen = $state(false);
@@ -74,7 +74,7 @@
   let matrixError = $state('');
 
   let matrixWs: string = $state('');
-  let members: MemberEntry[] = $state([]);
+  let members: MemberEntry[] = $state.raw([]);
   let matrixLoading = $state(false);
 
   // Both views use a full membership replacement for each workspace.
@@ -86,14 +86,14 @@
   let allMembersLoading = $state(false);
   let allMembersError = $state('');
   /** Workspace ids currently mid-save (disables that row's buttons). */
-  let savingWs: string[] = $state([]);
+  let savingWs: string[] = $state.raw([]);
   let roleSaving = $state(false);
   const savingRoles = $derived(roleSaving || savingWs.length > 0);
   // Both views replace a complete member list. A late read from an inactive
   // view must never replace a list accepted by the active editor.
   let membershipRead = 0;
   // Reopening A after B must not join A’s superseded request.
-  const readMembers = (id: string) => api.get<MemberEntry[]>(`/workspaces/${id}/members`, undefined, { noDedupe: true });
+  const readMembers = (id: string) => api.get<MemberEntry[]>(`/workspaces/${encodeURIComponent(id)}/members`, undefined, { noDedupe: true });
 
   /** Load every workspace's member list (by-user view needs them all). */
   async function loadAllMembers(): Promise<void> {
@@ -133,7 +133,7 @@
     if (role !== 'none') next.push({ user_id: userId, username: '', display_name: '', role });
     savingWs = [...savingWs, wsId];
     try {
-      const saved = await api.put<MemberEntry[]>(`/workspaces/${wsId}/members`, {
+      const saved = await api.put<MemberEntry[]>(`/workspaces/${encodeURIComponent(wsId)}/members`, {
         members: next.map((m) => ({ user_id: m.user_id, role: m.role })),
       });
       allMembers = { ...allMembers, [wsId]: saved };
@@ -198,13 +198,11 @@
   let savedIn = $state<'roles' | 'grants' | null>(null);
   let savedTimer: ReturnType<typeof setTimeout> | undefined;
   function flashSaved(which: 'roles' | 'grants'): void {
-    savedIn = which;
-    // a11y-6-01: announced at the state edge (the visible tick is inserted
-    // with its text, which VoiceOver/WebKit doesn't read).
-    announce('Saved');
+    savedIn = which; announce('Saved'); // a11y-6-01: announced at the state edge
     clearTimeout(savedTimer);
-    savedTimer = setTimeout(() => (savedIn = null), 1800);
+    savedTimer = setTimeout(() => { savedTimer = undefined; savedIn = null; }, 1800);
   }
+  $effect(() => () => { clearTimeout(savedTimer); savedTimer = undefined; });
 
   /** The non-root users available to manage grants for. */
   const nonRootUsers = $derived(users.filter((u) => !u.is_root));
@@ -276,7 +274,7 @@
     grantError = '';
     grantMap = {};
     try {
-      const resp = await api.get<UserGrantsResp>(`/users/${id}/grants`, undefined, { noDedupe: true });
+      const resp = await api.get<UserGrantsResp>(`/users/${encodeURIComponent(id)}/grants`, undefined, { noDedupe: true });
       if (!active()) return;
       const m: Record<string, Capability> = {};
       for (const g of resp.grants) m[g.feature] = g.capability as Capability;
@@ -328,33 +326,34 @@
     }
   }
 
+  const togglingIds = new Set<string>();
+  let usersDestroyed = false;
+  $effect(() => () => { usersDestroyed = true; });
   async function toggleDisabled(u: User): Promise<void> {
+    if ((typeof togglingIds !== 'undefined' && togglingIds.has(u.id)) || (typeof usersDestroyed === 'boolean' && usersDestroyed)) return;
+    if (typeof togglingIds !== 'undefined') togglingIds.add(u.id);
     try {
-      const updated = await api.patch<User>(`/users/${u.id}`, { disabled: !u.disabled });
+      const updated = await api.patch<User>(`/users/${encodeURIComponent(u.id)}`, { disabled: !u.disabled });
+      if (typeof usersDestroyed === 'boolean' && usersDestroyed) return;
       users = users.map((x) => (x.id === u.id ? updated : x));
       toasts.success(updated.disabled ? `Disabled @${u.username}` : `Enabled @${u.username}`, updated.disabled ? 'They can no longer sign in.' : 'They can sign in again.');
-    } catch (e) {
-      toastError(`Couldn’t ${u.disabled ? 'enable' : 'disable'} @${u.username}`, e);
-    }
+    } catch (e) { if (!(typeof usersDestroyed === 'boolean' && usersDestroyed)) toastError(`Couldn’t ${u.disabled ? 'enable' : 'disable'} @${u.username}`, e); }
+    finally { if (typeof togglingIds !== 'undefined') togglingIds.delete(u.id); }
   }
 
-  let impersonatingId: string | null = $state(null);
-
+  let impersonatingId: string | null = $state(null), impersonatingConfirm = false;
   async function doImpersonate(u: User): Promise<void> {
-    const ok = await confirmer.ask(
-      `Act as "${u.display_name}" (@${u.username})? You will see their sessions and data until you stop impersonating.`,
-      { title: 'Impersonate user', confirmLabel: 'Impersonate', danger: false },
-    );
-    if (!ok) return;
-    impersonatingId = u.id;
+    if (impersonatingId || (typeof impersonatingConfirm === 'boolean' && impersonatingConfirm) || (typeof usersDestroyed === 'boolean' && usersDestroyed)) return;
+    if (typeof impersonatingConfirm === 'boolean') impersonatingConfirm = true;
+    let ok = false;
     try {
-      await auth.impersonate(u.id);
-      toasts.success(`Now acting as @${u.username}`);
-    } catch (e) {
-      toastError(`Couldn’t impersonate @${u.username}`, e);
-    } finally {
-      impersonatingId = null;
-    }
+      ok = await confirmer.ask(`Act as "${u.display_name}" (@${u.username})? You will see their sessions and data until you stop impersonating.`, { title: 'Impersonate user', confirmLabel: 'Impersonate', danger: false });
+    } finally { if (typeof impersonatingConfirm === 'boolean') impersonatingConfirm = false; }
+    if (!ok || impersonatingId || (typeof usersDestroyed === 'boolean' && usersDestroyed)) return;
+    impersonatingId = u.id;
+    try { await auth.impersonate(u.id); if (!(typeof usersDestroyed === 'boolean' && usersDestroyed)) toasts.success(`Now acting as @${u.username}`); }
+    catch (e) { if (!(typeof usersDestroyed === 'boolean' && usersDestroyed)) toastError(`Couldn’t impersonate @${u.username}`, e); }
+    finally { impersonatingId = null; }
   }
 
   function roleOf(userId: string): WorkspaceRole | 'none' {
@@ -381,7 +380,7 @@
     }
     roleSaving = true;
     try {
-      const saved = await api.put<MemberEntry[]>(`/workspaces/${wsId}/members`, {
+      const saved = await api.put<MemberEntry[]>(`/workspaces/${encodeURIComponent(wsId)}/members`, {
         members: next.map((m) => ({ user_id: m.user_id, role: m.role })),
       });
       if (matrixWs === wsId) members = saved;
@@ -411,7 +410,7 @@
       const grants: GrantEntry[] = ALL_FEATURES
         .filter((f) => next[f] && next[f] !== 'none')
         .map((f) => ({ feature: f, capability: next[f] }));
-      await api.put(`/users/${userId}/grants`, { grants });
+      await api.put(`/users/${encodeURIComponent(userId)}/grants`, { grants });
       if (grantUserId === userId) flashSaved('grants');
     } catch (e) {
       if (grantUserId === userId) grantMap = before;

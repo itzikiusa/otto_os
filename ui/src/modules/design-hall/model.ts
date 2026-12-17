@@ -407,10 +407,8 @@ export function buildLineage(
   uses: LinkRow[],
   seqOf: (versionId: string) => number | null = () => null,
 ): LineageEntry[] {
-  const rows = [...uses].sort(
-    (a, b) =>
-      LINEAGE_ORDER.indexOf(a.link.rel as DesignLinkRel) - LINEAGE_ORDER.indexOf(b.link.rel as DesignLinkRel),
-  );
+  const rank = new Map<DesignLinkRel, number>(LINEAGE_ORDER.map((rel, i) => [rel, i]));
+  const rows = [...uses].sort((a, b) => (rank.get(a.link.rel as DesignLinkRel) ?? -1) - (rank.get(b.link.rel as DesignLinkRel) ?? -1));
   let n = 0;
   return rows.map((r) => {
     const cited = r.link.rel === 'derived_from' || r.link.rel === 'references';

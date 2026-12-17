@@ -219,7 +219,13 @@ fn checkpointed_loop(run: &WorkflowRun, node: &WorkflowNode) -> bool {
         && run
             .checkpoints
             .iter()
-            .filter(|cp| &cp.node_id == id || cp.node_id.starts_with(&format!("{id}#")))
+            .filter(|cp| {
+                &cp.node_id == id
+                    || cp
+                        .node_id
+                        .strip_prefix(id.as_str())
+                        .is_some_and(|rest| rest.starts_with('#'))
+            })
             .all(|cp| {
                 cp.status != NodeStatus::Running
                     || cp.kind == "loop"

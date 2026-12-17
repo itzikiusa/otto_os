@@ -192,25 +192,50 @@ fn enclosing_tag_id(before: &str) -> Option<String> {
     None
 }
 
+fn find_ascii_ci(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    if needle_lower.len() > hb.len() {
+        return None;
+    }
+    let first = needle_lower[0];
+    let first_is_alpha = first.is_ascii_lowercase();
+    let tail = &needle_lower[1..];
+    for i in 0..=hb.len() - needle_lower.len() {
+        let b = hb[i];
+        let hit = if first_is_alpha {
+            (b | 0x20) == first
+        } else {
+            b == first
+        };
+        if hit && hb[i + 1..i + needle_lower.len()].eq_ignore_ascii_case(tail) {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// Visible text of an HTML document: tags removed, `<script>`/`<style>`
 /// bodies skipped, the common entities decoded, whitespace collapsed.
 pub fn visible_text(html: &str) -> String {
-    let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len().min(MAX_TEXT));
     let mut i = 0usize;
     let bytes = html.as_bytes();
     while i < bytes.len() && out.len() < MAX_TEXT {
         if bytes[i] == b'<' {
-            // Skip a whole <script>/<style> element.
-            let skip_to = ["script", "style"].iter().find_map(|t| {
-                if lower[i + 1..].starts_with(*t) {
-                    lower[i..].find(&format!("</{t}")).map(|e| i + e)
-                } else {
-                    None
-                }
-            });
+            // Skip a whole <script>/<style> element without lowercasing the entire HTML doc.
+            let after = &bytes[i + 1..];
+            let skip_to = if after.len() >= 6 && after[..6].eq_ignore_ascii_case(b"script") {
+                find_ascii_ci(&html[i..], b"</script").map(|e| i + e)
+            } else if after.len() >= 5 && after[..5].eq_ignore_ascii_case(b"style") {
+                find_ascii_ci(&html[i..], b"</style").map(|e| i + e)
+            } else {
+                None
+            };
             let from = skip_to.unwrap_or(i);
-            match lower[from..].find('>') {
+            match html[from..].find('>') {
                 Some(e) => i = from + e + 1,
                 None => break,
             }
@@ -221,14 +246,49 @@ pub fn visible_text(html: &str) -> String {
         out.push_str(&html[i..next]);
         i = next;
     }
-    let decoded = out
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&");
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+    let decoded: std::borrow::Cow<'_, str> = if out.as_bytes().contains(&b'&') {
+        let mut buf = String::with_capacity(out.len());
+        let mut pos = 0usize;
+        while let Some(rel) = out[pos..].find('&') {
+            let amp = pos + rel;
+            buf.push_str(&out[pos..amp]);
+            let rest = &out[amp..];
+            if let Some(after) = rest.strip_prefix("&nbsp;") {
+                buf.push(' ');
+                pos = out.len() - after.len();
+            } else if let Some(after) = rest.strip_prefix("&lt;") {
+                buf.push('<');
+                pos = out.len() - after.len();
+            } else if let Some(after) = rest.strip_prefix("&gt;") {
+                buf.push('>');
+                pos = out.len() - after.len();
+            } else if let Some(after) = rest.strip_prefix("&quot;") {
+                buf.push('"');
+                pos = out.len() - after.len();
+            } else if let Some(after) = rest.strip_prefix("&#39;") {
+                buf.push('\'');
+                pos = out.len() - after.len();
+            } else if let Some(after) = rest.strip_prefix("&amp;") {
+                buf.push('&');
+                pos = out.len() - after.len();
+            } else {
+                buf.push('&');
+                pos = amp + 1;
+            }
+        }
+        buf.push_str(&out[pos..]);
+        std::borrow::Cow::Owned(buf)
+    } else {
+        std::borrow::Cow::Borrowed(out.as_str())
+    };
+    let mut collapsed = String::with_capacity(decoded.len());
+    for (idx, word) in decoded.split_whitespace().enumerate() {
+        if idx > 0 {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    collapsed
 }
 
 // ---------------------------------------------------------------------------
@@ -644,5 +704,27 @@ mod tests {
         let ids = node_ids("html", br#"<div id="hero"></div><p data-id="x" id='faq'>"#).unwrap();
         assert!(ids.contains("hero") && ids.contains("faq") && !ids.contains("x"));
         assert!(node_ids("mermaid", b"graph TD").is_none());
+    }
+
+    #[test]
+    fn perf_guard_visible_text_single_pass_entities_and_parity() {
+        let html = "<html><head><SCRIPT>var x = 1 &lt; 2;</SCRIPT><style>.a{color:red}</style></head>\
+                    <body><h1>A &amp; B &amp;lt; C &lt;tag&gt; &quot;hi&quot; &#39;ok&#39;&nbsp;end</h1></body></html>";
+        let ex = extract("html", html.as_bytes());
+        assert_eq!(ex.text, "A & B &lt; C <tag> \"hi\" 'ok' end");
+
+        // Large clean HTML with no entities stays fast in a single pass.
+        let big = format!(
+            "<div>{}</div>",
+            "<p>Design system component tokens and spacing scale</p>".repeat(1_500)
+        );
+        let start = std::time::Instant::now();
+        let ex_big = extract("html", big.as_bytes());
+        assert!(!ex_big.text.is_empty());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "single-pass visible_text extraction took {:?}",
+            start.elapsed()
+        );
     }
 }

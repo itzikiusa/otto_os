@@ -117,6 +117,11 @@ pub(super) async fn db_watch_detect(
         let target = resolve_watch_target(&ctx, &user, target_ref).await?;
         check_contact(&target, req.confirm_target)?;
         let listed = list_objects(&ctx, &user, &target, req.database.clone()).await?;
+        let listed_lower: std::collections::HashSet<String> = listed
+            .objects
+            .iter()
+            .map(|o| o.to_ascii_lowercase())
+            .collect();
         for obj in &mut detected_objects {
             let a = &obj.access;
             // The SQL engine of a name is a guess (DAOs mix MySQL and
@@ -128,8 +133,8 @@ pub(super) async fn db_watch_detect(
                 && a.engine != IdeDbEngine::Redis
                 && target.info.engine != IdeDbEngine::Redis
             {
-                let name = a.object_name.trim();
-                obj.verified = Some(listed.objects.iter().any(|o| o.eq_ignore_ascii_case(name)));
+                let name = a.object_name.trim().to_ascii_lowercase();
+                obj.verified = Some(listed_lower.contains(&name));
             }
         }
     }

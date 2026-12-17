@@ -407,6 +407,10 @@ pub fn shape_result(v: Value, data: bool) -> Value {
 
 /// `{ui_visible, …result}` — the result object with the visibility flag
 /// merged in (a non-object result nests under `result`).
+fn lock_ok<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn with_visibility(v: Value, visible: bool) -> Value {
     match v {
         Value::Object(mut m) => {
@@ -544,31 +548,25 @@ impl UiBridge {
     }
 
     fn debug_pin(&self, session_id: &Id) -> Option<(String, String)> {
-        self.debug_doc.lock().unwrap().get(session_id).cloned()
+        lock_ok(&self.debug_doc).get(session_id).cloned()
     }
     /// Snapshot of the registered (hello'd) documents.
     pub fn docs(&self) -> Vec<DocInfo> {
-        self.docs
-            .lock()
-            .unwrap()
+        lock_ok(&self.docs)
             .values()
             .filter_map(|e| e.info.clone())
             .collect()
     }
 
     fn user_has_docs(&self, user_id: &str) -> bool {
-        self.docs
-            .lock()
-            .unwrap()
+        lock_ok(&self.docs)
             .values()
             .any(|e| e.user_id == user_id && e.info.is_some())
     }
 
     /// Queue a frame to one connection. `false` when it is gone or saturated.
     fn send_to(&self, conn_id: &str, frame: String) -> bool {
-        self.docs
-            .lock()
-            .unwrap()
+        lock_ok(&self.docs)
             .get(conn_id)
             .is_some_and(|e| e.tx.try_send(frame).is_ok())
     }
@@ -650,10 +648,7 @@ impl UiBridge {
 
     /// Cancel every pending command of a session (grant revoked / session gone).
     pub fn cancel_session(&self, session_id: &str, reason: &str, err: UiError) {
-        let ids: Vec<Id> = self
-            .pending
-            .lock()
-            .unwrap()
+        let ids: Vec<Id> = lock_ok(&self.pending)
             .iter()
             .filter(|(_, p)| p.session_id == session_id)
             .map(|(k, _)| k.clone())
@@ -708,10 +703,7 @@ impl UiBridge {
                     };
                 }
                 _ = tokio::time::sleep_until(deadline) => {
-                    let expired = self
-                        .pending
-                        .lock()
-                        .unwrap()
+                    let expired = lock_ok(&self.pending)
                         .get(id)
                         .map(|p| (p.deadline <= Instant::now(), p.note.clone()));
                     match expired {
@@ -1102,8 +1094,7 @@ pub async fn run(
                 .await?;
             if spec.name == "ide_debug_start" {
                 let root = args["root"].as_str().unwrap_or(&session.cwd).to_string();
-                let mut pins = bridge.debug_doc.lock().unwrap();
-                pins.insert(session.id.clone(), (conn, root));
+                lock_ok(&bridge.debug_doc).insert(session.id.clone(), (conn, root));
             }
             Ok(with_visibility(shape_result(v, spec.module == "ide"), true))
         }

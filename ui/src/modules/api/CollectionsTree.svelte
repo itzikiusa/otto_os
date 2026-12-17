@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const COL_TREE_COLLATOR = new Intl.Collator();
+</script>
+
 <script lang="ts">
   import { tick, type Snippet } from 'svelte';
   import { rowMenu } from '../../lib/rowMenu';
@@ -152,7 +156,7 @@
   // Index once per list change: O(R log R + C log C), instead of re-filtering
   // every request and collection for every collection (O(C·(R+C))).
   const byOrder = <T extends { position: number; name: string }>(a: T, b: T): number =>
-    a.position - b.position || a.name.localeCompare(b.name);
+    a.position - b.position || COL_TREE_COLLATOR.compare(a.name, b.name);
   const childCols = $derived.by(() => {
     const m = new Map<string | null, ApiCollection[]>();
     for (const c of apiClient.collections) {
@@ -203,7 +207,7 @@
   const ungrouped = $derived(
     apiClient.requests
       .filter((r) => !r.collection_id && (matched === null || matched.has(r.id)))
-      .sort((a, b) => a.name.localeCompare(b.name)),
+      .sort((a, b) => COL_TREE_COLLATOR.compare(a.name, b.name)),
   );
   const isEmpty = $derived(apiClient.collections.length === 0 && apiClient.requests.length === 0);
   // Big workspaces open with folders collapsed (an explicit toggle wins).
@@ -309,39 +313,75 @@
     return items;
   }
 
+  let destroyed = false;
+  let prompting = false;
+  const deletingIds = new Set<string>();
+  $effect(() => () => { destroyed = true; });
+
   async function newCollection(parentId: string | null): Promise<void> {
-    if (!canEdit) return;
-    const name = await confirmer.promptText(parentId ? 'Folder name' : 'Collection name', {
-      title: parentId ? 'New folder' : 'New collection',
-      confirmLabel: 'Create',
-    });
-    if (!name) return;
-    const saved = await apiClient.saveCollection({ name, parent_id: parentId }, undefined);
-    if (saved && parentId) collapsed[parentId] = false;
+    if (!canEdit || (typeof prompting === 'boolean' && prompting) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetWs = apiClient.wsId?.();
+    prompting = true;
+    try {
+      const name = await confirmer.promptText(parentId ? 'Folder name' : 'Collection name', {
+        title: parentId ? 'New folder' : 'New collection',
+        confirmLabel: 'Create',
+      });
+      if (!name || (typeof destroyed === 'boolean' && destroyed) || apiClient.wsId?.() !== targetWs) return;
+      const saved = await apiClient.saveCollection({ name, parent_id: parentId }, undefined);
+      if (saved && parentId && !(typeof destroyed === 'boolean' && destroyed) && apiClient.wsId?.() === targetWs) collapsed[parentId] = false;
+    } finally {
+      prompting = false;
+    }
   }
 
   async function renameCollection(col: ApiCollection): Promise<void> {
-    const name = await confirmer.promptText('Name', {
-      title: col.parent_id ? 'Rename folder' : 'Rename collection',
-      confirmLabel: 'Rename',
-      initial: col.name,
-    });
-    if (!name || name === col.name) return;
-    await apiClient.saveCollection({ name, parent_id: col.parent_id }, col.id);
+    if ((typeof prompting === 'boolean' && prompting) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetWs = apiClient.wsId?.();
+    prompting = true;
+    try {
+      const name = await confirmer.promptText('Name', {
+        title: col.parent_id ? 'Rename folder' : 'Rename collection',
+        confirmLabel: 'Rename',
+        initial: col.name,
+      });
+      if (!name || name === col.name || (typeof destroyed === 'boolean' && destroyed) || apiClient.wsId?.() !== targetWs) return;
+      await apiClient.saveCollection({ name, parent_id: col.parent_id }, col.id);
+    } finally {
+      prompting = false;
+    }
   }
 
   async function deleteCollection(col: ApiCollection): Promise<void> {
+    const key = `col:${col.id}`;
+    if ((typeof deletingIds !== 'undefined' && deletingIds.has(key)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetWs = apiClient.wsId?.();
     const kind = col.parent_id ? 'folder' : 'collection';
-    if (!(await confirmer.ask(
-      `Delete ${kind} “${col.name}”? Folders inside it are deleted too. Its requests are kept and move to “Ungrouped”.`,
-      { title: `Delete ${kind}` },
-    ))) return;
-    await apiClient.deleteCollection(col.id);
+    if (typeof deletingIds !== 'undefined') deletingIds.add(key);
+    try {
+      if (!(await confirmer.ask(
+        `Delete ${kind} “${col.name}”? Folders inside it are deleted too. Its requests are kept and move to “Ungrouped”.`,
+        { title: `Delete ${kind}` },
+      ))) return;
+      if ((typeof destroyed === 'boolean' && destroyed) || apiClient.wsId?.() !== targetWs) return;
+      await apiClient.deleteCollection(col.id);
+    } finally {
+      if (typeof deletingIds !== 'undefined') deletingIds.delete(key);
+    }
   }
 
   async function deleteRequest(r: ApiRequest): Promise<void> {
-    if (!(await confirmer.ask(`Delete the saved request “${r.name}”? Its stored credentials are removed from the Keychain. History entries stay.`, { title: 'Delete request' }))) return;
-    await apiClient.deleteRequest(r.id);
+    const key = `req:${r.id}`;
+    if ((typeof deletingIds !== 'undefined' && deletingIds.has(key)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetWs = apiClient.wsId?.();
+    if (typeof deletingIds !== 'undefined') deletingIds.add(key);
+    try {
+      if (!(await confirmer.ask(`Delete the saved request “${r.name}”? Its stored credentials are removed from the Keychain. History entries stay.`, { title: 'Delete request' }))) return;
+      if ((typeof destroyed === 'boolean' && destroyed) || apiClient.wsId?.() !== targetWs) return;
+      await apiClient.deleteRequest(r.id);
+    } finally {
+      if (typeof deletingIds !== 'undefined') deletingIds.delete(key);
+    }
   }
 
   // The tree holds summaries; the full row is fetched on open (perf2 N1).

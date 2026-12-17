@@ -9,7 +9,17 @@
 //!    `.md` optional). Ambiguous basenames do NOT resolve (surfaced as
 //!    unresolved rather than silently picking one).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+
+#[inline]
+fn to_lower_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.to_lowercase())
+    }
+}
 
 /// A snapshot of every addressable file in a vault (notes + attachments),
 /// built once per scan / rename pass.
@@ -75,13 +85,14 @@ impl ResolveIndex {
         if self.by_path.get(&lower).is_some_and(|p| p == path) {
             self.by_path.remove(&lower);
             if let Some(base) = lower.rsplit('/').next() {
-                if let Some(other) = self
-                    .by_basename
-                    .get(base)
-                    .into_iter()
-                    .flatten()
-                    .find(|p| p.to_lowercase() == lower)
-                {
+                let lower_is_ascii = lower.is_ascii();
+                if let Some(other) = self.by_basename.get(base).into_iter().flatten().find(|p| {
+                    if lower_is_ascii && p.is_ascii() {
+                        p.eq_ignore_ascii_case(&lower)
+                    } else {
+                        p.to_lowercase() == lower
+                    }
+                }) {
                     self.by_path.insert(lower, other.clone());
                 }
             }
@@ -93,13 +104,13 @@ impl ResolveIndex {
         extra: Option<(&str, &str, &str)>,
         rel: &str,
     ) -> Option<String> {
-        let lower = rel.to_lowercase();
+        let lower = to_lower_cow(rel);
         if let Some((extra_path, extra_lower, _)) = extra {
-            if lower == extra_lower {
+            if lower.as_ref() == extra_lower {
                 return Some(extra_path.to_string());
             }
         }
-        self.by_path.get(&lower).cloned()
+        self.by_path.get(lower.as_ref()).cloned()
     }
 
     /// Unique-basename lookup with an optional overlaid path; ambiguous → None.
@@ -108,10 +119,10 @@ impl ResolveIndex {
         extra: Option<(&str, &str, &str)>,
         base: &str,
     ) -> Option<String> {
-        let lower = base.to_lowercase();
+        let lower = to_lower_cow(base);
         if let Some((extra_path, _, extra_base)) = extra {
-            if lower == extra_base {
-                return match self.by_basename.get(&lower) {
+            if lower.as_ref() == extra_base {
+                return match self.by_basename.get(lower.as_ref()) {
                     None => Some(extra_path.to_string()),
                     Some(v) if v.is_empty() || (v.len() == 1 && v[0] == extra_path) => {
                         Some(extra_path.to_string())
@@ -120,7 +131,7 @@ impl ResolveIndex {
                 };
             }
         }
-        match self.by_basename.get(&lower) {
+        match self.by_basename.get(lower.as_ref()) {
             Some(v) if v.len() == 1 => Some(v[0].clone()),
             _ => None,
         }
@@ -159,15 +170,20 @@ impl ResolveIndex {
         // other dotted names try the exact file first (attachments), then
         // the note.
         let base = raw.rsplit('/').next().unwrap_or(raw);
-        let candidates: &[String] = &if crate::scan::is_markdown_path(base) {
-            vec![raw.to_string()]
-        } else if base.contains('.') {
-            vec![raw.to_string(), format!("{raw}.md")]
+        let with_md: String;
+        let (candidates, count): ([&str; 2], usize) = if crate::scan::is_markdown_path(base) {
+            ([raw, ""], 1)
         } else {
-            vec![format!("{raw}.md"), raw.to_string()]
+            with_md = format!("{raw}.md");
+            if base.contains('.') {
+                ([raw, with_md.as_str()], 2)
+            } else {
+                ([with_md.as_str(), raw], 2)
+            }
         };
+        let src_dir = src_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
 
-        for cand in candidates {
+        for &cand in &candidates[..count] {
             // 1) `/`-absolute → vault-root-relative.
             if let Some(stripped) = cand.strip_prefix('/') {
                 if let Some(hit) = self.lookup_path_with_overlay(extra, stripped) {
@@ -175,11 +191,17 @@ impl ResolveIndex {
                 }
                 continue;
             }
-            // 2) Relative to the source note's folder.
-            let src_dir = src_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            if let Some(joined) = join_normalize(src_dir, cand) {
-                if let Some(hit) = self.lookup_path_with_overlay(extra, &joined) {
-                    return Some(hit);
+            // 2) Relative to the source note's folder (and dot-segment
+            // normalization for root-level notes like `./services/auth.md`).
+            let needs_norm = !src_dir.is_empty()
+                || cand
+                    .split('/')
+                    .any(|s| s.is_empty() || s == "." || s == "..");
+            if needs_norm {
+                if let Some(joined) = join_normalize(src_dir, cand) {
+                    if let Some(hit) = self.lookup_path_with_overlay(extra, &joined) {
+                        return Some(hit);
+                    }
                 }
             }
             // 3) Vault-root-relative (Obsidian canonical wikilink).
@@ -313,6 +335,45 @@ mod tests {
         assert_eq!(
             ix().resolve("index.md", "img.png"),
             Some("assets/img.png".into())
+        );
+    }
+
+    #[test]
+    fn root_note_dot_segment_links_normalize() {
+        assert_eq!(
+            ix().resolve("index.md", "./services/auth-api.md"),
+            Some("services/auth-api.md".into())
+        );
+        assert_eq!(
+            ix().resolve("index.md", "./services/auth-api"),
+            Some("services/auth-api.md".into())
+        );
+        assert_eq!(
+            ix().resolve("index.md", "services/../tables/Customers.md"),
+            Some("tables/Customers.md".into())
+        );
+        assert_eq!(ix().resolve("index.md", "../services/auth-api.md"), None);
+    }
+
+    #[test]
+    fn perf_guard_resolve_avoids_redundant_allocations_and_handles_bulk_links() {
+        let paths: Vec<String> = (0..500)
+            .map(|i| format!("dir{}/note_{i}.md", i % 20))
+            .collect();
+        let ix = ResolveIndex::new(paths);
+        let t0 = std::time::Instant::now();
+        let mut hits = 0usize;
+        for i in 0..5_000 {
+            let target = format!("dir{}/note_{}.md", i % 20, i % 500);
+            if ix.resolve("index.md", &target).is_some() {
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 5_000);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "5k resolves took {:?}",
+            t0.elapsed()
         );
     }
 }

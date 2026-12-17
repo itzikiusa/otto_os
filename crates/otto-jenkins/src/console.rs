@@ -104,7 +104,13 @@ async fn open(ctx: &dyn JenkinsCtx, id: &Id) -> ApiResult<(JenkinsController, Je
 /// The last [`MAX_LOG_LINES`] lines of `text` and how many came before them.
 pub fn keep_tail(text: &str, max: usize) -> (&str, usize) {
     let body = text.strip_suffix('\n').unwrap_or(text);
-    match body.rmatch_indices('\n').nth(max.saturating_sub(1)) {
+    if max == 0 {
+        if text.is_empty() {
+            return ("", 0);
+        }
+        return ("", body.matches('\n').count() + 1);
+    }
+    match body.rmatch_indices('\n').nth(max - 1) {
         Some((i, _)) => (&text[i + 1..], body[..i].matches('\n').count() + 1),
         None => (text, 0),
     }
@@ -120,12 +126,12 @@ pub fn bound_log_text(
     max_total_bytes: usize,
 ) -> (String, usize, usize, bool) {
     let (mut tail, mut dropped_lines) = keep_tail(text, max_lines);
-    let mut truncated = false;
+    let mut truncated = dropped_lines > 0;
     let mut omitted_bytes = 0usize;
 
     // Fast path: already within both total-byte and per-line budgets.
     if tail.len() <= max_total_bytes && tail.split('\n').all(|line| line.len() <= max_line_bytes) {
-        return (tail.to_string(), dropped_lines, 0, false);
+        return (tail.to_string(), dropped_lines, 0, truncated);
     }
 
     // Trim complete leading lines until total bytes fit (leaving at least the last line).
@@ -927,6 +933,26 @@ mod tests {
         let (kept, dropped) = keep_tail(&big, MAX_LOG_LINES);
         assert_eq!(dropped, 3000);
         assert!(kept.starts_with("line 3000\n") && kept.ends_with("line 4999\n"));
+        // max = 0 must drop all lines and keep nothing.
+        assert_eq!(keep_tail("a\nb\nc\n", 0), ("", 3));
+        assert_eq!(keep_tail("a\nb\nc", 0), ("", 3));
+        assert_eq!(keep_tail("", 0), ("", 0));
+    }
+
+    #[test]
+    fn bound_log_text_reports_truncated_when_lines_are_dropped() {
+        let log = "line1\nline2\nline3\nline4\n";
+        let (bounded, dropped, omitted, truncated) = bound_log_text(log, 2, 1024, 1024);
+        assert_eq!(bounded, "line3\nline4\n");
+        assert_eq!(dropped, 2);
+        assert_eq!(omitted, 0);
+        assert!(
+            truncated,
+            "truncated must be true when keep_tail drops lines"
+        );
+        let (_, dropped2, _, truncated2) = bound_log_text("a\nb\n", 2, 1024, 1024);
+        assert_eq!(dropped2, 0);
+        assert!(!truncated2);
     }
 
     const GH: &str = "ghp_1234567890abcdef1234567890abcdef1234";

@@ -6,6 +6,8 @@ import type { StorageCategory, StorageGone, StorageReport } from '../../lib/api/
 import { formatBytes } from '../../lib/metric-format.ts';
 import { pluralNoun } from '../../lib/plural.ts';
 
+const STORAGE_INT_FMT = new Intl.NumberFormat();
+
 export const STORAGE_VIEW_KEY = 'otto.settings.storage.view';
 /** "Older than" choices, in days. */
 export const CLEAN_DAYS = [7, 14, 30, 60, 90, 180, 365] as const;
@@ -109,7 +111,7 @@ export function cleanSummary(items: StorageGone[]): string {
     } else if (item.kind === 'file') files += item.count;
     else rows += item.count;
   }
-  const count = (n: number, noun: string) => `${n.toLocaleString()} ${pluralNoun(n, noun)}`;
+  const count = (n: number, noun: string) => `${STORAGE_INT_FMT.format(n)} ${pluralNoun(n, noun)}`;
   const parts = [];
   if (rows) parts.push(count(rows, 'row'));
   if (files) parts.push(count(files, 'file'));

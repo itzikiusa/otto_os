@@ -125,14 +125,14 @@ impl Installer {
     pub fn job(&self, tool: Tool) -> InstallJob {
         self.jobs
             .lock()
-            .expect("installer lock")
+            .unwrap_or_else(|e| e.into_inner())
             .get(&tool)
             .cloned()
             .unwrap_or_else(|| InstallJob::idle(tool))
     }
 
     fn update(&self, tool: Tool, f: impl FnOnce(&mut InstallJob)) -> InstallJob {
-        let mut jobs = self.jobs.lock().expect("installer lock");
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let job = jobs.entry(tool).or_insert_with(|| InstallJob::idle(tool));
         f(job);
         job.clone()
@@ -145,7 +145,10 @@ impl Installer {
             }
             j.log_tail.push_str(line.trim_end());
             if j.log_tail.len() > LOG_TAIL_CAP {
-                let cut = j.log_tail.len() - LOG_TAIL_CAP;
+                let mut cut = j.log_tail.len() - LOG_TAIL_CAP;
+                while cut < j.log_tail.len() && !j.log_tail.is_char_boundary(cut) {
+                    cut += 1;
+                }
                 // Keep whole lines: drop up to the first newline after the cut.
                 let cut = j.log_tail[cut..]
                     .find('\n')
@@ -869,5 +872,26 @@ mod tests {
             cached_verify(Tool::K9s, &link).await.as_deref(),
             Some("v0.2.0")
         );
+    }
+
+    #[test]
+    fn append_log_handles_multibyte_utf8_cap_boundary_and_poisoned_lock() {
+        let inst = Installer::default();
+        // Fill past LOG_TAIL_CAP so the byte cut lands inside a 4-byte emoji.
+        let chunk = format!("🍺{}", "a".repeat(31));
+        for _ in 0..(LOG_TAIL_CAP / chunk.len() + 4) {
+            inst.append_log(Tool::Kubectl, &chunk);
+        }
+        let tail = inst.job(Tool::Kubectl).log_tail;
+        assert!(tail.len() <= LOG_TAIL_CAP);
+        assert!(tail.contains('🍺'));
+
+        // Poison the mutex and confirm job()/append_log() recover instead of panicking.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = inst.jobs.lock().unwrap();
+            panic!("poison installer");
+        }));
+        inst.append_log(Tool::Kubectl, "recovered");
+        assert!(inst.job(Tool::Kubectl).log_tail.contains("recovered"));
     }
 }

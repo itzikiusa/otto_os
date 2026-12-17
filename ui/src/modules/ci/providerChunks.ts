@@ -49,7 +49,8 @@ export async function listConnections(providers: readonly CiProvider[]) {
       for (const connection of result.value) entries.push({ provider, connection });
     } else {
       const reason = loadErrorText(result.reason);
-      errors.set(reason, [...(errors.get(reason) ?? []), provider.label]);
+      const bucket = errors.get(reason);
+      if (bucket) bucket.push(provider.label); else errors.set(reason, [provider.label]);
     }
   });
   const error = Array.from(errors, ([reason, names]) => names.join(', ') + ' — ' + reason).join(' · ');

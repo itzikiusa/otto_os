@@ -7,7 +7,7 @@ import { streamIdeSse, type IdeRunState } from '../store/ideTypes';
 
 class IdeServicesLive {
   /** Newest first, without output. */
-  runs = $state<IdeRunState[]>([]);
+  runs = $state.raw<IdeRunState[]>([]);
   loading = $state(false);
   error = $state<string | null>(null);
   private ctl: AbortController | null = null;

@@ -121,7 +121,7 @@
     const frame = requestAnimationFrame(() => { pane.scrollTop = searchingNow ? 0 : browseTop; });
     return () => cancelAnimationFrame(frame);
   });
-  let results = $state<DesignSearchHit[]>([]);
+  let results = $state.raw<DesignSearchHit[]>([]);
   let searching = $state(false);
   let searchError = $state<string | null>(null);
   let searchHasMore = $state(false);

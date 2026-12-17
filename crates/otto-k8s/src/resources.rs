@@ -253,8 +253,13 @@ pub(crate) fn s<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
 }
 
 pub(crate) fn i(v: &Value, ptr: &str) -> Option<i64> {
-    v.pointer(ptr)
-        .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)))
+    v.pointer(ptr).and_then(|x| {
+        x.as_i64().or_else(|| {
+            x.as_f64()
+                .filter(|f| f.is_finite() && *f >= i64::MIN as f64 && *f < i64::MAX as f64)
+                .map(|f| f as i64)
+        })
+    })
 }
 
 pub(crate) fn b(v: &Value, ptr: &str) -> Option<bool> {
@@ -601,10 +606,31 @@ impl WorkloadSelector {
         true
     }
 
-    /// Evaluate whether a Kubernetes Pod JSON object satisfies this selector.
+    /// Evaluate whether a Kubernetes Pod JSON object satisfies this selector
+    /// directly against `/metadata/labels` without allocating a temporary map.
     pub fn matches_pod(&self, pod: &Value) -> bool {
-        let labels = string_map(pod.pointer("/metadata/labels"));
-        self.matches_labels(&labels)
+        let labels = pod.pointer("/metadata/labels").and_then(Value::as_object);
+        let get = |k: &str| labels.and_then(|m| m.get(k)).and_then(Value::as_str);
+        if !self
+            .match_labels
+            .iter()
+            .all(|(k, v)| get(k) == Some(v.as_str()))
+        {
+            return false;
+        }
+        for expr in &self.match_expressions {
+            let actual = get(&expr.key);
+            let ok = match &expr.op {
+                SelectorOp::In(vals) => actual.is_some_and(|v| vals.iter().any(|c| c == v)),
+                SelectorOp::NotIn(vals) => actual.is_none_or(|v| !vals.iter().any(|c| c == v)),
+                SelectorOp::Exists => actual.is_some(),
+                SelectorOp::DoesNotExist => actual.is_none(),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -632,7 +658,9 @@ fn put_opt(extra: &mut BTreeMap<String, String>, k: &str, v: Option<impl ToStrin
 /// Parse a Kubernetes CPU quantity (`250m`, `1`, `1.5`, `1500u`, `12345678n`)
 /// into millicores (rounded to nearest).
 pub fn parse_cpu_millicores(q: &str) -> Option<i64> {
-    cpu_millicores(q).map(|m| m.round() as i64)
+    cpu_millicores(q)
+        .filter(|m| m.is_finite() && *m >= 0.0 && *m < i64::MAX as f64)
+        .map(|m| m.round() as i64)
 }
 
 fn cpu_millicores(q: &str) -> Option<f64> {
@@ -679,7 +707,11 @@ pub fn parse_mem_bytes(q: &str) -> Option<i64> {
         "m" => 1e-3,
         _ => return None,
     };
-    Some((n * mult).round() as i64)
+    let bytes = n * mult;
+    if !bytes.is_finite() || bytes < 0.0 || bytes >= i64::MAX as f64 {
+        return None;
+    }
+    Some(bytes.round() as i64)
 }
 
 /// Split `12.5Gi` → (`12.5`, `Gi`); exponent forms (`1e3`) keep the exponent in
@@ -1528,13 +1560,14 @@ pub fn parse_pod_metrics(list: &Value) -> Vec<PodMetrics> {
         .iter()
         .map(|m| {
             // Preserve sub-millicore sidecars until the pod total is rounded.
-            let mut cpu_total = 0.0;
+            let mut cpu_total = 0.0_f64;
             let containers: Vec<ContainerMetrics> = arr(m, "/containers")
                 .iter()
                 .map(|c| {
                     let cpu = s(c, "/usage/cpu")
                         .and_then(cpu_millicores)
-                        .unwrap_or_default();
+                        .filter(|v| v.is_finite() && *v >= 0.0 && *v < i64::MAX as f64)
+                        .unwrap_or(0.0);
                     cpu_total += cpu;
                     ContainerMetrics {
                         name: s(c, "/name").unwrap_or("").to_string(),
@@ -1543,11 +1576,19 @@ pub fn parse_pod_metrics(list: &Value) -> Vec<PodMetrics> {
                     }
                 })
                 .collect();
+            let pod_cpu =
+                if cpu_total.is_finite() && cpu_total >= 0.0 && cpu_total < i64::MAX as f64 {
+                    cpu_total.round() as i64
+                } else {
+                    i64::MAX
+                };
             PodMetrics {
                 name: s(m, "/metadata/name").unwrap_or("").to_string(),
                 namespace: s(m, "/metadata/namespace").unwrap_or("").to_string(),
-                cpu_millicores: cpu_total.round() as i64,
-                mem_bytes: containers.iter().map(|c| c.mem_bytes).sum(),
+                cpu_millicores: pod_cpu,
+                mem_bytes: containers
+                    .iter()
+                    .fold(0i64, |acc, c| acc.saturating_add(c.mem_bytes)),
                 containers,
             }
         })
@@ -3704,5 +3745,44 @@ mod tests {
             &[normalize(Kind::Rollouts, &kind_only_ref, now)],
         );
         assert_eq!(dep[0].status, "Rollout (Healthy)");
+    }
+
+    #[test]
+    fn json_i_helper_rejects_out_of_range_floats() {
+        assert_eq!(i(&json!({"n": 42.0}), "/n"), Some(42));
+        assert_eq!(i(&json!({"n": -7.0}), "/n"), Some(-7));
+        assert_eq!(i(&json!({"n": 1e30}), "/n"), None);
+        assert_eq!(i(&json!({"n": -1e30}), "/n"), None);
+    }
+
+    #[test]
+    fn resource_quantity_parsers_reject_negative_non_finite_and_overflow() {
+        assert_eq!(parse_cpu_millicores("250m"), Some(250));
+        assert_eq!(parse_cpu_millicores("-250m"), None);
+        assert_eq!(parse_cpu_millicores("NaN"), None);
+        assert_eq!(parse_cpu_millicores("inf"), None);
+        assert_eq!(parse_cpu_millicores("1e20"), None);
+        assert_eq!(parse_mem_bytes("1Gi"), Some(1024 * 1024 * 1024));
+        assert_eq!(parse_mem_bytes("-1Gi"), None);
+        assert_eq!(parse_mem_bytes("NaN"), None);
+        assert_eq!(parse_mem_bytes("100Ei"), None);
+    }
+
+    #[test]
+    fn parse_pod_metrics_guards_bad_cpu_and_saturates_mem_sum() {
+        let list = json!({
+            "items": [{
+                "metadata": {"name": "p1", "namespace": "default"},
+                "containers": [
+                    {"name": "c1", "usage": {"cpu": "-500m", "memory": "7Ei"}},
+                    {"name": "c2", "usage": {"cpu": "NaN", "memory": "7Ei"}},
+                    {"name": "c3", "usage": {"cpu": "250m", "memory": "1Mi"}}
+                ]
+            }]
+        });
+        let pods = parse_pod_metrics(&list);
+        assert_eq!(pods.len(), 1);
+        assert_eq!(pods[0].cpu_millicores, 250);
+        assert_eq!(pods[0].mem_bytes, i64::MAX);
     }
 }

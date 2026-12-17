@@ -50,7 +50,9 @@ export class ApiHome {
 
   /** Origin-workspace labels for rows whose names collide (see `originLabels`). */
   origins<T extends { id: Id; name: string; workspace_id: Id }>(rows: readonly T[], group?: (r: T) => string): Map<Id, string> {
-    return originLabels(rows, (id) => ws.workspaces.find((w) => w.id === id)?.name ?? 'Other workspace', group);
+    const byId = new Map<Id, string>();
+    for (let i = 0; i < ws.workspaces.length; i++) byId.set(ws.workspaces[i].id, ws.workspaces[i].name);
+    return originLabels(rows, (id) => byId.get(id) ?? 'Other workspace', group);
   }
 }
 
@@ -65,14 +67,26 @@ function readHome(): Id | null {
 export function originLabels<T extends { id: Id; name: string; workspace_id: Id }>(
   rows: readonly T[], wsName: (wid: Id) => string, group: (r: T) => string = () => '',
 ): Map<Id, string> {
-  const byName = new Map<string, T[]>();
-  for (const r of rows) {
+  const byName = new Map<string, { rows: T[]; firstWs: Id; multiWs: boolean }>();
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
     const k = `${group(r)}\0${r.name.trim().toLowerCase()}`;
-    byName.set(k, [...(byName.get(k) ?? []), r]);
+    const bucket = byName.get(k);
+    if (bucket) {
+      bucket.rows.push(r);
+      if (!bucket.multiWs && r.workspace_id !== bucket.firstWs) bucket.multiWs = true;
+    } else {
+      byName.set(k, { rows: [r], firstWs: r.workspace_id, multiWs: false });
+    }
   }
   const out = new Map<Id, string>();
-  for (const same of byName.values()) {
-    if (new Set(same.map((r) => r.workspace_id)).size > 1) for (const r of same) out.set(r.id, wsName(r.workspace_id));
+  for (const bucket of byName.values()) {
+    if (bucket.multiWs) {
+      for (let i = 0; i < bucket.rows.length; i++) {
+        const r = bucket.rows[i];
+        out.set(r.id, wsName(r.workspace_id));
+      }
+    }
   }
   return out;
 }

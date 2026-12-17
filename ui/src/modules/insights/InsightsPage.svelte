@@ -220,10 +220,11 @@
 
   const TREND_LEN = 12;
 
+  const INSIGHTS_COLLATOR = new Intl.Collator();
   function sameKind(r: InsightReport): InsightReport[] {
     return s.reports
       .filter((x) => x.kind === r.kind)
-      .sort((a, b) => b.period_end.localeCompare(a.period_end) || b.period_start.localeCompare(a.period_start));
+      .sort((a, b) => INSIGHTS_COLLATOR.compare(b.period_end, a.period_end) || INSIGHTS_COLLATOR.compare(b.period_start, a.period_start));
   }
   const previousByKey = $derived.by(() => {
     const m = new Map<string, InsightReport | null>();
@@ -234,7 +235,7 @@
       else byKind.set(r.kind, [r]);
     }
     for (const list of byKind.values()) {
-      list.sort((a, b) => b.period_end.localeCompare(a.period_end) || b.period_start.localeCompare(a.period_start));
+      list.sort((a, b) => INSIGHTS_COLLATOR.compare(b.period_end, a.period_end) || INSIGHTS_COLLATOR.compare(b.period_start, a.period_start));
       list.forEach((r, i) => m.set(keyOf(r), list[i + 1] ?? null));
     }
     return m;
@@ -243,11 +244,12 @@
     return previousByKey.get(keyOf(r)) ?? null;
   }
 
+  const INSIGHTS_DATE_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+  const INSIGHTS_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  function formatCreatedAt(ts: string): string { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : INSIGHTS_TIME_FMT.format(d); }
   function shortDate(iso: string): string {
     const d = new Date(`${iso}T00:00:00`);
-    return Number.isNaN(d.getTime())
-      ? iso
-      : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+    return Number.isNaN(d.getTime()) ? iso : INSIGHTS_DATE_FMT.format(d);
   }
   function periodShort(r: InsightReport): string {
     return r.period_start === r.period_end
@@ -599,7 +601,7 @@
                         <span class="chip">{kindLabel(r.kind)}</span>
                         <span class="row-date">{periodShort(r)}</span>
                         <span class="grow"></span>
-                        {#if r.created_at}<span class="dim row-rel" title={new Date(r.created_at).toLocaleString()}>{rel(r.created_at)}</span>{/if}
+                        {#if r.created_at}<span class="dim row-rel" title={formatCreatedAt(r.created_at)}>{rel(r.created_at)}</span>{/if}
                       </span>
                       {#if p?.headline}
                         <span class="row-headline">{p.headline}</span>

@@ -144,6 +144,7 @@
 
   async function loadMore(): Promise<void> {
     if (busy || loadingOlder || (hiddenLocalRows === 0 && !hasOlder)) return;
+    const sid = sessionId;
     busy = true;
     onreleasebottom?.();
     const hadFocusInBar = Boolean(
@@ -160,13 +161,14 @@
       if (hiddenLocalRows > 0) {
         onshowearlier();
       } else {
-        const loaded = await runtimeViews.loadOlder(sessionId);
-        if (!loaded || el !== scroller || !el?.isConnected) return;
+        const loaded = await runtimeViews.loadOlder(sid);
+        if (!loaded || sessionId !== sid || el !== scroller || !el?.isConnected) return;
         // The new data can contain hundreds of rows. Move the window to
         // the retained message, without ever expanding its mounted limit.
         onshowearlier(before);
       }
       await tick();
+      if (sessionId !== sid) return;
       if (el && el.isConnected) {
         if (anchor && anchor.isConnected && beforeAnchorDocY !== null) {
           const afterAnchorDocY =

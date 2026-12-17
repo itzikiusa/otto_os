@@ -24,14 +24,18 @@ function known(items: readonly IdeGutterItem[], pred: (i: IdeGutterItem) => bool
   return list.length ? ` ${what} in this file: ${list.join(', ')}` : ` This file has no ${what}.`;
 }
 
-const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const GO_SUITE_RUNNER_RE =
+  /func\s+(Test\w*)\s*\(\s*\w+\s+\*testing\.T\s*\)\s*\{[^}]*?suite\.Run\(\s*\w+\s*,\s*(?:new\(\s*(\w+)\s*\)|&(\w+)\s*\{)/g;
+const GO_METHOD_RE = /func\s*\(\s*\w*\s*\*?\s*(\w+)\s*\)\s*(\w+)\s*\(/g;
 
 /** The testify runner (`func TestX(t *testing.T) { suite.Run(t, new(T)) }`) of suite type `T`. */
 function suiteRunner(content: string, type: string): string | null {
-  const re = new RegExp(
-    `func\\s+(Test\\w*)\\s*\\(\\s*\\w+\\s+\\*testing\\.T\\s*\\)\\s*\\{[^}]*?suite\\.Run\\(\\s*\\w+\\s*,\\s*(?:new\\(\\s*${esc(type)}\\s*\\)|&${esc(type)}\\s*\\{)`,
-  );
-  return re.exec(content)?.[1] ?? null;
+  GO_SUITE_RUNNER_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = GO_SUITE_RUNNER_RE.exec(content)) !== null) {
+    if ((m[2] ?? m[3]) === type) return m[1];
+  }
+  return null;
 }
 
 /** A test target: the gutter item to launch (null = launch the file in test
@@ -54,13 +58,21 @@ export function pickTestTarget(
     if (parent || language === 'go') return { item: parent ?? null, testName: want };
   }
   if (language === 'go') {
-    const method = new RegExp(`func\\s*\\(\\s*\\w*\\s*\\*?\\s*(\\w+)\\s*\\)\\s*${esc(want)}\\s*\\(`).exec(content);
-    if (method) {
-      const runner = suiteRunner(content, method[1]);
+    GO_METHOD_RE.lastIndex = 0;
+    let receiver: string | null = null;
+    let mm: RegExpExecArray | null;
+    while ((mm = GO_METHOD_RE.exec(content)) !== null) {
+      if (mm[2] === want) {
+        receiver = mm[1];
+        break;
+      }
+    }
+    if (receiver) {
+      const runner = suiteRunner(content, receiver);
       if (!runner) {
         throw new IdeTargetError(
           'not_found',
-          `${want} is a method of ${method[1]}, whose suite.Run is not in this file. Pass name as "TestRunner/${want}" (the test function that calls suite.Run).`,
+          `${want} is a method of ${receiver}, whose suite.Run is not in this file. Pass name as "TestRunner/${want}" (the test function that calls suite.Run).`,
         );
       }
       const item = items.find((i) => isTest(i) && names(i).includes(runner)) ?? null;

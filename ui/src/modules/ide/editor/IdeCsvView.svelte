@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const CSV_INT_FMT = new Intl.NumberFormat();
+</script>
+
 <script lang="ts">
   // DataGrip-grade Virtualized CSV / TSV / JSONL Table Grid:
   // Quote-aware RFC-4180 multiline record parsing, preference-driven delimiter,
@@ -75,8 +79,8 @@
   let cachedRev = 0;
   let lastLocalContent: string | null = null;
 
-  let undoStack = $state<GridUndoEntry[]>([]);
-  let redoStack = $state<GridUndoEntry[]>([]);
+  let undoStack = $state.raw<GridUndoEntry[]>([]);
+  let redoStack = $state.raw<GridUndoEntry[]>([]);
 
   function onCsvScroll(e: Event): void {
     const el = e.currentTarget as HTMLDivElement;
@@ -331,7 +335,7 @@
   <header class="csv-toolbar">
     <Badge tone="info" variant="outline" label={delimiterLabel} />
     <span class="csv-dim mono" dir="ltr">
-      {totalRows.toLocaleString()} {totalRows === 1 ? 'row' : 'rows'} · {table.headers.length} {table.headers.length === 1 ? 'col' : 'cols'}
+      {CSV_INT_FMT.format(totalRows)} {totalRows === 1 ? 'row' : 'rows'} · {table.headers.length} {table.headers.length === 1 ? 'col' : 'cols'}
     </span>
 
     <div class="input-group csv-filter">

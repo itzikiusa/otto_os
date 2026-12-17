@@ -41,12 +41,24 @@
     ]);
   }
 
+  let resetting = false;
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
+
   async function confirmReset(): Promise<void> {
-    const ok = await confirmer.ask(
-      'This restores the default module order, section order, and visibility, and clears your Favorites.',
-      { title: 'Reset sidebar to default?', confirmLabel: 'Reset sidebar', danger: true },
-    );
-    if (ok) ui.resetSidebar();
+    if ((typeof resetting === 'boolean' && resetting) || (typeof destroyed === 'boolean' && destroyed) || !ui.sidebarEditMode) return;
+    if (typeof resetting === 'boolean') resetting = true;
+    try {
+      const ok = await confirmer.ask(
+        'This restores the default module order, section order, and visibility, and clears your Favorites.',
+        { title: 'Reset sidebar to default?', confirmLabel: 'Reset sidebar', danger: true },
+      );
+      if (ok && !(typeof destroyed === 'boolean' && destroyed) && ui.sidebarEditMode) ui.resetSidebar();
+    } finally {
+      if (typeof resetting === 'boolean') resetting = false;
+    }
   }
 </script>
 

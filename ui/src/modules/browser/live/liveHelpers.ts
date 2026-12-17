@@ -101,10 +101,22 @@ export function isNearBottom(el: { scrollHeight: number; scrollTop: number; clie
  *  when lines arrive. */
 export function followTail(el: HTMLElement, _dep: unknown): { update(dep: unknown): void; destroy(): void } {
   let stick = true;
+  let raf: number | null = null;
+  let destroyed = false;
   const onScroll = (): void => { stick = isNearBottom(el); };
   el.addEventListener('scroll', onScroll, { passive: true });
   return {
-    update() { requestAnimationFrame(() => { if (stick) el.scrollTop = el.scrollHeight; }); },
-    destroy() { el.removeEventListener('scroll', onScroll); },
+    update() {
+      if (destroyed || !stick || raf !== null) return;
+      raf = requestAnimationFrame(() => {
+        raf = null;
+        if (!destroyed && stick) el.scrollTop = el.scrollHeight;
+      });
+    },
+    destroy() {
+      destroyed = true;
+      if (raf !== null) { cancelAnimationFrame(raf); raf = null; }
+      el.removeEventListener('scroll', onScroll);
+    },
   };
 }

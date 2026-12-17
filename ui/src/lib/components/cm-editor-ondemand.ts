@@ -49,7 +49,13 @@ export function lspWsUrl(
   filePath?: string | null,
   connId?: string | null,
 ): string {
-  const base = new URL(baseUrl());
+  const fallback = typeof location !== 'undefined' && location?.href ? location.href : 'http://127.0.0.1:7700';
+  let base: URL;
+  try {
+    base = new URL(baseUrl(), fallback);
+  } catch {
+    base = new URL('http://127.0.0.1:7700');
+  }
   const proto = base.protocol === 'https:' ? 'wss:' : 'ws:';
   const params = new URLSearchParams({ lang, root: rootPath });
   if (connId) params.set('connection_id', connId);

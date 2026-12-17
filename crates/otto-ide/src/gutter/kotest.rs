@@ -90,7 +90,13 @@ fn fixed_name(tok: &Tok) -> Option<String> {
     if *template || value.contains('\n') || value.contains('.') {
         return None;
     }
-    let name = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut name = String::with_capacity(value.len());
+    for word in value.split_whitespace() {
+        if !name.is_empty() {
+            name.push(' ');
+        }
+        name.push_str(word);
+    }
     (!name.is_empty() && !name.contains(" -- ")).then_some(name)
 }
 

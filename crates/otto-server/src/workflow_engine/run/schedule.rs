@@ -683,8 +683,10 @@ async fn run_attempts(
                         }
                     }
                 }
-                backoff = ((sleep_ms as f64) * policy.factor) as u64;
-                backoff = backoff.clamp(1, 60_000);
+                let f = Some(policy.factor)
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .unwrap_or(1.0);
+                backoff = (((sleep_ms as f64) * f) as u64).clamp(1, 60_000);
             }
         }
     };

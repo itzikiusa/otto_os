@@ -172,9 +172,11 @@ fn resolve_dest_dir(raw: &str) -> Result<PathBuf> {
 }
 
 /// First free `dir/name`, `dir/name (1).ext`, … (never overwrites).
+/// Uses `symlink_metadata` (not `exists`) so a dangling symlink counts as
+/// occupied — otherwise `hard_link` fails with `AlreadyExists` in a loop.
 fn free_path(dir: &Path, name: &str) -> Result<PathBuf> {
     let first = dir.join(name);
-    if !first.exists() {
+    if first.symlink_metadata().is_err() {
         return Ok(first);
     }
     let (stem, ext) = match name.rfind('.') {
@@ -183,7 +185,7 @@ fn free_path(dir: &Path, name: &str) -> Result<PathBuf> {
     };
     for n in 1..1000 {
         let p = dir.join(format!("{stem} ({n}){ext}"));
-        if !p.exists() {
+        if p.symlink_metadata().is_err() {
             return Ok(p);
         }
     }
@@ -615,6 +617,24 @@ mod tests {
             free_path(d.path(), "noext").unwrap(),
             d.path().join("noext (1)")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn place_no_overwrite_handles_dangling_symlink_at_destination() {
+        let d = tempfile::tempdir().unwrap();
+        let dangling = d.path().join("a.csv");
+        std::os::unix::fs::symlink(d.path().join("nonexistent-target"), &dangling).unwrap();
+        assert!(!dangling.exists(), "broken symlink reports exists()==false");
+        assert_eq!(
+            free_path(d.path(), "a.csv").unwrap(),
+            d.path().join("a (1).csv")
+        );
+        let part = d.path().join("a.csv.x.otto-part");
+        std::fs::write(&part, b"payload").unwrap();
+        let got = place_no_overwrite(&part, &dangling, d.path(), "a.csv").unwrap();
+        assert_eq!(got, d.path().join("a (1).csv"));
+        assert_eq!(std::fs::read(&got).unwrap(), b"payload");
     }
 
     #[test]

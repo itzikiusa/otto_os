@@ -20,6 +20,13 @@
   let links = $state.raw<TaskLink[]>([]);
   let loading = $state(true);
   let busy = $state(false);
+  let confirming = false;
+  let loadSeq = 0;
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+    loadSeq++;
+  });
   let error = $state('');
   let includeTabs = $state(false);
   let selectBox = $state<HTMLSelectElement>();
@@ -45,6 +52,8 @@
   $effect(() => { if (!sameScope(scope)) close(); });
 
   async function reload() {
+    const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;
+    const stale = () => (typeof destroyed === 'boolean' && destroyed) || (typeof loadSeq === 'number' && seq !== loadSeq) || !current();
     loading = true;
     error = '';
     includeTabs = false;
@@ -53,14 +62,16 @@
     const atStart = selected;
     if (!snapshot) error = 'Couldn’t read the saved tasks. The local copy is unchanged.';
     try {
-      links = await currentLinks(scope);
+      const nextLinks = await currentLinks(scope);
+      if (stale()) return;
+      links = nextLinks;
       if (links.length && selected === atStart) {
         const match = tasks.find(t => t.links.some(l => linkIdentity(l) === linkIdentity(links[0])));
         selected = match?.id ?? selected;
       }
     } catch {
-      error = 'Couldn’t load the current item. Try again or open another saved link.';
-    } finally { loading = false; }
+      if (!stale()) error = 'Couldn’t load the current item. Try again or open another saved link.';
+    } finally { if (!stale()) loading = false; }
   }
   onMount(() => { void reload(); });
 
@@ -85,22 +96,36 @@
     return change([t, ...tasks.filter(x => x.id !== t.id)], t.id, attaching ? t.links[0] : undefined);
   }
   async function nameTask(existing?: WorkspaceTask) {
-    const raw = await confirmer.promptText(
-      existing ? 'Choose a name for this task.' : 'Save links on this device for the current account and workspace. Task names and file paths stay local.',
-      { title: existing ? 'Rename task' : 'New workspace task', confirmLabel: existing ? 'Rename' : 'Create',
-        placeholder: 'Task name', initial: existing?.name ?? '',
-        validate: v => tasks.some(t => t.id !== existing?.id && t.name.trim() === v.trim()) ? 'Choose another name in this workspace.' : null },
-    );
+    if (busy || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed) || !current()) return;
+    if (typeof confirming === 'boolean') confirming = true;
+    let raw: string | null = null;
+    try {
+      raw = await confirmer.promptText(
+        existing ? 'Choose a name for this task.' : 'Save links on this device for the current account and workspace. Task names and file paths stay local.',
+        { title: existing ? 'Rename task' : 'New workspace task', confirmLabel: existing ? 'Rename' : 'Create',
+          placeholder: 'Task name', initial: existing?.name ?? '',
+          validate: v => tasks.some(t => t.id !== existing?.id && t.name.trim() === v.trim()) ? 'Choose another name in this workspace.' : null },
+      );
+    } finally {
+      if (typeof confirming === 'boolean') confirming = false;
+    }
     const name = raw?.trim();
-    if (!name || !current()) return;
+    if (!name || busy || (typeof destroyed === 'boolean' && destroyed) || !current()) return;
     await put(existing ? { ...existing, name } : { id: newId(), name, links: [] });
   }
 
   async function remove(t: WorkspaceTask) {
-    if (await confirmer.ask('Remove “' + t.name + '” and its local links? Files, sessions and other items will stay where they are.',
-      { title: 'Remove task?', confirmLabel: 'Remove', danger: true })) {
-      await change(tasks.filter(other => other.id !== t.id), '');
+    if (busy || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed) || !current()) return;
+    if (typeof confirming === 'boolean') confirming = true;
+    let ok = false;
+    try {
+      ok = await confirmer.ask('Remove “' + t.name + '” and its local links? Files, sessions and other items will stay where they are.',
+        { title: 'Remove task?', confirmLabel: 'Remove', danger: true });
+    } finally {
+      if (typeof confirming === 'boolean') confirming = false;
     }
+    if (!ok || busy || (typeof destroyed === 'boolean' && destroyed) || !current()) return;
+    await change(tasks.filter(other => other.id !== t.id), '');
   }
 
   async function open(t: WorkspaceTask, link: TaskLink) {

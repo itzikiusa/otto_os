@@ -33,7 +33,7 @@ export function fetchClusterMetricsShared(
   }
   // Do not pass a single caller's AbortSignal to the shared request so one
   // unmounting reader does not cancel a coalesced poll still awaited by another.
-  const req = api.get<ClusterMetrics>(`/brokers/clusters/${clusterId}/metrics`).finally(() => {
+  const req = api.get<ClusterMetrics>(`/brokers/clusters/${encodeURIComponent(clusterId)}/metrics`).finally(() => {
     if (inFlight.get(clusterId) === req) inFlight.delete(clusterId);
   });
   inFlight.set(clusterId, req);

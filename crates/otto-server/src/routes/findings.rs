@@ -1084,12 +1084,10 @@ async fn e2e_seed_review(
             .map_err(ApiError)?;
     }
     if let Some(prompts) = &b.prompts {
-        for (i, p) in prompts.iter().enumerate() {
-            ctx.reviews_store
-                .set_agent_prompt(&review.id, i, p)
-                .await
-                .map_err(ApiError)?;
-        }
+        ctx.reviews_store
+            .set_agent_prompts(&review.id, prompts)
+            .await
+            .map_err(ApiError)?;
     }
     if let Some(diff) = &b.diff {
         ctx.reviews_store

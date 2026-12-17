@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const HIST_INT_FMT = new Intl.NumberFormat();
+</script>
+
 <script lang="ts">
   // Everything sent, from every workspace, newest first: method + path, host,
   // status and when. Opening a row loads its request into a tab (it is NOT
@@ -213,7 +217,7 @@
   async function applyPreset(p: RetentionPreset): Promise<void> {
     if (!canEdit || applying) return;
     const what = [
-      p.rows ? `keeps the newest ${p.rows.toLocaleString()} requests` : '',
+      p.rows ? `keeps the newest ${HIST_INT_FMT.format(p.rows)} requests` : '',
       p.days ? `deletes requests older than ${p.days} days` : '',
       p.runsKeep ? `keeps the newest ${p.runsKeep} runs of each automation` : '',
     ].filter(Boolean).join(', ');
@@ -302,7 +306,7 @@
       <div class="size-banner">
         <div class="sb-text">
           History is using <strong>{formatBytes(gauge.history_bytes + gauge.run_bytes)}</strong>
-          ({gauge.history_rows.toLocaleString()} requests, {gauge.run_rows.toLocaleString()} automation runs). Everything is kept until you set a limit.
+          ({HIST_INT_FMT.format(gauge.history_rows)} requests, {HIST_INT_FMT.format(gauge.run_rows)} automation runs). Everything is kept until you set a limit.
         </div>
         <div class="sb-actions">
           {#if canEdit}

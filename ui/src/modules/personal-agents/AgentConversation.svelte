@@ -4,7 +4,7 @@
   Before the first message, starter prompts prefill the composer.
 -->
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import RelTime from '../../lib/components/RelTime.svelte';
   import { leadLine } from '../../lib/plainText';
   import Badge from '../../lib/components/Badge.svelte';
@@ -69,12 +69,17 @@
   // An agent never chatted with opens on its intro; a chat that exists opens.
   let started = $state(false);
   let sending = $state(false);
+  let destroyed = false;
   let composer = $state<HTMLTextAreaElement | undefined>();
   /** Shown at once while a first message is on its way (the chat view takes over). */
   let echo = $state('');
+  onDestroy(() => {
+    destroyed = true;
+  });
   $effect(() => {
     void agent.id;
     started = !!agent.chat_session_id;
+    echo = '';
   });
   let reportRun = $state<PersonalAgentRun | null>(null);
   const latestResult = $derived(personalAgents.runsByAgent[agent.id]?.find((run) => run.status === 'ok' && !!run.summary));
@@ -89,26 +94,30 @@
 
   async function startWith(text: string | null): Promise<void> {
     if (sending) return;
+    const targetId = agent.id;
+    const targetName = agent.name;
     sending = true;
     echo = text ?? '';
     try {
-      const chat = await personalAgentsApi.chatSession(agent.id);
+      const chat = await personalAgentsApi.chatSession(targetId);
       if (text && !chat.runtime) {
         // Open the terminal anyway; the draft stays (and is copied) to paste there.
-        started = true;
+        if (!destroyed && agent.id === targetId) started = true;
         const copied = await copyText(text);
-        toasts.info(`${agent.name}’s chat is a terminal`, copied ? 'Your message is copied — paste it there.' : 'Type your message there.');
+        toasts.info(`${targetName}’s chat is a terminal`, copied ? 'Your message is copied — paste it there.' : 'Type your message there.');
         return;
       }
-      if (text) await api.post(`/runtime-sessions/${chat.session_id}/prompt`, { text });
-      draft = '';
-      started = true;
+      if (text) await api.post(`/runtime-sessions/${encodeURIComponent(chat.session_id)}/prompt`, { text });
+      if (!destroyed && agent.id === targetId) {
+        draft = '';
+        started = true;
+      }
     } catch (e) {
-      toasts.error(`Couldn’t send it to ${agent.name}`, loadErrorText(e));
-      started = !!agent.chat_session_id;
+      toasts.error(`Couldn’t send it to ${targetName}`, loadErrorText(e));
+      if (!destroyed && agent.id === targetId) started = !!agent.chat_session_id;
     } finally {
       sending = false;
-      echo = '';
+      if (!destroyed && agent.id === targetId) echo = '';
     }
   }
 

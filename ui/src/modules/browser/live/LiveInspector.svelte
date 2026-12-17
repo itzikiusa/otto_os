@@ -5,6 +5,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import Tabs, { type TabItem } from '../../../lib/components/Tabs.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
+  import { ListWindow } from '../../../lib/listWindow.svelte';
   import { followTail } from './liveHelpers';
   import type {
     BrowserConsoleEntry,
@@ -64,39 +65,52 @@
     { id: 'element', label: 'Element' },
   ]);
 
+  const consoleHaystackCache = new WeakMap<BrowserConsoleEntry, string>();
+  function consoleHaystack(e: BrowserConsoleEntry): string {
+    let h = consoleHaystackCache.get(e);
+    if (h === undefined) {
+      h = `${e.text}\0${e.source ?? ''}`.toLowerCase();
+      consoleHaystackCache.set(e, h);
+    }
+    return h;
+  }
+
+  const networkHaystackCache = new WeakMap<BrowserNetworkEntry, string>();
+  function networkHaystack(n: BrowserNetworkEntry): string {
+    let h = networkHaystackCache.get(n);
+    if (h === undefined) {
+      h = `${n.url}\0${n.method}\0${n.error_text ?? ''}\0${n.resource_type ?? ''}`.toLowerCase();
+      networkHaystackCache.set(n, h);
+    }
+    return h;
+  }
+
   const filteredConsole = $derived.by(() => {
     const trimmedQuery = consoleQuery.trim().toLowerCase();
-    let list = consoleEntries;
-    if (levelFilter !== 'all') list = list.filter((e) => e.level === levelFilter);
-    if (trimmedQuery) {
-      list = list.filter(
-        (e) =>
-          e.text.toLowerCase().includes(trimmedQuery) ||
-          (e.source?.toLowerCase().includes(trimmedQuery) ?? false),
-      );
-    }
-    return list;
+    if (levelFilter === 'all' && !trimmedQuery) return consoleEntries;
+    return consoleEntries.filter((e) => {
+      if (levelFilter !== 'all' && e.level !== levelFilter) return false;
+      return !trimmedQuery || consoleHaystack(e).includes(trimmedQuery);
+    });
   });
 
   const filteredNetwork = $derived.by(() => {
     const trimmedQuery = networkQuery.trim().toLowerCase();
-    let list = networkEntries;
-    if (networkFilter === 'errors') {
-      list = list.filter((n) => n.failed || (n.status !== null && n.status !== undefined && n.status >= 400));
-    } else if (networkFilter === 'ok') {
-      list = list.filter((n) => !n.failed && n.status !== null && n.status !== undefined && n.status < 400);
-    }
-    if (trimmedQuery) {
-      list = list.filter(
-        (n) =>
-          n.url.toLowerCase().includes(trimmedQuery) ||
-          n.method.toLowerCase().includes(trimmedQuery) ||
-          (n.error_text?.toLowerCase().includes(trimmedQuery) ?? false) ||
-          (n.resource_type?.toLowerCase().includes(trimmedQuery) ?? false),
-      );
-    }
-    return list;
+    if (networkFilter === 'all' && !trimmedQuery) return networkEntries;
+    return networkEntries.filter((n) => {
+      if (networkFilter === 'errors') {
+        if (!(n.failed || (n.status !== null && n.status !== undefined && n.status >= 400))) return false;
+      } else if (networkFilter === 'ok') {
+        if (n.failed || n.status === null || n.status === undefined || n.status >= 400) return false;
+      }
+      return !trimmedQuery || networkHaystack(n).includes(trimmedQuery);
+    });
   });
+
+  const conLw = new ListWindow('.insp-log', { min: 150, overscan: 20, rowH: 26 });
+  const conWin = $derived(conLw.range(filteredConsole.length));
+  const netLw = new ListWindow('.insp-net', { min: 150, overscan: 20, rowH: 26 });
+  const netWin = $derived(netLw.range(filteredNetwork.length));
 
   function statusTone(entry: BrowserNetworkEntry): 'err' | 'warn' | 'ok' | 'dim' {
     if (entry.failed) return 'err';
@@ -174,8 +188,9 @@
       {#if filteredConsole.length === 0}
         <p class="insp-empty">No console output yet. Reload or interact with the page to capture logs.</p>
       {:else}
-        <ul class="insp-list">
-          {#each filteredConsole as entry (entry.seq)}
+        <ul class="insp-list" {@attach conLw.attach}>
+          {#if conWin.top}<li class="insp-spacer" aria-hidden="true" style="height:{conWin.top}px"></li>{/if}
+          {#each filteredConsole.slice(conWin.start, conWin.end) as entry (entry.seq)}
             <li class="insp-log" class:err={entry.level === 'error'} class:warn={entry.level === 'warning'}>
               <span class="insp-lvl">{entry.level}</span>
               <span class="insp-msg" dir="ltr">{entry.text}</span>
@@ -192,6 +207,7 @@
               </button>
             </li>
           {/each}
+          {#if conWin.bottom}<li class="insp-spacer" aria-hidden="true" style="height:{conWin.bottom}px"></li>{/if}
         </ul>
       {/if}
     {:else if activeTab === 'network'}
@@ -202,8 +218,9 @@
             : 'No network requests match the current filter.'}
         </p>
       {:else}
-        <ul class="insp-list">
-          {#each filteredNetwork as net (net.request_id)}
+        <ul class="insp-list" {@attach netLw.attach}>
+          {#if netWin.top}<li class="insp-spacer" aria-hidden="true" style="height:{netWin.top}px"></li>{/if}
+          {#each filteredNetwork.slice(netWin.start, netWin.end) as net (net.request_id)}
             {@const tone = statusTone(net)}
             <li class="insp-net" class:err={tone === 'err'}>
               <span class="insp-method" dir="ltr">{net.method}</span>
@@ -220,6 +237,7 @@
               </span>
             </li>
           {/each}
+          {#if netWin.bottom}<li class="insp-spacer" aria-hidden="true" style="height:{netWin.bottom}px"></li>{/if}
         </ul>
       {/if}
     {:else}
@@ -348,6 +366,11 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+  .insp-spacer {
+    padding: 0;
+    margin: 0;
+    pointer-events: none;
   }
   .insp-log,
   .insp-net {

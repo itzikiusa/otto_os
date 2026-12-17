@@ -4,6 +4,8 @@
 // in-place push + front splice touches only the new lines and the trimmed
 // head. The caller bumps a version counter so the view re-renders.
 
+const LOG_INT_FMT = new Intl.NumberFormat();
+
 /** Append `add` to `buf` in place and trim the head so at most `cap` lines
  *  remain. Returns the lines trimmed off the head (oldest first) — the
  *  caller needs them to drop the same lines from a filtered view. */
@@ -248,7 +250,7 @@ export class BoundedLogRing {
     if (err) return { error: err };
 
     if (dropped > 0) {
-      raw = `${raw} … [truncated ${dropped.toLocaleString()} chars]`;
+      raw = `${raw} … [truncated ${LOG_INT_FMT.format(dropped)} chars]`;
       this.omittedChars += dropped;
       this.truncatedLines += 1;
       return { line: parseLogLine(raw, isMulti, true) };

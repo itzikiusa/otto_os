@@ -1,4 +1,7 @@
 <script lang="ts">
+  const PROV_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtProvTime = (ts: string): string => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : PROV_TIME_FMT.format(d); };
+  import { onDestroy } from 'svelte';
   import { serialLatest } from '../../lib/latest'; import { announceShown } from '../../lib/announce.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { NO_WORKSPACE } from '../../lib/labels';
@@ -105,18 +108,22 @@
   // Inline validation for the auto-update time field.
   let timeError = $state('');
 
+  let settingsLoadSeq = 0, destroyed = false;
+  onDestroy(() => { destroyed = true; ++settingsLoadSeq; });
   async function updateAllCLIs(): Promise<void> {
     const wsId = ws.currentId;
     if (!wsId) { toasts.error(NO_WORKSPACE); return; }
+    if (updating) return;
     updating = true;
     try {
-      const session = await api.post<Session>(`/workspaces/${wsId}/providers/update`, {});
+      const session = await api.post<Session>(`/workspaces/${encodeURIComponent(wsId)}/providers/update`, {});
+      if (destroyed) return;
       ws.addSession(session); // navigates to the update session
       toasts.info('Updating CLIs…', 'Watch the Update CLIs session for progress');
     } catch (e) {
-      toasts.error('Couldn’t update the provider', settingsSaveErrorText(e, loadErrorText));
+      if (!destroyed) toasts.error('Couldn’t update the provider', settingsSaveErrorText(e, loadErrorText));
     } finally {
-      updating = false;
+      if (!destroyed) updating = false;
     }
   }
 
@@ -126,24 +133,23 @@
   });
 
   async function loadSettings(): Promise<void> {
-    loading = true;
-    loadError = '';
+    const seq = ++settingsLoadSeq;
+    loading = true; loadError = '';
     try {
-      allSettings = await api.get<Record<string, unknown>>('/settings');
+      const next = await api.get<Record<string, unknown>>('/settings');
+      if (destroyed || seq !== settingsLoadSeq) return;
+      allSettings = next;
       custom = (allSettings['providers'] as Record<string, ProviderDef> | undefined) ?? {};
       defaultProvider = (allSettings['default_provider'] as string | undefined) ?? '';
       disabled = new Set((allSettings['disabled_providers'] as string[] | undefined) ?? []);
-      autoUpdate = {
-        ...AUTO_UPDATE_DEFAULTS,
-        ...((allSettings['cli_auto_update'] as Partial<CliAutoUpdate> | undefined) ?? {}),
-      };
+      autoUpdate = { ...AUTO_UPDATE_DEFAULTS, ...((allSettings['cli_auto_update'] as Partial<CliAutoUpdate> | undefined) ?? {}) };
       lastRun = (allSettings['cli_auto_update_last_run'] as string | undefined) ?? null;
       skipPermissions = (allSettings['agent_skip_permissions'] as boolean | undefined) ?? true;
       draftModel = (allSettings['pr_draft_model'] as string | undefined) ?? '';
     } catch (e) {
-      loadError = loadErrorText(e);
+      if (!destroyed && seq === settingsLoadSeq) loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!destroyed && seq === settingsLoadSeq) loading = false;
     }
   }
 
@@ -375,20 +381,15 @@
     await persist(next, n);
   }
 
+  const removingProviders = new Set<string>();
   async function remove(n: string): Promise<void> {
+    if (saving || destroyed || (typeof removingProviders !== 'undefined' && removingProviders.has(n))) return;
     const builtin = BUILTINS.some((b) => b.name === n);
-    if (
-      !(await confirmer.ask(
-        builtin
-          ? `Remove your override of “${n}”? It goes back to the built-in command; sessions already running on it keep working.`
-          : `Remove the custom provider “${n}”? It disappears from every picker; sessions already running on it keep working. You’d have to re-enter its command to add it back.`,
-        { title: 'Remove provider?', danger: true, confirmLabel: 'Remove' },
-      ))
-    )
-      return;
-    const next = { ...custom };
-    delete next[n];
-    await persist(next);
+    if (!(await confirmer.ask(builtin ? `Remove your override of “${n}”? It goes back to the built-in command; sessions already running on it keep working.` : `Remove the custom provider “${n}”? It disappears from every picker; sessions already running on it keep working. You’d have to re-enter its command to add it back.`, { title: 'Remove provider?', danger: true, confirmLabel: 'Remove' }))) return;
+    if (saving || destroyed || (typeof removingProviders !== 'undefined' && removingProviders.has(n))) return;
+    if (typeof removingProviders !== 'undefined') removingProviders.add(n);
+    try { const next = { ...custom }; delete next[n]; await persist(next); }
+    finally { if (typeof removingProviders !== 'undefined') removingProviders.delete(n); }
   }
 </script>
 
@@ -489,7 +490,7 @@
       >
         Runs each CLI’s update command on a schedule. Default 03:00 UTC, when new versions are usually
         published; a missed window (Mac asleep or off) runs at the next opportunity.
-        {#if lastRun}<span title={new Date(lastRun).toLocaleString()}>Last run {rel(lastRun)}.</span>{/if}
+        {#if lastRun}<span title={fmtProvTime(lastRun)}>Last run {rel(lastRun)}.</span>{/if}
       </SettingToggle>
       {#if autoUpdate.enabled}
         <div class="prow wrap">
@@ -625,7 +626,7 @@
           <span class="grow"></span>
           <span
             class="dim sm meta"
-            title={cat.fetched_at ? `Fetched ${new Date(cat.fetched_at).toLocaleString()}${cat.last_error ? ` · ${cat.last_error}` : ''}` : cat.last_error}
+            title={cat.fetched_at ? `Fetched ${fmtProvTime(cat.fetched_at)}${cat.last_error ? ` · ${cat.last_error}` : ''}` : cat.last_error}
           >
             {cat.fetched_at ? `Fetched ${rel(cat.fetched_at)}` : 'Never fetched'}{#if refreshErrors[prov] || cat.last_error}&nbsp;· {refreshErrors[prov] || cat.last_error}{/if}
           </span>

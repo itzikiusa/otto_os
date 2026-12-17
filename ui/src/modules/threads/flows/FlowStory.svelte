@@ -34,7 +34,11 @@
     }).catch(() => (img.alt = `${img.alt} (couldn’t load)`));
     return { destroy: () => { gone = true; if (url) URL.revokeObjectURL(url); } };
   }
-  const when = (at: string): string => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const STORY_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+  const when = (at: string): string => {
+    const d = new Date(at);
+    return Number.isNaN(d.getTime()) ? at : STORY_TIME_FMT.format(d);
+  };
   /** A round divider before the first item of each round. */
   function newRound(items: readonly StoryItem[], i: number): number | null {
     const r = items[i].round;

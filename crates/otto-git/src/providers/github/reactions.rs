@@ -108,6 +108,7 @@ fn walk(list: &mut [PrComment], f: &mut impl FnMut(&mut PrComment)) {
 impl Github {
     /// One comment's reaction list (`list` is `issues` or `pulls`).
     async fn reaction_rows(&self, repo: &str, list: &str, id: &str) -> Result<Value> {
+        let id = urlencoding::encode(id);
         let url = format!("{repo}/{list}/comments/{id}/reactions");
         self.http
             .get_cached_json(
@@ -140,7 +141,7 @@ impl Github {
         if wanted.is_empty() {
             return;
         }
-        let repo = format!("/repos/{}/{}", r.owner, r.repo);
+        let repo = Self::repo_path(r);
         // Plain batches, not a `Stream`: a stream combinator's closure that
         // borrows `self` / `me` is "not general enough" inside an
         // `async_trait` method that must be `Send`.
@@ -193,10 +194,7 @@ impl Github {
             GhComment::Review(id) => ("pulls", id),
             GhComment::Issue(id, _) => ("issues", id),
         };
-        let base = format!(
-            "/repos/{}/{}/{list}/comments/{id}/reactions",
-            r.owner, r.repo
-        );
+        let base = format!("{}/{list}/comments/{id}/reactions", Self::repo_path(r));
         let me = self.me().await;
         if on {
             self.http

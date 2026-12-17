@@ -368,7 +368,7 @@
   // native tab via `browser_eval` and NEVER submits. The key shows only when a
   // stored credential matches the host, the page has a password field now,
   // and it isn't plain http on a non-loopback host.
-  let credentials: BrowserCredential[] = $state([]);
+  let credentials: BrowserCredential[] = $state.raw([]);
   $effect(() => {
     const id = ws.currentId;
     credentials = []; // never a previous workspace's accounts; autofill is native-only

@@ -65,15 +65,23 @@ fn action(item: &TurnItem) -> Option<OutwardAction> {
     });
     let out = output.as_deref().unwrap_or_default();
     // The gateway's verdict (`{"decision": …, "executed": false}`), also as
-    // the escaped text of an MCP content block.
-    let flat: String = out
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '\\')
-        .collect::<String>()
-        .to_lowercase();
-    let outcome = if flat.contains(r#""decision":"pending_approval""#)
-        || out.to_lowercase().contains("pending approval")
-    {
+    // the escaped text of an MCP content block. Strip whitespace and `\` while
+    // lowercasing in one pass (avoids 3 full-output String allocations).
+    let mut flat = String::with_capacity(out.len());
+    for c in out.chars() {
+        if !c.is_whitespace() && c != '\\' {
+            if c.is_ascii() {
+                flat.push(c.to_ascii_lowercase());
+            } else {
+                flat.extend(c.to_lowercase());
+            }
+        }
+    }
+    let has_pending_approval = out
+        .as_bytes()
+        .windows("pending approval".len())
+        .any(|w| w.eq_ignore_ascii_case(b"pending approval"));
+    let outcome = if flat.contains(r#""decision":"pending_approval""#) || has_pending_approval {
         OutwardOutcome::PendingApproval
     } else if item.status != TurnItemStatus::Completed
         || item.error.is_some()
@@ -196,11 +204,52 @@ impl AgentRuntime {
     }
 }
 
+/// Zero-allocation byte counter for measuring serialized JSON size without
+/// allocating a `Vec<u8>` on every shrink iteration.
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_byte_len<T: serde::Serialize>(v: &T) -> usize {
+    let mut counter = ByteCounter(0);
+    if serde_json::to_writer(&mut counter, v).is_ok() {
+        counter.0
+    } else {
+        0
+    }
+}
+
 /// Hold the digest to [`DIGEST_MAX`] serialized bytes: the answer shrinks to
 /// [`ANSWER_FLOOR`] first, then files, the oldest errors and actions go.
 fn fit(d: &mut TranscriptDigest) {
-    let size = |d: &TranscriptDigest| serde_json::to_vec(d).map_or(0, |v| v.len());
-    while size(d) > DIGEST_MAX {
+    let mut err_drop = 0usize;
+    let mut act_drop = 0usize;
+    let current_size = |d: &TranscriptDigest, ed: usize, ad: usize| -> usize {
+        if ed == 0 && ad == 0 {
+            return json_byte_len(d);
+        }
+        // Compute exact byte size with dropped leading elements accounted for:
+        // serialize with slices by temporarily computing dropped delta, or just
+        // serialize a borrowed view. For simplicity & exactness, subtract the
+        // dropped elements' JSON lengths (+ comma) from full length.
+        let mut dropped = 0usize;
+        for (idx, e) in d.errors.iter().take(ed).enumerate() {
+            dropped += json_byte_len(e) + usize::from(idx + 1 < d.errors.len());
+        }
+        for (idx, a) in d.actions.iter().take(ad).enumerate() {
+            dropped += json_byte_len(a) + usize::from(idx + 1 < d.actions.len());
+        }
+        json_byte_len(d).saturating_sub(dropped)
+    };
+    while current_size(d, err_drop, act_drop) > DIGEST_MAX {
         let n = d.last_answer_excerpt.chars().count();
         if n > ANSWER_FLOOR {
             d.last_answer_excerpt = clip(&d.last_answer_excerpt, (n / 2).max(ANSWER_FLOOR));
@@ -209,15 +258,21 @@ fn fit(d: &mut TranscriptDigest) {
         if d.files_changed.pop().is_some() {
             continue;
         }
-        if !d.errors.is_empty() {
-            d.errors.remove(0);
-        } else if !d.actions.is_empty() {
-            d.actions.remove(0);
+        if err_drop < d.errors.len() {
+            err_drop += 1;
+        } else if act_drop < d.actions.len() {
+            act_drop += 1;
         } else if n > 0 {
             d.last_answer_excerpt = clip(&d.last_answer_excerpt, n / 2);
         } else {
             break;
         }
+    }
+    if err_drop > 0 {
+        d.errors.drain(..err_drop);
+    }
+    if act_drop > 0 {
+        d.actions.drain(..act_drop);
     }
 }
 
@@ -332,5 +387,36 @@ mod tests {
             "a read is no action"
         );
         assert_eq!(otto_tool("Bash"), None);
+    }
+
+    #[test]
+    fn perf_guard_digest_fit_zero_alloc_counter_exact_bound() {
+        let mut d = TranscriptDigest {
+            files_changed: (0..100)
+                .map(|i| format!("src/module_{i}/file.rs"))
+                .collect(),
+            last_answer_excerpt: "a".repeat(3000),
+            errors: (0..40)
+                .map(|i| format!("err-{i}: {}", "e".repeat(250)))
+                .collect(),
+            actions: (0..40)
+                .map(|i| {
+                    action(&tool(
+                        "otto.comment_pr",
+                        &format!("body-{i}-{}", "x".repeat(250)),
+                    ))
+                    .unwrap()
+                })
+                .collect(),
+            ..TranscriptDigest::default()
+        };
+        let start = std::time::Instant::now();
+        fit(&mut d);
+        let elapsed = start.elapsed();
+        assert!(serde_json::to_vec(&d).unwrap().len() <= DIGEST_MAX);
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "digest fit took {elapsed:?}"
+        );
     }
 }

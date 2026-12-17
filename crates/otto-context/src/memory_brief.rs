@@ -8,7 +8,6 @@
 //! `## Relevant Workspace Memory` section. Returns an empty string when no
 //! memories qualify so callers produce zero change to `CONTEXT.md`.
 
-use std::cmp::Ordering;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -119,10 +118,10 @@ pub fn format_memory_brief_at(
         return String::new();
     }
 
-    let half_life = filter
-        .recency_half_life_days
-        .unwrap_or(DEFAULT_RECENCY_HALF_LIFE_DAYS)
-        .max(0.1);
+    let half_life = match filter.recency_half_life_days {
+        Some(v) if v.is_finite() => v.max(0.1),
+        _ => DEFAULT_RECENCY_HALF_LIFE_DAYS,
+    };
     let query_terms = tokenize_query(filter.query.as_deref());
 
     let mut ranked: Vec<(&Memory, f32)> = memories
@@ -136,8 +135,7 @@ pub fn format_memory_brief_at(
     }
 
     ranked.sort_by(|(ma, sa), (mb, sb)| {
-        sb.partial_cmp(sa)
-            .unwrap_or(Ordering::Equal)
+        sb.total_cmp(sa)
             .then_with(|| mb.updated_at.cmp(&ma.updated_at))
             .then_with(|| ma.id.cmp(&mb.id))
     });
@@ -243,9 +241,21 @@ fn score_memory(
     now: DateTime<Utc>,
 ) -> f32 {
     let recency_days = elapsed_days(&m.updated_at, &m.created_at, now);
+    let half_life = if half_life.is_finite() {
+        half_life.max(0.1)
+    } else {
+        DEFAULT_RECENCY_HALF_LIFE_DAYS
+    };
     let recency = 0.5_f32.powf(recency_days / half_life);
     let usage = (1.0 + m.access_count.max(0) as f32).ln();
-    let quality = m.confidence.clamp(0.0, 1.0) * m.salience.clamp(0.0, 1.0);
+    let unit = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let quality = unit(m.confidence) * unit(m.salience);
 
     let intent_boost = if query_terms.is_empty() {
         0.0
@@ -366,10 +376,24 @@ fn short_date(ts: &str) -> Option<&str> {
 /// Defang untrusted text so code fences or newlines cannot break out of the
 /// memory bullet or inject markdown headings into `CONTEXT.md`.
 fn defang_inline(s: &str) -> String {
-    s.replace('`', "ʼ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if word.contains('`') {
+            for ch in word.chars() {
+                if ch == '`' {
+                    out.push('ʼ');
+                } else {
+                    out.push(ch);
+                }
+            }
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
 }
 
 /// Truncate `s` to at most `max_bytes` on a valid UTF-8 char boundary,
@@ -704,5 +728,46 @@ mod tests {
             .expect("query should be derived");
         assert!(q.contains("otto"));
         assert!(q.contains("feat/memory-recall"));
+    }
+
+    #[test]
+    fn nan_confidence_salience_or_half_life_yields_deterministic_finite_ranking() {
+        let now = DateTime::parse_from_rfc3339("2026-06-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut poison = make_memory(
+            "1",
+            "note",
+            Scope::Workspace,
+            "Poisoned",
+            "Bad float",
+            "2026-06-15T12:00:00Z",
+        );
+        poison.confidence = f32::NAN;
+        poison.salience = f32::INFINITY;
+        let mut high = make_memory(
+            "2",
+            "note",
+            Scope::Workspace,
+            "HighQuality",
+            "Trusted",
+            "2026-06-15T12:00:00Z",
+        );
+        high.confidence = 1.0;
+        high.salience = 1.0;
+
+        let filter = MemoryBriefFilter {
+            recency_half_life_days: Some(f32::NAN),
+            ..Default::default()
+        };
+        let s_poison = score_memory(&poison, &filter, &[], f32::NAN, now);
+        let s_high = score_memory(&high, &filter, &[], f32::NAN, now);
+        assert!(s_poison.is_finite(), "score must stay finite: {s_poison}");
+        assert!(s_high > s_poison, "high quality must outrank NaN metadata");
+
+        let brief = format_memory_brief_at(&[poison, high], &filter, now);
+        let high_pos = brief.find("**HighQuality**").unwrap();
+        let poison_pos = brief.find("**Poisoned**").unwrap();
+        assert!(high_pos < poison_pos, "ordered brief:\n{brief}");
     }
 }

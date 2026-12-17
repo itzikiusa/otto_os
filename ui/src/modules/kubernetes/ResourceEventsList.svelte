@@ -1,6 +1,7 @@
 <script lang="ts">
   import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import type { K8sEvent } from '../../lib/api/types';
   import { now } from '../../lib/stores/now.svelte';
   import { formatEventTime, sortResourceEvents, type PodContainerDiag } from './podDiagnostics';
@@ -24,6 +25,8 @@
   let userFilter = $state<'auto' | 'all' | 'warnings'>('auto');
   const warnOnly = $derived(userFilter === 'warnings' || (userFilter === 'auto' && warningCount > 0));
   const visible = $derived(warnOnly ? sorted.filter((e) => e.type !== 'Normal') : sorted);
+  const evLw = new ListWindow('li.ev-item', { min: 40, overscan: 10, rowH: 72 });
+  const evWin = $derived(evLw.range(visible.length));
 
   const issueTerm = $derived(podIssue ? (podIssue.lastTerminated ?? podIssue.terminated) : null);
   const issueHasPrevious = $derived(!!podIssue && (podIssue.restarts > 0 || !!podIssue.lastTerminated));
@@ -73,8 +76,9 @@
     <button type="button" class="link-btn" onclick={() => (userFilter = 'all')}>Show all {events.length} events</button>
   </div>
 {:else}
-  <ol class="ev-list" data-testid="k8s-events-list">
-    {#each visible as ev, i (`${ev.type}:${ev.reason}:${ev.last_seen}:${i}`)}
+  <ol class="ev-list" data-testid="k8s-events-list" {@attach evLw.attach}>
+    {#if evWin.top}<li class="ev-spacer" style:height="{evWin.top}px" aria-hidden="true"></li>{/if}
+    {#each visible.slice(evWin.start, evWin.end) as ev, j (`${ev.type}:${ev.reason}:${ev.last_seen}:${evWin.start + j}`)}
       {@const isWarn = ev.type !== 'Normal'}
       {@const t = formatEventTime(ev.last_seen, now())}
       <li class="ev-item" class:warn={isWarn}>
@@ -96,6 +100,7 @@
         <div class="ev-msg">{ev.message || '—'}</div>
       </li>
     {/each}
+    {#if evWin.bottom}<li class="ev-spacer" style:height="{evWin.bottom}px" aria-hidden="true"></li>{/if}
   </ol>
 {/if}
 {/if}
@@ -158,6 +163,12 @@
   .ev-item.warn {
     border-color: color-mix(in srgb, var(--danger) 38%, var(--border));
     background: color-mix(in srgb, var(--danger-soft) 55%, var(--surface));
+  }
+  .ev-spacer {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    border: 0;
   }
   .ev-head {
     display: flex;

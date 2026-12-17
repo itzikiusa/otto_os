@@ -7,7 +7,7 @@
   //
   // `extra` is the slot for further recovery actions ("Diagnose with an
   // agent…", see SshPane); it renders after Reconnect / Edit connection.
-  import type { Snippet } from 'svelte';
+  import { onDestroy, type Snippet } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { api } from '../../lib/api/client';
@@ -35,6 +35,8 @@
   let loading = $state(false);
   let error = $state<string | null>(null);
   let seq = 0;
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; ++seq; });
 
   // By id: a connections reload hands over new objects for the same profile.
   const connId = $derived(conn?.id ?? null);
@@ -47,18 +49,19 @@
     error = null;
     result = null;
     try {
-      const r = await api.post<Probe>(`/connections/${id}/test`, {});
-      if (mine === seq) result = r;
+      const r = await api.post<Probe>(`/connections/${encodeURIComponent(id)}/test`, {});
+      if (!destroyed && mine === seq) result = r;
     } catch (e) {
-      if (mine === seq) error = loadErrorText(e);
+      if (!destroyed && mine === seq) error = loadErrorText(e);
     } finally {
-      if (mine === seq) loading = false;
+      if (!destroyed && mine === seq) loading = false;
     }
   }
 
   // Once per profile shown (switching between two ended tabs re-probes).
   $effect(() => {
     if (probes) void probe(connId);
+    else { ++seq; loading = false; error = null; result = null; }
   });
 </script>
 

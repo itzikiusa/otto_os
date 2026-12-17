@@ -552,3 +552,18 @@ fn resume_flags_list_enabled_providers() {
     assert_eq!(f.get("opencode"), Some(&false));
     assert!(!f.contains_key("gemini"));
 }
+
+#[test]
+fn provider_registry_recovers_from_poisoned_rwlocks() {
+    let reg = ProviderRegistry::new(None);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _g = reg.map.write().unwrap();
+        panic!("poison provider map");
+    }));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _g = reg.disabled.write().unwrap();
+        panic!("poison provider disabled");
+    }));
+    reg.set_disabled(&["gemini"]);
+    assert!(!reg.resume_flags().contains_key("gemini"));
+}

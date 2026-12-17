@@ -70,16 +70,30 @@ export function landingJob(jobs: readonly GhaJob[]): GhaJob | undefined {
   return jobs.find((j) => ghaStatus(j).key === 'failed') ?? jobs.find((j) => j.status === 'in_progress') ?? jobs[0];
 }
 
+const GHA_COLLATOR = new Intl.Collator();
+
 /** Where the console opens: the kept selection; on a cold start the first
  *  run waiting for approval, then the first pinned workflow, then the newest run. */
 export function landing(kept: GhaSel | null, status: GhaStatusResp | null, pins: readonly GhaPin[]): GhaSel | null {
   if (kept) return kept;
   const repos = status?.repos ?? [];
   const sel = (r: GhaRunSummary): GhaSel => ({ repo: r.repo, workflow: r.workflow_id, run: r.id, attempt: null, job: null });
-  const waiting = repos.flatMap((r) => r.waiting)[0];
-  if (waiting) return sel(waiting);
+  for (let i = 0; i < repos.length; i++) {
+    if (repos[i].waiting.length > 0) return sel(repos[i].waiting[0]);
+  }
   if (pins[0]) return { repo: pins[0].repo, workflow: pins[0].workflow_id, run: null, attempt: null, job: null };
-  const newest = repos.flatMap((r) => [...r.running, ...r.recent]).sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
+  let newest: GhaRunSummary | null = null;
+  for (let i = 0; i < repos.length; i++) {
+    const r = repos[i];
+    for (let j = 0; j < r.running.length; j++) {
+      const c = r.running[j];
+      if (!newest || GHA_COLLATOR.compare(c.created_at, newest.created_at) > 0) newest = c;
+    }
+    for (let j = 0; j < r.recent.length; j++) {
+      const c = r.recent[j];
+      if (!newest || GHA_COLLATOR.compare(c.created_at, newest.created_at) > 0) newest = c;
+    }
+  }
   return newest ? sel(newest) : null;
 }
 

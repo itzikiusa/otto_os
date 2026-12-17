@@ -1,3 +1,9 @@
+<script module lang="ts">
+  const PR_INT_FMT = new Intl.NumberFormat();
+  const PR_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  const fmtPrTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : PR_FULL_FMT.format(d); };
+</script>
+
 <script lang="ts">
   import type { PrDetail } from '../../lib/api/types';
   import Icon from '../../lib/components/Icon.svelte';
@@ -15,7 +21,7 @@
 <div class="prd-row prd-meta">
   <PrAvatar name={pr.author} />
   <span class="prd-author">{pr.author}</span>
-  <span class="dim" title={new Date(pr.updated_at).toLocaleString()}>
+  <span class="dim" title={fmtPrTime(pr.updated_at)}>
     {pr.created_at ? `opened ${rel(pr.created_at)} · ` : ''}updated {rel(pr.updated_at)}
   </span>
 </div>
@@ -27,8 +33,8 @@
   {#if stats}
     <span class="prd-stats" title="Files changed, lines added and deleted">
       <Icon name="file" size={12} /> {plural(stats.files, 'file')}
-      <span class="add">+{stats.add.toLocaleString()}</span>
-      <span class="del">−{stats.del.toLocaleString()}</span>
+      <span class="add">+{PR_INT_FMT.format(stats.add)}</span>
+      <span class="del">−{PR_INT_FMT.format(stats.del)}</span>
     </span>
   {/if}
 </div>

@@ -81,20 +81,25 @@ type SessionTotalsMemo = (
 /// single slot.
 #[derive(Default)]
 struct TotalsCache {
-    entries: Vec<SessionTotalsMemo>,
+    entries: std::collections::VecDeque<SessionTotalsMemo>,
 }
 
 impl TotalsCache {
     fn get(&mut self, key: (u32, bool), gen: u64) -> Option<Arc<Vec<SessionTotals>>> {
         let pos = self.entries.iter().position(|(k, _, _, _)| *k == key)?;
-        let entry = self.entries.remove(pos);
-        if entry.1 == gen && entry.2.elapsed() < SESSION_TOTALS_TTL {
-            let rows = Arc::clone(&entry.3);
-            self.entries.push(entry);
-            Some(rows)
-        } else {
-            None
+        let valid =
+            self.entries[pos].1 == gen && self.entries[pos].2.elapsed() < SESSION_TOTALS_TTL;
+        if !valid {
+            self.entries.remove(pos);
+            return None;
         }
+        let rows = Arc::clone(&self.entries[pos].3);
+        if pos + 1 < self.entries.len() {
+            if let Some(entry) = self.entries.remove(pos) {
+                self.entries.push_back(entry);
+            }
+        }
+        Some(rows)
     }
 
     fn put(&mut self, key: (u32, bool), gen: u64, rows: Arc<Vec<SessionTotals>>) {
@@ -102,9 +107,9 @@ impl TotalsCache {
             self.entries.remove(pos);
         }
         self.entries
-            .push((key, gen, std::time::Instant::now(), rows));
+            .push_back((key, gen, std::time::Instant::now(), rows));
         if self.entries.len() > TOTALS_CACHE_CAP {
-            self.entries.remove(0);
+            self.entries.pop_front();
         }
     }
 
@@ -148,7 +153,7 @@ struct SummaryCacheEntry {
 
 #[derive(Default)]
 struct SummaryCache {
-    entries: Vec<SummaryCacheEntry>,
+    entries: std::collections::VecDeque<SummaryCacheEntry>,
 }
 
 impl SummaryCache {
@@ -159,14 +164,21 @@ impl SummaryCache {
         day: (chrono::NaiveDate, chrono::NaiveDate),
     ) -> Option<SummarySnapshot> {
         let pos = self.entries.iter().position(|e| &e.key == key)?;
-        let entry = self.entries.remove(pos);
-        if entry.gen == gen && entry.day == day && entry.at.elapsed() < SUMMARY_CACHE_TTL {
-            let out = entry.summary.clone();
-            self.entries.push(entry);
-            Some(out)
-        } else {
-            None
+        let valid = {
+            let e = &self.entries[pos];
+            e.gen == gen && e.day == day && e.at.elapsed() < SUMMARY_CACHE_TTL
+        };
+        if !valid {
+            self.entries.remove(pos);
+            return None;
         }
+        let out = self.entries[pos].summary.clone();
+        if pos + 1 < self.entries.len() {
+            if let Some(entry) = self.entries.remove(pos) {
+                self.entries.push_back(entry);
+            }
+        }
+        Some(out)
     }
 
     fn put(
@@ -179,7 +191,7 @@ impl SummaryCache {
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
             self.entries.remove(pos);
         }
-        self.entries.push(SummaryCacheEntry {
+        self.entries.push_back(SummaryCacheEntry {
             key,
             gen,
             day,
@@ -187,7 +199,7 @@ impl SummaryCache {
             summary,
         });
         if self.entries.len() > SUMMARY_CACHE_CAP {
-            self.entries.remove(0);
+            self.entries.pop_front();
         }
     }
 
@@ -841,8 +853,8 @@ impl UsageEngine {
         let retry = wanted && !became_available;
         let ch_for_compact = ch.clone();
         self.rollup_backfilled.store(false, Ordering::Release);
-        *self.config.write().expect("usage config lock") = config.clone();
-        *self.inner.write().expect("usage inner lock") = Inner {
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Inner {
             ch,
             tx,
             writer,
@@ -920,7 +932,7 @@ impl UsageEngine {
             .skip_wake_on_close
             .store(!wake_parked, Ordering::Release);
         let (ch, writer) = {
-            let mut inner = self.inner.write().expect("usage inner lock");
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
             inner.tx = None;
             (inner.ch.take(), inner.writer.take())
         };
@@ -932,9 +944,13 @@ impl UsageEngine {
         ch
     }
 
+    fn inner_read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// True when usage tracking is live (server up + schema created).
     pub fn available(&self) -> bool {
-        self.inner.read().expect("usage inner lock").ch.is_some()
+        self.inner_read().ch.is_some()
     }
 
     /// Poll until the engine is available (server up + schema ready) or `timeout`
@@ -956,15 +972,11 @@ impl UsageEngine {
     /// Why the engine is unavailable after its last (re)initialization, if it
     /// failed (`None` while starting, when ready, or when disabled).
     pub fn start_error(&self) -> Option<String> {
-        self.inner
-            .read()
-            .expect("usage inner lock")
-            .start_error
-            .clone()
+        self.inner_read().start_error.clone()
     }
 
     fn ch(&self) -> Option<Arc<ClickHouse>> {
-        self.inner.read().expect("usage inner lock").ch.clone()
+        self.inner_read().ch.clone()
     }
 
     /// Wake a deferred initial ClickHouse startup on demand (e.g. when a user
@@ -1034,7 +1046,10 @@ impl UsageEngine {
     }
 
     fn config(&self) -> UsageConfig {
-        self.config.read().expect("usage config lock").clone()
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Producers that also retain a usage label must honor the same switch.
@@ -1054,7 +1069,12 @@ impl UsageEngine {
     pub fn record(&self, mut ev: UsageEvent) {
         stamp_ts(&mut ev);
         self.last_record.store(unix_now(), Ordering::Relaxed);
-        let tx = self.inner.read().expect("usage inner lock").tx.clone();
+        let tx = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .tx
+            .clone();
         if let Some(tx) = tx {
             self.pending_legacy.fetch_add(1, Ordering::SeqCst);
             if tx.send(ev).is_err() {
@@ -1590,7 +1610,7 @@ impl UsageEngine {
     /// table TTLs). Persisting to `settings` is the caller's job.
     pub async fn set_retention(&self, retention_days: u32) -> Result<()> {
         {
-            let mut c = self.config.write().expect("usage config lock");
+            let mut c = self.config.write().unwrap_or_else(|e| e.into_inner());
             c.retention_days = retention_days.max(1);
         }
         if let Some(ch) = self.ch() {
@@ -1659,7 +1679,7 @@ impl UsageEngine {
     /// Update the metrics sampling interval in the in-memory config. The
     /// daemon's sampler loop reads it via [`Self::metrics_interval`].
     pub fn set_metrics_interval(&self, secs: u64) {
-        let mut c = self.config.write().expect("usage config lock");
+        let mut c = self.config.write().unwrap_or_else(|e| e.into_inner());
         c.metrics_interval_secs = secs.max(5);
     }
 
@@ -3041,7 +3061,7 @@ impl UsageEngine {
     pub async fn status(&self) -> UsageStatus {
         let cfg = self.config();
         let (ch, bin_path) = {
-            let inner = self.inner.read().expect("usage inner lock");
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
             (inner.ch.clone(), inner.bin_path.clone())
         };
         let binary = bin_path.map(|p| p.display().to_string());
@@ -3948,7 +3968,29 @@ async fn scalar_count(ch: &ClickHouse) -> u64 {
 /// a backslash as an escape character inside literals, so doubling only `'`
 /// let a trailing `\` swallow the closing quote and break out of the string.
 fn ch_string(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "\\'")
+    let bytes = s.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b == b'\\' || b == b'\'') else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0usize;
+    let mut i = first;
+    while i < bytes.len() {
+        let rep = match bytes[i] {
+            b'\\' => "\\\\",
+            b'\'' => "\\'",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(rep);
+        i += 1;
+        last = i;
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 #[cfg(test)]
@@ -3962,6 +4004,19 @@ mod ch_string_tests {
         // A trailing backslash can no longer escape the closing quote.
         assert_eq!(ch_string("x\\"), "x\\\\");
         assert_eq!(ch_string("a\\' OR 1=1 --"), "a\\\\\\' OR 1=1 --");
+    }
+
+    #[test]
+    fn perf_guard_totals_cache_vecdeque_mru_and_eviction() {
+        let mut cache = super::TotalsCache::default();
+        for i in 0..=(super::TOTALS_CACHE_CAP as u32 + 2) {
+            cache.put((i, false), 1, std::sync::Arc::new(Vec::new()));
+        }
+        assert_eq!(cache.entries.len(), super::TOTALS_CACHE_CAP);
+        assert!(cache.get((0, false), 1).is_none());
+        assert!(cache
+            .get((super::TOTALS_CACHE_CAP as u32 + 2, false), 1)
+            .is_some());
     }
 }
 

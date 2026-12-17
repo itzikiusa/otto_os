@@ -144,10 +144,11 @@
             {#if row.repo}<div class="sl-repo" data-testid="sl-repo">{repoLabel(row.repo)}</div>{/if}
             <div class="sl-why" data-testid="sl-why">{row.why}</div>
             {#if choosing?.key === key && choosing.row === row.key}
+              {@const candIds = new Set(row.candidates.map((c) => c.id))}
               <div class="sl-actions">
                 <label class="sl-field sl-grow">Repository
                   <select class="input" bind:value={choice} data-testid="sl-pick">
-                    {#each [...row.candidates, ...repos.filter((r) => !row.candidates.includes(r))] as r (r.id)}
+                    {#each [...row.candidates, ...repos.filter((r) => !candIds.has(r.id))] as r (r.id)}
                       <option value={r.id}>{repoLabel(r)}</option>
                     {/each}
                   </select>

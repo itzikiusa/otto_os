@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { previewTts } from '../../../lib/api/media';
   import type { TtsFormat, TtsProvider } from '../../../lib/api/types';
   import { confirmer } from '../../../lib/confirm.svelte';
@@ -27,6 +27,18 @@
   }
   onDestroy(stop);
 
+  $effect(() => {
+    void workspace;
+    void provider.id;
+    void voice;
+    void speed;
+    void format;
+    untrack(() => {
+      stop();
+      error = '';
+    });
+  });
+
   async function preview(): Promise<void> {
     if (active) return stop();
     const current = new AbortController();
@@ -36,16 +48,19 @@
     if (provider.kind !== 'macos_say' && !await confirmer.ask(
       `Send “${sample}” to ${provider.name} for a voice preview? This may use provider credits. Your script stays here.`,
       { title: 'Preview using provider', confirmLabel: 'Send sample' },
-    )) return stop();
-    if (current.signal.aborted) return;
+    )) {
+      if (request === current) stop();
+      return;
+    }
+    if (current.signal.aborted || request !== current) return;
     try {
       const blob = await previewTts({ workspace_id: workspace, provider_id: provider.id, voice_id: voice, speed, format, text: sample }, current.signal);
-      if (current.signal.aborted) return;
+      if (current.signal.aborted || request !== current) return;
       player = new Audio(URL.createObjectURL(blob));
       player.onended = stop;
       await player.play();
     } catch (e) {
-      if (current.signal.aborted) return;
+      if (current.signal.aborted || request !== current) return;
       stop();
       error = loadErrorText(e);
     }

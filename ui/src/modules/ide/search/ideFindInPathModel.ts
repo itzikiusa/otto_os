@@ -72,6 +72,21 @@ export function highlightMatchSegmentsWithRegex(
   return out;
 }
 
+const HIGHLIGHT_RE_CACHE = new Map<string, RegExp | null>();
+const HIGHLIGHT_RE_CACHE_CAP = 64;
+
+function cachedHighlightRegex(query: string, opts: MatchHighlightOpts): RegExp | null {
+  const key = `${opts.caseSensitive ? 1 : 0}:${opts.regex ? 1 : 0}:${opts.wholeWord ? 1 : 0}:${query}`;
+  if (HIGHLIGHT_RE_CACHE.has(key)) return HIGHLIGHT_RE_CACHE.get(key) ?? null;
+  const re = compileHighlightRegex(query, opts);
+  if (HIGHLIGHT_RE_CACHE.size >= HIGHLIGHT_RE_CACHE_CAP) {
+    const oldest = HIGHLIGHT_RE_CACHE.keys().next().value;
+    if (oldest !== undefined) HIGHLIGHT_RE_CACHE.delete(oldest);
+  }
+  HIGHLIGHT_RE_CACHE.set(key, re);
+  return re;
+}
+
 /** Split `text` into matched / unmatched segments for highlighting in Find in Path
  *  and Quick Open result rows. Never throws on malformed regexes or zero-length matches. */
 export function highlightMatchSegments(
@@ -80,5 +95,5 @@ export function highlightMatchSegments(
   opts: MatchHighlightOpts = {},
 ): HighlightSegment[] {
   if (!text || !query) return text ? [{ text, hit: false }] : [];
-  return highlightMatchSegmentsWithRegex(text, compileHighlightRegex(query, opts));
+  return highlightMatchSegmentsWithRegex(text, cachedHighlightRegex(query, opts));
 }

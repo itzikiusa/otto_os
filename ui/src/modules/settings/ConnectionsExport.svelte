@@ -9,11 +9,11 @@
   import { loadErrorText } from '../../lib/loadError';
   import SettingToggle from './SettingToggle.svelte';
 
-  let formats: ConnectionExportFormat[] = $state([]);
-  let workspaces: { id: string; name: string }[] = $state([]);
+  let formats: ConnectionExportFormat[] = $state.raw([]);
+  let workspaces: { id: string; name: string }[] = $state.raw([]);
   let format = $state('json');
   let scope: 'all' | 'workspaces' = $state('all');
-  let selectedIds: string[] = $state([]);
+  let selectedIds: string[] = $state.raw([]);
   let includePasswords = $state(false);
   let loading = $state(true);
   let busy = $state(false);

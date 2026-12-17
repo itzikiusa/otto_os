@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { VAULT_INT_FMT } from './graphTruncation';
   // Structured reading view for typed OKF notes: metadata header (type,
   // owners, status, tags, resource), key-field cards (endpoints, environments,
   // dependencies, data stores… from frontmatter or the matching body
@@ -51,8 +52,9 @@
     const raw = rawTarget.split('#')[0]?.trim() ?? '';
     if (!raw) return;
     const p = raw.endsWith('.md') ? raw : `${raw}.md`;
+    const targetVault = vault.current?.id, targetWs = vault.wsId;
     void confirmer.ask(`Create “${p}”?`, { title: 'Create note', confirmLabel: 'Create', danger: false }).then((ok) => {
-      if (ok) void vault.createNote(p, `# ${raw}\n\n`);
+      if (ok && vault.current?.id === targetVault && vault.wsId === targetWs) void vault.createNote(p, `# ${raw}\n\n`);
     });
   }
 
@@ -147,7 +149,7 @@
       </div>
     </div>
     <div class="col" data-testid="vault-structured-backlinks">
-      <h4>Linked from <span class="n">{vault.backlinksTotal.toLocaleString()}</span></h4>
+      <h4>Linked from <span class="n">{VAULT_INT_FMT.format(vault.backlinksTotal)}</span></h4>
       <LoadState
         what="backlinks"
         variant="compact"
@@ -170,7 +172,7 @@
             onblur={hidePreview}
           >{b.title}</button>
         {/each}
-        {#if vault.backlinksTotal > 40}<span class="dim">+{(vault.backlinksTotal - 40).toLocaleString()} more in the side panel</span>{/if}
+        {#if vault.backlinksTotal > 40}<span class="dim">+{VAULT_INT_FMT.format(vault.backlinksTotal - 40)} more in the side panel</span>{/if}
       </div>
       </LoadState>
     </div>

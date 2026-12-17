@@ -11,9 +11,11 @@ export function esc(v: unknown): string {
   return escapeHtml(String(v ?? ''));
 }
 
+const US_INT_FMT = new Intl.NumberFormat('en-US');
+
 /** Full integer with thousands separators (report tables want exact counts). */
 export function fmtInt(n: number): string {
-  return Number.isFinite(n) ? Math.round(n).toLocaleString('en-US') : 'Not reported';
+  return Number.isFinite(n) ? US_INT_FMT.format(Math.round(n)) : 'Not reported';
 }
 
 /** "$12.34" / "<$0.01" / "$0". */

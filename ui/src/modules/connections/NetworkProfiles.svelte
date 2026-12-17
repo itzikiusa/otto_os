@@ -7,7 +7,7 @@
   import { api } from '../../lib/api/client';
   import type { Connection, NetworkEndpoint, NetworkProfile, NetworkProfileInput } from '../../lib/api/types';
   let { workspaceId, profiles, onsaved }: { workspaceId: string; profiles: NetworkProfile[]; onsaved: (profile: NetworkProfile) => void } = $props();
-  let connections = $state<Connection[]>([]);
+  let connections = $state.raw<Connection[]>([]);
   let error = $state('');
   let connectionsLoading = $state(true);
   let connectionsError = $state<string | null>(null);
@@ -45,7 +45,7 @@
     connections = [];
     connectionsLoading = true;
     connectionsError = null;
-    void api.get<Connection[]>(`/workspaces/${scope}/connections`).then((rows) => {
+    void api.get<Connection[]>(`/workspaces/${encodeURIComponent(scope)}/connections`).then((rows) => {
       if (current) connections = rows.filter((c) => c.kind === 'ssh');
     }).catch((e) => { if (current) connectionsError = loadErrorText(e); })
       .finally(() => { if (current) connectionsLoading = false; });
@@ -78,44 +78,50 @@
     baseline = snapshotForm();
   }
   async function edit(profile: NetworkProfile | null) {
+    if (busy) return;
     if (isDirty) {
       const ok = await confirmer.ask('Discard unsaved edits to this network profile?', {
         title: 'Discard unsaved changes?',
         confirmLabel: 'Discard',
         danger: true,
       });
-      if (!ok) return;
+      if (!ok || !alive || busy) return;
     }
     applyEdit(profile);
   }
   async function reloadSaved() {
-    if (!editing) return;
+    const target = editing;
+    if (!target || busy) return;
     if (isDirty) {
       const ok = await confirmer.ask('Reload the saved profile and discard your unsaved edits?', {
         title: 'Discard unsaved changes?',
         confirmLabel: 'Reload',
         danger: true,
       });
-      if (!ok) return;
+      if (!ok || !alive || busy || editing?.id !== target.id) return;
     }
     busy = true; error = '';
-    try { const profile = await api.get<NetworkProfile>(`/network-profiles/${editing.id}`); if (alive) applyEdit(profile); }
-    catch (e) { if (alive) error = `Couldn’t reload the saved profile. ${loadErrorText(e)}`; }
-    finally { busy = false; }
+    try {
+      const profile = await api.get<NetworkProfile>(`/network-profiles/${encodeURIComponent(target.id)}`);
+      if (alive && editing?.id === target.id) applyEdit(profile);
+    } catch (e) { if (alive && editing?.id === target.id) error = `Couldn’t reload the saved profile. ${loadErrorText(e)}`; }
+    finally { if (alive) busy = false; }
   }
   const invalidEndpoints = $derived(endpoints.some((e) => !e.name.trim() || !e.remote_host.trim() || !Number.isInteger(e.remote_port) || e.remote_port < 1 || e.remote_port > 65535));
   async function save() {
     if (busy || invalidEndpoints || !name.trim() || !sshId) return;
+    const targetEditing = editing;
+    const targetWs = workspaceId;
     busy = true; error = '';
     const payload: NetworkProfileInput = { name: name.trim(), ssh_connection_id: sshId, archived,
       endpoints: endpoints.map((e) => ({...e, name: e.name.trim(), remote_host: e.remote_host.trim(), remote_port: Number(e.remote_port), host_env: e.host_env?.trim() || null, port_env: e.port_env?.trim() || null})) };
     try {
-      const saved = editing
-        ? await api.put<NetworkProfile>(`/network-profiles/${editing.id}`, {...payload, version: editing.version})
-        : await api.post<NetworkProfile>(`/workspaces/${workspaceId}/network-profiles`, payload);
-      if (alive) { applyEdit(saved); onsaved(saved); }
-    } catch (e) { error = loadErrorText(e); }
-    finally { busy = false; }
+      const saved = targetEditing
+        ? await api.put<NetworkProfile>(`/network-profiles/${encodeURIComponent(targetEditing.id)}`, {...payload, version: targetEditing.version})
+        : await api.post<NetworkProfile>(`/workspaces/${encodeURIComponent(targetWs)}/network-profiles`, payload);
+      if (alive && workspaceId === targetWs && editing?.id === targetEditing?.id) { applyEdit(saved); onsaved(saved); }
+    } catch (e) { if (alive) error = loadErrorText(e); }
+    finally { if (alive) busy = false; }
   }
   // Spoken at the state edge through the shell's always-mounted announcer: a
   // live region inserted together with its text is not read (WebKit/VoiceOver).

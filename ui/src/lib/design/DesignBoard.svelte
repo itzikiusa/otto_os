@@ -16,8 +16,19 @@
   import LoadState from '../components/LoadState.svelte';
   import { loadErrorText } from '../loadError';
   import { ui } from '../stores/ui.svelte';
-  import { buildExcalidrawElements, isSimplified } from '../excalidraw/excalidraw-build';
+  import {
+    buildExcalidrawElements,
+    isSimplified,
+    type ExcalidrawApi,
+    type ExcalidrawAppStateLike,
+    type ExcalidrawElementLike,
+    type ExcalidrawFilesArg,
+    type ExcalidrawModuleLike,
+    type ExcalidrawSceneRaw,
+    type ExcalidrawWindow,
+  } from '../excalidraw/excalidraw-build';
   import type { BinaryFileData, BinaryFiles } from '@excalidraw/excalidraw/types';
+  import type { Root } from 'react-dom/client';
 
   interface Props {
     source: string;
@@ -27,22 +38,19 @@
   let { source, readonly = false, onchange }: Props = $props();
 
   let host = $state<HTMLDivElement | null>(null);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let root: any = null;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let excaliApi: any = null;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let restore: ((els: any[], local: any) => any[]) | null = null;
+  let root: Root | null = null;
+  let excaliApi: ExcalidrawApi | null = null;
+  let restore: ((els: ExcalidrawElementLike[], local: null) => ExcalidrawElementLike[]) | null = null;
   let destroyed = false;
   let suppressChange = false;
+  let suppressTimer: ReturnType<typeof setTimeout> | null = null;
   /** The last source we loaded OR emitted — a prop echo of our own scene must
    *  not reload the board (it would reset the selection mid-drag). */
   let lastApplied = '';
   let ready = $state(false);
   let loadError = $state<string | null>(null);
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  function safeRestore(arr: any[]): any[] {
+  function safeRestore(arr: ExcalidrawElementLike[]): ExcalidrawElementLike[] {
     if (!restore) return arr;
     try {
       return restore(arr, null);
@@ -53,10 +61,9 @@
     }
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  function parse(src: string): any {
+  function parse(src: string): ExcalidrawSceneRaw | ExcalidrawElementLike[] | null {
     try {
-      return src.trim() ? JSON.parse(src) : null;
+      return src.trim() ? (JSON.parse(src) as ExcalidrawSceneRaw | ExcalidrawElementLike[]) : null;
     } catch {
       return null;
     }
@@ -137,10 +144,8 @@
     return out;
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  function normalizeScene(raw: any): any[] {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const els: any[] = Array.isArray(raw) ? raw : Array.isArray(raw?.elements) ? raw.elements : [];
+  function normalizeScene(raw: ExcalidrawSceneRaw | ExcalidrawElementLike[] | null): ExcalidrawElementLike[] {
+    const els: ExcalidrawElementLike[] = Array.isArray(raw) ? raw : Array.isArray(raw?.elements) ? raw.elements : [];
     if (!els.length) return [];
     if (isSimplified(els)) {
       try {
@@ -158,34 +163,44 @@
     const ex = excaliApi;
     if (!ex) return;
     const raw = parse(src);
+    const sceneObj = raw && !Array.isArray(raw) ? raw : null;
     const elements = normalizeScene(raw);
     suppressChange = true;
     try {
       ex.updateScene({
         elements,
-        appState: raw?.appState?.viewBackgroundColor
-          ? { viewBackgroundColor: raw.appState.viewBackgroundColor }
+        appState: sceneObj?.appState?.viewBackgroundColor
+          ? { viewBackgroundColor: sceneObj.appState.viewBackgroundColor }
           : undefined,
       });
-      const files = Object.values(dataUrlFiles(raw?.files));
+      const files = Object.values(dataUrlFiles(sceneObj?.files));
       if (files.length && typeof ex.addFiles === 'function') {
         ex.addFiles(files);
       }
       if (elements.length) ex.scrollToContent(elements, { fitToContent: true, animate: false });
     } finally {
       // Excalidraw fires onChange asynchronously after updateScene; give it a beat.
-      setTimeout(() => {
-        suppressChange = false;
-      }, 160);
+      if (typeof suppressTimer !== 'undefined') {
+        if (suppressTimer !== null) clearTimeout(suppressTimer);
+        suppressTimer = setTimeout(() => {
+          suppressTimer = null;
+          suppressChange = false;
+        }, 160);
+      } else {
+        setTimeout(() => {
+          suppressChange = false;
+        }, 160);
+      }
     }
     lastApplied = src;
   }
 
   /** Serialise the live scene → the same shape Canvas saves (`type:excalidraw v2`). */
   function serialize(): string {
-    const elements = excaliApi.getSceneElements();
-    const appState = excaliApi.getAppState();
-    const files = excaliApi.getFiles?.() ?? {};
+    const ex = excaliApi!;
+    const elements = ex.getSceneElements();
+    const appState = ex.getAppState();
+    const files = ex.getFiles?.() ?? {};
     return JSON.stringify({
       type: 'excalidraw',
       version: 2,
@@ -205,14 +220,16 @@
   // fingerprint (element version sum + file count + background) drops no-op
   // reports, and the scene is serialized once per 250 ms trailing window (and
   // flushed on unmount) instead of once per frame.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let sceneVersionOf: ((els: readonly any[]) => number) | null = null;
+  let sceneVersionOf: ((els: readonly ExcalidrawElementLike[]) => number) | null = null;
   let lastFingerprint: string | null = null;
   let emitTimer: ReturnType<typeof setTimeout> | null = null;
   const EMIT_MS = 250;
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  function handleChange(elements?: readonly any[], appState?: any, files?: any): void {
+  function handleChange(
+    elements?: readonly ExcalidrawElementLike[],
+    appState?: ExcalidrawAppStateLike,
+    files?: ExcalidrawFilesArg,
+  ): void {
     if (readonly || !excaliApi || !onchange) return;
     const fp = sceneVersionOf && elements
       ? `${sceneVersionOf(elements)}:${files ? Object.keys(files).length : 0}:${appState?.viewBackgroundColor ?? ''}`
@@ -249,44 +266,44 @@
     scrollToContent: boolean;
   } {
     const raw = parse(source ?? '');
+    const sceneObj = raw && !Array.isArray(raw) ? raw : null;
     const elements = normalizeScene(raw);
     lastApplied = source ?? '';
-    const files: BinaryFiles = dataUrlFiles(raw?.files);
+    const files: BinaryFiles = dataUrlFiles(sceneObj?.files);
     return {
       elements,
-      appState: { viewBackgroundColor: raw?.appState?.viewBackgroundColor ?? '#ffffff' },
+      appState: { viewBackgroundColor: sceneObj?.appState?.viewBackgroundColor ?? '#ffffff' },
       files,
       scrollToContent: elements.length > 0,
     };
   }
 
   onMount(async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const w = window as any;
+    const w = window as ExcalidrawWindow;
     if (!w.EXCALIDRAW_ASSET_PATH) {
       // Fonts are served by Otto (vite.config.ts `excalidrawFonts`), not a CDN.
       w.EXCALIDRAW_ASSET_PATH = `${import.meta.env.BASE_URL}assets/excalidraw/`;
     }
     try {
-      const React = await import('react');
-      const { createRoot } = await import('react-dom/client');
-      const Ex = await import('@excalidraw/excalidraw');
-      await import('@excalidraw/excalidraw/index.css');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      restore = (Ex as any).restoreElements ?? null;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      sceneVersionOf = (Ex as any).getSceneVersion ?? null;
+      const [React, { createRoot }, Ex] = await Promise.all([
+        import('react'),
+        import('react-dom/client'),
+        import('@excalidraw/excalidraw'),
+        import('@excalidraw/excalidraw/index.css'),
+      ]);
+      const exMod = Ex as unknown as ExcalidrawModuleLike;
+      restore = exMod.restoreElements ?? null;
+      sceneVersionOf = exMod.getSceneVersion ?? null;
       if (destroyed || !host) return;
       root = createRoot(host);
       root.render(
         React.createElement(Ex.Excalidraw, {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          excalidrawAPI: (a: any) => {
-            excaliApi = a;
+          excalidrawAPI: (a: unknown) => {
+            excaliApi = a as ExcalidrawApi;
             ready = true;
           },
-          initialData: initialData(),
-          onChange: handleChange,
+          initialData: initialData() as never,
+          onChange: handleChange as never,
           theme: ui.resolvedScheme,
           name: 'Design board',
           viewModeEnabled: readonly,
@@ -294,11 +311,15 @@
         }),
       );
     } catch (e) {
-      loadError = loadErrorText(e);
+      if (!destroyed) loadError = loadErrorText(e);
     }
   });
 
   onDestroy(() => {
+    if (suppressTimer !== null) {
+      clearTimeout(suppressTimer);
+      suppressTimer = null;
+    }
     // Never drop the last <250 ms of drawing: emit it before the island goes.
     if (emitTimer) {
       try { flushChange(); } catch { /* ignore */ }

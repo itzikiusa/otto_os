@@ -6,7 +6,7 @@
   // collector status line with the exact metrics-server RBAC message when it
   // is denied). Refreshes on WS `k8s_monitor_cycle` and on a window change.
   import { loadErrorText } from '../../../lib/loadError';
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { radioKey } from '../../../lib/radioKey';
   import { router } from '../../../lib/router.svelte';
   import { k8s } from '../../../lib/stores/k8s.svelte';
@@ -26,7 +26,7 @@
   import { WINDOWS, classColor, classLabel, collectorLine, fmtPct, fmtRate, healthLabel, isWindow, rbacMessage } from './monitor-util';
 
   let window = $state<(typeof WINDOWS)[number]>('24h');
-  let rows = $state<K8sMonitorOverviewRow[]>([]);
+  let rows = $state.raw<K8sMonitorOverviewRow[]>([]);
   let loading = $state(true);
   let error = $state('');
   let abort: AbortController | null = null;
@@ -40,18 +40,26 @@
 
   async function load(quiet = false): Promise<void> {
     abort?.abort();
-    abort = new AbortController();
+    const ac = new AbortController();
+    abort = ac;
     if (!quiet) loading = true;
     try {
-      rows = await k8sApi.monitorOverview(window, abort.signal);
+      const next = await k8sApi.monitorOverview(window, ac.signal);
+      if (abort !== ac || ac.signal.aborted) return;
+      rows = next;
       error = '';
     } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return;
+      if (abort !== ac || ac.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
       error = loadErrorText(e);
     } finally {
-      loading = false;
+      if (abort === ac) loading = false;
     }
   }
+
+  onDestroy(() => {
+    abort?.abort();
+    abort = null;
+  });
 
   $effect(() => {
     const w = window;

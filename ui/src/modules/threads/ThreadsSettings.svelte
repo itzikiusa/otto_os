@@ -4,6 +4,7 @@
   // lives in its own store (threadPrefs, the thread store's sidebar grouping,
   // threadsChrome's details card); the toolbar ⋯ › View offers the same
   // switches as shortcuts.
+  import { onDestroy } from 'svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -59,11 +60,26 @@
 
   $effect(() => guardUnsaved(() => capsDirty && !capsSaving, { what: 'shared Threads limits' }));
 
+  let capsSeq = 0;
+  let capsAbort: AbortController | null = null;
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    capsSeq++;
+    capsAbort?.abort();
+    capsAbort = null;
+  });
+
   async function loadCaps(): Promise<void> {
+    const seq = ++capsSeq;
+    capsAbort?.abort();
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    capsAbort = ctl;
     capsLoading = true;
     capsError = '';
     try {
-      const all = await api.get<Record<string, unknown>>('/settings');
+      const all = await api.get<Record<string, unknown>>('/settings', ctl?.signal);
+      if (destroyed || seq !== capsSeq || ctl?.signal.aborted) return;
       const ml = typeof all.thread_max_linked_open === 'number' ? String(all.thread_max_linked_open) : '';
       const wf = typeof all.wf_max_parallel_steps === 'number' ? String(all.wf_max_parallel_steps) : '';
       const hops = typeof all.thread_max_agent_hops === 'number' ? String(all.thread_max_agent_hops) : '';
@@ -74,15 +90,22 @@
       savedWfParallel = wf;
       savedMaxHops = hops;
     } catch (e) {
-      capsError = e instanceof ApiError ? e.message : 'Couldn’t load concurrency limits.';
+      if (!destroyed && seq === capsSeq && !ctl?.signal.aborted) {
+        capsError = e instanceof ApiError ? e.message : 'Couldn’t load concurrency limits.';
+      }
     } finally {
-      capsLoading = false;
+      if (!destroyed && seq === capsSeq) capsLoading = false;
+      if (capsAbort === ctl) capsAbort = null;
     }
   }
 
   async function saveCaps(e: SubmitEvent): Promise<void> {
     e.preventDefault();
     if (!capsValid || capsSaving) return;
+    capsSeq++;
+    capsAbort?.abort();
+    capsAbort = null;
+    capsLoading = false;
     capsSaving = true;
     capsError = '';
     capsSaved = false;
@@ -92,6 +115,7 @@
         wf_max_parallel_steps: wfParallelParsed.value,
         thread_max_agent_hops: maxHopsParsed.value,
       });
+      if (destroyed) return;
       const ml = typeof updated.thread_max_linked_open === 'number' ? String(updated.thread_max_linked_open) : '';
       const wf = typeof updated.wf_max_parallel_steps === 'number' ? String(updated.wf_max_parallel_steps) : '';
       const hops = typeof updated.thread_max_agent_hops === 'number' ? String(updated.thread_max_agent_hops) : '';
@@ -103,9 +127,9 @@
       savedMaxHops = hops;
       capsSaved = true;
     } catch (err) {
-      capsError = err instanceof ApiError ? err.message : 'Couldn’t save concurrency limits.';
+      if (!destroyed) capsError = err instanceof ApiError ? err.message : 'Couldn’t save concurrency limits.';
     } finally {
-      capsSaving = false;
+      if (!destroyed) capsSaving = false;
     }
   }
 

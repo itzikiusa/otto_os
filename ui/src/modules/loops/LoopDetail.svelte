@@ -118,21 +118,33 @@
     }
   }
 
+  let deleting = $state(false);
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
+
   // Irreversible: confirm first, and only leave the page once the delete landed.
   async function del(): Promise<void> {
+    if ((typeof deleting === 'boolean' && deleting) || (typeof destroyed === 'boolean' && destroyed)) return;
     const loopId = id;
     const name = loop?.name ?? 'this goal loop';
     // The history is the only record of where the kept work is: name it before it goes.
     const kept = loop?.worktree_path ? ` Its kept work stays at ${loop.worktree_path}${loop.branch ? ` (branch ${loop.branch})` : ''}; remove it yourself when you no longer need it.` : '';
     if (!(await confirmer.ask(`Delete the history of “${name}”?${kept}`, { title: 'Delete history', confirmLabel: 'Delete', danger: true }))) return;
+    if ((typeof deleting === 'boolean' && deleting) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (typeof deleting === 'boolean') deleting = true;
     try {
       await loops.remove(loopId);
     } catch (e) {
-      toastError('Couldn’t delete the history', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t delete the history', e);
       return;
+    } finally {
+      if (typeof deleting === 'boolean') deleting = false;
     }
+    if (typeof destroyed === 'boolean' && destroyed) return;
     toasts.success('History deleted', name);
-    onback(loopId);
+    if (id === loopId) onback(loopId);
   }
   function more(): MenuItem[] {
     return loop ? [{ label: 'Delete history…', icon: 'trash', danger: true, action: () => void del() }] : [];

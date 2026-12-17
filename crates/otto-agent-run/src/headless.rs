@@ -343,8 +343,26 @@ impl Drop for KillGroup {
 }
 
 fn one_line(s: &str) -> String {
-    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    s.chars().take(240).collect()
+    const MAX: usize = 240;
+    let mut out = String::with_capacity(MAX.min(s.len()));
+    let mut chars = 0usize;
+    for word in s.split_whitespace() {
+        if chars > 0 {
+            if chars == MAX {
+                break;
+            }
+            out.push(' ');
+            chars += 1;
+        }
+        for ch in word.chars() {
+            if chars == MAX {
+                return out;
+            }
+            out.push(ch);
+            chars += 1;
+        }
+    }
+    out
 }
 
 /// An NDJSON body for a streamed draft: `{"delta": …}` per piece of text,

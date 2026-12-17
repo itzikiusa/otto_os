@@ -138,7 +138,7 @@
     testing = true;
     testResult = null;
     try {
-      const r = await api.post<TestClusterResp>(`/brokers/clusters/${cluster.id}/test`, {});
+      const r = await api.post<TestClusterResp>(`/brokers/clusters/${encodeURIComponent(cluster.id)}/test`, {});
       testResult = { ok: r.ok, latency_ms: r.latency_ms, message: r.message, snapshot: testedKey };
     } catch (e) {
       testResult = { ok: false, message: loadErrorText(e), snapshot: testedKey };

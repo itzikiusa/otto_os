@@ -537,14 +537,21 @@ export function mergeDepItems(local: IdeDepItem[], rawRemote: RawRemoteDepItem[]
       managed_in: hit.managed_in ?? loc.managed_in ?? null,
     };
   });
-  for (const r of remote) {
-    const exists = merged.some(
-      (m) =>
-        m.name === r.name &&
-        (m.line === r.line || (m.block_start_line ?? m.line) === (r.block_start_line ?? r.line)),
-    );
-    if (!exists) {
+  const seenLine = new Set<string>();
+  const seenBlock = new Set<string>();
+  for (let i = 0; i < merged.length; i++) {
+    const m = merged[i];
+    seenLine.add(`${m.name}\0${m.line}`);
+    seenBlock.add(`${m.name}\0${m.block_start_line ?? m.line}`);
+  }
+  for (let i = 0; i < remote.length; i++) {
+    const r = remote[i];
+    const lineKey = `${r.name}\0${r.line}`;
+    const blockKey = `${r.name}\0${r.block_start_line ?? r.line}`;
+    if (!seenLine.has(lineKey) && !seenBlock.has(blockKey)) {
       merged.push(r);
+      seenLine.add(lineKey);
+      seenBlock.add(blockKey);
     }
   }
   return merged;
@@ -591,35 +598,46 @@ export function normalizeIdeDepAction(action: string, eco?: ManifestEcosystem | 
   return action;
 }
 
+function replacePropertyTagInLines(lines: string[], propName: string, nextVersion: string): boolean {
+  const open = `<${propName}>`;
+  const close = `</${propName}>`;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const start = line.indexOf(open);
+    if (start < 0) continue;
+    const valStart = start + open.length;
+    const end = line.indexOf(close, valStart);
+    if (end <= valStart) continue;
+    if (line.indexOf('<', valStart) >= 0 && line.indexOf('<', valStart) < end) continue;
+    lines[i] = `${line.slice(0, valStart)}${nextVersion}${line.slice(end)}`;
+    return true;
+  }
+  return false;
+}
+
+function applyDepUpdateToLines(lines: string[], dep: IdeDepItem, nextVersion: string): boolean {
+  if (dep.property_name && replacePropertyTagInLines(lines, dep.property_name, nextVersion)) {
+    return true;
+  }
+  if (!dep.current_version || dep.current_version === 'managed') return false;
+  const s = Math.max(0, (dep.block_start_line ?? dep.line) - 1);
+  const e = Math.min(lines.length - 1, Math.max(s, (dep.end_line ?? dep.block_end_line ?? dep.line) - 1));
+  for (let i = s; i <= e; i++) {
+    if (lines[i].includes(dep.current_version)) {
+      lines[i] = lines[i].replace(dep.current_version, nextVersion);
+      return true;
+    }
+  }
+  return false;
+}
+
 export function applyFallbackManifestVersionUpdate(
   content: string,
   dep: IdeDepItem,
   nextVersion: string,
 ): string {
-  if (dep.property_name) {
-    const esc = dep.property_name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const propRe = new RegExp(`(<${esc}>)([^<]+)(</${esc}>)`);
-    if (propRe.test(content)) {
-      return content.replace(propRe, `$1${nextVersion}$3`);
-    }
-  }
   const lines = content.split('\n');
-  const s = Math.max(0, (dep.block_start_line ?? dep.line) - 1);
-  const e = Math.min(
-    lines.length - 1,
-    Math.max(s, (dep.end_line ?? dep.block_end_line ?? dep.line) - 1),
-  );
-  for (let i = s; i <= e; i++) {
-    if (
-      dep.current_version &&
-      dep.current_version !== 'managed' &&
-      lines[i].includes(dep.current_version)
-    ) {
-      lines[i] = lines[i].replace(dep.current_version, nextVersion);
-      return lines.join('\n');
-    }
-  }
-  return content;
+  return applyDepUpdateToLines(lines, dep, nextVersion) ? lines.join('\n') : content;
 }
 
 export function applyBatchFallbackManifestUpdates(
@@ -629,7 +647,7 @@ export function applyBatchFallbackManifestUpdates(
 ): { updated: string; count: number } {
   const directOnly = mode.includes('direct');
   const patchOnly = mode.includes('patch');
-  let cur = content;
+  const lines = content.split('\n');
   let count = 0;
   for (const d of [...deps].sort((a, b) => b.line - a.line)) {
     if (directOnly && d.indirect) {
@@ -640,13 +658,11 @@ export function applyBatchFallbackManifestUpdates(
     if (!target || !isVersionOutdated(d.current_version, target)) {
       continue;
     }
-    const next = applyFallbackManifestVersionUpdate(cur, d, target);
-    if (next !== cur) {
-      cur = next;
+    if (applyDepUpdateToLines(lines, d, target)) {
       count++;
     }
   }
-  return { updated: cur, count };
+  return { updated: count > 0 ? lines.join('\n') : content, count };
 }
 
 export async function executeIdeDepAction(opts: {

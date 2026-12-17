@@ -139,18 +139,29 @@ export function statusWord(status: number | null | undefined): string {
   }
 }
 
+const API_VAR_COLLATOR = new Intl.Collator();
+
 /** Collections as "Parent / Child" paths in tree order (for pickers). */
 export function collectionPaths(collections: ApiCollection[]): { id: string; path: string; depth: number }[] {
+  const byParent = new Map<string | null, ApiCollection[]>();
+  for (let i = 0; i < collections.length; i++) {
+    const c = collections[i];
+    const key = c.parent_id ?? null;
+    const list = byParent.get(key);
+    if (list) list.push(c);
+    else byParent.set(key, [c]);
+  }
   const out: { id: string; path: string; depth: number }[] = [];
   const walk = (parent: string | null, prefix: string, depth: number): void => {
-    collections
-      .filter((c) => (c.parent_id ?? null) === parent)
-      .sort((a, b) => a.position - b.position || a.name.localeCompare(b.name))
-      .forEach((c) => {
-        const path = prefix ? `${prefix} / ${c.name}` : c.name;
-        out.push({ id: c.id, path, depth });
-        walk(c.id, path, depth + 1);
-      });
+    const kids = byParent.get(parent);
+    if (!kids) return;
+    kids.sort((a, b) => a.position - b.position || API_VAR_COLLATOR.compare(a.name, b.name));
+    for (let i = 0; i < kids.length; i++) {
+      const c = kids[i];
+      const path = prefix ? `${prefix} / ${c.name}` : c.name;
+      out.push({ id: c.id, path, depth });
+      walk(c.id, path, depth + 1);
+    }
   };
   walk(null, '', 0);
   return out;

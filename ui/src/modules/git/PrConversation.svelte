@@ -3,6 +3,7 @@
   // summaries among them, with their verdict chip) and the new-comment
   // composer. The draft is the parent's (bound), so its leave-guard sees it.
   // Edit / delete / reactions come down from PrDetail via pr-comment-ctx.
+  import { onDestroy } from 'svelte';
   import type { PrComment } from '../../lib/api/types';
   import Icon from '../../lib/components/Icon.svelte';
   import { scrollBehavior } from '../../lib/motion';
@@ -38,9 +39,21 @@
     }
   }
 
+  let scrollTimer: ReturnType<typeof setTimeout> | null = null;
+  onDestroy(() => {
+    if (scrollTimer !== null) {
+      clearTimeout(scrollTimer);
+      scrollTimer = null;
+    }
+  });
+
   function scrollIntoViewOnFocus(e: FocusEvent): void {
     const el = e.currentTarget as HTMLElement;
-    setTimeout(() => el.scrollIntoView({ block: 'center', behavior: scrollBehavior() }), 250);
+    if (scrollTimer !== null) clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => {
+      scrollTimer = null;
+      if (el.isConnected) el.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
+    }, 250);
   }
 </script>
 

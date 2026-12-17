@@ -202,11 +202,19 @@ export function synthGate(chips: readonly StripChip[]): { enabled: boolean; reas
 /** The chips Stop all stops: everything still working or waiting. */
 export const stoppable = (chips: readonly StripChip[]): StripChip[] => chips.filter(busy);
 
+const PANE_COLLATOR = new Intl.Collator();
+
 /** "3 seats (2 stopped — they will restart)": what Ask every seat reaches. */
 export function askSeatsText(seats: readonly RuntimeSession[]): string {
-  const open = seats.filter((s) => s.status !== 'closed');
-  const asleep = open.filter((s) => s.status === 'dormant').length;
-  const n = `${open.length} ${open.length === 1 ? 'model' : 'models'}`;
+  let open = 0;
+  let asleep = 0;
+  for (let i = 0; i < seats.length; i++) {
+    const st = seats[i].status;
+    if (st === 'closed') continue;
+    open++;
+    if (st === 'dormant') asleep++;
+  }
+  const n = `${open} ${open === 1 ? 'model' : 'models'}`;
   return asleep ? `${n} (${asleep} stopped — ${asleep === 1 ? 'it' : 'they'} will restart)` : n;
 }
 
@@ -215,7 +223,7 @@ export function askSeatsText(seats: readonly RuntimeSession[]): string {
  *  most recently (each seat stays one chip away). */
 export function sideBySideIds(seats: readonly RuntimeSession[], synthesis: RuntimeSession | null, max = 4): string[] {
   if (!synthesis || seats.length < max) return [...seats, ...(synthesis ? [synthesis] : [])].slice(0, max).map((s) => s.id);
-  const recent = new Set([...seats].sort((a, b) => b.last_active_at.localeCompare(a.last_active_at)).slice(0, max - 1).map((s) => s.id));
+  const recent = new Set([...seats].sort((a, b) => PANE_COLLATOR.compare(b.last_active_at, a.last_active_at)).slice(0, max - 1).map((s) => s.id));
   return [...seats.filter((s) => recent.has(s.id)).map((s) => s.id), synthesis.id];
 }
 
@@ -227,14 +235,20 @@ export function projectPeers<T extends Pick<Session, 'id' | 'cwd' | 'workspace_i
   rows: readonly T[],
 ): T[] {
   const dir = (c: string | null | undefined): string => (c ?? '').replace(/\/+$/, '');
-  return rows.filter((s) => s.id !== from.id && !s.archived && s.workspace_id === from.workspace_id && dir(s.cwd) === dir(from.cwd));
+  const fromDir = dir(from.cwd);
+  return rows.filter((s) => s.id !== from.id && !s.archived && s.workspace_id === from.workspace_id && dir(s.cwd) === fromDir);
 }
 
 /** The toast after a fan-out: "Sent to 3 threads" · "1 could not receive it: X". */
 export function sendSummary(results: readonly { title: string; ok: boolean }[], noun = 'thread'): { tone: 'success' | 'warn' | 'error'; title: string; body?: string } {
   const plural = (n: number): string => `${n} ${n === 1 ? noun : `${noun}s`}`;
-  const sent = results.filter((r) => r.ok).length;
-  const bad = results.filter((r) => !r.ok).map((r) => `“${r.title}”`);
+  let sent = 0;
+  const bad: string[] = [];
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    if (r.ok) sent++;
+    else bad.push(`“${r.title}”`);
+  }
   if (!results.length) return { tone: 'warn', title: `No open ${noun}s to send to`, body: 'Start or reopen one first.' };
   if (!sent) return { tone: 'error', title: 'Couldn’t send the message', body: `None could receive it: ${bad.join(', ')}` };
   return bad.length
@@ -249,7 +263,7 @@ export function addCandidates(rows: readonly Session[], panes: readonly string[]
   const seen = new Set(panes);
   return rows
     .filter((s) => !s.archived && !seen.has(s.id) && (seen.add(s.id), true))
-    .sort((a, b) => rank(a) - rank(b) || b.last_active_at.localeCompare(a.last_active_at));
+    .sort((a, b) => rank(a) - rank(b) || PANE_COLLATOR.compare(b.last_active_at, a.last_active_at));
 }
 
 /** A council route's refusal as a sentence: no `conflict:` prefix, no

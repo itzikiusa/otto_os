@@ -120,14 +120,14 @@
   async function duplicate(e: MouseEvent | null, s: CanvasSceneSummary): Promise<void> {
     e?.stopPropagation();
     try {
-      const row = await api.get<CanvasScene>(`/canvas/scenes/${s.id}?files=ref`);
+      const row = await api.get<CanvasScene>(`/canvas/scenes/${encodeURIComponent(s.id)}?files=ref`);
       let doc: unknown;
       try {
         doc = JSON.parse(row.doc_json);
       } catch {
         doc = undefined;
       }
-      await api.post(`/workspaces/${row.workspace_id}/canvas/scenes`, {
+      await api.post(`/workspaces/${encodeURIComponent(row.workspace_id)}/canvas/scenes`, {
         title: `${row.title} (copy)`,
         doc,
         section: row.section,

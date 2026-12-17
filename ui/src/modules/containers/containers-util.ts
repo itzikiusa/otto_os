@@ -143,7 +143,7 @@ export function groupContainersByProject(containers: readonly ContainerSummary[]
   }
 
   const groups: ContainerGroup[] = [];
-  const projectNames = [...byProject.keys()].sort((a, b) => a.localeCompare(b));
+  const projectNames = [...byProject.keys()].sort(CONTAINER_COLLATOR.compare);
   for (const project of projectNames) {
     const items = [...(byProject.get(project) ?? [])].sort(compareContainers);
     const runningCount = items.filter((c) => c.state.toLowerCase() === 'running').length;
@@ -173,6 +173,10 @@ export function groupContainersByProject(containers: readonly ContainerSummary[]
   return groups;
 }
 
+const CONTAINER_COLLATOR = new Intl.Collator();
+const isNewerContainer = (a: ContainerSummary, b: ContainerSummary): boolean =>
+  a.created !== b.created ? a.created > b.created : CONTAINER_COLLATOR.compare(a.name, b.name) < 0;
+
 /** Pick what the Containers view should open on: remembered id if still present,
  *  else first running container (newest running first), else newest container. */
 export function pickInitialContainer(
@@ -180,15 +184,15 @@ export function pickInitialContainer(
   rememberedId?: string | null,
 ): string | null {
   if (containers.length === 0) return null;
-  if (rememberedId && containers.some((c) => c.id === rememberedId)) {
-    return rememberedId;
+  let bestRunning: ContainerSummary | null = null;
+  let bestAny: ContainerSummary = containers[0];
+  for (let i = 0; i < containers.length; i++) {
+    const c = containers[i];
+    if (rememberedId && c.id === rememberedId) return rememberedId;
+    if (c.state.toLowerCase() === 'running' && (!bestRunning || isNewerContainer(c, bestRunning))) bestRunning = c;
+    if (i > 0 && isNewerContainer(c, bestAny)) bestAny = c;
   }
-  const running = containers
-    .filter((c) => c.state.toLowerCase() === 'running')
-    .sort((a, b) => b.created - a.created || a.name.localeCompare(b.name));
-  if (running.length > 0) return running[0].id;
-  const newest = [...containers].sort((a, b) => b.created - a.created || a.name.localeCompare(b.name));
-  return newest[0].id;
+  return (bestRunning ?? bestAny).id;
 }
 
 /** Filter containers by search text and state bucket. */

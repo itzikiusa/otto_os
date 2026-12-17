@@ -731,7 +731,7 @@ function buildLoadedPooledLspExtensions(opts: AttachPooledLspOptions, mod: Marim
         pooled.closeTimer = null;
       }
       pooled.refCount += 1;
-      pooled.openViews.set(documentUri, [...(pooled.openViews.get(documentUri) ?? []), view]);
+      const openBucket = pooled.openViews.get(documentUri); if (openBucket) openBucket.push(view); else pooled.openViews.set(documentUri, [view]);
       if (pooled.client.ready) {
         markLiveLspDiagnostics(pooled.rootPath, absFile, false);
         if (opts.rootPath && opts.rootPath !== pooled.rootPath) markLiveLspDiagnostics(opts.rootPath, absFile, false);

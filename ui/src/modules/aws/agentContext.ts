@@ -45,6 +45,7 @@ export interface AwsLogEventPacketInput {
 export function buildAwsLogEventPacket(input: AwsLogEventPacketInput) {
   const scrubbed = scrubInlineSecrets(input.event.message);
   const capped = capText(scrubbed, input.maxChars ?? MAX_CONTEXT_CHARS, 'head');
+  const dt = new Date(input.event.timestamp);
   return {
     source: 'aws_cloudwatch_logs' as const,
     account: input.account,
@@ -52,7 +53,7 @@ export function buildAwsLogEventPacket(input: AwsLogEventPacketInput) {
     region: input.region,
     log_group: input.group,
     stream: input.event.stream,
-    timestamp_iso: new Date(input.event.timestamp).toISOString(),
+    timestamp_iso: Number.isNaN(dt.getTime()) ? String(input.event.timestamp ?? '') : dt.toISOString(),
     message: capped.text,
     truncated: capped.truncated,
     total_chars: capped.total_chars,
@@ -142,6 +143,7 @@ export function buildSqsMessagePacket(input: SqsMessagePacketInput) {
   const scrubbed = scrubInlineSecrets(input.message.body);
   const capped = capText(scrubbed, input.maxChars ?? MAX_CONTEXT_CHARS, 'head');
   const sentMs = Number(input.message.attributes.SentTimestamp);
+  const sentDt = Number.isFinite(sentMs) && sentMs > 0 ? new Date(sentMs) : null;
   return {
     source: 'aws_sqs' as const,
     account: input.account,
@@ -150,7 +152,7 @@ export function buildSqsMessagePacket(input: SqsMessagePacketInput) {
     queue: input.queueName,
     queue_url: input.queueUrl,
     message_id: input.message.message_id,
-    sent_iso: Number.isFinite(sentMs) && sentMs > 0 ? new Date(sentMs).toISOString() : null,
+    sent_iso: sentDt && !Number.isNaN(sentDt.getTime()) ? sentDt.toISOString() : null,
     receive_count: input.message.attributes.ApproximateReceiveCount ?? null,
     message_attributes: input.message.message_attributes ?? {},
     body: capped.text,
