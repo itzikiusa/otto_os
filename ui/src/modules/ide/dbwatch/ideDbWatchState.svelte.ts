@@ -104,7 +104,7 @@ class IdeDbWatchController {
   detectLoading = $state(false);
   detectError = $state<string | null>(null);
   /** The target's real objects ("Add table…"), for `objectsFor`. */
-  objects = $state<IdeDbWatchObject[]>([]);
+  objects = $state.raw<IdeDbWatchObject[]>([]);
   objectsFor = $state('');
   /** Picked in Target ▾ before any table: the "Choose tables" state. */
   pendingTarget = $state<IdeDbWatchTarget | null>(null);

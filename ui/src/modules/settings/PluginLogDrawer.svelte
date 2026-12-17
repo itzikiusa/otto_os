@@ -1,4 +1,6 @@
 <script lang="ts">
+  const PLOG_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtSnapTime = (ms: number | string): string => { const d = new Date(ms); return Number.isNaN(d.getTime()) ? '' : PLOG_TIME_FMT.format(d); };
   // Collapsible live log tail drawer for a managed runtime plugin helper (E-20).
   // Reads GET /api/v1/plugins/{slug}/logs?limit=200 (root only).
   import { onDestroy } from 'svelte';
@@ -101,7 +103,7 @@
         </div>
         <span class="grow"></span>
         {#if lastReadAt}
-          <span class="plog-snap">{liveTail ? 'Live' : `Snapshot ${new Date(lastReadAt).toLocaleTimeString()}`}</span>
+          <span class="plog-snap">{liveTail ? 'Live' : `Snapshot ${fmtSnapTime(lastReadAt)}`}</span>
         {/if}
         <label class="checkbox-row plog-live">
           <input type="checkbox" bind:checked={liveTail} />

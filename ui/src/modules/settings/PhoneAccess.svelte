@@ -1,4 +1,5 @@
 <script lang="ts">
+  const PHONE_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   // Settings → Phone access. Reach Otto from your own phone over Tailscale
   // (tailnet-only, WireGuard-encrypted — never Funnel), pair it with a QR +
   // a 6-digit comparison code approved here, and manage paired devices.
@@ -27,7 +28,7 @@
   let status = $state<PhoneAccessStatus | null>(null);
   let loading = $state(true);
   let loadError = $state('');
-  let devices = $state<PhoneDevice[]>([]);
+  let devices = $state.raw<PhoneDevice[]>([]);
   let devicesError = $state('');
   let devicesLoading = $state(true);
   let switching = $state(false);
@@ -228,7 +229,11 @@
     location.reload();
   }
 
-  const abs = (ts: string | null | undefined): string | undefined => (ts ? new Date(ts).toLocaleString() : undefined);
+  const abs = (ts: string | null | undefined): string | undefined => {
+    if (!ts) return undefined;
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? ts : PHONE_TIME_FMT.format(d);
+  };
 </script>
 
 <div class="settings-section">

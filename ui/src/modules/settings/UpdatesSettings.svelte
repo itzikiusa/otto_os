@@ -1,4 +1,5 @@
 <script lang="ts">
+  const UPD_TIME_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   // Settings ▸ Updates (desktop app, root): the running version, the last
   // check, automatic download, release candidates, and the skipped version. The shell's updater
   // owns all of it (lib/stores/updates.svelte.ts); a source build only says
@@ -13,7 +14,11 @@
   const s = $derived(updates.state);
   const source = $derived(s?.channel === 'source');
   const busy = $derived(updates.restarting || updates.checkingBeforeRestart || s?.phase === 'restarting');
-  const lastCheck = $derived(s?.last_check ? new Date(s.last_check * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : 'Not yet');
+  const lastCheck = $derived.by(() => {
+    if (!s?.last_check || !Number.isFinite(s.last_check)) return 'Not yet';
+    const d = new Date(s.last_check * 1000);
+    return Number.isNaN(d.getTime()) ? 'Not yet' : UPD_TIME_FMT.format(d);
+  });
 </script>
 
 <div class="settings-section">

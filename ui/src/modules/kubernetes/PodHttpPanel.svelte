@@ -1,4 +1,5 @@
 <script lang="ts">
+  const POD_HTTP_COLLATOR = new Intl.Collator();
   import SideSection from '../../lib/components/side/SideSection.svelte';
   import { listNav } from '../../lib/components/side/listNav';
   import { announce, announceShown } from '../../lib/announce.svelte';
@@ -261,7 +262,7 @@
         workload?.kind === targetWorkload.kind &&
         workload?.name === targetWorkload.name
       ) {
-        saved = [...saved.filter((s) => s.id !== a.id), a].sort((x, y) => x.name.localeCompare(y.name));
+        saved = [...saved.filter((s) => s.id !== a.id), a].sort((x, y) => POD_HTTP_COLLATOR.compare(x.name, y.name));
         loadedFrom = a.id;
       }
       toasts.success('Action saved', a.name);

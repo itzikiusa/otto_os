@@ -1,4 +1,5 @@
 <script lang="ts">
+  const SUBBAR_COLLATOR = new Intl.Collator();
   // Locked 30px crumbs row (CLS = 0): path › symbol crumbs, then only what applies to THIS
   // file — Go build tags when it has some, JSON tools for JSON, notices, the selection's
   // Agent / Edit / Wrap — and ONE ⋯ with the rest (ideEditorMoreMenu). Line/column,
@@ -239,7 +240,7 @@
     }
     const sorted = [...(entries ?? [])].sort((a, b) => {
       if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
-      return a.name.localeCompare(b.name);
+      return SUBBAR_COLLATOR.compare(a.name, b.name);
     });
     const items: MenuItem[] = sorted.slice(0, 80).map((entry) => ({
       label: entry.name,

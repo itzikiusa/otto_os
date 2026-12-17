@@ -125,26 +125,26 @@
 
   // ── Focus filters (client-side — every toggle re-projects, never refetches).
   // AND across axes, OR within an axis; an empty axis means "no constraint".
-  let selServices = $state<string[]>([]);
-  let selTypes = $state<string[]>([]);
-  let selTags = $state<string[]>([]);
-  let anchorPaths = $state<string[]>([]); // BFS seeds; survive the axes above
+  let selServices = $state.raw<string[]>([]);
+  let selTypes = $state.raw<string[]>([]);
+  let selTags = $state.raw<string[]>([]);
+  let anchorPaths = $state.raw<string[]>([]); // BFS seeds; survive the axes above
   let hops = $state(1);
   let rollup = $state<'none' | 'service' | 'type'>('none');
-  let expandedGroups = $state<string[]>([]); // rolled groups drilled open
+  let expandedGroups = $state.raw<string[]>([]); // rolled groups drilled open
   let colorBy = $state<'service' | 'type'>('service');
 
   // Facet lists for the rail (label + how many raw nodes carry it).
   type Facet = { label: string; count: number };
-  let serviceFacets = $state<Facet[]>([]);
-  let typeFacets = $state<Facet[]>([]);
-  let tagFacets = $state<Facet[]>([]);
+  let serviceFacets = $state.raw<Facet[]>([]);
+  let typeFacets = $state.raw<Facet[]>([]);
+  let tagFacets = $state.raw<Facet[]>([]);
   let svcQuery = $state('');
   let tagQuery = $state('');
 
   // Anchor typeahead.
   let anchorQuery = $state('');
-  let anchorHits = $state<VaultSwitchHit[]>([]);
+  let anchorHits = $state.raw<VaultSwitchHit[]>([]);
 
   const hasFocus = $derived(
     selServices.length > 0 ||

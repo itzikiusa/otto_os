@@ -17,7 +17,7 @@
   let { workflowId }: { workflowId: string } = $props();
 
   const allowed = $derived(canSeeScheduledBy((f, c) => auth.can(f, c)));
-  let tasks = $state<ScheduledTask[]>([]);
+  let tasks = $state.raw<ScheduledTask[]>([]);
   let failed = $state<string | null>(null);
   let seq = 0;
   onDestroy(() => { seq++; });

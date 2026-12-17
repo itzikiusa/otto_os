@@ -1,4 +1,5 @@
 <script lang="ts">
+  const CH_COLLATOR = new Intl.Collator();
   import { rowMenu } from '../../lib/rowMenu';
   import { announceShown } from '../../lib/announce.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -71,7 +72,7 @@
   function pickSlackChannel(e: MouseEvent | KeyboardEvent): void {
     const items = (slackDir?.channels ?? [])
       .slice()
-      .sort((a, b) => a.name.localeCompare(b.name))
+      .sort((a, b) => CH_COLLATOR.compare(a.name, b.name))
       .map((c) => ({
         label: `#${c.name}`,
         hint: c.is_private ? 'private' : undefined,

@@ -1,4 +1,5 @@
 <script lang="ts">
+  const SI_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   import { announce, announceShown, focusAppContent } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
   import { NO_WORKSPACE } from '../../lib/labels';
@@ -381,7 +382,7 @@
   function fmtDate(s: string | null): string {
     if (!s) return '';
     const d = new Date(s);
-    return Number.isNaN(d.getTime()) ? s : d.toLocaleString();
+    return Number.isNaN(d.getTime()) ? s : SI_TIME_FMT.format(d);
   }
 
   // a11y-6-01: announce at the state edge — a status element inserted

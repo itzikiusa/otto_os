@@ -23,7 +23,7 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { loadErrorText } from '../../lib/loadError';
 
-  let users: User[] = $state([]);
+  let users: User[] = $state.raw([]);
   let loading = $state(true);
   let loadError = $state('');
   let createOpen = $state(false);
@@ -74,7 +74,7 @@
   let matrixError = $state('');
 
   let matrixWs: string = $state('');
-  let members: MemberEntry[] = $state([]);
+  let members: MemberEntry[] = $state.raw([]);
   let matrixLoading = $state(false);
 
   // Both views use a full membership replacement for each workspace.
@@ -86,7 +86,7 @@
   let allMembersLoading = $state(false);
   let allMembersError = $state('');
   /** Workspace ids currently mid-save (disables that row's buttons). */
-  let savingWs: string[] = $state([]);
+  let savingWs: string[] = $state.raw([]);
   let roleSaving = $state(false);
   const savingRoles = $derived(roleSaving || savingWs.length > 0);
   // Both views replace a complete member list. A late read from an inactive

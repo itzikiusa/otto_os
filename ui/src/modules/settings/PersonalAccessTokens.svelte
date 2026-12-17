@@ -1,4 +1,5 @@
 <script lang="ts">
+  const PAT_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   import { onDestroy } from 'svelte';
   import { plural } from '../../lib/plural';
   import { announceShown } from '../../lib/announce.svelte';
@@ -194,7 +195,9 @@
     return l || `${t.token_prefix}…`;
   }
   function absDate(ts: string | null | undefined): string | undefined {
-    return ts ? new Date(ts).toLocaleString() : undefined;
+    if (!ts) return undefined;
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? ts : PAT_TIME_FMT.format(d);
   }
 </script>
 

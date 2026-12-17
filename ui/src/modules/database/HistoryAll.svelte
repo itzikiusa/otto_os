@@ -100,7 +100,7 @@
     try {
       let statement = h.statement;
       if (h.statement_len != null) {
-        statement = (await api.get<DbHistoryEntry>(`/connections/${h.connection_id}/db/history/${encodeURIComponent(h.id)}`)).statement;
+        statement = (await api.get<DbHistoryEntry>(`/connections/${encodeURIComponent(h.connection_id)}/db/history/${encodeURIComponent(h.id)}`)).statement;
       }
       if (database.selectedConnId !== h.connection_id) await database.openConnection(h.connection_id);
       if (database.selectedConnId === h.connection_id) database.newTab(statement);

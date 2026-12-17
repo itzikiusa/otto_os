@@ -609,6 +609,7 @@ export function writtenRepos(snap: { run: { context_digest: unknown }; tasks: re
   return runRepos(snap.run).filter((r) => done.has(r));
 }
 
+const FLOW_COLLATOR = new Intl.Collator();
 export const WHOLE_CHANGE = 'Whole change';
 
 /** Checks by the group of their linked tasks: one group when every linked
@@ -627,7 +628,7 @@ export function checksByTaskGroup(checks: readonly ThreadFlowCheck[], tasks: rea
     if (bucket) bucket.push(c); else out.set(name, [c]);
   }
   return [...out]
-    .sort(([a], [b]) => Number(a === WHOLE_CHANGE) - Number(b === WHOLE_CHANGE) || a.localeCompare(b))
+    .sort(([a], [b]) => Number(a === WHOLE_CHANGE) - Number(b === WHOLE_CHANGE) || FLOW_COLLATOR.compare(a, b))
     .map(([name, list]) => {
       let passed = 0, failing = 0;
       for (const c of list) { if (c.status === 'passed') passed++; else if (c.status === 'failed' || c.status === 'needs_decision') failing++; }
@@ -766,9 +767,10 @@ export function timesLabel(value: number | null | undefined, metric: { baseline:
 /** A Moonshot run's target metric (its first metric check) and the bets
  *  measured against it; empty when the run made no bets. */
 export function betLedger(snap: FlowRunSnapshot) {
-  const metric = [...(snap.checks ?? [])].filter((c) => c.metric).sort((a, b) => a.seq - b.seq)[0]?.metric ?? null;
+  let first: ThreadFlowCheck | null = null;
+  for (const c of snap.checks ?? []) { if (c.metric && (!first || c.seq < first.seq)) first = c; }
   const bets = snap.tasks.flatMap((t) => (t.bet ? [{ task: t, bet: t.bet }] : []));
-  return { metric, bets };
+  return { metric: first?.metric ?? null, bets };
 }
 
 export type Trend = 'improved' | 'unchanged' | 'regressed';

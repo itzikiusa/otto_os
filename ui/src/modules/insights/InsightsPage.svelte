@@ -220,10 +220,11 @@
 
   const TREND_LEN = 12;
 
+  const INSIGHTS_COLLATOR = new Intl.Collator();
   function sameKind(r: InsightReport): InsightReport[] {
     return s.reports
       .filter((x) => x.kind === r.kind)
-      .sort((a, b) => b.period_end.localeCompare(a.period_end) || b.period_start.localeCompare(a.period_start));
+      .sort((a, b) => INSIGHTS_COLLATOR.compare(b.period_end, a.period_end) || INSIGHTS_COLLATOR.compare(b.period_start, a.period_start));
   }
   const previousByKey = $derived.by(() => {
     const m = new Map<string, InsightReport | null>();
@@ -234,7 +235,7 @@
       else byKind.set(r.kind, [r]);
     }
     for (const list of byKind.values()) {
-      list.sort((a, b) => b.period_end.localeCompare(a.period_end) || b.period_start.localeCompare(a.period_start));
+      list.sort((a, b) => INSIGHTS_COLLATOR.compare(b.period_end, a.period_end) || INSIGHTS_COLLATOR.compare(b.period_start, a.period_start));
       list.forEach((r, i) => m.set(keyOf(r), list[i + 1] ?? null));
     }
     return m;

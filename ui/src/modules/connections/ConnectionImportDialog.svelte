@@ -320,7 +320,7 @@
         [...connectionList.sections, ...createdSections],
         targetSectionId || null,
         async (name, parent_id) => {
-          const sec = await api.post<ConnectionSection>(`/workspaces/${wsId}/connection-sections`, { name, parent_id });
+          const sec = await api.post<ConnectionSection>(`/workspaces/${encodeURIComponent(wsId)}/connection-sections`, { name, parent_id });
           createdSections.push(sec);
           return sec;
         },

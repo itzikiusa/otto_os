@@ -87,52 +87,70 @@
   });
   const paged = $derived(paginateItems(visible, page, RESOURCE_PAGE_SIZE));
 
+  let destroyed = false;
+  let confirming = false;
+  $effect(() => () => { destroyed = true; });
+
   async function removeNetwork(net: NetworkSummary): Promise<void> {
+    if (busyId || pruning || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
     const startContext = contextKey;
-    const ok = await confirmer.ask(
-      `Remove network “${net.name}” on ${contextLabel}? Containers relying on this network won’t be able to reconnect to it until recreated.`,
-      {
-        title: 'Remove network',
-        confirmLabel: 'Remove network',
-        danger: true,
-      },
-    );
-    if (!ok || contextKey !== startContext) return;
+    confirming = true;
+    let ok = false;
+    try {
+      ok = await confirmer.ask(
+        `Remove network “${net.name}” on ${contextLabel}? Containers relying on this network won’t be able to reconnect to it until recreated.`,
+        {
+          title: 'Remove network',
+          confirmLabel: 'Remove network',
+          danger: true,
+        },
+      );
+    } finally {
+      confirming = false;
+    }
+    if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyId || pruning) return;
     busyId = net.id;
     try {
       await containersApi.removeNetwork(net.id);
-      if (contextKey !== startContext) return;
+      if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
       toasts.success('Network removed', net.name);
       onrefresh();
     } catch (e) {
-      if (contextKey === startContext) toastError('Couldn’t remove network', e);
+      if (contextKey === startContext && !(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t remove network', e);
     } finally {
       busyId = null;
     }
   }
 
   async function pruneNetworks(): Promise<void> {
+    if (busyId || pruning || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
     const startContext = contextKey;
-    const ok = await confirmer.ask(
-      `Remove all custom Docker networks not used by at least one container on ${contextLabel}? Built-in networks (bridge, host, none) are kept.`,
-      {
-        title: 'Prune unused networks',
-        confirmLabel: 'Prune networks',
-        danger: true,
-      },
-    );
-    if (!ok || contextKey !== startContext) return;
+    confirming = true;
+    let ok = false;
+    try {
+      ok = await confirmer.ask(
+        `Remove all custom Docker networks not used by at least one container on ${contextLabel}? Built-in networks (bridge, host, none) are kept.`,
+        {
+          title: 'Prune unused networks',
+          confirmLabel: 'Prune networks',
+          danger: true,
+        },
+      );
+    } finally {
+      confirming = false;
+    }
+    if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyId || pruning) return;
     pruning = true;
     try {
       const res = await containersApi.pruneNetworks();
-      if (contextKey !== startContext) return;
+      if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
       const count = res.deleted.length;
       toasts.success(
         count > 0 ? `Pruned ${plural(count, 'network')}` : 'No unused networks to prune',
       );
       onrefresh();
     } catch (e) {
-      if (contextKey === startContext) toastError('Couldn’t prune networks', e);
+      if (contextKey === startContext && !(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t prune networks', e);
     } finally {
       pruning = false;
     }

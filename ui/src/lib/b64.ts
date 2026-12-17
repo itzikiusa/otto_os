@@ -28,7 +28,17 @@ export function base64ToBytes(b64: string): Uint8Array {
 
 /** The pre-`fromBase64` path (exported for tests). */
 export function decodeBase64Fallback(b64: string): Uint8Array {
-  const bin = atob(b64);
+  const cleaned = b64.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (!cleaned) return new Uint8Array(0);
+  const pad = cleaned.length % 4;
+  if (pad === 1) return new Uint8Array(0);
+  const padded = pad ? cleaned + '='.repeat(4 - pad) : cleaned;
+  let bin: string;
+  try {
+    bin = atob(padded);
+  } catch {
+    return new Uint8Array(0);
+  }
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return bytes;

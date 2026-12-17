@@ -251,24 +251,53 @@
       seed(saved);
     }
   }
+  let destroyed = false;
+  let prompting = false;
+  let securing = false;
+  const removingIds = new Set<string>();
+  $effect(() => () => { destroyed = true; });
+
   async function rename(env: ApiEnvironment): Promise<void> {
-    const name = await confirmer.promptText('Name', { title: 'Rename environment', confirmLabel: 'Rename', initial: env.name });
-    if (!name || name === env.name) return;
-    // Carry secret_keys through — omitting them would un-mark every secret.
-    await apiClient.saveEnvironment({ name, variables: env.variables, secret_keys: env.secret_keys }, env.id);
+    if ((typeof prompting === 'boolean' && prompting) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetWs = apiClient.wsId?.();
+    prompting = true;
+    try {
+      const name = await confirmer.promptText('Name', { title: 'Rename environment', confirmLabel: 'Rename', initial: env.name });
+      if (!name || name === env.name || (typeof destroyed === 'boolean' && destroyed) || apiClient.wsId?.() !== targetWs) return;
+      // Carry secret_keys through — omitting them would un-mark every secret.
+      await apiClient.saveEnvironment({ name, variables: env.variables, secret_keys: env.secret_keys }, env.id);
+    } finally {
+      prompting = false;
+    }
   }
   async function remove(env: ApiEnvironment): Promise<void> {
-    const secrets = env.secret_keys.length ? ` Its ${env.secret_keys.length} secret value${env.secret_keys.length === 1 ? ' is' : 's are'} removed from the Keychain.` : '';
-    if (!(await confirmer.ask(`Delete the environment “${env.name}”?${secrets} Requests that use its {{variables}} will send them unresolved.`, { title: 'Delete environment' }))) return;
-    const deleted = await apiClient.deleteEnvironment(env.id);
-    if (deleted && selectedId === env.id) selectedId = null;
+    if ((typeof removingIds !== 'undefined' && removingIds.has(env.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetWs = apiClient.wsId?.();
+    if (typeof removingIds !== 'undefined') removingIds.add(env.id);
+    try {
+      const secrets = env.secret_keys.length ? ` Its ${env.secret_keys.length} secret value${env.secret_keys.length === 1 ? ' is' : 's are'} removed from the Keychain.` : '';
+      if (!(await confirmer.ask(`Delete the environment “${env.name}”?${secrets} Requests that use its {{variables}} will send them unresolved.`, { title: 'Delete environment' }))) return;
+      if ((typeof destroyed === 'boolean' && destroyed) || apiClient.wsId?.() !== targetWs) return;
+      const deleted = await apiClient.deleteEnvironment(env.id);
+      if (deleted && !(typeof destroyed === 'boolean' && destroyed) && selectedId === env.id) selectedId = null;
+    } finally {
+      if (typeof removingIds !== 'undefined') removingIds.delete(env.id);
+    }
   }
   async function secureAll(): Promise<void> {
-    if (!(await confirmer.ask(
-      'Move every plaintext credential in your API client into the macOS Keychain: auth tokens and passwords in saved requests, and environment variables whose names look secret (token, secret, password, api key…). They are masked from then on.',
-      { title: 'Secure plaintext secrets', confirmLabel: 'Secure secrets', danger: false },
-    ))) return;
-    await apiClient.secureAll();
+    if ((typeof securing === 'boolean' && securing) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetWs = apiClient.wsId?.();
+    securing = true;
+    try {
+      if (!(await confirmer.ask(
+        'Move every plaintext credential in your API client into the macOS Keychain: auth tokens and passwords in saved requests, and environment variables whose names look secret (token, secret, password, api key…). They are masked from then on.',
+        { title: 'Secure plaintext secrets', confirmLabel: 'Secure secrets', danger: false },
+      ))) return;
+      if ((typeof destroyed === 'boolean' && destroyed) || apiClient.wsId?.() !== targetWs) return;
+      await apiClient.secureAll();
+    } finally {
+      securing = false;
+    }
   }
   function menu(e: MouseEvent, env: ApiEnvironment): void {
     ctxMenu.show(e, [

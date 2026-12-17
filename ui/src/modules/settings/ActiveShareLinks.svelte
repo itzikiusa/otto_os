@@ -1,4 +1,6 @@
 <script lang="ts">
+  const SHARE_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtShareTime = (ts: string): string => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : SHARE_TIME_FMT.format(d); };
   // Settings → Sharing → Active links: every live share link the caller has
   // minted, across ALL sessions (`GET /auth/shares`), with Revoke per row and
   // a caller-wide Revoke all (`POST /auth/shares/revoke-all`). The per-session
@@ -148,7 +150,7 @@
               data-label="Expires"
               title={s.dormant
                 ? 'Window lapsed — the link holder can still request a new code until it is revoked'
-                : new Date(s.expires_at).toLocaleString()}
+                : fmtShareTime(s.expires_at)}
             >{s.dormant ? 'Dormant (revivable)' : rel(s.expires_at)}</td>
             <td class="act">
               <button

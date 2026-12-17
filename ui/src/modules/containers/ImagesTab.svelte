@@ -117,52 +117,70 @@
   const visibleBytes = $derived(visible.reduce((sum, i) => sum + i.size_bytes, 0));
   const pullLayerCount = $derived(pullJob ? Object.keys(pullJob.layers).length : 0);
 
+  let destroyed = false;
+  let confirming = false;
+  $effect(() => () => { destroyed = true; });
+
   async function removeImage(img: ImageSummary): Promise<void> {
+    if (busyId || pruning || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
     const startContext = contextKey;
     const { repo, tag } = imageDisplayName(img);
     const label = repo === '<untagged>' ? img.short_id : `${repo}:${tag}`;
     const usage = imageUsageState(img);
-    const ok = await confirmer.ask(
-      usage === 'in_use'
-        ? `“${label}” on ${contextLabel} is referenced by a container. Force removing it may leave stopped containers unable to restart.`
-        : usage === 'unknown'
-          ? `Container usage for “${label}” (${formatBytes(img.size_bytes)}) on ${contextLabel} could not be verified. Remove it anyway?`
-          : `Remove image “${label}” (${formatBytes(img.size_bytes)}) from ${contextLabel}?`,
-      {
-        title: 'Remove image',
-        confirmLabel: usage === 'in_use' ? 'Force remove image' : 'Remove image',
-        danger: true,
-      },
-    );
-    if (!ok || contextKey !== startContext) return;
+    confirming = true;
+    let ok = false;
+    try {
+      ok = await confirmer.ask(
+        usage === 'in_use'
+          ? `“${label}” on ${contextLabel} is referenced by a container. Force removing it may leave stopped containers unable to restart.`
+          : usage === 'unknown'
+            ? `Container usage for “${label}” (${formatBytes(img.size_bytes)}) on ${contextLabel} could not be verified. Remove it anyway?`
+            : `Remove image “${label}” (${formatBytes(img.size_bytes)}) from ${contextLabel}?`,
+        {
+          title: 'Remove image',
+          confirmLabel: usage === 'in_use' ? 'Force remove image' : 'Remove image',
+          danger: true,
+        },
+      );
+    } finally {
+      confirming = false;
+    }
+    if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyId || pruning) return;
     busyId = img.id;
     try {
       await containersApi.removeImage(img.id, { force: img.in_use });
-      if (contextKey !== startContext) return;
+      if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
       toasts.success('Image removed', label);
       onrefresh();
     } catch (e) {
-      if (contextKey === startContext) toastError('Couldn’t remove image', e);
+      if (contextKey === startContext && !(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t remove image', e);
     } finally {
       busyId = null;
     }
   }
 
   async function pruneImages(): Promise<void> {
+    if (busyId || pruning || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
     const startContext = contextKey;
-    const ok = await confirmer.ask(
-      `Remove all dangling (untagged) images not used by any container on ${contextLabel}? This frees local disk space.`,
-      {
-        title: 'Prune dangling images',
-        confirmLabel: 'Prune images',
-        danger: true,
-      },
-    );
-    if (!ok || contextKey !== startContext) return;
+    confirming = true;
+    let ok = false;
+    try {
+      ok = await confirmer.ask(
+        `Remove all dangling (untagged) images not used by any container on ${contextLabel}? This frees local disk space.`,
+        {
+          title: 'Prune dangling images',
+          confirmLabel: 'Prune images',
+          danger: true,
+        },
+      );
+    } finally {
+      confirming = false;
+    }
+    if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyId || pruning) return;
     pruning = true;
     try {
       const res = await containersApi.pruneImages({ danglingOnly: true });
-      if (contextKey !== startContext) return;
+      if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
       const count = res.deleted.length;
       toasts.success(
         count > 0 ? `Pruned ${plural(count, 'image')}` : 'No dangling images to prune',
@@ -170,7 +188,7 @@
       );
       onrefresh();
     } catch (e) {
-      if (contextKey === startContext) toastError('Couldn’t prune images', e);
+      if (contextKey === startContext && !(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t prune images', e);
     } finally {
       pruning = false;
     }

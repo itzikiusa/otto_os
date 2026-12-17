@@ -17,7 +17,7 @@
     const scope = workspaceId; void reload;
     let alive = true;
     profiles = []; loading = true; error = ''; managing = false;
-    void api.get<NetworkProfile[]>(`/workspaces/${scope}/network-profiles`).then((rows) => { if (alive) profiles = rows; })
+    void api.get<NetworkProfile[]>(`/workspaces/${encodeURIComponent(scope)}/network-profiles`).then((rows) => { if (alive) profiles = rows; })
       .catch((e) => { if (alive) error = loadErrorText(e); }).finally(() => { if (alive) loading = false; });
     return () => { alive = false; };
   });

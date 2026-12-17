@@ -91,7 +91,7 @@
   // Infra/library repo: no HTTP API of its own, flows are partial — the
   // template pivots its scope to packages + exported interfaces + consumers.
   let tplInfra = $state(false);
-  let tplSkills = $state<string[]>([]);
+  let tplSkills = $state.raw<string[]>([]);
   let promptEl = $state<HTMLTextAreaElement | null>(null);
   const tpl = $derived(DOCS_TEMPLATES.find((t) => t.id === tplId) ?? null);
 

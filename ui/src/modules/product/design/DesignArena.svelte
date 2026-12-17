@@ -1,4 +1,6 @@
 <script lang="ts">
+  const ARENA_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtArenaTime = (v: string | number): string => { const d = new Date(v); return Number.isNaN(d.getTime()) ? String(v) : ARENA_TIME_FMT.format(d); };
   import { formatBytes } from '../../../lib/metric-format';
   import { rowMenu as rowMenuKeys } from '../../../lib/rowMenu';
   import { plural } from '../../../lib/plural';
@@ -1000,7 +1002,7 @@
       <div class="stage-status" data-save-state={saveState}>
         <span>{countLabel}</span>
         <span class="dot">·</span>
-        <span class="save" class:warn={saveState === 'conflict' || saveState === 'error' || !!localInvalid} title={savedAt ? `Saved ${new Date(savedAt).toLocaleString()}` : undefined}>{saveLabel}</span>
+        <span class="save" class:warn={saveState === 'conflict' || saveState === 'error' || !!localInvalid} title={savedAt ? `Saved ${fmtArenaTime(savedAt)}` : undefined}>{saveLabel}</span>
         {#if saveState === 'conflict'}
           <button class="link" onclick={() => att && resolveConflict(att, source)}>Resolve…</button>
         {/if}

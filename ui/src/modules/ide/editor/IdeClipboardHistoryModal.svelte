@@ -14,7 +14,7 @@
 
   let { filePath, readOnly, onpaste, onclose }: Props = $props();
   let query = $state('');
-  let entries = $state<IdeClipboardEntry[]>(readIdeClipboardHistory());
+  let entries = $state.raw<IdeClipboardEntry[]>(readIdeClipboardHistory());
   let selectedIdx = $state(0);
 
   const filtered = $derived.by(() => {

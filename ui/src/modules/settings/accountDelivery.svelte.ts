@@ -5,6 +5,8 @@ import { auth } from '../../lib/stores/auth.svelte';
 import { sessionProviderSlug } from '../../lib/providerRegistry';
 import { midTurnDelivery, readThreadPrefs } from '../../lib/threadDelivery';
 
+const DELIVERY_COLLATOR = new Intl.Collator();
+
 /** Settings can open before the Threads page mounts. Subscribe while this
  * page is open and let sequenced capability updates outrank the list read. */
 export function accountDelivery(provider: () => string, account: () => string, baseline: () => boolean) {
@@ -44,7 +46,7 @@ export function accountDelivery(provider: () => string, account: () => string, b
     });
     void api.get<RuntimeSession[]>('/runtime-sessions', request.signal).then(list => {
       if (!request.signal.aborted) sessions = list.filter(s => s.created_by === owner).map(merge)
-        .sort((a, b) => b.last_active_at.localeCompare(a.last_active_at));
+        .sort((a, b) => DELIVERY_COLLATOR.compare(b.last_active_at, a.last_active_at));
     }).catch(() => {});
     return () => { request.abort(); off(); sessions = []; };
   });

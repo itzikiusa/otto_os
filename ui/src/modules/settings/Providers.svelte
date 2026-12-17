@@ -1,4 +1,6 @@
 <script lang="ts">
+  const PROV_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtProvTime = (ts: string): string => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : PROV_TIME_FMT.format(d); };
   import { onDestroy } from 'svelte';
   import { serialLatest } from '../../lib/latest'; import { announceShown } from '../../lib/announce.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -488,7 +490,7 @@
       >
         Runs each CLI’s update command on a schedule. Default 03:00 UTC, when new versions are usually
         published; a missed window (Mac asleep or off) runs at the next opportunity.
-        {#if lastRun}<span title={new Date(lastRun).toLocaleString()}>Last run {rel(lastRun)}.</span>{/if}
+        {#if lastRun}<span title={fmtProvTime(lastRun)}>Last run {rel(lastRun)}.</span>{/if}
       </SettingToggle>
       {#if autoUpdate.enabled}
         <div class="prow wrap">
@@ -624,7 +626,7 @@
           <span class="grow"></span>
           <span
             class="dim sm meta"
-            title={cat.fetched_at ? `Fetched ${new Date(cat.fetched_at).toLocaleString()}${cat.last_error ? ` · ${cat.last_error}` : ''}` : cat.last_error}
+            title={cat.fetched_at ? `Fetched ${fmtProvTime(cat.fetched_at)}${cat.last_error ? ` · ${cat.last_error}` : ''}` : cat.last_error}
           >
             {cat.fetched_at ? `Fetched ${rel(cat.fetched_at)}` : 'Never fetched'}{#if refreshErrors[prov] || cat.last_error}&nbsp;· {refreshErrors[prov] || cat.last_error}{/if}
           </span>

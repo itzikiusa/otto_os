@@ -98,8 +98,13 @@
     return hit;
   }
 
-  const jupyterKernels = $derived(kernels.filter((k) => k.kind === 'jupyter'));
-  const builtinKernels = $derived(kernels.filter((k) => k.kind === 'builtin'));
+  const kernelGroups = $derived.by(() => {
+    const jupyter: typeof kernels = [], builtin: typeof kernels = [];
+    for (const k of kernels) (k.kind === 'jupyter' ? jupyter : k.kind === 'builtin' ? builtin : null)?.push(k);
+    return { jupyter, builtin };
+  });
+  const jupyterKernels = $derived(kernelGroups.jupyter);
+  const builtinKernels = $derived(kernelGroups.builtin);
 
   const selected = $derived(kernels.find((k) => k.id === selectedKernelId));
   const isJupyter = $derived(selected?.kind === 'jupyter');

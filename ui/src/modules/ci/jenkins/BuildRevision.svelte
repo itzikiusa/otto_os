@@ -48,7 +48,7 @@
     looking = false;
     error = prError = '';
     commit = prs = diff = null;
-    if (!sha || !allowed) { loading = false; return; }
+    if (!sha || !allowed || !scope) { loading = false; return; }
     let failure = 'Couldn’t verify the selected build. Check your Jenkins access.';
     try {
       const live = await jenkinsExtApi.verifyBuild(ref.controller, ref.job, ref.number, signal);
@@ -58,18 +58,18 @@
         return;
       }
       failure = 'Couldn’t load the repositories in this workspace. Check your Git access.';
-      const repos = await api.get<Repo[]>(`/workspaces/${scope}/repos`, signal, { noDedupe: true });
+      const repos = await api.get<Repo[]>(`/workspaces/${encodeURIComponent(scope)}/repos`, signal, { noDedupe: true });
       if (signal.aborted || !allowed) return;
       list = repos.filter(r => r.workspace_id === scope && !isBroadNonProjectRootClient(r.path));
       if (!choice && list.length === 1) selected = list[0].id;
       const target = list.find(r => r.id === selected);
       if (!target) { selected = ''; return; }
       failure = 'This revision is unavailable here. Check access, choose another repository or fetch the missing commit in Git.';
-      const data = await api.get<CommitDetail>(`/repos/${encodeURIComponent(target.id)}/commits/${sha}`, signal, { noDedupe: true });
+      const data = await api.get<CommitDetail>(`/repos/${encodeURIComponent(target.id)}/commits/${encodeURIComponent(sha)}`, signal, { noDedupe: true });
       if (signal.aborted || !allowed) return;
       if (fullRevision(data.sha) !== sha) { error = 'Git returned a different revision. The change is hidden.'; return; }
       failure = 'Couldn’t load the change for this revision. Check your Git access.';
-      const change = await api.get<DiffResp>(`/repos/${encodeURIComponent(target.id)}/diff?target=commit%3A${sha}`, signal, { noDedupe: true });
+      const change = await api.get<DiffResp>(`/repos/${encodeURIComponent(target.id)}/diff?target=${encodeURIComponent(`commit:${sha}`)}`, signal, { noDedupe: true });
       if (signal.aborted || !allowed) return;
       diff = change;
       commit = data;

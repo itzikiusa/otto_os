@@ -140,7 +140,10 @@
     // run, and compare its original input rather than an improved iteration.
     void skillsEvalApi.get(id).then(run => {
       if (stale) return;
-      const first = [...run.iterations].sort((a, b) => a.iter - b.iter)[0];
+      let first = run.iterations[0];
+      for (let i = 1; i < run.iterations.length; i++) {
+        if (run.iterations[i].iter < first.iter) first = run.iterations[i];
+      }
       if (first?.skill_before) evaluatedHash = sha256Hex(first.skill_before);
     }).catch(() => {}).finally(() => { if (!stale) checkingVersion = false; });
     return () => { stale = true; };

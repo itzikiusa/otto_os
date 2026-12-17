@@ -30,7 +30,7 @@
   const draft = $derived(draftFrom(stored.actions));
   let name = $state('');
   let values = $state<Record<string, string>>({});
-  let excluded = $state<string[]>([]);
+  let excluded = $state.raw<string[]>([]);
   let conditions = $state<Record<string, string>>({});
   let tried = $state(false);
   let busy = $state(false);

@@ -125,13 +125,19 @@ export function pickAutoTarget(
   detected: readonly IdeDetectedDbAccess[],
   ephemeral: readonly IdeEphemeralDbTarget[],
 ): IdeEphemeralDbTarget | null {
-  const own = ephemeral.filter((t) => t.source !== 'container');
-  if (own.length === 0) return null;
+  let firstOwn: IdeEphemeralDbTarget | null = null;
+  const byEngine = new Map<string, IdeEphemeralDbTarget>();
+  for (const t of ephemeral) {
+    if (t.source === 'container') continue;
+    firstOwn ??= t;
+    if (!byEngine.has(t.engine)) byEngine.set(t.engine, t);
+  }
+  if (!firstOwn) return null;
   for (const d of detected) {
-    const hit = own.find((t) => t.engine === d.engine);
+    const hit = byEngine.get(d.engine);
     if (hit) return hit;
   }
-  return own[0];
+  return firstOwn;
 }
 
 /** Ranked objects of one engine that exist on the target (`verified` false =

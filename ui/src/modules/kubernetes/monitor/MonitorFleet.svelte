@@ -61,7 +61,7 @@
   // ── Persisted selection ───────────────────────────────────────────────────
   const saved = loadFleetPrefs();
   let window = $state<FleetPrefs['window']>(saved.window);
-  let clusters = $state<string[]>(saved.clusters);
+  let clusters = $state.raw<string[]>(saved.clusters);
   let ns = $state(saved.ns);
   let workload = $state(saved.workload);
   let pod = $state(saved.pod);

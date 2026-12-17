@@ -41,7 +41,7 @@
   let first = $state.raw<OptimizeDraft | null>(null);
   /** The answer for the current selection: draft graph, estimate, checks. */
   let draft = $state.raw<OptimizeDraft | null>(null);
-  let selected = $state<string[]>([]);
+  let selected = $state.raw<string[]>([]);
   let error = $state<string | null>(null);
   let stale = $state<string | null>(null);
   let rejected = $state(false);

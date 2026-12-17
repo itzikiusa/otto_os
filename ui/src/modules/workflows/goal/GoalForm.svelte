@@ -48,10 +48,10 @@
   let tried = $state(false);
   const defaultProvider = defaultAgentProvider();
 
-  let repos = $state<Repo[]>([]);
+  let repos = $state.raw<Repo[]>([]);
   let reposError = $state<string | null>(null);
   let reposTry = $state(0);
-  let branches = $state<BranchInfo[]>([]);
+  let branches = $state.raw<BranchInfo[]>([]);
   let branchesError = $state<string | null>(null);
   let branchesLoading = $state(false);
   let branchesTry = $state(0);

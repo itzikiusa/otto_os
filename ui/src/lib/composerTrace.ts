@@ -33,7 +33,11 @@ export function composerTraceOn(): boolean {
 
 /** Flip the switch and reload, so the listeners start (or are gone) from a clean page. */
 export function toggleComposerTrace(): void {
-  if (composerTraceOn()) localStorage.removeItem(COMPOSER_TRACE_FLAG);
-  else localStorage.setItem(COMPOSER_TRACE_FLAG, '1');
+  try {
+    if (composerTraceOn()) globalThis.localStorage?.removeItem(COMPOSER_TRACE_FLAG);
+    else globalThis.localStorage?.setItem(COMPOSER_TRACE_FLAG, '1');
+  } catch {
+    /* restricted storage — still reload cleanly */
+  }
   location.reload();
 }

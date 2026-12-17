@@ -74,7 +74,7 @@
     // the active group, even while its table is loading.
     void tick().then(() => { if (section?.isConnected) jump(); });
   }
-  let attrRows = $state<AttributionRow[]>([]);
+  let attrRows = $state.raw<AttributionRow[]>([]);
   let attrDim = $state<AttributionDim>('origin');
 
   let section: HTMLElement;

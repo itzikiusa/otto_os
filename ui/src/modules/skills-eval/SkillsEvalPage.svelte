@@ -1,4 +1,6 @@
 <script lang="ts">
+  const SE_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtSeTime = (ts: string): string => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : SE_TIME_FMT.format(d); };
   import { toastError } from '../../lib/toastError';
   // Skills Evaluator module: a left list of past runs + "New evaluation", and a
   // right pane showing either the start form or a selected run's live report.
@@ -586,7 +588,7 @@
                 <span class="side-row-meta se-item-meta">
                   <span class="se-meta-main">{[r.impl_cli || 'Score only', r.best_score != null ? `best ${r.best_score.toFixed(0)}` : ''].filter(Boolean).join(' · ')}</span>
                   <span class="grow"></span>
-                  <span title={new Date(r.created_at).toLocaleString()}>{rel(r.created_at)}</span>
+                  <span title={fmtSeTime(r.created_at)}>{rel(r.created_at)}</span>
                 </span>
               </span>
             </button>

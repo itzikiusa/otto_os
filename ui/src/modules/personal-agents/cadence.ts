@@ -87,12 +87,20 @@ export function daysOf(s: Record<string, unknown>): { days: number[]; at: string
   return { days: [...days].sort((x, y) => x - y), at: `${m[2].padStart(2, '0')}:${m[1].padStart(2, '0')}` };
 }
 
+let cadenceCollator: Intl.Collator | null | undefined;
+function compareCadenceKey(a: string, b: string): number {
+  if (cadenceCollator === undefined) {
+    cadenceCollator = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function' ? new Intl.Collator() : null;
+  }
+  return cadenceCollator ? cadenceCollator.compare(a, b) : a.localeCompare(b);
+}
+
 /** Compare saved and newly composed schedules independent of JSON key
  *  order and the day picker’s choice of weekly, daily or simple cron. */
 export function routineTimingKey(s: Record<string, unknown>): string {
   const days = daysOf(s);
   if (days) return JSON.stringify(days);
-  return JSON.stringify(Object.entries(s).sort(([a], [b]) => a.localeCompare(b)));
+  return JSON.stringify(Object.entries(s).sort(([a], [b]) => compareCadenceKey(a, b)));
 }
 
 export function validRoutineTime(at: string): boolean {
@@ -259,5 +267,5 @@ export function timezones(current: string): { top: string[]; rest: string[]; reg
     if (!bucket) { bucket = []; by.set(region, bucket); }
     bucket.push(z);
   }
-  return { top, rest, regions: [...by.entries()].sort(([a], [b]) => a.localeCompare(b)) };
+  return { top, rest, regions: [...by.entries()].sort(([a], [b]) => compareCadenceKey(a, b)) };
 }

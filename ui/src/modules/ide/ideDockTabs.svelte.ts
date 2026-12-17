@@ -49,7 +49,7 @@ function readShown(): string[] {
 }
 
 class IdeDockTabMemory {
-  shown = $state<string[]>(readShown());
+  shown = $state.raw<string[]>(readShown());
   used = $state.raw<string[]>([]);
 
   markUsed(id: string): void {

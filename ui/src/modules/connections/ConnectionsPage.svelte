@@ -469,10 +469,10 @@
     testing = { ...testing, [c.id]: true };
     try {
       if (isDb(c)) {
-        const r = await api.post<DbTestResult>(`/connections/${c.id}/db/test`, {});
+        const r = await api.post<DbTestResult>(`/connections/${encodeURIComponent(c.id)}/db/test`, {});
         if (current()) connectionList.recordCheck(c.id, { ok: r.ok, message: r.message, latencyMs: r.latency_ms ?? null, serverVersion: r.server_version ?? null });
       } else {
-        const r = await api.post<TestConnectionResp>(`/connections/${c.id}/test`, {});
+        const r = await api.post<TestConnectionResp>(`/connections/${encodeURIComponent(c.id)}/test`, {});
         if (current()) connectionList.recordCheck(c.id, { ok: r.ok, message: r.message, latencyMs: r.latency_ms });
       }
     } catch (e) {
@@ -495,7 +495,7 @@
   async function moveTo(c: Connection, sectionId: string | null): Promise<void> {
     if ((c.section_id ?? null) === sectionId) return;
     try {
-      const saved = await api.patch<Connection>(`/connections/${c.id}`, {
+      const saved = await api.patch<Connection>(`/connections/${encodeURIComponent(c.id)}`, {
         name: c.name, kind: c.kind, params: c.params, first_command: c.first_command, section_id: sectionId,
         // Keep the guardrails — omitting them would reset to dev / writable.
         environment: c.environment, read_only: c.read_only,
@@ -591,7 +591,7 @@
   async function moveSection(sec: ConnectionSection, parentId: string | null): Promise<void> {
     if ((sec.parent_id ?? null) === parentId) return;
     try {
-      const updated = await api.post<ConnectionSection>(`/connection-sections/${sec.id}/move`, { parent_id: parentId });
+      const updated = await api.post<ConnectionSection>(`/connection-sections/${encodeURIComponent(sec.id)}/move`, { parent_id: parentId });
       connectionList.sections = connectionList.sections.map(s => s.id === sec.id ? updated : s);
     } catch (e) {
       toastError('Couldn’t move', e);

@@ -1,4 +1,7 @@
 <script lang="ts">
+  const CHAT_COLLATOR = new Intl.Collator();
+  const CHAT_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtChatTime = (ts: string): string => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : CHAT_TIME_FMT.format(d); };
   import { rel } from '../../lib/stores/now.svelte';
   // ChatTab — the story Chat (the former Chat and Refine tabs, merged), a list
   // / detail of its own (a nested ListDetail inside the story): the list pane
@@ -90,7 +93,7 @@
       if ((typeof destroyed === 'boolean' && destroyed) || (typeof loadSeq === 'number' && seq !== loadSeq) || !current()) return;
       if (t.status === 'fulfilled') threads = t.value;
       else loadError = loadErrorText(t.reason);
-      if (e.status === 'fulfilled') earlier = [...e.value].sort((a, b) => b.created_at.localeCompare(a.created_at));
+      if (e.status === 'fulfilled') earlier = [...e.value].sort((a, b) => CHAT_COLLATOR.compare(b.created_at, a.created_at));
       else earlierError = loadErrorText(e.reason);
       // Open on an item: newest active refinement thread, else newest earlier chat.
       if (!open) {
@@ -168,7 +171,7 @@
     >
       <span class="side-row-text">
         <span class="side-row-title chat-title" dir="auto">{title}</span>
-        <span class="side-row-meta"><span title={new Date(updated).toLocaleString()}>{status ? `${status} · ` : ''}{rel(updated)}</span></span>
+        <span class="side-row-meta"><span title={fmtChatTime(updated)}>{status ? `${status} · ` : ''}{rel(updated)}</span></span>
       </span>
     </button>
     {#if t && t.status === 'active'}

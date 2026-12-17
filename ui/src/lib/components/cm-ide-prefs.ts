@@ -386,7 +386,14 @@ export function writeIdePreferences(patch: Partial<IdePreferences>): IdePreferen
   try {
     if (typeof localStorage !== 'undefined') {
       const existingRaw = localStorage.getItem(IDE_PREFS_STORAGE_KEY);
-      const parsedExisting = existingRaw ? (JSON.parse(existingRaw) as unknown) : null;
+      let parsedExisting: unknown = null;
+      if (existingRaw) {
+        try {
+          parsedExisting = JSON.parse(existingRaw) as unknown;
+        } catch {
+          parsedExisting = null;
+        }
+      }
       const existing = isPlainObject(parsedExisting) ? parsedExisting : {};
       const persisted: Record<string, unknown> = { ...existing, ...merged };
       for (const staleKey of STALE_ALIAS_KEYS) {

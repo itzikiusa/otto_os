@@ -930,7 +930,7 @@
         {#if viewingVersion}
           <div class="version-banner">
             Viewing v{viewingVersion.version_no} ({kindLabel(viewingVersion.kind)})
-            — {new Date(viewingVersion.created_at).toLocaleString()}
+            — {fmtOvFull(viewingVersion.created_at)}
             {#if viewingVersion.change_notes}
               <span class="change-notes">· {viewingVersion.change_notes}</span>
             {/if}

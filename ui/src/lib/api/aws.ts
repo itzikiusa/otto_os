@@ -367,12 +367,18 @@ export async function awsDownloadBlob(
   const reader = resp.body.getReader();
   const chunks: BlobPart[] = [];
   let received = 0;
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    received += value.byteLength;
-    onProgress?.(received, total);
+  let finished = false;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) { finished = true; break; }
+      chunks.push(value);
+      received += value.byteLength;
+      onProgress?.(received, total);
+    }
+  } finally {
+    if (!finished) void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
   return { blob: new Blob(chunks, { type: contentType }), filename, contentType };
 }

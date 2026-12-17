@@ -79,7 +79,7 @@
   let selectedId = $state<string | null>(null);
   let selectedEdgeId = $state<string | null>(null);
   let issues = $state.raw<WorkflowValidationIssue[]>([]);
-  let blockers = $state<{ text: string; nodeId: string | null }[]>([]);
+  let blockers = $state.raw<{ text: string; nodeId: string | null }[]>([]);
   let showProblems = $state(false);
   let panel = $state<'instructions' | 'triggers' | 'versions' | null>(null);
   let starting = $state(false);

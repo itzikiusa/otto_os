@@ -28,7 +28,7 @@
     ideLspRecordFor, ideLspTrustedAt, ideProblemCounts, type IdeLspRecord,
   } from './ideStatusModel';
 
-  let lspRecords = $state<IdeLspRecord[]>(recentLspLinks().reduce(applyIdeLspLink, [] as IdeLspRecord[]));
+  let lspRecords = $state.raw<IdeLspRecord[]>(recentLspLinks().reduce(applyIdeLspLink, [] as IdeLspRecord[]));
   let editorPrefs = $state(readIdePreferences());
   $effect(() => {
     const onLink = (e: Event): void => {

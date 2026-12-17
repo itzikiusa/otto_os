@@ -40,6 +40,8 @@ export function councilOf(s: RuntimeSession | null | undefined): CouncilMeta | n
 
 /** The council `id` belongs to: its seats (seat order) and its latest
  *  synthesis. Closed seats stay (their answers still count). */
+const COUNCIL_COLLATOR = new Intl.Collator();
+
 export function councilMembers(
   all: readonly RuntimeSession[],
   id: string,
@@ -48,14 +50,19 @@ export function councilMembers(
   const meta = councilOf(me);
   if (!me || !meta) return null;
   const root = me.parent_id ?? me.id;
-  const members = all.filter((s) => (s.id === root || s.parent_id === root) && councilOf(s)?.id === meta.id);
-  const seats = members
-    .filter((s) => councilOf(s)?.role === 'seat')
-    .sort((a, b) => (councilOf(a)?.seat ?? 0) - (councilOf(b)?.seat ?? 0));
-  const synth = members
-    .filter((s) => councilOf(s)?.role === 'synthesis')
-    .sort((a, b) => b.created_at.localeCompare(a.created_at));
-  return { meta, seats, synthesis: synth[0] ?? null };
+  const seats: RuntimeSession[] = [];
+  let synthesis: RuntimeSession | null = null;
+  for (const s of all) {
+    if (s.id !== root && s.parent_id !== root) continue;
+    const cm = councilOf(s);
+    if (cm?.id !== meta.id) continue;
+    if (cm.role === 'seat') seats.push(s);
+    else if (cm.role === 'synthesis' && (!synthesis || COUNCIL_COLLATOR.compare(s.created_at, synthesis.created_at) > 0)) {
+      synthesis = s;
+    }
+  }
+  seats.sort((a, b) => (councilOf(a)?.seat ?? 0) - (councilOf(b)?.seat ?? 0));
+  return { meta, seats, synthesis };
 }
 
 /** The threads linked under `parentId` that are its children. A council's

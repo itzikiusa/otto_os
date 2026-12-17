@@ -1,4 +1,5 @@
 <script lang="ts">
+  const IA_DATE_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric' });
   import { onDestroy } from 'svelte';
   import { nowMinute } from '../../lib/stores/now.svelte';
   import { originChanged } from './credentialOrigin';
@@ -21,7 +22,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
 
-  let accounts: IssueAccount[] = $state([]);
+  let accounts: IssueAccount[] = $state.raw([]);
   let loading = $state(true);
   let loadError = $state('');
   let addOpen = $state(false);
@@ -90,7 +91,7 @@
     if (days === 0) return 'expires today';
     if (days === 1) return 'expires in 1 day';
     if (days <= 30) return `expires in ${days} days`;
-    return `expires ${new Date(iso).toLocaleDateString()}`;
+    return `expires ${Number.isNaN(expiry.getTime()) ? iso : IA_DATE_FMT.format(expiry)}`;
   }
 
   /** Returns 'expired', 'soon' (within 14 days), or '' for no warning. */

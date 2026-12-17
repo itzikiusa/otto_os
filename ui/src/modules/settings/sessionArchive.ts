@@ -6,6 +6,7 @@
 /** Upper bound the form accepts (~100 years); the daemon treats anything
  *  too large for a date as "never", but a typo shouldn't get that far. */
 export const MAX_ARCHIVE_DAYS = 36_500;
+export const MAX_ARCHIVE_DAYS_LABEL = MAX_ARCHIVE_DAYS.toLocaleString('en-US');
 
 /** The stored value as the form shows it (0 = never). */
 export function archiveDaysFrom(settings: Record<string, unknown>): number {
@@ -16,7 +17,7 @@ export function archiveDaysFrom(settings: Record<string, unknown>): number {
 /** Why the typed value can't be saved, or '' when it can. */
 export function archiveDaysError(v: unknown): string {
   if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > MAX_ARCHIVE_DAYS) {
-    return `Enter a whole number of days from 0 (never) to ${MAX_ARCHIVE_DAYS.toLocaleString('en-US')}.`;
+    return `Enter a whole number of days from 0 (never) to ${MAX_ARCHIVE_DAYS_LABEL}.`;
   }
   return '';
 }

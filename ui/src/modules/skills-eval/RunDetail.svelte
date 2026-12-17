@@ -1,4 +1,6 @@
 <script lang="ts">
+  const RD_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtPollTime = (ms: number): string => { if (!Number.isFinite(ms)) return ''; const d = new Date(ms); return Number.isNaN(d.getTime()) ? '' : RD_TIME_FMT.format(d); };
   import { announce } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -480,7 +482,7 @@
       {#if run.error}<p class="rd-error"><Icon name="warning" size={12} /> {run.error}</p>{/if}
       {#if pollStaleError}
         <LoadState
-          what={lastPollOkAt ? `live updates (last updated ${new Date(lastPollOkAt).toLocaleTimeString()})` : 'live updates'}
+          what={lastPollOkAt ? `live updates (last updated ${fmtPollTime(lastPollOkAt)})` : 'live updates'}
           variant="compact"
           error={pollStaleError}
           empty

@@ -453,8 +453,8 @@
     if (auth.isRoot && secret !== '') body.secret = secret;
     try {
       const saved = existing
-        ? await api.patch<Connection>(`/connections/${existing.id}`, body)
-        : await api.post<Connection>(`/workspaces/${ws.currentId}/connections`, body);
+        ? await api.patch<Connection>(`/connections/${encodeURIComponent(existing.id)}`, body)
+        : await api.post<Connection>(`/workspaces/${encodeURIComponent(ws.currentId ?? '')}/connections`, body);
       toasts.success(existing ? 'Connection updated' : 'Connection created', saved.name);
       onsaved(saved);
     } catch (e) {

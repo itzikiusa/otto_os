@@ -1,4 +1,5 @@
 <script lang="ts">
+  const DAEMON_COLLATOR = new Intl.Collator();
   import { announce, announceShown } from '../../lib/announce.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { sectionLabel } from './sections';
@@ -52,7 +53,7 @@
   let sandboxEnabled = $state(false);
   let sandboxNetwork = $state<'full' | 'loopback' | 'none'>('full');
   // Providers that run unconfined while the sandbox is on (`exempt_providers`).
-  let sandboxExempt = $state<string[]>([]);
+  let sandboxExempt = $state.raw<string[]>([]);
   // Last-saved values: the ONE Save (in the header) sends only the groups
   // that differ from these, and is disabled while nothing does.
   let savedListener = $state<NetworkListener>({ enabled: false, port: 7701 });
@@ -136,7 +137,7 @@
   );
   function setExempt(provider: string, unconfined: boolean): void {
     sandboxExempt = unconfined
-      ? [...new Set([...sandboxExempt, provider])].sort((a, b) => a.localeCompare(b))
+      ? [...new Set([...sandboxExempt, provider])].sort((a, b) => DAEMON_COLLATOR.compare(a, b))
       : sandboxExempt.filter((p) => p !== provider);
   }
 

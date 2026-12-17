@@ -89,35 +89,59 @@
     if (saved) editing = null;
   }
 
+  let destroyed = false;
+  let prompting = false;
+  const removingIds = new Set<string>();
+  $effect(() => () => { destroyed = true; });
+
   async function create(): Promise<void> {
-    if (!canEdit) return;
-    const name = await confirmer.promptText('Environment name', {
-      title: 'New environment',
-      confirmLabel: 'Create',
-    });
-    if (!name) return;
-    await apiClient.saveEnvironment({ name }, undefined);
+    if (!canEdit || (typeof prompting === 'boolean' && prompting) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetWs = apiClient.wsId?.();
+    prompting = true;
+    try {
+      const name = await confirmer.promptText('Environment name', {
+        title: 'New environment',
+        confirmLabel: 'Create',
+      });
+      if (!name || (typeof destroyed === 'boolean' && destroyed) || apiClient.wsId?.() !== targetWs) return;
+      await apiClient.saveEnvironment({ name }, undefined);
+    } finally {
+      prompting = false;
+    }
   }
 
   async function rename(env: ApiEnvironment): Promise<void> {
-    if (!canEdit) return;
-    const name = await confirmer.promptText('Rename environment', {
-      title: 'Rename environment',
-      confirmLabel: 'Rename',
-      initial: env.name,
-    });
-    if (!name || name === env.name) return;
-    // Carry secret_keys through — omitting them would un-mark every secret.
-    await apiClient.saveEnvironment(
-      { name, variables: env.variables, secret_keys: env.secret_keys }, env.id,
-    );
+    if (!canEdit || (typeof prompting === 'boolean' && prompting) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetWs = apiClient.wsId?.();
+    prompting = true;
+    try {
+      const name = await confirmer.promptText('Rename environment', {
+        title: 'Rename environment',
+        confirmLabel: 'Rename',
+        initial: env.name,
+      });
+      if (!name || name === env.name || (typeof destroyed === 'boolean' && destroyed) || apiClient.wsId?.() !== targetWs) return;
+      // Carry secret_keys through — omitting them would un-mark every secret.
+      await apiClient.saveEnvironment(
+        { name, variables: env.variables, secret_keys: env.secret_keys }, env.id,
+      );
+    } finally {
+      prompting = false;
+    }
   }
 
   async function remove(env: ApiEnvironment): Promise<void> {
-    if (!canEdit) return;
-    if (!(await confirmer.ask(`Delete environment “${env.name}”?`, { title: 'Delete environment' }))) return;
-    if (editing === env.id) editing = null;
-    await apiClient.deleteEnvironment(env.id);
+    if (!canEdit || (typeof removingIds !== 'undefined' && removingIds.has(env.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetWs = apiClient.wsId?.();
+    if (typeof removingIds !== 'undefined') removingIds.add(env.id);
+    try {
+      if (!(await confirmer.ask(`Delete environment “${env.name}”?`, { title: 'Delete environment' }))) return;
+      if ((typeof destroyed === 'boolean' && destroyed) || apiClient.wsId?.() !== targetWs) return;
+      if (editing === env.id) editing = null;
+      await apiClient.deleteEnvironment(env.id);
+    } finally {
+      if (typeof removingIds !== 'undefined') removingIds.delete(env.id);
+    }
   }
 
   function activate(env: ApiEnvironment): void {

@@ -6,7 +6,7 @@ import { appendReadAttachments, attachmentBytes, readAttachments, type ComposerF
 
 export class StageAttachments {
   pending = $state(0);
-  picked = $state<ComposerFile[]>([]);
+  picked = $state.raw<ComposerFile[]>([]);
   constructor(
     /** The new thread's agent's capabilities (`MetaResp.runtime_capabilities`). */
     private readonly caps: () => TakesCaps | null | undefined,

@@ -199,9 +199,11 @@ export function elapsedMs(p: RuntimeProjection | null | undefined, nowMs: number
   return ms >= 0 ? ms : null;
 }
 
+const CHILD_THREAD_COLLATOR = new Intl.Collator();
+
 /** Threads opened FROM `parentId` (by a person or its agent), oldest first. */
 export function childrenOf(rows: readonly RuntimeSession[], parentId: string): RuntimeSession[] {
-  return rows.filter((r) => childOf(r)?.id === parentId).sort((a, b) => a.created_at.localeCompare(b.created_at));
+  return rows.filter((r) => childOf(r)?.id === parentId).sort((a, b) => CHILD_THREAD_COLLATOR.compare(a.created_at, b.created_at));
 }
 
 type SubagentItem = Extract<TurnItem, { type: 'subagent' }>;

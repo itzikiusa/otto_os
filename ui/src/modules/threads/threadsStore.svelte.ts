@@ -34,7 +34,7 @@ class ThreadsStore {
   private legacyPins: string[] = [];
   private legacyHistory: string[] = [];
   inbox: PersistedThreadsPrefs['inbox'];
-  paneIds = $state<string[]>([]);
+  paneIds = $state.raw<string[]>([]);
   focusedSessionId = $state<string | null>(null);
   layoutMode = $state<ThreadsLayoutMode>('single');
   newDraftMode = $state(false);
@@ -76,9 +76,9 @@ class ThreadsStore {
   collapseNav = $state(true);
   openFilesByWorkspace = $state<Record<string, WorkspaceFileTabs>>({});
   /** Sidebar project filter — several at once (T3 0.1.6); empty = all projects. */
-  projectFilters = $state<string[]>([]);
+  projectFilters = $state.raw<string[]>([]);
   /** Project folders added from the sidebar's "Add project" before they have a thread. */
-  extraProjects = $state<string[]>([]);
+  extraProjects = $state.raw<string[]>([]);
   scriptsByProject = $state<Record<string, ProjectScript[]>>({});
   private savedProjectGrouping = $state(false);
   get groupByProject(): boolean { return threadsChrome.projectGroupingOverride ?? this.savedProjectGrouping; }
@@ -89,7 +89,7 @@ class ThreadsStore {
   foldedFamilies = $state<Record<string, boolean>>({});
   splitRatio = $state(50);
   /** Projects pinned to the top of the sidebar (T3 0.1.6 "pin favorite projects"). */
-  pinnedProjects = $state<string[]>([]);
+  pinnedProjects = $state.raw<string[]>([]);
   /** Folder of the last thread started here — the next draft opens on it. */
   lastProject = $state<string | null>(null);
   /** Folder the new-thread stage targets (feeds the project card + inspector). */

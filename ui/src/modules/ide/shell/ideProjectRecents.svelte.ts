@@ -86,7 +86,7 @@ export function withRecent(list: readonly IdeRecentTarget[], t: IdeRecentTarget,
 }
 
 class IdeProjectRecents {
-  list = $state<IdeRecentTarget[]>(parseRecents(lsGet(IDE_RECENTS_KEY)));
+  list = $state.raw<IdeRecentTarget[]>(parseRecents(lsGet(IDE_RECENTS_KEY)));
 
   /** Record an opened target (the target switch calls this). SSH needs its connection id. */
   record(target: Pick<IdeTargetSpec, 'kind' | 'root' | 'connection_id' | 'connection_name' | 'workspace_id'>): void {

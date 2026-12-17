@@ -1,4 +1,5 @@
 <script lang="ts">
+  const PR_COLLATOR = new Intl.Collator();
   // The stage's "Pull requests" view (T3's footer git icon): the project's PRs
   // from Otto's PR list API with search ("label:bug" too), Sort, Filters,
   // All / Mine and refresh. A row opens the PR in Git; ↗ opens it on the forge.
@@ -22,7 +23,7 @@
   let { repo }: Props = $props();
 
   type Sort = 'updated' | 'oldest' | 'number';
-  let items = $state<PrSummary[]>([]);
+  let items = $state.raw<PrSummary[]>([]);
   let loadedRepoId = $state<string | null>(null);
   let loadedState = $state<PrState | 'all'>('open');
   let loadSeq = 0;
@@ -144,7 +145,7 @@
       return `#${p.number} ${p.title} ${p.author} ${p.source_branch} ${p.target_branch}`.toLowerCase().includes(text);
     });
     list = [...list].sort((a, b) =>
-      sort === 'number' ? b.number - a.number : sort === 'oldest' ? a.updated_at.localeCompare(b.updated_at) : b.updated_at.localeCompare(a.updated_at),
+      sort === 'number' ? b.number - a.number : sort === 'oldest' ? PR_COLLATOR.compare(a.updated_at, b.updated_at) : PR_COLLATOR.compare(b.updated_at, a.updated_at),
     );
     return list;
   });

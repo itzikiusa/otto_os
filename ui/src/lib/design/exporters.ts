@@ -92,15 +92,27 @@ export async function mermaidToPng(source: string, filename: string): Promise<vo
   svgTextToPng(await mermaidToSvg(source), filename);
 }
 
+function parseExcalidrawScene(source: string): { elements: unknown[]; appState: Record<string, unknown>; files: unknown } {
+  const parsed: unknown = JSON.parse(source);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid Excalidraw scene JSON');
+  }
+  const rec = parsed as { elements?: unknown; appState?: unknown; files?: unknown };
+  const appState = rec.appState && typeof rec.appState === 'object' && !Array.isArray(rec.appState)
+    ? (rec.appState as Record<string, unknown>)
+    : {};
+  return { elements: Array.isArray(rec.elements) ? rec.elements : [], appState, files: rec.files ?? null };
+}
+
 /** Excalidraw scene source → PNG blob via the library's exporter (lazy import). */
 export async function excalidrawToPng(source: string, dark: boolean): Promise<Blob> {
   const Ex = (await import('@excalidraw/excalidraw')) as unknown as ExcalidrawModuleLike;
-  const raw = JSON.parse(source) as { elements?: unknown[]; appState?: Record<string, unknown>; files?: unknown };
+  const raw = parseExcalidrawScene(source);
   if (!Ex.exportToBlob) throw new Error('Excalidraw PNG exporter unavailable');
   return Ex.exportToBlob({
-    elements: raw.elements ?? [],
-    appState: { ...(raw.appState ?? {}), exportWithDarkMode: dark, exportBackground: true },
-    files: raw.files ?? null,
+    elements: raw.elements,
+    appState: { ...raw.appState, exportWithDarkMode: dark, exportBackground: true },
+    files: raw.files,
     mimeType: 'image/png',
     exportPadding: 24,
   });
@@ -109,12 +121,12 @@ export async function excalidrawToPng(source: string, dark: boolean): Promise<Bl
 /** Excalidraw scene source → SVG string via the library's exporter (lazy import). */
 export async function excalidrawToSvg(source: string, dark: boolean): Promise<string> {
   const Ex = (await import('@excalidraw/excalidraw')) as unknown as ExcalidrawModuleLike;
-  const raw = JSON.parse(source) as { elements?: unknown[]; appState?: Record<string, unknown>; files?: unknown };
+  const raw = parseExcalidrawScene(source);
   if (!Ex.exportToSvg) throw new Error('Excalidraw SVG exporter unavailable');
   const svg = await Ex.exportToSvg({
-    elements: raw.elements ?? [],
-    appState: { ...(raw.appState ?? {}), exportWithDarkMode: dark, exportBackground: true },
-    files: raw.files ?? null,
+    elements: raw.elements,
+    appState: { ...raw.appState, exportWithDarkMode: dark, exportBackground: true },
+    files: raw.files,
     exportPadding: 24,
   });
   return new XMLSerializer().serializeToString(svg);

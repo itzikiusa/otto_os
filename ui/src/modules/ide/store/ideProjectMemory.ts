@@ -102,8 +102,12 @@ export function stashVolatile(key: string, name: string, value: unknown): void {
   cur.at = stamp();
   volatile.set(key, cur);
   if (volatile.size > MAX_PROJECTS) {
-    const oldest = [...volatile.entries()].sort((a, b) => a[1].at - b[1].at)[0];
-    if (oldest) volatile.delete(oldest[0]);
+    let oldestKey: string | undefined;
+    let oldestAt = Infinity;
+    for (const [k, v] of volatile) {
+      if (v.at < oldestAt) { oldestAt = v.at; oldestKey = k; }
+    }
+    if (oldestKey !== undefined) volatile.delete(oldestKey);
   }
 }
 

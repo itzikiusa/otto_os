@@ -105,48 +105,66 @@
   const totalSize = $derived(volumeSizeLabel(volumes));
   const visibleSize = $derived(visible.length === volumes.length ? totalSize : volumeSizeLabel(visible));
 
+  let destroyed = false;
+  let confirming = false;
+  $effect(() => () => { destroyed = true; });
+
   async function removeVolume(vol: VolumeSummary): Promise<void> {
+    if (busyName || pruning || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
     const startContext = contextKey;
     const unknownUsage = volumeUsageState(vol) === 'unknown';
-    const ok = await confirmer.ask(
-      unknownUsage
-        ? `Delete volume “${vol.name}” on ${contextLabel}? Container references for this volume couldn’t be verified, and all stored data will be permanently lost.`
-        : `Delete volume “${vol.name}” on ${contextLabel}? All data stored in this volume will be permanently lost.`,
-      {
-        title: 'Delete volume',
-        confirmLabel: 'Delete volume',
-        danger: true,
-      },
-    );
-    if (!ok || contextKey !== startContext) return;
+    confirming = true;
+    let ok = false;
+    try {
+      ok = await confirmer.ask(
+        unknownUsage
+          ? `Delete volume “${vol.name}” on ${contextLabel}? Container references for this volume couldn’t be verified, and all stored data will be permanently lost.`
+          : `Delete volume “${vol.name}” on ${contextLabel}? All data stored in this volume will be permanently lost.`,
+        {
+          title: 'Delete volume',
+          confirmLabel: 'Delete volume',
+          danger: true,
+        },
+      );
+    } finally {
+      confirming = false;
+    }
+    if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyName || pruning) return;
     busyName = vol.name;
     try {
       await containersApi.removeVolume(vol.name);
-      if (contextKey !== startContext) return;
+      if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
       toasts.success('Volume deleted', vol.name);
       onrefresh();
     } catch (e) {
-      if (contextKey === startContext) toastError('Couldn’t delete volume', e);
+      if (contextKey === startContext && !(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t delete volume', e);
     } finally {
       busyName = null;
     }
   }
 
   async function pruneVolumes(): Promise<void> {
+    if (busyName || pruning || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
     const startContext = contextKey;
-    const ok = await confirmer.ask(
-      `Remove all local volumes not currently referenced by any container on ${contextLabel}? Stored data in unused volumes cannot be recovered.`,
-      {
-        title: 'Prune unused volumes',
-        confirmLabel: 'Prune volumes',
-        danger: true,
-      },
-    );
-    if (!ok || contextKey !== startContext) return;
+    confirming = true;
+    let ok = false;
+    try {
+      ok = await confirmer.ask(
+        `Remove all local volumes not currently referenced by any container on ${contextLabel}? Stored data in unused volumes cannot be recovered.`,
+        {
+          title: 'Prune unused volumes',
+          confirmLabel: 'Prune volumes',
+          danger: true,
+        },
+      );
+    } finally {
+      confirming = false;
+    }
+    if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyName || pruning) return;
     pruning = true;
     try {
       const res = await containersApi.pruneVolumes();
-      if (contextKey !== startContext) return;
+      if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
       const count = res.deleted.length;
       toasts.success(
         count > 0 ? `Pruned ${plural(count, 'volume')}` : 'No unused volumes to prune',
@@ -154,7 +172,7 @@
       );
       onrefresh();
     } catch (e) {
-      if (contextKey === startContext) toastError('Couldn’t prune volumes', e);
+      if (contextKey === startContext && !(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t prune volumes', e);
     } finally {
       pruning = false;
     }

@@ -1,6 +1,6 @@
 <script lang="ts">
   // Analysis tab — multi-provider per-lens config, summarizer select, live polling.
-  import { rel } from '../../lib/stores/now.svelte';
+  const ANALYSIS_COLLATOR = new Intl.Collator(); import { rel } from '../../lib/stores/now.svelte';
   import type { Poller } from '../../lib/poll';
   import { liveQuery } from '../../lib/live';
   import { untrack } from 'svelte';
@@ -291,7 +291,7 @@
       historyLoaded = true;
       // Open on the latest run, not on an empty "select a past run" pane.
       if (!activeId && !running && product.selectedId === sid && product.analyses.length > 0) {
-        const latest = [...product.analyses].sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''))[0];
+        const latest = product.analyses.reduce((best, cur) => (ANALYSIS_COLLATOR.compare(cur.created_at ?? '', best.created_at ?? '') > 0 ? cur : best));
         void selectHistory(latest);
       }
     } catch (e) {

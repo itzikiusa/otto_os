@@ -304,19 +304,29 @@
       );
     }
 
+    const seenLabels = new Set<string>(out.map((r) => r.label));
     // Server actions first: the language server's own fixes lead the list (runFetchCodeActions ranks them).
     for (const sa of serverActions) {
       if (sa.lsp?.group === 'fix' && sa.is_preferred) {
-        out.unshift(lspRow(sa, sa.lsp)); // a preferred fix whose edit is fetched on demand (the Jenkinsfile digest pin) leads
+        const row = lspRow(sa, sa.lsp);
+        out.unshift(row); // a preferred fix whose edit is fetched on demand (the Jenkinsfile digest pin) leads
+        seenLabels.add(row.label);
         continue;
       }
       if (sa.lsp) {
-        (sa.lsp.group === 'fix' ? out : sa.lsp.group === 'source' ? serverSources : serverRefactors).push(lspRow(sa, sa.lsp));
+        const row = lspRow(sa, sa.lsp);
+        if (sa.lsp.group === 'fix') {
+          out.push(row);
+          seenLabels.add(row.label);
+        } else {
+          (sa.lsp.group === 'source' ? serverSources : serverRefactors).push(row);
+        }
         continue;
       }
       const sEdits = (sa as IdeCodeAction & { edits?: IdeConcreteTextEdit[] }).edits;
       if (!sEdits?.length && !sa.replacement_content) continue;
-      if (out.some((r) => r.label === sa.title)) continue;
+      if (seenLabels.has(sa.title)) continue;
+      seenLabels.add(sa.title);
       out.push({
         id: `srv-${sa.id}`,
         label: sa.title,
@@ -334,7 +344,8 @@
     }
 
     for (const [idx, qf] of clientFixes.entries()) {
-      if (out.some((r) => r.label === qf.title)) continue;
+      if (seenLabels.has(qf.title)) continue;
+      seenLabels.add(qf.title);
       out.push({
         id: `cf-${idx}-${qf.title}`,
         label: qf.title,
@@ -347,7 +358,8 @@
     }
 
     for (const df of deterministicFixes) {
-      if (out.some((r) => r.label === df.title)) continue;
+      if (seenLabels.has(df.title)) continue;
+      seenLabels.add(df.title);
       out.push({
         id: df.id,
         label: df.title,

@@ -256,7 +256,7 @@ class ProductStore {
    *  (`storyWorkspaceId`). Throws when no story is selected. */
   private storyScope(): { wsId: string; id: string } {
     const id = this.storyId();
-    return { id, wsId: storyWorkspaceId(id, this.stories, this.detail?.story, this.wsId()) };
+    return { id: encodeURIComponent(id), wsId: encodeURIComponent(storyWorkspaceId(id, this.stories, this.detail?.story, this.wsId())) };
   }
 
   /** Return the currently selected story id, or throw if none is selected. */
@@ -694,21 +694,21 @@ class ProductStore {
   }
 
   async getAnalysis(aid: string): Promise<ProductAnalysisDetail> {
-    return api.get<ProductAnalysisDetail>(`/product/analyses/${aid}`);
+    return api.get<ProductAnalysisDetail>(`/product/analyses/${encodeURIComponent(aid)}`);
   }
 
   /** Curated analysis-lens catalog for the Configure panel. Workspace-scoped. */
   async loadLenses(): Promise<ProductLens[]> {
     const wsId = this.wsId();
-    return api.get<ProductLens[]>(`/workspaces/${wsId}/product/lenses`);
+    return api.get<ProductLens[]>(`/workspaces/${encodeURIComponent(wsId)}/product/lenses`);
   }
 
   async retryAgent(analysisId: string, agentId: string): Promise<void> {
-    await api.post(`/product/analyses/${analysisId}/agents/${agentId}/retry`);
+    await api.post(`/product/analyses/${encodeURIComponent(analysisId)}/agents/${encodeURIComponent(agentId)}/retry`);
   }
 
   async stopAgent(analysisId: string, agentId: string): Promise<void> {
-    await api.post(`/product/analyses/${analysisId}/agents/${agentId}/stop`);
+    await api.post(`/product/analyses/${encodeURIComponent(analysisId)}/agents/${encodeURIComponent(agentId)}/stop`);
   }
 
   // ── Questions ──────────────────────────────────────────────────────────────
@@ -718,7 +718,7 @@ class ProductStore {
     const before = untrack(() => this.questions);
     this.loadingQuestions = true;
     try {
-      const rows = await api.get<ProductQuestion[]>(`/product/stories/${id}/questions`);
+      const rows = await api.get<ProductQuestion[]>(`/product/stories/${encodeURIComponent(id)}/questions`);
       if (current()) this.questions = mergeRead(before, this.questions, rows);
     } finally {
       if (current()) this.loadingQuestions = false;
@@ -728,14 +728,14 @@ class ProductStore {
   async addQuestion(req: NewQuestionReq): Promise<ProductQuestion> {
     const current = this.owner();
     const id = this.storyId();
-    const q = await api.post<ProductQuestion>(`/product/stories/${id}/questions`, req);
+    const q = await api.post<ProductQuestion>(`/product/stories/${encodeURIComponent(id)}/questions`, req);
     if (current() && !this.questions.some((x) => x.id === q.id)) this.questions = [...this.questions, q];
     return q;
   }
 
   async updateQuestion(qid: string, req: UpdateQuestionReq): Promise<ProductQuestion> {
     const current = this.owner();
-    const q = await api.patch<ProductQuestion>(`/product/questions/${qid}`, req);
+    const q = await api.patch<ProductQuestion>(`/product/questions/${encodeURIComponent(qid)}`, req);
     if (current()) this.questions = this.questions.map((x) => (x.id === qid ? q : x));
     return q;
   }
@@ -795,7 +795,7 @@ class ProductStore {
     this.loadingEvents = true;
     try {
       const qs = section ? `?section=${encodeURIComponent(section)}` : '';
-      const rows = await api.get<ProductEvent[]>(`/product/stories/${id}/events${qs}`);
+      const rows = await api.get<ProductEvent[]>(`/product/stories/${encodeURIComponent(id)}/events${qs}`);
       if (current()) this.events = rows;
     } finally {
       if (current()) this.loadingEvents = false;
@@ -831,7 +831,7 @@ class ProductStore {
 
   async listAttachments(): Promise<ProductAttachment[]> {
     const id = this.storyId();
-    return api.get<ProductAttachment[]>(`/product/stories/${id}/attachments`);
+    return api.get<ProductAttachment[]>(`/product/stories/${encodeURIComponent(id)}/attachments`);
   }
 
   /** Attachments of ANY story (the epic's Design tab lists every child's). */

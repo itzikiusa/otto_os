@@ -221,6 +221,8 @@ function parseTimestampMs(iso: string | null | undefined): number {
   return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
 }
 
+const EVENT_COLLATOR = new Intl.Collator();
+
 const EVENT_FULL_TIME_FMT = new Intl.DateTimeFormat(undefined, {
   year: 'numeric',
   month: 'numeric',
@@ -240,7 +242,7 @@ export function sortResourceEvents(events: readonly K8sEvent[]): K8sEvent[] {
   decorated.sort((a, b) => {
     if (a.warn !== b.warn) return a.warn - b.warn;
     if (a.ms !== b.ms) return b.ms - a.ms;
-    return (b.ev.last_seen ?? '').localeCompare(a.ev.last_seen ?? '');
+    return EVENT_COLLATOR.compare(b.ev.last_seen ?? '', a.ev.last_seen ?? '');
   });
   return decorated.map((d) => d.ev);
 }

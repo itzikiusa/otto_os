@@ -16,7 +16,7 @@ export function connectionCommands(conns: Connection[]): Command[] {
     group: 'Connections',
     keywords: `${c.kind} open`,
     run: async () => {
-      const session = await api.post<Session>(`/connections/${c.id}/open`, {});
+      const session = await api.post<Session>(`/connections/${encodeURIComponent(c.id)}/open`, {});
       ws.addSession(session);
       toasts.success('Connection opened', c.name);
     },
@@ -25,5 +25,5 @@ export function connectionCommands(conns: Connection[]): Command[] {
 
 /** Fetch `wsId`'s connections and build their commands. */
 export async function loadConnectionCommands(wsId: Id): Promise<Command[]> {
-  return connectionCommands(await api.get<Connection[]>(`/workspaces/${wsId}/connections`));
+  return connectionCommands(await api.get<Connection[]>(`/workspaces/${encodeURIComponent(wsId)}/connections`));
 }

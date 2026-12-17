@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const FLOW_TASK_COLLATOR = new Intl.Collator();
+</script>
+
 <script lang="ts">
   // Flow Monitor › Tasks: the live task board — semantic status, owned files,
   // who works it, a jump into the worker's thread, its linked checks, skill/eval
@@ -18,7 +22,21 @@
   // Per-status counts, so the filter says where the work is before it's opened.
   const metric = $derived(betLedger(snap).metric);
   /** Task groups (services or feature slices), shown as sections when there are two or more. */
-  const groupNames = $derived([...new Set(snap.tasks.map((t) => t.group?.trim() || 'Other'))].sort((a, b) => Number(a === 'Other') - Number(b === 'Other') || a.localeCompare(b)));
+  const groupNames = $derived(
+    [...new Set(snap.tasks.map((t) => t.group?.trim() || 'Other'))].sort(
+      (a, b) => Number(a === 'Other') - Number(b === 'Other') || FLOW_TASK_COLLATOR.compare(a, b),
+    ),
+  );
+  const tasksByGroup = $derived.by(() => {
+    const map = new Map<string, ThreadFlowTask[]>();
+    for (const t of tasks) {
+      const g = t.group?.trim() || 'Other';
+      const bucket = map.get(g);
+      if (bucket) bucket.push(t);
+      else map.set(g, [t]);
+    }
+    return map;
+  });
   const progress = $derived(taskProgress(snap));
   const byStatus = $derived(snap.tasks.reduce<Record<string, number>>((n, t) => ((n[t.status] = (n[t.status] ?? 0) + 1), n), {}));
 </script>
@@ -38,7 +56,7 @@
   </div>
   {#if groupNames.length > 1}
     {#each groupNames as name (name)}
-      {@const list = tasks.filter((t) => (t.group?.trim() || 'Other') === name)}
+      {@const list = tasksByGroup.get(name) ?? []}
       {#if list.length}
         <section class="ftv-group" data-testid="flow-task-group">
           <h4 class="ftv-h"><span dir="auto">{name}</span> <span class="num">{list.length}</span></h4>

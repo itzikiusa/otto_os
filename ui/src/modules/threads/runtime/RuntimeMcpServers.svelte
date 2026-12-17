@@ -47,7 +47,7 @@
   const id = $derived(mcpServersSheet.id);
   const session = $derived(id ? runtimeThreads.get(id) : undefined);
   const agent = $derived(session ? harnessLabel(sessionProviderSlug(session)).replace(/ Code$/, '') : 'The agent');
-  let governed = $state<GovernedServer[]>([]);
+  let governed = $state.raw<GovernedServer[]>([]);
   let lastServers = $state<McpServerDetail[] | null>(null);
   let lastTools = $state<{ server_name: string }[] | null>(null);
   let loadingGoverned = $state(false);

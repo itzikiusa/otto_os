@@ -1,4 +1,6 @@
 <script lang="ts">
+  const MX_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtMxTime = (ts: string): string => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : MX_TIME_FMT.format(d); };
   // Matrix rows are prompts, columns are provider and skill pairs.
   import { untrack } from 'svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -391,7 +393,7 @@
                 <span class="side-row-meta mx-item-meta">
                   <span title="{m.providers.length} providers × {m.skills.length} skills × {m.prompts.length} prompts">{m.providers.length} × {m.skills.length} × {m.prompts.length}</span>
                   <span class="grow"></span>
-                  <span title={new Date(m.created_at).toLocaleString()}>{rel(m.created_at)}</span>
+                  <span title={fmtMxTime(m.created_at)}>{rel(m.created_at)}</span>
                 </span>
               </span>
             </button>

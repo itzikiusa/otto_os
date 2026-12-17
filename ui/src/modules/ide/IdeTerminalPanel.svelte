@@ -89,11 +89,17 @@
     }
   });
 
+  const TAB_NUM_RE = /(\d+)/;
   const targetTabs = $derived(savedTabs.filter((t) => t.targetKey === targetKey));
   /** Next tab number: one past the highest shown, so Kill + New never repeats a label. */
-  const nextTabNumber = $derived(
-    1 + Math.max(0, ...targetTabs.map((t) => Number(/(\d+)/.exec(t.label)?.[1] ?? 0))),
-  );
+  const nextTabNumber = $derived.by(() => {
+    let max = 0;
+    for (const t of targetTabs) {
+      const n = Number(TAB_NUM_RE.exec(t.label)?.[1] ?? 0);
+      if (n > max) max = n;
+    }
+    return 1 + max;
+  });
   const activeTab = $derived(
     targetTabs.find((t) => t.id === savedActiveByTarget[targetKey]) ?? targetTabs[0] ?? null,
   );

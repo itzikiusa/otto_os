@@ -26,7 +26,7 @@
     ['Mark unread', 'channels:write groups:write im:write mpim:write'],
   ] as const;
 
-  let teams = $state<SlackMeTeam[]>([]);
+  let teams = $state.raw<SlackMeTeam[]>([]);
   let loading = $state(true);
   let loadError = $state('');
   let busy = $state<string | null>(null);

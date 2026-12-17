@@ -27,7 +27,7 @@
   }
   let { workspaceId, templatesOnly = false, oncreated, onclose }: Props = $props();
 
-  let templates = $state<WorkflowTemplate[]>([]);
+  let templates = $state.raw<WorkflowTemplate[]>([]);
   let tplLoading = $state(true);
   let tplError = $state<string | null>(null);
   let tplRetry = $state(0);

@@ -33,7 +33,7 @@
   interface Props { userId: string; workspaceId: string; onclose: () => void }
   let { userId, workspaceId, onclose }: Props = $props();
 
-  let list = $state<Investigation[]>([]);
+  let list = $state.raw<Investigation[]>([]);
   let loaded = false;
   $effect.pre(() => { if (!loaded) { loaded = true; list = loadInvestigations(userId, workspaceId); } });
   let view = $state<'list' | 'detail' | 'handoff'>('list');
@@ -162,7 +162,7 @@
 
   // --- handoff (X6) -----------------------------------------------------------
   let summary = $state('');
-  let excluded = $state<string[]>([]);
+  let excluded = $state.raw<string[]>([]);
   let audience = $state<Audience>('workspace');
   let reconfirm = $state(false);
   const exSet = $derived(new Set(excluded));

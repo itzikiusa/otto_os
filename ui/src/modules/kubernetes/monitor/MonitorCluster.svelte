@@ -1,4 +1,5 @@
 <script lang="ts">
+  const MON_COLLATOR = new Intl.Collator();
   import { rel } from '../../../lib/stores/now.svelte';
   import { rowMenu as rowMenuKeys } from '../../../lib/rowMenu';
   import { loadErrorText } from '../../../lib/loadError';
@@ -272,7 +273,7 @@
     return [...list].sort((a, b) => {
       const av = key === 'restarts_total' ? restartsTotal(a) : (a[key] as number | string);
       const bv = key === 'restarts_total' ? restartsTotal(b) : (b[key] as number | string);
-      if (typeof av === 'string' && typeof bv === 'string') return dir * av.localeCompare(bv);
+      if (typeof av === 'string' && typeof bv === 'string') return dir * MON_COLLATOR.compare(av, bv);
       return dir * ((av as number) - (bv as number));
     });
   });

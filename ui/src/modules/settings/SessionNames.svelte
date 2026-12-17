@@ -1,4 +1,6 @@
 <script lang="ts">
+  const SN_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const SN_INT_FMT = new Intl.NumberFormat();
   import { plural } from '../../lib/plural';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { sectionLabel } from './sections';
@@ -61,7 +63,7 @@
       const next = await api.get<NameThemesResp>('/name-themes');
       if (!current()) return;
       resp = next;
-      loadedAt = new Date().toLocaleString();
+      loadedAt = typeof SN_TIME_FMT !== 'undefined' ? SN_TIME_FMT.format(new Date()) : new Date().toLocaleString();
     } catch (e) {
       if (current()) loadError = loadErrorText(e);
     } finally {
@@ -77,7 +79,7 @@
     if (resp) resp.active = id; // optimistic
     try {
       resp = await api.put<NameThemesResp>('/name-themes/active', { theme_id: id });
-      loadedAt = new Date().toLocaleString();
+      loadedAt = typeof SN_TIME_FMT !== 'undefined' ? SN_TIME_FMT.format(new Date()) : new Date().toLocaleString();
     } catch (e) {
       if (resp && prev) resp.active = prev; // revert
       toasts.error("Couldn’t switch the name theme", loadErrorText(e));
@@ -191,7 +193,7 @@
     <div class="theme-grid" role="group" aria-label="Name theme">
       {@render themeCard(NONE_ID, 'Numbered', 'claude #1 · codex #2 · shell #3', '', false)}
       {#each builtins as t (t.id)}
-        {@render themeCard(t.id, t.label, t.sample.join(' · '), `${t.capacity.toLocaleString()} names`, false)}
+        {@render themeCard(t.id, t.label, t.sample.join(' · '), `${SN_INT_FMT.format(t.capacity)} names`, false)}
       {/each}
       {#each customs as t (t.id)}
         {@render themeCard(
