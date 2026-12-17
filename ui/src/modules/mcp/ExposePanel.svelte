@@ -17,24 +17,25 @@
 
   let { groups, isMcpAdmin }: Props = $props();
 
-  const HTTP_PATH = '/api/v1/mcp/http';
+  let codeMode = $state(false);
+  const HTTP_PATH = $derived('/api/v1/mcp/http' + (codeMode ? '?mode=code' : ''));
   const httpUrl = $derived(`${baseUrl()}${HTTP_PATH}`);
   const httpCommand = $derived(
-    `claude mcp add --transport http otto ${httpUrl} --header "Authorization: Bearer YOUR_OTTO_MCP_TOKEN"`,
+    `claude mcp add --transport http otto ${codeMode ? `"${httpUrl}"` : httpUrl} --header "Authorization: Bearer YOUR_OTTO_MCP_TOKEN"`,
   );
-  const snippet = JSON.stringify(
+  const snippet = $derived(JSON.stringify(
     {
       mcpServers: {
         otto: {
           command: 'ottod',
-          args: ['mcp-server'],
+          args: codeMode ? ['mcp-server', '--code-mode'] : ['mcp-server'],
           env: { OTTO_API_TOKEN: 'YOUR_OTTO_MCP_TOKEN' },
         },
       },
     },
     null,
     2,
-  );
+  ));
 
   const loopbackPort = $derived.by(() => {
     try {
@@ -149,6 +150,10 @@
     and choose <strong>MCP setup</strong> for Claude Code, Codex or an Otto workspace.
     Create a scoped token below.
   </p>
+  <label class="netrow">
+    <input type="checkbox" bind:checked={codeMode} />
+    Use Code Mode (v2) in the connection snippets
+  </label>
   <h4 class="sec">Install snippet · Local bridge</h4>
   <p class="muted small">
     Use this on the Mac running the local bridge. Add it to the agent’s <code>.mcp.json</code> and replace the token placeholder.
@@ -236,7 +241,7 @@
   {/if}
 
   {#if isMcpAdmin}
-    <TokensPanel {groups} />
+    <TokensPanel {groups} {codeMode} />
   {/if}
 </div>
 

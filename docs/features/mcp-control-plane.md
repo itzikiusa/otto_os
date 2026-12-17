@@ -13,6 +13,42 @@ code-review findings, product stories, usage, channels, skills, self-improvement
 scheduled tasks, …) — to other agents (Claude Code, Copilot, …) over a **restricted
 token**, itself governed by the same pipeline.
 
+## Code Mode (v2)
+
+Classic v1 is the default. In **MCP → Tools → Tool access**, turn on **Use Code Mode (v2) in new sessions** for a workspace and start a new session. For external clients choose Code Mode in the connection snippets, add `--code-mode` to `ottod mcp-server`, or append `?mode=code` to `/api/v1/mcp/http`. To return to v1, undo that choice and reconnect. Existing clients keep their connection mode.
+
+To locate a switch, open **MCP → Tools → Find a tool by task** and describe the action. For example, enter `create a PR | file a Jira story`. Narrow the results to UI control, session tools or REST APIs as needed. Choose a result to jump to its individual switch. The settings search includes disabled tools, uses Code Mode ranking and makes no permission changes. A session sees only the tools it may discover.
+
+The model first sees **otto_search** and **otto_execute**. The full catalog, token selection and activity still use individual tools. Search returns only the operations visible on that connection. For example, send this to `otto_search` on an external connection.
+
+```json
+{"queries":["create a PR for my branch","file a Jira story","query our staging database"],"schemas":true}
+```
+
+Ask in everyday language with `query` or give up to 16 alternatives in `queries`. The default `match: "auto"` can ignore extra detail such as a board key, repair typos and match related words in names, groups, descriptions and schemas. The best distinct matches for the alternatives appear first. Only the visible catalog is searched. A match never chooses a repository, board, database or account for you. Verify those separately using the appropriate listing tools before you act.
+
+If the first page misses, try a shorter description or a second wording. Use `match: "all"` to require every term, `match: "any"` for broader matches, or `names` for exact full names. To enumerate everything send `{}`, then pass each `next_offset` as `offset` until null. Use the returned spelling. Managed tools often start with `otto_` while external tools use `otto.`.
+
+Pass this example as the `code` string to `otto_execute` on an external connection with a workspace and both tools enabled.
+
+```rust
+let w = call("otto.list_workspaces", {});
+let r = call("otto.list_repos", {workspace_id: w.items[0].id});
+return {name: w.items[0].name, repos: len(r.repos)};
+```
+
+The interpreter accepts JSON values, unquoted identifier keys, `let`, `.field`, `[index]`, `==`, `!=`, `if` with optional `else`, `for item in array`, `push(array, value)`, `len(value)`, `call("literal_name", arguments)` and a final `return`. It cannot compile arbitrary Rust, run a shell or open sockets. Only the selected tools can act outside the interpreter. Each operation is subject to its own checks. A script can make up to 16 calls. A failure or pending approval stops it. Check `completed` and the Activity log before continuing with the remaining steps. Replaying a script can repeat a write.
+
+**Session tools** lists the native tools with no matching external operation. You can disable them individually in v2. Changes to canvas or scratch files, browser navigation, login and summarization require approval. Where a native tool has an external counterpart, v2 respects its catalog switch even when the classic session exposes it by default. In both v2 sections, type fragments of a name or description and use `|` to combine alternatives.
+
+**UI control** stays with the owner of each session. An agent can search for “open the pull request screen.” If allowed by the tool switches and profile, the first step before consent is `return call("otto_ui_request_control", {});` on its own. Once the owner chooses **Allow for this session**, search again. The visible command is `otto_ui_git_tab` with `tab: "prs"`. This opens the Pull requests tab. It does not publish a PR. To narrow discovery, use `{"groups":["ui"],"query":"pull request screen"}`. **Stop** removes the commands immediately. The person's write confirmations are separate. See [Agent UI control](./agent-ui-control.md) for scope and headless behavior.
+
+**Additional REST operations** start off. Open **Code Mode · REST API** to find and enable specific method/path pairs. This setting applies across workspaces. A scoped MCP token needs explicit operation names, no workspace pin and write permission for changes. Even a read requires a person in **Activity** to approve that specific request. A pending operation can be retried with identical arguments after approval. Turning off Code Mode in one workspace leaves these global settings intact.
+
+Approval authorizes one attempt with those exact arguments. Otto still treats the caller as an agent. For example, approving a workflow rename allows a permitted rename, while an edit to the workflow graph can require a person even on the same route. The [additional exclusions](../../crates/otto-mcp/src/code_mode/excluded.tsv) identify operations that need a person, credentials, root access for changes or an unsupported transport. The [verification report](../reviews/mcp-code-mode/index.html) includes discovery results, successful calls, denials and instructions to repeat the checks.
+
+Discovery provides path parameters and short contract hints where available. Use the [API contract](../contracts/api.md) for exact body fields. For instance, after enabling and granting `otto.rest_post_design_projects`, a call could be `return call("otto.rest_post_design_projects", {body:{workspace_id:"WORKSPACE_ID",name:"Demo"}});`. Administrative, secret, exempt, wildcard and selected sensitive routes are excluded. Only JSON and empty responses are supported. A response error or timeout can occur after a change took effect.
+
 ## Select tools in bulk
 
 **Overview** shows enabled tools, how many can make changes and any
@@ -1100,7 +1136,7 @@ session source lists and what every twin sends, and `routing_tests` fail when
 a control-plane tool is missing from a session's listing or a twin's schema
 differs from its spec.
 
-**UI-control tools follow the grant.** The ~90 `otto_ui_*` tools are listed
+**UI-control tools follow the grant.** In classic sessions, the `otto_ui_*` tools are listed
 only while the session holds the per-session "Allow UI control" grant
 (`ui_granted` on `GET /mcp/otto-server/enabled`); without it each would answer
 `pending_grant`, yet they made up ~40% of the tool-schema context. Ungranted,
@@ -1111,7 +1147,7 @@ grant flips (either way) the bridge sends `notifications/tools/list_changed`
 UI tool called by name still works exactly as before (grant-gated
 server-side). The reply to a UI tool's governed call carries the session's grant
 after the call (`ui_granted` on CP26), so the bridge re-lists without a second
-request.
+request. In [Code Mode](#code-mode-v2), the two advertised tools stay fixed. Repeat `otto_search` after a grant change.
 
 ### Daemon restart while the local helper stays open
 

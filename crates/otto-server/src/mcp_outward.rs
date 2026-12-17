@@ -14,6 +14,10 @@
 //! [`otto_mcp::outward`] and is re-exported here; this module keeps only the
 //! glue that needs [`ServerCtx`] (settings, approvals, audit, ref lookups).
 
+pub mod rest;
+use otto_mcp::code_mode::native;
+use otto_mcp::outward::settings::*;
+use rest::REST;
 mod workflow;
 use std::time::Duration;
 
@@ -43,73 +47,6 @@ pub use otto_mcp::outward::*;
 /// this long for the answer given in its attention dock).
 const MAX_WAIT_SECS: u64 = otto_core::mcp_budgets::GOVERNED_WAIT_SECS;
 
-/// Settings key recording which `ui_*` tools existed when the operator last
-/// saved the enabled-tool list (see [`merge_enabled`]).
-const UI_TOOLS_KNOWN_KEY: &str = "mcp_otto_server_ui_tools_known";
-
-/// How long the governed pipeline's settings reads may be served from the
-/// per-process cache ([`SettingsRepo::get_cached`]). Every governed call read
-/// 4–5 settings rows; a write through `SettingsRepo` (the `PATCH
-/// /mcp/otto-server` and `PUT /settings` paths) invalidates at once, so this
-/// only bounds staleness for out-of-process writes.
-const SETTINGS_TTL: Duration = Duration::from_secs(2);
-
-pub(crate) async fn enabled_tools(ctx: &ServerCtx) -> Vec<String> {
-    let settings = SettingsRepo::new(ctx.pool.clone());
-    let stored = settings
-        .get_cached("mcp_otto_server_tools", SETTINGS_TTL)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok());
-    let ui_known = settings
-        .get_cached(UI_TOOLS_KNOWN_KEY, SETTINGS_TTL)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
-        .unwrap_or_default();
-    merge_enabled(stored, &ui_known, &crate::ui_commands::tool_names())
-}
-
-async fn outward_enabled(ctx: &ServerCtx) -> bool {
-    SettingsRepo::new(ctx.pool.clone())
-        .get_cached("mcp_otto_server_enabled", SETTINGS_TTL)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-}
-
-pub(crate) async fn require_approval_dangerous(ctx: &ServerCtx) -> bool {
-    SettingsRepo::new(ctx.pool.clone())
-        .get_cached("mcp_require_approval_dangerous", SETTINGS_TTL)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true)
-}
-
-/// Whether an explicit per-token write grant (`McpScope.allow_writes`) counts as
-/// having already approved DANGEROUS tools for that token. Default **true**:
-/// minting a read+write MCP token IS the approval decision, and asking again per
-/// call strands automation without adding a real check. Set
-/// `mcp_trust_token_write_grant: false` to restore the per-call prompt for
-/// write-scoped tokens too.
-async fn trust_token_write_grant(ctx: &ServerCtx) -> bool {
-    SettingsRepo::new(ctx.pool.clone())
-        .get_cached("mcp_trust_token_write_grant", SETTINGS_TTL)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true)
-}
-
-/// Short tool names exempted from the DANGEROUS approval gate EVERYWHERE — the
-
 // ===========================================================================
 // POST /mcp/otto-tools/invoke  (the governed choke point for every otto.* tool)
 // ===========================================================================
@@ -125,37 +62,6 @@ pub struct OttoInvokeReq {
     pub wait_seconds: Option<u64>,
     #[serde(default)]
     pub profile: Option<String>,
-}
-
-async fn enforce_invoke_profile(
-    pool: &otto_state::DbPool,
-    q: &std::collections::HashMap<String, String>,
-    body_profile: Option<&str>,
-    tool: &str,
-) -> ApiResult<()> {
-    let q_profile = q
-        .get("profile")
-        .or_else(|| q.get("profiles"))
-        .map(String::as_str);
-    let raw = match (q_profile, body_profile) {
-        (Some(a), Some(b)) if a.trim() != b.trim() => {
-            return Err(ApiError(Error::Invalid(
-                "conflicting profile parameters".into(),
-            )));
-        }
-        (Some(a), _) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    if let Some(filter) = otto_mcp::profiles::resolve_param_strict(pool, raw)
-        .await
-        .map_err(ApiError)?
-    {
-        if !filter.allows(tool) {
-            return Err(ApiError(Error::Forbidden(filter.denial(tool))));
-        }
-    }
-    Ok(())
 }
 
 pub async fn otto_tools_invoke(
@@ -179,6 +85,7 @@ pub async fn otto_tools_invoke(
         &req.arguments,
         req.dry_run,
         req.wait_seconds,
+        q.get("mode").is_some_and(|m| m == "code"),
     )
     .await?;
     // perf2/10-mcp R4: a UI tool's reply carries the calling session's UI
@@ -221,6 +128,7 @@ pub(crate) async fn governed_invoke(
     arguments: &Value,
     dry_run: bool,
     wait_seconds: Option<u64>,
+    code_mode: bool,
 ) -> ApiResult<Value> {
     let user = &auth.effective_user;
     let aliased =
@@ -294,8 +202,33 @@ pub(crate) async fn governed_invoke(
         }
     }
 
-    let outward_on = outward_enabled(ctx).await;
-    let enabled = enabled_tools(ctx).await;
+    let outward_on = outward_enabled(&ctx.pool).await;
+    let api = short.starts_with("rest_");
+    let native_approval = native::approval(&short);
+    let enabled = if native_approval.is_some() {
+        if !code_mode
+            || auth.mcp_scope.is_some()
+            || !native::enabled(&ctx.pool).await?.contains(&short)
+        {
+            return Ok(deny_audit(ctx, &mut audit, "Session tool not available").await);
+        }
+        vec![short.clone()]
+    } else if api {
+        if !code_mode || !REST.visible(&ctx.pool, auth).await.contains(&short) {
+            return Ok(deny_audit(
+                ctx,
+                &mut audit,
+                "REST operation not available to this client",
+            )
+            .await);
+        }
+        if let Err(e) = REST.validate(&short, arguments) {
+            return Ok(unresolved_audit(ctx, &mut audit, &e).await);
+        }
+        vec![short.clone()]
+    } else {
+        enabled_tools(&ctx.pool).await
+    };
     let is_ui = crate::ui_commands::is_ui_tool(&short);
     // An Otto session skips the outward switch (outside clients'), never the enable list.
     let managed = auth.managed_session_id.is_some();
@@ -303,7 +236,7 @@ pub(crate) async fn governed_invoke(
     // when not ticked in the catalog (see `NATIVE_SESSION_WRITERS`).
     let native_writer = managed && NATIVE_SESSION_WRITERS.contains(&short.as_str());
     if !mcp_tool_enabled_for_token(
-        auth.mcp_internal || native_writer,
+        !api && (auth.mcp_internal || native_writer),
         managed,
         outward_on,
         &enabled,
@@ -344,7 +277,10 @@ pub(crate) async fn governed_invoke(
     // Same for a typed confirm, an outward routine / task, … (`governed_call_is_person_only`).
     let person_only_by_agent = !crate::ui_bridge::is_human(auth)
         && governed_call_is_person_only(ctx, &short, arguments).await;
-    let forced_approval = forced_approval_for(&agent_gate, person_only_by_agent, &short);
+    let forced_approval = REST
+        .approval(&short)
+        .or(native_approval.clone())
+        .or_else(|| forced_approval_for(&agent_gate, person_only_by_agent, &short));
 
     // Git tools take a FRIENDLY repo reference (name / path / remote, or none
     // → the calling session's repo), resolved across every workspace the
@@ -429,7 +365,7 @@ pub(crate) async fn governed_invoke(
         .as_ref()
         .is_some_and(|scope| scope.allow_writes)
         && !GOVERNED_AS_PERSON.contains(&short.as_str())
-        && trust_token_write_grant(ctx).await;
+        && trust_token_write_grant(&ctx.pool).await;
     let slack = match slack::bind_call(ctx, auth, &short, arguments, &mut audit).await {
         Ok(resolved) => resolved,
         Err(Error::Forbidden(reason)) => return Ok(deny_audit(ctx, &mut audit, &reason).await),
@@ -505,7 +441,7 @@ pub(crate) async fn governed_invoke(
     // Armed until a finalize below runs: a call dropped mid-flight (the
     // client cancelled or timed out on `/mcp/http`, the bridge gave up) used
     // to leave its row `allowed`, `ok=0`, with no error, forever.
-    let mut pending_audit = otto_mcp::PendingAuditRow::new(ctx.mcp.call_log(), audit_id.clone());
+    let pending_audit = otto_mcp::PendingAuditRow::new(ctx.mcp.call_log(), audit_id);
 
     let started = std::time::Instant::now();
     // An internal per-session MCP credential carries an immutable session
@@ -522,41 +458,44 @@ pub(crate) async fn governed_invoke(
     // bridge (session-bound, grant-gated, target-picked), not a self-call —
     // it needs `auth`'s session binding, which `execute_otto_tool` discards.
     if is_ui {
-        let r = crate::ui_bridge::run(ctx, auth, &short, arguments).await;
-        let latency = started.elapsed().as_millis() as i64;
-        return Ok(match r {
-            Ok(value) => {
-                pending_audit.disarm();
-                let bytes = serde_json::to_vec(&value)
-                    .map(|v| v.len() as i64)
-                    .unwrap_or(0);
-                let _ = ctx
-                    .mcp
-                    .call_log()
-                    .finalize(&audit_id, true, None, Some(latency), Some(bytes), None)
-                    .await;
-                json!({"decision":"allowed","executed":true,"content":value})
-            }
-            Err(e) => {
-                pending_audit.disarm();
-                let msg = otto_core::redact::redact_text(&e.message).value;
-                let _ = ctx
-                    .mcp
-                    .call_log()
-                    .finalize(
-                        &audit_id,
-                        false,
-                        Some(&format!("{}: {msg}", e.code)),
-                        Some(latency),
-                        None,
-                        None,
-                    )
-                    .await;
-                ui_error_envelope(&e.code, &msg)
-            }
-        });
+        return Ok(
+            match crate::ui_bridge::run(ctx, auth, &short, arguments).await {
+                Ok(value) => pending_audit.finish_outward(Ok(value), started, None).await,
+                Err(e) => {
+                    let msg = otto_core::redact::redact_text(&e.message).value;
+                    pending_audit
+                        .finish_error(&format!("{}: {msg}", e.code), started)
+                        .await;
+                    ui_error_envelope(&e.code, &msg)
+                }
+            },
+        );
     }
-    let result = if let Some(edit) = edit {
+    let result = if native_approval.is_some() {
+        // This row records the authorization. The bridge uses the original
+        // session credential and records the actual native result via CP26a.
+        if decision == governance::Decision::Approved
+            && native::enabled(&ctx.pool).await?.contains(&short)
+        {
+            Ok(json!({"authorized":short}))
+        } else {
+            Err(Error::Forbidden(
+                "Session tool disabled or missing approval".into(),
+            ))
+        }
+    } else if api {
+        // Even a valid approval cannot outlive a revoked operation switch.
+        if decision != governance::Decision::Approved
+            || !REST.visible(&ctx.pool, auth).await.contains(&short)
+            || (!managed && !outward_enabled(&ctx.pool).await)
+        {
+            Err(Error::Forbidden(
+                "REST permission or approval unavailable".into(),
+            ))
+        } else {
+            execute_otto_tool(ctx, user, &short, arguments, self_call_binding(auth)).await
+        }
+    } else if let Some(edit) = edit {
         edit.execute(ctx, user, decision).await
     } else {
         execute_decided(
@@ -570,40 +509,9 @@ pub(crate) async fn governed_invoke(
         )
         .await
     };
-    let latency = started.elapsed().as_millis() as i64;
-    match result {
-        Ok(value) => {
-            pending_audit.disarm();
-            let bytes = serde_json::to_vec(&value)
-                .map(|v| v.len() as i64)
-                .unwrap_or(0);
-            let _ = ctx
-                .mcp
-                .call_log()
-                .finalize(&audit_id, true, None, Some(latency), Some(bytes), None)
-                .await;
-            let mut env = json!({"decision":"allowed","executed":true,"content":value});
-            if let Some(by) = &auto_approved_by {
-                env["auto_approved_by"] = by.clone();
-            }
-            Ok(env)
-        }
-        Err(e) => {
-            pending_audit.disarm();
-            let err = otto_core::redact::redact_text(&e.to_string()).value;
-            let _ = ctx
-                .mcp
-                .call_log()
-                .finalize(&audit_id, false, Some(&err), Some(latency), None, None)
-                .await;
-            let mut env =
-                json!({"decision":"error","executed":true,"is_error":true,"content":{"error":err}});
-            if let Some(by) = &auto_approved_by {
-                env["auto_approved_by"] = by.clone();
-            }
-            Ok(env)
-        }
-    }
+    Ok(pending_audit
+        .finish_outward(result, started, auto_approved_by.as_ref())
+        .await)
 }
 
 fn bound_arguments(auth: &AuthContext, short: &str, arguments: &Value) -> Option<Value> {
@@ -786,7 +694,7 @@ impl governance::Stages for OttoStages<'_> {
         let gate_applies = self.forced_approval.is_none()
             && (self.workflow_detail.is_some()
                 || (approval_gated(self.dangerous, false, self.token_write_grant)
-                    && require_approval_dangerous(self.ctx).await));
+                    && require_approval_dangerous(&self.ctx.pool).await));
         governance::ApprovalGate {
             needed: gate_applies || self.forced_approval.is_some(),
             auto_approvable: gate_applies || self.auto_rule.is_some(),
@@ -1636,7 +1544,9 @@ pub(crate) async fn execute_otto_tool(
     let base = ctx.base_url.trim_end_matches('/').to_string();
     let budget = call_timeout(tool, args);
     let call = async {
-        if tool == "api_upsert_request" {
+        if tool.starts_with("rest_") {
+            REST.execute(client, &base, lease.token(), tool, args).await
+        } else if tool == "api_upsert_request" {
             upsert_request_preserving(client, &base, lease.token(), args).await
         } else {
             run_tool(client, &base, lease.token(), tool, args).await
@@ -1703,59 +1613,10 @@ pub async fn otto_server_status(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Value>> {
-    let enabled = outward_enabled(&ctx).await;
-    let on = enabled_tools(&ctx).await;
-    let rules = otto_state::McpAutoApproveRepo::new(ctx.pool.clone())
-        .cached_list()
-        .await
-        .map_err(ApiError)?;
-    let exempt = aa::approval_exempt_tools(&rules);
-    let tools: Vec<Value> = otto_tool_specs_cached()
-        .iter()
-        .map(|t| {
-            let name = t["name"].as_str().unwrap_or("").to_string();
-            let short = name.strip_prefix("otto.").unwrap_or(&name).to_string();
-            let gated = tool_is_dangerous(&short);
-            json!({
-                "name": name,
-                "description": t["description"],
-                "mutating": t["mutating"],
-                "category": t["category"],
-                "enabled": on.contains(&short),
-                // Auto-approved EVERYWHERE (an enabled global per-tool rule —
-                // the catalog's Auto-approve switch): calls skip the approval
-                // gate and are audited `auto_approved`.
-                "approval_exempt": exempt.contains(&short),
-                // The guardrail tier: no category rule reaches it; a per-tool
-                // rule needs the second toggle (`allow_irreversible`).
-                "irreversible": tool_is_irreversible(&short),
-                // Even an argument-free agent call requires a human decision.
-                "person_only": otto_mcp::outward::call_is_person_only(&short, &Value::Null),
-                // Every enabled rule (any scope) that auto-approves this tool
-                // somewhere — what the catalog shows as badges.
-                "auto_approved_by": if gated {
-                    aa::rules_covering_tool(&rules, &short)
-                } else {
-                    Vec::new()
-                },
-            })
-        })
-        .collect();
-    let prefix = AuthRepo::new(ctx.pool.clone())
-        .mcp_token_prefix(&user.id)
-        .await
-        .map_err(ApiError)?;
-    let require_dangerous = require_approval_dangerous(&ctx).await;
-    Ok(Json(json!({
-        "enabled": enabled,
-        "tools": tools,
-        "has_token": prefix.is_some(),
-        "token_prefix": prefix,
-        // The global switch for ordinary dangerous calls. Forced approval
-        // for personal actions and agent rules is independent of it.
-        "require_approval_dangerous": require_dangerous,
-        "approval_exempt_tools": exempt,
-    })))
+    let mut value = settings::status(&ctx.pool, &user.id).await?;
+    value["code_native"] = native::status(&ctx.pool).await?;
+    value["code_apis"] = Value::Array(REST.status(&ctx.pool).await);
+    Ok(Json(value))
 }
 
 /// `GET /mcp/otto-server/enabled` — the LIGHT read behind every agent
@@ -1773,12 +1634,15 @@ pub async fn otto_server_enabled(
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
     // `?profiles=a,b`: the resolved `ToolFilter` a stdio bridge narrows by.
-    let profile =
-        otto_mcp::profiles::resolve_param(&ctx.pool, q.get("profiles").map(String::as_str))
-            .await
-            .map_err(ApiError)?;
-    let on = enabled_tools(&ctx).await;
-    let outward_on = outward_enabled(&ctx).await;
+    let code_mode = q.get("mode").is_some_and(|m| m == "code");
+    let raw = q.get("profiles").map(String::as_str);
+    let profile = if code_mode {
+        otto_mcp::profiles::resolve_param_strict(&ctx.pool, raw).await?
+    } else {
+        otto_mcp::profiles::resolve_param(&ctx.pool, raw).await?
+    };
+    let on = enabled_tools(&ctx.pool).await;
+    let outward_on = outward_enabled(&ctx.pool).await;
     let enabled: Vec<&str> = otto_tool_specs_cached()
         .iter()
         .filter_map(|t| t["name"].as_str())
@@ -1791,6 +1655,18 @@ pub async fn otto_server_enabled(
         Some(sid) => crate::ui_bridge::caller_granted(&ctx, sid).await,
         None => false,
     };
+    let mut enabled: Vec<String> = enabled.into_iter().map(str::to_owned).collect();
+    if code_mode {
+        if auth.mcp_scope.is_none() {
+            enabled.extend(native::enabled(&ctx.pool).await?);
+        }
+        enabled.extend(
+            REST.visible(&ctx.pool, &auth)
+                .await
+                .into_iter()
+                .map(|s| format!("otto.{s}")),
+        );
+    }
     Ok(Json(json!({
         "enabled": enabled,
         "outward_enabled": outward_on,
@@ -1853,6 +1729,8 @@ pub async fn record_tool_call(
 
 #[derive(Deserialize)]
 pub struct OttoServerConfigReq {
+    pub code_apis: Option<Vec<String>>,
+    pub code_native: Option<Vec<String>>,
     pub enabled: Option<bool>,
     pub tools: Option<Vec<String>>,
     /// Compatibility shim over the auto-approve rules: the COMPLETE set of
@@ -1907,6 +1785,18 @@ pub async fn otto_server_config(
             ))));
         }
     }
+    if let Some(names) = req.code_native.as_ref() {
+        crate::mcp_auto_approve::require_human(&auth).map_err(ApiError)?;
+        ctx.audit(native::configure(&ctx.pool, &auth, names).await?)
+            .await;
+    }
+    if let Some(apis) = req.code_apis.as_ref() {
+        if !crate::ui_bridge::is_human(&auth) {
+            return Err(Error::Forbidden("A person must enable REST operations".into()).into());
+        }
+        ctx.audit(REST.configure(&ctx.pool, &auth, apis).await?)
+            .await;
+    }
     if let Some(en) = req.enabled {
         settings
             .put("mcp_otto_server_enabled", &json!(en))
@@ -1950,7 +1840,7 @@ pub async fn otto_server_config(
     // so re-enabling a tool starts from the secure default (gated).
     if requested_exempt.is_some() || req.tools.is_some() {
         let current_exempt = current_exempt_tools(&ctx).await?;
-        let enabled_now = enabled_tools(&ctx).await;
+        let enabled_now = enabled_tools(&ctx.pool).await;
         let next = prune_exempt_tools(
             requested_exempt.as_ref().unwrap_or(&current_exempt),
             &enabled_now,
@@ -2001,36 +1891,6 @@ pub async fn otto_server_config(
 }
 
 // ===========================================================================
-// MCP `tools/list` projection (scope-aware) — shared by the HTTP transport.
-// ===========================================================================
-
-/// The MCP `tools/list` payload for a caller, as `[{name, description,
-/// inputSchema}]`. A tool appears iff it is in the server's globally-enabled set
-/// AND permitted by the caller's per-token [`McpScope`] (`None` ⇒ no per-token
-/// narrowing — a normal token sees every enabled tool). This is what makes a
-/// read-only token never even *see* a mutating tool, and a workspace/tool-scoped
-/// token see only its slice. Listing is independent of the master on/off switch
-/// (so clients can introspect); execution still honours it in [`governed_invoke`].
-pub(crate) async fn mcp_tools_list(ctx: &ServerCtx, scope: Option<&McpScope>) -> Vec<Value> {
-    let enabled = enabled_tools(ctx).await;
-    otto_tool_specs_cached()
-        .iter()
-        .filter(|s| {
-            let name = s.get("name").and_then(Value::as_str).unwrap_or("");
-            let bare = name.strip_prefix("otto.").unwrap_or(name);
-            if !enabled.iter().any(|e| e == bare) {
-                return false;
-            }
-            match scope {
-                None => true,
-                Some(sc) => sc.deny_reason(bare, tool_is_mutating(bare), None).is_none(),
-            }
-        })
-        .map(|s| json!({"name": s["name"], "description": s["description"], "inputSchema": s["inputSchema"]}))
-        .collect()
-}
-
-// ===========================================================================
 // MCP token management — multiple scoped tokens per user (the access layer).
 //   GET    /mcp/tokens        list all (admin)
 //   POST   /mcp/tokens        mint a scoped token (admin)
@@ -2077,7 +1937,7 @@ pub async fn create_mcp_token(
             .collect();
         for t in tools {
             let bare = t.strip_prefix("otto.").unwrap_or(t);
-            if !known.iter().any(|k| k == bare) {
+            if !known.iter().any(|k| k == bare) && REST.spec(bare).is_none() {
                 return Err(ApiError(Error::Invalid(format!("unknown otto tool '{t}'"))));
             }
         }
@@ -2543,7 +2403,7 @@ mod tests {
         let denied = enforce_invoke_profile(&db, &empty_q, Some("git"), "otto.run_workflow")
             .await
             .expect_err("workflow must be denied under git profile");
-        assert!(matches!(denied.0, Error::Forbidden(_)));
+        assert!(matches!(denied, Error::Forbidden(_)));
 
         // Query `?profile=` also enforced; unknown profile fails closed.
         let mut q = std::collections::HashMap::new();
@@ -2551,13 +2411,13 @@ mod tests {
         let missing = enforce_invoke_profile(&db, &q, None, "otto.list_repos")
             .await
             .expect_err("unknown profile must fail closed");
-        assert!(matches!(missing.0, Error::Invalid(_) | Error::NotFound(_)));
+        assert!(matches!(missing, Error::Invalid(_) | Error::NotFound(_)));
 
         // Conflicting query + body profiles fail closed with Invalid (400).
         q.insert("profile".into(), "git".into());
         let conflict = enforce_invoke_profile(&db, &q, Some("database"), "otto.list_repos")
             .await
             .expect_err("conflicting profile params must fail closed");
-        assert!(matches!(conflict.0, Error::Invalid(_)));
+        assert!(matches!(conflict, Error::Invalid(_)));
     }
 }

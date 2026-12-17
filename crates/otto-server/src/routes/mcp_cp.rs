@@ -11,7 +11,7 @@ use otto_state::{GrantsRepo, NewAuditEntry, SettingsRepo, WorkspacesRepo};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::auth::{require_ws_role, CurrentUser};
+use crate::auth::{require_ws_role, CurrentAuthContext, CurrentUser};
 use crate::error::{ApiError, ApiResult};
 use crate::state::ServerCtx;
 
@@ -27,6 +27,21 @@ async fn require_mcp_admin(ctx: &ServerCtx, user: &User) -> ApiResult<()> {
     } else {
         Err(Error::Forbidden("requires mcp:admin".into()).into())
     }
+}
+
+/// CP24b searches the same global switches as the settings page, including
+/// the disabled ones. Only a human can see this preview. Never supply this
+/// catalog to an agent or use it as an authorization check.
+pub async fn find_tools(
+    CurrentAuthContext(auth): CurrentAuthContext,
+    Json(req): Json<otto_mcp::code_mode::FindTools>,
+) -> ApiResult<Json<Value>> {
+    crate::auth::require_human(&auth)?;
+    let page = req
+        .search(&crate::mcp_outward::rest::REST)
+        .await
+        .map_err(Error::Invalid)?;
+    Ok(Json(page))
 }
 
 /// `POST /api/v1/mcp/tokens/{id}/rotate` — replace one MCP token, preserving
@@ -80,7 +95,11 @@ pub async fn get_session_attach(
     let value = SettingsRepo::new(ctx.pool.clone())
         .get(otto_state::OTTO_MCP_ENABLED_KEY)
         .await?;
+    let code_mode = SettingsRepo::new(ctx.pool.clone())
+        .get(&format!("mcp_code_mode.{wid}"))
+        .await?;
     Ok(Json(json!({
+        "code_mode":code_mode.is_some_and(|v|v==true),
         "workspace_id": wid,
         "attached": otto_state::otto_mcp_enabled_for(value.as_ref(), &wid),
     })))
@@ -89,6 +108,7 @@ pub async fn get_session_attach(
 #[derive(Deserialize)]
 pub struct SessionAttachReq {
     pub enabled: bool,
+    pub code_mode: Option<bool>,
 }
 
 /// `PATCH /api/v1/workspaces/{wid}/mcp/session-attach` — persist a workspace
@@ -97,12 +117,17 @@ pub async fn set_session_attach(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
     Path(wid): Path<Id>,
+    CurrentAuthContext(auth): CurrentAuthContext,
     Json(req): Json<SessionAttachReq>,
 ) -> ApiResult<Json<Value>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
     require_mcp_admin(&ctx, &user).await?;
 
     let settings = SettingsRepo::new(ctx.pool.clone());
+    let key = format!("mcp_code_mode.{wid}");
+    if req.code_mode.is_some() && !crate::ui_bridge::is_human(&auth) {
+        return Err(Error::Forbidden("Only a person may change Code Mode".into()).into());
+    }
     let current = settings.get(otto_state::OTTO_MCP_ENABLED_KEY).await?;
     let all_ids: Vec<String> = WorkspacesRepo::new(ctx.pool.clone())
         .list_all()
@@ -114,17 +139,21 @@ pub async fn set_session_attach(
     settings
         .put(otto_state::OTTO_MCP_ENABLED_KEY, &next)
         .await?;
+    if let Some(mode) = req.code_mode {
+        settings.put(&key, &json!(mode)).await?;
+    }
+    let mode = settings.get(&key).await?.is_some_and(|v| v == true);
     ctx.audit(NewAuditEntry {
         user_id: Some(user.id.clone()),
         action: "mcp.session_attach.toggle".into(),
         target: Some(wid.clone()),
-        detail: Some(json!({ "enabled": req.enabled })),
+        detail: Some(json!({ "enabled": req.enabled,"code_mode":mode })),
         ip: None,
     })
     .await;
     Ok(Json(json!({
         "workspace_id": wid,
-        "attached": otto_state::otto_mcp_enabled_for(Some(&next), &wid),
+        "attached": otto_state::otto_mcp_enabled_for(Some(&next), &wid),"code_mode":mode,
     })))
 }
 

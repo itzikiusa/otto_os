@@ -54,9 +54,19 @@ you've clicked Allow.
   (checked while on).
 - **Deny** stops the prompt from coming back for a minute. After that, a new
   call asks again.
-- Only you (the session's owner) or an admin can grant it, and only from the
-  Otto UI. The route refuses session and MCP tokens, so an agent can't grant
+- Only the session owner can grant it. An authorized administrator can revoke it. The route refuses session and MCP tokens, so an agent can't grant
   itself.
+
+### Code Mode sessions
+
+[Code Mode](./mcp-control-plane.md#code-mode-v2) keeps two tools in the agent's initial list. UI commands remain individually selectable in the control plane. An owner can disable them or narrow the session profile.
+
+1. Search using `otto_search` with `{"query":"open the pull request screen"}`. Before consent the session sees a single request for UI control if both the request and its underlying `ui_state` tool are available.
+2. Run `return call("otto_ui_request_control", {});` on its own. Wait for **Allow for this session**. Respect **Deny** and **Stop**.
+3. Search again. With a Git repository open, the program `return call("otto_ui_git_tab", {tab:"prs"});` switches to its Pull requests tab. The optional `repo_id` selects another registered repository.
+4. **Stop** removes the UI commands from the session's search and blocks further commands. A program built before the change still has to pass the live permission check.
+
+An unbound external client can discover an enabled outward UI schema. It cannot use the schema to control a window. A session's UI grant also leaves separate write confirmations and Code Mode REST approvals in force.
 
 ### Threads
 

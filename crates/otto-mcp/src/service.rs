@@ -1537,6 +1537,47 @@ impl PendingAuditRow {
         }
     }
 
+    /// Finalize an outward operation under its own name, including in a program.
+    pub async fn finish_outward(
+        mut self,
+        result: otto_core::Result<Value>,
+        started: std::time::Instant,
+        auto: Option<&Value>,
+    ) -> Value {
+        let latency = started.elapsed().as_millis() as i64;
+        let mut env = match result {
+            Ok(value) => {
+                let bytes = serde_json::to_vec(&value)
+                    .map(|v| v.len() as i64)
+                    .unwrap_or(0);
+                let _ = self
+                    .repo
+                    .finalize(&self.id, true, None, Some(latency), Some(bytes), None)
+                    .await;
+                self.disarm();
+                serde_json::json!({"decision":"allowed","executed":true,"content":value})
+            }
+            Err(e) => {
+                let err = otto_core::redact::redact_text(&e.to_string()).value;
+                self.finish_error(&err, started).await;
+                serde_json::json!({"decision":"error","executed":true,"is_error":true,"content":{"error":err}})
+            }
+        };
+        if let Some(by) = auto {
+            env["auto_approved_by"] = by.clone();
+        }
+        env
+    }
+
+    pub async fn finish_error(mut self, message: &str, started: std::time::Instant) {
+        let latency = started.elapsed().as_millis() as i64;
+        let _ = self
+            .repo
+            .finalize(&self.id, false, Some(message), Some(latency), None, None)
+            .await;
+        self.disarm();
+    }
+
     /// The caller finalizes the row itself.
     pub fn disarm(&mut self) {
         self.armed = false;

@@ -34,6 +34,15 @@
   }
   let { tools, patch, reload, disabled, approvalsOn, settings, rules, onrule }: Props = $props();
 
+  let searchField: HTMLInputElement;
+
+  export async function reveal(name: string) {
+    filterInput = filter = name;
+    await tick();
+    searchField.focus({ preventScroll: true });
+    searchField.scrollIntoView({ block: 'center' });
+  }
+
   let filterInput = $state('');
   let filter = $state('');
   $effect(() => {
@@ -216,7 +225,7 @@
     </p>
   {/if}
   <div class="selection-bar">
-    <input dir="ltr" class="input filter" type="search" placeholder="Search tools…" bind:value={filterInput} aria-label="Search tools" />
+    <input dir="ltr" bind:this={searchField} class="input filter" type="search" placeholder="Search tools…" bind:value={filterInput} aria-label="Search tools" />
     <ToolSelection scope={scopeLabel} count={selected} total={matches.length} disabled={off || pendingSearch}
       change={all => void setSelection(matches, all, scopeLabel)} />
   </div>

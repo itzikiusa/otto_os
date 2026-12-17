@@ -363,6 +363,7 @@ fn mcp_and_ui_control_routes() -> Router<ServerCtx> {
             get(crate::mcp_outward::otto_server_status)
                 .patch(crate::mcp_outward::otto_server_config),
         )
+        .route("/mcp/otto-server/search", post(mcp_cp::find_tools))
         // The light enabled-names read every agent session's stdio bridge
         // polls (tools/list + governed calls), instead of the full status.
         .route(

@@ -103,6 +103,7 @@ use crate::config::Config;
 // `mcp_tools/budgets.rs`.
 mod budgets;
 // Session credentials (env / Codex creds file): `mcp_tools/creds.rs`.
+mod code;
 mod creds;
 use creds::load_creds;
 #[cfg(test)]
@@ -142,6 +143,7 @@ const TEXT_CALL_TIMEOUT: Duration = otto_core::mcp_budgets::TEXT_CALL_TIMEOUT;
 
 /// Runtime context shared by all tool handlers.
 struct Ctx {
+    code_mode: bool,
     http: reqwest::Client,
     /// Base URL of the running daemon, e.g. `http://127.0.0.1:7700`.
     base: String,
@@ -615,10 +617,12 @@ impl Ctx {
     }
 
     async fn fetch_enabled_info(&self) -> Result<EnabledInfo, String> {
-        match self
-            .get_json(&profile::enabled_path(self.profiles.as_deref()))
-            .await
-        {
+        let mut path = profile::enabled_path(self.profiles.as_deref());
+        if self.code_mode {
+            path.push(if path.contains('?') { '&' } else { '?' });
+            path.push_str("mode=code");
+        }
+        match self.get_json(&path).await {
             Ok(v) => Ok(EnabledInfo {
                 names: v["enabled"]
                     .as_array()
@@ -634,7 +638,7 @@ impl Ctx {
             // A daemon older than this bridge has no light route: fall back to
             // the full status only when no profile restriction was requested
             // (a profile-scoped session must fail closed, never widen).
-            Err(e) if e.contains("404") && self.profiles.is_none() => {
+            Err(e) if !self.code_mode && e.contains("404") && self.profiles.is_none() => {
                 let v = self.get_json("/mcp/otto-server").await?;
                 Ok(EnabledInfo {
                     names: v["tools"]
@@ -1498,7 +1502,9 @@ async fn ui_request_control(ctx: &Ctx) -> Result<(Value, bool), String> {
             .await
             .is_some_and(|info| info.ui_granted),
     };
-    let note = if granted {
+    let note = if granted && ctx.code_mode {
+        "UI control is allowed for this session. Use otto_search again to discover the allowed UI commands."
+    } else if granted {
         "UI control is allowed for this session: the otto_ui_* tools are now in your tool list \
          (re-list tools if your client did not refresh)."
     } else {
@@ -1580,6 +1586,29 @@ fn tool_result(value: &Value, is_error: bool) -> Value {
 /// Handle a single decoded JSON-RPC request, returning the response to write
 /// (or `None` for a notification, which gets no reply).
 async fn handle(ctx: &Ctx, msg: Value) -> Option<Value> {
+    if ctx.code_mode {
+        let id = msg.get("id")?.clone();
+        match msg["method"].as_str() {
+            Some("tools/list") => {
+                return Some(rpc_ok(id, json!({"tools":otto_mcp::code_mode::specs()})))
+            }
+            Some("tools/call") => {
+                let params = &msg["params"];
+                let env = otto_mcp::code_mode::run(
+                    ctx,
+                    params["name"].as_str().unwrap_or_default(),
+                    params.get("arguments").unwrap_or(&json!({})),
+                )
+                .await;
+                return Some(rpc_ok(id, tool_result(&env, env["is_error"] == true)));
+            }
+            _ => {}
+        }
+    }
+    handle_v1(ctx, msg).await
+}
+
+async fn handle_v1(ctx: &Ctx, msg: Value) -> Option<Value> {
     let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
     // Notifications carry no `id` and MUST NOT be answered — nor executed:
     // a notification-form `tools/call` would run a tool (possibly a writer)
@@ -1784,6 +1813,7 @@ pub async fn run() -> Result<(), String> {
 
     let mut ctx = Ctx::new(http, base, token, session_id, workspace_id, source, audit);
     ctx.profiles = profiles;
+    ctx.code_mode = creds.code_mode || args.iter().any(|s| s == "--code-mode");
     if !is_vault_docs_reviewer(ctx.source.as_deref()) {
         ctx.restart_marker = reconnect::RestartMarker::local(&ctx.base, &Config::load()).await;
     }
@@ -1802,6 +1832,7 @@ impl Ctx {
         audit: bool,
     ) -> Self {
         Ctx {
+            code_mode: false,
             http,
             base,
             token,

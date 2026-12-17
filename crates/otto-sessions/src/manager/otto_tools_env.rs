@@ -70,6 +70,7 @@ pub(super) fn write_codex_creds(
     workspace_id: &str,
     source: Option<&str>,
     profiles: &str,
+    code_mode: bool,
 ) -> std::io::Result<std::path::PathBuf> {
     let path = codex_creds_path(session_id);
     if let Some(parent) = path.parent() {
@@ -82,6 +83,7 @@ pub(super) fn write_codex_creds(
         "workspace_id": workspace_id,
         "source": source,
         "profiles": profiles,
+        "code_mode": code_mode,
     })
     .to_string();
     std::fs::write(&path, body)?;

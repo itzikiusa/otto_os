@@ -483,7 +483,10 @@ fn mcp_policy(p: &str, get: bool) -> PolicyDecision {
     if p == "/mcp/tool-calls" {
         return Exempt;
     }
-    if p == "/mcp/gateway/tools" || p == "/mcp/gateway/invoke" {
+    if matches!(
+        p,
+        "/mcp/gateway/tools" | "/mcp/gateway/invoke" | "/mcp/otto-server/search"
+    ) {
         return Require(Mcp, View);
     }
     if p.starts_with("/mcp/") || p.starts_with("/workspaces/{wid}/mcp/") {
@@ -1185,6 +1188,7 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     | "/workspaces/{id}/lsp/install"
                     // MCP governance + the servers it spawns (`command`/`args`).
                     | "/mcp/otto-server"
+                    | "/mcp/otto-server/search"
                     | "/mcp/auto-approve"
                     | "/mcp/auto-approve/slack-preview"
                     | "/mcp/auto-approve/{id}"

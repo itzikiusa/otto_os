@@ -2,6 +2,8 @@ import { api } from '../../lib/api/client';
 import type {
   CreateMcpAutoApproveReq,
   Id,
+  McpFindToolsReq,
+  McpFindToolsResp,
   McpApproval,
   McpApprovalCursor,
   McpApprovalPage,
@@ -24,6 +26,8 @@ export interface McpGatewayToolRow {
 }
 
 export const mcpCpExtraApi = {
+  findTools: (body: McpFindToolsReq) =>
+    api.post<McpFindToolsResp>('/mcp/otto-server/search', body),
   /** A workspace's members — names for the approval "requested/decided by" labels. */
   members: (wsId: Id) => api.get<MemberEntry[]>(`/workspaces/${encodeURIComponent(wsId)}/members`),
   approvalsPaged: async (

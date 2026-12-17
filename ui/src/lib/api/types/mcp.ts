@@ -464,8 +464,12 @@ export interface McpOttoToolInfo {
   auto_approved_by?: McpAutoApproveRef[];
 }
 
+export type { McpCodeCall, McpFindToolsReq, McpFindToolsResp } from './mcpCode';
+
 /** `GET /mcp/otto-server` (+ `PATCH` reply, which may also carry `token` once). */
 export interface McpOttoServerStatus {
+  code_apis?: McpOttoToolInfo[];
+  code_native?: McpOttoToolInfo[];
   enabled: boolean;
   tools: McpOttoToolInfo[];
   has_token: boolean;
@@ -649,6 +653,8 @@ export interface UpdateMcpAutoApproveReq {
 
 /** `PATCH /mcp/otto-server`. */
 export interface UpdateMcpOttoServerReq {
+  code_apis?: string[];
+  code_native?: string[];
   enabled?: boolean;
   tools?: string[];
   /** Compatibility shim over the auto-approve rules: the COMPLETE set of
@@ -714,12 +720,14 @@ export interface RotateMcpTokenResp {
 /** `GET` / `PATCH /workspaces/{wid}/mcp/session-attach` — whether sessions spawned in the
  * workspace get Otto's built-in `otto` MCP tool server (`otto_mcp_enabled`, per-workspace). */
 export interface McpSessionAttach {
+  code_mode?: boolean;
   workspace_id: Id;
   attached: boolean;
 }
 
 /** `PATCH /workspaces/{wid}/mcp/session-attach`. */
 export interface UpdateMcpSessionAttachReq {
+  code_mode?: boolean;
   enabled: boolean;
 }
 

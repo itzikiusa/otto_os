@@ -209,10 +209,12 @@ fn codex_creds_preserve_session_source_for_mcp_policy() {
         "workspace",
         Some("vault-docs-review"),
         "database,issues",
+        true,
     )
     .unwrap();
     let value: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(value["code_mode"], true);
     assert_eq!(value["source"], serde_json::json!("vault-docs-review"));
     // Codex's `otto` server reads its MCP profile from the same file.
     assert_eq!(value["profiles"], serde_json::json!("database,issues"));
@@ -1516,8 +1518,16 @@ async fn lifecycle_mutations_wait_for_in_flight_restart() {
 /// delete it too. Returns (`id`'s three files, the neighbour's file).
 fn seed_credential_files(id: &Id) -> (Vec<std::path::PathBuf>, std::path::PathBuf) {
     let env = std::collections::BTreeMap::from([("API_KEY".to_string(), "s3cret".to_string())]);
-    let creds =
-        write_codex_creds(id, "tok", "http://127.0.0.1:7700", "ws", None, "default").unwrap();
+    let creds = write_codex_creds(
+        id,
+        "tok",
+        "http://127.0.0.1:7700",
+        "ws",
+        None,
+        "default",
+        false,
+    )
+    .unwrap();
     let mut own = vec![creds];
     for server in ["a", "b"] {
         let path = codex_server_env_path(id, server);

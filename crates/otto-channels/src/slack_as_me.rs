@@ -36,7 +36,7 @@ fn bound_session(auth: &AuthContext) -> Option<&otto_core::Id> {
 
 /// A person's own credential (not an agent's, an MCP token's or a share link).
 pub(crate) fn is_human(auth: &AuthContext) -> bool {
-    bound_session(auth).is_none() && !auth.mcp_only && !auth.is_scoped()
+    auth.is_human()
 }
 
 /// The personal agent a session's server-owned meta runs as — read the way

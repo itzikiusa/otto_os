@@ -81,11 +81,17 @@ async fn audit(ctx: &dyn McpCtx, user: &otto_core::domain::User, verb: &str, p: 
 /// The groups with their member tools: every outward-catalog tool of the
 /// group plus its exact names (session-only native tools included), and the
 /// prefix families it also covers.
-fn groups_view() -> Vec<Value> {
+fn groups_view(rest: &std::collections::BTreeSet<String>) -> Vec<Value> {
     let catalog: Vec<&str> = crate::outward::otto_tool_specs_cached()
         .iter()
         .filter_map(|s| s["name"].as_str())
         .map(canonical)
+        .chain(
+            crate::code_mode::native::TOOLS
+                .iter()
+                .map(|(name, ..)| canonical(name)),
+        )
+        .chain(rest.iter().map(String::as_str))
         .collect();
     GROUPS
         .iter()
@@ -113,6 +119,7 @@ async fn list_profiles(
     Extension(AuthUser(_user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Value>> {
     let profiles = repo(&ctx).list().await?;
+    let rest = crate::code_mode::rest::enabled(ctx.mcp_pool()).await;
     let default_id = profiles
         .iter()
         .find(|p| p.is_default)
@@ -120,7 +127,7 @@ async fn list_profiles(
         .unwrap_or_else(|| otto_state::FULL_PROFILE_ID.to_string());
     Ok(Json(json!({
         "profiles": profiles,
-        "groups": groups_view(),
+        "groups": groups_view(&rest),
         "default_id": default_id,
     })))
 }

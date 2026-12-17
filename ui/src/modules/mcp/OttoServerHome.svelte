@@ -15,6 +15,8 @@
   import McpConnectionHelp from './McpConnectionHelp.svelte';
   import type { CatalogRead, ClientObservation, Symptom, Transport } from './connectionSummary';
   import ExposePanel from './ExposePanel.svelte';
+  import FindTool from './FindTool.svelte';
+  import CodeApiAccess from './CodeApiAccess.svelte';
   import ToolCatalog from './ToolCatalog.svelte';
   import { byCategory } from './toolCatalog';
   import AutoApprovePanel from './AutoApprovePanel.svelte';
@@ -35,6 +37,16 @@
   }
 
   let { wsId, refreshKey = 0, onaudit }: Props = $props();
+  let catalog = $state<ToolCatalog>();
+  let nativeTools = $state<CodeApiAccess>();
+  let restTools = $state<CodeApiAccess>();
+
+  function revealTool(name: string) {
+    if (status?.code_native?.some(t => t.name === name)) void nativeTools?.reveal(name);
+    else if (status?.code_apis?.some(t => t.name === name)) void restTools?.reveal(name);
+    else void catalog?.reveal(name);
+  }
+
   let rulePanel = $state<AutoApprovePanel>();
   let rules = $state.raw<McpAutoApproveRule[]>([]);
 
@@ -59,7 +71,7 @@
   // Global `mcp_require_approval_dangerous` — when off, nothing asks at all.
   const approvalsOn = $derived(status?.require_approval_dangerous ?? true);
   /** Every tool by category — the token picker in ExposePanel. */
-  const allGroups = $derived(byCategory(tools));
+  const allGroups = $derived(byCategory([...tools, ...(status?.code_apis ?? []).filter(op => op.enabled)]));
   const gatewayNames = $derived([...new Set(gatewayTools.map((tool) => tool.name))]);
   const shownGatewayNames = $derived(gatewayNames.slice(0, 60));
   const gatewayState = $derived(gatewayView(wsId, gatewayLoading, gatewayError, gatewayNames.length));
@@ -150,26 +162,27 @@
     }
   }
 
-  async function updateAttach(enabled: boolean, input: HTMLInputElement): Promise<void> {
+  async function updateAttach(enabled: boolean, input: HTMLInputElement, code_mode?: boolean): Promise<void> {
     const id = wsId;
     if (!id || !attach || attachBusy) return;
-    const reported = attach.attached; // the box goes back to it if the save fails
+    const reported = code_mode === undefined ? attach.attached : !!attach.code_mode; // the box goes back to it if the save fails
     const generation = ++attachGeneration;
     attachBusy = true;
     attachError = null;
     try {
-      const next = await mcpCpExtraApi.setSessionAttach(id, { enabled });
+      const next = await mcpCpExtraApi.setSessionAttach(id, { enabled, code_mode });
       if (wsId !== id || generation !== attachGeneration) return;
       attach = next;
       toasts.success(
-        enabled ? 'Attached to sessions' : 'Detached from sessions',
+        code_mode === undefined ? (enabled ? 'Attached to sessions' : 'Detached from sessions')
+          : (code_mode ? 'Code Mode enabled' : 'Classic tools enabled'),
         'Applies to sessions started from now on.',
       );
     } catch (e) {
       if (wsId !== id || generation !== attachGeneration) return;
       // Put the box back: the daemon still has the old value.
       input.checked = reported;
-      toastError(enabled ? 'Couldn’t attach to sessions' : 'Couldn’t detach from sessions', e);
+      toastError('Couldn’t update session tools', e);
     } finally {
       if (wsId === id && generation === attachGeneration) attachBusy = false;
     }
@@ -233,7 +246,7 @@
     <summary data-testid="mcp-access-summary">
       Tool access
       {#if attachState === 'ready' && status}
-        <span class="muted small">{Number(!!attach?.attached) + Number(status.enabled)} of 2 on</span>
+        <span class="muted small">{Number(!!attach?.attached) + Number(status.enabled)} of 2 on{attach?.code_mode ? ' · Code Mode' : ''}</span>
       {/if}
     </summary>
   <section class="hero">
@@ -252,10 +265,21 @@
           onchange={(event) => void updateAttach(event.currentTarget.checked, event.currentTarget)}
         />
         <span class="switchcopy">
-          <strong>Give sessions in {ws.current?.name ?? 'this workspace'} Otto’s read-only tools</strong>
+          <strong>Give sessions in {ws.current?.name ?? 'this workspace'} Otto’s {attach.code_mode ? 'Code Mode tools' : 'read-only tools'}</strong>
           <span class="muted small">Sessions started from now on get them (ottod mcp-tools).</span>
         </span>
       </label>
+      {#if attach.code_mode !== undefined}
+        <label class="switchrow">
+          <input type="checkbox" data-testid="mcp-code-mode" checked={attach.code_mode}
+            disabled={attachBusy || !isMcpAdmin || !attach.attached}
+            onchange={e => void updateAttach(attach!.attached, e.currentTarget, e.currentTarget.checked)} />
+          <span class="switchcopy">
+            <strong>Use Code Mode (v2) in new sessions</strong>
+            <span class="muted small">Agents get search and execute. Tool permissions and approvals still apply to each call. Turn off for the classic v1 list.</span>
+          </span>
+        </label>
+      {/if}
       {/key}
     {:else}
       <p class="muted small">Select a workspace to manage session attachment.</p>
@@ -277,6 +301,17 @@
   </section>
 
   </details>
+  {#if status?.code_native}
+    <FindTool {status} reveal={revealTool} />
+  {/if}
+  {#if status?.code_native?.length}
+    <CodeApiAccess bind:this={nativeTools} native operations={status.code_native} disabled={saving || !isMcpAdmin}
+      save={code_native => patch({ code_native })} />
+  {/if}
+  {#if status?.code_apis?.length}
+    <CodeApiAccess bind:this={restTools} operations={status.code_apis} disabled={saving || !isMcpAdmin}
+      save={code_apis => patch({ code_apis })} />
+  {/if}
   <AutoApprovePanel bind:this={rulePanel} {isMcpAdmin} {onaudit} onrules={(list) => (rules = list)}
     revision={rulesRevision + refreshKey} onchange={() => void load()} />
   {/snippet}
@@ -284,7 +319,7 @@
   {#if loading && !status}
     <LoadState what="Otto’s tools" loading empty rows={3} />
   {:else if status}
-    <ToolCatalog {tools} {patch} {settings} {rules} onrule={(id) => void rulePanel?.reveal(id)}
+    <ToolCatalog bind:this={catalog} {tools} {patch} {settings} {rules} onrule={(id) => void rulePanel?.reveal(id)}
       reload={afterRuleChange} disabled={saving || !isMcpAdmin} {approvalsOn} />
   {/if}
 
@@ -306,7 +341,7 @@
         </div>
       {/if}
     </div>
-    <p class="small" data-testid="mcp-builtin-tools">{builtInToolsLine(attachState, attach)} — Otto’s read-only tool server (<code>ottod mcp-tools</code>).</p>
+    <p class="small" data-testid="mcp-builtin-tools">{builtInToolsLine(attachState, attach)}{#if attachState === 'ready' && attach?.attached && attach.code_mode} · New sessions receive <code>otto_search</code> and <code>otto_execute</code>.{:else} — Otto’s read-only tool server (<code>ottod mcp-tools</code>).{/if}</p>
     {#if gatewayState === 'no-workspace'}
       <p class="muted small">Select a workspace to inspect its gateway tools.</p>
     {:else if gatewayState === 'error'}

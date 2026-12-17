@@ -166,7 +166,7 @@ pub async fn preview(
         .map_err(ApiError)?;
     let outcome =
         |decision: &str, reason: &str| Ok(Json(json!({"decision":decision,"reason":reason})));
-    if !mcp_outward::enabled_tools(&ctx)
+    if !mcp_outward::settings::enabled_tools(&ctx.pool)
         .await
         .iter()
         .any(|t| t == tool)
@@ -221,7 +221,7 @@ pub async fn preview(
             json!({"decision":"mandatory","reason":reason,"personal_target":personal_target(resolved)}),
         ));
     }
-    if !mcp_outward::require_approval_dangerous(&ctx).await {
+    if !mcp_outward::settings::require_approval_dangerous(&ctx.pool).await {
         return outcome(
             "allowed",
             "The default approval gate is off for ordinary bot calls.",
