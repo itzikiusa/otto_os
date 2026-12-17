@@ -16,6 +16,7 @@
   import type { AttributionQuery, AttributionRow, AttributionDim } from './types';
   import { DIM_LABELS } from './types';
   import { formatCount, formatUsd } from '../../lib/metric-format';
+  import { TableWindow } from '../../lib/tableWindow.svelte';
 
   // The current look-back window; `onrows` hands the rows and dimension shown
   // to the page so its Export saves exactly what is on screen.
@@ -23,7 +24,9 @@
   const rawRetentionDays = $derived(usage.status?.retention_days ?? null);
   const partialRetention = $derived(rawRetentionDays !== null && rawRetentionDays > 0 && days > rawRetentionDays);
   let selectedDim: AttributionDim = $state('origin');
-  let rows: AttributionRow[] = $state([]);
+  let rows: AttributionRow[] = $state.raw([]);
+  let wrapEl = $state<HTMLDivElement | null>(null);
+  const tw = new TableWindow(80, 15);
 
 
   const DIMS: AttributionDim[] = [
@@ -93,11 +96,24 @@
     usage.summaryRevision;
   });
 
-  const totalCost = $derived(rows.reduce((s, r) => s + r.cost_usd, 0));
-  const totalTokens = $derived(rows.reduce((s, r) => s + r.tokens, 0));
+  const totals = $derived.by(() => {
+    let cost = 0, tokens = 0;
+    for (let i = 0; i < rows.length; i++) {
+      cost += rows[i].cost_usd;
+      tokens += rows[i].tokens;
+    }
+    return { cost, tokens };
+  });
+  const totalCost = $derived(totals.cost);
+  const totalTokens = $derived(totals.tokens);
 
   const estimate = $derived(usageUi.chartMetric === 'cost');
   const sorted = $derived(estimate ? rows : [...rows].sort((a,b) => b.tokens - a.tokens));
+  const win = $derived(tw.range(sorted.length));
+  $effect(() => {
+    void win;
+    tw.measure(wrapEl);
+  });
   function pct(row: AttributionRow): number {
     const total = estimate ? totalCost : totalTokens;
     return total > 0 ? ((estimate ? row.cost_usd : row.tokens) / total) * 100 : 0;
@@ -162,7 +178,7 @@
         body={ATTRIBUTION_EMPTY_BODY}
       />
     {/snippet}
-    <div class="attr-table-wrap" use:scrollFocus role="region" aria-label="Usage by {DIM_LABELS[selectedDim].toLowerCase()} table">
+    <div class="attr-table-wrap" bind:this={wrapEl} bind:clientHeight={tw.viewH} onscroll={tw.onscroll} use:scrollFocus role="region" aria-label="Usage by {DIM_LABELS[selectedDim].toLowerCase()} table">
       <table class="attr-table" aria-label="Usage by {DIM_LABELS[selectedDim].toLowerCase()}">
         <thead>
           <tr>
@@ -176,16 +192,18 @@
           </tr>
         </thead>
         <tbody>
-          {#each sorted as r (r.key)}
+          {#if win.top}<tr class="tw-spacer" aria-hidden="true"><td colspan={estimate ? 7 : 6} style:height="{win.top}px"></td></tr>{/if}
+          {#each sorted.slice(win.start, win.end) as r (r.key)}
+            {@const share = pct(r).toFixed(1)}
             <tr class="attr-row">
               <td class="col-key"><span class="attr-key" title={r.key}>{r.key}</span></td>
               <td class="col-bar">
                 <div class="bar-track">
-                  <div class="bar-fill" style="width: {pct(r).toFixed(1)}%"></div>
+                  <div class="bar-fill" style="width: {share}%"></div>
                 </div>
               </td>
               {#if estimate}<td class="col-cost">{formatUsd(r.cost_usd)}</td>{/if}
-              <td class="col-pct dim-pct">{pct(r).toFixed(1)}%</td>
+              <td class="col-pct dim-pct">{share}%</td>
               <td class="col-tokens" title="{r.tokens.toLocaleString()} tokens">{formatCount(r.tokens)}</td>
               <td class="col-sessions">{r.sessions}</td>
               <td class="col-copy">
@@ -200,6 +218,7 @@
               </td>
             </tr>
           {/each}
+          {#if win.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan={estimate ? 7 : 6} style:height="{win.bottom}px"></td></tr>{/if}
         </tbody>
         <tfoot>
           <tr class="attr-total">
@@ -221,6 +240,7 @@
   .attribution-panel {
     min-width: 0;
   }
+  .tw-spacer td { padding: 0; border: 0; }
 
   .attr-header {
     display: flex;

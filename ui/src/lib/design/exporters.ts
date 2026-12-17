@@ -5,6 +5,7 @@
 // helpers (`downloadSource`, `withExt`) stay beside it in
 // modules/product/design/exporters.ts, which re-exports these.
 import { renderMermaid } from '../render/mermaid';
+import type { ExcalidrawModuleLike } from '../excalidraw/excalidraw-build';
 
 /** Trigger a download of a Blob. */
 export function downloadBlob(blob: Blob, filename: string): void {
@@ -93,31 +94,29 @@ export async function mermaidToPng(source: string, filename: string): Promise<vo
 
 /** Excalidraw scene source → PNG blob via the library's exporter (lazy import). */
 export async function excalidrawToPng(source: string, dark: boolean): Promise<Blob> {
-  const Ex = await import('@excalidraw/excalidraw');
+  const Ex = (await import('@excalidraw/excalidraw')) as unknown as ExcalidrawModuleLike;
   const raw = JSON.parse(source) as { elements?: unknown[]; appState?: Record<string, unknown>; files?: unknown };
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const anyEx = Ex as any;
-  return anyEx.exportToBlob({
+  if (!Ex.exportToBlob) throw new Error('Excalidraw PNG exporter unavailable');
+  return Ex.exportToBlob({
     elements: raw.elements ?? [],
     appState: { ...(raw.appState ?? {}), exportWithDarkMode: dark, exportBackground: true },
     files: raw.files ?? null,
     mimeType: 'image/png',
     exportPadding: 24,
-  }) as Promise<Blob>;
+  });
 }
 
 /** Excalidraw scene source → SVG string via the library's exporter (lazy import). */
 export async function excalidrawToSvg(source: string, dark: boolean): Promise<string> {
-  const Ex = await import('@excalidraw/excalidraw');
+  const Ex = (await import('@excalidraw/excalidraw')) as unknown as ExcalidrawModuleLike;
   const raw = JSON.parse(source) as { elements?: unknown[]; appState?: Record<string, unknown>; files?: unknown };
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const anyEx = Ex as any;
-  const svg = (await anyEx.exportToSvg({
+  if (!Ex.exportToSvg) throw new Error('Excalidraw SVG exporter unavailable');
+  const svg = await Ex.exportToSvg({
     elements: raw.elements ?? [],
     appState: { ...(raw.appState ?? {}), exportWithDarkMode: dark, exportBackground: true },
     files: raw.files ?? null,
     exportPadding: 24,
-  })) as SVGSVGElement;
+  });
   return new XMLSerializer().serializeToString(svg);
 }
 

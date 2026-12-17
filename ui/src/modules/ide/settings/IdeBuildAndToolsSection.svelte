@@ -44,6 +44,7 @@
   let plTab = $state<'installed' | 'catalog' | 'source'>('installed');
   let plSource = $state('');
   let plBusy = $state(false);
+  const installedPluginSlugs = $derived(new Set(ide.plugins.map((p) => p.slug)));
 
   $effect(() => {
     if (section === 'build.ssh') void fetchSshConnections();
@@ -384,7 +385,7 @@
         {/if}
       {:else if plTab === 'catalog'}
         {#each ide.pluginCatalog as cat (cat.slug)}
-          {@const already = ide.plugins.some((p) => p.slug === cat.slug)}
+          {@const already = installedPluginSlugs.has(cat.slug)}
           <div class="srv-row pl-item">
             <div class="srv-copy">
               <span class="srv-name">{cat.name}</span>

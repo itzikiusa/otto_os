@@ -623,11 +623,16 @@ export function checksByTaskGroup(checks: readonly ThreadFlowCheck[], tasks: rea
     const names = new Set(c.task_ids.map((id) => groupOf.get(id) ?? ''));
     const [only] = names;
     const name = names.size === 1 && only ? only : WHOLE_CHANGE;
-    out.set(name, [...(out.get(name) ?? []), c]);
+    const bucket = out.get(name);
+    if (bucket) bucket.push(c); else out.set(name, [c]);
   }
   return [...out]
     .sort(([a], [b]) => Number(a === WHOLE_CHANGE) - Number(b === WHOLE_CHANGE) || a.localeCompare(b))
-    .map(([name, list]) => ({ name, checks: list, passed: list.filter((c) => c.status === 'passed').length, failing: list.filter((c) => c.status === 'failed' || c.status === 'needs_decision').length }));
+    .map(([name, list]) => {
+      let passed = 0, failing = 0;
+      for (const c of list) { if (c.status === 'passed') passed++; else if (c.status === 'failed' || c.status === 'needs_decision') failing++; }
+      return { name, checks: list, passed, failing };
+    });
 }
 
 /** A task group's state, in the rows' status words: passed only when every check passed. */
@@ -636,8 +641,13 @@ export const taskGroupStatus = (g: { checks: readonly unknown[]; passed: number;
 
 /** A task's linked checks: how many and how they stand. */
 export function taskCheckState(checks: readonly ThreadFlowCheck[], taskId: string): { total: number; passed: number; failing: number } {
-  const own = checks.filter((c) => c.task_ids.includes(taskId));
-  return { total: own.length, passed: own.filter((c) => c.status === 'passed').length, failing: own.filter((c) => c.status === 'failed' || c.status === 'needs_decision').length };
+  let total = 0, passed = 0, failing = 0;
+  for (const c of checks) {
+    if (!c.task_ids.includes(taskId)) continue;
+    total++;
+    if (c.status === 'passed') passed++; else if (c.status === 'failed' || c.status === 'needs_decision') failing++;
+  }
+  return { total, passed, failing };
 }
 
 /** A check's `source` as people read it: `record` is the Record Behaviour step's replay check. */
@@ -697,12 +707,13 @@ export interface ReviewRound {
 /** The run's review scores by round, latest first. */
 export function reviewRounds(run: Pick<ThreadFlowRun, 'review_scores'>): ReviewRound[] {
   const byRound = new Map<number, ReviewScore[]>();
-  for (const s of run.review_scores ?? []) byRound.set(s.round, [...(byRound.get(s.round) ?? []), s]);
+  for (const s of run.review_scores ?? []) { const b = byRound.get(s.round); if (b) b.push(s); else byRound.set(s.round, [s]); }
   return [...byRound]
     .sort(([a], [b]) => b - a)
     .map(([round, scores]) => {
-      const given = scores.flatMap((s) => (s.score == null ? [] : [s.score]));
-      return { round, scores, average: given.length ? Math.round((10 * given.reduce((a, b) => a + b, 0)) / given.length) / 10 : null };
+      let sum = 0, count = 0;
+      for (const s of scores) if (s.score != null) { sum += s.score; count++; }
+      return { round, scores, average: count ? Math.round((10 * sum) / count) / 10 : null };
     });
 }
 

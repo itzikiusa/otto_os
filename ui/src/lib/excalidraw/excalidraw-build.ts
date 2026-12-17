@@ -13,8 +13,101 @@
 //   text:   {type:'text', x, y, text, fontSize?}
 
 import { unescapeHtml } from '../html';
+import type { BinaryFileData, BinaryFiles } from '@excalidraw/excalidraw/types';
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
+export interface ExcalidrawLabelInput {
+  text?: unknown;
+  fontFamily?: unknown;
+  fontSize?: unknown;
+}
+
+export interface ExcalidrawElementLike {
+  id?: unknown;
+  type?: unknown;
+  x?: unknown;
+  y?: unknown;
+  width?: unknown;
+  height?: unknown;
+  strokeColor?: unknown;
+  backgroundColor?: unknown;
+  fillStyle?: unknown;
+  fontSize?: unknown;
+  fontFamily?: unknown;
+  text?: unknown;
+  textAlign?: unknown;
+  label?: ExcalidrawLabelInput | string | null;
+  start?: { id?: string } | null;
+  end?: { id?: string } | null;
+  startBinding?: { elementId?: string; focus?: number; gap?: number } | null;
+  endBinding?: { elementId?: string; focus?: number; gap?: number } | null;
+  points?: number[][];
+  containerId?: string | null;
+  boundElements?: Array<{ type: string; id: string }> | null;
+  versionNonce?: unknown;
+  seed?: unknown;
+  isDeleted?: boolean;
+  fileId?: string | null;
+  [k: string]: unknown;
+}
+
+export interface ExcalidrawAppStateLike {
+  viewBackgroundColor?: string;
+  gridSize?: number | null;
+  gridModeEnabled?: boolean;
+  [k: string]: unknown;
+}
+
+export interface ExcalidrawSceneRaw {
+  elements?: ExcalidrawElementLike[];
+  appState?: ExcalidrawAppStateLike;
+  files?: Record<string, unknown>;
+}
+
+export interface ExcalidrawApi {
+  updateScene: (scene: { elements?: ExcalidrawElementLike[]; appState?: Partial<ExcalidrawAppStateLike> }) => void;
+  scrollToContent: (
+    elements?: readonly ExcalidrawElementLike[],
+    opts?: { fitToContent?: boolean; animate?: boolean },
+  ) => void;
+  getSceneElements: () => readonly ExcalidrawElementLike[];
+  getAppState: () => ExcalidrawAppStateLike;
+  getFiles?: () => Record<string, unknown>;
+  addFiles?: (files: BinaryFileData[] | Array<{ id: string; dataURL: string; [k: string]: unknown }>) => void;
+}
+
+export interface ExcalidrawModuleLike {
+  restoreElements?: (els: ExcalidrawElementLike[], local: null) => ExcalidrawElementLike[];
+  getSceneVersion?: (els: readonly ExcalidrawElementLike[]) => number;
+  exportToBlob?: (opts: {
+    elements: readonly unknown[];
+    appState?: Record<string, unknown>;
+    files?: unknown;
+    mimeType?: string;
+    exportPadding?: number;
+  }) => Promise<Blob>;
+  exportToSvg?: (opts: {
+    elements: readonly unknown[];
+    appState?: Record<string, unknown>;
+    files?: unknown;
+    exportPadding?: number;
+  }) => Promise<SVGSVGElement>;
+}
+
+export interface ExcalidrawWindow extends Window {
+  EXCALIDRAW_ASSET_PATH?: string;
+}
+
+export type ExcalidrawFilesArg = BinaryFiles | Record<string, unknown> | undefined;
+
+interface BuiltElement extends ExcalidrawElementLike {
+  id: string;
+  type: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  boundElements: Array<{ type: string; id: string }>;
+}
 
 const SHAPE_TYPES = new Set(['rectangle', 'ellipse', 'diamond']);
 
@@ -24,20 +117,25 @@ function rid(p = 'el'): string {
 function rnd(): number {
   return Math.floor(Math.random() * 2 ** 31);
 }
-function num(v: any, d = 0): number {
+function num(v: unknown, d = 0): number {
   const n = Number(v);
   return Number.isFinite(n) ? n : d;
 }
 /** Agents sometimes write labels HTML-escaped; decode once (quotes too, so a
  *  label never shows a literal `&quot;`). */
-function clean(s: any): string {
+function clean(s: unknown): string {
   return unescapeHtml(String(s ?? ''));
 }
-function labelText(s: any): string {
-  return clean(s.label?.text ?? s.label ?? '');
+function labelObj(s: ExcalidrawElementLike): ExcalidrawLabelInput | null {
+  return s.label && typeof s.label === 'object' ? (s.label as ExcalidrawLabelInput) : null;
+}
+function labelText(s: ExcalidrawElementLike): string {
+  return clean(labelObj(s)?.text ?? s.label ?? '');
 }
 
-function common(extra: any): any {
+function common(
+  extra: Partial<BuiltElement> & { id: string; type: string; x: number; y: number; width: number; height: number },
+): BuiltElement {
   return {
     angle: 0,
     strokeWidth: 2,
@@ -58,20 +156,21 @@ function common(extra: any): any {
   };
 }
 
-function makeShape(s: any, textId: string | null): any {
+function makeShape(s: ExcalidrawElementLike, textId: string | null): BuiltElement {
   const width = Math.max(20, num(s.width, 160));
   const height = Math.max(20, num(s.height, 60));
+  const type = typeof s.type === 'string' ? s.type : 'rectangle';
   return common({
     id: typeof s.id === 'string' ? s.id : rid('n'),
-    type: s.type,
+    type,
     x: num(s.x),
     y: num(s.y),
     width,
     height,
-    strokeColor: s.strokeColor || '#1e1e1e',
-    backgroundColor: s.backgroundColor || '#ffffff',
-    fillStyle: s.fillStyle || 'solid',
-    roundness: s.type === 'rectangle' ? { type: 3 } : null,
+    strokeColor: (typeof s.strokeColor === 'string' && s.strokeColor) || '#1e1e1e',
+    backgroundColor: (typeof s.backgroundColor === 'string' && s.backgroundColor) || '#ffffff',
+    fillStyle: (typeof s.fillStyle === 'string' && s.fillStyle) || 'solid',
+    roundness: type === 'rectangle' ? { type: 3 } : null,
     boundElements: textId ? [{ type: 'text', id: textId }] : [],
   });
 }
@@ -79,7 +178,7 @@ function makeShape(s: any, textId: string | null): any {
 // A bound text centred on its container. We set x/y to the container centre so it's
 // correct even before Excalidraw recomputes; textAlign/verticalAlign + containerId
 // make the editor keep it centred.
-function makeBoundText(text: string, container: any, fontFamily: number, fontSize: number): any {
+function makeBoundText(text: string, container: BuiltElement, fontFamily: number, fontSize: number): BuiltElement {
   const lines = text.split(/\n/);
   const longest = lines.reduce((m, l) => Math.max(m, l.length), 1);
   const w = Math.min(Math.max(20, container.width - 10), Math.max(20, longest * fontSize * 0.55));
@@ -107,8 +206,8 @@ function makeBoundText(text: string, container: any, fontFamily: number, fontSiz
   });
 }
 
-function makeText(t: any): any {
-  const text = clean(t.text ?? t.label?.text ?? '');
+function makeText(t: ExcalidrawElementLike): BuiltElement {
+  const text = clean(t.text ?? labelObj(t)?.text ?? '');
   const fontSize = num(t.fontSize, 20);
   const lines = text.split(/<br\s*\/?>|\n/).map(clean);
   const longest = lines.reduce((m, l) => Math.max(m, l.length), 1);
@@ -119,14 +218,14 @@ function makeText(t: any): any {
     y: num(t.y),
     width: Math.max(20, longest * fontSize * 0.55),
     height: Math.max(fontSize, lines.length * fontSize * 1.25),
-    strokeColor: t.strokeColor || '#1e1e1e',
+    strokeColor: (typeof t.strokeColor === 'string' && t.strokeColor) || '#1e1e1e',
     backgroundColor: 'transparent',
     fillStyle: 'solid',
     roundness: null,
     fontSize,
     fontFamily: num(t.fontFamily, 2),
     text: lines.join('\n'),
-    textAlign: t.textAlign || 'left',
+    textAlign: (typeof t.textAlign === 'string' && t.textAlign) || 'left',
     verticalAlign: 'top',
     containerId: null,
     originalText: lines.join('\n'),
@@ -135,14 +234,14 @@ function makeText(t: any): any {
   });
 }
 
-function center(e: any): { x: number; y: number } {
+function center(e: BuiltElement): { x: number; y: number } {
   return { x: e.x + e.width / 2, y: e.y + e.height / 2 };
 }
 
 /** Build the full Excalidraw element list (pre-restore) from a simplified scene. */
-export function buildExcalidrawElements(raw: any[]): any[] {
-  const out: any[] = [];
-  const byId = new Map<string, any>();
+export function buildExcalidrawElements(raw: ExcalidrawElementLike[]): ExcalidrawElementLike[] {
+  const out: BuiltElement[] = [];
+  const byId = new Map<string, BuiltElement>();
 
   // 1. Shapes (+ centred bound-text labels).
   for (const s of raw) {
@@ -153,11 +252,12 @@ export function buildExcalidrawElements(raw: any[]): any[] {
     out.push(shape);
     byId.set(shape.id, shape);
     if (textId && text) {
+      const lbl = labelObj(s);
       const bt = makeBoundText(
         text.replace(/<br\s*\/?>/g, '\n'),
         shape,
-        num(s.label?.fontFamily, 2),
-        num(s.label?.fontSize, 16),
+        num(lbl?.fontFamily, 2),
+        num(lbl?.fontSize, 16),
       );
       bt.id = textId;
       out.push(bt);
@@ -184,7 +284,7 @@ export function buildExcalidrawElements(raw: any[]): any[] {
     const tc = t ? center(t) : { x: sc.x + 140, y: sc.y };
     const dx = Math.round(tc.x - sc.x);
     const dy = Math.round(tc.y - sc.y);
-    const text = clean(a.label?.text ?? a.label ?? '');
+    const text = labelText(a);
     const arrowId = typeof a.id === 'string' ? a.id : rid('a');
     const textId = text ? rid('t') : null;
     const arrow = common({
@@ -194,7 +294,7 @@ export function buildExcalidrawElements(raw: any[]): any[] {
       y: Math.round(sc.y),
       width: Math.abs(dx),
       height: Math.abs(dy),
-      strokeColor: a.strokeColor || '#6b7280',
+      strokeColor: (typeof a.strokeColor === 'string' && a.strokeColor) || '#6b7280',
       backgroundColor: 'transparent',
       fillStyle: 'solid',
       roundness: { type: 2 },
@@ -226,7 +326,7 @@ export function buildExcalidrawElements(raw: any[]): any[] {
 }
 
 /** True when the scene is the agent's simplified form (no Excalidraw internals). */
-export function isSimplified(els: any[]): boolean {
+export function isSimplified(els: ExcalidrawElementLike[]): boolean {
   if (!els.length) return false;
   return !els.some((e) => e && (e.versionNonce != null || e.seed != null));
 }

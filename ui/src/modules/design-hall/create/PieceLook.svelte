@@ -6,6 +6,7 @@
   // beside them (the bones drawn over the model, following the move). The
   // first time a person with a skeleton is opened, the skeleton shows for a
   // moment so it is plain that it was added. A person without moves says why.
+  import { onDestroy } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import type { RigInfo } from '../../../lib/design/scene3d';
   import CreateModel from './CreateModel.svelte';
@@ -31,6 +32,25 @@
   let clip = $state(-1);
   let started = false;
   let skeleton = $state(false);
+  let skeletonTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearSkeletonTimer(): void {
+    if (skeletonTimer !== null) {
+      clearTimeout(skeletonTimer);
+      skeletonTimer = null;
+    }
+  }
+
+  $effect(() => {
+    void artifactId;
+    clearSkeletonTimer();
+    rig = null;
+    clip = -1;
+    started = false;
+    skeleton = false;
+  });
+
+  onDestroy(clearSkeletonTimer);
   const moves = $derived(orderMoves(rig?.clips ?? []));
   const words = $derived(rig ? rigWords({ skeleton: rig.hasSkeleton, clips: rig.clips.map((c) => c.name) }) : null);
   const still = $derived.by(() => {
@@ -62,7 +82,11 @@
       /* private mode */
     }
     skeleton = true;
-    setTimeout(() => (skeleton = false), 4000);
+    clearSkeletonTimer();
+    skeletonTimer = setTimeout(() => {
+      skeletonTimer = null;
+      skeleton = false;
+    }, 4000);
   }
 </script>
 

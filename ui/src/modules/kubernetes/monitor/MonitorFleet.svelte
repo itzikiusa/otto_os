@@ -77,7 +77,7 @@
   });
   /** The query fragment every fleet call shares. */
   const sel = $derived({ window, cluster: clusters.join(',') || undefined, ns: ns || undefined, workload: workload || undefined, pod: pod || undefined });
-  const hasFilter = $derived(clusters.length > 0 || !!ns || !!workload || !!pod);
+  const clusterSet = $derived(new Set(clusters)), hasFilter = $derived(clusters.length > 0 || !!ns || !!workload || !!pod);
   function clearFilters(): void {
     clusters = [];
     ns = '';
@@ -560,11 +560,11 @@
       {#each clusterOpts as c (c.id)}
         <button
           class="pill-toggle"
-          class:on={clusters.includes(c.id)}
+          class:on={clusterSet.has(c.id)}
           class:no-data={c.rows === 0}
           onclick={() => toggleCluster(c.id)}
           title={c.rows === 0 ? `${c.name}: nothing collected in this window` : `${c.name}: ${c.rows.toLocaleString()} rows in ${window}`}
-          aria-pressed={clusters.includes(c.id)}
+          aria-pressed={clusterSet.has(c.id)}
           data-testid="k8s-fleet-cluster"
         >
           <span class="dot" style="background: {c.color ?? 'var(--accent)'}"></span>

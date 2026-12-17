@@ -59,8 +59,12 @@ export const ROW_LIMIT_ALL = 1_000_000;
 
 export function loadRowLimit(): number {
   if (typeof localStorage === 'undefined') return DEFAULT_ROW_LIMIT;
-  const v = Number(localStorage.getItem(ROW_LIMIT_KEY));
-  return Number.isFinite(v) && v > 0 ? v : DEFAULT_ROW_LIMIT;
+  try {
+    const v = Number(localStorage.getItem(ROW_LIMIT_KEY));
+    return Number.isFinite(v) && v > 0 ? v : DEFAULT_ROW_LIMIT;
+  } catch {
+    return DEFAULT_ROW_LIMIT;
+  }
 }
 
 /** Restored tabs warmed at once (matches the bg lane's 3 app-wide sockets). */

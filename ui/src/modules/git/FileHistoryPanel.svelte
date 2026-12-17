@@ -87,6 +87,10 @@
     error = null;
     hasMore = false;
     moreError = null;
+    moreSeq++;
+    moreAbort?.abort();
+    moreAbort = null;
+    moreBusy = false;
     // Switching files aborts the previous request; a late response is dropped.
     const ctl = new AbortController();
     api
@@ -104,25 +108,39 @@
       .finally(() => {
         if (!ctl.signal.aborted) loading = false;
       });
-    return () => ctl.abort();
+    return () => {
+      ctl.abort();
+      moreSeq++;
+      moreAbort?.abort();
+      moreAbort = null;
+      moreBusy = false;
+    };
   });
+
+  let moreSeq = 0;
+  let moreAbort: AbortController | null = null;
 
   async function loadMore(): Promise<void> {
     if (moreBusy) return;
     const id = repoId;
     const p = path;
+    const seq = ++moreSeq;
+    moreAbort?.abort();
+    const ctl = new AbortController();
+    moreAbort = ctl;
     moreBusy = true;
     moreError = null;
     try {
-      const rows = await api.get<CommitInfo[]>(logUrl(id, p, commits.length));
-      if (id !== repoId || p !== path) return;
+      const rows = await api.get<CommitInfo[]>(logUrl(id, p, commits.length), ctl.signal);
+      if (seq !== moreSeq || ctl.signal.aborted || id !== repoId || p !== path) return;
       const seen = new Set(commits.map((c) => c.sha));
       commits = [...commits, ...rows.filter((c) => !seen.has(c.sha))];
       hasMore = rows.length >= PAGE;
     } catch (e) {
-      if (id === repoId && p === path) moreError = loadErrorText(e);
+      if (seq === moreSeq && !ctl.signal.aborted && id === repoId && p === path) moreError = loadErrorText(e);
     } finally {
-      moreBusy = false;
+      if (seq === moreSeq && id === repoId && p === path) moreBusy = false;
+      if (moreAbort === ctl) moreAbort = null;
     }
   }
 

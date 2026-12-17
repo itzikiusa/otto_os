@@ -37,18 +37,22 @@
   let error = $state('');
 
   // step 1 — contexts
-  let contexts: K8sDiscoveredContext[] = $state([]);
+  let contexts: K8sDiscoveredContext[] = $state.raw([]);
   let discovering = $state(false);
   let discoverError = $state('');
   let ctxFilter = $state('');
-  let picked = $state<Set<string>>(new Set());
+  let picked = $state.raw<Set<string>>(new Set());
   const ctxKey = (c: K8sDiscoveredContext): string => `${c.kubeconfig_path}::${c.name}`;
-  const filteredContexts = $derived(
-    contexts.filter((c) => {
-      const q = ctxFilter.trim().toLowerCase();
-      return !q || c.name.toLowerCase().includes(q) || c.cluster.toLowerCase().includes(q) || (c.server ?? '').toLowerCase().includes(q);
-    }),
-  );
+  const ctxHayCache = new WeakMap<K8sDiscoveredContext, string>();
+  const ctxHay = (c: K8sDiscoveredContext): string => {
+    let hay = ctxHayCache.get(c);
+    if (hay === undefined) { hay = `${c.name}\0${c.cluster}\0${c.server ?? ''}`.toLowerCase(); ctxHayCache.set(c, hay); }
+    return hay;
+  };
+  const filteredContexts = $derived.by(() => {
+    const q = ctxFilter.trim().toLowerCase();
+    return q ? contexts.filter((c) => ctxHay(c).includes(q)) : contexts;
+  });
   const pickedList = $derived(contexts.filter((c) => picked.has(ctxKey(c))));
 
   // step 1 — paste

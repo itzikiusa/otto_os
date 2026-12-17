@@ -71,7 +71,12 @@
       statement, mask, current: conn && connectionList.captureRevision(conn) };
   });
   let closed = false;
-  onDestroy(() => { closed = true; });
+  function cleanupExport(): void {
+    closed = true;
+    exportAbort?.abort();
+    exportAbort = null;
+  }
+  onDestroy(cleanupExport);
   function sourceCurrent(): boolean {
     const scope = node === undefined ? database.activeDb : node;
     return !closed && canExport && !writeVerb && connectionId === source.id && scope === source.node &&

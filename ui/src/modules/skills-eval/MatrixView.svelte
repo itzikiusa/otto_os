@@ -24,7 +24,7 @@
 
   let { onopenrun }: { onopenrun?: (evalId: string) => void } = $props();
 
-  let matrices: EvalMatrix[] = $state([]);
+  let matrices: EvalMatrix[] = $state.raw([]);
   let loading = $state(true);
   // Inline list-load failure + Retry (instead of a toast over "No matrices yet").
   let loadError: string | null = $state(null);

@@ -60,7 +60,7 @@
           const profiles = await api.get<Connection[]>(`/workspaces/${ws.currentId}/connections`);
           if (g === generation && auth.isRoot) credentials = profiles;
         } catch {
-          credentials = [];
+          if (g === generation) credentials = [];
         }
       }
     } catch (e) {
@@ -78,9 +78,11 @@
     return () => {
       generation++;
       effectiveGeneration++;
+      busy = false;
     };
   });
   async function reload() {
+    const g = generation;
     if (
       dirty &&
       !(await confirmer.ask('Discard unsaved access edits and reload the saved policy?', {
@@ -89,6 +91,7 @@
       }))
     )
       return;
+    if (g !== generation) return;
     await load(kind, resourceId);
   }
   $effect(() => {
@@ -127,6 +130,7 @@
   }
   async function review() {
     if (!policy) return;
+    const g = generation;
     busy = true;
     error = '';
     notice = '';
@@ -134,22 +138,25 @@
     const snapshot = JSON.stringify(policy);
     try {
       const result = await accessApi.preview(JSON.parse(snapshot));
+      if (g !== generation) return;
       if (snapshot === JSON.stringify(policy)) {
         preview = result;
         previewSnapshot = snapshot;
       }
     } catch (e) {
-      error = String(e);
+      if (g === generation) error = String(e);
     } finally {
-      busy = false;
+      if (g === generation) busy = false;
     }
   }
   async function save() {
     if (!policy || !previewCurrent || preview?.issues.length) return;
+    const g = generation;
     busy = true;
     error = '';
     try {
       const saved = await accessApi.save(JSON.parse(JSON.stringify(policy)), preview?.token);
+      if (g !== generation) return;
       policy = saved;
       original = JSON.stringify(saved);
       preview = null;
@@ -158,10 +165,12 @@
       toasts.success('Access saved');
       resourceAccess.invalidate();
     } catch (e) {
-      error = String(e);
-      preview = null;
+      if (g === generation) {
+        error = String(e);
+        preview = null;
+      }
     } finally {
-      busy = false;
+      if (g === generation) busy = false;
     }
   }
   async function inspect() {

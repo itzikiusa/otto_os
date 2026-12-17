@@ -63,7 +63,7 @@ export function mergeReportsSorted(existing: InsightReport[], incoming: InsightR
 
 class CapabilitiesStore {
   private request = 0;
-  caps: ModuleCapability[] = $state([]);
+  caps: ModuleCapability[] = $state.raw([]);
   loading = $state(true);
   loadedOnce = $state(false);
   loadErr = $state('');
@@ -107,7 +107,7 @@ class CapabilitiesStore {
 }
 
 class InsightsStore {
-  reports: InsightReport[] = $state([]);
+  reports: InsightReport[] = $state.raw([]);
   loading = $state(true);
   loadedOnce = $state(false);
   loadError: string | null = $state(null);

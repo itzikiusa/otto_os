@@ -22,10 +22,10 @@
   import { loadErrorText } from '../../lib/loadError';
   import { copyTextOrThrow } from '../../lib/clipboard';
 
-  let tokens: ApiTokenInfo[] = $state([]);
+  let tokens: ApiTokenInfo[] = $state.raw([]);
   let loading = $state(true);
   let loadError = $state('');
-  let revoking: Set<string> = $state(new Set());
+  let revoking: Set<string> = $state.raw(new Set());
   let filter = $state<'all' | 'personal' | 'session' | 'orphaned'>('all');
   const sessionToken = (t: ApiTokenInfo) => !!(t.session_id || t.legacy_session_id);
   const sessionCount = $derived(tokens.filter(sessionToken).length);
@@ -43,13 +43,14 @@
       { title: 'Revoke deleted-session tokens', confirmLabel: 'Revoke tokens', danger: true },
     )) return;
     let failed = 0;
-    revoking = new Set([...revoking, ...candidates.map((t) => t.id)]);
+    const candidateIds = new Set(candidates.map((t) => t.id));
+    revoking = new Set([...revoking, ...candidateIds]);
     // Bounded requests; do not flood the local API for historical token lists.
     for (const t of candidates) {
       try { await api.del(`/auth/tokens/${t.id}`); tokens = tokens.filter((x) => x.id !== t.id); }
       catch { failed += 1; }
     }
-    revoking = new Set([...revoking].filter((id) => !candidates.some((t) => t.id === id)));
+    revoking = new Set([...revoking].filter((id) => !candidateIds.has(id)));
     if (failed) toasts.error('Some tokens couldn’t be revoked', `${failed} failed; they remain listed.`);
     else toasts.success('Tokens revoked', `${candidates.length} deleted-session tokens removed.`);
   }

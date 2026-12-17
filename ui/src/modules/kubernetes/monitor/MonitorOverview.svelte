@@ -26,7 +26,7 @@
   import { WINDOWS, classColor, classLabel, collectorLine, fmtPct, fmtRate, healthLabel, isWindow, rbacMessage } from './monitor-util';
 
   let window = $state<(typeof WINDOWS)[number]>('24h');
-  let rows = $state<K8sMonitorOverviewRow[]>([]);
+  let rows = $state.raw<K8sMonitorOverviewRow[]>([]);
   let loading = $state(true);
   let error = $state('');
   let abort: AbortController | null = null;

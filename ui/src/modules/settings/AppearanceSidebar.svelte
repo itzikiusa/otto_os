@@ -33,6 +33,8 @@
   const sidebarFavIds = $derived(
     sidebarSecs[0]?.group.id === FAVORITES_ID ? sidebarSecs[0].modules.map((m) => m.id) : [],
   );
+  const sidebarFavSet = $derived(new Set(sidebarFavIds));
+  const sidebarHiddenSet = $derived(new Set(ui.sidebarHidden));
   const sidebarMovableSecs = $derived(
     sidebarSecs.filter((s) => s.group.id !== FAVORITES_ID).map((s) => s.group.id as string),
   );
@@ -93,8 +95,8 @@
       {/if}
     </div>
     {#each sec.modules as m, i (m.id)}
-      {@const fav = sidebarFavIds.includes(m.id)}
-      {@const hidden = ui.sidebarHidden.includes(m.id)}
+      {@const fav = sidebarFavSet.has(m.id)}
+      {@const hidden = sidebarHiddenSet.has(m.id)}
       <div class="sidebar-row" class:row-hidden={hidden}>
         <Icon name={m.icon} size={14} />
         <SettingToggle

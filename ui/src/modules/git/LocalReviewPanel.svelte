@@ -48,13 +48,11 @@
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let alive = true;
   let disposed = false;
-  let refsGen = 0;
-  let reviewGen = 0;
+  let refsGen = 0, reviewGen = 0, pinnedGen = 0;
   onDestroy(() => {
     disposed = true;
     alive = false;
-    refsGen++;
-    reviewGen++;
+    refsGen++; reviewGen++; pinnedGen++;
     if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
     if (pinnedTimer !== null) { clearTimeout(pinnedTimer); pinnedTimer = null; }
   });
@@ -81,27 +79,27 @@
   function clearPinnedTimer(): void { if (pinnedTimer !== null) { clearTimeout(pinnedTimer); pinnedTimer = null; } }
   $effect(() => {
     const id = focusId;
-    pinned = null;
-    pinnedError = null;
+    pinned = null; pinnedError = null; pinnedGen++;
     clearPinnedTimer();
     if (id) void loadPinned(id);
-    return () => clearPinnedTimer();
+    return () => { pinnedGen++; clearPinnedTimer(); };
   });
 
   async function loadPinned(id: string, silent = false): Promise<void> {
+    const gen = ++pinnedGen;
     clearPinnedTimer();
     if (!silent) pinnedLoading = true;
     try {
       const r = await api.get<Review>(`/reviews/${encodeURIComponent(id)}`);
-      if (focusId !== id || disposed) return;
+      if (gen !== pinnedGen || focusId !== id || disposed) return;
       pinned = r;
       if (r.status === 'running') {
-        pinnedTimer = setTimeout(() => { if (!disposed && focusId === id) void loadPinned(id, true); }, appLive.connected() ? 10_000 : 2500);
+        pinnedTimer = setTimeout(() => { if (!disposed && gen === pinnedGen && focusId === id) void loadPinned(id, true); }, appLive.connected() ? 10_000 : 2500);
       }
     } catch (e) {
-      if (focusId === id && !disposed && !silent) pinnedError = e instanceof ApiError && e.status === 404 ? 'This review no longer exists.' : loadErrorText(e);
+      if (gen === pinnedGen && focusId === id && !disposed && !silent) pinnedError = e instanceof ApiError && e.status === 404 ? 'This review no longer exists.' : loadErrorText(e);
     } finally {
-      if (focusId === id && !disposed && !silent) pinnedLoading = false;
+      if (gen === pinnedGen && focusId === id && !disposed && !silent) pinnedLoading = false;
     }
   }
 
@@ -124,7 +122,7 @@
     void loadRefs(rid);
     void loadExisting(rid);
     repoCfg = null;
-    void api.get<RepoReviewConfigResp>(`/repos/${rid}/review-config`).then((r) => { if (alive && !disposed && rid === repoId) repoCfg = r; }).catch(() => {});
+    void api.get<RepoReviewConfigResp>(`/repos/${encodeURIComponent(rid)}/review-config`).then((r) => { if (alive && !disposed && rid === repoId) repoCfg = r; }).catch(() => {});
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       alive = false;

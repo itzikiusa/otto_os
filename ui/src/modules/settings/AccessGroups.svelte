@@ -20,11 +20,14 @@
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
-  let groups = $state<AccessGroup[]>([]),
-    roles = $state<AccessRole[]>([]),
-    users = $state<User[]>([]);
+  let groups = $state.raw<AccessGroup[]>([]),
+    roles = $state.raw<AccessRole[]>([]),
+    users = $state.raw<User[]>([]);
   let selected = $state<AccessGroup | null>(null),
-    members = $state<string[]>([]);
+    members = $state.raw<string[]>([]);
+  const userById = $derived(new Map(users.map((u) => [u.id, u])));
+  const memberSet = $derived(new Set(members));
+  const addableUsers = $derived(users.filter((u) => !u.disabled && !memberSet.has(u.id)));
   let name = $state(''),
     description = $state(''),
     memberId = $state(''),
@@ -331,7 +334,7 @@
             {#if members.length}
               <div class="members">
                 {#each members as id (id)}
-                  {@const u = users.find((x) => x.id === id)}
+                  {@const u = userById.get(id)}
                   <div class="member">
                     <span class="row-name" title={u ? `${u.display_name} (@${u.username})` : id}>{u?.display_name ?? id}{#if u}<span class="dim"> @{u.username}</span>{/if}</span>
                     <button
@@ -350,7 +353,7 @@
                 <label for="ag-add">Add user</label>
                 <select id="ag-add" class="input" bind:value={memberId}
                   ><option value="">Choose a user…</option
-                  >{#each users.filter((u) => !u.disabled && !members.includes(u.id)) as user (user.id)}<option
+                  >{#each addableUsers as user (user.id)}<option
                       value={user.id}>{user.display_name} (@{user.username})</option
                     >{/each}</select
                 >

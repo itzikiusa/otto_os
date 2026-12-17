@@ -31,8 +31,8 @@
   let draft = $state(untrack(() => lowLevel.address));
   let address = $state<string | null>(null);
   let offset = $state(0);
-  let rows = $state<HexRow[]>([]);
-  let instructions = $state<DisasmRow[]>([]);
+  let rows = $state.raw<HexRow[]>([]);
+  let instructions = $state.raw<DisasmRow[]>([]);
   let loading = $state(false);
   let error = $state<string | null>(null);
   let bodyEl = $state<HTMLDivElement>();

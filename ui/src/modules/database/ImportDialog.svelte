@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { announce } from '../../lib/announce.svelte';
   import { plural, pluralNoun } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
@@ -72,6 +73,11 @@
   let progress = $state<ImportResult | null>(null);
   // In-flight stream controller — the footer Cancel aborts it while importing.
   let importAbort: AbortController | null = null;
+  function cleanupImport(): void {
+    importAbort?.abort();
+    importAbort = null;
+  }
+  onDestroy(cleanupImport);
   /** Inline batch-size problem (blank = the default 500). `bind:value` on a
    *  number input yields a number (or null when cleared) — normalise first. */
   function batchSizeError(raw: unknown): string | null {

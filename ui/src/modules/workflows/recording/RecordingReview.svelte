@@ -43,7 +43,8 @@
     values = Object.fromEntries(draft.params.map((p) => [p.key, String(p.recorded)]));
   });
 
-  const edits = $derived<DraftEdits>({ name, values, excluded: new Set(excluded), conditions });
+  const excludedSet = $derived(new Set(excluded));
+  const edits = $derived<DraftEdits>({ name, values, excluded: excludedSet, conditions });
   const lines = $derived(preview(draft, edits));
   const issues = $derived(problems(draft, edits));
   const when = $derived(new Date(stored.recordedAt).toLocaleString());
@@ -113,7 +114,7 @@
       <h3 id="rr-steps">Steps</h3>
       <ol class="rr-steps">
         {#each draft.steps as s (s.id)}
-          {@const on = !excluded.includes(s.id)}
+          {@const on = !excludedSet.has(s.id)}
           <li class="rr-step" class:off={!on} data-testid={'wf-rec-step-' + s.id}>
             <label class="rr-check">
               <input type="checkbox" checked={on} onchange={(e) => toggle(s.id, e.currentTarget.checked)} />

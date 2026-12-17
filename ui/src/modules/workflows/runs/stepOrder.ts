@@ -702,15 +702,29 @@ export function childTrail(children: readonly StepChild[], childId: string | nul
  *  opens the conversation of its last step that had a thread. */
 export function loopChildren(checkpoints: readonly WorkflowCheckpoint[], loopId: string): ChildThread[] {
   const byIter = new Map<number, WorkflowCheckpoint[]>();
-  for (const c of checkpoints) if (c.loop_id === loopId) byIter.set(c.iteration, [...(byIter.get(c.iteration) ?? []), c]);
+  for (const c of checkpoints) {
+    if (c.loop_id !== loopId) continue;
+    let bucket = byIter.get(c.iteration);
+    if (!bucket) { bucket = []; byIter.set(c.iteration, bucket); }
+    bucket.push(c);
+  }
   return [...byIter.entries()].sort((a, b) => b[0] - a[0]).map(([n, steps]) => {
     steps.sort((a, b) => a.step_index - b.step_index);
-    const st = steps.map((s) => s.status);
-    const status: ChildThreadStatus = st.includes('error') ? 'error' : st.includes('running') ? 'running' : st.every((s) => s === 'success' || s === 'skipped') ? 'success' : 'pending';
-    const thread = [...steps].reverse().find((s) => s.thread_id)?.thread_id;
-    const ended = steps.map((s) => s.updated_at).sort().at(-1);
+    let hasError = false, hasRunning = false, allDone = true;
+    let thread: string | undefined;
+    let ended: string | undefined;
+    const names: string[] = [];
+    for (const s of steps) {
+      if (s.status === 'error') hasError = true;
+      else if (s.status === 'running') hasRunning = true;
+      if (s.status !== 'success' && s.status !== 'skipped') allDone = false;
+      if (s.thread_id) thread = s.thread_id;
+      if (s.updated_at !== undefined && (ended === undefined || s.updated_at > ended)) ended = s.updated_at;
+      names.push(s.name);
+    }
+    const status: ChildThreadStatus = hasError ? 'error' : hasRunning ? 'running' : allDone ? 'success' : 'pending';
     return {
-      id: `iter-${n}`, label: `Iteration ${n} · ${steps.map((s) => s.name).join(', ')}`, provider: '', status,
+      id: `iter-${n}`, label: `Iteration ${n} · ${names.join(', ')}`, provider: '', status,
       ...(thread ? { thread_id: thread } : {}), ...(status !== 'running' && ended ? { ended_at: ended } : {}),
     };
   });

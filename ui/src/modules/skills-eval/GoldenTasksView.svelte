@@ -20,7 +20,7 @@
 
   let { onopenrun }: { onopenrun?: (e: SkillEval) => void } = $props();
 
-  let tasks: GoldenTask[] = $state([]);
+  let tasks: GoldenTask[] = $state.raw([]);
   let loading = $state(true);
   // Inline load failure + Retry (a failed load used to fall through to the
   // "No golden tasks" empty state, which reads as "you have none").

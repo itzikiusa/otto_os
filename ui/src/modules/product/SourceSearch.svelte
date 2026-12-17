@@ -35,14 +35,14 @@
   const projectNoun = $derived(linear ? 'team' : 'project');
 
   // --- Jira state ---
-  let projects: IssueProject[] = $state([]);
+  let projects: IssueProject[] = $state.raw([]);
   let projectsLoading = $state(false);
   /** The project / space list stopped at its page cap (S5-22). */
   let listTruncated = $state(false);
   let selectedProjectKey = $state('');
 
   // --- Confluence state ---
-  let spaces: ConfluenceSpace[] = $state([]);
+  let spaces: ConfluenceSpace[] = $state.raw([]);
   let spacesLoading = $state(false);
   let selectedSpaceKey = $state('');
 
@@ -54,8 +54,8 @@
   type SearchMode = 'text' | 'body' | 'raw';
   let mode = $state<SearchMode>('text');
   const rawMode = $derived(mode === 'raw');
-  let jiraResults: IssueSummary[] = $state([]);
-  let confluenceResults: ConfluencePageSummary[] = $state([]);
+  let jiraResults: IssueSummary[] = $state.raw([]);
+  let confluenceResults: ConfluencePageSummary[] = $state.raw([]);
   let searching = $state(false);
   let loadingMore = $state(false);
   // Tracks how many Jira results have been fetched so far (cursor for "load more").

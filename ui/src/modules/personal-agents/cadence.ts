@@ -222,8 +222,11 @@ export function timezones(current: string): { top: string[]; rest: string[]; reg
   const rest = all.filter((z) => !seen.has(z));
   const by = new Map<string, string[]>();
   for (const z of rest) {
-    const region = z.includes('/') ? z.slice(0, z.indexOf('/')) : 'Other';
-    by.set(region, [...(by.get(region) ?? []), z]);
+    const slash = z.indexOf('/');
+    const region = slash >= 0 ? z.slice(0, slash) : 'Other';
+    let bucket = by.get(region);
+    if (!bucket) { bucket = []; by.set(region, bucket); }
+    bucket.push(z);
   }
   return { top, rest, regions: [...by.entries()].sort(([a], [b]) => a.localeCompare(b)) };
 }

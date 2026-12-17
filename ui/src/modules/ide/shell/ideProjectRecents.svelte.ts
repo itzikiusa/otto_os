@@ -142,7 +142,9 @@ export function disambiguateLabels<T extends { name: string; path: string }>(row
   const groups = new Map<string, number[]>();
   rows.forEach((r, i) => {
     const k = r.name.trim().toLowerCase();
-    groups.set(k, [...(groups.get(k) ?? []), i]);
+    let bucket = groups.get(k);
+    if (!bucket) { bucket = []; groups.set(k, bucket); }
+    bucket.push(i);
   });
   for (const idx of groups.values()) {
     const distinctPaths = new Set(idx.map((i) => sameRootKey(rows[i].path)));

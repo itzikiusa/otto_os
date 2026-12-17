@@ -22,11 +22,11 @@
   import { loadErrorText } from '../../lib/loadError';
   import { sentenceCase, type Tone } from '../../lib/status';
 
-  let sessions: AdminSessionRow[] = $state([]);
+  let sessions: AdminSessionRow[] = $state.raw([]);
   let loading = $state(true);
   let loadError = $state('');
-  let busy: Set<string> = $state(new Set());
-  let selected: Set<string> = $state(new Set());
+  let busy: Set<string> = $state.raw(new Set());
+  let selected: Set<string> = $state.raw(new Set());
   let bulkBusy = $state(false);
   // backend-performance-6-05: the daemon pages the overview (unarchived by
   // default, newest first); archived history is opt-in.

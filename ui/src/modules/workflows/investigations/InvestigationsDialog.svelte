@@ -358,7 +358,7 @@
         <h3 id="iv-inc-h">Include</h3>
         <ul class="iv-items">
           {#each inv.evidence as e (e.id)}
-            <li><label class="iv-check"><input type="checkbox" checked={!excluded.includes(e.id)} onchange={(ev) => { excluded = ev.currentTarget.checked ? excluded.filter((x) => x !== e.id) : [...excluded, e.id]; }} />
+            <li><label class="iv-check"><input type="checkbox" checked={!exSet.has(e.id)} onchange={(ev) => { excluded = ev.currentTarget.checked ? excluded.filter((x) => x !== e.id) : [...excluded, e.id]; }} />
               {e.mode === 'observation' ? 'Observation' : 'Live link'} · {e.source}{e.restricted ? ' (restricted)' : ''}</label></li>
           {/each}
         </ul>
@@ -366,7 +366,7 @@
       {#if hidden.length}
         <section aria-labelledby="iv-wh-h">
           <h3 id="iv-wh-h">Withheld from this audience</h3>
-          <ul class="iv-items" data-testid="wf-inv-withheld">{#each hidden as e (e.id)}<li class="iv-dim">{e.source} — {excluded.includes(e.id) ? 'you excluded it' : 'restricted'}</li>{/each}</ul>
+          <ul class="iv-items" data-testid="wf-inv-withheld">{#each hidden as e (e.id)}<li class="iv-dim">{e.source} — {exSet.has(e.id) ? 'you excluded it' : 'restricted'}</li>{/each}</ul>
         </section>
       {/if}
       <section aria-labelledby="iv-pv-h">

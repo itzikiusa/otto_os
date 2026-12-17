@@ -48,10 +48,10 @@
 
   let cfg: SelfImprovementConfig | null = $state(null);
   let allowlistText = $state('');
-  let runs: ImprovementRun[] = $state([]);
+  let runs: ImprovementRun[] = $state.raw([]);
   let reviewsError = $state('');
   let runsError = $state('');
-  let pending: ImprovementEdit[] = $state([]);
+  let pending: ImprovementEdit[] = $state.raw([]);
   // The SAVED on/off state drives the calm “off” page, not the form toggle.
   let savedEnabled = $state(false);
   let loading = $state(false);

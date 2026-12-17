@@ -35,7 +35,7 @@ const captures = new Map<string, (edit: unknown) => void>();
 const clients = new WeakMap<EditorView, EslintClient>();
 const byPath = new Map<string, EslintClient>();
 
-type Rpc = { id?: number | string; method?: string; params?: any; result?: any; error?: unknown };
+type Rpc = { id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: unknown };
 
 class EslintClient {
   private socket: WebSocket | null = null;
@@ -44,7 +44,7 @@ class EslintClient {
   private ready = false;
   private closed = false;
   private serverRoot = '';
-  private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private changeTimer: ReturnType<typeof setTimeout> | null = null;
   private dirty = false;
   private pullSeq = 0;
@@ -80,12 +80,12 @@ class EslintClient {
     if (!this.closed && this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify({ jsonrpc: '2.0', ...msg }));
   }
 
-  private request<T = any>(method: string, params: unknown): Promise<T> {
+  private request<T = unknown>(method: string, params: Record<string, unknown>): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       if (this.socket?.readyState !== WebSocket.OPEN) return reject(new Error('ESLint unavailable'));
       const id = this.nextId++;
       const timer = setTimeout(() => { if (this.pending.delete(id)) reject(new Error('ESLint timed out')); }, REQUEST_TIMEOUT_MS);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       this.send({ id, method, params });
     });
   }
@@ -176,7 +176,7 @@ class EslintClient {
     const doc = this.view.state.doc;
     let report: { kind?: string; items?: RawEslintDiagnostic[] } | null;
     try {
-      report = await this.request('textDocument/diagnostic', { textDocument: { uri: this.uri } });
+      report = await this.request<{ kind?: string; items?: RawEslintDiagnostic[] } | null>('textDocument/diagnostic', { textDocument: { uri: this.uri } });
     } catch {
       return;
     }
@@ -234,7 +234,7 @@ class EslintClient {
     const range = { start: posToLsp(doc, ln.from), end: posToLsp(doc, ln.to) };
     let actions: Array<{ title: string; kind?: string; isPreferred?: boolean; command?: { command: string; arguments?: unknown[] } }>;
     try {
-      actions = (await this.request('textDocument/codeAction', { textDocument: { uri: this.uri }, range, context: { diagnostics: onLine, only: ['quickfix'] } })) ?? [];
+      actions = (await this.request<typeof actions | null>('textDocument/codeAction', { textDocument: { uri: this.uri }, range, context: { diagnostics: onLine, only: ['quickfix'] } })) ?? [];
     } catch {
       return [];
     }

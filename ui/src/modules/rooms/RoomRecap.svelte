@@ -104,6 +104,10 @@
   function consentButton() { if (consented) void withdraw(); else send({type: 'recap_consent', epoch: room.recap!.epoch, allow: true}); }
   /** One always-mounted capture toggle (Start ↔ Pause), for the same reason. */
   const capturing = $derived(room.recap?.state === 'capturing');
+  const consentedNames = $derived.by(() => {
+    const ids = new Set(room.recap?.consented_member_ids ?? []);
+    return (room.members ?? []).filter((m) => ids.has(m.id)).map((m) => m.name).join(', ');
+  });
   function captureToggle() { if (capturing) void stop(false); else start(); }
   /** The one status for capture edges (the visible lines are inserted with their text). */
   const recapAnnouncement = $derived(!room.recap ? '' : room.recap.state === 'finalizing' ? 'Recap finishing. No new content is being captured.' : room.recap.state === 'paused' ? 'Capture paused.' : `Recap ${recapStateLabel(room.recap.state).toLowerCase()}.`);
@@ -128,7 +132,7 @@
           <button class="btn small" disabled={busy || (!capturing && !connected)} onclick={() => stop(true)}>Finish recap</button>
         {/if}
       </div>
-      <p class="hint">Consented: {room.members?.filter(m => room.recap?.consented_member_ids.includes(m.id)).map(m => m.name).join(', ') || 'Waiting for everyone'}</p>
+      <p class="hint">Consented: {consentedNames || 'Waiting for everyone'}</p>
     {/if}
     {#if host}<div class="actions"><button class="btn small" onclick={() => panel = true}>Open recap</button>{#if room.recap.state === 'stopped'}<button class="btn small" onclick={() => openPrepare()}>Prepare another recap…</button>{/if}</div>
       {#if room.recap.state === 'capturing'}<p class="hint">Capturing {captureStatus.audioSources} microphone {captureStatus.audioSources === 1 ? 'source' : 'sources'} and sampling {captureStatus.screenSources} shared {captureStatus.screenSources === 1 ? 'screen' : 'screens'}. Hidden or unavailable screens have reduced coverage.</p>

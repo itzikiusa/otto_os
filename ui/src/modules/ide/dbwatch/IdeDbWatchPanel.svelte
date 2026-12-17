@@ -40,6 +40,7 @@
   import { ideDbWatch, refOfWatch } from './ideDbWatchState.svelte';
 
   const w = $derived(ideDbWatch.watch);
+  const watchInfoByObj = $derived(new Map((w?.items ?? []).map((i) => [i.object, i])));
   const read = $derived(ideDbWatch.read);
   const pending = $derived(ideDbWatch.pendingTarget);
   const tErr = $derived(ideDbWatch.targetError);
@@ -348,7 +349,7 @@
         {#each waiting ? items : changedItems as it (it.object)}
           <IdeDbWatchTable
             item={it}
-            info={w.items.find((i) => i.object === it.object)}
+            info={watchInfoByObj.get(it.object)}
             current={currentRows[it.object] ?? null}
             codeRef={codeRefOf(it.object)}
             {waiting}

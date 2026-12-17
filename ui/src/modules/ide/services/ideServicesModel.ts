@@ -87,15 +87,18 @@ export function serviceItems(
   const groups = new Map<string, ServiceRow[]>();
   for (const r of sortServices(shown)) {
     const g = r.live ? LIVE_GROUP : r.group;
-    groups.set(g, [...(groups.get(g) ?? []), r]);
+    let bucket = groups.get(g);
+    if (!bucket) { bucket = []; groups.set(g, bucket); }
+    bucket.push(r);
   }
   const label = (g: string): string => (g === LIVE_GROUP ? 'Running' : groupLabel(g));
   const order = [...groups.keys()].sort((a, b) =>
     Number(b === LIVE_GROUP) - Number(a === LIVE_GROUP) || label(a).localeCompare(label(b), undefined, { sensitivity: 'base' }));
+  const collapsedSet = new Set(collapsed);
   const out: ServiceItem[] = [];
   for (const g of order) {
     const list = groups.get(g) ?? [];
-    const isCollapsed = collapsed.includes(g);
+    const isCollapsed = collapsedSet.has(g);
     out.push({ kind: 'group', id: g, label: label(g), count: list.length, collapsed: isCollapsed });
     // Inside its own folder's group the "[folder] " prefix of a detected name says nothing.
     const prefix = g === LIVE_GROUP ? null : `[${label(g)}] `;

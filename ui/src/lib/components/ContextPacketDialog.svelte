@@ -14,7 +14,7 @@
   //   kind         — 'api' | 'db' | 'broker' (label + icon only; payload shape is free).
   //   payload      — the raw JSON value to redact and inject.
   //   onclose      — called when the dialog should be dismissed (cancel or after send).
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { api } from '../api/client';
   import { ws } from '../stores/workspace.svelte';
   import { toasts } from '../toast.svelte';
@@ -50,6 +50,16 @@
   let previewErr = $state<string | null>(null);
 
   let sending = $state(false);
+  let previewSeq = 0;
+  let previewAbort: AbortController | null = null;
+  let destroyed = false;
+
+  onDestroy(() => {
+    destroyed = true;
+    previewSeq++;
+    previewAbort?.abort();
+    previewAbort = null;
+  });
 
   // Derive the running agent sessions so the operator can pick one.
   const agentSessions = $derived(
@@ -58,15 +68,22 @@
 
   // ── Preview logic ─────────────────────────────────────────────────────────
   async function loadPreview(sid: string) {
+    const seq = ++previewSeq;
+    previewAbort?.abort();
+    const ctl = new AbortController();
+    previewAbort = ctl;
     preview = 'loading';
     previewErr = null;
     try {
       const resp = await api.post<ContextPacketPreviewResp>(
-        `/workspaces/${workspaceId}/agents/${sid}/context-packet/preview`,
+        `/workspaces/${encodeURIComponent(workspaceId)}/agents/${encodeURIComponent(sid)}/context-packet/preview`,
         { kind, payload },
+        ctl.signal,
       );
+      if (seq !== previewSeq || ctl.signal.aborted || destroyed || pickedSessionId !== sid) return;
       preview = resp;
     } catch (e) {
+      if (seq !== previewSeq || ctl.signal.aborted || destroyed || pickedSessionId !== sid) return;
       previewErr = loadErrorText(e);
       preview = null;
     }
@@ -75,17 +92,25 @@
   // Trigger a preview whenever the target session resolves.
   $effect(() => {
     const sid = pickedSessionId;
-    if (sid) void loadPreview(sid);
-    else { preview = null; previewErr = null; }
+    if (sid) {
+      void loadPreview(sid);
+    } else {
+      previewSeq++;
+      previewAbort?.abort();
+      previewAbort = null;
+      preview = null;
+      previewErr = null;
+    }
   });
 
   // ── Send ──────────────────────────────────────────────────────────────────
   async function sendPacket() {
-    if (!pickedSessionId) return;
+    const sid = pickedSessionId;
+    if (!sid || sending) return;
     sending = true;
     try {
       const resp = await api.post<{ ok: boolean; size_bytes: number; redactions: RedactionHit[] }>(
-        `/workspaces/${workspaceId}/agents/${pickedSessionId}/context-packet/send`,
+        `/workspaces/${encodeURIComponent(workspaceId)}/agents/${encodeURIComponent(sid)}/context-packet/send`,
         { kind, payload },
       );
       const total = resp.redactions.reduce((s, h) => s + h.count, 0);
@@ -95,7 +120,7 @@
           ? `${label} sent — ${plural(total, 'secret')} redacted`
           : `${label} sent to agent`,
       );
-      onclose();
+      if (!destroyed) onclose();
     } catch (e) {
       toastError('Couldn’t send the context to the agent', e);
     } finally {

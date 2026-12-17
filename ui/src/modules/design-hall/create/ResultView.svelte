@@ -2,7 +2,7 @@
   // The thing itself, large — turn it with a finger, a person's moves and
   // skeleton under it (PieceLook) — and a few big actions: Give it a voice, Change something, Save to my game, Start
   // over were trimmed: Back already starts over.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon, { type IconName } from '../../../lib/components/Icon.svelte';
   import { getArtifact } from '../../../lib/api/design';
@@ -25,31 +25,47 @@
   let error = $state<string | null>(null);
   let rig = $state<RigInfo | null>(null);
   let saving = $state(false);
+  let loadSeq = 0;
+  let destroyed = false;
   const meta = $derived((artifact?.meta as { create?: CreationMeta } | undefined)?.create ?? null);
   const kind = $derived(meta?.kind ?? (rig?.hasSkeleton ? 'character' : 'object'));
 
+  onDestroy(() => {
+    destroyed = true;
+    loadSeq++;
+  });
+
   $effect(() => {
     const aid = id;
-    untrack(() => void load(aid));
+    untrack(() => {
+      artifact = null;
+      rig = null;
+      void load(aid);
+    });
   });
 
   async function load(aid: string): Promise<void> {
+    const seq = ++loadSeq;
     error = null;
     try {
-      artifact = (await getArtifact(aid)).artifact;
+      const next = (await getArtifact(aid)).artifact;
+      if (seq !== loadSeq || destroyed || id !== aid) return;
+      artifact = next;
     } catch (e) {
-      error = loadErrorText(e);
+      if (seq === loadSeq && !destroyed && id === aid) error = loadErrorText(e);
     }
   }
 
   async function save(): Promise<void> {
-    if (!artifact || saving) return;
+    const target = artifact;
+    const targetKind = kind;
+    if (!target || saving) return;
     saving = true;
     try {
-      await saveModel(artifact.id, (n) => savePath(kind, artifact!.title, 'glb', n));
-      toasts.success('Saved', 'It’s in your game’s folder.');
+      await saveModel(target.id, (n) => savePath(targetKind, target.title, 'glb', n));
+      if (!destroyed) toasts.success('Saved', 'It’s in your game’s folder.');
     } catch (e) {
-      toasts.warn('I couldn’t save it', saveProblem(e));
+      if (!destroyed) toasts.warn('I couldn’t save it', saveProblem(e));
     } finally {
       saving = false;
     }

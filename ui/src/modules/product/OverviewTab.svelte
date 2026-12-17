@@ -138,14 +138,9 @@
   const currentTags = $derived(parseTags(story?.tags ?? ''));
 
   /** Related stories: share ≥1 tag with current story, from the stories list. */
+  const currentTagSet = $derived(new Set(currentTags));
   const relatedStories = $derived(
-    currentTags.length === 0
-      ? []
-      : product.stories.filter(
-          (s) =>
-            s.id !== story?.id &&
-            parseTags(s.tags).some((t) => currentTags.includes(t)),
-        ),
+    currentTagSet.size === 0 ? [] : product.stories.filter((s) => s.id !== story?.id && parseTags(s.tags).some((t) => currentTagSet.has(t))),
   );
 
   async function addTag(): Promise<void> {
@@ -979,7 +974,7 @@
             >
               <span class="related-title">{rel.title}</span>
               <span class="related-tags">
-                {#each parseTags(rel.tags).filter((t) => currentTags.includes(t)) as sharedTag (sharedTag)}
+                {#each parseTags(rel.tags).filter((t) => currentTagSet.has(t)) as sharedTag (sharedTag)}
                   <span class="tag-chip-sm">{sharedTag}</span>
                 {/each}
               </span>

@@ -16,7 +16,7 @@ class IdeFindInPathState {
   fileGlob = $state('');
   scopeMode = $state<FindScopeMode>('project');
   customScopePath = $state('');
-  results = $state<IdeSearchItem[]>([]);
+  results = $state.raw<IdeSearchItem[]>([]);
   truncated = $state(false);
   activeIndex = $state(0);
 

@@ -12,6 +12,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Switch from '../../lib/components/Switch.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import { mcpCpApi } from '../../lib/api/mcp';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -45,23 +46,28 @@
 
   // Settings stay with a shared server's home workspace (serverScope.ts).
   const can = (operation:string, child?:string) => !!selectedServerId && (operation !== 'configure' || (!!server && homeMember(server, wsId, auth.isRoot, ws.workspaces))) && resourceAccess.can('mcp_server',selectedServerId,operation,'mcp',operation==='invoke'?'edit':'admin',child);
-  let tools = $state<McpToolView[]>([]);
+  let tools = $state.raw<McpToolView[]>([]);
   let toolQuery = $state('');
   let loading = $state(false);
   /** Failed load — inline with Retry, never the empty state. */
   let loadError = $state<string | null>(null);
   let busyTool = $state<Record<string, boolean>>({});
+  const toolHayCache = new WeakMap<McpToolView, string>();
+  function toolHay(t: McpToolView): string {
+    let hay = toolHayCache.get(t);
+    if (hay === undefined) {
+      hay = `${t.name}\0${t.title ?? ''}\0${t.description ?? ''}\0${t.risk_label}`.toLowerCase();
+      toolHayCache.set(t, hay);
+    }
+    return hay;
+  }
   const filteredTools = $derived.by(() => {
     const q = toolQuery.trim().toLowerCase();
     if (!q) return tools;
-    return tools.filter(
-      (t) =>
-        t.name.toLowerCase().includes(q) ||
-        (t.title?.toLowerCase().includes(q) ?? false) ||
-        (t.description?.toLowerCase().includes(q) ?? false) ||
-        t.risk_label.toLowerCase().includes(q),
-    );
+    return tools.filter((t) => toolHay(t).includes(q));
   });
+  const lw = new ListWindow('.trow', { min: 60, overscan: 12, rowH: 56 });
+  const win = $derived(lw.range(filteredTools.length));
   $effect(() => {
     const serverId = selectedServerId;
     if (!serverId) return;
@@ -333,7 +339,9 @@
         <span>Approval</span>
         <span>Override risk</span>
       </div>
-      {#each filteredTools as t (t.id)}
+      <div {@attach lw.attach}>
+      {#if win.top}<div style:height="{win.top}px" aria-hidden="true"></div>{/if}
+      {#each filteredTools.slice(win.start, win.end) as t (t.id)}
         <div class="trow">
           <div class="tname">
             <span class="nm">{t.title || t.name}</span>
@@ -391,6 +399,8 @@
           </span>
         </div>
       {/each}
+      {#if win.bottom}<div style:height="{win.bottom}px" aria-hidden="true"></div>{/if}
+      </div>
     </div>
     {/if}
 

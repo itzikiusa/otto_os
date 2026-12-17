@@ -3,7 +3,7 @@
   // visible whenever the active repository has linked worktrees (or stale
   // entries to prune), letting the user inspect and safely delete worktrees
   // directly from the Git panel without leaving their session or thread.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { api, ApiError } from '../../lib/api/client';
   import type { Repo, WorktreeInfo } from '../../lib/api/types';
   import Icon from '../../lib/components/Icon.svelte';
@@ -35,8 +35,16 @@
   let loadError = $state<string | null>(null);
   let loading = $state(false);
   let loadedFor = '';
+  let loadSeq = 0;
+  let loadAbort: AbortController | null = null;
   /** Worktrees that moved since you last opened them on this device (G-291). */
   let unseen = $state(new Set<string>());
+
+  onDestroy(() => {
+    loadSeq++;
+    loadAbort?.abort();
+    loadAbort = null;
+  });
 
   const currentNorm = $derived(normPath(repoPath));
   const staleCount = $derived(worktrees.filter((w) => w.prunable).length);
@@ -44,21 +52,24 @@
   const showSection = $derived(hasLinkedOrStale || loadError !== null);
 
   async function load(id: string): Promise<void> {
+    const seq = ++loadSeq;
+    loadAbort?.abort();
+    const ctl = new AbortController();
+    loadAbort = ctl;
     loading = true;
     loadError = null;
     try {
-      const list = await api.bg.get<WorktreeInfo[]>(`/repos/${id}/worktrees`);
-      if (repoId === id) {
-        worktrees = list;
-        loadError = null;
-        const seen = reduceSeen(loadSeen(id), list, list.find((w) => normPath(w.path) === currentNorm)?.path ?? '');
-        saveSeen(id, seen.seen);
-        unseen = seen.unseen;
-      }
+      const list = await api.bg.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(id)}/worktrees`, ctl.signal);
+      if (seq !== loadSeq || ctl.signal.aborted || repoId !== id) return;
+      worktrees = list;
+      loadError = null;
+      const seen = reduceSeen(loadSeen(id), list, list.find((w) => normPath(w.path) === currentNorm)?.path ?? '');
+      saveSeen(id, seen.seen);
+      unseen = seen.unseen;
     } catch (e) {
-      if (repoId === id) loadError = loadErrorText(e);
+      if (seq === loadSeq && !ctl.signal.aborted && repoId === id) loadError = loadErrorText(e);
     } finally {
-      if (repoId === id) loading = false;
+      if (seq === loadSeq && repoId === id) loading = false;
     }
   }
 
@@ -82,16 +93,20 @@
   }
 
   async function pruneStale(): Promise<void> {
-    if (busyPath !== '' || staleCount === 0) return;
+    const targetRepo = repoId;
+    const count = staleCount;
+    if (!targetRepo || busyPath !== '' || count === 0) return;
     const ok = await confirmer.ask(
-      `Prune ${plural(staleCount, 'stale worktree entry')}? This cleans up Git metadata for worktree folders that no longer exist on disk.`,
-      { title: 'Prune stale worktrees', confirmLabel: `Prune (${staleCount})`, danger: true },
+      `Prune ${plural(count, 'stale worktree entry')}? This cleans up Git metadata for worktree folders that no longer exist on disk.`,
+      { title: 'Prune stale worktrees', confirmLabel: `Prune (${count})`, danger: true },
     );
-    if (!ok) return;
+    if (!ok || repoId !== targetRepo || busyPath !== '') return;
     busyPath = '__prune__';
     try {
-      worktrees = await api.post<WorktreeInfo[]>(`/repos/${repoId}/worktrees/prune`, {});
-      toasts.success('Pruned', `${plural(staleCount, 'stale worktree entry')} removed`);
+      const next = await api.post<WorktreeInfo[]>(`/repos/${encodeURIComponent(targetRepo)}/worktrees/prune`, {});
+      if (repoId === targetRepo) worktrees = next;
+      const removed = Math.max(0, count - next.filter((w) => w.prunable).length);
+      toasts.success('Pruned', `${plural(removed, 'stale worktree entry')} removed`);
     } catch (e) {
       toastError('Couldn’t prune the worktrees', e);
     } finally {
@@ -181,8 +196,9 @@
   }
 
   async function removeWorktree(w: WorktreeInfo): Promise<void> {
-    if (w.is_main || w.prunable || busyPath !== '') return;
-    const url = `/repos/${repoId}/worktrees`;
+    const targetRepo = repoId;
+    if (!targetRepo || w.is_main || w.prunable || busyPath !== '') return;
+    const url = `/repos/${encodeURIComponent(targetRepo)}/worktrees`;
     let fresh: WorktreeInfo;
     busyPath = w.path;
     try {
@@ -193,15 +209,18 @@
     } finally {
       busyPath = '';
     }
+    if (repoId !== targetRepo) return;
     const plan = worktreeRemovePlan(fresh);
     if (plan.blocked) {
       toasts.error(plan.title, plan.message);
       return;
     }
     if (!(await confirmer.ask(plan.message, { title: plan.title, confirmLabel: plan.confirmLabel, danger: true }))) return;
+    if (repoId !== targetRepo || busyPath !== '') return;
     busyPath = w.path;
     try {
-      worktrees = await api.post<WorktreeInfo[]>(`${url}/remove`, { path: w.path, force: plan.force });
+      const next = await api.post<WorktreeInfo[]>(`${url}/remove`, { path: w.path, force: plan.force });
+      if (repoId === targetRepo) worktrees = next;
       toasts.success('Worktree removed', w.branch ? `${worktreeName(w)} · branch “${w.branch}” kept` : worktreeName(w));
       cleanupRemovedTab(w.path);
     } catch (e) {
@@ -211,9 +230,10 @@
           confirmLabel: 'Force remove',
           danger: true,
         });
-        if (force) {
+        if (force && repoId === targetRepo) {
           try {
-            worktrees = await api.post<WorktreeInfo[]>(`${url}/remove`, { path: w.path, force: true });
+            const next = await api.post<WorktreeInfo[]>(`${url}/remove`, { path: w.path, force: true });
+            if (repoId === targetRepo) worktrees = next;
             toasts.success('Worktree removed', worktreeName(w));
             cleanupRemovedTab(w.path);
           } catch (e2) {

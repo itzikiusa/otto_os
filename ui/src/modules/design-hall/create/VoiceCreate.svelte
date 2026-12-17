@@ -4,7 +4,7 @@
   // then "Make them talk". Each line comes back as a speech bubble with
   // play, change the words, and say it again. (Writing the lines for you
   // from a scene isn't something Otto can do yet, so there is no button for it.)
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { listArtifacts } from '../../../lib/api/design';
@@ -36,8 +36,15 @@
   let working = $state(false);
   let editing = $state<string | null>(null);
   let editText = $state('');
+  let loadSeq = 0;
+  let destroyed = false;
   const speakerName = $derived(speaker ? (characters.find((c) => c.id === speaker)?.title ?? 'Someone') : newName.trim() || 'Someone');
   const typed = $derived(lines.split('\n').map((l) => l.trim()).filter(Boolean));
+
+  onDestroy(() => {
+    destroyed = true;
+    loadSeq++;
+  });
 
   $effect(() => {
     const id = ws.currentId;
@@ -46,21 +53,31 @@
   });
 
   async function load(wsId: string | null, w: string | null): Promise<void> {
+    const seq = ++loadSeq;
     if (!wsId) return;
     error = null;
+    const isStale = () => seq !== loadSeq || destroyed || ws.currentId !== wsId || who !== w;
     try {
       const [ps, arts] = await Promise.all([mapi.listTtsProviders(), listArtifacts({ workspace_id: wsId, studio: '3d', limit: 100 })]);
-      provider = pickVoiceProvider(ps);
-      characters = arts.filter((a) => a.format === 'glb' && (a.meta as { create?: CreationMeta })?.create?.kind === 'character').slice(0, 8);
-      if (w && !characters.some((c) => c.id === w)) {
+      if (isStale()) return;
+      const nextProvider = pickVoiceProvider(ps);
+      let nextCharacters = arts.filter((a) => a.format === 'glb' && (a.meta as { create?: CreationMeta })?.create?.kind === 'character').slice(0, 8);
+      if (w && !nextCharacters.some((c) => c.id === w)) {
         const a = arts.find((x) => x.id === w);
-        if (a) characters = [a, ...characters];
+        if (a) nextCharacters = [a, ...nextCharacters];
       }
-      speaker = w ?? characters[0]?.id ?? null;
-      voices = provider ? await mapi.listTtsVoices(provider.id).catch(() => []) : [];
-      clips = speaker ? await mapi.listTtsClips({ workspace_id: wsId, artifact_id: speaker, limit: 30 }).catch(() => []) : [];
+      const nextSpeaker = w ?? nextCharacters[0]?.id ?? null;
+      provider = nextProvider;
+      characters = nextCharacters;
+      speaker = nextSpeaker;
+      const nextVoices = nextProvider ? await mapi.listTtsVoices(nextProvider.id).catch(() => []) : [];
+      if (isStale()) return;
+      voices = nextVoices;
+      const nextClips = nextSpeaker ? await mapi.listTtsClips({ workspace_id: wsId, artifact_id: nextSpeaker, limit: 30 }).catch(() => []) : [];
+      if (isStale()) return;
+      clips = nextClips;
     } catch (e) {
-      error = loadErrorText(e);
+      if (!isStale()) error = loadErrorText(e);
     }
   }
 
@@ -83,17 +100,24 @@
 
   async function makeThemTalk(): Promise<void> {
     if (!typed.length || working) return;
+    const targetWs = ws.currentId;
+    const targetSpeaker = speaker;
+    const batch = [...typed];
     working = true;
     try {
       const made: TtsClip[] = [];
-      for (const t of typed) {
+      for (const t of batch) {
+        if (destroyed || ws.currentId !== targetWs || speaker !== targetSpeaker) return;
         const c = await say(t);
         if (c) made.push(c);
       }
+      if (destroyed || ws.currentId !== targetWs || speaker !== targetSpeaker) return;
       clips = [...made.reverse(), ...clips];
       lines = '';
     } catch {
-      toasts.warn('I couldn’t make them talk', 'Please try again in a moment.');
+      if (!destroyed && ws.currentId === targetWs) {
+        toasts.warn('I couldn’t make them talk', 'Please try again in a moment.');
+      }
     } finally {
       working = false;
     }

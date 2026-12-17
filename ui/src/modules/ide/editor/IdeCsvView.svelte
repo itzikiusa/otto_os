@@ -75,8 +75,8 @@
   let cachedRev = 0;
   let lastLocalContent: string | null = null;
 
-  let undoStack = $state<GridUndoEntry[]>([]);
-  let redoStack = $state<GridUndoEntry[]>([]);
+  let undoStack = $state.raw<GridUndoEntry[]>([]);
+  let redoStack = $state.raw<GridUndoEntry[]>([]);
 
   function onCsvScroll(e: Event): void {
     const el = e.currentTarget as HTMLDivElement;

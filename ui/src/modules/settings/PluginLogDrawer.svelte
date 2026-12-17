@@ -30,7 +30,7 @@
   let open = $state(false);
   let loading = $state(false);
   let error = $state<string | null>(null);
-  let lines = $state<PluginLogLine[]>([]);
+  let lines = $state.raw<PluginLogLine[]>([]);
   let streamFilter = $state<'all' | 'stderr' | 'stdout'>('all');
   let liveTail = $state(false);
   let lastReadAt = $state<number | null>(null);
