@@ -630,8 +630,12 @@ impl DevicesRepo {
     /// Use is recorded at most every [`DEVICE_TOUCH_SECS`], so this answers
     /// "recently", not "connected right now".
     pub async fn recently_used(&self, within_secs: i64) -> Result<Vec<String>> {
-        let now = Utc::now().to_rfc3339();
-        let since = (Utc::now() - Duration::seconds(within_secs)).to_rfc3339();
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let since_dt = Duration::try_seconds(within_secs.max(0))
+            .and_then(|d| now_dt.checked_sub_signed(d))
+            .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+        let since = since_dt.to_rfc3339();
         sqlx::query_scalar("SELECT name FROM phone_devices WHERE last_seen_at > ? AND expires_at > ? AND idle_expires_at > ?")
             .bind(since)
             .bind(&now)
@@ -1030,5 +1034,13 @@ mod tests {
         assert!(lookup_grace("pair-ct-test", "wrong-hash").is_none());
         assert!(lookup_grace("pair-ct-test", "expected-hash").is_some());
         evict_grace_by_device_id("dev-ct");
+    }
+
+    #[tokio::test]
+    async fn recently_used_handles_extreme_within_secs_without_panic() {
+        let pool = mem_pool().await;
+        let repo = DevicesRepo::new(pool);
+        assert!(repo.recently_used(i64::MAX).await.unwrap().is_empty());
+        assert!(repo.recently_used(i64::MIN).await.unwrap().is_empty());
     }
 }

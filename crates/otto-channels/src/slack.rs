@@ -430,7 +430,11 @@ fn is_human_edit(event: &serde_json::Value) -> bool {
     if message["hidden"].as_bool() == Some(true) {
         return false;
     }
-    let secs = |v: &serde_json::Value| v.as_str().and_then(|t| t.parse::<f64>().ok());
+    let secs = |v: &serde_json::Value| {
+        v.as_str()
+            .and_then(|t| t.parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n >= 0.0)
+    };
     let Some(edited) = secs(&message["edited"]["ts"]) else {
         return false;
     };
@@ -2411,5 +2415,26 @@ mod tests {
             }
         }
         assert_eq!(permits.len(), 8);
+    }
+
+    #[test]
+    fn is_human_edit_rejects_non_finite_and_negative_timestamps() {
+        let nan_edit = serde_json::json!({
+            "message": { "edited": { "ts": "NaN" } }
+        });
+        assert!(!is_human_edit(&nan_edit));
+        let inf_edit = serde_json::json!({
+            "message": { "edited": { "ts": "inf" } }
+        });
+        assert!(!is_human_edit(&inf_edit));
+        let neg_edit = serde_json::json!({
+            "message": { "edited": { "ts": "-1.0" } }
+        });
+        assert!(!is_human_edit(&neg_edit));
+        let valid_edit = serde_json::json!({
+            "event_ts": "1700000010.000100",
+            "message": { "edited": { "ts": "1700000005.000100" } }
+        });
+        assert!(is_human_edit(&valid_edit));
     }
 }

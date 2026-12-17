@@ -132,12 +132,17 @@ impl ArchiveExtractor for SystemZipExtractor {
                 ],
             )
         };
-        let out = tokio::process::Command::new(prog)
-            .args(&args)
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| format!("failed to run {prog}: {e}"))?;
+        let out = tokio::time::timeout(
+            Duration::from_secs(300),
+            tokio::process::Command::new(prog)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| format!("{prog} extraction timed out after 300s"))?
+        .map_err(|e| format!("failed to run {prog}: {e}"))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(format!("zip extraction failed: {}", err.trim()));

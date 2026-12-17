@@ -1049,9 +1049,8 @@ fn compare_snapshot_rows(
                     _ => 0.0,
                 }
             };
-            num(a)
-                .partial_cmp(&num(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            let ord_f64 = |x: f64| if x.is_finite() { x } else { f64::NEG_INFINITY };
+            ord_f64(num(a)).total_cmp(&ord_f64(num(b)))
         }
     };
     // Deterministic tiebreak so paging never duplicates a row.
@@ -1786,5 +1785,33 @@ mod tests {
         let p = pods_sql(&f(), Duration::hours(1), 99_999);
         assert!(p.contains("LIMIT 5000"));
         assert!(p.contains("workload = 'web'"));
+    }
+
+    #[test]
+    fn compare_snapshot_rows_maintains_total_order_with_nan_metrics() {
+        let mk = |workload: &str, latency_ms: f64| SnapshotRow {
+            cluster: Value::Null,
+            cluster_name_lower: String::new(),
+            cluster_id: String::new(),
+            namespace: String::new(),
+            workload: workload.into(),
+            pod: String::new(),
+            search_haystack: String::new(),
+            pods: 1,
+            restarts: RestartCounts::default(),
+            restarts_total: 0,
+            churn: 0,
+            mem_last: 0.0,
+            mem_avg: 0.0,
+            mem_max: 0.0,
+            rps: 0.0,
+            err_pct: 0.0,
+            latency_kind: "http",
+            latency_ms,
+        };
+        let mut rows = [mk("c", 20.0), mk("a", f64::NAN), mk("b", 10.0)];
+        rows.sort_by(|x, y| compare_snapshot_rows(x, y, "latency_ms", true));
+        let names: Vec<&str> = rows.iter().map(|r| r.workload.as_str()).collect();
+        assert_eq!(names, vec!["c", "b", "a"]);
     }
 }

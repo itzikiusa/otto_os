@@ -166,7 +166,7 @@ impl TtsDriver for MacOsSayDriver {
             )));
         }
         // Standard speech rate ~180 WPM scaled by requested speed (0.5..=2.0).
-        let wpm = ((180.0 * req.speed.clamp(0.5, 2.0)).round() as u32).clamp(80, 420);
+        let wpm = wpm_for_speed(req.speed);
 
         let tmp =
             tempfile::tempdir().map_err(|e| Error::Internal(format!("create TTS tempdir: {e}")))?;
@@ -305,6 +305,17 @@ impl TtsDriver for MacOsSayDriver {
     }
 }
 
+/// Standard speech rate (~180 WPM) scaled by finite speed in `0.5..=2.0`;
+/// non-finite speeds (`NaN`, `±Inf`) fall back to `1.0` (180 WPM).
+fn wpm_for_speed(speed: f32) -> u32 {
+    let factor = if speed.is_finite() {
+        speed.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    ((180.0 * factor).round() as u32).clamp(80, 420)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +362,15 @@ Bad News            en_US    # Hello! My name is Bad News.
         assert_eq!(remapped[0].provider_id, "custom-say");
         // Clear so other tests in the process start clean.
         *voices_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[test]
+    fn wpm_for_speed_defaults_non_finite_to_normal_rate() {
+        assert_eq!(wpm_for_speed(1.0), 180);
+        assert_eq!(wpm_for_speed(f32::NAN), 180);
+        assert_eq!(wpm_for_speed(f32::INFINITY), 180);
+        assert_eq!(wpm_for_speed(f32::NEG_INFINITY), 180);
+        assert_eq!(wpm_for_speed(0.5), 90);
+        assert_eq!(wpm_for_speed(2.0), 360);
     }
 }

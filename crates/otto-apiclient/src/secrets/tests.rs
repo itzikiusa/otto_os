@@ -485,3 +485,17 @@ fn perf_guard_single_pass_secret_scrubber() {
         start.elapsed()
     );
 }
+
+#[test]
+fn jwt_claims_saturates_extreme_negative_exp_without_overflow_panic() {
+    use base64::Engine as _;
+    let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(format!(r#"{{"exp":{}}}"#, i64::MIN));
+    let token = format!("{hdr}.{payload}.sig");
+    let claims = jwt_claims(&token).expect("claims decoded");
+    let exp_in = claims["text#1"]["expires_in_s"]
+        .as_i64()
+        .expect("expires_in_s present");
+    assert_eq!(exp_in, i64::MIN);
+}

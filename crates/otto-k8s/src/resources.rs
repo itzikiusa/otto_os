@@ -253,8 +253,13 @@ pub(crate) fn s<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
 }
 
 pub(crate) fn i(v: &Value, ptr: &str) -> Option<i64> {
-    v.pointer(ptr)
-        .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)))
+    v.pointer(ptr).and_then(|x| {
+        x.as_i64().or_else(|| {
+            x.as_f64()
+                .filter(|f| f.is_finite() && *f >= i64::MIN as f64 && *f < i64::MAX as f64)
+                .map(|f| f as i64)
+        })
+    })
 }
 
 pub(crate) fn b(v: &Value, ptr: &str) -> Option<bool> {
@@ -3725,5 +3730,13 @@ mod tests {
             &[normalize(Kind::Rollouts, &kind_only_ref, now)],
         );
         assert_eq!(dep[0].status, "Rollout (Healthy)");
+    }
+
+    #[test]
+    fn json_i_helper_rejects_out_of_range_floats() {
+        assert_eq!(i(&json!({"n": 42.0}), "/n"), Some(42));
+        assert_eq!(i(&json!({"n": -7.0}), "/n"), Some(-7));
+        assert_eq!(i(&json!({"n": 1e30}), "/n"), None);
+        assert_eq!(i(&json!({"n": -1e30}), "/n"), None);
     }
 }

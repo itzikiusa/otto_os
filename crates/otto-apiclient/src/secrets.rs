@@ -624,7 +624,7 @@ fn safe_jwt_claims(token: &str) -> Option<Value> {
         }
         safe.insert(
             "expires_in_s".into(),
-            Value::Number((exp - Utc::now().timestamp()).into()),
+            Value::Number(exp.saturating_sub(Utc::now().timestamp()).into()),
         );
     }
     Some(Value::Object(safe))

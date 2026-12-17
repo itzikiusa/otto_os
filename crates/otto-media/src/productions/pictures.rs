@@ -344,7 +344,8 @@ impl ConceptServer {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .process_group(0);
+            .process_group(0)
+            .kill_on_drop(true);
         if let Some(dir) = workdir {
             cmd.current_dir(dir);
         }

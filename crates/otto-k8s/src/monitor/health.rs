@@ -436,7 +436,8 @@ pub fn outliers(stats: &[WorkloadStat]) -> (Vec<Value>, Vec<Value>, Vec<Value>) 
         }
     }
     let take = |mut v: Vec<(f64, Value)>| -> Vec<Value> {
-        v.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let ord_f64 = |x: f64| if x.is_finite() { x } else { f64::NEG_INFINITY };
+        v.sort_by(|a, b| ord_f64(b.0).total_cmp(&ord_f64(a.0)));
         v.into_iter().take(LIST_CAP).map(|(_, j)| j).collect()
     };
     (take(mem), take(err), take(lat))
@@ -447,6 +448,9 @@ fn round1(v: f64) -> f64 {
 }
 
 pub fn human_bytes(b: f64) -> String {
+    if !b.is_finite() || b <= 0.0 {
+        return "0B".into();
+    }
     const U: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = b;
     let mut i = 0;
@@ -681,6 +685,9 @@ mod tests {
         assert_eq!(human_bytes(512.0), "512B");
         assert_eq!(human_bytes(27.0 * 1048576.0), "27.0MiB");
         assert_eq!(human_bytes(1.5 * 1073741824.0), "1.5GiB");
+        assert_eq!(human_bytes(f64::NAN), "0B");
+        assert_eq!(human_bytes(f64::INFINITY), "0B");
+        assert_eq!(human_bytes(-128.0), "0B");
     }
 
     #[test]

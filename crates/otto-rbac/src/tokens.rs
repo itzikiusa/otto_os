@@ -670,7 +670,10 @@ impl AuthRepo {
     /// deleted hash from the auth cache. Returns the rows deleted.
     pub async fn purge_expired(&self, grace_days: i64) -> Result<u64> {
         const BATCH: i64 = 500;
-        let cutoff = (Utc::now() - Duration::days(grace_days.max(0))).to_rfc3339();
+        let cutoff = Duration::try_days(grace_days.max(0))
+            .and_then(|d| Utc::now().checked_sub_signed(d))
+            .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+            .to_rfc3339();
         let mut total = 0u64;
         loop {
             let hashes: Vec<String> = sqlx::query_scalar(
@@ -3960,5 +3963,13 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(left_devices, vec!["d-live"]);
+    }
+
+    #[tokio::test]
+    async fn purge_expired_handles_extreme_grace_days_without_panic() {
+        let pool = mem_pool().await;
+        let repo = AuthRepo::new(pool);
+        assert_eq!(repo.purge_expired(i64::MAX).await.unwrap(), 0);
+        assert_eq!(repo.purge_expired(i64::MIN).await.unwrap(), 0);
     }
 }

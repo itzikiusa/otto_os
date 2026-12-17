@@ -606,13 +606,13 @@ impl RunContextFiles {
 
     /// Replace the registry (run start) and persist `repos.json`.
     pub fn set_repos(&self, entries: Vec<RepoEntry>) {
-        let mut repos = self.repos.lock().unwrap();
+        let mut repos = self.repos.lock().unwrap_or_else(|e| e.into_inner());
         *repos = entries;
         self.write_repos_json(&repos);
     }
 
     pub fn repos(&self) -> Vec<RepoEntry> {
-        let mut repos = self.repos.lock().unwrap();
+        let mut repos = self.repos.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_repos_json(&mut repos);
         repos.clone()
     }
@@ -622,7 +622,7 @@ impl RunContextFiles {
     /// so two engine writers never lose each other's change. Two AGENTS
     /// editing the file at the same moment stay last-writer-wins.
     pub fn update_repos<R>(&self, f: impl FnOnce(&mut Vec<RepoEntry>) -> R) -> R {
-        let mut repos = self.repos.lock().unwrap();
+        let mut repos = self.repos.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_repos_json(&mut repos);
         let out = f(&mut repos);
         self.write_repos_json(&repos);
@@ -707,7 +707,7 @@ impl RunContextFiles {
     /// number already holds it (an equal number is a later loop iteration).
     fn note_content_step(&self, base_name: &str) {
         let n = step_no_of(base_name).unwrap_or(0);
-        let mut cur = self.content_step.lock().unwrap();
+        let mut cur = self.content_step.lock().unwrap_or_else(|e| e.into_inner());
         if cur.as_ref().is_none_or(|(m, _)| n >= *m) {
             *cur = Some((n, base_name.to_string()));
         }
@@ -861,7 +861,11 @@ impl RunContextFiles {
     pub fn write_final_output(&self) -> Option<Vec<u8>> {
         use std::io::Read as _;
         let dir = self.dir.as_ref()?;
-        let (_, base) = self.content_step.lock().unwrap().clone()?;
+        let (_, base) = self
+            .content_step
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
         let target = dir.join(FINAL_OUTPUT_FILE);
         let source = otto_core::paths::resolves_under(dir, &dir.join(format!("{base}.md")))?;
         if !source.is_file() {
@@ -1883,5 +1887,24 @@ mod tests {
         ] {
             assert!(!is_bare_name(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn context_recovers_from_poisoned_repos_and_content_step_locks() {
+        let td = tempfile::tempdir().unwrap();
+        let f = RunContextFiles::create(td.path(), "run-poison");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = f.repos.lock().unwrap();
+            panic!("poison repos");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = f.content_step.lock().unwrap();
+            panic!("poison content_step");
+        }));
+        f.set_repos(vec![]);
+        assert!(f.repos().is_empty());
+        assert_eq!(f.update_repos(|r| r.len()), 0);
+        f.note_content_step("step1-draft");
+        assert!(f.write_final_output().is_none());
     }
 }

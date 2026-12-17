@@ -579,7 +579,7 @@ pub async fn assist_preview(
             quiet_done: None,
         },
         move |sid: &Id| {
-            *sid_slot.lock().unwrap() = Some(sid.clone());
+            *sid_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.clone());
         },
     )
     .await?;
@@ -641,6 +641,10 @@ struct PreviewCleanup {
     sid: Arc<std::sync::Mutex<Option<Id>>>,
 }
 
+fn take_preview_sid(slot: &std::sync::Mutex<Option<Id>>) -> Option<Id> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 impl Drop for PreviewCleanup {
     // The recursive delete leaves the async workers when dropped on one (S9-305).
     #[allow(clippy::disallowed_methods)] // sync fallback outside a runtime, or inside spawn_blocking
@@ -656,7 +660,7 @@ impl Drop for PreviewCleanup {
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
-        if let Some(sid) = self.sid.lock().unwrap().take() {
+        if let Some(sid) = take_preview_sid(&self.sid) {
             let ctx = Arc::clone(&self.ctx);
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
@@ -1494,6 +1498,20 @@ mod tests {
         assert!(matches!(err, Error::Forbidden(_)), "{err:?}");
 
         let _ = tokio::fs::remove_dir_all(&base).await;
+    }
+
+    #[test]
+    fn take_preview_sid_recovers_from_poisoned_mutex_without_abort() {
+        let slot = std::sync::Mutex::new(Some(Id::from("sess-1".to_string())));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = slot.lock().unwrap();
+            panic!("poison preview sid");
+        }));
+        assert_eq!(
+            take_preview_sid(&slot),
+            Some(Id::from("sess-1".to_string()))
+        );
+        assert_eq!(take_preview_sid(&slot), None);
     }
 }
 

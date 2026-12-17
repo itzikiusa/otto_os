@@ -103,12 +103,15 @@ pub async fn capture<T>(work: impl Future<Output = T>) -> (T, Vec<String>) {
             true
         }
         fn record(&self, span: SpanRecord) {
-            self.0.lock().unwrap().push(span.name);
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(span.name);
         }
     }
     let sink = Arc::new(Names(Default::default()));
     let out = scope(sink.clone(), &SpanRecord::new("test", "test", 0.0), work).await;
-    let names = std::mem::take(&mut *sink.0.lock().unwrap());
+    let names = std::mem::take(&mut *sink.0.lock().unwrap_or_else(|e| e.into_inner()));
     (out, names)
 }
 
