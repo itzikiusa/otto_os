@@ -41,7 +41,7 @@
   let first = $state.raw<OptimizeDraft | null>(null);
   /** The answer for the current selection: draft graph, estimate, checks. */
   let draft = $state.raw<OptimizeDraft | null>(null);
-  let selected = $state<string[]>([]);
+  let selected = $state.raw<string[]>([]);
   let error = $state<string | null>(null);
   let stale = $state<string | null>(null);
   let rejected = $state(false);
@@ -137,7 +137,8 @@
     };
   });
 
-  const toggle = (id: string) => (selected = selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]);
+  const selectedSet = $derived(new Set(selected));
+  const toggle = (id: string) => (selected = selectedSet.has(id) ? selected.filter((x) => x !== id) : [...selected, id]);
   const selectSafe = () => { if (first) selected = initialSelection(first.changes); };
   const selectAll = () => { if (first) selected = first.changes.map((c) => c.id); };
   const selectNone = () => { selected = []; };
@@ -163,25 +164,34 @@
       : undefined,
   );
 
+  let destroyed = false;
+  $effect(() => () => { destroyed = true; });
+
   async function apply(): Promise<void> {
-    if (!wf || !draft || !previewSynced) return;
+    if (!wf || !draft || !previewSynced || applying || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetWfId = workflowId;
+    const targetPath = path;
+    const targetName = wf.name;
     const base = draft.base_version;
     const snapSelected = [...selected];
     const n = snapSelected.length;
     const ok = await confirmer.ask(
       `${n} ${n === 1 ? 'change' : 'changes'}. Version ${base} stays in Versions and can be restored. Runs already started keep version ${base}; the next run — including from Slack — uses version ${next}.`,
-      { title: `Save as version ${next} of ${wf.name}?`, confirmLabel: `Save version ${next}` },
+      { title: `Save as version ${next} of ${targetName}?`, confirmLabel: `Save version ${next}` },
     );
-    if (!ok) return;
+    if (!ok || applying || (typeof destroyed === 'boolean' && destroyed) || workflowId !== targetWfId) return;
     applying = true;
     try {
-      const saved = await api.post<Workflow>(`${path}/apply`, { base_version: base, change_ids: snapSelected });
+      const saved = await api.post<Workflow>(`${targetPath}/apply`, { base_version: base, change_ids: snapSelected });
+      if ((typeof destroyed === 'boolean' && destroyed) || workflowId !== targetWfId) return;
       toasts.success(`Saved version ${saved?.version ?? next}`);
-      router.go(`workflows/${workflowId}`);
+      router.go(`workflows/${encodeURIComponent(targetWfId)}`);
     } catch (e) {
+      if ((typeof destroyed === 'boolean' && destroyed) || workflowId !== targetWfId) return;
       if (e instanceof ApiError && e.status === 409) {
-        const now = await api.get<Workflow>(`/workflows/${encodeURIComponent(workflowId)}`).catch(() => null);
-        stale = now ? `${now.name} changed (version ${now.version} saved at ${clockTime(now.updated_at)}).` : `${wf.name} changed since this draft.`;
+        const now = await api.get<Workflow>(`/workflows/${encodeURIComponent(targetWfId)}`).catch(() => null);
+        if ((typeof destroyed === 'boolean' && destroyed) || workflowId !== targetWfId) return;
+        stale = now ? `${now.name} changed (version ${now.version} saved at ${clockTime(now.updated_at)}).` : `${targetName} changed since this draft.`;
       } else if (e instanceof ApiError && e.status === 422) rejected = true;
       else if (e instanceof ApiError && e.status === 403) toasts.error('Only a person can apply this draft.');
       else toastError('Couldn’t save the optimized version', e);
@@ -189,7 +199,7 @@
       applying = false;
     }
   }
-  const back = () => router.go(`workflows/${workflowId}`);
+  const back = () => router.go(`workflows/${encodeURIComponent(workflowId)}`);
 </script>
 
 <PageHeader title="Optimize" crumbs={phone || !wf ? [] : [{ label: wf.name, onclick: back }]}
@@ -246,7 +256,7 @@
           {#each groups as g (g.effect)}
             <SideSection title={g.label} count={g.changes.length} foldable={false}>
               {#each g.changes as c (c.id)}
-                {@const on = selected.includes(c.id)}
+                {@const on = selectedSet.has(c.id)}
                 <div class="side-row opt-change" class:selected={on} data-testid="wf-opt-change" data-change-id={c.id} data-rule={c.rule} data-effect={c.effect} data-preselected={c.preselected}>
                   <label class="side-row-main opt-row">
                     <input type="checkbox" data-side-row checked={on} onchange={() => toggle(c.id)} />
@@ -301,9 +311,10 @@
             <tbody>
               {#each draft.checks.files as f (f.node_id)}
                 {@const rn = renamed.get(f.node_id)}
+                {@const readsAdded = f.reads_added.length ? new Set(f.reads_added) : null}
                 <tr>
                   <th scope="row" dir="auto">{names.get(f.node_id) ?? f.node_id}{#if rn}<span class="dim"> · {rn.from} → {rn.to}</span>{/if}</th>
-                  <td>{#each f.reads as r (r)}<span class="file" class:added={f.reads_added.includes(r)}>{r}</span>{/each}
+                  <td>{#each f.reads as r (r)}<span class="file" class:added={readsAdded?.has(r) ?? false}>{r}</span>{/each}
                     {#if f.listing_removed.length}<span class="dim gone">{listingRemovedText(f.listing_removed)}</span>{/if}</td>
                   <td>{#each f.writes as w (w)}<span class="file">{w}</span>{/each}</td>
                 </tr>

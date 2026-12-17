@@ -60,7 +60,7 @@ const firstPages = new Map<string, { p: Promise<CommitInfo[]>; at: number; rev: 
 export function prefetchFirstPage(repoId: string): void {
   if (graphCache.get(repoId) || firstPages.has(repoId)) return;
   const ctl = new AbortController();
-  const p = api.get<CommitInfo[]>(`/repos/${repoId}/log?${scopeParam(repoId)}&limit=${FIRST_PAGE}&skip=0`, ctl.signal);
+  const p = api.get<CommitInfo[]>(`/repos/${encodeURIComponent(repoId)}/log?${scopeParam(repoId)}&limit=${FIRST_PAGE}&skip=0`, ctl.signal);
   const hit = { p, at: Date.now(), rev: git.refsRev[repoId] ?? 0 };
   firstPages.set(repoId, hit);
   const drop = (): boolean => firstPages.get(repoId) === hit && firstPages.delete(repoId);
@@ -282,7 +282,7 @@ export function createGraphData(h: GraphDataHost) {
       // Only a sha is a valid target (the daemon 400s anything else).
       const to = until && /^[0-9a-f]{4,64}$/i.test(until) ? `&until=${until}` : '';
       const pre = skipCursor === 0 && !to && limit === FIRST_PAGE ? takeFirstPage(h.repoId) : null;
-      const page = await (pre?.page ?? api.get<CommitInfo[]>(`/repos/${h.repoId}/log?${scopeParam(h.repoId)}&limit=${limit}&skip=${skipCursor}${to}`));
+      const page = await (pre?.page ?? api.get<CommitInfo[]>(`/repos/${encodeURIComponent(h.repoId)}/log?${scopeParam(h.repoId)}&limit=${limit}&skip=${skipCursor}${to}`));
       if (pre?.moved) void sync.resyncRefs().catch(noteBackgroundRead);
       // Repo changed, or a reload moved the cursor (G-165): drop it.
       if (gen !== loadGen || at !== skipCursor) {
@@ -436,7 +436,7 @@ export function createGraphData(h: GraphDataHost) {
     };
     await Promise.all([
       api
-        .get<StashInfo[]>(`/repos/${id}/stashes`)
+        .get<StashInfo[]>(`/repos/${encodeURIComponent(id)}/stashes`)
         .then((s) => {
           if (id !== h.repoId) return;
           if (!sameJson(stashes, s)) stashes = s;
@@ -444,14 +444,14 @@ export function createGraphData(h: GraphDataHost) {
         })
         .catch(fail),
       api
-        .get<WorktreeInfo[]>(`/repos/${id}/worktrees`)
+        .get<WorktreeInfo[]>(`/repos/${encodeURIComponent(id)}/worktrees`)
         .then((w) => {
           if (id === h.repoId && !sameJson(worktrees, w)) worktrees = w;
         })
         .catch(fail),
       withSubmodules
         ? api
-            .get<SubmoduleInfo[]>(`/repos/${id}/submodules`)
+            .get<SubmoduleInfo[]>(`/repos/${encodeURIComponent(id)}/submodules`)
             .then((s) => {
               if (id === h.repoId && !sameJson(submodules, s)) submodules = s;
             })
@@ -621,13 +621,13 @@ export function createGraphData(h: GraphDataHost) {
     const gen = loadGen;
     const readLog = (limit: number) =>
       api
-        .get<CommitInfo[]>(`/repos/${id}/log?${scopeParam(id)}&limit=${limit}`)
+        .get<CommitInfo[]>(`/repos/${encodeURIComponent(id)}/log?${scopeParam(id)}&limit=${limit}`)
         .then((v) => ({ v, e: null as unknown }))
         .catch((e: unknown) => ({ v: null, e }));
     const [c0, st, wt] = await Promise.all([
       readLog(full ? fullSize : FIRST_PAGE),
-      sides ? api.get<StashInfo[]>(`/repos/${id}/stashes`).catch(() => null) : null,
-      sides ? api.get<WorktreeInfo[]>(`/repos/${id}/worktrees`).catch(() => null) : null,
+      sides ? api.get<StashInfo[]>(`/repos/${encodeURIComponent(id)}/stashes`).catch(() => null) : null,
+      sides ? api.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(id)}/worktrees`).catch(() => null) : null,
     ]);
     let c = c0;
     let want = full ? fullSize : FIRST_PAGE;
@@ -709,7 +709,7 @@ export function createGraphData(h: GraphDataHost) {
    *  resolves false on an error so a dialog can re-open with what was typed. */
   async function mutate(path: string, body: unknown, okTitle: string, okDetail?: string): Promise<boolean> {
     try {
-      const s = await api.post<RepoStatusResp>(`/repos/${h.repoId}${path}`, body);
+      const s = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(h.repoId)}${path}`, body);
       await refreshAfter(s);
       // A 200 that left an operation mid-flight (cherry-pick / revert) or
       // unmerged paths (stash apply/pop) is NOT a clean success — open the
@@ -746,7 +746,7 @@ export function createGraphData(h: GraphDataHost) {
    *  — never deletes a branch. */
   async function setCleanupBase(name: string | null): Promise<void> {
     try {
-      const resp = await api.put<CleanupBaseResp>(`/repos/${h.repoId}/cleanup-base`, {
+      const resp = await api.put<CleanupBaseResp>(`/repos/${encodeURIComponent(h.repoId)}/cleanup-base`, {
         base_branch: name,
       });
       await refreshAfter();

@@ -418,12 +418,12 @@
   const crumbTitle = $derived(showWelcomeStage ? 'New thread' : (focused?.title ?? 'Thread'));
   async function renameFocusedThread(): Promise<void> {
     if (!focused) return;
-    const id = focused.id;
-    const next = await confirmer.promptText('Thread name', { title: 'Rename thread', initial: focused.title, confirmLabel: 'Rename' });
-    if (next == null || !next.trim() || next.trim() === focused.title) return;
+    const id = focused.id, prev = focused.title;
+    const trimmed = (await confirmer.promptText('Thread name', { title: 'Rename thread', initial: prev, confirmLabel: 'Rename' }))?.trim();
+    if (!trimmed || trimmed === prev || focused?.id !== id) return;
     try {
-      if (runtimeThreads.get(id)) await runtimeThreads.rename(id, next.trim());
-      else await ws.renameSession(id, next.trim());
+      if (runtimeThreads.get(id)) await runtimeThreads.rename(id, trimmed);
+      else await ws.renameSession(id, trimmed);
     } catch (e) { toastError('Couldn’t rename thread', e); }
   }
   const contextCwd = $derived(

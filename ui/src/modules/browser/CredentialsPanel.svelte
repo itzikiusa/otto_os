@@ -25,7 +25,7 @@
 
   let { workspaceId }: { workspaceId: string } = $props();
 
-  let creds: BrowserCredential[] = $state([]);
+  let creds: BrowserCredential[] = $state.raw([]);
   let loading = $state(true);
   /** Cause of the last failed list load (inline + Retry; a toast is for actions). */
   let loadError = $state('');

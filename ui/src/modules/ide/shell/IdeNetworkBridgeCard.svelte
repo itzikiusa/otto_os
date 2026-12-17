@@ -4,7 +4,7 @@
   // bastion tunnel to local Run & Debug sessions so cluster-internal hostnames
   // (`config:9090`, `confsrv.stgco.local`, `<svc>.<ns>.svc.cluster.local`,
   // ClusterIPs, Ingress hosts) resolve transparently without `sudo` or `/etc/hosts`.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { api } from '../../../lib/api/client';
   import type { Connection, K8sCluster, K8sNamespace } from '../../../lib/api/types';
   import { announce, announceShown } from '../../../lib/announce.svelte';
@@ -44,19 +44,19 @@
     onDirty,
   }: Props = $props();
 
-  let clusters = $state<K8sCluster[]>([]);
+  let clusters = $state.raw<K8sCluster[]>([]);
   let clustersLoading = $state(false);
   let clustersError = $state<string | null>(null);
-  let loadedSshConns = $state<Connection[]>([]);
+  let loadedSshConns = $state.raw<Connection[]>([]);
   let sshLoading = $state(false);
   let sshError = $state<string | null>(null);
-  let liveNamespaces = $state<K8sNamespace[]>([]);
+  let liveNamespaces = $state.raw<K8sNamespace[]>([]);
   let namespacesError = $state<string | null>(null);
   let nsLoadedForCluster = $state('');
   let mappingsOpen = $state(false);
   let testing = $state(false);
   let probeError = $state('');
-  let probeResult = $state<IdeNetBridgeStatusResp | null>(null);
+  let probeResult = $state.raw<IdeNetBridgeStatusResp | null>(null);
 
   const effectiveSshConns = $derived(sshConnections ?? loadedSshConns);
   const selectedCluster = $derived(
@@ -95,9 +95,31 @@
     });
   });
 
+  let clustersSeq = 0;
+  let clustersAbort: AbortController | null = null;
+  let nsSeq = 0;
+  let nsAbort: AbortController | null = null;
+  let sshSeq = 0;
+  let sshAbort: AbortController | null = null;
+
+  onDestroy(() => {
+    clustersSeq++;
+    clustersAbort?.abort();
+    clustersAbort = null;
+    nsSeq++;
+    nsAbort?.abort();
+    nsAbort = null;
+    sshSeq++;
+    sshAbort?.abort();
+    sshAbort = null;
+  });
+
   $effect(() => {
     const cid = draft.k8s_cluster_id.trim();
     if (!cid) {
+      nsSeq++;
+      nsAbort?.abort();
+      nsAbort = null;
       liveNamespaces = [];
       namespacesError = null;
       nsLoadedForCluster = '';
@@ -105,44 +127,67 @@
     }
     if (cid === nsLoadedForCluster) return;
     nsLoadedForCluster = cid;
+    liveNamespaces = [];
+    namespacesError = null;
     untrack(() => {
       void loadClusterNamespaces(cid);
     });
   });
 
   async function loadClusters(): Promise<void> {
+    const seq = ++clustersSeq;
+    clustersAbort?.abort();
+    const ac = new AbortController();
+    clustersAbort = ac;
     clustersLoading = true;
     clustersError = null;
     try {
-      clusters = await api.get<K8sCluster[]>('/k8s/clusters');
+      const next = await api.get<K8sCluster[]>('/k8s/clusters', ac.signal);
+      if (seq !== clustersSeq || ac.signal.aborted) return;
+      clusters = next;
       bridgeEnvCache.seedClusters(clusters);
     } catch (e) {
+      if (seq !== clustersSeq || ac.signal.aborted) return;
       clusters = [];
       clustersError = loadErrorText(e);
     } finally {
-      clustersLoading = false;
+      if (seq === clustersSeq) {
+        clustersLoading = false;
+        if (clustersAbort === ac) clustersAbort = null;
+      }
     }
   }
 
   async function loadClusterNamespaces(clusterId: string): Promise<void> {
     if (!clusterId) return;
+    const seq = ++nsSeq;
+    nsAbort?.abort();
+    const ac = new AbortController();
+    nsAbort = ac;
     namespacesError = null;
     try {
       const resp = await api.get<{ namespaces: K8sNamespace[] }>(
         `/k8s/clusters/${encodeURIComponent(clusterId)}/namespaces`,
+        ac.signal,
       );
-      if (nsLoadedForCluster === clusterId) {
+      if (seq === nsSeq && !ac.signal.aborted && nsLoadedForCluster === clusterId) {
         liveNamespaces = resp.namespaces ?? [];
       }
     } catch (e) {
-      if (nsLoadedForCluster === clusterId) {
+      if (seq === nsSeq && !ac.signal.aborted && nsLoadedForCluster === clusterId) {
         liveNamespaces = [];
         namespacesError = loadErrorText(e);
       }
+    } finally {
+      if (nsAbort === ac) nsAbort = null;
     }
   }
 
   async function loadWorkspaceSshConns(): Promise<void> {
+    const seq = ++sshSeq;
+    sshAbort?.abort();
+    const ac = new AbortController();
+    sshAbort = ac;
     sshLoading = true;
     sshError = null;
     try {
@@ -156,8 +201,9 @@
         ),
       );
       const results = await Promise.allSettled(
-        scopes.map((id) => api.get<Connection[]>(`/workspaces/${encodeURIComponent(id)}/connections`)),
+        scopes.map((id) => api.get<Connection[]>(`/workspaces/${encodeURIComponent(id)}/connections`, ac.signal)),
       );
+      if (seq !== sshSeq || ac.signal.aborted) return;
       const seen = new Map<string, Connection>();
       let anyOk = false;
       let firstErr: unknown = null;
@@ -177,10 +223,14 @@
       loadedSshConns = Array.from(seen.values());
       if (anyOk) bridgeEnvCache.seedSshConns(loadedSshConns);
     } catch (e) {
+      if (seq !== sshSeq || ac.signal.aborted) return;
       loadedSshConns = [];
       sshError = loadErrorText(e);
     } finally {
-      sshLoading = false;
+      if (seq === sshSeq) {
+        sshLoading = false;
+        if (sshAbort === ac) sshAbort = null;
+      }
     }
   }
 

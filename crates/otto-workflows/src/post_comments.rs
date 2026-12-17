@@ -356,7 +356,12 @@ async fn post_target(
         .iter()
         .filter(|c| c.state == CommentState::Draft && !c.posted)
         .collect();
-    drafts.sort_by_key(|c| (std::cmp::Reverse(c.severity as u8), c.path.clone(), c.line));
+    drafts.sort_by(|a, b| {
+        (b.severity as u8)
+            .cmp(&(a.severity as u8))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.line.cmp(&b.line))
+    });
     let (inline, info): (Vec<&ReviewComment>, Vec<&ReviewComment>) = drafts
         .into_iter()
         .partition(|c| opts.inline.contains(&c.severity) && c.path.is_some() && c.line.is_some());

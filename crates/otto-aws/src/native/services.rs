@@ -57,9 +57,20 @@ fn remember_bucket_region(t: &Target, bucket: &str, region: &str) {
 fn normalize_epoch_field(obj: &mut serde_json::Map<String, Value>, key: &str) {
     let Some(v) = obj.get(key) else { return };
     if let Some(secs_f) = v.as_f64() {
-        let whole = secs_f.trunc() as i64;
-        let nanos = ((secs_f.fract().abs()) * 1_000_000_000.0) as u32;
-        if let Some(dt) = DateTime::<Utc>::from_timestamp(whole, nanos.min(999_999_999)) {
+        if !secs_f.is_finite() || secs_f < i64::MIN as f64 || secs_f >= i64::MAX as f64 {
+            return;
+        }
+        let floor = secs_f.floor();
+        let mut whole = floor as i64;
+        let mut nanos = ((secs_f - floor) * 1_000_000_000.0).round() as u32;
+        if nanos >= 1_000_000_000 {
+            let Some(next) = whole.checked_add(1) else {
+                return;
+            };
+            whole = next;
+            nanos = 0;
+        }
+        if let Some(dt) = DateTime::<Utc>::from_timestamp(whole, nanos) {
             obj.insert(key.into(), Value::String(dt.to_rfc3339()));
         }
     }
@@ -949,7 +960,13 @@ pub async fn cloudwatch_get_metric_data(
                     .map(|vs| {
                         vs.children()
                             .filter(|c| c.has_tag_name("member"))
-                            .filter_map(|c| c.text()?.trim().parse::<f64>().ok())
+                            .filter_map(|c| {
+                                c.text()?
+                                    .trim()
+                                    .parse::<f64>()
+                                    .ok()
+                                    .filter(|f| f.is_finite())
+                            })
                             .map(|f| json!(f))
                             .collect()
                     })
@@ -1073,5 +1090,21 @@ mod ic5_tests {
         assert!(raw.contains("Action=GetMetricData"));
         assert!(raw.contains("MetricDataQueries.member.1.Id="));
         assert!(raw.contains("/us-east-1/monitoring/aws4_request"));
+    }
+
+    #[test]
+    fn normalize_epoch_field_handles_negative_fractions_and_out_of_range() {
+        let mut neg = serde_json::Map::new();
+        neg.insert("createdAt".into(), json!(-1.25));
+        normalize_epoch_field(&mut neg, "createdAt");
+        assert_eq!(
+            neg["createdAt"].as_str(),
+            Some("1969-12-31T23:59:58.750+00:00")
+        );
+
+        let mut huge = serde_json::Map::new();
+        huge.insert("createdAt".into(), json!(1e25));
+        normalize_epoch_field(&mut huge, "createdAt");
+        assert_eq!(huge["createdAt"], json!(1e25));
     }
 }

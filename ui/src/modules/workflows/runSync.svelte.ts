@@ -541,7 +541,7 @@ export class RunSync {
     this.approving = true;
     this.approvingKind = approved ? 'approve' : 'deny';
     try {
-      await api.post(`/workflow-runs/${runId}/approve`, {
+      await api.post(`/workflow-runs/${encodeURIComponent(runId)}/approve`, {
         node_id: nodeId,
         ...(reviewedVersion ? { expected_detail_version: reviewedVersion } : {}),
         approved,

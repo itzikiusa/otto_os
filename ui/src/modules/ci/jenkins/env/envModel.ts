@@ -10,12 +10,19 @@ export function runningIn(ref: JenkinsEnvSourceRef, rows: readonly JenkinsEnvRow
   return rows.filter((r) => r.source_commit && c.startsWith(r.source_commit)).map((r) => r.name);
 }
 
+const ENV_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+function fmtEnvTime(v: string | number): string {
+  if (typeof v === 'number' && !Number.isFinite(v)) return '';
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? String(v) : ENV_FULL_FMT.format(d);
+}
+
 /** Whose change a row deploys: the source commit's author, else the deploy
  *  commit's (the tooltip says which, with commit, subject and date). */
 export function changeBy(r: JenkinsEnvRow): { name: string; title: string } | null {
   const [c, what] = r.source ? [r.source, 'Source commit'] : [r.changed ?? r.commit, 'Deploy commit'];
   if (!c) return null;
-  return { name: c.author, title: `${what} ${shortSha(c.sha)} · ${c.subject}\n${c.author} · ${new Date(c.date).toLocaleString()}` };
+  return { name: c.author, title: `${what} ${shortSha(c.sha)} · ${c.subject}\n${c.author} · ${fmtEnvTime(c.date)}` };
 }
 
 /** Who approved the build a row deploys, from that build's answered steps:
@@ -33,11 +40,12 @@ export function approvalFor(
     const text = new Set(`${s.stage} ${s.message ?? ''}`.toLowerCase().split(/[^a-z0-9]+/));
     return words.length > 0 && words.every((w) => text.has(w));
   };
-  const when = (s: JenkinsAnsweredInput) => new Date(s.at_ms).toLocaleString();
+  const when = (s: JenkinsAnsweredInput) => fmtEnvTime(s.at_ms);
   const named = ok.filter(names).at(-1);
   if (named) return { by: named.by, title: `Approved by ${named.by} in “${named.stage}” · ${when(named)}` };
   if (changed) {
-    const before = ok.filter((s) => s.at_ms <= Date.parse(changed)).at(-1);
+    const changedMs = Date.parse(changed);
+    const before = ok.filter((s) => s.at_ms <= changedMs).at(-1);
     return before ? { by: before.by, title: `Approved the build (the last approval before this change) · ${before.stage} · ${when(before)}` } : null;
   }
   const all = [...new Set(ok.map((s) => s.by))];

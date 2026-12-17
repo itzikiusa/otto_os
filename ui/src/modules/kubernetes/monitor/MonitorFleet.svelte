@@ -7,7 +7,7 @@
   // persisted per device, and every row is a drill-down (cluster → namespace
   // → workload → pod → events).
   import { loadErrorText } from '../../../lib/loadError';
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { radioKey } from '../../../lib/radioKey';
   import { router } from '../../../lib/router.svelte';
   import { k8s } from '../../../lib/stores/k8s.svelte';
@@ -61,7 +61,7 @@
   // ── Persisted selection ───────────────────────────────────────────────────
   const saved = loadFleetPrefs();
   let window = $state<FleetPrefs['window']>(saved.window);
-  let clusters = $state<string[]>(saved.clusters);
+  let clusters = $state.raw<string[]>(saved.clusters);
   let ns = $state(saved.ns);
   let workload = $state(saved.workload);
   let pod = $state(saved.pod);
@@ -77,7 +77,7 @@
   });
   /** The query fragment every fleet call shares. */
   const sel = $derived({ window, cluster: clusters.join(',') || undefined, ns: ns || undefined, workload: workload || undefined, pod: pod || undefined });
-  const hasFilter = $derived(clusters.length > 0 || !!ns || !!workload || !!pod);
+  const clusterSet = $derived(new Set(clusters)), hasFilter = $derived(clusters.length > 0 || !!ns || !!workload || !!pod);
   function clearFilters(): void {
     clusters = [];
     ns = '';
@@ -96,12 +96,13 @@
   let fAbort: AbortController | null = null;
   async function loadFilters(): Promise<void> {
     fAbort?.abort();
-    fAbort = new AbortController();
+    const ctrl = (fAbort = new AbortController());
     try {
-      filters = await k8sApi.fleetFilters(sel, fAbort.signal);
-      filtersError = '';
+      const next = await k8sApi.fleetFilters(sel, ctrl.signal);
+      if (ctrl.signal.aborted || fAbort !== ctrl) return;
+      filters = next; filtersError = '';
     } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return;
+      if (ctrl.signal.aborted || fAbort !== ctrl || (e instanceof DOMException && e.name === 'AbortError')) return;
       filtersError = loadErrorText(e);
     }
   }
@@ -343,10 +344,10 @@
       evDir = k === 'ts' ? 'desc' : 'asc';
     }
   }
-  function fmtTs(iso: string): string {
-    const d = new Date(iso);
-    return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  }
+  const FLEET_TS_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const FLEET_INT_FMT = new Intl.NumberFormat();
+  const FLEET_COLLATOR = new Intl.Collator();
+  const fmtTs = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : FLEET_TS_FMT.format(d); };
   function eventMsg(e: K8sFleetEvent): string {
     const d = (e.detail ?? {}) as Record<string, unknown>;
     if (e.kind === 'version') return e.reason;
@@ -393,7 +394,7 @@
     const list = [...(reqs?.rows ?? [])];
     const k = reqSort;
     const d = reqDir === 'asc' ? 1 : -1;
-    list.sort((a, b) => (k === 'path' ? d * a.path.localeCompare(b.path) : d * (a[k] - b[k])));
+    list.sort((a, b) => (k === 'path' ? d * FLEET_COLLATOR.compare(a.path, b.path) : d * (a[k] - b[k])));
     return list;
   });
   function reqSortBy(k: typeof reqSort): void {
@@ -430,10 +431,8 @@
     void evClass;
     if (activeTab === 'events') untrack(() => void loadEvents());
   });
-  $effect(() => {
-    void sel;
-    if (activeTab === 'requests') untrack(() => void loadRequests());
-  });
+  $effect(() => { void sel; if (activeTab === 'requests') untrack(() => void loadRequests()); });
+  onDestroy(() => { for (const c of [fAbort, tAbort, sAbort, eAbort, rAbort]) c?.abort(); fAbort = tAbort = tAppendCtrl = sAbort = eAbort = eAppendCtrl = rAbort = null; });
   // Live refresh after collection cycles — coalesced by the store (at most
   // one per MONITOR_TICK_MIN_MS, none while hidden). Only a NEW tick: the
   // effects above already load on mount.
@@ -561,11 +560,11 @@
       {#each clusterOpts as c (c.id)}
         <button
           class="pill-toggle"
-          class:on={clusters.includes(c.id)}
+          class:on={clusterSet.has(c.id)}
           class:no-data={c.rows === 0}
           onclick={() => toggleCluster(c.id)}
-          title={c.rows === 0 ? `${c.name}: nothing collected in this window` : `${c.name}: ${c.rows.toLocaleString()} rows in ${window}`}
-          aria-pressed={clusters.includes(c.id)}
+          title={c.rows === 0 ? `${c.name}: nothing collected in this window` : `${c.name}: ${FLEET_INT_FMT.format(c.rows)} rows in ${window}`}
+          aria-pressed={clusterSet.has(c.id)}
           data-testid="k8s-fleet-cluster"
         >
           <span class="dot" style="background: {c.color ?? 'var(--accent)'}"></span>
@@ -608,9 +607,9 @@
           {#if tableLoadedAt === null}
             —
           {:else if quickQuery && unfilteredTotal !== null}
-            {total.toLocaleString()} of {unfilteredTotal.toLocaleString()} matching {group === 'pod' ? 'pods' : 'workloads'}
+            {FLEET_INT_FMT.format(total)} of {FLEET_INT_FMT.format(unfilteredTotal)} matching {group === 'pod' ? 'pods' : 'workloads'}
           {:else}
-            {total.toLocaleString()} {group === 'pod' ? 'pods' : 'workloads'}
+            {FLEET_INT_FMT.format(total)} {group === 'pod' ? 'pods' : 'workloads'}
           {/if}
         </span>
       {:else if activeTab === 'events'}
@@ -619,7 +618,7 @@
             <option value={c}>{c === '' ? 'Restarts + churn' : c === 'churn' ? 'Churn only' : c === 'version' ? 'New versions' : c === 'k8s_event' ? 'Raw cluster events' : classLabel(c)}</option>
           {/each}
         </select>
-        <span class="dim small num filter-count" data-testid="k8s-fleet-events-count">{evLoadedAt === null ? '—' : `${evTotal.toLocaleString()} events`}</span>
+        <span class="dim small num filter-count" data-testid="k8s-fleet-events-count">{evLoadedAt === null ? '—' : `${FLEET_INT_FMT.format(evTotal)} events`}</span>
       {/if}
     </div>
   </div>

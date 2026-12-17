@@ -459,14 +459,14 @@ fn budget_goal_block(
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
 
-    for line in actual_rounds.iter().rev() {
+    for (idx, line) in actual_rounds.iter().rev().enumerate() {
         let remaining = max_chars.saturating_sub(used + 1);
         if remaining < 16 {
             omitted_rounds += 1;
             continue;
         }
         // Reserve room for an "… N earlier rounds" line if earlier rounds remain.
-        let earlier_after_this = actual_rounds.len() - 1 - kept_rev.len() + pre_omitted;
+        let earlier_after_this = actual_rounds.len() - 1 - idx + pre_omitted;
         let fold_reserve = if earlier_after_this > 0 { 24 } else { 0 };
         let avail = remaining.saturating_sub(fold_reserve);
         if line.chars().count() <= avail {
@@ -861,8 +861,12 @@ fn review_verdict(nodes: &[NodeRunState], graph: &WorkflowGraph) -> Option<Verdi
         .filter(|n| n.kind == "review_run")
         .filter_map(|n| nodes.iter().find(|s| s.node_id == n.id))
         .find_map(|s| s.output.as_ref().filter(|o| o.get("score").is_some()))?;
+    let raw_score = out["score"].as_f64()?;
+    if !raw_score.is_finite() || raw_score < 0.0 || raw_score >= u64::MAX as f64 {
+        return None;
+    }
     Some(Verdict {
-        score: out["score"].as_f64()?.round() as u64,
+        score: raw_score.round() as u64,
         passed: out["passed"].as_bool().unwrap_or(true),
     })
 }

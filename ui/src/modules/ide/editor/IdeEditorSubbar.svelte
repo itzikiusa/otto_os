@@ -1,4 +1,5 @@
 <script lang="ts">
+  const SUBBAR_COLLATOR = new Intl.Collator();
   // Locked 30px crumbs row (CLS = 0): path › symbol crumbs, then only what applies to THIS
   // file — Go build tags when it has some, JSON tools for JSON, notices, the selection's
   // Agent / Edit / Wrap — and ONE ⋯ with the rest (ideEditorMoreMenu). Line/column,
@@ -82,6 +83,7 @@
   const symbolChain = $derived(ideSymbolChainAt(effectiveSymbols, ide.cursorInfo.line).slice(-3));
   const isGoTab = $derived(activeTab.language === 'go' || activeTab.path.toLowerCase().endsWith('.go'));
   const repoGoTags = $derived(isGoTab ? ide.getRepoGoBuildTags(activeTab.path) : []);
+  const repoGoTagSet = $derived(new Set(repoGoTags));
   // Slice only the header before `package ` so body keystrokes never re-parse Go build tags.
   const goTagHeader = $derived.by(() => {
     if (!isGoTab) return '';
@@ -90,7 +92,7 @@
     return pkgIdx >= 0 ? src.slice(0, pkgIdx) : src.slice(0, 2048);
   });
   const fileGoTags = $derived(isGoTab ? extractGoBuildTagsFromSource(goTagHeader) : []);
-  const missingGoTags = $derived(fileGoTags.filter((t) => !repoGoTags.includes(t)));
+  const missingGoTags = $derived(fileGoTags.filter((t) => !repoGoTagSet.has(t)));
   const readOnlyReason = $derived.by(() => {
     if (!activeTab.readOnly) return '';
     if (ide.collabIsGuest && !ide.canEditCollab) return 'Read-only: viewer role in collaboration room';
@@ -167,7 +169,7 @@
     const anchor = e.currentTarget as HTMLElement | null;
     const allKnown = Array.from(new Set([...repoGoTags, ...fileGoTags]));
     const items: MenuItem[] = allKnown.map((tag) => {
-      const enabled = repoGoTags.includes(tag);
+      const enabled = repoGoTagSet.has(tag);
       return {
         label: `Tag: ${tag}`,
         icon: enabled ? 'check' : 'tag',
@@ -238,7 +240,7 @@
     }
     const sorted = [...(entries ?? [])].sort((a, b) => {
       if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
-      return a.name.localeCompare(b.name);
+      return SUBBAR_COLLATOR.compare(a.name, b.name);
     });
     const items: MenuItem[] = sorted.slice(0, 80).map((entry) => ({
       label: entry.name,

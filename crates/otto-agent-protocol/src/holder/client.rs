@@ -303,6 +303,7 @@ pub async fn best_effort_shutdown_socket(socket_path: &Path) {
 async fn process_lstart(pid: u32) -> Option<String> {
     let mut cmd = tokio::process::Command::new("ps");
     cmd.args(["-o", "lstart=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let out = tokio::time::timeout(Duration::from_secs(2), cmd.output())
         .await

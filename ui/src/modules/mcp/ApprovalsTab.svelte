@@ -70,11 +70,23 @@
     refreshKey?: number;
   } = $props();
 
-  let ownApprovals = $state<McpApproval[]>([]);
+  const APPR_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  function formatApprTime(ts: string): string {
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? ts : APPR_TIME_FMT.format(d);
+  }
+  let ownApprovals = $state.raw<McpApproval[]>([]);
   let ownLoading = $state(false);
   /** Failed load — inline with Retry, never the empty state. */
   let ownLoadError = $state<string | null>(null);
-  let extraPending = $state<McpApproval[]>([]);
+  let extraPending = $state.raw<McpApproval[]>([]);
   let extraOffset = $state<number | null>(null);
   let extraCursor = $state<McpApprovalCursor | null>(null);
   let extraHasMore = $state<boolean | null>(null);
@@ -84,8 +96,11 @@
   /** Bumped whenever the paged list is reset (filter flip, shared reload): a
    *  "Load more" page still in flight from before belongs to another list. */
   let pageGen = 0;
+  let moreSeq = 0;
   function resetExtra(): void {
     pageGen++;
+    moreSeq++;
+    loadingMore = false;
     extraPending = [];
     extraOffset = null;
     extraCursor = null;
@@ -152,7 +167,7 @@
    *  workspace: the names behind "requested by" / "decided by" (an id is never
    *  primary text — the full one stays in a `title`). A failed fetch leaves the
    *  shortened id. */
-  let members = $state<MemberEntry[]>([]);
+  let members = $state.raw<MemberEntry[]>([]);
   const membersFetched = new Set<string>();
   $effect(() => {
     for (const a of approvals) {
@@ -236,7 +251,7 @@
     if (loadingMore || !hasMore) return;
     loadingMore = true;
     // The list this page is for: a filter flip / reset meanwhile drops it.
-    const shared = useSharedPending, gen = pageGen;
+    const shared = useSharedPending, gen = pageGen, seq = ++moreSeq;
     try {
       // Keyset cursor when the server sends one (decided/expired rows can't
       // shift it); offset paging otherwise.
@@ -247,7 +262,7 @@
           ? { offset: extraOffset ?? pendingNextOffset ?? 200, cursor: extraOffset === null ? pendingNextCursor : extraCursor }
           : { offset: ownNextOffset, cursor: ownCursor }),
       });
-      if (gen !== pageGen || shared !== useSharedPending) return;
+      if (seq !== moreSeq || gen !== pageGen || shared !== useSharedPending) return;
       if (shared) {
         const seen = new Set([...(pendingApprovals ?? []), ...extraPending].map((a) => a.id));
         extraPending = [...extraPending, ...page.rows.filter((r) => !seen.has(r.id))];
@@ -262,9 +277,11 @@
         ownHasMore = page.has_more;
       }
     } catch (e) {
-      toastError('Couldn’t load more approvals', e);
+      if (seq === moreSeq && gen === pageGen && shared === useSharedPending) {
+        toastError('Couldn’t load more approvals', e);
+      }
     } finally {
-      loadingMore = false;
+      if (seq === moreSeq && gen === pageGen && shared === useSharedPending) loadingMore = false;
     }
   }
 
@@ -277,6 +294,8 @@
       return;
     }
     pageGen++;
+    moreSeq++;
+    loadingMore = false;
     void showAll; // re-load when the filter flips
     void refreshKey;
     const p = liveQuery({ run: () => load(), on: ['mcp_approval_changed'], fallbackMs: 5000, safetyMs: EVENT_COMPLETE_SAFETY_MS });
@@ -445,7 +464,7 @@
             {#if a.risk_label}<McpPill kind="risk" value={a.risk_label} small />{/if}
             <McpPill kind="status" value={a.status} small />
             <span class="grow"></span>
-            <span class="when" title={new Date(a.created_at).toLocaleString()}>{rel(a.created_at)}</span>
+            <span class="when" title={formatApprTime(a.created_at)}>{rel(a.created_at)}</span>
           </div>
           <div class="meta">
             {#if a.server_name || a.tool}
@@ -468,7 +487,7 @@
                 {a.requested_by_kind ? ` (${requesterKindLabel(a.requested_by_kind)})` : ''}
               </span>
             {/if}
-            {#if a.expires_at}<span class="by" title={new Date(a.expires_at).toLocaleString()}>expires {rel(a.expires_at)}</span>{/if}
+            {#if a.expires_at}<span class="by" title={formatApprTime(a.expires_at)}>expires {rel(a.expires_at)}</span>{/if}
           </div>
           {#if post}
             <SlackMessage {post} raw={prettyArgs(a.args_redacted_json)} />

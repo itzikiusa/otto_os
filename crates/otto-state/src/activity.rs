@@ -4,7 +4,7 @@
 //! RFC3339 timestamps, JSON in `detail_json`. Rows cascade away with their
 //! session (FK `ON DELETE CASCADE`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::DbPool;
 use chrono::Utc;
@@ -447,7 +447,7 @@ impl ActivityRepo {
             norm: String,
             source: String,
         }
-        let mut rows: Vec<Row> = existing
+        let rows: Vec<Row> = existing
             .iter()
             .map(|r| Row {
                 id: r.get("id"),
@@ -457,14 +457,42 @@ impl ActivityRepo {
             })
             .collect();
         let mut matched: Vec<bool> = vec![false; rows.len()];
+        let mut by_ext: HashMap<&str, std::collections::VecDeque<usize>> = HashMap::new();
+        let mut by_norm: HashMap<&str, std::collections::VecDeque<usize>> =
+            HashMap::with_capacity(rows.len());
+        for (j, r) in rows.iter().enumerate() {
+            if let Some(ext) = r.ext_id.as_deref() {
+                by_ext.entry(ext).or_default().push_back(j);
+            }
+            by_norm.entry(r.norm.as_str()).or_default().push_back(j);
+        }
+        let mut to_insert: Vec<(Id, usize)> = Vec::new();
 
         for (i, t) in tasks.iter().enumerate() {
             let norm = normalize_title(&t.title);
-            let hit = rows.iter().enumerate().position(|(j, r)| {
-                !matched[j]
-                    && ((t.ext_id.is_some() && r.ext_id.is_some() && r.ext_id == t.ext_id)
-                        || r.norm == norm)
-            });
+            let next_unmatched = |q: &mut std::collections::VecDeque<usize>, matched: &[bool]| {
+                while let Some(&j) = q.front() {
+                    if matched[j] {
+                        q.pop_front();
+                    } else {
+                        return Some(j);
+                    }
+                }
+                None
+            };
+            let ext_hit = t
+                .ext_id
+                .as_deref()
+                .and_then(|e| by_ext.get_mut(e))
+                .and_then(|q| next_unmatched(q, &matched));
+            let norm_hit = by_norm
+                .get_mut(norm.as_str())
+                .and_then(|q| next_unmatched(q, &matched));
+            // Exact original precedence: first matching row index across ext_id OR norm.
+            let hit = match (ext_hit, norm_hit) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             match hit {
                 Some(j) => {
                     matched[j] = true;
@@ -487,39 +515,43 @@ impl ActivityRepo {
                     .map_err(dberr("update task"))?;
                 }
                 None => {
-                    let id = new_id();
-                    sqlx::query(
-                        "INSERT INTO agent_tasks
-                            (id, session_id, workspace_id, ext_id, title, status, position, created_at, updated_at, source)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'agent')",
-                    )
-                    .bind(&id)
-                    .bind(session_id)
-                    .bind(workspace_id)
-                    .bind(&t.ext_id)
-                    .bind(&t.title)
-                    .bind(t.status.as_str())
-                    .bind(i as i64)
-                    .bind(&now)
-                    .bind(&now)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(dberr("insert task"))?;
+                    to_insert.push((new_id(), i));
                 }
             }
         }
+        // Batch all newly inserted agent tasks (80 rows × 9 binds = 720 < 999 SQLite limit).
+        for chunk in to_insert.chunks(80) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO agent_tasks \
+                 (id, session_id, workspace_id, ext_id, title, status, position, created_at, updated_at, source) ",
+            );
+            qb.push_values(chunk, |mut b, (id, i)| {
+                let t = &tasks[*i];
+                b.push_bind(id)
+                    .push_bind(session_id)
+                    .push_bind(workspace_id)
+                    .push_bind(&t.ext_id)
+                    .push_bind(&t.title)
+                    .push_bind(t.status.as_str())
+                    .push_bind(*i as i64)
+                    .push_bind(&now)
+                    .push_bind(&now)
+                    .push("'agent'");
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("insert task"))?;
+        }
         // Drop agent rows the plan no longer has; push surviving user rows after it.
         let mut tail = tasks.len() as i64;
-        for (j, r) in rows.iter_mut().enumerate() {
+        let mut delete_ids: Vec<&str> = Vec::new();
+        for (j, r) in rows.iter().enumerate() {
             if matched[j] {
                 continue;
             }
             if r.source == "agent" {
-                sqlx::query("DELETE FROM agent_tasks WHERE id = ?")
-                    .bind(&r.id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(dberr("delete task"))?;
+                delete_ids.push(r.id.as_str());
             } else {
                 sqlx::query("UPDATE agent_tasks SET position = ? WHERE id = ?")
                     .bind(tail)
@@ -529,6 +561,19 @@ impl ActivityRepo {
                     .map_err(dberr("reposition task"))?;
                 tail += 1;
             }
+        }
+        for chunk in delete_ids.chunks(500) {
+            let mut qb =
+                sqlx::QueryBuilder::<sqlx::Sqlite>::new("DELETE FROM agent_tasks WHERE id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(*id);
+            }
+            qb.push(")");
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("delete task"))?;
         }
 
         tx.commit().await.map_err(dberr("tasks commit"))?;

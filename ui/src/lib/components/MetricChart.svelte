@@ -46,10 +46,20 @@
   const PAD = { l: 44, r: 10, t: 10, b: 22 };
 
   // ── formatting ─────────────────────────────────────────────────────────────
+  const CHART_FULL_FMT = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
   const fmt = (v: number) => formatMetric(v, unit);
   const fmtTick = formatTimeTick;
   function fmtFull(t: number): string {
-    return new Date(t).toLocaleString();
+    if (!Number.isFinite(t)) return '';
+    const d = new Date(t);
+    return Number.isNaN(d.getTime()) ? '' : CHART_FULL_FMT.format(d);
   }
 
   // ── domain ─────────────────────────────────────────────────────────────────
@@ -220,8 +230,18 @@
   function hoverAt(t: number): void {
     hover = { t, px: x(t), values: valuesAt(t) };
   }
+  const seriesByTime = $derived.by((): Map<number, number | null>[] =>
+    series.map((s) => {
+      const m = new Map<number, number | null>();
+      for (let i = 0; i < s.points.length; i++) {
+        const p = s.points[i];
+        if (!m.has(p.t)) m.set(p.t, p.v);
+      }
+      return m;
+    }),
+  );
   function valuesAt(t: number): (number | null)[] {
-    return series.map((s) => s.points.find((p) => p.t === t)?.v ?? null);
+    return seriesByTime.map((m) => m.get(t) ?? null);
   }
   function onLeave(): void {
     // A keyboard crosshair outlives the pointer leaving.

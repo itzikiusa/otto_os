@@ -1,3 +1,9 @@
+<script module lang="ts">
+  const LOBBY_COLLATOR = new Intl.Collator();
+  const LOBBY_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  const fmtLobbyTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : LOBBY_FULL_FMT.format(d); };
+</script>
+
 <script lang="ts">
   // The lobby's side rail — only what asks for a person: designs waiting for
   // review, and what agents drafted lately (with their live session). Both
@@ -20,7 +26,7 @@
   let { onshowreview }: Props = $props();
 
   const newest = $derived(
-    [...library.hits].sort((a, b) => b.artifact.updated_at.localeCompare(a.artifact.updated_at)).map((h) => h.artifact),
+    [...library.hits].sort((a, b) => LOBBY_COLLATOR.compare(b.artifact.updated_at, a.artifact.updated_at)).map((h) => h.artifact),
   );
   const review = $derived(newest.filter((a) => a.status === 'review'));
   const agentWork = $derived(
@@ -50,7 +56,7 @@
           <li>
             <StudioBadge studio={a.studio} />
             <a href={`#/design/a/${encodeURIComponent(a.id)}`} title={a.title}>{a.title}</a>
-            <span class="when" title={new Date(a.updated_at).toLocaleString()}>{rel(a.updated_at)}</span>
+            <span class="when" title={fmtLobbyTime(a.updated_at)}>{rel(a.updated_at)}</span>
           </li>
         {/each}
       </ul>
@@ -75,7 +81,7 @@
                 <a href={`#/design/a/${encodeURIComponent(w.a.id)}`}>{w.a.title}</a></span>
             </div>
             <div class="act-meta">
-              <span title={new Date(w.a.updated_at).toLocaleString()}>{rel(w.a.updated_at)}</span>
+              <span title={fmtLobbyTime(w.a.updated_at)}>{rel(w.a.updated_at)}</span>
               {#if w.session}
                 <button class="linkbtn" onclick={() => ws.navigateToSession(w.session!.id)}>Open session</button>
               {/if}

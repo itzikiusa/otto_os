@@ -322,6 +322,25 @@ pub(crate) fn authorization_with_query(
     )
 }
 
+/// AWS SigV4 "Trimall": trim leading/trailing whitespace and collapse runs of
+/// internal spaces/tabs to a single space.
+fn collapse_sigv4_whitespace(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut in_ws = false;
+    for ch in v.trim().chars() {
+        if ch == ' ' || ch == '\t' {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    out
+}
+
 /// SigV4 `Authorization` header accepting a precomputed SHA-256 hex digest of
 /// the request body so callers that also set `x-amz-content-sha256` hash once.
 #[allow(clippy::too_many_arguments)]
@@ -339,15 +358,21 @@ fn authorization_with_payload_hash(
 ) -> String {
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
     let date = &amz_date[..8];
-    let mut hs: Vec<(String, String)> = headers
+    let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (k, v) in headers {
+        grouped
+            .entry(k.to_ascii_lowercase())
+            .or_default()
+            .push(collapse_sigv4_whitespace(v));
+    }
+    let canonical_headers: String = grouped
         .iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_string()))
+        .map(|(k, vals)| format!("{k}:{}\n", vals.join(",")))
         .collect();
-    hs.sort();
-    let canonical_headers: String = hs.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
-    let signed_headers = hs
-        .iter()
-        .map(|(k, _)| k.as_str())
+    let signed_headers = grouped
+        .keys()
+        .map(String::as_str)
         .collect::<Vec<_>>()
         .join(";");
     let canonical_request = format!(
@@ -1088,5 +1113,48 @@ mod tests {
             matches!(err, Error::Forbidden(_)),
             "expected Forbidden, got {err:?}"
         );
+    }
+
+    #[test]
+    fn sigv4_merges_duplicate_headers_and_collapses_internal_whitespace() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-04-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let duplicate = authorization_with_payload_hash(
+            "GET",
+            "/",
+            "",
+            &[
+                ("Host".into(), "example.amazonaws.com".into()),
+                ("X-Amz-Meta".into(), "  foo   bar  ".into()),
+                ("x-amz-meta".into(), "baz\t\tqux".into()),
+            ],
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "AKIAEXAMPLE",
+            "secret",
+            "us-east-1",
+            "s3",
+            now,
+        );
+        let canonical = authorization_with_payload_hash(
+            "GET",
+            "/",
+            "",
+            &[
+                ("host".into(), "example.amazonaws.com".into()),
+                ("x-amz-meta".into(), "foo bar,baz qux".into()),
+            ],
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "AKIAEXAMPLE",
+            "secret",
+            "us-east-1",
+            "s3",
+            now,
+        );
+        assert!(
+            duplicate.contains("SignedHeaders=host;x-amz-meta,"),
+            "SignedHeaders must deduplicate header names: {duplicate}"
+        );
+        assert_eq!(duplicate, canonical);
     }
 }

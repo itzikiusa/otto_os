@@ -83,10 +83,18 @@ export function parentFolderOf(relPath: string): string {
 
 export type CompiledFileMask = (baseName: string, relPath: string) => boolean;
 
+const FILE_MASK_CACHE = new Map<string, CompiledFileMask | null>();
+const MAX_FILE_MASK_CACHE = 32;
+
 /** Precompile a Find-in-Path file mask (`*.go, *.ts, !*_test.go`) once per mask edit. */
 export function compileFileMask(rawMask: string): CompiledFileMask | null {
+  if (FILE_MASK_CACHE.has(rawMask)) return FILE_MASK_CACHE.get(rawMask) ?? null;
   const patterns = rawMask.split(/[,;]/).map((p) => p.trim()).filter(Boolean);
-  if (patterns.length === 0) return null;
+  if (patterns.length === 0) {
+    if (FILE_MASK_CACHE.size >= MAX_FILE_MASK_CACHE) FILE_MASK_CACHE.clear();
+    FILE_MASK_CACHE.set(rawMask, null);
+    return null;
+  }
   const rules: Array<{ neg: boolean; matchPath: boolean; re: RegExp }> = [];
   let hasPositive = false;
   for (const pat of patterns) {
@@ -100,8 +108,7 @@ export function compileFileMask(rawMask: string): CompiledFileMask | null {
       (token) => token === '*' ? '[^/]*' : token === '?' ? '.' : '.*');
     rules.push({ neg, matchPath: clean.includes('/'), re: new RegExp(`^${escaped}$`, 'iu') });
   }
-  if (rules.length === 0) return null;
-  return (baseName: string, relPath: string): boolean => {
+  const compiled: CompiledFileMask | null = rules.length === 0 ? null : (baseName: string, relPath: string): boolean => {
     let included = false;
     for (let i = 0; i < rules.length; i++) {
       const r = rules[i];
@@ -111,6 +118,9 @@ export function compileFileMask(rawMask: string): CompiledFileMask | null {
     }
     return !hasPositive || included;
   };
+  if (FILE_MASK_CACHE.size >= MAX_FILE_MASK_CACHE) FILE_MASK_CACHE.clear();
+  FILE_MASK_CACHE.set(rawMask, compiled);
+  return compiled;
 }
 
 /** Find in path's file mask: `*.go, *.ts, !*_test.go`. A pattern with a `/` matches

@@ -70,7 +70,7 @@ impl ShareThrottle {
     /// of them, its failures could not be counted, so it is refused too.
     pub fn check(&self, ip: IpAddr) -> Result<(), LockedOut> {
         let key = ip_key(ip);
-        let mut store = self.inner.lock().unwrap();
+        let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if !store.contains_key(&key) && store.len() >= MAX_TRACKED_KEYS {
             prune_expired(&mut store, now);
@@ -102,7 +102,7 @@ impl ShareThrottle {
     /// the threshold inside the window.
     pub fn record_failure(&self, ip: IpAddr) {
         let key = ip_key(ip);
-        let mut store = self.inner.lock().unwrap();
+        let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if store.len() >= MAX_TRACKED_KEYS && !store.contains_key(&key) {
             // Only a full map pays the O(n) prune.
@@ -126,7 +126,10 @@ impl ShareThrottle {
 
     /// Clear an IP's failure history (called on a successful auth).
     pub fn clear(&self, ip: IpAddr) {
-        self.inner.lock().unwrap().remove(&ip_key(ip));
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ip_key(ip));
     }
 }
 
@@ -367,5 +370,21 @@ mod tests {
             }
             Ok(()) => panic!("expected LockedOut"),
         }
+    }
+
+    #[test]
+    fn share_throttle_recovers_after_poisoned_mutex() {
+        let store = std::sync::Arc::new(ShareThrottle::default());
+        let poison = store.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.inner.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        let addr = ip(10, 0, 0, 9);
+        assert!(store.check(addr).is_ok());
+        store.record_failure(addr);
+        store.clear(addr);
+        assert!(store.check(addr).is_ok());
     }
 }

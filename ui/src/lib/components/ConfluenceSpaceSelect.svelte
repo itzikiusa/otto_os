@@ -26,7 +26,7 @@
     ariaLabel?: string;
   } = $props();
 
-  let spaces = $state<ConfluenceSpace[]>([]);
+  let spaces = $state.raw<ConfluenceSpace[]>([]);
   let loading = $state(false);
   let error = $state('');
   let truncated = $state(false);

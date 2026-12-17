@@ -136,15 +136,24 @@ impl LocalGit {
         let cfg = tokio::fs::read_to_string(gd.join("config"))
             .await
             .unwrap_or_default();
-        if cfg.to_ascii_lowercase().contains("fsmonitor") {
+        if crate::http::collaborators_routes::contains_ascii_ci_lower(&cfg, b"fsmonitor") {
             return (untracked_cache, false);
         }
         static BUILTIN: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
         let bin = self.git_bin.clone();
         let has_builtin = *BUILTIN
             .get_or_init(|| async move {
-                let out = Command::new(bin).arg("--version").output().await;
+                let out = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    Command::new(bin)
+                        .arg("--version")
+                        .stdin(std::process::Stdio::null())
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
                 out.ok()
+                    .and_then(std::result::Result::ok)
                     .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                     .and_then(|v| {
                         let ver = v.split_whitespace().nth(2)?.to_string();

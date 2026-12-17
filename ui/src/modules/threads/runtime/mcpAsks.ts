@@ -13,11 +13,13 @@ export const MCP_ASK = 'mcp:';
 
 export const isMcpAsk = (id: string): boolean => id.startsWith(MCP_ASK);
 
+const MCP_ASK_COLLATOR = new Intl.Collator();
+
 /** This thread's pending cards, oldest first. */
 export function threadAsks(all: readonly McpApproval[], sessionId: string): McpApproval[] {
   return all
     .filter((a) => a.status === 'pending' && a.requested_by_session_id === sessionId)
-    .sort((a, b) => a.created_at.localeCompare(b.created_at));
+    .sort((a, b) => MCP_ASK_COLLATOR.compare(a.created_at, b.created_at));
 }
 
 const bare = (tool: string): string => tool.replace(/^otto\./, '');

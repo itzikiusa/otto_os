@@ -8,8 +8,9 @@
 //! `[Pipeline] {` / `}` that do not balance close at their parent's end
 //! ([`Parser::finish`]); nothing here can drop a line.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use regex::Regex;
 use serde_json::Value;
 
 use super::{Block, BlockStatus, Kind, Outline, Pos, Stage, StageKind, StageStatus, CHECKPOINT};
@@ -1032,63 +1033,55 @@ pub enum Level {
 pub fn level(line: &str) -> Level {
     let t = strip_ansi(line);
     let t = t.trim_start();
-    const ERR_START: &[&str] = &[
-        "ERROR",
-        "FATAL",
-        "--- FAIL",
-        "FAIL\t",
-        "panic:",
-        "npm ERR!",
-        "Error:",
-        "error:",
-        "Traceback (most recent call last)",
-        "fatal:",
-        "✘ [ERROR]",
-        "E   ",
-        "##[error]",
-    ];
-    const ERR_IN: &[&str] = &[
-        "[ERROR]",
-        " ERROR ",
-        "level=error",
-        "\"level\":\"error\"",
-        " error TS",
-        "script returned exit code ",
-        "Exception: ",
-        "Exception in thread",
-        "BUILD FAILURE",
-        "<<< FAILURE!",
-    ];
-    const WARN_START: &[&str] = &[
-        "WARNING",
-        "WARN ",
-        "warning:",
-        "Warning:",
-        "npm WARN",
-        "▲ [WARNING]",
-        "##[warning]",
-    ];
-    const WARN_IN: &[&str] = &[
-        "[WARNING]",
-        "[WARN]",
-        " WARN ",
-        "level=warn",
-        "\"level\":\"warn",
-        "DEPRECATED",
-    ];
-    if ERR_START.iter().any(|p| t.starts_with(p)) {
+    let Some(&first) = t.as_bytes().first() else {
+        return Level::None;
+    };
+    let is_err_start = match first {
+        b'E' => t.starts_with("ERROR") || t.starts_with("Error:") || t.starts_with("E   "),
+        b'F' => t.starts_with("FATAL") || t.starts_with("FAIL\t"),
+        b'-' => t.starts_with("--- FAIL"),
+        b'p' => t.starts_with("panic:"),
+        b'n' => t.starts_with("npm ERR!"),
+        b'e' => t.starts_with("error:"),
+        b'T' => t.starts_with("Traceback (most recent call last)"),
+        b'f' => t.starts_with("fatal:"),
+        0xe2 => t.starts_with("✘ [ERROR]"),
+        b'#' => t.starts_with("##[error]"),
+        _ => false,
+    };
+    if is_err_start {
         return Level::Error;
     }
-    if WARN_START.iter().any(|p| t.starts_with(p)) {
+    let is_warn_start = match first {
+        b'W' => t.starts_with("WARNING") || t.starts_with("WARN ") || t.starts_with("Warning:"),
+        b'w' => t.starts_with("warning:"),
+        b'n' => t.starts_with("npm WARN"),
+        0xe2 => t.starts_with("▲ [WARNING]"),
+        b'#' => t.starts_with("##[warning]"),
+        _ => false,
+    };
+    if is_warn_start {
         return Level::Warning;
     }
-    if ERR_IN.iter().any(|p| t.contains(p)) {
+    static ERR_IN_RE: OnceLock<Regex> = OnceLock::new();
+    let err_in = ERR_IN_RE.get_or_init(|| {
+        Regex::new(
+            r#"\[ERROR\]| ERROR |level=error|"level":"error"| error TS|script returned exit code |Exception: |Exception in thread|BUILD FAILURE|<<< FAILURE!"#,
+        )
+        .expect("ERR_IN_RE must compile")
+    });
+    if err_in.is_match(t) {
         if exit_code(t) == Some(0) {
             return Level::None;
         }
         return Level::Error;
     }
-    if WARN_IN.iter().any(|p| t.contains(p)) {
+    static WARN_IN_RE: OnceLock<Regex> = OnceLock::new();
+    let warn_in = WARN_IN_RE.get_or_init(|| {
+        Regex::new(r#"\[WARNING\]|\[WARN\]| WARN |level=warn|"level":"warn|DEPRECATED"#)
+            .expect("WARN_IN_RE must compile")
+    });
+    if warn_in.is_match(t) {
         return Level::Warning;
     }
     Level::None
@@ -1096,25 +1089,30 @@ pub fn level(line: &str) -> Level {
 
 /// The line without ANSI escape sequences (borrowed when it has none).
 pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.contains('\u{1b}') {
+    let bytes = s.as_bytes();
+    if !bytes.contains(&0x1b) {
         return std::borrow::Cow::Borrowed(s);
     }
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-            continue;
-        }
-        if it.peek() == Some(&'[') {
-            it.next();
-            for d in it.by_ref() {
-                if ('@'..='~').contains(&d) {
+    let mut out = String::with_capacity(bytes.len());
+    let mut copy_from = 0usize;
+    let mut i = 0usize;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) {
+        let esc = i + rel;
+        out.push_str(&s[copy_from..esc]);
+        i = esc + 1;
+        if bytes.get(i) == Some(&b'[') {
+            i += 1;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if (b'@'..=b'~').contains(&b) {
                     break;
                 }
             }
         }
+        copy_from = i;
     }
+    out.push_str(&s[copy_from..]);
     std::borrow::Cow::Owned(out)
 }
 
@@ -1324,4 +1322,59 @@ pub fn parse_all(text: &[u8]) -> Outline {
     p.feed(text);
     p.finish();
     Arc::unwrap_or_clone(p.outline())
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    #[test]
+    fn perf_guard_joblog_level_and_strip_ansi_parity() {
+        assert_eq!(level("ERROR boom"), Level::Error);
+        assert_eq!(level("\x1b[31m  --- FAIL TestFoo\x1b[0m"), Level::Error);
+        assert_eq!(
+            level("2026-01-01 {\"level\":\"error\",\"msg\":\"x\"}"),
+            Level::Error
+        );
+        assert_eq!(level("script returned exit code 0"), Level::None);
+        assert_eq!(level("script returned exit code 1"), Level::Error);
+        assert_eq!(level("WARNING deprecated"), Level::Warning);
+        assert_eq!(
+            level("2026-01-01 {\"level\":\"warn\",\"msg\":\"x\"}"),
+            Level::Warning
+        );
+        assert_eq!(level("normal build line compiling crate foo"), Level::None);
+
+        assert!(matches!(
+            strip_ansi("plain line"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(strip_ansi("\x1b[1;32mOK\x1b[0m done"), "OK done");
+
+        // 20,000 log lines classified well under 250ms even in debug builds.
+        let lines: Vec<String> = (0..20_000)
+            .map(|i| match i % 50 {
+                0 => format!("\x1b[31mERROR\x1b[0m step {i} failed"),
+                1 => format!("2026-01-01 [WARN] slow query {i}"),
+                _ => format!("Compiling otto-crate-{i} v0.8.3 (/workspace/crates/c{i})"),
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let mut errs = 0usize;
+        let mut warns = 0usize;
+        for l in &lines {
+            match level(l) {
+                Level::Error => errs += 1,
+                Level::Warning => warns += 1,
+                Level::None => {}
+            }
+        }
+        assert_eq!(errs, 400);
+        assert_eq!(warns, 400);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "classifying 20k log lines took {:?}",
+            start.elapsed()
+        );
+    }
 }

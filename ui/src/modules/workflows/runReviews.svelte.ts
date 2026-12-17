@@ -58,7 +58,7 @@ class RunReviewsStore {
       });
       if (!due.length) return;
       const results = await mapLimit(due, 3, async (id) => {
-        try { return await api.bg.get<Review>(`/reviews/${id}`, signal); } catch { return null; }
+        try { return await api.bg.get<Review>(`/reviews/${encodeURIComponent(id)}`, signal); } catch { return null; }
       });
       if (signal.aborted) return;
       for (const review of results) {

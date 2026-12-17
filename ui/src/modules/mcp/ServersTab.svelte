@@ -160,6 +160,7 @@
   }
 
   async function remove(s: McpServerDetail): Promise<void> {
+    if (busy[s.id] || (typeof gone !== 'undefined' && gone.signal.aborted)) return;
     const native = serverRuns(s) === 'native';
     const what = native
       ? `Remove MCP server “${s.name}”? It stops being written to this workspace’s .mcp.json for new sessions${s.secret_env_keys.length ? ', and its secret values are removed from the Keychain' : ''}.`
@@ -169,14 +170,15 @@
       confirmLabel: 'Delete',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || busy[s.id] || (typeof gone !== 'undefined' && gone.signal.aborted)) return;
     setBusy(s.id, 'delete');
     try {
       await (native ? mcpApi.remove(s.id) : mcpCpApi.cpDelete(s.id));
+      if (typeof gone !== 'undefined' && gone.signal.aborted) return;
       toasts.success('Server deleted', s.name);
       await onReload();
     } catch (e) {
-      toastError('Couldn’t delete the server', e);
+      if (!(typeof gone !== 'undefined' && gone.signal.aborted)) toastError('Couldn’t delete the server', e);
     } finally {
       setBusy(s.id, null);
     }
@@ -184,11 +186,14 @@
 
   /** Native ⇄ governed, behind a confirm that says exactly what changes. */
   async function switchMode(s: McpServerDetail, to: McpRunMode): Promise<void> {
+    if (busy[s.id] || (typeof gone !== 'undefined' && gone.signal.aborted)) return;
     const c = switchConfirm(s.name, to);
     if (!(await confirmer.ask(c.message, { title: c.title, confirmLabel: c.confirmLabel }))) return;
+    if (busy[s.id] || (typeof gone !== 'undefined' && gone.signal.aborted)) return;
     setBusy(s.id, 'runs');
     try {
       const updated = await mcpCpApi.cpUpdate(s.id, { runs: to });
+      if (typeof gone !== 'undefined' && gone.signal.aborted) return;
       onPatch(updated);
       toasts.success(to === 'governed' ? `${s.name} is now governed` : `${s.name} now runs natively`, 'Applies to agent sessions started from now on.');
       // A governed server's tools come from discovery; best effort, the row's
@@ -196,6 +201,7 @@
       if (to === 'governed') {
         await mcpCpApi.cpDiscover(s.id).then(
           () => {
+            if (typeof gone !== 'undefined' && gone.signal.aborted) return;
             bumpToolsRev(s.id);
             return onReload();
           },
@@ -203,7 +209,7 @@
         );
       }
     } catch (e) {
-      toastError('Couldn’t change how the server runs', e);
+      if (!(typeof gone !== 'undefined' && gone.signal.aborted)) toastError('Couldn’t change how the server runs', e);
     } finally {
       setBusy(s.id, null);
     }
@@ -272,19 +278,22 @@
   /** Save where `scoping` is available; a wider scope confirms first. */
   async function saveScope(): Promise<void> {
     const s = scoping;
-    if (!s) return;
-    if (widens(scopeOf(s), scopeDraft)) {
-      const c = scopeConfirm(s.name, scopeDraft, wsName);
+    if (!s || busy[s.id] || (typeof gone !== 'undefined' && gone.signal.aborted)) return;
+    const draftSnap: Scope = { all: scopeDraft.all, shared: [...scopeDraft.shared] };
+    if (widens(scopeOf(s), draftSnap)) {
+      const c = scopeConfirm(s.name, draftSnap, wsName);
       if (!(await confirmer.ask(c.message, { title: c.title, confirmLabel: c.confirmLabel }))) return;
+      if (busy[s.id] || (typeof gone !== 'undefined' && gone.signal.aborted) || scoping?.id !== s.id) return;
     }
     setBusy(s.id, 'scope');
     try {
-      await mcpCpApi.cpUpdate(s.id, scopeBody(scopeDraft));
+      await mcpCpApi.cpUpdate(s.id, scopeBody(draftSnap));
+      if (typeof gone !== 'undefined' && gone.signal.aborted) return;
       scoping = null;
       toasts.success('Availability saved', s.name);
       await onReload();
     } catch (e) {
-      toastError('Couldn’t change where the server is available', e);
+      if (!(typeof gone !== 'undefined' && gone.signal.aborted)) toastError('Couldn’t change where the server is available', e);
     } finally {
       setBusy(s.id, null);
     }

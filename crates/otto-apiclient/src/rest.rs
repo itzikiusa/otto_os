@@ -1364,16 +1364,21 @@ pub fn header_value(headers: &Value, name: &str) -> Option<String> {
 /// iterations do not recompile the same pattern on every step.
 fn cached_regex(pattern: &str) -> std::result::Result<regex::Regex, String> {
     const CACHE_CAP: usize = 64;
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(String, regex::Regex)>>> =
-        std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(String, regex::Regex)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
     {
         let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = entries.iter().position(|(p, _)| p == pattern) {
-            let entry = entries.remove(pos);
-            let re = entry.1.clone();
-            entries.push(entry);
-            return Ok(re);
+            if pos + 1 == entries.len() {
+                return Ok(entries[pos].1.clone());
+            }
+            if let Some(entry) = entries.remove(pos) {
+                let re = entry.1.clone();
+                entries.push_back(entry);
+                return Ok(re);
+            }
         }
     }
     let re = regex::RegexBuilder::new(pattern)
@@ -1383,9 +1388,9 @@ fn cached_regex(pattern: &str) -> std::result::Result<regex::Regex, String> {
     let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
     if !entries.iter().any(|(p, _)| p == pattern) {
         if entries.len() >= CACHE_CAP {
-            entries.remove(0);
+            entries.pop_front();
         }
-        entries.push((pattern.to_string(), re.clone()));
+        entries.push_back((pattern.to_string(), re.clone()));
     }
     Ok(re)
 }
@@ -1435,7 +1440,10 @@ fn loose_eq_str(a: &str, b: &Value) -> bool {
     if let (Ok(x), Some(y)) = (a.trim().parse::<i128>(), exact_integer(b)) {
         return x == y;
     }
-    if let (Ok(x), Some(y)) = (a.trim().parse::<f64>(), as_number(b)) {
+    if let (Some(x), Some(y)) = (
+        a.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+        as_number(b),
+    ) {
         return (x - y).abs() < f64::EPSILON;
     }
     a == coerce_str(b)
@@ -1507,8 +1515,8 @@ fn contains(actual: &Value, expected: &Value) -> bool {
 /// Interpret a value as f64 when it is a number or a numeric string.
 fn as_number(v: &Value) -> Option<f64> {
     match v {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
         Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
         _ => None,
     }
@@ -2330,5 +2338,16 @@ mod tests {
         );
         assert!(!r.passed);
         assert!(r.desc.contains("unknown"));
+    }
+
+    #[test]
+    fn non_finite_strings_are_not_coerced_as_numbers() {
+        assert_eq!(as_number(&json!("Infinity")), None);
+        assert_eq!(as_number(&json!("-inf")), None);
+        assert_eq!(as_number(&json!("NaN")), None);
+        assert!(!compare(&json!("Infinity"), "gt", &json!(999_999)));
+        assert!(!compare(&json!("-inf"), "lt", &json!(0)));
+        assert!(loose_eq_str("NaN", &json!("NaN")));
+        assert!(!loose_eq_str("Infinity", &json!(f64::MAX)));
     }
 }

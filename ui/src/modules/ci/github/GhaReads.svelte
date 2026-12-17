@@ -5,7 +5,7 @@
   // GitHub at the run's commit. Artefacts: download through the same save path
   // as Jenkins artefacts (~/Downloads on the desktop app). Changes: the
   // commits since the workflow's previous run on the branch. Kept scroll.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
@@ -70,16 +70,33 @@
   const failedJobs = $derived(jobs.filter((j) => ghaStatus(j).key === 'failed'));
 
   let busy = $state<Record<number, number>>({});
+  const activeDownloads = new Set<AbortController>();
+  let destroyed = false;
+
+  function cleanupReads(): void {
+    destroyed = true;
+    rev++;
+    for (const ac of activeDownloads) ac.abort();
+    activeDownloads.clear();
+  }
+  onDestroy(cleanupReads);
+
   async function download(a: GhaArtifact): Promise<void> {
     const ac = new AbortController();
+    activeDownloads.add(ac);
     busy = { ...busy, [a.id]: 0 };
     try {
-      await streamArtifactDownload(ghaApi.artifactPath(connection, run.repo, a.id), `${a.name}.zip`, ac.signal, (p) => (busy = { ...busy, [a.id]: p.loaded }));
+      await streamArtifactDownload(ghaApi.artifactPath(connection, run.repo, a.id), `${a.name}.zip`, ac.signal, (p) => {
+        if (!destroyed && !ac.signal.aborted) busy = { ...busy, [a.id]: p.loaded };
+      });
     } catch (e) {
-      toastError(`Couldn’t download ${a.name}`, e);
+      if (!destroyed && !ac.signal.aborted) toastError(`Couldn’t download ${a.name}`, e);
     } finally {
-      const { [a.id]: _, ...rest } = busy;
-      busy = rest;
+      activeDownloads.delete(ac);
+      if (!destroyed) {
+        const { [a.id]: _, ...rest } = busy;
+        busy = rest;
+      }
     }
   }
 </script>

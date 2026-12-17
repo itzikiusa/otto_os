@@ -159,9 +159,27 @@ pub fn normalize_instances(v: &Value) -> Vec<Ec2Instance> {
         .unwrap_or_default()
 }
 
-/// Client-side free-text filter over id / name / ips / type.
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    let first = nb[0].to_ascii_lowercase();
+    let limit = hb.len() - nb.len();
+    for i in 0..=limit {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Client-side free-text filter over id / name / ips / type (zero heap allocations).
 pub fn matches_query(i: &Ec2Instance, q: &str) -> bool {
-    let q = q.to_ascii_lowercase();
     if q.is_empty() {
         return true;
     }
@@ -174,7 +192,7 @@ pub fn matches_query(i: &Ec2Instance, q: &str) -> bool {
     ]
     .into_iter()
     .flatten()
-    .any(|f| f.to_ascii_lowercase().contains(&q))
+    .any(|f| contains_ascii_ci(f, q))
 }
 
 /// `start-instances` / `stop-instances` → `{previous_state, current_state}`.
@@ -490,5 +508,35 @@ mod tests {
         })
         .await
         .is_ok());
+    }
+
+    #[test]
+    fn perf_guard_ec2_matches_query_zero_alloc_ci() {
+        let inst = Ec2Instance {
+            instance_id: "i-0a1b2c3d4e5f".into(),
+            name: Some("Prod-API-Gateway".into()),
+            state: "running".into(),
+            instance_type: Some("c7g.2xlarge".into()),
+            az: Some("us-east-1a".into()),
+            private_ip: Some("10.0.1.42".into()),
+            public_ip: None,
+            vpc_id: None,
+            subnet_id: None,
+            platform: None,
+            launch_time: None,
+            tags: std::collections::BTreeMap::new(),
+        };
+        assert!(matches_query(&inst, "api-gate"));
+        assert!(matches_query(&inst, "C7G.2X"));
+        assert!(!matches_query(&inst, "staging"));
+        let start = std::time::Instant::now();
+        for _ in 0..10_000 {
+            assert!(matches_query(&inst, "gateway"));
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(150),
+            "10,000 zero-alloc EC2 query checks took {:?}",
+            start.elapsed()
+        );
     }
 }

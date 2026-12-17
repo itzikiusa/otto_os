@@ -24,6 +24,13 @@ use std::sync::{Arc, Mutex};
 
 use tree_sitter::{Node, Parser, Tree};
 
+mod helpers;
+use helpers::*;
+pub(crate) use helpers::{
+    is_nontrivial_base_prefix, is_weak_hash_algorithm, parse_java_int, parse_java_string,
+    simple_type_name,
+};
+
 const MAX_LIST_SLOTS: usize = 64;
 const MAX_CALL_DEPTH: u8 = 2;
 const MAX_UNKNOWN_BRANCH_DEPTH: u8 = 4;
@@ -508,6 +515,9 @@ pub(crate) struct MethodEvaluator<'a> {
     /// Three-state join for returned concrete class: `None` = no return seen yet,
     /// `Some(Some(cls))` = all returns agreed on exact `cls`, `Some(None)` = disagreed/unknown.
     return_concrete_class: Option<Option<String>>,
+    /// Tracks OWASP-sound XXE hardening state for `DocumentBuilderFactory` / `SAXParserFactory` /
+    /// `XMLInputFactory` and derived parsers.
+    xxe_factories: helpers::JavaXxeFactoryState,
 }
 
 impl<'a> MethodEvaluator<'a> {
@@ -531,6 +541,7 @@ impl<'a> MethodEvaluator<'a> {
             analysis: MethodAnalysis::default(),
             return_val: None,
             return_concrete_class: None,
+            xxe_factories: helpers::JavaXxeFactoryState::default(),
         }
     }
 
@@ -554,6 +565,7 @@ impl<'a> MethodEvaluator<'a> {
         initial_env: Env,
     ) -> (MethodAnalysis, Option<AbstractValue>, Option<String>) {
         let mut env = initial_env;
+        self.seed_enclosing_class_fields(method_node, &mut env);
         if let Some(params) = method_node.child_by_field_name("parameters") {
             let mut cursor = params.walk();
             for child in params.children(&mut cursor) {
@@ -598,6 +610,46 @@ impl<'a> MethodEvaluator<'a> {
             self.return_val,
             self.return_concrete_class.flatten(),
         )
+    }
+
+    fn seed_enclosing_class_fields(&self, method_node: Node<'a>, env: &mut Env) {
+        let Some(class_body) = method_node.parent() else {
+            return;
+        };
+        if class_body.kind() != "class_body" {
+            return;
+        }
+        let mut cursor = class_body.walk();
+        for ch in class_body.named_children(&mut cursor) {
+            if ch.kind() != "field_declaration" {
+                continue;
+            }
+            let raw_ty = ch
+                .child_by_field_name("type")
+                .map(|n| self.text(n).to_owned())
+                .unwrap_or_default();
+            if raw_ty.is_empty() {
+                continue;
+            }
+            let simple = simple_type_name(&raw_ty);
+            let pkg = super::frameworks::java::extract_type_package(&raw_ty);
+            let mut fc = ch.walk();
+            for sub in ch.named_children(&mut fc) {
+                if sub.kind() == "variable_declarator" {
+                    if let Some(name_n) = sub.child_by_field_name("name") {
+                        let name = self.text(name_n).to_owned();
+                        if !name.is_empty() {
+                            env.var_types
+                                .entry(name.clone())
+                                .or_insert_with(|| simple.clone());
+                            if let Some(ref p) = pkg {
+                                env.var_pkgs.entry(name).or_insert_with(|| p.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn text(&self, node: Node<'a>) -> &'a str {
@@ -667,7 +719,7 @@ impl<'a> MethodEvaluator<'a> {
 
     fn exec_stmt_inner(&mut self, node: Node<'a>, env: &mut Env) -> FlowAction {
         match node.kind() {
-            "block" => {
+            "block" | "constructor_body" => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     let act = self.exec_stmt(child, env);
@@ -988,6 +1040,7 @@ impl<'a> MethodEvaluator<'a> {
                             env.vars.insert(name.to_owned(), AbstractValue::Unknown);
                             env.normalized_vars.remove(name);
                             env.obj_concrete.remove(name);
+                            self.xxe_factories.clear_var(name);
                             if env.lists.contains_key(name) {
                                 env.lists.insert(
                                     name.to_owned(),
@@ -1024,6 +1077,7 @@ impl<'a> MethodEvaluator<'a> {
                             env.vars.insert(name.to_owned(), AbstractValue::Unknown);
                             env.normalized_vars.remove(name);
                             env.obj_concrete.remove(name);
+                            self.xxe_factories.clear_var(name);
                         }
                     }
                 }
@@ -1034,6 +1088,7 @@ impl<'a> MethodEvaluator<'a> {
                             env.vars.insert(name.to_owned(), AbstractValue::Unknown);
                             env.normalized_vars.remove(name);
                             env.obj_concrete.remove(name);
+                            self.xxe_factories.clear_var(name);
                         }
                     }
                 }
@@ -1385,6 +1440,13 @@ impl<'a> MethodEvaluator<'a> {
                 AbstractValue::Unknown
             };
             env.vars.insert(name.to_owned(), v);
+            self.xxe_factories.clear_var(name);
+            if self.branch_depth == 0
+                && self.in_loop_depth == 0
+                && is_safe_snakeyaml_ctor(val_node, self.source)
+            {
+                self.xxe_factories.mark_safe_yaml(name.to_owned());
+            }
             return;
         }
 
@@ -1478,7 +1540,20 @@ impl<'a> MethodEvaluator<'a> {
         // Only filesystem canonicalization/normalization as the OUTERMOST call counts — never
         // `Normalizer.normalize(...)` and never `base.getCanonicalPath() + "/" + name`.
         let is_normalized_rhs = self.is_canonical_path_expr(val_node, env);
+        let inherits_safe_xml = val_node.kind() == "method_invocation"
+            && val_node
+                .child_by_field_name("name")
+                .is_some_and(|n| matches!(self.text(n), "newDocumentBuilder" | "newSAXParser"))
+            && val_node
+                .child_by_field_name("object")
+                .and_then(|o| self.root_identifier(o))
+                .is_some_and(|id| self.xxe_factories.is_safe(id));
         let val = self.eval_expr(val_node, env);
+        let unconditional = self.branch_depth == 0 && self.in_loop_depth == 0;
+        self.xxe_factories.clear_var(name);
+        if unconditional && inherits_safe_xml {
+            self.xxe_factories.mark_derived_safe(name.to_owned());
+        }
         if is_array {
             env.lists.insert(name.to_owned(), ListState::Opaque(val));
             env.vars.remove(name);
@@ -2332,6 +2407,18 @@ impl<'a> MethodEvaluator<'a> {
                         "toPath" | "normalize" | "toAbsolutePath" | "resolve" => {
                             Some("Path".into())
                         }
+                        "get" | "of"
+                            if obj.child_by_field_name("object").is_some_and(|o| {
+                                matches!(
+                                    self.text(o),
+                                    "Paths" | "Path" | "java.nio.file.Paths" | "java.nio.file.Path"
+                                )
+                            }) =>
+                        {
+                            Some("Path".into())
+                        }
+                        "newDocumentBuilder" => Some("DocumentBuilder".into()),
+                        "newSAXParser" => Some("SAXParser".into()),
                         _ => None,
                     };
                 }
@@ -2916,22 +3003,41 @@ impl<'a> MethodEvaluator<'a> {
         }
 
         // 3. Path Traversal (CWE-22): java.nio.file.Paths.get / Path.of / Path.resolve / Files.*
-        //    Record ALL arguments (not just first 2) so `Paths.get("/a", "b", tainted)` and
-        //    `Paths.get("/srv").resolve(tainted)` are never falsely refuted.
-        if (matches!(mname, "get" | "of")
+        //    Record ALL arguments on path builders so Stage-1 findings are never falsely refuted,
+        //    and emit augmented CWE-22 findings on actual `Files.*` filesystem I/O sinks (so
+        //    `Path p = Paths.get(...).normalize(); if (!p.startsWith(...)) throw; Files.readAllBytes(p);`
+        //    never false-positives before the containment guard!).
+        let is_nio_path_builder = (matches!(mname, "get" | "of")
             && (obj_txt.ends_with("Paths") || obj_txt.ends_with("Path")))
             || (mname == "resolve"
                 && (recv_class == Some("Path")
                     || obj_txt.contains("Paths.get")
                     || obj_txt.contains("Path.of")
-                    || obj_txt.contains("toPath")))
-            || (matches!(
-                mname,
-                "newInputStream" | "newOutputStream" | "readAllBytes" | "readString" | "write"
-            ) && obj_txt.ends_with("Files"))
-        {
+                    || obj_txt.contains("toPath")));
+        let is_nio_files_io = matches!(
+            mname,
+            "newInputStream"
+                | "newOutputStream"
+                | "readAllBytes"
+                | "readString"
+                | "readAllLines"
+                | "lines"
+                | "newBufferedReader"
+                | "newBufferedWriter"
+                | "write"
+                | "writeString"
+                | "delete"
+                | "deleteIfExists"
+                | "copy"
+                | "move"
+                | "createFile"
+                | "createDirectories"
+                | "walk"
+                | "list"
+        ) && obj_txt.ends_with("Files");
+        if is_nio_path_builder || is_nio_files_io {
             self.record_sink_args(line, CWE_MASK_PATH, args);
-            if args.iter().any(|v| v.is_tainted_for(CWE_MASK_PATH)) {
+            if is_nio_files_io && args.iter().any(|v| v.is_tainted_for(CWE_MASK_PATH)) {
                 self.analysis.detected_sinks.push(SinkObservation {
                     line,
                     cwe: "CWE-22",
@@ -3128,6 +3234,77 @@ impl<'a> MethodEvaluator<'a> {
                 }
             }
             return;
+        }
+
+        // 11b. Stateful JDK XXE (CWE-611): track DocumentBuilderFactory / SAXParserFactory /
+        //      XMLInputFactory hardening (`disallow-doctype-decl`, `ACCESS_EXTERNAL_DTD`, etc.)
+        //      so unhardened `.parse(...)` / `createXMLStreamReader(...)` fires CWE-611 while
+        //      hardened factories stay clean and refute Stage-1 FPs.
+        if matches!(mname, "setFeature" | "setAttribute" | "setProperty")
+            && matches!(
+                recv_class,
+                Some("DocumentBuilderFactory" | "SAXParserFactory" | "XMLInputFactory")
+            )
+        {
+            let root = obj_txt.split(['.', '(']).next().unwrap_or(obj_txt).trim();
+            let first_arg_raw = arg_list
+                .and_then(|al| al.named_child(0))
+                .map(|n| self.text(n))
+                .unwrap_or("");
+            let conditional = self.branch_depth > 0 || self.in_loop_depth > 0;
+            self.xxe_factories.apply_config(
+                root,
+                recv_class,
+                mname,
+                first_arg_raw,
+                args,
+                conditional,
+            );
+            return;
+        }
+        let is_jdk_xml_parse = (mname == "parse"
+            && (matches!(recv_class, Some("DocumentBuilder" | "SAXParser"))
+                || obj_txt.contains("newDocumentBuilder")
+                || obj_txt.contains("newSAXParser")))
+            || (matches!(mname, "createXMLStreamReader" | "createXMLEventReader")
+                && (recv_class == Some("XMLInputFactory") || obj_txt.contains("XMLInputFactory")));
+        if is_jdk_xml_parse {
+            let root = obj_txt.split(['.', '(']).next().unwrap_or(obj_txt).trim();
+            if !root.is_empty() && self.xxe_factories.is_safe(root) {
+                self.record_sink_args(
+                    line,
+                    CWE_MASK_XXE,
+                    &[AbstractValue::Sanitized(CWE_MASK_XXE)],
+                );
+            } else if let Some(first_arg) = args.first() {
+                self.record_sink_args(line, CWE_MASK_XXE, std::slice::from_ref(first_arg));
+                if first_arg.is_tainted_for(CWE_MASK_XXE) {
+                    self.analysis.detected_sinks.push(SinkObservation {
+                        line,
+                        cwe: "CWE-611",
+                        rule_id: "otto.verifier.java.xxe",
+                        message:
+                            "Untrusted XML reaches JDK parser without XXE/DOCTYPE protections.",
+                    });
+                }
+            }
+            return;
+        }
+
+        // 11c. SnakeYAML safe-constructor tracking: `new Yaml(new SafeConstructor(...))`
+        //      is provably safe for `load`/`loadAll`/`loadAs` (never CWE-502).
+        if matches!(mname, "load" | "loadAll" | "loadAs")
+            && (recv_class == Some("Yaml") || obj_txt.to_ascii_lowercase().ends_with("yaml"))
+        {
+            let root = obj_txt.split(['.', '(']).next().unwrap_or(obj_txt).trim();
+            if !root.is_empty() && self.xxe_factories.is_safe_yaml(root) {
+                self.record_sink_args(
+                    line,
+                    CWE_MASK_DESER,
+                    &[AbstractValue::Sanitized(CWE_MASK_DESER)],
+                );
+                return;
+            }
         }
 
         // 12. Declarative Java framework catalog (21+ web/ORM/DB/NoSQL/template/HTTP frameworks).
@@ -3461,519 +3638,6 @@ fn checked_int32_fold(a: i64, b: i64, op: fn(i32, i32) -> Option<i32>) -> Abstra
             .unwrap_or(AbstractValue::Clean),
         _ => AbstractValue::Clean,
     }
-}
-
-/// Validates that a `startsWith`/`HasPrefix`/`startswith` base prefix cannot be trivially bypassed:
-/// - Rejects root-only prefixes (`"/"`, `"\\"`, `"."`, `""`),
-/// - Rejects sibling-directory bypass prefixes without a trailing path separator (`"/data"`
-///   matches `"/data-secret"`),
-/// - Never falls back to arbitrary raw text for `Clean` / ternary / tuple expressions; accepts
-///   only a constant string ending with `/` or `\`, or a non-tainted expression that explicitly
-///   appends a path separator (`+ path.sep`, `+ os.sep`, `+ File.separator`, `+ "/"`).
-pub(crate) fn is_nontrivial_base_prefix(val: &AbstractValue, raw_text: &str) -> bool {
-    match val {
-        AbstractValue::ConstStr(s) => {
-            let trimmed = s.trim();
-            trimmed.len() > 1
-                && (trimmed.ends_with('/') || trimmed.ends_with('\\'))
-                && trimmed != "./"
-                && trimmed != ".\\"
-        }
-        AbstractValue::Tainted => false,
-        _ => {
-            let compact: String = raw_text.chars().filter(|c| !c.is_whitespace()).collect();
-            if compact.contains('?')
-                || compact.contains("if")
-                || compact.starts_with('(')
-                || compact.starts_with('[')
-            {
-                return false;
-            }
-            compact.ends_with("+path.sep")
-                || compact.ends_with("+os.sep")
-                || compact.ends_with("+os.path.sep")
-                || compact.ends_with("+File.separator")
-                || compact.ends_with("+string(os.PathSeparator)")
-                || compact.ends_with("+\"/\"")
-                || compact.ends_with("+'/'")
-                || compact.ends_with("+\"\\\\\"")
-        }
-    }
-}
-
-/// Returns the CWE bitmask sanitized by standard JDK (`URLEncoder`) or framework/library
-/// security encoders (strictly exact known receivers, never bare names or loose suffixes).
-fn standard_sanitizer_mask(obj_txt: &str, mname: &str) -> Option<u16> {
-    let obj = obj_txt.trim();
-    if mname == "encode" && super::frameworks::java::is_exact_class_receiver(obj, "URLEncoder") {
-        // URL-component encoding neutralizes HTML markup and CR/LF, NEVER open redirect.
-        return Some(CWE_MASK_CRLF | CWE_MASK_XSS);
-    }
-    super::frameworks::java::framework_sanitizer_mask(obj, mname)
-}
-
-pub(crate) fn is_weak_hash_algorithm(alg: &str) -> bool {
-    let norm = alg.trim().to_ascii_uppercase().replace(['-', '_'], "");
-    matches!(norm.as_str(), "MD2" | "MD4" | "MD5" | "SHA1" | "SHA")
-}
-
-fn is_request_type(ty: &str) -> bool {
-    matches!(
-        ty,
-        "HttpServletRequest"
-            | "ServletRequest"
-            | "HttpServletRequestWrapper"
-            | "MultipartHttpServletRequest"
-            | "Cookie"
-    ) || super::frameworks::java::is_framework_request_type(ty)
-}
-
-fn is_list_type(ty: &str) -> bool {
-    matches!(ty, "List" | "ArrayList" | "LinkedList" | "Vector" | "Stack")
-}
-
-fn is_map_type(ty: &str) -> bool {
-    matches!(
-        ty,
-        "Map" | "HashMap" | "Hashtable" | "LinkedHashMap" | "TreeMap" | "ConcurrentHashMap"
-    )
-}
-
-pub(crate) fn simple_type_name(raw: &str) -> String {
-    let no_generics = raw.split('<').next().unwrap_or(raw).trim();
-    let no_arr = no_generics.trim_end_matches("[]").trim();
-    no_arr
-        .rsplit('.')
-        .next()
-        .unwrap_or(no_arr)
-        .trim()
-        .to_owned()
-}
-
-fn switch_has_nested_break(switch_body: Node<'_>) -> bool {
-    let mut stack = vec![switch_body];
-    let mut visited = 0usize;
-    while let Some(cur) = stack.pop() {
-        visited += 1;
-        if visited > MAX_PREPASS_NODES {
-            return true;
-        }
-        if cur.kind() == "break_statement" {
-            // A direct child of `switch_block_statement_group` is a normal arm terminator;
-            // any `break` nested inside `if` / `try` / inner block splits control flow.
-            if cur.parent().map(|p| p.kind()) != Some("switch_block_statement_group") {
-                return true;
-            }
-        }
-        // Do not descend into inner switches or loops whose `break` targets that inner construct.
-        if matches!(
-            cur.kind(),
-            "switch_expression"
-                | "for_statement"
-                | "enhanced_for_statement"
-                | "while_statement"
-                | "do_statement"
-        ) && cur != switch_body
-        {
-            continue;
-        }
-        let mut c = cur.walk();
-        for ch in cur.named_children(&mut c) {
-            stack.push(ch);
-        }
-    }
-    false
-}
-
-fn has_modifier_token(node: Node<'_>, source: &str, tokens: &[&str]) -> bool {
-    let mut c = node.walk();
-    for ch in node.named_children(&mut c) {
-        if ch.kind() == "modifiers" {
-            let txt = ch.utf8_text(source.as_bytes()).unwrap_or("");
-            if txt.split_whitespace().any(|t| tokens.contains(&t)) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Returns true if a Java method cannot be dynamically overridden by a subclass
-/// (`private`, `static`, `final` method, or declared inside a `final` class).
-fn is_non_overridable_method(method: Node<'_>, source: &str) -> bool {
-    if has_modifier_token(method, source, &["private", "static", "final"]) {
-        return true;
-    }
-    let mut cur = method.parent();
-    while let Some(p) = cur {
-        if p.kind() == "class_declaration" {
-            return has_modifier_token(p, source, &["final"]);
-        }
-        cur = p.parent();
-    }
-    false
-}
-
-fn extract_java_package(source: &str) -> Option<&str> {
-    for line in source.lines().take(40) {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("package ") {
-            if let Some(pkg) = rest.strip_suffix(';') {
-                return Some(pkg.trim());
-            }
-        }
-    }
-    None
-}
-
-/// Returns true if `caller_src`'s package, explicit receiver qualification, or imports
-/// prevent resolving `class_name` to `target_src`:
-/// - An explicit qualified package (`com.other.QueryText`) must match `target_pkg`.
-/// - An explicit single-type import (`import foo.Bar;`) must match `target_pkg`.
-/// - Otherwise (same-package or wildcard import), `target_pkg` must match `caller_pkg` so
-///   wildcard-imported library classes or unindexed same-package classes can never alias a
-///   different-package repository class.
-fn imports_conflict_with_class(
-    caller_src: &str,
-    class_name: &str,
-    explicit_pkg: Option<&str>,
-    target_src: &str,
-) -> bool {
-    let target_pkg = extract_java_package(target_src);
-    if let Some(pkg) = explicit_pkg {
-        return target_pkg != Some(pkg);
-    }
-    let suffix = format!(".{class_name};");
-    for line in caller_src.lines().take(120) {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("import ") {
-            let rest = rest.trim();
-            if rest.starts_with("static ") {
-                continue;
-            }
-            if let Some(imported_pkg) = rest.strip_suffix(&suffix) {
-                return target_pkg != Some(imported_pkg.trim());
-            }
-        }
-    }
-    extract_java_package(caller_src) != target_pkg
-}
-
-fn find_class_in_tree<'a>(root: Node<'a>, source: &'a str, class_name: &str) -> Option<Node<'a>> {
-    let mut stack = vec![root];
-    let mut visited = 0usize;
-    while let Some(cur) = stack.pop() {
-        visited += 1;
-        if visited > MAX_PREPASS_NODES {
-            return None;
-        }
-        if cur.kind() == "class_declaration" {
-            let cname = cur
-                .child_by_field_name("name")
-                .and_then(|n| n.utf8_text(source.as_bytes()).ok())
-                .unwrap_or("");
-            if cname == class_name {
-                return Some(cur);
-            }
-        }
-        let mut cursor = cur.walk();
-        for ch in cur.named_children(&mut cursor) {
-            stack.push(ch);
-        }
-    }
-    None
-}
-
-fn find_method_in_tree<'a>(
-    root: Node<'a>,
-    source: &'a str,
-    name: &str,
-    arity: usize,
-) -> Option<Node<'a>> {
-    let mut stack = vec![root];
-    let mut matched: Option<Node<'a>> = None;
-    let mut visited = 0usize;
-    while let Some(cur) = stack.pop() {
-        visited += 1;
-        if visited > MAX_PREPASS_NODES {
-            return None;
-        }
-        if cur.kind() == "method_declaration" {
-            let mname = cur
-                .child_by_field_name("name")
-                .and_then(|n| n.utf8_text(source.as_bytes()).ok())
-                .unwrap_or("");
-            if mname == name {
-                let param_count = cur
-                    .child_by_field_name("parameters")
-                    .map(|p| {
-                        let mut pc = p.walk();
-                        p.named_children(&mut pc)
-                            .filter(|c| matches!(c.kind(), "formal_parameter" | "spread_parameter"))
-                            .count()
-                    })
-                    .unwrap_or(0);
-                if param_count == arity {
-                    if matched.is_some() {
-                        return None;
-                    }
-                    matched = Some(cur);
-                }
-            }
-        }
-        let mut cursor = cur.walk();
-        for ch in cur.named_children(&mut cursor) {
-            stack.push(ch);
-        }
-    }
-    matched
-}
-
-fn has_class_body(node: Node<'_>) -> Option<Node<'_>> {
-    let mut c = node.walk();
-    let found = node
-        .named_children(&mut c)
-        .find(|ch| ch.kind() == "class_body");
-    found
-}
-
-fn clear_var_to_unknown(name: &str, env: &mut Env) {
-    if name.is_empty() {
-        return;
-    }
-    env.vars.insert(name.to_owned(), AbstractValue::Unknown);
-    env.normalized_vars.remove(name);
-    env.obj_concrete.remove(name);
-    env.lists.remove(name);
-    env.maps.remove(name);
-    env.builders.remove(name);
-}
-
-fn enclosing_class_body(node: Node<'_>) -> Option<Node<'_>> {
-    let mut cur = node.parent();
-    while let Some(p) = cur {
-        if matches!(
-            p.kind(),
-            "class_declaration" | "enum_declaration" | "record_declaration"
-        ) {
-            return p.child_by_field_name("body");
-        }
-        cur = p.parent();
-    }
-    None
-}
-
-/// Binds ONLY direct `field_declaration` children of the enclosing `class_body` (capped at
-/// `MAX_PREPASS_NODES`), never descending into nested classes or methods.
-fn bind_class_fields(
-    class_body: Node<'_>,
-    source: &str,
-    instance_has_request: bool,
-    env: &mut Env,
-) {
-    let mut bc = class_body.walk();
-    for (visited, cur) in class_body.named_children(&mut bc).enumerate() {
-        if visited >= MAX_PREPASS_NODES {
-            break;
-        }
-        if cur.kind() != "field_declaration" {
-            continue;
-        }
-        let field_txt = cur.utf8_text(source.as_bytes()).unwrap_or("");
-        let is_final = field_txt.split_whitespace().any(|tok| tok == "final");
-        let ty = cur
-            .child_by_field_name("type")
-            .and_then(|n| n.utf8_text(source.as_bytes()).ok())
-            .map(simple_type_name)
-            .unwrap_or_default();
-        let mut c = cur.walk();
-        for ch in cur.named_children(&mut c) {
-            if ch.kind() == "variable_declarator" {
-                if let Some(name_n) = ch.child_by_field_name("name") {
-                    let name = name_n.utf8_text(source.as_bytes()).unwrap_or("").to_owned();
-                    if !name.is_empty() {
-                        env.var_types.insert(name.clone(), ty.clone());
-                        if is_request_type(&ty) && instance_has_request {
-                            env.vars.insert(name, AbstractValue::Tainted);
-                        } else if is_final {
-                            if let Some(val_n) = ch.child_by_field_name("value") {
-                                let txt = val_n.utf8_text(source.as_bytes()).unwrap_or("");
-                                if let Some(s) = parse_java_string(txt) {
-                                    env.vars.insert(name, AbstractValue::ConstStr(s));
-                                } else if let Some(n) = parse_java_int(txt) {
-                                    env.vars.insert(name, AbstractValue::ConstInt(n));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn bind_callee_params(
-    target: Node<'_>,
-    callee_src: &str,
-    args: &[AbstractValue],
-    arg_list: Option<Node<'_>>,
-    caller_src: &str,
-    caller_env: &Env,
-    callee_env: &mut Env,
-) {
-    let Some(params) = target.child_by_field_name("parameters") else {
-        return;
-    };
-    let caller_arg_nodes: Vec<Node<'_>> = arg_list
-        .map(|al| {
-            let mut c = al.walk();
-            al.named_children(&mut c).collect()
-        })
-        .unwrap_or_default();
-    let mut pc = params.walk();
-    let mut idx = 0usize;
-    for ch in params.named_children(&mut pc) {
-        if !matches!(ch.kind(), "formal_parameter" | "spread_parameter") {
-            continue;
-        }
-        let ty = ch
-            .child_by_field_name("type")
-            .and_then(|n| n.utf8_text(callee_src.as_bytes()).ok())
-            .map(simple_type_name)
-            .unwrap_or_default();
-        let name = ch
-            .child_by_field_name("name")
-            .and_then(|n| n.utf8_text(callee_src.as_bytes()).ok())
-            .unwrap_or("")
-            .to_owned();
-        if !name.is_empty() {
-            if !ty.is_empty() {
-                callee_env.var_types.insert(name.clone(), ty);
-            }
-            if let Some(arg_val) = args.get(idx) {
-                callee_env.vars.insert(name.clone(), arg_val.clone());
-            }
-            if let Some(arg_node) = caller_arg_nodes.get(idx) {
-                if arg_node.kind() == "identifier" {
-                    let caller_name = arg_node.utf8_text(caller_src.as_bytes()).unwrap_or("");
-                    if let Some(c) = caller_env.obj_concrete.get(caller_name) {
-                        callee_env.obj_concrete.insert(name.clone(), c.clone());
-                    }
-                    if caller_env.obj_has_request.contains(caller_name) {
-                        callee_env.obj_has_request.insert(name);
-                    }
-                } else if arg_node.kind() == "object_creation_expression" {
-                    if let Some(ty_n) = arg_node.child_by_field_name("type") {
-                        let cls =
-                            simple_type_name(ty_n.utf8_text(caller_src.as_bytes()).unwrap_or(""));
-                        if !cls.is_empty() {
-                            callee_env.obj_concrete.insert(name, cls);
-                        }
-                    }
-                }
-            }
-        }
-        idx += 1;
-    }
-}
-
-fn bind_callee_params_simple(
-    target: Node<'_>,
-    callee_src: &str,
-    args: &[AbstractValue],
-    callee_env: &mut Env,
-) {
-    let Some(params) = target.child_by_field_name("parameters") else {
-        return;
-    };
-    let mut pc = params.walk();
-    let mut idx = 0usize;
-    for ch in params.named_children(&mut pc) {
-        if !matches!(ch.kind(), "formal_parameter" | "spread_parameter") {
-            continue;
-        }
-        let ty = ch
-            .child_by_field_name("type")
-            .and_then(|n| n.utf8_text(callee_src.as_bytes()).ok())
-            .map(simple_type_name)
-            .unwrap_or_default();
-        let name = ch
-            .child_by_field_name("name")
-            .and_then(|n| n.utf8_text(callee_src.as_bytes()).ok())
-            .unwrap_or("")
-            .to_owned();
-        if !name.is_empty() {
-            if !ty.is_empty() {
-                callee_env.var_types.insert(name.clone(), ty);
-            }
-            if let Some(arg_val) = args.get(idx) {
-                callee_env.vars.insert(name, arg_val.clone());
-            }
-        }
-        idx += 1;
-    }
-}
-
-pub(crate) fn parse_java_int(raw: &str) -> Option<i64> {
-    let clean = raw.trim().trim_end_matches(['L', 'l']).replace('_', "");
-    if let Some(hex) = clean
-        .strip_prefix("0x")
-        .or_else(|| clean.strip_prefix("0X"))
-    {
-        i64::from_str_radix(hex, 16).ok()
-    } else if let Some(bin) = clean
-        .strip_prefix("0b")
-        .or_else(|| clean.strip_prefix("0B"))
-    {
-        i64::from_str_radix(bin, 2).ok()
-    } else if clean.len() > 1 && clean.starts_with('0') {
-        i64::from_str_radix(&clean[1..], 8).ok()
-    } else {
-        clean.parse::<i64>().ok()
-    }
-}
-
-fn parse_java_char(raw: &str) -> Option<char> {
-    let inner = raw.strip_prefix('\'')?.strip_suffix('\'')?;
-    let mut chars = inner.chars();
-    match chars.next()? {
-        '\\' => match chars.next()? {
-            'n' => Some('\n'),
-            'r' => Some('\r'),
-            't' => Some('\t'),
-            '\\' => Some('\\'),
-            '\'' => Some('\''),
-            '"' => Some('"'),
-            '0' => Some('\0'),
-            'u' | '1'..='7' => None,
-            other => Some(other),
-        },
-        c => Some(c),
-    }
-}
-
-pub(crate) fn parse_java_string(raw: &str) -> Option<String> {
-    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('\'') => out.push('\''),
-                Some('u' | '0'..='7') => return None,
-                Some(other) => out.push(other),
-                None => break,
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]

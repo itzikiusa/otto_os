@@ -5,7 +5,7 @@
 //! has no `place` of its own (a held or worn one never). Also the plan's
 //! shape words for a piece: `details.dims_m` and a character's `details.body`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -200,42 +200,130 @@ pub fn validate(plan: &Plan) -> Result<(), String> {
         }
     }
     // A conversation runs one way: no line answers itself through others.
+    let replies_to: HashMap<&str, &str> = plan
+        .items
+        .iter()
+        .filter_map(|i| i.details.replies_to.as_deref().map(|r| (i.id.as_str(), r)))
+        .collect();
+    // 0 = unvisited, 1 = on current path, 2 = verified not on a cycle, 3 = verified on a cycle.
+    let mut reply_state: HashMap<&str, u8> = HashMap::with_capacity(replies_to.len());
     for it in &plan.items {
-        let mut at = it.id.as_str();
-        for _ in 0..=plan.items.len() {
-            let next = plan
-                .items
-                .iter()
-                .find(|i| i.id == at)
-                .and_then(|i| i.details.replies_to.as_deref());
-            match next {
-                Some(n) if n == it.id => {
-                    return Err(format!("item {}: replies_to leads back to itself", it.id));
+        let start = it.id.as_str();
+        match reply_state.get(start).copied().unwrap_or(0) {
+            3 => return Err(format!("item {}: replies_to leads back to itself", it.id)),
+            2 => continue,
+            _ if !replies_to.contains_key(start) => continue,
+            _ => {}
+        }
+        let mut path = Vec::new();
+        let mut cycle_entry: Option<&str> = None;
+        let mut at = start;
+        loop {
+            match reply_state.get(at).copied().unwrap_or(0) {
+                2 | 3 => break,
+                1 => {
+                    if at == start {
+                        return Err(format!("item {}: replies_to leads back to itself", it.id));
+                    }
+                    cycle_entry = Some(at);
+                    break;
                 }
-                Some(n) => at = n,
-                None => break,
+                _ => {
+                    reply_state.insert(at, 1);
+                    path.push(at);
+                    match replies_to.get(at).copied() {
+                        Some(n) => at = n,
+                        None => break,
+                    }
+                }
+            }
+        }
+        if let Some(entry) = cycle_entry {
+            let pos = path.iter().position(|&n| n == entry).unwrap_or(0);
+            for &node in &path[..pos] {
+                reply_state.insert(node, 2);
+            }
+            for &node in &path[pos..] {
+                reply_state.insert(node, 3);
+            }
+        } else {
+            for node in path {
+                reply_state.insert(node, 2);
             }
         }
     }
     // A piece never rests (through rel or attach_to) on itself.
-    let target = |id: &str| {
-        let p = plan.layout.iter().find(|p| p.item == id);
-        p.and_then(|p| p.rel.as_ref().map(|r| r.to.clone()))
-            .or_else(|| p.and_then(|p| p.attach_to.as_ref().map(|a| a.item.clone())))
-            .or_else(|| {
-                let it = plan.items.iter().find(|i| i.id == id)?;
-                it.details.attach_to.as_ref().map(|a| a.item.clone())
-            })
-    };
+    let item_attach: HashMap<&str, &str> = plan
+        .items
+        .iter()
+        .filter_map(|i| {
+            i.details
+                .attach_to
+                .as_ref()
+                .map(|a| (i.id.as_str(), a.item.as_str()))
+        })
+        .collect();
+    let mut layout_parent: HashMap<&str, &str> = HashMap::with_capacity(plan.layout.len());
     for p in &plan.layout {
-        let mut at = p.item.clone();
-        for _ in 0..=plan.items.len() {
-            match target(&at) {
-                Some(t) if t == p.item => {
-                    return Err(format!("layout {}: its rel leads back to itself", p.item));
+        layout_parent.entry(p.item.as_str()).or_insert_with(|| {
+            p.rel
+                .as_ref()
+                .map(|r| r.to.as_str())
+                .or_else(|| p.attach_to.as_ref().map(|a| a.item.as_str()))
+                .or_else(|| item_attach.get(p.item.as_str()).copied())
+                .unwrap_or("")
+        });
+    }
+    let target = |id: &str| -> Option<&str> {
+        if let Some(&t) = layout_parent.get(id) {
+            (!t.is_empty()).then_some(t)
+        } else {
+            item_attach.get(id).copied()
+        }
+    };
+    let mut layout_state: HashMap<&str, u8> = HashMap::with_capacity(plan.layout.len());
+    for p in &plan.layout {
+        let start = p.item.as_str();
+        match layout_state.get(start).copied().unwrap_or(0) {
+            3 => return Err(format!("layout {}: its rel leads back to itself", p.item)),
+            2 => continue,
+            _ if target(start).is_none() => continue,
+            _ => {}
+        }
+        let mut path = Vec::new();
+        let mut cycle_entry: Option<&str> = None;
+        let mut at = start;
+        loop {
+            match layout_state.get(at).copied().unwrap_or(0) {
+                2 | 3 => break,
+                1 => {
+                    if at == start {
+                        return Err(format!("layout {}: its rel leads back to itself", p.item));
+                    }
+                    cycle_entry = Some(at);
+                    break;
                 }
-                Some(t) => at = t,
-                None => break,
+                _ => {
+                    layout_state.insert(at, 1);
+                    path.push(at);
+                    match target(at) {
+                        Some(t) => at = t,
+                        None => break,
+                    }
+                }
+            }
+        }
+        if let Some(entry) = cycle_entry {
+            let pos = path.iter().position(|&n| n == entry).unwrap_or(0);
+            for &node in &path[..pos] {
+                layout_state.insert(node, 2);
+            }
+            for &node in &path[pos..] {
+                layout_state.insert(node, 3);
+            }
+        } else {
+            for node in path {
+                layout_state.insert(node, 2);
             }
         }
     }
@@ -417,6 +505,96 @@ mod tests {
         assert_eq!(
             plan.layout[1].attach_to.as_ref().unwrap().at,
             "front left of the tabletop"
+        );
+    }
+
+    #[test]
+    fn perf_guard_linear_cycle_detection_on_deep_chain() {
+        let n = 400usize;
+        let items: Vec<Value> = (0..n)
+            .map(|i| {
+                json!({
+                    "id": format!("obj_{i}"),
+                    "kind": "object",
+                    "name": format!("Obj {i}"),
+                    "description": "chain item",
+                    "enabled": true,
+                    "details": {"prompt": "cube"}
+                })
+            })
+            .collect();
+        let layout: Vec<Value> = (0..n)
+            .map(|i| {
+                if i == 0 {
+                    json!({"item": "obj_0", "place": "center"})
+                } else {
+                    json!({"item": format!("obj_{i}"), "rel": {"how": "on", "to": format!("obj_{}", i - 1)}})
+                }
+            })
+            .collect();
+        let doc = json!({"title": "deep", "summary": "chain", "items": items, "layout": layout});
+        let mut plan: super::Plan = serde_json::from_value(doc).expect("deserialize 400-node plan");
+        let start = std::time::Instant::now();
+        assert!(super::validate(&plan).is_ok());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(100),
+            "linear cycle detection on 400-node chain took {:?}",
+            start.elapsed()
+        );
+        // Closing the chain into a cycle is still caught immediately.
+        plan.layout[0].place.clear();
+        plan.layout[0].rel = Some(super::Rel {
+            how: "on".into(),
+            to: format!("obj_{}", n - 1),
+            spot: None,
+            side: None,
+            hand: None,
+            part: None,
+            toward: None,
+        });
+        assert!(super::validate(&plan)
+            .unwrap_err()
+            .contains("leads back to itself"));
+
+        // Rho-shaped layout cycle (stem obj_0 -> obj_1 <-> obj_2 where stem is first).
+        let rho_layout: super::Plan = serde_json::from_value(json!({
+            "title": "rho-layout",
+            "summary": "stem into cycle",
+            "items": [
+                {"id": "obj_0", "kind": "object", "name": "Obj 0", "description": "a", "enabled": true, "details": {"prompt": "a"}},
+                {"id": "obj_1", "kind": "object", "name": "Obj 1", "description": "b", "enabled": true, "details": {"prompt": "b"}},
+                {"id": "obj_2", "kind": "object", "name": "Obj 2", "description": "c", "enabled": true, "details": {"prompt": "c"}}
+            ],
+            "layout": [
+                {"item": "obj_0", "rel": {"how": "on", "to": "obj_1"}},
+                {"item": "obj_1", "rel": {"how": "on", "to": "obj_2"}},
+                {"item": "obj_2", "rel": {"how": "on", "to": "obj_1"}}
+            ]
+        }))
+        .unwrap();
+        let err = super::validate(&rho_layout).unwrap_err();
+        assert!(
+            err.contains("obj_1") && err.contains("leads back to itself"),
+            "{err}"
+        );
+
+        // Rho-shaped voice_line replies_to cycle (stem line_0 -> line_1 <-> line_2).
+        let rho_reply: super::Plan = serde_json::from_value(json!({
+            "title": "rho-reply",
+            "summary": "stem into reply cycle",
+            "items": [
+                {"id": "alice", "kind": "character", "name": "Alice", "description": "a", "enabled": true, "details": {"prompt": "a"}},
+                {"id": "line_0", "kind": "voice_line", "name": "L0", "description": "l0", "enabled": true, "details": {"speaker": "alice", "text": "a", "replies_to": "line_1"}},
+                {"id": "line_1", "kind": "voice_line", "name": "L1", "description": "l1", "enabled": true, "details": {"speaker": "alice", "text": "b", "replies_to": "line_2"}},
+                {"id": "line_2", "kind": "voice_line", "name": "L2", "description": "l2", "enabled": true, "details": {"speaker": "alice", "text": "c", "replies_to": "line_1"}}
+            ],
+            "layout": [{"item": "alice", "place": "center"}]
+        }))
+        .unwrap();
+        let err = super::validate(&rho_reply).unwrap_err();
+        assert!(
+            err.contains("line_1") && err.contains("leads back to itself"),
+            "{err}"
         );
     }
 }

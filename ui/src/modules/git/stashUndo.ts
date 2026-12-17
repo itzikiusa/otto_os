@@ -7,7 +7,7 @@ import { stashTitle } from './gitopsPlan';
  *  stash@{0} under its old message (`op: 'restore'`); `after` gets the status. */
 export function toastStashDropped(repoId: string, s: StashInfo, after: (st: RepoStatusResp) => unknown): void {
   const undo = async (): Promise<void> => {
-    await after(await api.post<RepoStatusResp>(`/repos/${repoId}/stash`, { op: 'restore', sha: s.sha, message: s.message }));
+    await after(await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(repoId)}/stash`, { op: 'restore', sha: s.sha, message: s.message }));
   };
   toasts.push('success', 'Stash dropped', stashTitle(s.message), 10_000, { action: { label: 'Undo', run: undo } });
 }

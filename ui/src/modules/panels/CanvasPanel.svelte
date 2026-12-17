@@ -1,3 +1,8 @@
+<script lang="ts" module>
+  const CANVAS_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtSceneTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : CANVAS_FULL_FMT.format(d); };
+</script>
+
 <script lang="ts">
   import { untrack } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
@@ -23,7 +28,7 @@
   const session = $derived(ws.activeSession);
   const sessionId = $derived(session?.id ?? null);
 
-  let refs = $state<CanvasSceneSummary[]>([]);
+  let refs = $state.raw<CanvasSceneSummary[]>([]);
   let loading = $state(false);
   let loadError = $state<string | null>(null);
   // Which session `refs` belongs to. On a session switch the previous
@@ -47,7 +52,7 @@
     loading = true;
     loadError = null;
     try {
-      const rows = await api.get<CanvasSceneSummary[]>(`/sessions/${sid}/canvas-refs`);
+      const rows = await api.get<CanvasSceneSummary[]>(`/sessions/${encodeURIComponent(sid)}/canvas-refs`);
       if (seq === loadSeq) refs = rows;
     } catch (e) {
       if (seq === loadSeq) loadError = loadErrorText(e);
@@ -129,7 +134,7 @@
     previews = { ...previews, [ref.id]: { key, loading: true } };
     const isStale = (): boolean => sessionId !== ownerSid || previews[ref.id]?.key !== key;
     try {
-      const scene = await api.get<CanvasScene>(`/canvas/scenes/${ref.id}`);
+      const scene = await api.get<CanvasScene>(`/canvas/scenes/${encodeURIComponent(ref.id)}`);
       if (isStale()) return;
       let doc: CanvasDoc | null = null;
       try {
@@ -178,7 +183,7 @@
     const sid = sessionId;
     if (!sid) return;
     try {
-      await api.del(`/sessions/${sid}/canvas-refs/${sceneId}`);
+      await api.del(`/sessions/${encodeURIComponent(sid)}/canvas-refs/${encodeURIComponent(sceneId)}`);
       if (sessionId !== sid) return;
       refs = refs.filter((r) => r.id !== sceneId);
     } catch (e) {
@@ -190,7 +195,7 @@
 
   let attachOpen = $state(false);
   let attachQuery = $state('');
-  let allScenes = $state<CanvasSceneSummary[]>([]);
+  let allScenes = $state.raw<CanvasSceneSummary[]>([]);
   let attachSeq = 0;
   let attachLoading = $state(false);
   let attachError = $state<string | null>(null);
@@ -229,7 +234,7 @@
     const sid = sessionId;
     if (!sid) return;
     try {
-      await api.post(`/sessions/${sid}/canvas-refs`, { scene_id: sceneId });
+      await api.post(`/sessions/${encodeURIComponent(sid)}/canvas-refs`, { scene_id: sceneId });
       if (sessionId !== sid) return;
       attachOpen = false;
       attachQuery = '';
@@ -246,11 +251,11 @@
     creating = true;
     try {
       const doc: CanvasDoc = { type: 'otto-canvas', version: 1, format: 'mermaid', source: '' };
-      const created = await api.post<CanvasScene>(`/workspaces/${wsId}/canvas/scenes`, {
+      const created = await api.post<CanvasScene>(`/workspaces/${encodeURIComponent(wsId)}/canvas/scenes`, {
         title: 'Untitled canvas',
         doc,
       });
-      await api.post(`/sessions/${sid}/canvas-refs`, { scene_id: created.id });
+      await api.post(`/sessions/${encodeURIComponent(sid)}/canvas-refs`, { scene_id: created.id });
       if (sessionId !== sid) return;
       await openInCanvas(created.id);
       await load();
@@ -314,7 +319,7 @@
                     <span class="scene-title">{label(ref)}</span>
                     <span class="scene-meta">
                       <Badge tone={formatOf(ref) === 'd2' ? 'accent' : 'neutral'} label={FORMAT_LABEL[formatOf(ref)]} />
-                      <span class="scene-time mono" title={new Date(ref.updated_at).toLocaleString()}>{rel(ref.updated_at)}</span>
+                      <span class="scene-time mono" title={fmtSceneTime(ref.updated_at)}>{rel(ref.updated_at)}</span>
                     </span>
                   </span>
                 </button>

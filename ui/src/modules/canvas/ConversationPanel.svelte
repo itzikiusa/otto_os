@@ -5,7 +5,7 @@
   // the board re-renders. The Terminal attaches to /ws/term/{id} directly, so it
   // shows live output regardless of whether the session is in the workspace store.
   import { rel } from '../../lib/stores/now.svelte';
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { announce, announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
@@ -41,6 +41,13 @@
   let providerError = $state('');
   let failedProvider = $state<string | null>(null);
   let providerReqSeq = 0;
+  let historySeq = 0;
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    ++providerReqSeq;
+    ++historySeq;
+  });
 
   async function setProvider(p: string): Promise<void> {
     const id = canvas.currentId;
@@ -149,21 +156,22 @@
   let historyOpen = $state(false);
   let historyLoading = $state(false);
   let historyError = $state('');
-  let historyVersions = $state<CanvasSceneVersion[]>([]);
+  let historyVersions = $state.raw<CanvasSceneVersion[]>([]);
   let restoringId = $state<string | null>(null);
 
   async function loadHistory(): Promise<void> {
     const id = canvas.currentId;
     if (!id) return;
+    const seq = ++historySeq;
     historyLoading = true;
     historyError = '';
     try {
       const versions = await canvas.listVersions(id);
-      if (canvas.currentId === id) historyVersions = versions;
+      if (!destroyed && seq === historySeq && canvas.currentId === id) historyVersions = versions;
     } catch (e) {
-      if (canvas.currentId === id) historyError = loadErrorText(e);
+      if (!destroyed && seq === historySeq && canvas.currentId === id) historyError = loadErrorText(e);
     } finally {
-      historyLoading = false;
+      if (!destroyed && seq === historySeq) historyLoading = false;
     }
   }
 
@@ -207,7 +215,7 @@
     restoringId = vid;
     try {
       await canvas.restoreVersion(id, vid);
-      if (canvas.currentId === id) {
+      if (!destroyed && canvas.currentId === id) {
         historyOpen = false;
         toasts.success(
           'Canvas restored',
@@ -215,9 +223,9 @@
         );
       }
     } catch (e) {
-      toastError('Couldn’t restore the canvas', e);
+      if (!destroyed) toastError('Couldn’t restore the canvas', e);
     } finally {
-      restoringId = null;
+      if (!destroyed && restoringId === vid) restoringId = null;
     }
   }
 </script>

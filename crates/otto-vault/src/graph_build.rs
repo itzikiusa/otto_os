@@ -50,7 +50,7 @@ pub(crate) fn assemble_graph(
             index.insert(p.clone(), i);
         }
 
-        let mut edge_list: Vec<(u32, u32)> = Vec::new();
+        let mut edge_list: Vec<(u32, u32)> = Vec::with_capacity(edges_raw.len());
         for (s, d) in edges_raw {
             let (Some(&si), Some(&di)) = (index.get(s), index.get(d)) else {
                 continue;
@@ -66,17 +66,29 @@ pub(crate) fn assemble_graph(
             let mut ghost_ix: HashMap<String, u32> = HashMap::new();
             for (src, raw) in ghost_rows {
                 let Some(&si) = index.get(&src) else { continue };
-                let key = raw.trim().to_lowercase();
-                let gi = *ghost_ix.entry(key).or_insert_with(|| {
-                    nodes.push(
+                let trimmed = raw.trim();
+                let key: std::borrow::Cow<'_, str> = if trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+                {
+                    std::borrow::Cow::Borrowed(trimmed)
+                } else {
+                    std::borrow::Cow::Owned(trimmed.to_lowercase())
+                };
+                let gi = if let Some(&existing) = ghost_ix.get(key.as_ref()) {
+                    existing
+                } else {
+                    let gi = nodes.push(
                         format!("ghost:{raw}"),
                         raw.clone(),
                         NODE_GHOST,
                         TYPE_GHOST.into(),
                         SERVICE_GHOST.into(),
                         Vec::new(),
-                    )
-                });
+                    );
+                    ghost_ix.insert(key.into_owned(), gi);
+                    gi
+                };
                 edge_list.push((si, gi));
             }
         }
@@ -86,16 +98,20 @@ pub(crate) fn assemble_graph(
             let mut tag_ix: HashMap<String, u32> = HashMap::new();
             for (p, tag) in tag_rows {
                 let Some(&si) = index.get(p) else { continue };
-                let ti = *tag_ix.entry(tag.clone()).or_insert_with(|| {
-                    nodes.push(
+                let ti = if let Some(&existing) = tag_ix.get(tag.as_str()) {
+                    existing
+                } else {
+                    let ti = nodes.push(
                         format!("tag:{tag}"),
                         format!("#{tag}"),
                         NODE_TAG,
                         TYPE_TAG.into(),
                         SERVICE_TAGS.into(),
                         Vec::new(),
-                    )
-                });
+                    );
+                    tag_ix.insert(tag.clone(), ti);
+                    ti
+                };
                 edge_list.push((si, ti));
             }
         }
@@ -111,10 +127,10 @@ pub(crate) fn assemble_graph(
                 return Err(Error::NotFound(format!("note {focus_rel}")));
             };
             let depth = o.depth.clamp(1, 3);
-            let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
-            for (a, b) in &edge_list {
-                adj.entry(*a).or_default().push(*b);
-                adj.entry(*b).or_default().push(*a);
+            let mut adj: Vec<Vec<u32>> = vec![Vec::new(); nodes.len()];
+            for &(a, b) in &edge_list {
+                adj[a as usize].push(b);
+                adj[b as usize].push(a);
             }
             // Breadth-first and capped like the indexed walk (crate::local_graph).
             let mut order: Vec<u32> = vec![fi];
@@ -127,10 +143,10 @@ pub(crate) fn assemble_graph(
                     break;
                 }
                 let mut ties: HashMap<u32, usize> = HashMap::new();
-                for n in &frontier {
-                    for m in adj.get(n).into_iter().flatten() {
-                        if !keep.contains(m) {
-                            *ties.entry(*m).or_default() += 1;
+                for &n in &frontier {
+                    for &m in &adj[n as usize] {
+                        if !keep.contains(&m) {
+                            *ties.entry(m).or_default() += 1;
                         }
                     }
                 }

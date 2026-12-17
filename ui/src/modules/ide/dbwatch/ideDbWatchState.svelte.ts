@@ -98,13 +98,13 @@ class IdeDbWatchController {
   /** The watch or its target failed (start, read): shown inline with Retry. */
   error = $state<string | null>(null);
 
-  detected = $state<IdeDetectedDbAccess[]>([]);
-  savedConnections = $state<IdeSavedDbTarget[]>([]);
-  ephemeralTargets = $state<IdeEphemeralDbTarget[]>([]);
+  detected = $state.raw<IdeDetectedDbAccess[]>([]);
+  savedConnections = $state.raw<IdeSavedDbTarget[]>([]);
+  ephemeralTargets = $state.raw<IdeEphemeralDbTarget[]>([]);
   detectLoading = $state(false);
   detectError = $state<string | null>(null);
   /** The target's real objects ("Add table…"), for `objectsFor`. */
-  objects = $state<IdeDbWatchObject[]>([]);
+  objects = $state.raw<IdeDbWatchObject[]>([]);
   objectsFor = $state('');
   /** Picked in Target ▾ before any table: the "Choose tables" state. */
   pendingTarget = $state<IdeDbWatchTarget | null>(null);
@@ -115,7 +115,7 @@ class IdeDbWatchController {
    *  the panel / strip offer "Production target — click to watch". */
   prodWaiting = $state<{ bind: IdeDbWatchBind; start?: Omit<IdeDbWatchStartReq, 'root'>; label: string } | null>(null);
   /** The tables picked for `pendingTarget`: read only once the person presses Start watching. */
-  pendingItems = $state<IdeDbWatchItemSpec[]>([]);
+  pendingItems = $state.raw<IdeDbWatchItemSpec[]>([]);
   /** The picked target could not be listed (unreachable / no default database). */
   targetError = $state<DbWatchTargetError | null>(null);
 

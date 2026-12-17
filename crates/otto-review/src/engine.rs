@@ -1254,7 +1254,12 @@ pub fn diff_is_partial(diff_text: &str) -> bool {
 /// and git's `rename from/to` lines; `/dev/null` is skipped and a quoted
 /// header is unquoted.
 pub fn diff_file_paths(diff: &str) -> Vec<String> {
-    fn push(out: &mut Vec<String>, raw: &str, strip_side: bool) {
+    fn push(
+        out: &mut Vec<String>,
+        seen: &mut std::collections::HashSet<String>,
+        raw: &str,
+        strip_side: bool,
+    ) {
         // Drop a trailing tab-separated timestamp (plain `diff -u` output).
         let raw = raw.split('\t').next().unwrap_or(raw).trim();
         let raw = raw
@@ -1272,23 +1277,24 @@ pub fn diff_file_paths(diff: &str) -> Vec<String> {
             raw
         };
         let path = otto_state::review_findings::normalize_finding_path(path);
-        if !path.is_empty() && !out.iter().any(|p| p == path) {
+        if !path.is_empty() && seen.insert(path.to_string()) {
             out.push(path.to_string());
         }
     }
-    let lines: Vec<&str> = diff.lines().collect();
+    let mut lines = diff.lines().peekable();
     let mut out: Vec<String> = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Some(line) = lines.next() {
         if let Some(old) = line.strip_prefix("--- ") {
-            if let Some(new) = lines.get(i + 1).and_then(|n| n.strip_prefix("+++ ")) {
-                push(&mut out, old, true);
-                push(&mut out, new, true);
+            if let Some(new) = lines.peek().and_then(|n| n.strip_prefix("+++ ")) {
+                push(&mut out, &mut seen, old, true);
+                push(&mut out, &mut seen, new, true);
             }
         } else if let Some(p) = line
             .strip_prefix("rename from ")
             .or_else(|| line.strip_prefix("rename to "))
         {
-            push(&mut out, p, false);
+            push(&mut out, &mut seen, p, false);
         }
     }
     out

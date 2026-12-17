@@ -223,7 +223,7 @@ pub struct KafkaClient {
     /// reset → re-describe reuses one client instead of a fresh
     /// bootstrap/TLS/SASL handshake per call (SC-10). Never subscribed, so
     /// holding one never joins (or rebalances) the real group.
-    group_pool: std::sync::Mutex<Vec<(String, BaseConsumer<QuietContext>)>>,
+    group_pool: std::sync::Mutex<std::collections::VecDeque<(String, BaseConsumer<QuietContext>)>>,
     /// `topic → partition ids`, so the Topics tab's 5 s count refresh maps its
     /// ~50 visible names to partitions without an all-topics metadata pass
     /// (that response is the whole cluster — MBs on a 10k-partition cluster).
@@ -812,10 +812,28 @@ fn header_bytes<H: Headers>(headers: Option<&H>) -> usize {
 fn key_matches_filter(key: Option<&[u8]>, filter: &str) -> bool {
     key.is_some_and(|k| {
         if filter.is_ascii() {
-            let needle = filter.as_bytes();
-            needle.is_empty()
-                || k.windows(needle.len())
-                    .any(|w| w.eq_ignore_ascii_case(needle))
+            let nb = filter.as_bytes();
+            if nb.is_empty() {
+                return true;
+            }
+            if nb.len() > k.len() {
+                return false;
+            }
+            let first = nb[0].to_ascii_lowercase();
+            let first_is_alpha = first.is_ascii_lowercase();
+            let tail = &nb[1..];
+            for i in 0..=k.len() - nb.len() {
+                let b = k[i];
+                let hit = if first_is_alpha {
+                    (b | 0x20) == first
+                } else {
+                    b == first
+                };
+                if hit && k[i + 1..i + nb.len()].eq_ignore_ascii_case(tail) {
+                    return true;
+                }
+            }
+            false
         } else {
             String::from_utf8_lossy(k).to_lowercase().contains(filter)
         }
@@ -957,7 +975,7 @@ impl KafkaClient {
             base_config: base,
             peek_pool: std::sync::Mutex::new(Vec::new()),
             peek_gate: PeekGate::new(PEEK_POOL_MAX),
-            group_pool: std::sync::Mutex::new(Vec::new()),
+            group_pool: std::sync::Mutex::new(std::collections::VecDeque::new()),
             partition_cache: std::sync::Mutex::new(PartitionCache::default()),
         })
     }
@@ -984,7 +1002,8 @@ impl KafkaClient {
             let mut pool = self.group_pool.lock().unwrap_or_else(|p| p.into_inner());
             pool.iter()
                 .position(|(g, _)| g == group)
-                .map(|i| pool.remove(i).1)
+                .and_then(|i| pool.remove(i))
+                .map(|(_, c)| c)
         };
         let consumer = match pooled {
             Some(c) => c,
@@ -1002,8 +1021,8 @@ impl KafkaClient {
                 // A concurrent call for the same group returned first.
                 Some(consumer)
             } else {
-                pool.push((group.to_string(), consumer));
-                (pool.len() > GROUP_POOL_MAX).then(|| pool.remove(0).1)
+                pool.push_back((group.to_string(), consumer));
+                (pool.len() > GROUP_POOL_MAX).then(|| pool.pop_front().unwrap().1)
             }
         };
         if let Some(evicted) = evicted {

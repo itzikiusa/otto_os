@@ -597,3 +597,40 @@ async fn a_member_learns_when_the_room_began() {
     assert_eq!(session, "s");
     assert!(since >= before && since <= chrono::Utc::now());
 }
+
+#[tokio::test]
+async fn presentation_actions_do_not_panic_for_missing_members() {
+    let (reg, host, guest) = admitted_room().await;
+    let shared = reg.get(&host.room_id).await.unwrap();
+    let mut room = shared.lock().await;
+    // Unknown actor requesting presentation must return Forbidden, not panic.
+    let err = room
+        .presentation_action("non-existent-member", RoomAction::RequestPresent)
+        .unwrap_err();
+    assert!(matches!(err, otto_core::Error::Forbidden(_)), "got {err:?}");
+
+    // Grant guest presenting permission, start a presentation, then remove the
+    // guest from the member table before host stops the source.
+    room.apply(
+        &host.member_id,
+        RoomAction::GrantPresent {
+            member_id: guest.member_id.clone(),
+            allowed: true,
+        },
+    )
+    .unwrap();
+    room.apply(
+        &guest.member_id,
+        RoomAction::StartPresent {
+            title: "Guest Screen".into(),
+            width: 1280,
+            height: 720,
+        },
+    )
+    .unwrap();
+    let source_id = room.presentations[0].id.clone();
+    room.members.remove(&guest.member_id);
+    room.presentation_action(&host.member_id, RoomAction::StopPresent { source_id })
+        .unwrap();
+    assert!(room.presentations.is_empty());
+}

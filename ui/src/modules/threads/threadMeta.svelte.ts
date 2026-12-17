@@ -132,7 +132,9 @@ class ThreadMeta {
     // down, a viewer) must not loop through the effect that called this.
     if (this.tried.get(id) === ended) return;
     this.tried.set(id, ended);
-    const at = new Date(Math.max(Date.now(), ended ? Date.parse(ended) + 1 : 0)).toISOString();
+    const endedMs = ended ? Date.parse(ended) : Number.NaN;
+    const atMs = Number.isFinite(endedMs) && Math.abs(endedMs) <= 8.64e15 - 1 ? Math.max(Date.now(), endedMs + 1) : Date.now();
+    const at = new Date(atMs).toISOString();
     void this.write(id, { thread_seen_at: at }, false);
   }
 
@@ -168,11 +170,30 @@ class ThreadMeta {
    *  person's structured and other-workspace threads are read. Returns what
    *  the caller must still keep (a write that failed: tried again next
    *  time), or null when it is not time yet. */
+  private readMigrated(): boolean | null {
+    if (typeof localStorage === 'undefined') return null;
+    try {
+      return Boolean(localStorage.getItem(MIGRATED));
+    } catch {
+      return null;
+    }
+  }
+
+  private markMigrated(): void {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      localStorage.setItem(MIGRATED, '1');
+    } catch {
+      /* storage unavailable / private mode */
+    }
+  }
+
   async migrate(pins: readonly string[], history: readonly string[]): Promise<{ pins: string[]; history: string[] } | null> {
     const none = { pins: [], history: [] };
-    if (typeof localStorage === 'undefined' || localStorage.getItem(MIGRATED)) return none;
+    const migrated = this.readMigrated();
+    if (migrated === null || migrated) return none;
     if (pins.length === 0 && history.length === 0) {
-      localStorage.setItem(MIGRATED, '1');
+      this.markMigrated();
       return none;
     }
     // Read in the calling effect: it runs again when the list lands.
@@ -190,7 +211,7 @@ class ThreadMeta {
       }),
     );
     const left = { pins: pins.filter((id) => failed.has(id)), history: history.filter((id) => failed.has(id)) };
-    if (failed.size === 0) localStorage.setItem(MIGRATED, '1');
+    if (failed.size === 0) this.markMigrated();
     return left;
   }
 }

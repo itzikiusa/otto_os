@@ -3,6 +3,7 @@
 // list from ONE `bucketSessions` pass instead of ~12 separate O(n) filters.
 
 import type { Session } from '../api/types';
+export const BUCKET_COLLATOR = new Intl.Collator();
 
 /** = `SCRATCH_WORKSPACE_ID` (sessionScope.ts) — inlined so this module has no
  *  runtime imports (`node --test` loads it directly; the unit test pins the
@@ -126,7 +127,7 @@ export function isShownKind(s: Session): boolean {
  *  sidebar shows (+ any extra background sources a mounted panel asked for). */
 export function shownListQuery(extraSources: Iterable<string> = []): string {
   const srcs = ['channel', ...[...extraSources].filter((s) => s !== 'channel')].sort((a, b) =>
-    a === 'channel' ? -1 : b === 'channel' ? 1 : a.localeCompare(b),
+    a === 'channel' ? -1 : b === 'channel' ? 1 : BUCKET_COLLATOR.compare(a, b),
   );
   return `?archived=false&foreground=true&with_sources=${srcs.map(encodeURIComponent).join(',')}`;
 }
@@ -175,7 +176,7 @@ export function partitionSessionsForWorkspace(
   return { sessions: nextSessions, otherWsSessions: nextOther };
 }
 
-const byRecent = (a: Session, b: Session): number => b.last_active_at.localeCompare(a.last_active_at);
+const byRecent = (a: Session, b: Session): number => BUCKET_COLLATOR.compare(b.last_active_at, a.last_active_at);
 
 export interface SessionBuckets {
   /** Non-archived rows. */

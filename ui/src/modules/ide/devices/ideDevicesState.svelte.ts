@@ -37,6 +37,8 @@ function writeSelectedDevice(id: string | null): void {
   }
 }
 
+const DEV_COLLATOR = new Intl.Collator();
+
 function sortDevices(list: readonly SimDevice[]): SimDevice[] {
   const rank = (d: SimDevice): number => {
     if (d.state === 'booted') return 0;
@@ -48,19 +50,19 @@ function sortDevices(list: readonly SimDevice[]): SimDevice[] {
     const r = rank(a) - rank(b);
     if (r !== 0) return r;
     if (a.platform !== b.platform) return a.platform === 'ios' ? -1 : 1;
-    return a.name.localeCompare(b.name);
+    return DEV_COLLATOR.compare(a.name, b.name);
   });
 }
 
 class IdeDevicesStore {
-  devices = $state<SimDevice[]>([]);
+  devices = $state.raw<SimDevice[]>([]);
   status = $state<SimulatorsStatus | null>(null);
   loading = $state(false);
   loadedOnce = $state(false);
   error = $state<string | null>(null);
   busyById = $state<Record<string, string>>({});
   portsByDevice = $state<Record<string, SimPortForward[]>>({});
-  mobileProjects = $state<IdeMobileProject[]>([]);
+  mobileProjects = $state.raw<IdeMobileProject[]>([]);
   #selectedDeviceId = $state<string | null>(readSelectedDevice());
   #refreshInflight: Promise<void> | null = null;
   #refreshSeq = 0;

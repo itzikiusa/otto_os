@@ -30,7 +30,7 @@
   let { story, bodyMd = null, planMd = null, defaultKind = 'rfc' }: Props = $props();
 
   let open = $state(false);
-  let vaults = $state<Vault[]>([]);
+  let vaults = $state.raw<Vault[]>([]);
   let loadingVaults = $state(false);
   let vaultsError = $state<string | null>(null);
   let selectedVaultId = $state<number | null>(null);

@@ -1,4 +1,6 @@
 <script lang="ts">
+  const SE_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtSeTime = (ts: string): string => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : SE_TIME_FMT.format(d); };
   import { toastError } from '../../lib/toastError';
   // Skills Evaluator module: a left list of past runs + "New evaluation", and a
   // right pane showing either the start form or a selected run's live report.
@@ -310,10 +312,12 @@
       }
     }
   }
+  let moreSeq = 0;
   async function loadList(wsId: string, background = false): Promise<void> {
     const generation = ++listGeneration;
-    loadingMore = false;
     if (!background) {
+      if (typeof moreSeq === 'number') ++moreSeq;
+      loadingMore = false;
       loading = true;
       loadError = null;
     }
@@ -325,6 +329,8 @@
         const freshIds = new Set(page.items.map((r) => r.id));
         runs = [...page.items, ...runs.filter((r) => !freshIds.has(r.id))];
       } else {
+        if (typeof moreSeq === 'number') ++moreSeq;
+        loadingMore = false;
         runs = page.items;
         nextCursor = page.next_cursor;
       }
@@ -350,6 +356,7 @@
   function switchWorkspace(wsId: string | null, isRuns: boolean): void {
     if (!wsId || wsId !== loadedWs) {
       ++listGeneration;
+      if (typeof moreSeq === 'number') ++moreSeq;
       loadingMore = false;
       loadError = null;
       nextCursor = null;
@@ -422,18 +429,20 @@
   async function loadMore(): Promise<void> {
     const wsId = ws.currentId;
     if (!wsId || !nextCursor || loadingMore) return;
-    const generation = listGeneration;
+    const seq = typeof moreSeq === 'number' ? ++moreSeq : listGeneration;
+    const current = () =>
+      !disposed && ws.currentId === wsId && (typeof moreSeq === 'number' ? seq === moreSeq : seq === listGeneration);
     loadingMore = true;
     try {
       const page = await skillsEvalApi.listSummaries(wsId, { limit: PAGE, cursor: nextCursor });
-      if (generation !== listGeneration || ws.currentId !== wsId) return;
+      if (!current()) return;
       const have = new Set(runs.map((r) => r.id));
       runs = [...runs, ...page.items.filter((r) => !have.has(r.id))];
       nextCursor = page.next_cursor;
     } catch (e) {
-      if (generation === listGeneration) toastError("Couldn’t load more evaluations", e);
+      if (current()) toastError("Couldn’t load more evaluations", e);
     } finally {
-      if (generation === listGeneration) loadingMore = false;
+      if (current()) loadingMore = false;
     }
   }
 
@@ -449,7 +458,9 @@
   }
 
   async function selectRun(id: string): Promise<void> {
+    const wsId = ws.currentId;
     if (!(await confirmLeaveForm())) return;
+    if (disposed || ws.currentId !== wsId) return;
     formSkill = null;
     selectedId = id;
     mode = 'detail';
@@ -462,6 +473,7 @@
     const created = await skillsLabState.startEval(wsId, req);
     if (!created || ws.currentId !== wsId || disposed) return;
     ++listGeneration;
+    if (typeof moreSeq === 'number') ++moreSeq;
     loadingMore = false;
     if (loading) void loadList(wsId, true);
     runs = [toSummary(created), ...runs.filter((r) => r.id !== created.id)];
@@ -576,7 +588,7 @@
                 <span class="side-row-meta se-item-meta">
                   <span class="se-meta-main">{[r.impl_cli || 'Score only', r.best_score != null ? `best ${r.best_score.toFixed(0)}` : ''].filter(Boolean).join(' · ')}</span>
                   <span class="grow"></span>
-                  <span title={new Date(r.created_at).toLocaleString()}>{rel(r.created_at)}</span>
+                  <span title={fmtSeTime(r.created_at)}>{rel(r.created_at)}</span>
                 </span>
               </span>
             </button>

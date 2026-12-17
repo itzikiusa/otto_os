@@ -69,14 +69,17 @@ struct ActiveNetwork {
 }
 impl ActiveNetwork {
     fn stop(&self) {
-        self.tunnels.lock().unwrap().clear();
-        let mut status = self.status.lock().unwrap();
+        self.tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
         if status.status != "error" {
             status.status = "stopped".into();
         }
     }
     fn inspect(&self) -> bool {
-        let mut tunnels = self.tunnels.lock().unwrap();
+        let mut tunnels = self.tunnels.lock().unwrap_or_else(|e| e.into_inner());
         if tunnels.is_empty() {
             return false;
         }
@@ -85,7 +88,7 @@ impl ActiveNetwork {
                 .error()
                 .unwrap_or_else(|| "SSH tunnel exited; restart the session to reconnect".into());
             tunnels.clear();
-            let mut status = self.status.lock().unwrap();
+            let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
             status.status = "error".into();
             status.error = Some(error);
             return false;
@@ -123,13 +126,23 @@ impl SessionNetworks {
     pub fn status(&self, id: &str) -> SessionNetworkStatus {
         self.live
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(id)
-            .map(|live| live.status.lock().unwrap().clone())
+            .map(|live| {
+                live.status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            })
             .unwrap_or_default()
     }
     pub fn clear(&self, id: &str) {
-        if let Some(old) = self.live.lock().unwrap().remove(id) {
+        if let Some(old) = self
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+        {
             old.stop();
         }
     }
@@ -145,7 +158,10 @@ impl SessionNetworks {
             status: Mutex::new(prepared.status),
             tunnels: Mutex::new(prepared.tunnels),
         });
-        self.live.lock().unwrap().insert(id.clone(), entry.clone());
+        self.live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), entry.clone());
         let this = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
@@ -160,7 +176,7 @@ impl SessionNetworks {
                 let current = owner
                     .live
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .get(&id)
                     .is_some_and(|value| Arc::ptr_eq(value, &entry));
                 if !current {
@@ -533,5 +549,23 @@ mod tests {
         assert_eq!(opener.dropped.load(Ordering::SeqCst), 2);
         runtime.clear("s");
         assert_eq!(runtime.status("s").status, "disabled");
+    }
+
+    #[tokio::test]
+    async fn session_networks_recovers_after_poisoned_mutex() {
+        let pool = otto_state::DbPool::from(
+            sqlx::sqlite::SqlitePoolOptions::new()
+                .connect_lazy("sqlite::memory:")
+                .unwrap(),
+        );
+        let runtime = SessionNetworks::new(pool);
+        let poison = runtime.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.live.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert_eq!(runtime.status("s").status, "disabled");
+        runtime.clear("s");
     }
 }

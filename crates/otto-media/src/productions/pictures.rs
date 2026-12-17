@@ -269,6 +269,9 @@ impl MediaService {
             })
             .await;
         }
+        if let Some(mut srv) = server {
+            srv.stop().await;
+        }
     }
 
     /// Wait for the image server to answer (it may wait for a heavy slot
@@ -281,7 +284,12 @@ impl MediaService {
         guard: &CancelGuard,
     ) -> Option<String> {
         let mut polls = 0u32;
-        while !guard.is_cancelled() && matches!(server.child.try_wait(), Ok(None)) {
+        while !guard.is_cancelled()
+            && server
+                .child
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+        {
             if let Ok(url) = server.ready.try_recv() {
                 self.edit(s, |p| p.plan.items[ix].waiting = None).await;
                 return Some(url);
@@ -298,14 +306,29 @@ impl MediaService {
     }
 }
 
+/// Grace period given to `forge concept-server` after `SIGTERM` before
+/// escalating to `SIGKILL` + reap so it can cleanly stop its image server.
+const CONCEPT_SERVER_STOP_GRACE: Duration = Duration::from_secs(3);
+
 /// `forge concept-server`: FLUX.2 klein loaded once for a pass, under the
 /// heavy lock, on a free local port; it says `{"ready": true, "url": …}` on
-/// its first line when it answers. Dropped: SIGTERM, on which Forge stops
-/// the image server and exits.
+/// its first line when it answers. Stopped with SIGTERM, then SIGKILL + reap
+/// if it ignores or outlives the grace window.
 struct ConceptServer {
-    child: tokio::process::Child,
+    child: Option<tokio::process::Child>,
     port: u16,
     ready: tokio::sync::oneshot::Receiver<String>,
+}
+
+async fn stop_concept_child(mut child: tokio::process::Child, grace: Duration) {
+    if let Some(pid) = child.id() {
+        signal_group(pid, libc::SIGTERM);
+        if tokio::time::timeout(grace, child.wait()).await.is_ok() {
+            return;
+        }
+        signal_group(pid, libc::SIGKILL);
+    }
+    let _ = child.kill().await;
 }
 
 impl ConceptServer {
@@ -321,7 +344,8 @@ impl ConceptServer {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .process_group(0);
+            .process_group(0)
+            .kill_on_drop(true);
         if let Some(dir) = workdir {
             cmd.current_dir(dir);
         }
@@ -339,14 +363,39 @@ impl ConceptServer {
                 }
             }
         });
-        Some(Self { child, port, ready })
+        Some(Self {
+            child: Some(child),
+            port,
+            ready,
+        })
+    }
+
+    async fn stop(&mut self) {
+        self.stop_with_grace(CONCEPT_SERVER_STOP_GRACE).await;
+    }
+
+    async fn stop_with_grace(&mut self, grace: Duration) {
+        if let Some(child) = self.child.take() {
+            stop_concept_child(child, grace).await;
+        }
     }
 }
 
 impl Drop for ConceptServer {
     fn drop(&mut self) {
-        if let Some(pid) = self.child.id() {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if let Some(pid) = child.id() {
             signal_group(pid, libc::SIGTERM);
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(stop_concept_child(child, CONCEPT_SERVER_STOP_GRACE));
+        } else {
+            if let Some(pid) = child.id() {
+                signal_group(pid, libc::SIGKILL);
+            }
+            let _ = child.start_kill();
         }
     }
 }
@@ -427,5 +476,26 @@ mod tests {
             visual_prompt(&plan, &plan.items[1]),
             plan.items[1].details.prompt.as_deref().unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_concept_server_escalates_to_sigkill_and_reaps_term_ignoring_child() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("stub-forge.sh");
+        std::fs::write(&stub, "#!/bin/sh\ntrap '' TERM\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut server = ConceptServer::start(&stub, None).expect("spawn stub server");
+        let pid = server
+            .child
+            .as_ref()
+            .and_then(tokio::process::Child::id)
+            .expect("child pid") as libc::pid_t;
+        // Let the shell install its SIGTERM trap.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        server.stop_with_grace(Duration::from_millis(100)).await;
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "stopped ConceptServer child (pid {pid}) leaked");
     }
 }

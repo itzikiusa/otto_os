@@ -164,23 +164,19 @@
 
   // Escape exits customize mode cleanly.
   function onWinKey(e: KeyboardEvent): void {
-    if (e.key === 'Escape' && ui.sidebarEditMode && !ui.overlayOpen && !ctxMenu.open) {
-      e.preventDefault();
-      ui.sidebarEditMode = false;
-    }
+    if (e.key === 'Escape' && ui.sidebarEditMode && !ui.overlayOpen && !ctxMenu.open) { e.preventDefault(); ui.sidebarEditMode = false; }
   }
-
+  let resetting = false, destroyed = false;
+  $effect(() => () => { destroyed = true; });
   async function confirmReset(): Promise<void> {
-    const ok = await confirmer.ask(
-      'This restores the default module order, section order, and visibility, and clears your Favorites.',
-      { title: 'Reset sidebar to default?', confirmLabel: 'Reset sidebar', danger: true },
-    );
-    if (ok) ui.resetSidebar();
+    if ((typeof resetting === 'boolean' && resetting) || (typeof destroyed === 'boolean' && destroyed) || !ui.sidebarEditMode) return;
+    if (typeof resetting === 'boolean') resetting = true;
+    try {
+      const ok = await confirmer.ask('This restores the default module order, section order, and visibility, and clears your Favorites.', { title: 'Reset sidebar to default?', confirmLabel: 'Reset sidebar', danger: true });
+      if (ok && !(typeof destroyed === 'boolean' && destroyed) && ui.sidebarEditMode) ui.resetSidebar();
+    } finally { if (typeof resetting === 'boolean') resetting = false; }
   }
-
-  function showAllHidden(): void {
-    for (const id of [...ui.sidebarHidden]) ui.toggleSidebarHidden(id);
-  }
+  function showAllHidden(): void { for (const id of [...ui.sidebarHidden]) ui.toggleSidebarHidden(id); }
 
   // ── Reordering ─────────────────────────────────────────────────────────
   let dragId = $state<string | null>(null);

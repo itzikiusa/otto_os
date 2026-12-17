@@ -1,4 +1,6 @@
 <script lang="ts">
+  const PAT_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { onDestroy } from 'svelte';
   import { plural } from '../../lib/plural';
   import { announceShown } from '../../lib/announce.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -22,10 +24,14 @@
   import { loadErrorText } from '../../lib/loadError';
   import { copyTextOrThrow } from '../../lib/clipboard';
 
-  let tokens: ApiTokenInfo[] = $state([]);
+  let tokens: ApiTokenInfo[] = $state.raw([]);
   let loading = $state(true);
   let loadError = $state('');
-  let revoking: Set<string> = $state(new Set());
+  let revoking: Set<string> = $state.raw(new Set());
+  let revokingOrphaned = $state(false);
+  let loadSeq = 0;
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; ++loadSeq; });
   let filter = $state<'all' | 'personal' | 'session' | 'orphaned'>('all');
   const sessionToken = (t: ApiTokenInfo) => !!(t.session_id || t.legacy_session_id);
   const sessionCount = $derived(tokens.filter(sessionToken).length);
@@ -36,22 +42,41 @@
     || (filter === 'orphaned' && sessionToken(t) && t.session_exists === false)));
 
   async function revokeOrphaned(): Promise<void> {
+    if (revokingOrphaned) return;
     const candidates = [...orphaned];
     if (!candidates.length) return;
     if (!await confirmer.ask(
       `Revoke ${plural(candidates.length, 'token')} referring to sessions that no longer exist? Legacy tokens are identified by their labels; review the Deleted session filter first if you named a personal token this way.`,
       { title: 'Revoke deleted-session tokens', confirmLabel: 'Revoke tokens', danger: true },
     )) return;
+    if (destroyed || revokingOrphaned) return;
+    revokingOrphaned = true;
     let failed = 0;
-    revoking = new Set([...revoking, ...candidates.map((t) => t.id)]);
-    // Bounded requests; do not flood the local API for historical token lists.
-    for (const t of candidates) {
-      try { await api.del(`/auth/tokens/${t.id}`); tokens = tokens.filter((x) => x.id !== t.id); }
-      catch { failed += 1; }
+    const candidateIds = new Set(candidates.map((t) => t.id));
+    revoking = new Set([...revoking, ...candidateIds]);
+    try {
+      // Bounded requests; do not flood the local API for historical token lists.
+      for (const t of candidates) {
+        if (destroyed) return;
+        try {
+          await api.del(`/auth/tokens/${encodeURIComponent(t.id)}`);
+          if (destroyed) return;
+          ++loadSeq;
+          loading = false;
+          tokens = tokens.filter((x) => x.id !== t.id);
+        } catch {
+          failed += 1;
+        }
+      }
+      if (destroyed) return;
+      if (failed) toasts.error('Some tokens couldn’t be revoked', `${failed} failed; they remain listed.`);
+      else toasts.success('Tokens revoked', `${candidates.length} deleted-session tokens removed.`);
+    } finally {
+      if (!destroyed) {
+        revoking = new Set([...revoking].filter((id) => !candidateIds.has(id)));
+        revokingOrphaned = false;
+      }
     }
-    revoking = new Set([...revoking].filter((id) => !candidates.some((t) => t.id === id)));
-    if (failed) toasts.error('Some tokens couldn’t be revoked', `${failed} failed; they remain listed.`);
-    else toasts.success('Tokens revoked', `${candidates.length} deleted-session tokens removed.`);
   }
 
   // ---- create form ----
@@ -66,14 +91,18 @@
   });
 
   async function load(): Promise<void> {
+    const seq = ++loadSeq;
     loading = true;
     loadError = '';
     try {
-      tokens = await api.get<ApiTokenInfo[]>('/auth/tokens');
+      const next = await api.get<ApiTokenInfo[]>('/auth/tokens');
+      if (destroyed || seq !== loadSeq) return;
+      tokens = next;
     } catch (e) {
+      if (destroyed || seq !== loadSeq) return;
       loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!destroyed && seq === loadSeq) loading = false;
     }
   }
 
@@ -87,6 +116,7 @@
     .map(([name, cap]) => `${FEATURE_LABELS[name as keyof typeof FEATURE_LABELS] ?? name.replaceAll('_', ' ')} · ${cap}`));
   async function mint(): Promise<void> {
     if (minting || freshSecret || !auth.me) return;
+    const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
     const identity = auth.me.id;
     const label = newLabel.trim();
     minting = true;
@@ -95,36 +125,44 @@
         `Create “${label || 'Unlabelled token'}” as @${auth.me.username}? ${permission}. Anyone with the token inherits your permissions for 10 years unless revoked. Its label does not restrict access.`,
         { title: 'Review token access', confirmLabel: 'Create token', danger: false },
       );
-      if (!ok || auth.me?.id !== identity) return;
+      if (!ok || isDestroyed() || auth.me?.id !== identity) return;
       const resp = await api.post<CreateApiTokenResp>('/auth/tokens', {
         label: label || null,
       });
+      if (isDestroyed() || auth.me?.id !== identity) return;
+      if (typeof loadSeq === 'number') ++loadSeq;
+      if (typeof loading === 'boolean') loading = false;
       freshSecret = resp.token;
       freshInfo = resp.info;
       tokens = [resp.info, ...tokens];
       newLabel = '';
     } catch (e) {
-      toasts.error("Couldn’t create the token", loadErrorText(e));
+      if (!isDestroyed()) toasts.error("Couldn’t create the token", loadErrorText(e));
     } finally {
-      minting = false;
+      if (!isDestroyed()) minting = false;
     }
   }
 
   async function revoke(t: ApiTokenInfo): Promise<void> {
+    if (revoking.has(t.id)) return;
+    const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
     const ok = await confirmer.ask(
       `Revoke token "${t.label ?? t.token_prefix}…"? Any script or client using it will stop working immediately.`,
       { title: 'Revoke token', confirmLabel: 'Revoke', danger: true },
     );
-    if (!ok) return;
+    if (!ok || isDestroyed() || revoking.has(t.id)) return;
     revoking = new Set([...revoking, t.id]);
     try {
-      await api.del(`/auth/tokens/${t.id}`);
+      await api.del(`/auth/tokens/${encodeURIComponent(t.id)}`);
+      if (isDestroyed()) return;
+      if (typeof loadSeq === 'number') ++loadSeq;
+      if (typeof loading === 'boolean') loading = false;
       tokens = tokens.filter((x) => x.id !== t.id);
       toasts.success('Token revoked', t.label ?? t.token_prefix);
     } catch (e) {
-      toasts.error("Couldn’t revoke the token", loadErrorText(e));
+      if (!isDestroyed()) toasts.error("Couldn’t revoke the token", loadErrorText(e));
     } finally {
-      revoking = new Set([...revoking].filter((x) => x !== t.id));
+      if (!isDestroyed()) revoking = new Set([...revoking].filter((x) => x !== t.id));
     }
   }
 
@@ -157,7 +195,9 @@
     return l || `${t.token_prefix}…`;
   }
   function absDate(ts: string | null | undefined): string | undefined {
-    return ts ? new Date(ts).toLocaleString() : undefined;
+    if (!ts) return undefined;
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? ts : PAT_TIME_FMT.format(d);
   }
 </script>
 

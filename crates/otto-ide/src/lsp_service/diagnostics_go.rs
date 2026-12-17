@@ -592,7 +592,8 @@ async fn run_gofmt_syntax_check(
 const MAX_GO_SIBLING_CACHE_DIRS: usize = 128;
 
 type CachedGoDirFileDecls = Vec<(PathBuf, bool, Vec<String>)>;
-type GoSiblingDirCache = Vec<(PathBuf, Option<SystemTime>, Arc<CachedGoDirFileDecls>)>;
+type GoSiblingDirCache =
+    std::collections::VecDeque<(PathBuf, Option<SystemTime>, Arc<CachedGoDirFileDecls>)>;
 
 static GO_SIBLING_DIR_CACHE: OnceLock<Mutex<GoSiblingDirCache>> = OnceLock::new();
 
@@ -618,7 +619,7 @@ pub(crate) fn collect_same_dir_go_package_decls(origin_path: &Path) -> Arc<HashS
         .is_some_and(|n| n.ends_with("_test.go"));
 
     let dir_mtime = compute_go_dir_stamp(&dir_key);
-    let cache = GO_SIBLING_DIR_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let cache = GO_SIBLING_DIR_CACHE.get_or_init(|| Mutex::new(std::collections::VecDeque::new()));
     let cached_files = {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -634,9 +635,9 @@ pub(crate) fn collect_same_dir_go_package_decls(origin_path: &Path) -> Arc<HashS
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             guard.retain(|(d, _, _)| d != &dir_key);
             if guard.len() >= MAX_GO_SIBLING_CACHE_DIRS {
-                guard.remove(0);
+                guard.pop_front();
             }
-            guard.push((dir_key, dir_mtime, Arc::clone(&scanned)));
+            guard.push_back((dir_key, dir_mtime, Arc::clone(&scanned)));
             scanned
         }
     };

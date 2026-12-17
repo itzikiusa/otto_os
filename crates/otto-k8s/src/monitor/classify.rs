@@ -677,7 +677,7 @@ pub fn classify(
             let drain_evidence = pod_events.iter().any(|e| {
                 e.reason == "DisruptionTarget"
                     || e.reason == "Draining"
-                    || e.message.to_ascii_lowercase().contains("drain")
+                    || contains_ascii_ci_drain(&e.message)
             });
             let (class, by) = if let Some(a) = otto {
                 (Class::Planned, format!("otto:{}", a.actor))
@@ -709,6 +709,21 @@ pub fn classify(
         }
     }
     out
+}
+
+fn contains_ascii_ci_drain(s: &str) -> bool {
+    const NEEDLE: &[u8] = b"drain";
+    let hb = s.as_bytes();
+    if hb.len() < NEEDLE.len() {
+        return false;
+    }
+    for i in 0..=(hb.len() - NEEDLE.len()) {
+        if (hb[i] == b'd' || hb[i] == b'D') && hb[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// The most common non-empty version among a workload's pods.

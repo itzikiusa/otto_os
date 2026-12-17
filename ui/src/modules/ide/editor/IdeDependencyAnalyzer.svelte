@@ -4,6 +4,7 @@
   import Badge from '../../../lib/components/Badge.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
+  import { ListWindow } from '../../../lib/listWindow.svelte';
   import {
     detectManifestEcosystem,
     executeIdeDepAction,
@@ -36,8 +37,19 @@
   let filterMode = $state<'all' | 'upgradable' | 'vulnerable' | 'deprecated'>('all');
   let loading = $state(false);
   let busyAction = $state<string | null>(null);
-  let items = $state<IdeDepItem[]>([]);
+  let items = $state.raw<IdeDepItem[]>([]);
   let selectedName = $state<string | null>(null);
+  let listEl = $state<HTMLDivElement | undefined>(undefined);
+  const lw = new ListWindow('.ide-da-row', { min: 80, overscan: 15, rowH: 30, selfScroll: true });
+  const depHayCache = new WeakMap<IdeDepItem, string>();
+  function depHay(d: IdeDepItem): string {
+    let hay = depHayCache.get(d);
+    if (hay === undefined) {
+      hay = `${d.name}\0${d.current_version}`.toLowerCase();
+      depHayCache.set(d, hay);
+    }
+    return hay;
+  }
 
   const eco = $derived(detectManifestEcosystem(filePath));
 
@@ -61,8 +73,9 @@
 
   const filtered = $derived.by(() => {
     const q = filterText.trim().toLowerCase();
+    if (!q && filterMode === 'all') return items;
     return items.filter((d) => {
-      if (q && !d.name.toLowerCase().includes(q) && !d.current_version.toLowerCase().includes(q)) return false;
+      if (q && !depHay(d).includes(q)) return false;
       if (filterMode === 'upgradable') return Boolean(d.latest_version && d.latest_version !== d.current_version);
       if (filterMode === 'vulnerable') return Boolean(d.vulnerabilities?.length);
       if (filterMode === 'deprecated') return Boolean(d.deprecated);
@@ -70,7 +83,13 @@
     });
   });
 
-  const selectedDep = $derived(filtered.find((d) => d.name === selectedName) ?? filtered[0] ?? null);
+  const depByName = $derived(new Map(filtered.map((d) => [d.name, d])));
+  const selectedDep = $derived((selectedName ? depByName.get(selectedName) : undefined) ?? filtered[0] ?? null);
+  const win = $derived(lw.range(filtered.length));
+  $effect(() => {
+    void win;
+    lw.measure(listEl ?? null);
+  });
 
   async function runAction(action: string, dep?: IdeDepItem | null, version?: string | null): Promise<void> {
     busyAction = action;
@@ -126,8 +145,9 @@
     </div>
   {:else}
     <div class="ide-da-panes">
-      <div class="ide-da-list" role="listbox" aria-label="Dependencies">
-        {#each filtered as dep (`${dep.name}:${dep.line}`)}
+      <div class="ide-da-list" role="listbox" aria-label="Dependencies" bind:this={listEl} bind:clientHeight={lw.viewH} onscroll={lw.onscroll}>
+        {#if win.top}<div style:height="{win.top}px" style:flex-shrink="0" aria-hidden="true"></div>{/if}
+        {#each filtered.slice(win.start, win.end) as dep (`${dep.name}:${dep.line}`)}
           {@const hasUpdate = Boolean(dep.latest_version && dep.latest_version !== dep.current_version)}
           <button
             type="button"
@@ -147,6 +167,7 @@
             {#if dep.indirect}<Badge tone="neutral" variant="outline" label="indirect" />{/if}
           </button>
         {/each}
+        {#if win.bottom}<div style:height="{win.bottom}px" style:flex-shrink="0" aria-hidden="true"></div>{/if}
       </div>
 
       {#if selectedDep}

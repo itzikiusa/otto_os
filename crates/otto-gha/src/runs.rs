@@ -385,36 +385,58 @@ fn fold(jobs: &[&Job], run_done: bool) -> (String, Option<String>) {
             ("queued".into(), None)
         };
     }
-    for st in ["in_progress", "waiting", "pending", "requested", "queued"] {
-        if jobs.iter().any(|j| j.status == st) {
-            return (st.into(), None);
-        }
-    }
-    let has = |c: &str| jobs.iter().any(|j| j.conclusion.as_deref() == Some(c));
-    let conclusion = [
+    const ACTIVE: [&str; 5] = ["in_progress", "waiting", "pending", "requested", "queued"];
+    const FAIL_ORDER: [&str; 6] = [
         "failure",
         "timed_out",
         "startup_failure",
         "cancelled",
         "action_required",
         "stale",
-    ]
-    .into_iter()
-    .find(|c| has(c))
-    .map(str::to_owned)
-    .or_else(|| {
-        Some(
-            if jobs
-                .iter()
-                .all(|j| j.conclusion.as_deref() == Some("skipped"))
-            {
-                "skipped".into()
-            } else if has("neutral") && !has("success") {
-                "neutral".into()
-            } else {
-                "success".into()
-            },
-        )
+    ];
+    let mut best_active: Option<usize> = None;
+    let mut best_fail: Option<usize> = None;
+    let mut all_skipped = true;
+    let mut has_neutral = false;
+    let mut has_success = false;
+    for j in jobs {
+        if let Some(rank) = ACTIVE.iter().position(|&st| j.status == st) {
+            best_active = Some(best_active.map_or(rank, |cur| cur.min(rank)));
+            if best_active == Some(0) {
+                return (ACTIVE[0].into(), None);
+            }
+        }
+        match j.conclusion.as_deref() {
+            Some("skipped") => {}
+            Some("neutral") => {
+                all_skipped = false;
+                has_neutral = true;
+            }
+            Some("success") => {
+                all_skipped = false;
+                has_success = true;
+            }
+            other => {
+                all_skipped = false;
+                if let Some(c) = other {
+                    if let Some(rank) = FAIL_ORDER.iter().position(|&f| f == c) {
+                        best_fail = Some(best_fail.map_or(rank, |cur| cur.min(rank)));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rank) = best_active {
+        return (ACTIVE[rank].into(), None);
+    }
+    let conclusion = best_fail.map(|r| FAIL_ORDER[r].to_owned()).or_else(|| {
+        Some(if all_skipped {
+            "skipped".into()
+        } else if has_neutral && !has_success {
+            "neutral".into()
+        } else {
+            "success".into()
+        })
     });
     ("completed".into(), conclusion)
 }
@@ -479,10 +501,9 @@ pub fn graph(file: std::result::Result<&str, String>, jobs: &mut [Job], run_done
     let mut strays = Vec::new();
     for (ji, j) in jobs.iter().enumerate() {
         let fits = |d: &str, expr: bool| {
-            j.name == d
-                || j.name.starts_with(&format!("{d} ("))
-                || j.name.starts_with(&format!("{d} / "))
-                || (expr && j.name.starts_with(d))
+            j.name.strip_prefix(d).is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with(" (") || rest.starts_with(" / ") || expr
+            })
         };
         let best = keys
             .iter()
@@ -721,25 +742,63 @@ impl HistoryFilter {
             "failure" => failed(r.conclusion.as_deref()),
             c => r.conclusion.as_deref() == Some(c),
         };
-        let q = self.q.as_deref().unwrap_or("").to_lowercase();
-        status_ok
-            && eq(&self.branch, r.head_branch.as_deref())
-            && eq(&self.actor, r.actor.as_ref().map(|a| a.login.as_str()))
-            && eq(&self.event, Some(&r.event))
-            && (q.is_empty()
-                || [
-                    r.display_title.as_str(),
-                    r.head_branch.as_deref().unwrap_or(""),
-                    r.actor.as_ref().map_or("", |a| a.login.as_str()),
-                    r.head_sha.as_str(),
-                ]
-                .iter()
-                .any(|f| f.to_lowercase().contains(&q))
-                || q.strip_prefix('#').map_or_else(
-                    || r.run_number.to_string().contains(&q),
-                    |number| r.run_number.to_string() == number,
-                ))
+        let q_raw = self.q.as_deref().unwrap_or("");
+        if !status_ok
+            || !eq(&self.branch, r.head_branch.as_deref())
+            || !eq(&self.actor, r.actor.as_ref().map(|a| a.login.as_str()))
+            || !eq(&self.event, Some(&r.event))
+        {
+            return false;
+        }
+        if q_raw.is_empty() {
+            return true;
+        }
+        let q = q_raw.to_lowercase();
+        let ascii_q = q.is_ascii();
+        let field_has = |f: &str| {
+            if ascii_q {
+                contains_ascii_ci_lower(f, q.as_bytes())
+            } else {
+                f.to_lowercase().contains(&q)
+            }
+        };
+        [
+            r.display_title.as_str(),
+            r.head_branch.as_deref().unwrap_or(""),
+            r.actor.as_ref().map_or("", |a| a.login.as_str()),
+            r.head_sha.as_str(),
+        ]
+        .iter()
+        .any(|f| field_has(f))
+            || q.strip_prefix('#').map_or_else(
+                || r.run_number.to_string().contains(&q),
+                |number| {
+                    (number == "0" || !number.starts_with('0'))
+                        && number.parse::<i64>().ok() == Some(r.run_number)
+                },
+            )
     }
+}
+
+fn contains_ascii_ci_lower(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if needle_lower.len() > hb.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_hi = first.to_ascii_uppercase();
+    for i in 0..=(hb.len() - needle_lower.len()) {
+        let b = hb[i];
+        if (b == first || b == first_hi)
+            && hb[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

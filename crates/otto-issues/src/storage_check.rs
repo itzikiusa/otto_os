@@ -507,7 +507,14 @@ pub fn storage_plain_text(xhtml: &str) -> String {
     };
     let mut s = String::new();
     collect_text(&root, &mut s);
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 #[cfg(test)]

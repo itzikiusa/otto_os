@@ -857,29 +857,24 @@ fn collect_cmake_targets_recursive(
                 .filter_map(|tok| cmake_source_rel(&dir_prefix, tok)),
         );
     }
-    if let Ok(re_sub) = regex::Regex::new(r"(?is)add_subdirectory\s*\(\s*([^\s)#]+)") {
-        for cap in re_sub.captures_iter(&cmake_text) {
-            let sub = cap[1].trim_matches(|c| c == '"' || c == '\'');
-            if sub.is_empty() || sub.contains("${") || sub.contains("..") {
-                continue;
-            }
-            let cand = dir.join(sub);
-            let Ok(meta) = std::fs::symlink_metadata(&cand) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                continue;
-            }
-            if let Ok(canon) = std::fs::canonicalize(&cand) {
-                if canon.starts_with(root_canon) {
-                    collect_cmake_targets_recursive(
-                        root_canon,
-                        &canon,
-                        depth + 1,
-                        targets,
-                        uses_glob,
-                    );
-                }
+    static RE_SUBDIR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re_sub = RE_SUBDIR
+        .get_or_init(|| regex::Regex::new(r"(?is)add_subdirectory\s*\(\s*([^\s)#]+)").unwrap());
+    for cap in re_sub.captures_iter(&cmake_text) {
+        let sub = cap[1].trim_matches(|c| c == '"' || c == '\'');
+        if sub.is_empty() || sub.contains("${") || sub.contains("..") {
+            continue;
+        }
+        let cand = dir.join(sub);
+        let Ok(meta) = std::fs::symlink_metadata(&cand) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if let Ok(canon) = std::fs::canonicalize(&cand) {
+            if canon.starts_with(root_canon) {
+                collect_cmake_targets_recursive(root_canon, &canon, depth + 1, targets, uses_glob);
             }
         }
     }

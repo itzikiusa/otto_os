@@ -451,3 +451,51 @@ fn scrub_response_json_matches_typed_scrub() {
     assert!(!json.to_string().contains("s3cr3t-value"));
     assert!(!json.to_string().contains("sid=abc"));
 }
+
+#[test]
+fn perf_guard_single_pass_secret_scrubber() {
+    let secrets: Vec<String> = (0..64)
+        .map(|i| format!("sec_token_{i:02}_abcdef123456"))
+        .chain(std::iter::once("my_secret_key_long".into()))
+        .chain(std::iter::once("my_secret".into()))
+        .chain(std::iter::once("abc".into())) // <4 chars ignored
+        .collect();
+
+    // Longer secret wins at same start offset; <4-char secret untouched.
+    assert_eq!(
+        super::scrub_str("abc my_secret_key_long and my_secret!", &secrets),
+        format!("abc {MASK} and {MASK}!")
+    );
+
+    // 256 KB body with 66 secrets: single-pass scrubber handles both clean and dirty fast.
+    let clean_body = "status=ok payload=0123456789abcdef\n".repeat(7_500);
+    let mut dirty_body = format!("{clean_body} leaked=sec_token_42_abcdef123456 end");
+    let start = std::time::Instant::now();
+    for _ in 0..5 {
+        let mut copy = clean_body.clone();
+        super::scrub_string_in_place(&mut copy, &secrets);
+        assert_eq!(copy.len(), clean_body.len());
+    }
+    super::scrub_string_in_place(&mut dirty_body, &secrets);
+    assert!(!dirty_body.contains("sec_token_42_abcdef123456"));
+    assert!(dirty_body.contains(MASK));
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(500),
+        "single-pass secret scrubbing took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn jwt_claims_saturates_extreme_negative_exp_without_overflow_panic() {
+    use base64::Engine as _;
+    let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(format!(r#"{{"exp":{}}}"#, i64::MIN));
+    let token = format!("{hdr}.{payload}.sig");
+    let claims = jwt_claims(&token).expect("claims decoded");
+    let exp_in = claims["text#1"]["expires_in_s"]
+        .as_i64()
+        .expect("expires_in_s present");
+    assert_eq!(exp_in, i64::MIN);
+}

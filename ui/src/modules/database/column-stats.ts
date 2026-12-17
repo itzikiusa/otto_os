@@ -1,3 +1,7 @@
+const COL_INT_FMT = new Intl.NumberFormat();
+const COL_DEC_FMT = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+const NUM_STR_RE = /^-?\d+(?:\.\d+)?$/;
+
 /** Aggregate the current view in batches. Publish only a finished summary.
  *  A filter, tab or column switch cancels pending batches. */
 export function columnStats(
@@ -18,7 +22,12 @@ export function columnStats(
       if (v === null || v === undefined) continue;
       nonNull++;
       if (distinct.size <= 10_000) distinct.add(typeof v === 'object' ? JSON.stringify(v) : String(v));
-      const n = typeof v === 'number' ? v : (typeof v === 'string' && v.trim() !== '' && /^-?\d+(?:\.\d+)?$/.test(v.trim()) ? Number(v) : Number.NaN);
+      let n = Number.NaN;
+      if (typeof v === 'number') n = v;
+      else if (typeof v === 'string') {
+        const trimmed = v.trim();
+        if (trimmed !== '' && NUM_STR_RE.test(trimmed)) n = Number(trimmed);
+      }
       if (Number.isFinite(n)) {
         sum += n;
         numCount++;
@@ -29,12 +38,12 @@ export function columnStats(
       return;
     }
     const fmtNum = (n: number): string =>
-      Number.isInteger(n) ? n.toLocaleString() : n.toLocaleString(undefined, { maximumFractionDigits: 2 });
-    const distinctText = distinct.size > 10_000 ? '10k+' : distinct.size.toLocaleString();
+      Number.isInteger(n) ? COL_INT_FMT.format(n) : COL_DEC_FMT.format(n);
+    const distinctText = distinct.size > 10_000 ? '10k+' : COL_INT_FMT.format(distinct.size);
     const summary =
       numCount > 0 && numCount === nonNull
         ? `sum ${fmtNum(sum)} · avg ${fmtNum(sum / numCount)} · ${distinctText} distinct`
-        : `${nonNull.toLocaleString()} non-null · ${distinctText} distinct`;
+        : `${COL_INT_FMT.format(nonNull)} non-null · ${distinctText} distinct`;
     publish(summary);
   }
   step();

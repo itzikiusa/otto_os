@@ -33,11 +33,12 @@ function localReportKey(period: InsightRunPeriod, offset: number): string {
   return `${period === 'day' ? 'daily' : period === 'week' ? 'weekly' : 'monthly'}:${ymd(start)}_${ymd(end)}`;
 }
 
+const INSIGHTS_SHORT_DATE_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+const INSIGHTS_COLLATOR = new Intl.Collator();
+
 function shortDate(iso: string): string {
   const d = new Date(`${iso}T00:00:00`);
-  return Number.isNaN(d.getTime())
-    ? iso
-    : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+  return Number.isNaN(d.getTime()) ? iso : INSIGHTS_SHORT_DATE_FMT.format(d);
 }
 
 function periodShort(r: InsightReport): string {
@@ -55,15 +56,15 @@ export function mergeReportsSorted(existing: InsightReport[], incoming: InsightR
   for (const r of incoming) byKey.set(periodKey(r), r);
   return [...byKey.values()].sort(
     (a, b) =>
-      b.period_end.localeCompare(a.period_end) ||
-      b.period_start.localeCompare(a.period_start) ||
-      b.kind.localeCompare(a.kind),
+      INSIGHTS_COLLATOR.compare(b.period_end, a.period_end) ||
+      INSIGHTS_COLLATOR.compare(b.period_start, a.period_start) ||
+      INSIGHTS_COLLATOR.compare(b.kind, a.kind),
   );
 }
 
 class CapabilitiesStore {
   private request = 0;
-  caps: ModuleCapability[] = $state([]);
+  caps: ModuleCapability[] = $state.raw([]);
   loading = $state(true);
   loadedOnce = $state(false);
   loadErr = $state('');
@@ -107,7 +108,7 @@ class CapabilitiesStore {
 }
 
 class InsightsStore {
-  reports: InsightReport[] = $state([]);
+  reports: InsightReport[] = $state.raw([]);
   loading = $state(true);
   loadedOnce = $state(false);
   loadError: string | null = $state(null);

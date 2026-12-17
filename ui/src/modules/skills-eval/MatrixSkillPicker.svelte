@@ -13,7 +13,7 @@
   }
   let { wsId, selected = $bindable([]) }: Props = $props();
 
-  let sources = $state<SkillSourceInfo[]>([]);
+  let sources = $state.raw<SkillSourceInfo[]>([]);
   let loading = $state(false);
   let error = $state<string | null>(null);
   let filter = $state('');
@@ -50,6 +50,7 @@
   $effect(() => {
     const id = wsId;
     if (!id) {
+      seq++;
       sources = [];
       error = null;
       loading = false;

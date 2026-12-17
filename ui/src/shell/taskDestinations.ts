@@ -37,7 +37,7 @@ function sessionLink(workspace: string, session: Session | null): TaskLink | nul
 async function request(workspace: string, id: string): Promise<ApiRequest | null> {
   // The API client lists all accessible workspaces. Verify the origin using
   // the bounded, masked response before handing the ID back to the editor.
-  const saved = await api.get<ApiRequest>(`/workspaces/${workspace}/api-client/requests/${id}?shape=agent`);
+  const saved = await api.get<ApiRequest>(`/workspaces/${encodeURIComponent(workspace)}/api-client/requests/${encodeURIComponent(id)}?shape=agent`);
   return saved.id === id && saved.workspace_id === workspace ? saved : null;
 }
 
@@ -101,16 +101,16 @@ async function available(scope: TaskScope, link: Exclude<TaskLink, { kind: 'data
   const w = scope.workspace;
   switch (link.kind) {
     case 'threads': case 'agents': {
-      const s = await api.get<Session>('/sessions/' + link.id);
+      const s = await api.get<Session>(`/sessions/${encodeURIComponent(link.id)}`);
       return s.id === link.id && sessionLink(w, s)?.kind === link.kind;
     }
     case 'product': {
-      const stories = await api.get<ProductStory[]>(`/workspaces/${w}/product/stories`);
+      const stories = await api.get<ProductStory[]>(`/workspaces/${encodeURIComponent(w)}/product/stories`);
       return stories.some(s => s.id === link.id && s.workspace_id === w);
     }
     case 'api': return !!await request(w, link.id);
     case 'git': {
-      const repos = await api.get<Repo[]>(`/workspaces/${w}/repos`);
+      const repos = await api.get<Repo[]>(`/workspaces/${encodeURIComponent(w)}/repos`);
       return repos.some(r => r.id === link.repo && r.workspace_id === w && r.path === link.path);
     }
     case 'ci': {

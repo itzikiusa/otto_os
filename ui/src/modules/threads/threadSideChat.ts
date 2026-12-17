@@ -22,11 +22,17 @@ import { threads } from './threadsStore.svelte';
 import { threadTextPrefix } from './threadTitle';
 import { offerUndo } from './threadUndo';
 
+const SIDE_CHAT_COLLATOR = new Intl.Collator();
+
 /** The live side chat of `mainId`, newest first. */
 export function sideChatFor(mainId: string | null): Session | null {
   if (!mainId) return null;
-  const list = ws.sessions.filter((s) => !s.archived && sideChatOf(s) === mainId);
-  return list.sort((a, b) => b.created_at.localeCompare(a.created_at))[0] ?? null;
+  let best: Session | null = null;
+  for (const s of ws.sessions) {
+    if (s.archived || sideChatOf(s) !== mainId) continue;
+    if (!best || SIDE_CHAT_COLLATOR.compare(s.created_at, best.created_at) > 0) best = s;
+  }
+  return best;
 }
 
 /** A runtime thread's messages as transcript turns (the prompt reads prose only). */

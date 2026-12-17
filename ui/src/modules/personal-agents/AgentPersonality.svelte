@@ -29,23 +29,49 @@
   /** The calm save cue (the rules section's pattern). */
   let saveState = $state<'' | 'saving' | 'saved'>('');
   let savedTimer: ReturnType<typeof setTimeout> | undefined;
+  let saveSeq = 0;
+  let lastAgentId = '';
+
+  $effect(() => {
+    const id = agentId;
+    if (id === lastAgentId) return;
+    lastAgentId = id;
+    saveSeq++;
+    noteDraft = null;
+    saveState = '';
+    clearTimeout(savedTimer);
+    savedTimer = undefined;
+  });
+
+  $effect(() => () => {
+    saveSeq++;
+    clearTimeout(savedTimer);
+    savedTimer = undefined;
+  });
 
   /** `select`: the tone control, put back on a failed save. */
   async function save(body: { preset?: string; note?: string }, select?: HTMLSelectElement): Promise<void> {
     const id = agentId;
+    const seq = ++saveSeq;
     saveState = 'saving';
     clearTimeout(savedTimer);
+    savedTimer = undefined;
     try {
       const { personality } = await personalAgentsApi.setPersonality(id, body);
       // The reply carries the saved personality: merge it into the store's cache.
       const cur = personalAgents.autonomyById[id];
       if (cur) personalAgents.autonomyById = { ...personalAgents.autonomyById, [id]: { ...cur, personality } };
       else void personalAgents.loadAutonomy(id);
+      if (seq !== saveSeq || agentId !== id) return;
       // Only the submitted note leaves the editor; a newer draft stays.
       if (body.note !== undefined && noteDraft === body.note) noteDraft = null;
       saveState = 'saved';
-      savedTimer = setTimeout(() => (saveState = ''), 2000);
+      savedTimer = setTimeout(() => {
+        savedTimer = undefined;
+        saveState = '';
+      }, 2000);
     } catch (e) {
+      if (seq !== saveSeq || agentId !== id) return;
       saveState = '';
       if (select) select.value = persona?.id ?? '';
       toasts.error('Couldn’t change the personality', loadErrorText(e));

@@ -285,7 +285,9 @@
       <span class="ref-facts">
         {#if recent && b.tip_time}
           {@const when = new Date(b.tip_time * 1000)}
-          <span class="ref-age dim" title="Last commit {when.toLocaleString()}{b.tip_author ? ` by ${b.tip_author}` : ''}">{rel(when.toISOString(), { compact: true })}</span>
+          {#if !Number.isNaN(when.getTime())}
+            <span class="ref-age dim" title="Last commit {when.toLocaleString()}{b.tip_author ? ` by ${b.tip_author}` : ''}">{rel(when.toISOString(), { compact: true })}</span>
+          {/if}
         {/if}
         {#if into.length > 0}{@render mergedMark(b, into)}{/if}
         {#if wtElsewhere}

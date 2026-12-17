@@ -24,18 +24,20 @@ export interface ScheduledTaskInput {
   keep_background_jobs?: boolean;
 }
 
+const enc = encodeURIComponent;
+
 export const scheduledTasksApi = {
-  list: (ws: string) => api.get<ScheduledTask[]>(`/workspaces/${ws}/scheduled-tasks`),
+  list: (ws: string) => api.get<ScheduledTask[]>(`/workspaces/${enc(ws)}/scheduled-tasks`),
   create: (ws: string, body: ScheduledTaskInput) =>
-    api.post<ScheduledTask>(`/workspaces/${ws}/scheduled-tasks`, body),
-  get: (id: string) => api.get<ScheduledTask>(`/scheduled-tasks/${id}`),
+    api.post<ScheduledTask>(`/workspaces/${enc(ws)}/scheduled-tasks`, body),
+  get: (id: string) => api.get<ScheduledTask>(`/scheduled-tasks/${enc(id)}`),
   update: (id: string, body: Partial<ScheduledTaskInput>) =>
-    api.patch<ScheduledTask>(`/scheduled-tasks/${id}`, body),
-  remove: (id: string) => api.del<{ ok: boolean }>(`/scheduled-tasks/${id}`),
-  run: (id: string) => api.post<ScheduledTaskRun>(`/scheduled-tasks/${id}/run`, {}),
-  runs: (id: string) => api.get<ScheduledTaskRun[]>(`/scheduled-tasks/${id}/runs`),
+    api.patch<ScheduledTask>(`/scheduled-tasks/${enc(id)}`, body),
+  remove: (id: string) => api.del<{ ok: boolean }>(`/scheduled-tasks/${enc(id)}`),
+  run: (id: string) => api.post<ScheduledTaskRun>(`/scheduled-tasks/${enc(id)}/run`, {}),
+  runs: (id: string) => api.get<ScheduledTaskRun[]>(`/scheduled-tasks/${enc(id)}/runs`),
   /** Stop a running run (its session / shell / workflow run is stopped; it settles `canceled`). */
-  cancelRun: (runId: string) => api.post<{ ok: boolean }>(`/scheduled-tasks/runs/${runId}/cancel`, {}),
+  cancelRun: (runId: string) => api.post<{ ok: boolean }>(`/scheduled-tasks/runs/${enc(runId)}/cancel`, {}),
   presets: () => api.get<ScheduledTaskPreset[]>(`/scheduled-tasks/presets`),
   /** Next fire times (RFC 3339 UTC) of an UNSAVED schedule — #137a. */
   preview: (schedule: Record<string, unknown>, timezone?: string) =>
@@ -43,9 +45,9 @@ export const scheduledTasksApi = {
   /** Materialize a scheduled task as a multi-step workflow (+ schedule trigger). */
   convertToWorkflow: (id: string, disable_task?: boolean) =>
     api.post<{ workflow_id: string; trigger_id: string }>(
-      `/scheduled-tasks/${id}/convert-to-workflow`,
+      `/scheduled-tasks/${enc(id)}/convert-to-workflow`,
       disable_task ? { disable_task } : {},
     ),
   /** The stored report path for a run (fetched as text/markdown). */
-  reportPath: (runId: string) => `/scheduled-tasks/runs/${runId}/report`,
+  reportPath: (runId: string) => `/scheduled-tasks/runs/${enc(runId)}/report`,
 };

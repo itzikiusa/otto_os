@@ -142,7 +142,7 @@ class UiControlStore {
   /** Who is driving THIS document (null = nobody in the last minute). */
   driving: UiDriving | null = $state(null);
   /** This document's recent agent actions, newest first. */
-  recent: UiRecentAction[] = $state([]);
+  recent: UiRecentAction[] = $state.raw([]);
   /** The agent-driven debug session in this document, if any. */
   agentDebug: UiAgentDebug | null = $state(null);
 

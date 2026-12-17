@@ -128,10 +128,15 @@ pub(crate) async fn copy_loose(cwd: &Path, mirror: &Path, rels: &[&str]) -> Resu
             let rel = rel.to_string_lossy();
             let kind = entry.file_type().await.map_err(internal)?;
             let target = mirror.join(&*rel);
-            if kind.is_dir() && rels.iter().any(|r| r.starts_with(&format!("{rel}/"))) {
+            if kind.is_dir()
+                && rels.iter().any(|r| {
+                    r.strip_prefix(&*rel)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                })
+            {
                 dirs.push(rel.into_owned());
             } else if kind.is_file()
-                && !target.exists()
+                && !tokio::fs::try_exists(&target).await.unwrap_or(false)
                 && !entry.file_name().to_string_lossy().starts_with('.')
                 && entry.metadata().await.map_err(internal)?.len() <= 1 << 20
             {

@@ -6,6 +6,11 @@ const RETRIES = [150, 350, 750, 1_250];
 const WARM_MS = 6_000;
 const HOLD_MS = 15_000;
 const BOOT_READ = /^\/(?:auth\/capabilities|workspaces(?:\/[^/?]+(?:\/sessions)?)?)(?:\?|$)/;
+// Cold `/meta` probes drive the explicit offline backoff loop in App.svelte;
+// keeping `/meta` out of the post-boot `warming()` retry window ensures an
+// unreachable daemon surfaces `'offline'` promptly while every shell/tray/page
+// startup read gets bounded transient retries.
+const COLD_PROBE_READ = /^\/meta(?:\?|$)/;
 export const transientStatus = (status: number): boolean => [500, 502, 503, 504].includes(status);
 
 class DaemonReads {
@@ -56,6 +61,7 @@ class DaemonReads {
   async read(path: string, signal: AbortSignal | null | undefined, current: () => boolean, send: () => Promise<Response>): Promise<Response> {
     const started = Date.now();
     const boot = started < this.bootUntil && BOOT_READ.test(path);
+    const coldProbe = COLD_PROBE_READ.test(path);
     for (let attempt = 0; ; attempt++) {
       if (this.suspended) {
         await this.wait(Math.max(0, HOLD_MS - (Date.now() - started)), signal);
@@ -64,7 +70,7 @@ class DaemonReads {
       if (!current() || signal?.aborted) throw signal?.reason ?? new DOMException('Canceled', 'AbortError');
       const epoch = this.epoch;
       const retryable = () => attempt < RETRIES.length && !signal?.aborted &&
-        (boot || this.suspended || epoch !== this.epoch || Date.now() < this.warmUntil);
+        (boot || this.suspended || epoch !== this.epoch || (!coldProbe && Date.now() < this.warmUntil));
       try {
         const response = await send();
         const stale = epoch !== this.epoch;

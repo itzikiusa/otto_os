@@ -535,20 +535,25 @@
     }
   }
 
+  let deletingCfg = false, destroyed = false;
+  $effect(() => () => { destroyed = true; });
+
   async function confirmDeleteConfig(): Promise<void> {
-    if (!cfgDraft.id || isNewDraft || cfgDraft.autoDetected) return;
-    const targetName = cfgDraft.name || cfgDraft.id;
+    if (!cfgDraft.id || isNewDraft || cfgDraft.autoDetected || savingCfg || (typeof deletingCfg === 'boolean' && deletingCfg) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetId = cfgDraft.id, targetName = cfgDraft.name || cfgDraft.id;
     const confirmed = await confirmer.ask(`Delete "${targetName}" from saved run / debug configurations?`, {
-      title: 'Delete run configuration?',
-      confirmLabel: 'Delete configuration',
-      danger: true,
+      title: 'Delete run configuration?', confirmLabel: 'Delete configuration', danger: true,
     });
-    if (!confirmed) return;
-    await ide.deleteRunConfig(cfgDraft.id);
-    baselineCfgSnap = '';
-    const next = ide.runConfigs[0];
-    if (next) void selectConfig(next);
-    else void startNewConfig();
+    if (!confirmed || savingCfg || (typeof deletingCfg === 'boolean' && deletingCfg) || (typeof destroyed === 'boolean' && destroyed) || cfgDraft.id !== targetId) return;
+    if (typeof deletingCfg === 'boolean') deletingCfg = true;
+    try {
+      await ide.deleteRunConfig(targetId);
+      if ((typeof destroyed === 'boolean' && destroyed) || cfgDraft.id !== targetId) return;
+      baselineCfgSnap = '';
+      const next = ide.runConfigs[0];
+      if (next) void selectConfig(next);
+      else void startNewConfig();
+    } finally { if (typeof deletingCfg === 'boolean') deletingCfg = false; }
   }
 </script>
 

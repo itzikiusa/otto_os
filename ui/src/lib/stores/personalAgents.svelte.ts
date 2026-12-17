@@ -25,14 +25,10 @@ import { latestByKey } from '../latest';
 import { mapLimit } from '../poll';
 import { agentRunsWorking } from './agentRunsWorking.svelte';
 
+const PA_COLLATOR = new Intl.Collator();
 /** `set_session_status` in otto-agent-protocol's runtime.rs (as Threads maps it). */
 const THREAD_STATUS: Record<ProviderSessionStatus, RuntimeSessionStatus> = {
-  starting: 'starting',
-  ready: 'idle',
-  running: 'working',
-  waiting: 'awaiting_permission',
-  stopped: 'dormant',
-  error: 'dormant',
+  starting: 'starting', ready: 'idle', running: 'working', waiting: 'awaiting_permission', stopped: 'dormant', error: 'dormant',
 };
 
 /** What an agent is doing right now, for its rail tile. */
@@ -139,16 +135,19 @@ class PersonalAgentsStore {
   threadsOf(agentId: string, closed = true): RuntimeSession[] {
     return this.threads
       .filter((t) => personalAgentOf(t.meta) === agentId && (closed || t.status !== 'closed'))
-      .sort((a, b) => b.last_active_at.localeCompare(a.last_active_at));
+      .sort((a, b) => PA_COLLATOR.compare(b.last_active_at, a.last_active_at));
   }
 
-  /** Needs you (a thread waits on an approval) > working (a turn or run is
-   *  going) > idle. */
+  /** Needs you (a thread waits on an approval) > working (a turn or run is going) > idle. */
   presence(agentId: string): AgentPresence {
-    const live = this.threadsOf(agentId, false);
-    if (live.some((t) => t.status === 'awaiting_permission')) return 'needs_you';
-    if (this.runningByAgent[agentId] || this.runsByAgent[agentId]?.some((r) => r.status === 'running') || live.some((t) => t.status === 'working' || t.status === 'starting')) return 'working';
-    return 'idle';
+    let working = Boolean(this.runningByAgent[agentId] || this.runsByAgent[agentId]?.some((r) => r.status === 'running'));
+    for (let i = 0; i < this.threads.length; i++) {
+      const t = this.threads[i];
+      if (t.status === 'closed' || personalAgentOf(t.meta) !== agentId) continue;
+      if (t.status === 'awaiting_permission') return 'needs_you';
+      if (t.status === 'working' || t.status === 'starting') working = true;
+    }
+    return working ? 'working' : 'idle';
   }
 
   private threadsRequest = 0;

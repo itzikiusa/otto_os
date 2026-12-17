@@ -177,7 +177,14 @@ export function extForContentType(ct: string | null): string {
 }
 
 export function base64ToBlob(b64: string, ct: string): Blob {
-  const bin = atob(b64);
+  const clean = b64.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  const padded = clean.length % 4 === 0 ? clean : clean + '='.repeat(4 - (clean.length % 4));
+  let bin = '';
+  try {
+    bin = atob(padded);
+  } catch {
+    return new Blob([], { type: ct || 'application/octet-stream' });
+  }
   const arr = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
   return new Blob([arr], { type: ct || 'application/octet-stream' });

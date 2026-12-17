@@ -4,7 +4,7 @@
   // list/revoke existing active shares for the session.
   // Task 7.5: adds recipient email + duration (≤12h) for OTP-gated shares and
   // shows a hint when the owner has no verified email sender.
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { toastError } from '../../lib/toastError';
   import QRCode from 'qrcode';
   import Modal from '../../lib/components/Modal.svelte';
@@ -52,7 +52,7 @@
   let qrCanvas: HTMLCanvasElement | null = $state(null);
 
   // ── existing-shares state ────────────────────────────────────────────────────
-  let shares = $state<ShareInfo[]>([]);
+  let shares = $state.raw<ShareInfo[]>([]);
   let sharesLoading = $state(false);
   const revokedIds = new Set<string>();
   /** Cause of the last failed list load; null = ok. A failed load must never read as "no shares". */
@@ -62,6 +62,9 @@
   let generating = $state(false);
   let revoking = $state<Record<string, boolean>>({});
   let revokingAll = $state(false);
+  let destroyed = false;
+  let sharesAbort: AbortController | null = null;
+  let emailAbort: AbortController | null = null;
 
   // ── fetch existing shares + email sender status on mount ───────────────────
   onMount(() => {
@@ -69,15 +72,30 @@
     void loadEmailSender();
   });
 
+  onDestroy(() => {
+    destroyed = true;
+    sharesAbort?.abort();
+    sharesAbort = null;
+    emailAbort?.abort();
+    emailAbort = null;
+  });
+
   async function loadEmailSender(): Promise<void> {
+    emailAbort?.abort();
+    const ctl = new AbortController();
+    emailAbort = ctl;
     emailSenderLoading = true;
     try {
-      emailSender = await api.get<EmailSenderResp>('/email-sender');
+      const resp = await api.get<EmailSenderResp>('/email-sender', ctl.signal);
+      if (ctl.signal.aborted || destroyed) return;
+      emailSender = resp;
     } catch {
+      if (ctl.signal.aborted || destroyed) return;
       // Non-fatal: just hide the OTP hint.
       emailSender = null;
     } finally {
-      emailSenderLoading = false;
+      if (!ctl.signal.aborted && !destroyed) emailSenderLoading = false;
+      if (emailAbort === ctl) emailAbort = null;
     }
   }
 
@@ -89,21 +107,32 @@
 
   async function loadShares(): Promise<void> {
     if (sharesLoading) return;
+    const sid = sessionId;
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (ctl && typeof sharesAbort !== 'undefined') {
+      sharesAbort?.abort();
+      sharesAbort = ctl;
+    }
     sharesLoading = true;
     const before = new Set(shares.map(s => s.id));
     sharesError = null;
     try {
-      const resp = await api.get<{ shares: ShareInfo[] }>(`/sessions/${encodeURIComponent(sessionId)}/shares`);
+      const resp = await api.get<{ shares: ShareInfo[] }>(`/sessions/${encodeURIComponent(sid)}/shares`, ctl?.signal);
+      if (ctl?.signal.aborted || (typeof destroyed === 'boolean' && destroyed) || sessionId !== sid) return;
       // Creation and revocation can finish while the initial read is in flight.
       const created = shares.filter(s => !before.has(s.id));
       const local = new Set(created.map(s => s.id));
       shares = [...created, ...resp.shares.filter(s => !local.has(s.id) && !revokedIds.has(s.id))];
       if (mintedShareId && !shares.some(s => s.id === mintedShareId)) removeShare(mintedShareId);
     } catch (e) {
+      if (ctl?.signal.aborted || (typeof destroyed === 'boolean' && destroyed) || sessionId !== sid) return;
       // Not fatal for minting a new link, but the list says it couldn't load.
       sharesError = loadErrorText(e);
     } finally {
-      sharesLoading = false;
+      if (!ctl?.signal.aborted && !(typeof destroyed === 'boolean' && destroyed) && sessionId === sid) {
+        sharesLoading = false;
+      }
+      if (ctl && typeof sharesAbort !== 'undefined' && sharesAbort === ctl) sharesAbort = null;
     }
   }
 
@@ -120,42 +149,45 @@
   // ── generate a new share link ────────────────────────────────────────────────
   async function generate(): Promise<void> {
     if (generating) return;
-    const emailTo = recipientEmail.trim();
+    const sid = sessionId;
+    const mintedForRole = role;
+    const email = recipientEmail.trim();
+    const chosenTtl = ttlSecs;
+    const chosenDuration = typeof durationSecs === 'number' ? durationSecs : 3600;
+    const chosenLabel = label.trim() || undefined;
     // Every link is outward-facing (anyone with the URL can watch), so viewer
     // links confirm too — not only editor and emailed-code links.
-    const windowLabel = (emailTo ? DURATION_OPTIONS : TTL_OPTIONS).find(
-      (o) => o.secs === (emailTo ? durationSecs : ttlSecs),
+    const windowLabel = (email ? DURATION_OPTIONS : TTL_OPTIONS).find(
+      (o) => o.secs === (email ? chosenDuration : chosenTtl),
     )?.label;
     const expiry = windowLabel ? windowLabel.replace(' (max)', '') : 'the chosen time';
-    const can = role === 'editor' ? 'type commands into this terminal' : 'watch this terminal (read-only)';
+    const can = mintedForRole === 'editor' ? 'type commands into this terminal' : 'watch this terminal (read-only)';
     const ok = await confirmOutward({
-      verb: emailTo ? 'Send code' : role === 'editor' ? 'Create editor link' : 'Create viewer link',
-      title: emailTo ? 'Send the access code?' : role === 'editor' ? 'Create an editor link?' : 'Create a viewer link?',
-      where: emailTo
-        ? `A share link for this session; a 6-digit code is emailed to ${emailTo}`
+      verb: email ? 'Send code' : mintedForRole === 'editor' ? 'Create editor link' : 'Create viewer link',
+      title: email ? 'Send the access code?' : mintedForRole === 'editor' ? 'Create an editor link?' : 'Create a viewer link?',
+      where: email
+        ? `A share link for this session; a 6-digit code is emailed to ${email}`
         : 'A new share link for this session (anyone with the URL can open it)',
-      what: `${role === 'editor' ? 'Editor' : 'Viewer'} access — they can ${can}. Expires after ${expiry}; you can revoke it at any time.`,
-      who: emailTo ? `${emailTo}, who must enter the code to attach.` : 'Anyone who gets the link.',
-      danger: role === 'editor',
+      what: `${mintedForRole === 'editor' ? 'Editor' : 'Viewer'} access — they can ${can}. Expires after ${expiry}; you can revoke it at any time.`,
+      who: email ? `${email}, who must enter the code to attach.` : 'Anyone who gets the link.',
+      danger: mintedForRole === 'editor',
     });
-    if (!ok) return;
+    if (!ok || generating || (typeof destroyed === 'boolean' && destroyed) || sessionId !== sid) return;
     generating = true;
-    const mintedForRole = role;
     try {
-      const email = recipientEmail.trim();
       const body: CreateShareReq = {
         role: mintedForRole,
         // Plain share: use ttlSecs; OTP share: duration_secs governs the window.
         ...(email
-          ? { recipient_email: email, duration_secs: Math.min(durationSecs, 43200) }
-          : { ttl_secs: ttlSecs }),
-        label: label.trim() || undefined,
+          ? { recipient_email: email, duration_secs: Math.min(chosenDuration, 43200) }
+          : { ttl_secs: chosenTtl }),
+        label: chosenLabel,
       };
       const resp = await api.post<CreateShareResp>(
-        `/sessions/${encodeURIComponent(sessionId)}/share`,
+        `/sessions/${encodeURIComponent(sid)}/share`,
         body,
       );
-      if (revokedIds.has(resp.info.id)) return;
+      if ((typeof destroyed === 'boolean' && destroyed) || sessionId !== sid || revokedIds.has(resp.info.id)) return;
       mintedRole = mintedForRole;
       mintedUrl = resp.url;
       // Older daemons omit the flag — treat absence as reachable (old behaviour).
@@ -173,7 +205,7 @@
             : 'This link only works on this Mac — see the note below.',
       );
     } catch (e) {
-      toastError('Couldn’t create share link', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t create share link', e);
     } finally {
       generating = false;
     }

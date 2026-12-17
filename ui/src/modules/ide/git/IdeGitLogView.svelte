@@ -11,6 +11,7 @@
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../../lib/loadError';
+  import { ListWindow } from '../../../lib/listWindow.svelte';
   import ListPane from '../../../lib/components/side/ListPane.svelte';
   import ListDetail from '../../../lib/components/side/ListDetail.svelte';
   import { git } from '../../../lib/stores/git.svelte';
@@ -169,6 +170,26 @@
     return () => ctl.abort();
   });
 
+  const commitBySha = $derived.by(() => {
+    const map = new Map<string, CommitInfo>();
+    for (let i = 0; i < commits.length; i++) map.set(commits[i].sha, commits[i]);
+    return map;
+  });
+
+  // Cached lowercase search haystacks keyed by CommitInfo object identity (WeakMap).
+  const commitHayCache = new WeakMap<CommitInfo, { hay: string; shaLower: string }>();
+  function commitHay(c: CommitInfo): { hay: string; shaLower: string } {
+    let cached = commitHayCache.get(c);
+    if (!cached) {
+      cached = {
+        hay: `${c.subject}\0${c.author}\0${c.short_sha}`.toLowerCase(),
+        shaLower: c.sha.toLowerCase(),
+      };
+      commitHayCache.set(c, cached);
+    }
+    return cached;
+  }
+
   // Filter commits by selected branch ancestry + text query.
   const branchScoped = $derived.by((): { items: CommitInfo[]; truncatedBranch: boolean } => {
     let list = commits;
@@ -176,8 +197,7 @@
     if (mode === 'log' && branchFilter !== '__all__' && branchFilter !== '__head__') {
       const targetBranch = branches.find((b) => b.name === branchFilter);
       if (!targetBranch?.sha) return { items: [], truncatedBranch: false };
-      const bySha = new Map<string, CommitInfo>();
-      for (let i = 0; i < list.length; i++) bySha.set(list[i].sha, list[i]);
+      const bySha = commitBySha;
       if (!bySha.has(targetBranch.sha)) return { items: [], truncatedBranch: false };
       const reachable = new Set<string>();
       const stack = [targetBranch.sha];
@@ -202,24 +222,20 @@
     const list = branchScoped.items;
     const q = searchQuery.trim().toLowerCase();
     if (!q) return list;
-    return list.filter(
-      (c) =>
-        c.subject.toLowerCase().includes(q) ||
-        c.author.toLowerCase().includes(q) ||
-        c.sha.toLowerCase().startsWith(q) ||
-        c.short_sha.toLowerCase().includes(q),
-    );
+    return list.filter((c) => {
+      const h = commitHay(c);
+      return h.hay.includes(q) || h.shaLower.startsWith(q);
+    });
   });
+
+  const commitWin = new ListWindow('.gl-commit-item', { min: 80, overscan: 15, rowH: 52 });
+  const win = $derived(commitWin.range(filteredCommits.length));
 
   const canLoadMoreCommits = $derived(
     !logLoading && !logError && (commits.length >= logLimit || branchScoped.truncatedBranch),
   );
 
-  const selectedCommit = $derived(
-    filteredCommits.find((c) => c.sha === selectedSha) ??
-      commits.find((c) => c.sha === selectedSha) ??
-      null,
-  );
+  const selectedCommit = $derived(selectedSha ? (commitBySha.get(selectedSha) ?? null) : null);
 
   // Load diff of the selected commit (scoped to `relFilePath` in file history mode).
   $effect(() => {
@@ -372,25 +388,29 @@
               />
             {/snippet}
 
-            {#each filteredCommits as c (c.sha)}
-              <div class="side-row two-line" class:selected={selectedCommit?.sha === c.sha}>
-                <button
-                  type="button"
-                  class="side-row-main gl-commit-row"
-                  class:active={selectedCommit?.sha === c.sha}
-                  data-side-row
-                  aria-current={selectedCommit?.sha === c.sha ? 'true' : undefined}
-                  onclick={() => { selectedSha = c.sha; phoneOpen = true; }}
-                  data-testid="ide-git-commit-row"
-                >
-                  <span class="side-row-text">
-                    <span class="side-row-title" dir="auto" title={c.subject}>{c.subject || '(no commit message)'}</span>
-                    <span class="side-row-meta">{c.author} · <span class="mono">{c.short_sha}</span> · {rel(c.date, { compact: true })}</span>
-                  </span>
-                  {#if c.refs.length > 0}<span class="side-row-trailing"><Badge tone="accent" variant="outline" label={c.refs[0]} /></span>{/if}
-                </button>
-              </div>
-            {/each}
+            <div {@attach commitWin.attach}>
+              {#if win.top}<div style:height="{win.top}px" aria-hidden="true"></div>{/if}
+              {#each filteredCommits.slice(win.start, win.end) as c (c.sha)}
+                <div class="side-row two-line gl-commit-item" class:selected={selectedCommit?.sha === c.sha}>
+                  <button
+                    type="button"
+                    class="side-row-main gl-commit-row"
+                    class:active={selectedCommit?.sha === c.sha}
+                    data-side-row
+                    aria-current={selectedCommit?.sha === c.sha ? 'true' : undefined}
+                    onclick={() => { selectedSha = c.sha; phoneOpen = true; }}
+                    data-testid="ide-git-commit-row"
+                  >
+                    <span class="side-row-text">
+                      <span class="side-row-title" dir="auto" title={c.subject}>{c.subject || '(no commit message)'}</span>
+                      <span class="side-row-meta">{c.author} · <span class="mono">{c.short_sha}</span> · {rel(c.date, { compact: true })}</span>
+                    </span>
+                    {#if c.refs.length > 0}<span class="side-row-trailing"><Badge tone="accent" variant="outline" label={c.refs[0]} /></span>{/if}
+                  </button>
+                </div>
+              {/each}
+              {#if win.bottom}<div style:height="{win.bottom}px" aria-hidden="true"></div>{/if}
+            </div>
             {#if canLoadMoreCommits}
               <div class="gl-load-more">
                 <button type="button" class="btn small ghost" onclick={() => (logLimit += LOG_LIMIT)} data-testid="ide-git-load-more">Load older commits</button>

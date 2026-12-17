@@ -1,4 +1,5 @@
 <script lang="ts">
+  const WS_SCOPE_COLLATOR = new Intl.Collator();
   // The "which workspace am I editing?" line at the top of every
   // per-workspace Settings page (Channels, MCP servers, Workspace context,
   // Self-improvement). With a dozen workspaces, "for this workspace" alone
@@ -19,7 +20,7 @@
   function pick(e: MouseEvent): void {
     const el = e.currentTarget as HTMLElement;
     const items = [...ws.workspaces]
-      .sort((a, b) => a.name.localeCompare(b.name))
+      .sort((a, b) => WS_SCOPE_COLLATOR.compare(a.name, b.name))
       .map((w) => ({
         label: w.name,
         checked: w.id === ws.currentId,

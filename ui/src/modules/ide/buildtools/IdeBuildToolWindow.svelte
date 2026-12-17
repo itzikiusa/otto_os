@@ -29,16 +29,19 @@
   let error = $state<string | null>(null);
   let filter = $state('');
   let tool = $state<'maven' | 'gradle'>('maven');
-  let profiles = $state<IdeBuildToolProfile[]>([]);
-  let springProfiles = $state<string[]>([]);
-  let modules = $state<IdeBuildToolModule[]>([]);
-  let mobileProjects = $state<IdeMobileProject[]>([]);
-  let springBoot = $state<IdeSpringBootInfo | null>(null);
+  let profiles = $state.raw<IdeBuildToolProfile[]>([]);
+  let springProfiles = $state.raw<string[]>([]);
+  let modules = $state.raw<IdeBuildToolModule[]>([]);
+  let mobileProjects = $state.raw<IdeMobileProject[]>([]);
+  let springBoot = $state.raw<IdeSpringBootInfo | null>(null);
   let springTargetSig = $state('');
   let springTarget = $state<IdeTargetSpec | null>(null);
   let expanded = $state<Record<string, boolean>>({ profiles: false, springBoot: true });
 
   const labelTitle = $derived((ide.buildToolKind ?? tool) === 'gradle' ? 'Gradle' : 'Maven');
+  const activeMavenSet = $derived(new Set(ide.activeMavenProfiles));
+  const activeSpringSet = $derived(new Set(ide.activeSpringProfiles));
+  const defaultProfileIds = $derived(new Set(profiles.filter((p) => p.active_by_default).map((p) => p.id)));
 
   let refreshSeq = 0;
   const currentTargetSig = (): string => `${ideTargetKey(ide.target)}:${ide.additionalRoots.join('\0')}`;
@@ -381,9 +384,9 @@
           <div class="bt-sub-group" style:padding-inline-start="18px">
             {#each allMavenProfileIds as pid (pid)}
               <label class="bt-prof-row">
-                <input type="checkbox" checked={ide.activeMavenProfiles.includes(pid)} onchange={() => ide.toggleMavenProfile(pid)} />
+                <input type="checkbox" checked={activeMavenSet.has(pid)} onchange={() => ide.toggleMavenProfile(pid)} />
                 <span dir="ltr">{pid}</span>
-                {#if profiles.some((p) => p.id === pid && p.active_by_default)}
+                {#if defaultProfileIds.has(pid)}
                   <Badge tone="info" variant="soft" label="default" title="Active by default in the POM: it runs without -P" />
                 {/if}
                 <Badge tone="neutral" variant="outline" label={tool} />
@@ -391,7 +394,7 @@
             {/each}
             {#each allSpringProfileIds as sp (sp)}
               <label class="bt-prof-row">
-                <input type="checkbox" checked={ide.activeSpringProfiles.includes(sp)} onchange={() => ide.toggleSpringProfile(sp)} />
+                <input type="checkbox" checked={activeSpringSet.has(sp)} onchange={() => ide.toggleSpringProfile(sp)} />
                 <span dir="ltr">{sp}</span>
                 <Badge tone="info" variant="outline" label="Spring" />
               </label>

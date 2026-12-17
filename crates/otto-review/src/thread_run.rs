@@ -39,6 +39,10 @@ pub async fn uses_threads(latched: Option<&str>, settings: &otto_state::Settings
     chosen.trim() != "pty"
 }
 
+/// Upper bound on thread retention settings (100 years) so corrupt/extreme
+/// values never panic in `chrono::Duration::hours` or `Utc::now() + retention`.
+const MAX_RETENTION_HOURS: i64 = 24 * 365 * 100;
+
 /// The retention pair (`workflow_thread_retention_success_hours` /
 /// `_failed_hours`, 24 / 168): how long a review's closed threads are kept.
 pub async fn keep_periods(
@@ -50,8 +54,11 @@ pub async fn keep_periods(
             .await
             .ok()
             .flatten()
-            .and_then(|v| v.as_i64());
-        chrono::Duration::hours(h.filter(|h| *h >= 0).unwrap_or(default))
+            .and_then(|v| v.as_i64())
+            .filter(|h| *h >= 0)
+            .map(|h| h.min(MAX_RETENTION_HOURS))
+            .unwrap_or(default);
+        chrono::Duration::try_hours(h).unwrap_or_else(|| chrono::Duration::hours(default))
     };
     (
         hours("workflow_thread_retention_success_hours", 24).await,
@@ -120,10 +127,14 @@ pub struct Threads {
 
 impl Threads {
     pub fn retain_failed(&self) -> chrono::DateTime<Utc> {
-        Utc::now() + self.keep_failed
+        Utc::now()
+            .checked_add_signed(self.keep_failed)
+            .unwrap_or(chrono::DateTime::<Utc>::MAX_UTC)
     }
     pub fn retain_success(&self) -> chrono::DateTime<Utc> {
-        Utc::now() + self.keep_success
+        Utc::now()
+            .checked_add_signed(self.keep_success)
+            .unwrap_or(chrono::DateTime::<Utc>::MAX_UTC)
     }
     /// A finished review's threads are kept for the success period from now.
     pub async fn finished(&self, rows: &[ReviewAgentState]) {

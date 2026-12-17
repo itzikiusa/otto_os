@@ -37,12 +37,12 @@ class SshTabs {
   async open(c: Connection, workspaceId: string): Promise<void> {
     const current = connectionList.captureRevision(c, 'global');
     const expected = database.sshTabs.find((t) => t.connId === c.id)?.sessionId;
-    const session = await api.long.post<Session>(`/connections/${c.id}/open`, { workspace_id: workspaceId });
+    const session = await api.long.post<Session>(`/connections/${encodeURIComponent(c.id)}/open`, { workspace_id: workspaceId });
     const tab = database.sshTabs.find((t) => t.connId === c.id);
     // A close or another reconnect can win while the remote shell starts.
     // Only retire the unclaimed new session, never the winner.
     if (tab?.sessionId !== expected || !current()) {
-      await api.del(`/sessions/${session.id}`).catch(() => {});
+      await api.del(`/sessions/${encodeURIComponent(session.id)}`).catch(() => {});
       return;
     }
     if (!tab) {
@@ -56,7 +56,7 @@ class SshTabs {
     database.focusSsh(c.id);
     this.live.delete(old);
     // The ended session is not in the Agents list either: don't let it linger.
-    void api.del(`/sessions/${old}`).catch(() => {});
+    void api.del(`/sessions/${encodeURIComponent(old)}`).catch(() => {});
   }
 
   /** Close a tab and kill its session — asking first while it still runs. */
@@ -69,7 +69,7 @@ class SshTabs {
     database.closeSshTab(connId);
     this.live.delete(tab.sessionId);
     try {
-      await api.del(`/sessions/${tab.sessionId}`);
+      await api.del(`/sessions/${encodeURIComponent(tab.sessionId)}`);
     } catch {
       // best-effort: the tab is gone from the workbench regardless
     }

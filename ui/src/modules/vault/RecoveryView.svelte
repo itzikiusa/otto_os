@@ -84,15 +84,15 @@
     try {
       if (mode === 'trash') {
         const data = await vaultTrash(workspace, id);
-        if (request === seq) trash = data;
+        if (request === seq && vault.current?.id === id && vault.wsId === workspace) trash = data;
       } else {
         const data = await vaultHistory(workspace, id, path);
-        if (request === seq) {
+        if (request === seq && vault.current?.id === id && vault.wsId === workspace) {
           revisions = data;
           more = data.length === 200;
         }
       }
-    } catch (e) { if (request === seq) error = loadErrorText(e); }
+    } catch (e) { if (request === seq && vault.current?.id === id && vault.wsId === workspace) error = loadErrorText(e); }
     finally { if (request === seq) loading = false; }
   }
 
@@ -109,19 +109,20 @@
   $effect(() => {
     const id = vault.current?.id, path = vault.historyPath;
     void vault.wsId; void mode;
-    if (!id) { seq++; detailSeq++; trash = []; revisions = []; selected = null; requestedRevisionId = null; detailLoading = false; autoSelectedSeq = -1; loading = false; return; }
+    seq++; detailSeq++; loading = false;
+    if (!id) { trash = []; revisions = []; selected = null; requestedRevisionId = null; detailLoading = false; autoSelectedSeq = -1; return; }
     const timer = setTimeout(() => void load(id, path), 250);
-    return () => clearTimeout(timer);
+    return () => { clearTimeout(timer); seq++; detailSeq++; };
   });
 
   async function loadOlder() {
     if (!vault.current || !revisions.length || loading) return;
-    const id = vault.current.id, request = seq;
+    const id = vault.current.id, workspace = vault.wsId, request = seq;
     loading = true;
     try {
-      const data = await vaultHistory(vault.wsId, id, vault.historyPath, revisions[revisions.length - 1].id);
-      if (request === seq) { revisions = [...revisions, ...data]; more = data.length === 200; }
-    } catch (e) { if (request === seq) error = loadErrorText(e); }
+      const data = await vaultHistory(workspace, id, vault.historyPath, revisions[revisions.length - 1].id);
+      if (request === seq && vault.current?.id === id && vault.wsId === workspace) { revisions = [...revisions, ...data]; more = data.length === 200; }
+    } catch (e) { if (request === seq && vault.current?.id === id && vault.wsId === workspace) error = loadErrorText(e); }
     finally { if (request === seq) loading = false; }
   }
 

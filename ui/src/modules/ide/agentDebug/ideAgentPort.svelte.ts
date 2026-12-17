@@ -225,7 +225,9 @@ const port: IdePort = {
     const byPath = new Map<string, IdeAgentBreakpointSpec[]>();
     for (const b of bps) {
       const path = ide.resolvePath(b.file);
-      byPath.set(path, [...(byPath.get(path) ?? []), b]);
+      let bucket = byPath.get(path);
+      if (!bucket) { bucket = []; byPath.set(path, bucket); }
+      bucket.push(b);
     }
     const who = { session_id: agent.session_id, name: agentName(agent) };
     for (const [path, specs] of byPath) mutatePathBreakpoints(ide, path, (p, list) => withAgentBreakpoints(list, p, specs, who, newBpId));

@@ -407,21 +407,23 @@ pub fn is_denied_dir(canonical: &Path) -> bool {
 pub fn is_denied_file(canonical: &Path) -> bool {
     if let Some(h) = home_dir() {
         let folded = strip_firmlink(canonical);
-        if HOME_DENY_FILES.iter().any(|rel| folded == h.join(rel)) {
-            return true;
+        if let Ok(rel_path) = folded.strip_prefix(h) {
+            if HOME_DENY_FILES.iter().any(|rel| rel_path == Path::new(rel)) {
+                return true;
+            }
         }
     }
-    let name = match canonical.file_name().and_then(|n| n.to_str()) {
-        Some(n) => n.to_ascii_lowercase(),
-        None => return false,
+    let Some(name) = canonical.file_name().and_then(|n| n.to_str()) else {
+        return false;
     };
-    if DENY_FILE_NAMES
-        .iter()
-        .any(|d| d.eq_ignore_ascii_case(&name))
-    {
+    if DENY_FILE_NAMES.iter().any(|d| d.eq_ignore_ascii_case(name)) {
         return true;
     }
-    DENY_FILE_SUFFIXES.iter().any(|s| name.ends_with(s))
+    let nb = name.as_bytes();
+    DENY_FILE_SUFFIXES.iter().any(|s| {
+        let sb = s.as_bytes();
+        nb.len() >= sb.len() && nb[nb.len() - sb.len()..].eq_ignore_ascii_case(sb)
+    })
 }
 
 /// True when `canonical` lies in a protected DIRECTORY (data dir, log dir,
@@ -653,5 +655,22 @@ mod tests {
         if let Some(h) = home_dir() {
             assert!(is_denied_file(&h.join(".claude.json")));
         }
+    }
+
+    #[test]
+    fn perf_guard_is_denied_file_zero_alloc_parity() {
+        let safe = Path::new("/tmp/workspace/src/main.rs");
+        let denied = Path::new("/tmp/workspace/cert/PROD.PEM");
+        assert!(!is_denied_file(safe));
+        assert!(is_denied_file(denied));
+        let start = std::time::Instant::now();
+        for _ in 0..10_000 {
+            assert!(!is_denied_file(safe));
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "10,000 is_denied_file checks took {:?}",
+            start.elapsed()
+        );
     }
 }

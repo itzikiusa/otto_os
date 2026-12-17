@@ -50,7 +50,9 @@
   let open = $state(new Set<string>());
   let busy = $state(false);
   let detailName = $state<string | null>(null);
-  const detail = $derived(detailName ? (tools.find((t) => t.name === detailName) ?? null) : null);
+  const toolByName = $derived(new Map(tools.map((t) => [t.name, t])));
+  const ruleById = $derived(new Map(rules.map((r) => [r.id, r])));
+  const detail = $derived(detailName ? (toolByName.get(detailName) ?? null) : null);
 
   // Precompute first-sentence descriptions once per tools list rather than per rendered row.
   const shortDescByName = $derived.by(() => {
@@ -289,7 +291,7 @@
         <SlackRuleCheck tool={detail.name} onsaved={reload} />
       {/if}
       {#each otherRules(detail) as rule (rule.id)}
-        {@const full = rules.find((r) => r.id === rule.id)}
+        {@const full = ruleById.get(rule.id)}
         <div class="rule-info small">
           <button class="link" disabled={!full} onclick={() => void showRule(rule.id)}>{rule.name} <Icon name="chevronRight" size={12} /></button>
           <span>{ruleScope(rule, full)}{full?.args_match?.slack_member_id ? ' · Personal account' : bot && full ? ' · Bot only' : ''}</span>

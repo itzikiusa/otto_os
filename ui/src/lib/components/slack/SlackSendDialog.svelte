@@ -20,15 +20,15 @@
 
   const req = $derived(slackSend.req);
   const wsId = $derived(ws.currentId);
-  let teams = $state<SlackMeTeam[]>([]);
+  let teams = $state.raw<SlackMeTeam[]>([]);
   let teamId = $state('');
   let loading = $state(true);
   let loadError = $state('');
   let query = $state('');
   let target = $state<Target | null>(null);
   let text = $state('');
-  let people = $state<SlackDirUser[]>([]);
-  let channels = $state<SlackConv[]>([]);
+  let people = $state.raw<SlackDirUser[]>([]);
+  let channels = $state.raw<SlackConv[]>([]);
   let searching = $state(false);
   let sending = $state(false);
   let sendError = $state('');

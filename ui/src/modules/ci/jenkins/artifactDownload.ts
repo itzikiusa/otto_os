@@ -56,6 +56,12 @@ function parseContentLength(resp: Response): number | null {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
+/** Build the desktop `POST <route>/save` endpoint, whether or not `apiPath` has a query string. */
+export function saveEndpointFor(apiPath: string): string {
+  const q = apiPath.indexOf('?');
+  return q === -1 ? `${apiPath}/save` : `${apiPath.slice(0, q)}/save${apiPath.slice(q)}`;
+}
+
 /**
  * Stream an artifact from `apiPath` and save it as `fileName`.
  * Returns `true` if saved, `false` if cancelled by the user.
@@ -68,7 +74,7 @@ export async function streamArtifactDownload(
 ): Promise<boolean> {
   if (canRevealInFinder()) {
     try {
-      const saved = await api.long.post<JenkinsSaved>(apiPath.replace('?', '/save?'), undefined, signal);
+      const saved = await api.long.post<JenkinsSaved>(saveEndpointFor(apiPath), undefined, signal);
       onProgress({ loaded: saved.bytes, total: saved.bytes });
       void revealInFinder(saved.path);
       return true;

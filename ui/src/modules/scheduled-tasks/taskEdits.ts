@@ -1,14 +1,31 @@
 import type { ScheduledTaskInput } from '../../lib/api/scheduledTasks';
 import type { ScheduledTask } from '../../lib/api/types';
 
-export function tzValid(tz: string): boolean {
-  if (!tz.trim()) return true; // empty → UTC
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz.trim() });
-    return true;
-  } catch {
-    return false;
+let taskKeyCollator: Intl.Collator | null | undefined;
+function compareTaskKeys(a: string, b: string): number {
+  if (taskKeyCollator === undefined) {
+    taskKeyCollator = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function' ? new Intl.Collator() : null;
   }
+  return taskKeyCollator ? taskKeyCollator.compare(a, b) : a.localeCompare(b);
+}
+const tzValidCache = new Map<string, boolean>();
+const TZ_VALID_CACHE_MAX = 64;
+
+export function tzValid(tz: string): boolean {
+  const trimmed = tz.trim();
+  if (!trimmed) return true; // empty → UTC
+  const cached = tzValidCache.get(trimmed);
+  if (cached !== undefined) return cached;
+  let ok = false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    ok = true;
+  } catch {
+    ok = false;
+  }
+  if (tzValidCache.size >= TZ_VALID_CACHE_MAX) tzValidCache.clear();
+  tzValidCache.set(trimmed, ok);
+  return ok;
 }
 
 /** Compare two serializations of the form, not the server row. Loading a
@@ -25,6 +42,6 @@ export function taskDefinition(task: ScheduledTask): string {
     task.timezone, task.workflow_id, task.destination, task.enabled, task.sandbox, task.max_retries,
     task.notify_on_change, task.keep_background_jobs], (_k, v: unknown) => {
     if (!v || typeof v !== 'object' || Array.isArray(v)) return v;
-    return Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b)));
+    return Object.fromEntries(Object.entries(v).sort(([a], [b]) => compareTaskKeys(a, b)));
   });
 }

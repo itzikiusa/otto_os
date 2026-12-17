@@ -53,10 +53,23 @@ export function target(cmd: Command): Artifact | null {
   return null;
 }
 
+const EXACT_KEY_RE_CACHE = new Map<string, RegExp>();
+const EXACT_KEY_RE_CAP = 64;
+
 // Issue keys can appear as keywords on the linked artifacts. A fuzzy
 // subsequence or prefix of another key must not create a relationship.
 function exactKey(q: ArtifactQuery): RegExp | null {
-  return q.exact ? new RegExp('(?:^|[^a-z0-9_])' + q.term + '(?![a-z0-9_])', 'i') : null;
+  if (!q.exact) return null;
+  let re = EXACT_KEY_RE_CACHE.get(q.term);
+  if (!re) {
+    re = new RegExp('(?:^|[^a-z0-9_])' + q.term + '(?![a-z0-9_])', 'i');
+    if (EXACT_KEY_RE_CACHE.size >= EXACT_KEY_RE_CAP) {
+      const oldest = EXACT_KEY_RE_CACHE.keys().next().value;
+      if (oldest !== undefined) EXACT_KEY_RE_CACHE.delete(oldest);
+    }
+    EXACT_KEY_RE_CACHE.set(q.term, re);
+  }
+  return re;
 }
 
 export function rankedArtifacts(

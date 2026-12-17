@@ -19,7 +19,7 @@
     const deliveryId = delivery.id;
     busy = true;
     try {
-      const updated = await api.post<Session>(`/sessions/${targetId}/handover/${action}`, { delivery_id: deliveryId });
+      const updated = await api.post<Session>(`/sessions/${encodeURIComponent(targetId)}/handover/${action}`, { delivery_id: deliveryId });
       // A live event can advance the retry before its POST returns.
       // Patch only delivery metadata while the original action still owns it.
       ws.sessions = ws.sessions.map((s) => {

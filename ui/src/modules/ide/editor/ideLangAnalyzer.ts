@@ -455,11 +455,15 @@ export function computeJsonPathAt(content: string, targetLine: number, targetCol
 
 // ── JSON / JSONL Pretty-Print, Minify & Recursive Key Sort ───────────────────
 
+const JSON_KEY_COLLATOR = new Intl.Collator();
+const SH_FN_DEF_RE = /^\s*(?:function\s+([^\s(){}]+)(?:\s*\(\s*\))?|([^\s(){}]+)\s*\(\s*\))\s*\{?/;
+const SH_VAR_DEF_RE = /^\s*(?:(?:export|local|readonly)\s+)?([^\s=]+)=/;
+
 function sortJsonDeep(val: unknown): unknown {
   if (Array.isArray(val)) return val.map(sortJsonDeep);
   if (val && typeof val === 'object') {
     const sorted: Record<string, unknown> = {};
-    for (const k of Object.keys(val as Record<string, unknown>).sort((a, b) => a.localeCompare(b))) {
+    for (const k of Object.keys(val as Record<string, unknown>).sort(JSON_KEY_COLLATOR.compare)) {
       sorted[k] = sortJsonDeep((val as Record<string, unknown>)[k]);
     }
     return sorted;
@@ -546,11 +550,19 @@ export function resolveLocalFastDive(
     }
     const cleanSym = (symbol ?? '').replace(/^\$/, '').trim();
     if (cleanSym) {
-      const fnRe = new RegExp(`^\\s*(?:function\\s+${cleanSym}(?:\\s*\\(\\s*\\))?|${cleanSym}\\s*\\(\\s*\\))\\s*\\{?`);
-      const fnIdx = lines.findIndex((l) => fnRe.test(l));
-      if (fnIdx >= 0) return { path: fromPath, line: fnIdx + 1, column: 1 };
-      const varRe = new RegExp(`^\\s*(?:export\\s+|local\\s+|readonly\\s+)?${cleanSym}=`);
-      const varIdx = lines.findIndex((l) => varRe.test(l));
+      let varIdx = -1;
+      for (let i = 0; i < lines.length; i++) {
+        const lineText = lines[i];
+        if (!lineText.includes(cleanSym)) continue;
+        const fm = SH_FN_DEF_RE.exec(lineText);
+        if (fm && (fm[1] === cleanSym || fm[2] === cleanSym)) {
+          return { path: fromPath, line: i + 1, column: 1 };
+        }
+        if (varIdx < 0) {
+          const vm = SH_VAR_DEF_RE.exec(lineText);
+          if (vm && vm[1] === cleanSym) varIdx = i;
+        }
+      }
       if (varIdx >= 0) return { path: fromPath, line: varIdx + 1, column: 1 };
     }
   }

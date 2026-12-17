@@ -432,7 +432,12 @@ fn value_as_i64(value: &Value) -> Option<i64> {
     value
         .as_i64()
         .or_else(|| value.as_u64().and_then(|n| i64::try_from(n).ok()))
-        .or_else(|| value.as_f64().map(|n| n as i64))
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|n| n.is_finite() && *n >= (i64::MIN as f64) && *n < (i64::MAX as f64))
+                .map(|n| n as i64)
+        })
 }
 
 fn u64_value(value: Option<&Value>) -> u64 {
@@ -450,8 +455,8 @@ fn u64_value(value: Option<&Value>) -> u64 {
                     0
                 }
             } else if let Some(n) = number.as_f64() {
-                if n.is_finite() && n > 0.0 {
-                    n.min(u64::MAX as f64) as u64
+                if n.is_finite() && n > 0.0 && n < u64::MAX as f64 {
+                    n as u64
                 } else {
                     0
                 }
@@ -907,5 +912,22 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
         }
+    }
+
+    #[test]
+    fn value_as_i64_rejects_out_of_range_floats() {
+        assert_eq!(
+            value_as_i64(&serde_json::json!(1750000000.5)),
+            Some(1750000000)
+        );
+        assert_eq!(value_as_i64(&serde_json::json!(1e25)), None);
+        assert_eq!(value_as_i64(&serde_json::json!(-1e25)), None);
+    }
+
+    #[test]
+    fn value_as_u64_rejects_overflowing_floats() {
+        assert_eq!(u64_value(Some(&serde_json::json!(42.0))), 42);
+        assert_eq!(u64_value(Some(&serde_json::json!(1e30))), 0);
+        assert_eq!(u64_value(Some(&serde_json::json!(-5.0))), 0);
     }
 }

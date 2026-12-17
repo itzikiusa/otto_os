@@ -30,7 +30,11 @@
 
   let { slug }: { slug: string } = $props();
 
-  const origin = new URL(baseUrl()).origin;
+  function resolveOrigin(raw: string): string {
+    try { return new URL(raw).origin; }
+    catch { return typeof location !== 'undefined' ? location.origin : ''; }
+  }
+  const origin = resolveOrigin(baseUrl());
   /** Display name: the manifest name once the nav list has it, else the slug. */
   const name = $derived(plugins.get(slug)?.name ?? slug);
   /** Plugin slugs are plain identifiers. Anything else (`..`, `/`, `%2e`) is

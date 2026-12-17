@@ -56,7 +56,7 @@
   function deliveryKey(): string { return JSON.stringify({ ...taskInput(), name: undefined }); }
 
   // Workflows in this workspace, for the "Hand off to a workflow" picker.
-  let wfOptions = $state<Workflow[]>([]);
+  let wfOptions = $state.raw<Workflow[]>([]);
   let wfLoading = $state(false);
   let wfError = $state('');
   let wfLoaded = $state(false);
@@ -68,7 +68,7 @@
     const wsId = ws.currentId;
     if (!wsId) return;
     const [intg, sender] = await Promise.all([
-      api.get<Integration[]>(`/workspaces/${wsId}/integrations`).catch(() => null),
+      api.get<Integration[]>(`/workspaces/${encodeURIComponent(wsId)}/integrations`).catch(() => null),
       api.get<EmailSenderResp>('/email-sender').catch(() => null),
     ]);
     if (ws.currentId !== wsId) return;
@@ -236,7 +236,7 @@
     wfLoading = true;
     wfError = '';
     try {
-      const list = await api.get<Workflow[]>(`/workspaces/${wsId}/workflows`);
+      const list = await api.get<Workflow[]>(`/workspaces/${encodeURIComponent(wsId)}/workflows`);
       if (seq !== wfSeq || ws.currentId !== wsId) return;
       wfOptions = list;
       wfLoaded = true;

@@ -917,23 +917,29 @@ impl WorkflowsRepo {
         .await
         .map_err(dberr("scheduled tasks of deleted workflow"))?;
         let now = fmt(Utc::now());
-        for (task_id, workspace_id) in &tasks {
-            sqlx::query(
+        // Batch paused scheduled_task_runs inserts (8 binds/row * 80 = 640 <= 999).
+        for chunk in tasks.chunks(80) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
                 "INSERT INTO scheduled_task_runs (id, task_id, workspace_id, status, trigger, \
-                 started_at, finished_at, summary, delivered, error, created_at) \
-                 VALUES (?, ?, ?, 'error', 'schedule', ?, ?, ?, 0, ?, ?)",
-            )
-            .bind(new_id())
-            .bind(task_id)
-            .bind(workspace_id)
-            .bind(&now)
-            .bind(&now)
-            .bind(WORKFLOW_DELETED_NOTE)
-            .bind(WORKFLOW_DELETED_NOTE)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("record paused scheduled task"))?;
+                 started_at, finished_at, summary, delivered, error, created_at) ",
+            );
+            qb.push_values(chunk, |mut b, (task_id, workspace_id)| {
+                b.push_bind(new_id())
+                    .push_bind(task_id)
+                    .push_bind(workspace_id)
+                    .push("'error'")
+                    .push("'schedule'")
+                    .push_bind(&now)
+                    .push_bind(&now)
+                    .push_bind(WORKFLOW_DELETED_NOTE)
+                    .push("0")
+                    .push_bind(WORKFLOW_DELETED_NOTE)
+                    .push_bind(&now);
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("record paused scheduled task"))?;
         }
         // Paused exactly like a user's pause: eligibility (`admission_generation`)
         // moves so a scan captured before the delete can't admit it.
@@ -2591,8 +2597,12 @@ impl WorkflowsRepo {
     /// [`RUN_PRUNE_BATCH`]-row transactions. Goal workflows left with no run
     /// (and created before the cutoff) are deleted in the same pass.
     pub async fn prune_runs(&self, keep: i64, older_than_days: i64) -> Result<PrunedRuns> {
+        const MAX_PRUNE_DAYS: i64 = 36_500;
         let keep = keep.max(1);
-        let cutoff = fmt(Utc::now() - chrono::Duration::days(older_than_days.max(1)));
+        let days = older_than_days.clamp(1, MAX_PRUNE_DAYS);
+        let cutoff = fmt(chrono::Duration::try_days(days)
+            .and_then(|d| Utc::now().checked_sub_signed(d))
+            .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC));
         let scan = format!(
             "SELECT id FROM (
                  SELECT r.id, r.started_at,
@@ -4472,5 +4482,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found.as_deref(), Some(r1.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn prune_runs_clamps_extreme_older_than_days_without_panicking() {
+        let pool = mem_pool().await;
+        let repo = WorkflowsRepo::new(pool);
+        let pruned = repo.prune_runs(1, i64::MAX).await.unwrap();
+        assert!(pruned.run_ids.is_empty());
+        let pruned_min = repo.prune_runs(1, i64::MIN).await.unwrap();
+        assert!(pruned_min.run_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn perf_guard_delete_workflow_batches_paused_task_runs() {
+        let pool = mem_pool().await;
+        let repo = WorkflowsRepo::new(pool.clone());
+        let ws: Id = "ws".into();
+        let wf = repo
+            .create(
+                &ws,
+                "wf-batch",
+                "",
+                "",
+                &WorkflowGraph::default(),
+                &"owner".into(),
+            )
+            .await
+            .unwrap();
+        let tasks = crate::ScheduledTasksRepo::new(pool.clone());
+        for i in 0..10 {
+            let mut t = crate::NewScheduledTask::defaults(ws.clone(), format!("Task {i}"));
+            t.kind = "workflow".into();
+            t.workflow_id = Some(wf.id.clone());
+            tasks.create(t).await.unwrap();
+        }
+        repo.delete(&wf.id).await.unwrap();
+        let run_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM scheduled_task_runs WHERE workspace_id = ? AND status = 'error'",
+        )
+        .bind(&ws)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(run_count, 10);
+        let enabled: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM scheduled_tasks WHERE workflow_id = ? AND enabled = 1",
+        )
+        .bind(&wf.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(enabled, 0);
     }
 }

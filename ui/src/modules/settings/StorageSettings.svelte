@@ -1,3 +1,9 @@
+<script module lang="ts">
+  const STOR_INT_FMT = new Intl.NumberFormat();
+  const STOR_TIME_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const fmtStorTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : STOR_TIME_FMT.format(d); };
+</script>
+
 <script lang="ts">
   // Settings ▸ Storage (root): what Otto keeps on this Mac, per category, and
   // the clean-ups that are safe to offer. Sizes are measured by the daemon only
@@ -32,6 +38,8 @@
   const view = $state(loadStorageView());
   /** The preview of the open category (cleared when it or its window changes). */
   let preview = $state<StorageCleanReport | null>(null);
+  let previewFor = $state<{ id: string; days: number } | null>(null);
+  let previewSeq = 0;
   let busy = $state(false);
   let root = $state<HTMLElement | null>(null);
 
@@ -40,7 +48,9 @@
   async function load(refresh = false): Promise<void> {
     if (loading) return;
     loading = true;
+    if (typeof previewSeq === 'number') previewSeq++;
     preview = null;
+    if (typeof previewFor !== 'undefined') previewFor = null;
     loadError = '';
     try {
       report = await api.get<StorageReport>(refresh ? '/admin/storage?refresh=true' : '/admin/storage');
@@ -58,10 +68,22 @@
     // The page body scrolls; keep its position across visits (restored once
     // the rows are there to scroll).
     const body = root?.querySelector<HTMLElement>('.page-body');
-    const restore = () => requestAnimationFrame(() => body && (body.scrollTop = view.scroll));
+    let raf = 0;
+    const restore = () => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        if (body) body.scrollTop = view.scroll;
+      });
+    };
     if (report) restore();
     else void load().then(restore);
-    if (!body) return;
+    if (!body) {
+      return () => {
+        previewSeq++;
+        if (raf) cancelAnimationFrame(raf);
+      };
+    }
     let t: ReturnType<typeof setTimeout> | undefined;
     const onScroll = () => {
       clearTimeout(t);
@@ -69,6 +91,8 @@
     };
     body.addEventListener('scroll', onScroll, { passive: true });
     return () => {
+      previewSeq++;
+      if (raf) cancelAnimationFrame(raf);
       clearTimeout(t);
       body.removeEventListener('scroll', onScroll);
     };
@@ -77,35 +101,47 @@
   const total = $derived(report?.data_dir_bytes ?? 0);
   const share = (bytes: number): string => `${total > 0 ? Math.max(0.5, (bytes / total) * 100) : 0}%`;
   const measuredAt = $derived(
-    report ? new Date(report.computed_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '',
+    report ? fmtStorTime(report.computed_at) : '',
   );
 
   function toggle(id: string): void {
+    if (typeof previewSeq === 'number') previewSeq++;
     view.open = view.open === id ? null : id;
     preview = null;
+    if (typeof previewFor !== 'undefined') previewFor = null;
   }
 
   function setDays(c: StorageCategory, ev: Event): void {
+    if (typeof previewSeq === 'number') previewSeq++;
     view.days[c.id] = Number((ev.currentTarget as HTMLSelectElement).value);
     preview = null;
+    if (typeof previewFor !== 'undefined') previewFor = null;
   }
 
   async function runPreview(c: StorageCategory): Promise<void> {
+    const seq = typeof previewSeq === 'number' ? ++previewSeq : 0;
+    const days = daysFor(view, c.id);
     busy = true;
     try {
-      preview = await api.post<StorageCleanReport>(`/admin/storage/${c.id}/clean`, {
-        older_than_days: daysFor(view, c.id),
+      const next = await api.post<StorageCleanReport>(`/admin/storage/${encodeURIComponent(c.id)}/clean`, {
+        older_than_days: days,
         dry_run: true,
       });
+      if (typeof previewSeq === 'number' && seq !== previewSeq) return;
+      if (view.open !== c.id || daysFor(view, c.id) !== days) return;
+      preview = next;
+      if (typeof previewFor !== 'undefined') previewFor = { id: c.id, days };
     } catch (e) {
+      if (typeof previewSeq === 'number' && seq !== previewSeq) return;
       toastError('Couldn’t preview the clean-up', e);
     } finally {
-      busy = false;
+      if (typeof previewSeq !== 'number' || seq === previewSeq) busy = false;
     }
   }
 
   async function apply(c: StorageCategory): Promise<void> {
     if (!preview) return;
+    if (typeof previewFor !== 'undefined' && previewFor && previewFor.id !== c.id) return;
     const days = preview.older_than_days;
     const ok = await confirmer.ask(
       `Delete data older than ${days} days from ${c.label}? The preview found ${cleanSummary(preview.items)} ` +
@@ -114,10 +150,12 @@
       { title: `Clean up ${c.label}`, confirmLabel: 'Delete', danger: true },
     );
     if (!ok) return;
+    if (typeof previewFor !== 'undefined' && previewFor && previewFor.id !== c.id) return;
     busy = true;
     try {
-      const r = await api.post<StorageCleanReport>(`/admin/storage/${c.id}/clean`, { older_than_days: days, confirm: true });
+      const r = await api.post<StorageCleanReport>(`/admin/storage/${encodeURIComponent(c.id)}/clean`, { older_than_days: days, confirm: true });
       preview = null;
+      if (typeof previewFor !== 'undefined') previewFor = null;
       const after =
         r.compaction === 'next_restart'
           ? ' The database file shrinks at the next restart.'
@@ -153,7 +191,7 @@
     }
     busy = true;
     try {
-      await api.put(`/admin/storage/${c.id}/retention`, { days });
+      await api.put(`/admin/storage/${encodeURIComponent(c.id)}/retention`, { days });
       c.retention_days = days;
       toasts.success(days > 0 ? `${c.label}: kept for ${days} days` : `${c.label}: automatic clean-up off`);
     } catch (e) {
@@ -251,7 +289,7 @@
                             {#each preview.items.slice(0, PREVIEW_ROWS) as it, i (i)}
                               <li>
                                 <span class="mono">{it.what}</span>
-                                <span class="size">{it.count.toLocaleString()} {pluralNoun(it.count, kindLabel[it.kind])} · {formatBytes(it.bytes)}</span>
+                                <span class="size">{STOR_INT_FMT.format(it.count)} {pluralNoun(it.count, kindLabel[it.kind])} · {formatBytes(it.bytes)}</span>
                               </li>
                             {/each}
                           </ul>

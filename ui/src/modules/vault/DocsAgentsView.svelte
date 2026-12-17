@@ -91,7 +91,7 @@
   // Infra/library repo: no HTTP API of its own, flows are partial — the
   // template pivots its scope to packages + exported interfaces + consumers.
   let tplInfra = $state(false);
-  let tplSkills = $state<string[]>([]);
+  let tplSkills = $state.raw<string[]>([]);
   let promptEl = $state<HTMLTextAreaElement | null>(null);
   const tpl = $derived(DOCS_TEMPLATES.find((t) => t.id === tplId) ?? null);
 
@@ -504,7 +504,7 @@
       return;
     }
     try {
-      await api.get(`/sessions/${sessionId}`);
+      await api.get(`/sessions/${encodeURIComponent(sessionId)}`);
     } catch {
       toasts.error('Couldn’t open the agent session', 'This agent session no longer exists (cleaned up by retention).');
       return;

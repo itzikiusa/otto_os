@@ -46,11 +46,15 @@
   const upstreamVars = $derived.by(() => {
     // Walk incoming edges backwards so true upstream steps appear first.
     const parents = new Map<string, string[]>();
-    for (const e of graph.edges) parents.set(e.target, [...(parents.get(e.target) ?? []), e.source]);
+    for (const e of graph.edges) {
+      let bucket = parents.get(e.target);
+      if (!bucket) { bucket = []; parents.set(e.target, bucket); }
+      bucket.push(e.source);
+    }
     const seen = new Set<string>();
     const queue = [...(parents.get(node.id) ?? [])];
-    while (queue.length) {
-      const id = queue.shift()!;
+    for (let head = 0; head < queue.length; head++) {
+      const id = queue[head];
       if (seen.has(id) || id === node.id) continue;
       seen.add(id);
       for (const p of parents.get(id) ?? []) queue.push(p);

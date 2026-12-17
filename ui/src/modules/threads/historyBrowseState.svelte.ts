@@ -10,7 +10,7 @@ export function threadInboxScope(workspaceId: string | null): string {
 
 class HistoryBrowseState {
   search = $state('');
-  cursors = $state<{ before_at: string; before_id: string }[]>([]);
+  cursors = $state.raw<{ before_at: string; before_id: string }[]>([]);
   scroll = $state(0);
   archivePages = $state(0);
   viewingArchive = $state(false);

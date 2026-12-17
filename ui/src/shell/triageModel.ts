@@ -112,32 +112,33 @@ export function compactTriageSession(s: Session): TriageSessionSummary {
   };
 }
 
+const approvalDetailsCache = new WeakMap<object, TriageApprovalDetails>();
+
 /** Build the concrete authorization details (target, requester, reason,
- *  redacted arguments) shown on a triage approval row before Approve/Deny. */
+ *  redacted arguments) shown on a triage approval row before Approve/Deny.
+ *  Memoized per approval object and parses `args_redacted_json` at most once. */
 export function triageApprovalDetails(
   a: Pick<
     McpApproval,
     'kind' | 'tool' | 'title' | 'detail' | 'args_redacted_json' | 'risk_label' | 'requested_by' | 'requested_by_kind' | 'requested_by_session_id'
   >,
 ): TriageApprovalDetails {
-  const summary = approvalAsk(a);
-  const kindLabel = a.requested_by_kind ? a.requested_by_kind.replace(/_/g, ' ') : '';
-  const who = a.requested_by?.trim() || a.requested_by_session_id?.trim() || '';
-  const requester = [kindLabel, who].filter(Boolean).join(' · ') || 'Unknown requester';
-  const rawDetail = a.detail?.trim() ?? '';
-  const reason = rawDetail && rawDetail !== a.title.trim() ? rawDetail : null;
-  const risk = a.risk_label?.trim() || null;
+  const cached = approvalDetailsCache.get(a);
+  if (cached) return cached;
 
+  let parsedArgs: unknown = undefined;
+  let parsedOk = false;
   let argsPreview = '';
   let argsPretty = '';
   const rawArgs = (a.args_redacted_json ?? '').trim();
   if (rawArgs && rawArgs !== '{}' && rawArgs !== '[]' && rawArgs !== 'null') {
     try {
-      const parsed: unknown = JSON.parse(rawArgs);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const entries = Object.entries(parsed as Record<string, unknown>);
+      parsedArgs = JSON.parse(rawArgs);
+      parsedOk = true;
+      if (parsedArgs && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs)) {
+        const entries = Object.entries(parsedArgs as Record<string, unknown>);
         if (entries.length > 0) {
-          argsPretty = JSON.stringify(parsed, null, 2);
+          argsPretty = JSON.stringify(parsedArgs, null, 2);
           const pairs = entries.slice(0, 4).map(([k, v]) => {
             const val = typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : JSON.stringify(v);
             const clipped = val && val.length > 64 ? `${val.slice(0, 61)}…` : val;
@@ -145,8 +146,8 @@ export function triageApprovalDetails(
           });
           argsPreview = entries.length > 4 ? `${pairs.join(' · ')} (+${entries.length - 4} more)` : pairs.join(' · ');
         }
-      } else if (parsed !== null && parsed !== undefined) {
-        argsPretty = JSON.stringify(parsed, null, 2);
+      } else if (parsedArgs !== null && parsedArgs !== undefined) {
+        argsPretty = JSON.stringify(parsedArgs, null, 2);
         argsPreview = argsPretty.replace(/\s+/g, ' ').slice(0, 180);
       }
     } catch {
@@ -155,7 +156,17 @@ export function triageApprovalDetails(
     }
   }
 
-  return { summary, requester, reason, risk, argsPreview, argsPretty };
+  const summary = approvalAskFromParsed(a, parsedOk ? parsedArgs : undefined);
+  const kindLabel = a.requested_by_kind ? a.requested_by_kind.replace(/_/g, ' ') : '';
+  const who = a.requested_by?.trim() || a.requested_by_session_id?.trim() || '';
+  const requester = [kindLabel, who].filter(Boolean).join(' · ') || 'Unknown requester';
+  const rawDetail = a.detail?.trim() ?? '';
+  const reason = rawDetail && rawDetail !== a.title.trim() ? rawDetail : null;
+  const risk = a.risk_label?.trim() || null;
+
+  const details: TriageApprovalDetails = { summary, requester, reason, risk, argsPreview, argsPretty };
+  approvalDetailsCache.set(a, details);
+  return details;
 }
 
 /** Resolve ID-based selection across live updates. An item inserted above the
@@ -270,23 +281,50 @@ export function buildTriageItems(input: {
   return [...approvalRows, ...waitingRows];
 }
 
+const APPROVAL_TARGET_KEYS = ['path', 'file', 'table', 'repo', 'url', 'target', 'name', 'title', 'query'] as const;
+
+function approvalAskFromParsed(
+  a: Pick<McpApproval, 'kind' | 'tool' | 'title'>,
+  parsed: unknown,
+): string {
+  if (a.kind === 'human_ask' || !a.tool) return a.title;
+  const tool = a.tool;
+  let target = '';
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const args = parsed as Record<string, unknown>;
+    let v: unknown;
+    for (let i = 0; i < APPROVAL_TARGET_KEYS.length; i++) {
+      const cand = args[APPROVAL_TARGET_KEYS[i]];
+      if (typeof cand === 'string') {
+        v = cand;
+        break;
+      }
+    }
+    if (v === undefined) {
+      for (const x of Object.values(args)) {
+        if (typeof x === 'string') {
+          v = x;
+          break;
+        }
+      }
+    }
+    if (typeof v === 'string') target = v.trim().split('\n')[0];
+  }
+  return target ? `Approve ${tool} on ${target}` : `Approve ${tool}`;
+}
+
 /** What an approval asks, lead first, for a one-line row: the tool and its
  *  target from the redacted arguments ("Approve db.write on ledger"), so two
  *  asks from one server read differently; the server name is left to the
  *  tooltip. A human ask (or a call with no tool) keeps its own title. */
 export function approvalAsk(a: Pick<McpApproval, 'kind' | 'tool' | 'title' | 'args_redacted_json'>): string {
   if (a.kind === 'human_ask' || !a.tool) return a.title;
-  const tool = a.tool;
-  let target = '';
   try {
-    const args = JSON.parse(a.args_redacted_json || '{}') as Record<string, unknown>;
-    const pick = ['path', 'file', 'table', 'repo', 'url', 'target', 'name', 'title', 'query'].find((k) => typeof args[k] === 'string');
-    const v = pick ? args[pick] : Object.values(args).find((x) => typeof x === 'string');
-    if (typeof v === 'string') target = v.trim().split('\n')[0];
+    const parsed: unknown = JSON.parse(a.args_redacted_json || '{}');
+    return approvalAskFromParsed(a, parsed);
   } catch {
-    // Not JSON: no target.
+    return `Approve ${a.tool}`;
   }
-  return target ? `Approve ${tool} on ${target}` : `Approve ${tool}`;
 }
 
 /** Map a keydown inside the Triage Bar to a triage intent (ignoring modified

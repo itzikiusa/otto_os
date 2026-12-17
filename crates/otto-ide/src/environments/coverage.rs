@@ -282,8 +282,14 @@ fn parse_go_profile(text: &str, cwd: &Path, raw: &mut Raw) {
         let ran = count.parse::<u64>().is_ok_and(|c| c > 0);
         *blocks.entry((file, start, end, range)).or_insert(false) |= ran;
     }
+    // Bound a single block's line expansion so a corrupt coverprofile cannot
+    // trigger multi-gigabyte allocations via `start..=end`.
+    const MAX_GO_BLOCK_SPAN: u32 = 100_000;
     let mut files: HashMap<&str, BTreeMap<u32, LineCov>> = HashMap::new();
     for ((file, start, end, _), ran) in blocks {
+        if start == 0 || end < start || end - start > MAX_GO_BLOCK_SPAN {
+            continue;
+        }
         let lines = files.entry(file).or_default();
         for n in start..=end {
             let c = lines.entry(n).or_default();
@@ -333,8 +339,10 @@ fn parse_lcov(text: &str, report: &Path, cwd: &Path, raw: &mut Raw) {
         } else if let Some(d) = l.strip_prefix("DA:") {
             let mut it = d.split(',');
             if let (Some(Ok(n)), Some(hits)) = (it.next().map(str::parse::<u32>), it.next()) {
-                lines.entry(n).or_default().hit |=
-                    hits.trim().parse::<f64>().is_ok_and(|h| h > 0.0);
+                lines.entry(n).or_default().hit |= hits
+                    .trim()
+                    .parse::<f64>()
+                    .is_ok_and(|h| h.is_finite() && h > 0.0);
             }
         } else if let Some(b) = l.strip_prefix("BRDA:") {
             let mut it = b.split(',');
@@ -552,11 +560,13 @@ fn build_report(raw: Raw, root: &Path) -> IdeCoverageReport {
 }
 
 fn totals(files: Vec<IdeCoverageFile>) -> IdeCoverageReport {
-    let covered_lines: u64 = files
+    let covered_lines = files.iter().fold(0u64, |acc, f| {
+        acc.saturating_add(f.covered.len().saturating_add(f.partial.len()) as u64)
+    });
+    let missed_lines = files
         .iter()
-        .map(|f| (f.covered.len() + f.partial.len()) as u64)
-        .sum();
-    let total_lines = covered_lines + files.iter().map(|f| f.missed.len() as u64).sum::<u64>();
+        .fold(0u64, |acc, f| acc.saturating_add(f.missed.len() as u64));
+    let total_lines = covered_lines.saturating_add(missed_lines);
     let pct = if total_lines == 0 {
         0.0
     } else {
@@ -573,4 +583,66 @@ fn totals(files: Vec<IdeCoverageFile>) -> IdeCoverageReport {
 /// The run's badge text: `82.5% lines`.
 pub(super) fn summary(report: &IdeCoverageReport) -> String {
     format!("{:.1}% lines", report.pct)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_go_profile_skips_unbounded_and_invalid_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("go.mod"), "module example.com/app\n").unwrap();
+        let src = dir.path().join("a.go");
+        std::fs::write(&src, "package app\n").unwrap();
+
+        let profile = "\
+mode: set
+example.com/app/a.go:1.1,4000000000.1 1 1
+example.com/app/a.go:0.1,2.1 1 1
+example.com/app/a.go:10.1,5.1 1 1
+example.com/app/a.go:3.1,4.5 2 1
+";
+        let mut raw = Raw::new();
+        parse_go_profile(profile, dir.path(), &mut raw);
+        let lines = raw.get(&src).expect("valid block must still be parsed");
+        assert_eq!(lines.len(), 2);
+        assert!(lines.contains_key(&3) && lines.contains_key(&4));
+    }
+
+    #[test]
+    fn parse_lcov_rejects_non_finite_hit_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.rs");
+        std::fs::write(&src, "fn main() {}\n").unwrap();
+        let report = dir.path().join("lcov.info");
+
+        let lcov = format!(
+            "SF:{}\nDA:1,inf\nDA:2,NaN\nDA:3,2\nend_of_record\n",
+            src.display()
+        );
+        let mut raw = Raw::new();
+        parse_lcov(&lcov, &report, dir.path(), &mut raw);
+        let lines = raw.get(&src).expect("file entry parsed");
+        assert!(!lines[&1].hit, "inf must not count as covered");
+        assert!(!lines[&2].hit, "NaN must not count as covered");
+        assert!(lines[&3].hit, "finite positive hits count as covered");
+    }
+
+    #[test]
+    fn totals_computes_percentage_and_handles_empty() {
+        let empty = totals(vec![]);
+        assert_eq!(empty.total_lines, 0);
+        assert_eq!(empty.pct, 0.0);
+
+        let rep = totals(vec![IdeCoverageFile {
+            path: "a.rs".into(),
+            covered: vec![1, 2],
+            partial: vec![3],
+            missed: vec![4],
+        }]);
+        assert_eq!(rep.covered_lines, 3);
+        assert_eq!(rep.total_lines, 4);
+        assert_eq!(rep.pct, 75.0);
+    }
 }

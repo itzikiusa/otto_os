@@ -211,7 +211,10 @@ pub(crate) fn read_body(root: &str, rel: &str) -> Option<String> {
 
 impl SearchIndexes {
     pub(crate) fn evict_switcher(&self, vault_id: i64) {
-        self.switcher_cache.lock().unwrap().remove(&vault_id);
+        self.switcher_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&vault_id);
     }
 
     pub(crate) fn switcher_snapshot(
@@ -223,7 +226,10 @@ impl SearchIndexes {
     ) -> Arc<Vec<SwitchCand>> {
         let key = (graph_gen, ix as *const _ as usize, ix.records.len());
         {
-            let mut cache = self.switcher_cache.lock().unwrap();
+            let mut cache = self
+                .switcher_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some((cached_key, cached_gen, snap)) = cache.get(&vault_id) {
                 if *cached_key == key {
                     if *cached_gen == gen {
@@ -263,7 +269,7 @@ impl SearchIndexes {
         let snap = Arc::new(cands);
         self.switcher_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(vault_id, (key, gen, Arc::clone(&snap)));
         snap
     }
@@ -586,7 +592,13 @@ impl VaultEngine {
     /// `None` when the index is complete (or FTS5 is unavailable — search
     /// then uses title/path matching, a separate documented mode).
     pub(crate) async fn search_index_status(&self, id: i64) -> Option<SearchIndexStatus> {
-        let running = self.search_index.running.lock().unwrap().get(&id).cloned();
+        let running = self
+            .search_index
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned();
         if let Some(p) = running {
             let (indexed, total) = (
                 p.indexed.load(Ordering::Relaxed),
@@ -602,7 +614,14 @@ impl VaultEngine {
             // Counts not loaded yet, or nothing was missing (the common
             // verification pass): decide from the tables, never flash 0/0.
         }
-        if !self.fts_known_ready() || self.search_index.verified.lock().unwrap().contains(&id) {
+        if !self.fts_known_ready()
+            || self
+                .search_index
+                .verified
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&id)
+        {
             return None;
         }
         let (indexed, total) = self.store().fts_counts(id).await.ok()?;
@@ -623,11 +642,22 @@ impl VaultEngine {
         if self.search_index.no_auto_backfill.load(Ordering::Relaxed) {
             return;
         }
-        if !self.fts_known_ready() || self.search_index.verified.lock().unwrap().contains(&id) {
+        if !self.fts_known_ready()
+            || self
+                .search_index
+                .verified
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&id)
+        {
             return;
         }
         let progress = {
-            let mut running = self.search_index.running.lock().unwrap();
+            let mut running = self
+                .search_index
+                .running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if running.contains_key(&id) {
                 return;
             }
@@ -642,14 +672,28 @@ impl VaultEngine {
                 {
                     // Decide under the `running` lock: a rebuild that lands
                     // after this check finds no task and starts its own.
-                    let mut running = eng.search_index.running.lock().unwrap();
-                    if eng.search_index.rerun.lock().unwrap().remove(&id) {
+                    let mut running = eng
+                        .search_index
+                        .running
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if eng
+                        .search_index
+                        .rerun
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id)
+                    {
                         progress.indexed.store(0, Ordering::Relaxed);
                         progress.total.store(0, Ordering::Relaxed);
                         continue;
                     }
                     if res.is_ok() {
-                        eng.search_index.verified.lock().unwrap().insert(id);
+                        eng.search_index
+                            .verified
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(id);
                     }
                     running.remove(&id);
                 }
@@ -795,10 +839,19 @@ impl VaultEngine {
                 // Always clear and always refill: a backfill already running
                 // (e.g. the quick verification pass after start) used to turn
                 // the request into a silent no-op.
-                self.search_index.verified.lock().unwrap().remove(&id);
+                self.search_index
+                    .verified
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
                 #[cfg(test)]
                 {
-                    let hook = self.search_index.rebuild_race.lock().unwrap().take();
+                    let hook = self
+                        .search_index
+                        .rebuild_race
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
                     if let Some(hook) = hook {
                         hook(&self.search_index, id);
                     }
@@ -809,16 +862,28 @@ impl VaultEngine {
                     .map_err(dberr("vault.search_index.clear"))?;
                 tracing::info!(vault = id, "vault search index: rebuild requested");
                 let queued = {
-                    let running = self.search_index.running.lock().unwrap();
+                    let running = self
+                        .search_index
+                        .running
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     // A backfill that finished between the un-mark above and
                     // the clear marked the vault complete again: un-mark it
                     // under `running` (the lock that task decides under), or
                     // the kick below is a no-op and the emptied index stays
                     // empty while status reports it ready.
-                    self.search_index.verified.lock().unwrap().remove(&id);
+                    self.search_index
+                        .verified
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
                     let busy = running.contains_key(&id);
                     if busy {
-                        self.search_index.rerun.lock().unwrap().insert(id);
+                        self.search_index
+                            .rerun
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(id);
                     }
                     busy
                 };
@@ -865,7 +930,11 @@ impl VaultEngine {
             return;
         }
         let cached_entries: Vec<(String, Option<(FileRev, String)>)> = {
-            let cache = self.search_index.snippet_cache.lock().unwrap();
+            let cache = self
+                .search_index
+                .snippet_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             hits[..count]
                 .iter()
                 .map(|h| {
@@ -936,7 +1005,11 @@ impl VaultEngine {
                 .collect();
             match self.search_index.snippets(expr, &docs).await {
                 Ok(snips) => {
-                    let mut cache = self.search_index.snippet_cache.lock().unwrap();
+                    let mut cache = self
+                        .search_index
+                        .snippet_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     let total_bytes: usize = cache.values().map(|(_, s)| s.len() + 64).sum();
                     if cache.len().saturating_add(snips.len()) > SNIPPET_CACHE_CAP
                         || total_bytes > SNIPPET_CACHE_MAX_BYTES
@@ -1295,5 +1368,23 @@ mod tests {
             "edited file must bust cached snippet: {:?}",
             deploy_hit.snippet
         );
+    }
+
+    #[tokio::test]
+    async fn search_index_recovers_after_poisoned_locks() {
+        let (e, _dir, id) = fixture().await;
+        let poison = e.clone();
+        let _ = std::thread::spawn(move || {
+            let _a = poison.search_index.running.lock().unwrap();
+            let _b = poison.search_index.verified.lock().unwrap();
+            let _c = poison.search_index.snippet_cache.lock().unwrap();
+            let _d = poison.search_index.switcher_cache.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        e.search_index.evict_switcher(id);
+        let _ = e.search_index_status(id).await;
+        let page = e.search_page("ws", id, &req("deployment")).await.unwrap();
+        assert!(!page.hits.is_empty());
     }
 }

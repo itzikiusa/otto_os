@@ -1,3 +1,8 @@
+<script module lang="ts">
+  const RADAR_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  const fmtRadarTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : RADAR_FULL_FMT.format(d); };
+</script>
+
 <script lang="ts">
   // Unified "Fires next" radar + one-click "Pause all automations…" kill switch
   // across workspace scheduled tasks and personal agent routines (E-15).
@@ -28,13 +33,19 @@
    *  workspace has 0 agents or when loading fails (Perf #149 / Codex UX #139). */
   let agentState = $state<'uninitialized' | 'loading' | 'ready' | 'error'>('uninitialized');
   let agentStateWs = $state<string | null>(null);
+  let agentLoadError = $state<string | null>(null);
+  let agentLoadSeq = 0;
 
   async function loadWsAgents(id: string): Promise<void> {
+    const seq = ++agentLoadSeq;
     agentStateWs = id;
     agentState = 'loading';
+    agentLoadError = null;
     await personalAgents.loadAgents(id);
-    if (wsId !== id) return;
-    agentState = personalAgents.agentsError ? 'error' : 'ready';
+    if (seq !== agentLoadSeq || wsId !== id) return;
+    const err = personalAgents.agentsError;
+    agentLoadError = err;
+    agentState = err ? 'error' : 'ready';
   }
 
   // Live run events keep task status and routine next-runs current while the
@@ -45,8 +56,10 @@
   $effect(() => {
     const id = wsId;
     if (!id) {
+      agentLoadSeq++;
       agentStateWs = null;
       agentState = 'uninitialized';
+      agentLoadError = null;
       return;
     }
     if (agentStateWs === id && agentState !== 'uninitialized') return;
@@ -57,7 +70,7 @@
 
   const wsAgents = $derived(personalAgents.agents.filter((a) => a.workspace_id === wsId));
   const upcoming = $derived(buildFiresNext(tasks, wsAgents, personalAgents.schedulesByAgent));
-  const agentsLoadError = $derived(agentStateWs === wsId ? personalAgents.agentsError : null);
+  const agentsLoadError = $derived(agentStateWs === wsId ? agentLoadError : null);
   // Tasks and routines have independent reads. A task alone isn't cached routine data.
   const hasCachedRoutine = $derived(upcoming.some((item) => item.kind === 'routine'));
   const active = $derived(countActiveAutomations(scheduledTasks.listError ? [] : tasks, agentsLoadError ? [] : wsAgents, personalAgents.schedulesByAgent));
@@ -141,7 +154,7 @@
               <span class="radar-title" dir="auto">{item.title}</span>
               <span class="radar-sub" dir="auto">{item.subtitle}</span>
               <span class="grow"></span>
-              <span class="radar-when" title={new Date(item.nextAt).toLocaleString()}><RelTime iso={item.nextAt} /></span>
+              <span class="radar-when" title={fmtRadarTime(item.nextAt)}><RelTime iso={item.nextAt} /></span>
             </button>
           </li>
         {/each}

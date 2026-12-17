@@ -1271,3 +1271,55 @@ fn the_gates_command_fails_without_a_fresh_report_and_keeps_failed_gate_rows() {
     assert!(!run("crash"), "no fresh report fails the step");
     assert!(!ctx.join("gates.md").exists(), "nothing stale appended");
 }
+
+#[test]
+fn perf_guard_optimize_report_and_check_indexed_large_dag() {
+    // 80-node DAG with 6 conditional edges (64 combinations) and 25 step references:
+    // previously O(65 * |R| * |V| * |E| + |V|^2 * |E|); now pre-indexed O(65*(V+E) + V*(V+E)).
+    let mut nodes: Vec<(String, &'static str, String, Value)> = Vec::new();
+    let mut edges: Vec<(String, String, Option<&'static str>)> = Vec::new();
+    nodes.push(("n0".into(), "manual_trigger", "Start".into(), json!({})));
+    for i in 1..80usize {
+        let prompt = if i > 50 {
+            format!("Verify step{} and step{} outputs.", i - 50, i - 40)
+        } else {
+            format!("Process item {i} and write out-{i}.md")
+        };
+        nodes.push((
+            format!("n{i}"),
+            "agent_prompt",
+            format!("Step {i}"),
+            json!({"provider": "claude", "prompt": prompt}),
+        ));
+        let cond = if i <= 6 {
+            Some("output.ok == true")
+        } else {
+            None
+        };
+        edges.push((format!("n{}", i - 1), format!("n{i}"), cond));
+        if i > 2 {
+            edges.push((format!("n{}", i - 2), format!("n{i}"), None));
+        }
+    }
+    let node_refs: Vec<(&str, &str, &str, Value)> = nodes
+        .iter()
+        .map(|(id, k, name, p)| (id.as_str(), *k, name.as_str(), p.clone()))
+        .collect();
+    let edge_refs: Vec<(&str, &str, Option<&str>)> = edges
+        .iter()
+        .map(|(s, t, c)| (s.as_str(), t.as_str(), *c))
+        .collect();
+    let g = wf(&node_refs, &edge_refs);
+
+    let start = std::time::Instant::now();
+    assert!(check(&g.graph, &g.graph, &[], &opts()).is_ok());
+    let checks = report(&g.graph, &g.graph, &opts());
+    let elapsed = start.elapsed();
+
+    assert_eq!(checks.files.len(), 80);
+    assert!(checks.numbering.iter().all(|r| r.ok));
+    assert!(
+        elapsed < std::time::Duration::from_millis(250),
+        "indexed check+report on 80-node 64-combo DAG took {elapsed:?}"
+    );
+}

@@ -120,7 +120,7 @@
   const active = $derived(open.includes(threads.inspectorTab) ? threads.inspectorTab : open[0] ?? null);
   // Restored tabs are labels until selected. Retain visited views for instant
   // return, but never prefetch a different thread's files, changes or browser.
-  let visited = $state<ThreadsInspectorTab[]>([]);
+  let visited = $state.raw<ThreadsInspectorTab[]>([]);
   let lastKey = '';
   $effect.pre(() => {
     const scope = wsKey, shown = active, ids = open, visible = threads.inspectorVisible;

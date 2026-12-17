@@ -423,10 +423,27 @@ impl SessionManager {
 /// non-empty line — what the TUI must echo back for the paste to count.
 pub(crate) fn paste_probe(prompt: &str) -> String {
     let line = prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let norm: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
     // TUIs wrap/truncate long lines; 40 chars is short enough to survive that
-    // and long enough not to match boilerplate.
-    norm.chars().take(40).collect()
+    // and long enough not to match boilerplate. Stream up to 40 chars (`O(40)`).
+    let mut out = String::with_capacity(48);
+    let mut chars = 0usize;
+    for word in line.split_whitespace() {
+        if chars > 0 {
+            if chars == 40 {
+                break;
+            }
+            out.push(' ');
+            chars += 1;
+        }
+        for ch in word.chars() {
+            if chars == 40 {
+                return out;
+            }
+            out.push(ch);
+            chars += 1;
+        }
+    }
+    out
 }
 
 /// True once the screen contains `probe` (whitespace-normalized) or a paste
@@ -441,9 +458,8 @@ const PASTE_RAW_TAIL_CAP: usize = 64 * 1024;
 
 fn paste_echoed_sync(h: &otto_pty::PtyHandle, probe: &str) -> bool {
     let rows = h.screen_rows();
-    if [rows.join(" "), rows.concat()]
-        .iter()
-        .any(|text| screen_shows_paste(&normalize_ws(text), probe))
+    if screen_shows_paste(&normalize_ws(&rows.join(" ")), probe)
+        || screen_shows_paste(&normalize_ws(&rows.concat()), probe)
     {
         return true;
     }
@@ -453,8 +469,8 @@ fn paste_echoed_sync(h: &otto_pty::PtyHandle, probe: &str) -> bool {
     } else {
         &raw
     };
-    let tail = strip_ansi(tail_slice);
-    screen_shows_paste(&normalize_ws(&tail), probe)
+    let tail = strip_ansi_and_normalize_ws(tail_slice);
+    screen_shows_paste(&tail, probe)
 }
 
 async fn paste_echoed_async(manager: &SessionManager, sid: &Id, probe: &str) -> bool {
@@ -470,21 +486,42 @@ async fn paste_echoed_async(manager: &SessionManager, sid: &Id, probe: &str) -> 
         .unwrap_or(false)
 }
 
-/// Escape-free printable text of a screen snapshot (control bytes dropped,
-/// line breaks and tabs as spaces).
+/// Escape-free, whitespace-normalized printable text of a screen snapshot in
+/// one pass (control bytes dropped, whitespace collapsed to single spaces).
+fn strip_ansi_and_normalize_ws(bytes: &[u8]) -> String {
+    let stripped = otto_core::text::strip_ansi_bytes(bytes);
+    let mut out = String::with_capacity(stripped.len());
+    let mut pending_space = false;
+    for c in stripped.chars() {
+        if matches!(c, '\n' | '\r' | '\t') || (!c.is_control() && c.is_whitespace()) {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else if !c.is_control() {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 fn strip_ansi(bytes: &[u8]) -> String {
-    otto_core::text::strip_ansi_bytes(bytes)
-        .chars()
-        .filter_map(|c| match c {
-            '\n' | '\r' | '\t' => Some(' '),
-            c if c.is_control() => None,
-            c => Some(c),
-        })
-        .collect()
+    strip_ansi_and_normalize_ws(bytes)
 }
 
 fn normalize_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// True while the TUI has drawn something within [`PASTE_BUSY_QUIET`] — a
@@ -604,5 +641,21 @@ mod tests {
         // have no fail-fast path and would otherwise never send their prompt.
         assert_eq!(tui_ready(true, false, true, false), Some(true));
         assert_eq!(tui_ready(true, false, false, false), None);
+    }
+
+    #[test]
+    fn perf_guard_paste_probe_and_strip_ansi_normalize_ws_parity() {
+        assert_eq!(
+            paste_probe("\n\n  hello   world\tfrom   otto  "),
+            "hello world from otto"
+        );
+        let long_line = format!("  {}  tail", "a".repeat(5_000));
+        assert_eq!(paste_probe(&long_line), "a".repeat(40));
+        let raw = b"\x1b[32mhello\x1b[0m\r\n\t  world\x07  !";
+        assert_eq!(strip_ansi_and_normalize_ws(raw), "hello world !");
+        assert_eq!(
+            strip_ansi_and_normalize_ws(b"foo\x0cbar\x0bbaz"),
+            "foobarbaz"
+        );
     }
 }

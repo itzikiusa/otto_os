@@ -10,8 +10,8 @@ import type { IdeNetworkBridgeConfig } from '../store/ideTypes';
 import { describeProdBridgeTarget, isProdEnvironment, type ProdBridgeTargetInfo } from './networkBridgeModel';
 
 class BridgeEnvironmentCache {
-  clusters = $state<K8sCluster[]>([]);
-  sshConns = $state<Connection[]>([]);
+  clusters = $state.raw<K8sCluster[]>([]);
+  sshConns = $state.raw<Connection[]>([]);
   private clustersLoaded = false;
   private clustersLoadFailed = false;
   private sshLoadFailed = false;

@@ -48,7 +48,15 @@ export function seriesAt(a: string, b: string | null | undefined, k: number): st
  *  fill every cell. `valueAt` is what a cell shows now (null = NULL). */
 export function planFill(kind: FillKind, cells: readonly CellRef[], valueAt: (c: CellRef) => string | null, now = new Date()): (CellRef & { value: string | null })[] {
   const byCol = new Map<number, CellRef[]>();
-  for (const c of cells) byCol.set(c.colIdx, [...(byCol.get(c.colIdx) ?? []), c]);
+  for (let i = 0; i < cells.length; i++) {
+    const c = cells[i];
+    let bucket = byCol.get(c.colIdx);
+    if (!bucket) {
+      bucket = [];
+      byCol.set(c.colIdx, bucket);
+    }
+    bucket.push(c);
+  }
   const stamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
   const out: (CellRef & { value: string | null })[] = [];
   for (const col of byCol.values()) {

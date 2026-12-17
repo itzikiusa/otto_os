@@ -84,6 +84,17 @@ export function collectAllTags(tagsMap: Map<string, string[]>): string[] {
   return [...set].sort();
 }
 
+const STORY_COLLATOR = new Intl.Collator();
+const storyHaystackCache = new WeakMap<ProductStory, { tags: string[]; hay: string }>();
+
+function storyHaystack(s: ProductStory, tags: string[]): string {
+  const cached = storyHaystackCache.get(s);
+  if (cached && cached.tags === tags) return cached.hay;
+  const hay = `${s.title}\0${s.source_key ?? ''}\0${s.folder ?? ''}\0${tags.join('\0')}`.toLowerCase();
+  storyHaystackCache.set(s, { tags, hay });
+  return hay;
+}
+
 export function filterStories(
   stories: ProductStory[],
   tagsMap: Map<string, string[]>,
@@ -96,12 +107,7 @@ export function filterStories(
     const tags = tagsMap.get(s.id) ?? [];
     if (tag !== null && !tags.includes(tag)) return false;
     if (!q) return true;
-    return (
-      s.title.toLowerCase().includes(q) ||
-      (s.source_key ?? '').toLowerCase().includes(q) ||
-      (s.folder ?? '').toLowerCase().includes(q) ||
-      tags.some((t) => t.toLowerCase().includes(q))
-    );
+    return storyHaystack(s, tags).includes(q);
   });
 }
 
@@ -121,7 +127,7 @@ export function computeStageCounts(stories: ProductStory[]): [string, number][] 
 }
 
 export function computeRecentStories(stories: ProductStory[], limit = 8): ProductStory[] {
-  return [...stories].sort((a, b) => (b.updated_at ?? '').localeCompare(a.updated_at ?? '')).slice(0, limit);
+  return [...stories].sort((a, b) => STORY_COLLATOR.compare(b.updated_at ?? '', a.updated_at ?? '')).slice(0, limit);
 }
 
 export function buildStoryMenuItems(opts: {
@@ -185,3 +191,20 @@ export function buildMoveToEpicMenuItems(
   if (!items.length) items.push({ label: 'No other top-level story to move under', disabled: true });
   return items;
 }
+
+/**
+ * Capture the submenu target synchronously before `setTimeout(..., 0)` clears
+ * `event.currentTarget`. Keyboard triggers and small button clicks return the
+ * anchor `Element` (or `null` when unavailable so `ctxMenu.showAt` falls back
+ * to the last live trigger / viewport centre instead of `(0, 0)`).
+ */
+export function captureSubMenuTarget(
+  e: MouseEvent | KeyboardEvent,
+): MouseEvent | Element | null {
+  const el = e.currentTarget instanceof Element ? e.currentTarget : null;
+  const keyboard = !('clientX' in e) || (e.type === 'click' && (e as MouseEvent).detail === 0);
+  if (keyboard) return el;
+  if (el && e.type === 'click' && el.getBoundingClientRect().height <= 48) return el;
+  return e as MouseEvent;
+}
+

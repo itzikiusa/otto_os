@@ -115,7 +115,7 @@
       void loadServers();
     }),
   );
-  let servers = $state<McpServerDetail[]>(
+  let servers = $state.raw<McpServerDetail[]>(
     untrack(() => (ws.currentId && mcpUiState.wsId === ws.currentId && mcpUiState.loaded ? mcpUiState.servers : [])),
   );
   let serversWsId = $state<string | null>(
@@ -126,7 +126,7 @@
   /** Failed server-list load — ServersTab renders it inline with Retry. */
   let loadError = $state<string | null>(null);
   /** The pending requests (shared across the badge, landing, and Approvals queue). */
-  let approvals = $state<McpApproval[] | null>(null);
+  let approvals = $state.raw<McpApproval[] | null>(null);
   let approvalsError = $state<string | null>(null);
   let approvalsCount = $state<number | null>(null);
   let approvalsHasMore = $state(false);

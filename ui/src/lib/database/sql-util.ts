@@ -188,13 +188,15 @@ export function maskQueryPlaceholders(sql: string): { masked: string; tokens: st
   return { masked, tokens };
 }
 
+const PLACEHOLDER_TOKEN_RE = /ottoph(\d+)z/gi;
+
 /** Inverse of [`maskQueryPlaceholders`] — restore the original placeholders. */
 export function unmaskQueryPlaceholders(sql: string, tokens: string[]): string {
-  let out = sql;
-  for (let i = 0; i < tokens.length; i++) {
-    out = out.replace(new RegExp(`ottoph${i}z`, 'gi'), () => tokens[i]);
-  }
-  return out;
+  if (tokens.length === 0) return sql;
+  return sql.replace(PLACEHOLDER_TOKEN_RE, (m, idx: string) => {
+    const n = Number(idx);
+    return n < tokens.length ? tokens[n] : m;
+  });
 }
 
 

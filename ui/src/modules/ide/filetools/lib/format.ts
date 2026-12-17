@@ -49,10 +49,20 @@ function withEol(out: string, original: string): string {
   return endsWithNewline(original) ? `${body}\n` : body;
 }
 
+const HEX4_RE = /[0-9a-fA-F]{4}/y;
+const JSON_NUM_RE = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+
 function lineColAt(text: string, pos: number): { line: number; col: number } {
-  const before = text.slice(0, Math.max(0, Math.min(pos, text.length)));
-  const lines = before.split('\n');
-  return { line: lines.length, col: lines[lines.length - 1].length + 1 };
+  const end = Math.max(0, Math.min(pos, text.length));
+  let line = 1;
+  let lastNl = -1;
+  for (let i = 0; i < end; i++) {
+    if (text.charCodeAt(i) === 10) {
+      line++;
+      lastNl = i;
+    }
+  }
+  return { line, col: end - lastNl };
 }
 
 /** Pull a position out of a JSON.parse error across engine message formats:
@@ -88,7 +98,8 @@ export function jsonErrorOffset(text: string): number {
       if (text[i] === '\\') {
         i++;
         if (text[i] === 'u') {
-          if (!/^[0-9a-fA-F]{4}$/.test(text.slice(i + 1, i + 5))) fail();
+          HEX4_RE.lastIndex = i + 1;
+          if (!HEX4_RE.test(text)) fail();
           i += 4;
         } else if (!'"\\/bfnrt'.includes(text[i] ?? '')) fail();
       } else if (text.charCodeAt(i) < 0x20) fail();
@@ -98,7 +109,8 @@ export function jsonErrorOffset(text: string): number {
     i++;
   };
   const num = () => {
-    const m = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/.exec(text.slice(i, i + 400));
+    JSON_NUM_RE.lastIndex = i;
+    const m = JSON_NUM_RE.exec(text);
     if (!m) fail();
     else i += m[0].length;
   };

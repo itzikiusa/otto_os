@@ -17,7 +17,7 @@
   const sid = $derived(target?.().sessionId);
   // null keeps the slot of a file the daemon could not serve, so it shows an
   // error line instead of vanishing and renumbering the rest.
-  let fileUrls = $state<(string | null)[]>([]);
+  let fileUrls = $state.raw<(string | null)[]>([]);
   $effect(() => {
     const n = files.length;
     if (!sid || !itemId || n === 0) return;
@@ -41,7 +41,7 @@
   });
   const sources = $derived([...toolImageSources(images), ...fileUrls]);
   let selected = $state<string | null>(null);
-  let failed = $state<string[]>([]);
+  let failed = $state.raw<string[]>([]);
 </script>
 
 {#if sources.length}

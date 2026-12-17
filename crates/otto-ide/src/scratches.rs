@@ -362,7 +362,12 @@ pub async fn list(root: &Path, query: Option<&str>) -> Result<Vec<ScratchFile>> 
         .map(|q| q.trim().to_lowercase())
         .filter(|q| !q.is_empty())
     {
-        files.retain(|f| f.path.to_lowercase().contains(&q));
+        if q.is_ascii() {
+            let nb = q.as_bytes();
+            files.retain(|f| contains_ascii_ci_lower(&f.path, nb));
+        } else {
+            files.retain(|f| f.path.to_lowercase().contains(&q));
+        }
     }
     files.sort_by(|a, b| {
         b.modified_at
@@ -370,6 +375,29 @@ pub async fn list(root: &Path, query: Option<&str>) -> Result<Vec<ScratchFile>> 
             .then_with(|| a.path.cmp(&b.path))
     });
     Ok(files)
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` is
+/// already ASCII-lowercased bytes).
+pub(crate) fn contains_ascii_ci_lower(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if needle_lower.len() > hb.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_hi = first.to_ascii_uppercase();
+    for i in 0..=(hb.len() - needle_lower.len()) {
+        let b = hb[i];
+        if (b == first || b == first_hi)
+            && hb[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Serialize)]

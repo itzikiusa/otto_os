@@ -1124,17 +1124,23 @@ pub fn p95_from_buckets(rows: &[(String, f64)]) -> Option<f64> {
     let mut b: Vec<(f64, f64)> = rows
         .iter()
         .filter_map(|(le, d)| {
+            if !d.is_finite() || *d < 0.0 {
+                return None;
+            }
             let bound = match le.as_str() {
                 "+Inf" | "Inf" => f64::INFINITY,
                 s => s.parse::<f64>().ok()?,
             };
+            if bound.is_nan() || bound < 0.0 {
+                return None;
+            }
             Some((bound, *d))
         })
         .collect();
     if b.is_empty() {
         return None;
     }
-    b.sort_by(|a, c| a.0.partial_cmp(&c.0).unwrap_or(std::cmp::Ordering::Equal));
+    b.sort_by(|a, c| a.0.total_cmp(&c.0));
     let total = b.iter().map(|x| x.1).fold(0.0_f64, f64::max);
     if total <= 0.0 {
         return None;
@@ -1499,5 +1505,18 @@ mod tests {
         assert_eq!(p95_from_buckets(&[("+Inf".into(), 0.0)]), None);
         let only_inf = vec![("0.25".to_string(), 10.0), ("+Inf".to_string(), 100.0)];
         assert_eq!(p95_from_buckets(&only_inf), Some(250.0));
+
+        // Non-finite / negative bounds and counts are rejected cleanly without corrupting sort.
+        let dirty = vec![
+            ("NaN".to_string(), 1000.0),
+            ("-Inf".to_string(), 50.0),
+            ("-0.5".to_string(), 25.0),
+            ("0.2".to_string(), f64::NAN),
+            ("0.1".to_string(), 50.0),
+            ("0.5".to_string(), 100.0),
+            ("+Inf".to_string(), 100.0),
+        ];
+        let p = p95_from_buckets(&dirty).unwrap();
+        assert!(p.is_finite() && (p - 460.0).abs() < 0.01, "got {p}");
     }
 }

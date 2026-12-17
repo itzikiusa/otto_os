@@ -415,8 +415,12 @@ function pmItem(r: ApiRequest): Record<string, unknown> {
     if (r.body_mode === 'json' || r.body_mode === 'raw') {
       request.body = { mode: 'raw', raw: r.body, options: { raw: { language: r.body_mode === 'json' ? 'json' : 'text' } } };
     } else if (r.body_mode === 'form') {
+      const safeDec = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
       request.body = { mode: 'urlencoded', urlencoded: r.body.split('&').filter(Boolean).map((p) => {
-        const [k, v] = p.split('='); return { key: decodeURIComponent(k ?? ''), value: decodeURIComponent(v ?? '') };
+        const eq = p.indexOf('=');
+        const k = eq === -1 ? p : p.slice(0, eq);
+        const v = eq === -1 ? '' : p.slice(eq + 1);
+        return { key: safeDec(k), value: safeDec(v) };
       }) };
     } else if (r.body_mode === 'multipart') {
       try {

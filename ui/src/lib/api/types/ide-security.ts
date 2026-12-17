@@ -180,6 +180,18 @@ export interface SecurityScanDetail {
   finding_count?: number | null;
 }
 
+export interface SecurityVerifierLanguageCoverage {
+  language: string;
+  module: string;
+  count: number;
+}
+
+export interface SecurityVerifierCatalog {
+  verifier_version: string;
+  total_frameworks: number;
+  languages: SecurityVerifierLanguageCoverage[];
+}
+
 export interface ProjectScans {
   settings: ScanSettings;
   engine: SecurityEngineVersion | null;
@@ -190,6 +202,7 @@ export interface ProjectScans {
   gitleaks?: SecurityEngineVersion | null;
   govulncheck?: SecurityEngineVersion | null;
   zap?: SecurityEngineVersion | null;
+  verifier_catalog?: SecurityVerifierCatalog | null;
   schedule: SecuritySchedule | null;
   baseline: string | null;
   roots?: string[];

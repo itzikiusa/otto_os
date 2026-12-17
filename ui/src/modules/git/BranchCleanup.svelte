@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   // Bulk branch delete: tick many local branches (optionally with their
   // upstream copies) or remote branches and delete them in one go. The
   // checked-out branch, the default branch (main / master / the repo's base)
@@ -18,6 +18,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { toastError } from '../../lib/toastError';
   import { plural } from '../../lib/plural';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import {
     describeRemoteTargets,
     isStale,
@@ -51,7 +52,7 @@
   let tab = $state<Tab>(untrack(() => initialTab));
   let filter = $state('');
   let alsoRemote = $state(false);
-  let picked = $state(
+  let picked = $state.raw(
     untrack(
       () =>
         new Set<string>(
@@ -60,7 +61,7 @@
     ),
   );
   let busy = $state(false);
-  let results = $state<BranchDeleteResult[] | null>(null);
+  let results = $state.raw<BranchDeleteResult[] | null>(null);
   /** What each row of `results` sent (the daemon answers in item order) — a
    *  "force" follow-up re-sends those rows; a name alone can be local AND remote. */
   let sent = $state.raw<BranchDeleteItem[]>([]);
@@ -69,9 +70,23 @@
   const remoteNames = $derived(new Set(refs.remote.map((b) => b.name)));
   const isGone = (b: RefBranch): boolean => !b.remote && !!b.upstream_gone;
   const rows = $derived(tab === 'local' ? refs.local : refs.remote);
-  const visible = $derived(
-    rows.filter((b) => !filter.trim() || b.name.toLowerCase().includes(filter.trim().toLowerCase())),
-  );
+  const branchLowerCache = new WeakMap<RefBranch, string>();
+  const branchLower = (b: RefBranch): string => {
+    let low = branchLowerCache.get(b);
+    if (low === undefined) { low = b.name.toLowerCase(); branchLowerCache.set(b, low); }
+    return low;
+  };
+  const visible = $derived.by(() => {
+    const q = filter.trim().toLowerCase();
+    return q ? rows.filter((b) => branchLower(b).includes(q)) : rows;
+  });
+  let listEl = $state<HTMLDivElement | null>(null);
+  const bcLw = new ListWindow('.bc-row', { min: 80, overscan: 15, rowH: 28, selfScroll: true });
+  const bcWin = $derived(bcLw.range(visible.length));
+  $effect(() => {
+    void bcWin;
+    bcLw.measure(listEl);
+  });
   const selectable = $derived(visible.filter((b) => protectionReason(b, ctx) === null));
   const mergedSelectable = $derived(
     selectable.filter((b) => b.merged_into_base || (b.merged_into?.length ?? 0) > 0),
@@ -120,32 +135,43 @@
     picked = new Set();
   }
 
-  async function send(items: BranchDeleteItem[]): Promise<BranchDeleteResult[] | null> {
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; });
+
+  async function send(items: BranchDeleteItem[], targetRepo = repoId): Promise<BranchDeleteResult[] | null> {
+    if (busy || destroyed || repoId !== targetRepo) return null;
     busy = true;
     try {
-      const resp = await api.post<BranchDeleteResp>(`/repos/${repoId}/branches/delete`, { items });
-      ondone(resp.status);
+      const resp = await api.post<BranchDeleteResp>(`/repos/${encodeURIComponent(targetRepo)}/branches/delete`, { items });
+      if (!destroyed && repoId === targetRepo) ondone(resp.status);
       return resp.results;
     } catch (e) {
-      toastError('Couldn’t delete the branches', e);
+      if (!destroyed) toastError('Couldn’t delete the branches', e);
       return null;
     } finally {
-      busy = false;
+      if (!destroyed) busy = false;
     }
   }
 
   /** G-006: recreate the deleted local branches at the tips the daemon reported. */
-  async function restore(rs: BranchDeleteResult[]): Promise<void> {
+  async function restore(rs: BranchDeleteResult[], targetRepo = repoId): Promise<void> {
+    const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
     let status: RepoStatusResp | null = null;
-    for (const r of rs) status = await api.post<RepoStatusResp>(`/repos/${repoId}/branch`, { name: r.name, start_point: r.tip, checkout: false });
-    if (status) ondone(status);
-    toasts.success(`Restored ${plural(rs.length, 'local branch', 'local branches')}`);
+    try {
+      for (const r of rs) {
+        status = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(targetRepo)}/branch`, { name: r.name, start_point: r.tip, checkout: false });
+      }
+      if (status && !isDestroyed() && repoId === targetRepo) ondone(status);
+      toasts.success(`Restored ${plural(rs.length, 'local branch', 'local branches')}`);
+    } catch (e) {
+      if (typeof toastError === 'function') toastError('Couldn’t restore deleted branches', e);
+    }
   }
 
-  function report(rs: BranchDeleteResult[]): void {
+  function report(rs: BranchDeleteResult[], targetRepo = repoId): void {
     const s = summarizeDelete(rs);
     const back = rs.filter((r) => r.local_deleted && r.tip);
-    const action = back.length > 0 ? { label: rs.some((r) => r.remote_deleted) ? 'Restore local' : 'Undo', run: () => restore(back) } : undefined;
+    const action = back.length > 0 ? { label: rs.some((r) => r.remote_deleted) ? 'Restore local' : 'Undo', run: () => restore(back, targetRepo) } : undefined;
     if (s.failed.length === 0) toasts.push('success', `Deleted ${plural(s.okCount, 'branch', 'branches')}`, undefined, 8000, { action });
     else if (rs.some((r) => r.local_deleted || r.remote_deleted)) {
       const partial = s.failed.some((r) => r.local_deleted || r.remote_deleted);
@@ -156,7 +182,8 @@
   }
 
   async function deleteSelected(): Promise<void> {
-    if (selected.length === 0) return;
+    if (busy || selected.length === 0) return;
+    const targetRepo = repoId;
     const unmerged = selLocal.filter(isUnmerged).map((b) => b.name);
     let forceUnmerged = false;
     if (unmerged.length > 0) {
@@ -164,7 +191,7 @@
         `${plural(unmerged.length, 'branch', 'branches')} ${unmerged.length === 1 ? 'has' : 'have'} commits that aren’t in ${refs.base_branch ?? 'the default branch'} or any integration branch:\n\n${unmerged.map((n) => `• ${n}`).join('\n')}\n\nForce-deleting drops those commits from this repo. This cannot be undone.`,
         { title: 'Force-delete unmerged branches', confirmLabel: `Force delete ${unmerged.length}`, danger: true },
       );
-      if (!forceUnmerged) return;
+      if (!forceUnmerged || destroyed || busy || repoId !== targetRepo) return;
     }
     const plan = planBranchDelete(selected, { alsoRemote, forceUnmerged, liveRemotes: remoteNames });
     const remoteCount = [...plan.remoteTargets.values()].reduce((n, l) => n + l.length, 0);
@@ -176,25 +203,26 @@
         who: 'Everyone with access to the remote loses these branches; open pull requests from them may close.',
         danger: true,
       });
-      if (!ok) return;
+      if (!ok || destroyed || busy || repoId !== targetRepo) return;
     } else if (unmerged.length === 0) {
       const names = selLocal.map((b) => b.name);
       const ok = await confirmer.ask(
         `Delete ${plural(names.length, 'local branch', 'local branches')}?\n\n${names.map((n) => `• ${n}`).join('\n')}`,
         { title: 'Delete branches', confirmLabel: `Delete ${names.length}`, danger: true },
       );
-      if (!ok) return;
+      if (!ok || destroyed || busy || repoId !== targetRepo) return;
     }
-    const rs = await send(plan.items);
-    if (!rs) return;
+    const rs = await send(plan.items, targetRepo);
+    if (!rs || destroyed || repoId !== targetRepo) return;
     sent = plan.items;
     results = rs;
-    report(rs);
+    report(rs, targetRepo);
   }
 
   async function forceRetry(): Promise<void> {
     const prev = results;
-    if (!prev) return;
+    if (busy || !prev) return;
+    const targetRepo = repoId;
     const idx = prev.flatMap((r, i) => (r.error && r.needs_force ? [i] : []));
     const names = idx.map((i) => prev[i].name);
     if (names.length === 0) return;
@@ -202,14 +230,14 @@
       `Git refused to delete ${names.length === 1 ? 'this branch' : 'these branches'} because ${names.length === 1 ? 'it isn’t' : 'they aren’t'} fully merged:\n\n${names.map((n) => `• ${n}`).join('\n')}\n\nForce-delete and drop the unmerged commits? This cannot be undone.`,
       { title: 'Force-delete unmerged branches', confirmLabel: `Force delete ${names.length}`, danger: true },
     );
-    if (!ok) return;
+    if (!ok || destroyed || busy || repoId !== targetRepo) return;
     const items = idx.map((i) => ({ ...sent[i], force: true }));
-    const rs = await send(items);
-    if (!rs) return;
+    const rs = await send(items, targetRepo);
+    if (!rs || destroyed || repoId !== targetRepo) return;
     const next = [...prev];
     idx.forEach((i, k) => { next[i] = rs[k]; sent[i] = items[k]; });
     results = next;
-    report(rs);
+    report(rs, targetRepo);
   }
 
   function badge(b: RefBranch): string {
@@ -279,8 +307,9 @@
           {/if}
         </div>
       </div>
-      <div class="list" role="list">
-        {#each visible as b (branchKey(b))}
+      <div class="list" role="list" bind:this={listEl} bind:clientHeight={bcLw.viewH} onscroll={bcLw.onscroll}>
+        {#if bcWin.top}<div style:height="{bcWin.top}px" aria-hidden="true"></div>{/if}
+        {#each visible.slice(bcWin.start, bcWin.end) as b (branchKey(b))}
           {@const key = branchKey(b)}
           {@const why = protectionReason(b, ctx)}
           {@const mark = badge(b)}
@@ -310,6 +339,7 @@
         {:else}
           <EmptyState icon="branch" title={filter ? 'No branches match' : tab === 'local' ? 'No local branches' : 'No remote branches'} variant="panel" headingLevel={4} />
         {/each}
+        {#if bcWin.bottom}<div style:height="{bcWin.bottom}px" aria-hidden="true"></div>{/if}
       </div>
       {#if selLocal.length > 0}
         <label class="chk opt">

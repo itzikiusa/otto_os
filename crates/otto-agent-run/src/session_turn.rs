@@ -1146,7 +1146,14 @@ fn claude_tasks_dir(cwd_canon: &str, psid: &str) -> Option<std::path::PathBuf> {
 /// Collapse every run of whitespace to a single space, so a paste reflow / newline
 /// differences don't defeat a substring match.
 fn normalize_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// A normalized, distinctive slice of `prompt` to look for in claude's recorded

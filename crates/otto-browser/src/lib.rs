@@ -533,7 +533,7 @@ impl BrowserService {
     }
 
     fn is_denylisted(&self, host: &str) -> bool {
-        let denylist = self.denylist.lock().expect("denylist mutex poisoned");
+        let denylist = self.denylist.lock().unwrap_or_else(|e| e.into_inner());
         match denylist.get(host) {
             // Past the window the host is probed again; a failed probe bumps
             // the count and re-arms `last` (see `record_failure`).
@@ -545,7 +545,7 @@ impl BrowserService {
     }
 
     fn record_failure(&self, host: &str) {
-        let mut denylist = self.denylist.lock().expect("denylist mutex poisoned");
+        let mut denylist = self.denylist.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if let Some(entry) = denylist.get_mut(host) {
             // Preserve the failed probe's accumulated count so a host whose
@@ -570,7 +570,7 @@ impl BrowserService {
     }
 
     fn clear_failures(&self, host: &str) {
-        let mut denylist = self.denylist.lock().expect("denylist mutex poisoned");
+        let mut denylist = self.denylist.lock().unwrap_or_else(|e| e.into_inner());
         denylist.remove(host);
     }
 }
@@ -818,7 +818,7 @@ struct PageGate<'a> {
 
 impl Drop for PageGate<'_> {
     fn drop(&mut self) {
-        let mut gates = self.cache.gates.lock().expect("page cache gates poisoned");
+        let mut gates = self.cache.gates.lock().unwrap_or_else(|e| e.into_inner());
         if Arc::strong_count(&self.lock) <= 2 {
             gates.remove(&self.key);
         }
@@ -833,7 +833,7 @@ impl PageCache {
     /// A live entry for `key` — and, with `newer_than`, only one rendered
     /// after that instant.
     fn get(&self, key: &str, newer_than: Option<Instant>) -> Option<Arc<Page>> {
-        let mut inner = self.inner.lock().expect("page cache poisoned");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ttl = self.ttl();
         let hit = inner.entries.get(key).and_then(|e| {
             let live = e.at.elapsed() < ttl;
@@ -857,7 +857,7 @@ impl PageCache {
         if bytes > PAGE_CACHE_MAX_BYTES {
             return;
         }
-        let mut inner = self.inner.lock().expect("page cache poisoned");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // In-flight redirects can end on any host. Across an invalidation,
         // let the caller read its result but never repopulate a stale cache.
         if inner.invalidated_at.is_some_and(|at| started <= at) {
@@ -897,7 +897,7 @@ impl PageCache {
     }
 
     fn invalidate_host(&self, host: &str) {
-        let mut inner = self.inner.lock().expect("page cache poisoned");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.invalidated_at = Some(Instant::now());
         // Match the requested URL (in the key) as well as the final one: a
         // page asked for on the login host that redirected elsewhere still
@@ -910,7 +910,7 @@ impl PageCache {
     }
 
     fn gate(&self, key: &str) -> PageGate<'_> {
-        let mut gates = self.gates.lock().expect("page cache gates poisoned");
+        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
         let lock = gates
             .entry(key.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -1416,6 +1416,25 @@ mod tests {
     }
 
     #[test]
+    fn denylist_survives_a_poisoned_mutex() {
+        let svc = BrowserService::with_engines(
+            Arc::new(Down),
+            FallbackEngine::from_static("<h1>Hi</h1>"),
+        );
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = svc.denylist.lock().unwrap();
+            panic!("poison denylist");
+        }));
+        assert!(svc.denylist.is_poisoned());
+        for _ in 0..DENYLIST_THRESHOLD {
+            svc.record_failure("bad.example.com");
+        }
+        assert!(svc.is_denylisted("bad.example.com"));
+        svc.clear_failures("bad.example.com");
+        assert!(!svc.is_denylisted("bad.example.com"));
+    }
+
+    #[test]
     fn failure_history_prunes_expired_hosts_but_rearms_the_probed_host() {
         let svc = BrowserService::with_engines(
             Arc::new(Down),
@@ -1724,6 +1743,35 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(svc.cache.gates.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn page_gate_drop_and_cache_survive_poisoned_locks() {
+        let cache = PageCache::default();
+        let gate = cache.gate("k");
+        for which in 0..2 {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if which == 0 {
+                    let _g = cache.gates.lock().unwrap();
+                    panic!("poison gates");
+                } else {
+                    let _g = cache.inner.lock().unwrap();
+                    panic!("poison page cache");
+                }
+            }));
+        }
+        assert!(cache.gates.is_poisoned() && cache.inner.is_poisoned());
+        // Drop used to `.expect()` here: a panic inside Drop (or a double panic
+        // during unwind) aborts the whole daemon.
+        drop(gate);
+        assert!(cache
+            .gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+        assert!(cache.get("k", None).is_none());
+        cache.invalidate_host("e.com");
+        drop(cache.gate("k2"));
     }
 
     #[tokio::test]

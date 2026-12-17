@@ -2,8 +2,14 @@
  * Missing sessions and mixed scopes must never silently reduce the recipients. */
 export function broadcastScope(ids: string[], sessions: { id: string; workspace_id: string }[]): string | null {
   if (!ids.length) return null;
-  const scopes = ids.map((id) => sessions.find((s) => s.id === id)?.workspace_id);
-  return scopes[0] && scopes.every((scope) => scope === scopes[0]) ? scopes[0] : null;
+  const byId = new Map<string, string>();
+  for (const s of sessions) byId.set(s.id, s.workspace_id);
+  const first = byId.get(ids[0]);
+  if (!first) return null;
+  for (let i = 1; i < ids.length; i++) {
+    if (byId.get(ids[i]) !== first) return null;
+  }
+  return first;
 }
 
 export interface FilterableItem { session_id?: string; id: string; repo?: string; cost_usd?: number }

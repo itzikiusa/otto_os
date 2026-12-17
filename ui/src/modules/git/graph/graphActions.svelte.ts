@@ -103,9 +103,11 @@ export function createGraphActions(h: GraphActionsHost) {
   /** G-164: look before the leap — a pick predicted to conflict asks first
    *  (a clean one, or one the prediction can't judge, runs as before). */
   async function cherryPick(c: CommitInfo, head?: string | null): Promise<void> {
+    const targetRepo = h.repoId;
     const p = await api
-      .post<MergePreview>(`/repos/${h.repoId}/merge/preview`, { source: c.sha, target: 'HEAD', base: `${c.sha}^` })
+      .post<MergePreview>(`/repos/${encodeURIComponent(targetRepo)}/merge/preview`, { source: c.sha, target: 'HEAD', base: `${c.sha}^` })
       .catch(() => null);
+    if (h.repoId !== targetRepo) return;
     if (p?.conflicts) {
       const files = p.conflicted_files;
       const list = files.slice(0, 5).join(', ') + (files.length > 5 ? ', …' : '');
@@ -113,7 +115,7 @@ export function createGraphActions(h: GraphActionsHost) {
         `Cherry-picking ${c.short_sha} will conflict in ${plural(files.length, 'file')}: ${list}. You can resolve or abort it afterwards.`,
         { title: 'Cherry-pick will conflict', confirmLabel: 'Cherry-pick anyway' },
       );
-      if (!ok) return;
+      if (!ok || h.repoId !== targetRepo) return;
     }
     // A merge commit's changes are taken against its first parent (G-171).
     const mainline = c.parents.length > 1 ? 1 : undefined;
@@ -121,12 +123,13 @@ export function createGraphActions(h: GraphActionsHost) {
   }
 
   async function revertCommit(c: CommitInfo, head?: string | null): Promise<void> {
+    const targetRepo = h.repoId;
     const merge = c.parents.length > 1; // reverted against its first parent (G-171)
     const ok = await confirmer.ask(
       `Revert commit ${c.short_sha} — “${c.subject}”? This creates a new commit undoing its changes${merge ? ' (what the merge brought into its first parent)' : ''}.`,
       { title: 'Revert commit', confirmLabel: 'Revert', danger: false },
     );
-    if (!ok) return;
+    if (!ok || h.repoId !== targetRepo) return;
     await mutate('/revert', { sha: c.sha, expected_head: head ?? undefined, mainline: merge ? 1 : undefined }, 'Reverted', c.short_sha);
   }
 
@@ -213,6 +216,7 @@ export function createGraphActions(h: GraphActionsHost) {
    *  uncommitted changes as a recovery stash; the toast's Undo puts the old
    *  tip — and those changes — back. */
   async function resetTo(c: CommitInfo, head: string | null): Promise<void> {
+    const targetRepo = h.repoId;
     const branch = h.refKnowledge.currentBranch ?? 'HEAD';
     const { value: mode } = await confirmer.choose(
       `Move ${branch} to ${c.short_sha} “${c.subject}”. Soft keeps the undone commits’ changes staged, Mixed keeps them unstaged, Hard matches the commit (uncommitted changes are saved to a recovery stash first).`,
@@ -225,20 +229,25 @@ export function createGraphActions(h: GraphActionsHost) {
         ],
       },
     );
-    if (!mode) return;
-    const reset = (body: Record<string, string | undefined>) => api.post<ResetResp>(`/repos/${h.repoId}/reset`, body);
+    if (!mode || h.repoId !== targetRepo) return;
+    const reset = (body: Record<string, string | undefined>) =>
+      api.post<ResetResp>(`/repos/${encodeURIComponent(targetRepo)}/reset`, body);
     try {
       const r = await reset({ sha: c.sha, mode, expected_head: head ?? undefined });
-      await refreshAfter(r.status);
+      if (h.repoId === targetRepo) await refreshAfter(r.status);
       const undo = async () => {
-        const u = await reset({ sha: r.old_head, mode, expected_head: c.sha, restore: r.backup });
-        await refreshAfter(u.status);
+        try {
+          const u = await reset({ sha: r.old_head, mode, expected_head: c.sha, restore: r.backup });
+          if (h.repoId === targetRepo) await refreshAfter(u.status);
+        } catch (err) {
+          toastError('Couldn’t undo the reset', err);
+        }
       };
       const saved = r.backup ? 'Uncommitted changes were saved to a recovery stash.' : undefined;
       toasts.push('success', `Reset ${branch} to ${c.short_sha}`, saved, 10_000, { action: { label: 'Undo', run: undo } });
     } catch (e) {
       toastError('Couldn’t reset the branch', e);
-      await refreshAfter().catch(() => {});
+      if (h.repoId === targetRepo) await refreshAfter().catch(() => {});
     }
   }
 
@@ -252,6 +261,7 @@ export function createGraphActions(h: GraphActionsHost) {
    *  as `remote_name` on both the safe and the forced request (the daemon
    *  otherwise defaults to origin). */
   async function deleteLocalBranch(name: string, alsoRemote: boolean, remote = 'origin'): Promise<void> {
+    const targetRepo = h.repoId;
     const ok = alsoRemote
       ? await confirmOutward({
           verb: 'Delete branch',
@@ -266,32 +276,32 @@ export function createGraphActions(h: GraphActionsHost) {
           confirmLabel: 'Delete',
           danger: true,
         });
-    if (!ok) return;
+    if (!ok || h.repoId !== targetRepo) return;
     const okTitle = alsoRemote ? 'Branch deleted (local + remote)' : 'Branch deleted';
     // Safe delete first (`-d`): git refuses when the branch holds unmerged
     // commits. Only then ask again, explicitly, before escalating to `-D` —
     // deleting unmerged work deserves its own consent, not a blanket force.
     try {
-      const s = await api.post<RepoStatusResp>(`/repos/${h.repoId}/branch/delete`, {
+      const s = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(targetRepo)}/branch/delete`, {
         name,
         remote: alsoRemote,
         ...(alsoRemote ? { remote_name: remote } : {}),
       });
-      await refreshAfter(s);
+      if (h.repoId === targetRepo) await refreshAfter(s);
       toasts.success(okTitle, name);
       return;
     } catch (e) {
       const msg = String((e as Error | null)?.message ?? e); // matched, never shown
       if (!/not fully merged/i.test(msg)) {
         toastError(`Couldn’t delete ${name}`, e);
-        await refreshAfter().catch(() => {});
+        if (h.repoId === targetRepo) await refreshAfter().catch(() => {});
         return;
       }
       const force = await confirmer.ask(
         `“${name}” has commits that aren’t merged anywhere else. Force-delete it and DROP those commits? This cannot be undone.`,
         { title: 'Branch not fully merged', confirmLabel: 'Force delete', danger: true },
       );
-      if (!force) return;
+      if (!force || h.repoId !== targetRepo) return;
       await mutate(
         '/branch/delete',
         { name, remote: alsoRemote, ...(alsoRemote ? { remote_name: remote } : {}), force: true },
@@ -302,6 +312,7 @@ export function createGraphActions(h: GraphActionsHost) {
   }
 
   async function deleteRemoteBranch(name: string, remote = 'origin'): Promise<void> {
+    const targetRepo = h.repoId;
     const full = `${remote}/${name}`;
     const ok = await confirmOutward({
       verb: `Delete ${full}`,
@@ -311,7 +322,7 @@ export function createGraphActions(h: GraphActionsHost) {
       who: 'Everyone with access to the remote loses this branch; open pull requests from it may close.',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || h.repoId !== targetRepo) return;
     // Remote-only: leave any local branch of the same name intact. `remote_name`
     // pins WHICH remote — the daemon pushes `--delete` to that remote, not origin.
     await mutate(
@@ -323,21 +334,23 @@ export function createGraphActions(h: GraphActionsHost) {
   }
 
   async function pushTag(name: string, remote = 'origin'): Promise<void> {
+    const targetRepo = h.repoId;
     const ok = await confirmOutward({
       verb: 'Push tag',
       where: `${remote} · tag ${name}`,
       who: 'Everyone with access to the remote sees the tag; CI or release jobs may react to it.',
     });
-    if (!ok) return;
+    if (!ok || h.repoId !== targetRepo) return;
     await mutate('/tag/push', { name, remote }, 'Tag pushed', name);
   }
 
   async function deleteTag(name: string, remote: boolean, remoteName = 'origin'): Promise<void> {
+    const targetRepo = h.repoId;
     const ok = remote // outward-facing like its push sibling: where + who (ux-design-5-15)
       ? await confirmOutward({ verb: 'Delete tag', where: `${remoteName} · tag ${name}`, danger: true,
           who: 'Everyone with access to the remote loses the tag; CI or release jobs may react.' })
       : await confirmer.ask(`Delete local tag “${name}”?`, { title: 'Delete tag', confirmLabel: 'Delete', danger: true });
-    if (!ok) return;
+    if (!ok || h.repoId !== targetRepo) return;
     await mutate('/tag/delete', { name, remote, remote_name: remoteName }, remote ? `Tag deleted on ${remoteName}` : 'Tag deleted', name);
   }
 
@@ -355,15 +368,17 @@ export function createGraphActions(h: GraphActionsHost) {
   }
 
   async function stashDrop(s: StashInfo): Promise<void> {
+    const targetRepo = h.repoId;
     const ok = await confirmer.ask(
       `Drop ${s.ref} — “${stashShortMsg(s)}”? Its changes leave the stash list; the toast offers Undo.`,
       { title: 'Drop stash', confirmLabel: 'Drop', danger: true },
     );
-    if (!ok) return;
+    if (!ok || h.repoId !== targetRepo) return;
     // SHA-anchored drop — never trust a stale positional index.
     try {
-      await refreshAfter(await api.post<RepoStatusResp>(`/repos/${h.repoId}/stash`, { op: 'drop', sha: s.sha }));
-      toastStashDropped(h.repoId, s, refreshAfter);
+      const st = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(targetRepo)}/stash`, { op: 'drop', sha: s.sha });
+      if (h.repoId === targetRepo) await refreshAfter(st);
+      toastStashDropped(targetRepo, s, (restored) => (h.repoId === targetRepo ? refreshAfter(restored) : Promise.resolve()));
     } catch (e) {
       toastError('Couldn’t drop the stash', e);
     }
@@ -411,7 +426,7 @@ export function createGraphActions(h: GraphActionsHost) {
     }
     h.openWtBusy = w.path;
     try {
-      const repo = await api.post<Repo>(`/workspaces/${wsId}/repos/detect`, { path: w.path });
+      const repo = await api.post<Repo>(`/workspaces/${encodeURIComponent(wsId)}/repos/detect`, { path: w.path });
       await git.loadAllRepos(true);
       git.openRepoTab(repo.id);
       toasts.success('Opened worktree', repo.name);
@@ -514,7 +529,7 @@ export function createGraphActions(h: GraphActionsHost) {
 
   async function wtPrune(): Promise<void> {
     try {
-      h.worktrees = await api.post<WorktreeInfo[]>(`/repos/${h.repoId}/worktrees/prune`, {});
+      h.worktrees = await api.post<WorktreeInfo[]>(`/repos/${encodeURIComponent(h.repoId)}/worktrees/prune`, {});
       toasts.success('Pruned', 'Stale worktree entries removed');
     } catch (e) {
       toastError('Couldn’t prune the worktrees', e);
@@ -523,7 +538,7 @@ export function createGraphActions(h: GraphActionsHost) {
 
   async function subUpdate(path?: string): Promise<void> {
     try {
-      h.submodules = await api.post<SubmoduleInfo[]>(`/repos/${h.repoId}/submodules/update`, {
+      h.submodules = await api.post<SubmoduleInfo[]>(`/repos/${encodeURIComponent(h.repoId)}/submodules/update`, {
         path: path ?? null,
       });
       toasts.success('Submodules updated', path ?? 'all');
@@ -600,7 +615,7 @@ export function createGraphActions(h: GraphActionsHost) {
     if (remoteRef.startsWith('origin/')) return checkout(localName, true);
     h.checkoutBusy = localName;
     try {
-      const s = await api.post<RepoStatusResp>(`/repos/${h.repoId}/branch`, {
+      const s = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(h.repoId)}/branch`, {
         name: localName,
         start_point: remoteRef,
         checkout: true,

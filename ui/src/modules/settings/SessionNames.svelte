@@ -1,4 +1,6 @@
 <script lang="ts">
+  const SN_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const SN_INT_FMT = new Intl.NumberFormat();
   import { plural } from '../../lib/plural';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { sectionLabel } from './sections';
@@ -35,6 +37,7 @@
   let creating = $state(false);
   let deleting = $state<string | null>(null);
   let pendingDraft: { label: string; names: string } | null = null;
+  let loadSeq = 0;
 
   // Selecting, creating and deleting all replace the entire theme list.
   function busy(): boolean {
@@ -52,26 +55,31 @@
   });
 
   async function load(): Promise<void> {
+    const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;
+    const current = () => typeof loadSeq !== 'number' || seq === loadSeq;
     loading = true;
     loadError = '';
     try {
-      resp = await api.get<NameThemesResp>('/name-themes');
-      loadedAt = new Date().toLocaleString();
+      const next = await api.get<NameThemesResp>('/name-themes');
+      if (!current()) return;
+      resp = next;
+      loadedAt = typeof SN_TIME_FMT !== 'undefined' ? SN_TIME_FMT.format(new Date()) : new Date().toLocaleString();
     } catch (e) {
-      loadError = loadErrorText(e);
+      if (current()) loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (current()) loading = false;
     }
   }
 
   async function setActive(id: string): Promise<void> {
     if (busy() || loadError || resp?.active === id) return;
+    if (typeof loadSeq === 'number') loadSeq++;
     saving = true;
     const prev = resp?.active;
     if (resp) resp.active = id; // optimistic
     try {
       resp = await api.put<NameThemesResp>('/name-themes/active', { theme_id: id });
-      loadedAt = new Date().toLocaleString();
+      loadedAt = typeof SN_TIME_FMT !== 'undefined' ? SN_TIME_FMT.format(new Date()) : new Date().toLocaleString();
     } catch (e) {
       if (resp && prev) resp.active = prev; // revert
       toasts.error("Couldn’t switch the name theme", loadErrorText(e));
@@ -119,7 +127,7 @@
     if (busy() || loadError || !resp?.themes.some(theme => theme.id === t.id)) return;
     deleting = t.id;
     try {
-      await api.del(`/name-themes/${t.id}`);
+      await api.del(`/name-themes/${encodeURIComponent(t.id)}`);
       await load();
       toasts.success('Theme deleted', t.label);
     } catch (e) {
@@ -185,7 +193,7 @@
     <div class="theme-grid" role="group" aria-label="Name theme">
       {@render themeCard(NONE_ID, 'Numbered', 'claude #1 · codex #2 · shell #3', '', false)}
       {#each builtins as t (t.id)}
-        {@render themeCard(t.id, t.label, t.sample.join(' · '), `${t.capacity.toLocaleString()} names`, false)}
+        {@render themeCard(t.id, t.label, t.sample.join(' · '), `${SN_INT_FMT.format(t.capacity)} names`, false)}
       {/each}
       {#each customs as t (t.id)}
         {@render themeCard(

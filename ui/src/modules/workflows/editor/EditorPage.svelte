@@ -79,7 +79,7 @@
   let selectedId = $state<string | null>(null);
   let selectedEdgeId = $state<string | null>(null);
   let issues = $state.raw<WorkflowValidationIssue[]>([]);
-  let blockers = $state<{ text: string; nodeId: string | null }[]>([]);
+  let blockers = $state.raw<{ text: string; nodeId: string | null }[]>([]);
   let showProblems = $state(false);
   let panel = $state<'instructions' | 'triggers' | 'versions' | null>(null);
   let starting = $state(false);
@@ -397,7 +397,7 @@
     const submittedInstructions = instructionsDirty ? instructions : undefined;
     const seq = ++validateSeq;
     try {
-      const check = await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${id}/validate`, { graph: submitted });
+      const check = await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${encodeURIComponent(id)}/validate`, { graph: submitted });
       if (workflowId !== id) return false;
       const found = check.issues ?? [];
       if (seq === validateSeq) issues = found; // else a newer check's marks stay
@@ -542,12 +542,14 @@
     } finally { saving = false; }
   }
   async function rename(): Promise<void> {
-    const w = wf && (await renameWorkflow(wf, wf.version));
-    if (w && wf) wf = { ...wf, name: w.name, version: w.version ?? wf.version };
+    const target = wf;
+    const w = target && (await renameWorkflow(target, target.version));
+    if (w && target && wf?.id === target.id && workflowId === target.id) wf = { ...wf, name: w.name, version: w.version ?? wf.version };
   }
   async function duplicate(): Promise<void> {
-    const copy = wf && (await duplicateWorkflow(wf.workspace_id, wf));
-    if (copy) router.go(`workflows/${copy.id}`);
+    const target = wf;
+    const copy = target && (await duplicateWorkflow(target.workspace_id, target));
+    if (copy && target && wf?.id === target.id && workflowId === target.id) router.go(`workflows/${copy.id}`);
   }
   const more = (): MenuItem[] => [
     { label: 'Runs of this workflow', icon: 'clock', action: () => onrunsof?.(workflowId) },
@@ -559,7 +561,7 @@
     { label: 'Rename…', action: () => void rename() },
     { label: 'Duplicate', icon: 'copy', action: () => void duplicate() },
     { separator: true },
-    { label: 'Delete workflow…', icon: 'trash', danger: true, action: async () => { if (wf && (await deleteWorkflow(wf))) { clearTriggerDraft(wf.id); dirty = false; phoneDraftDirty = false; triggerDraftDirty = false; rawDrafts = {}; instructions = wf.instructions ?? ''; ondeleted?.(wf.id); } } },
+    { label: 'Delete workflow…', icon: 'trash', danger: true, action: async () => { const target = wf; if (target && (await deleteWorkflow(target))) { clearTriggerDraft(target.id); if (wf?.id === target.id && workflowId === target.id) { dirty = false; phoneDraftDirty = false; triggerDraftDirty = false; rawDrafts = {}; instructions = target.instructions ?? ''; ondeleted?.(target.id); } } } },
   ];
   async function validate(): Promise<void> {
     const seq = ++validateSeq, id = workflowId;
@@ -575,7 +577,7 @@
     }
     blockers = localBlockers(targetGraph);
     try {
-      const found = (await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${id}/validate`, { graph: targetGraph })).issues ?? [];
+      const found = (await api.post<{ valid: boolean; issues: WorkflowValidationIssue[] }>(`/workflows/${encodeURIComponent(id)}/validate`, { graph: targetGraph })).issues ?? [];
       if (seq !== validateSeq || id !== workflowId) return; // a newer check or save answers instead
       issues = found;
       if (!problems.length) toasts.success('No problems found');

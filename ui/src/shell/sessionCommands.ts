@@ -11,7 +11,7 @@ export async function confirmUpdate(wsId: string): Promise<void> {
     { title: 'Update all agent CLIs?', confirmLabel: 'Update', danger: false },
   );
   if (!ok || ws.currentId !== wsId) return;
-  const session = await api.post<Session>(`/workspaces/${wsId}/providers/update`, {});
+  const session = await api.post<Session>(`/workspaces/${encodeURIComponent(wsId)}/providers/update`, {});
   ws.addSession(session);
   toasts.info('Updating CLIs…', 'Watch the Update CLIs session for progress');
 }

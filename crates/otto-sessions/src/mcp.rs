@@ -623,22 +623,14 @@ pub fn sweep_launcher_env_files(server: &str) -> usize {
     removed
 }
 
-/// [`write_env_file`] to a temp sibling, then rename: a CLI starting from
-/// another session in the same cwd reads the old or the new env, never a
-/// half-written one. The sibling's name is unique per write, so two spawns
-/// in that cwd (no lock held here) never share one.
+/// [`write_env_file`] atomically via [`write_private_file`]: a CLI starting
+/// from another session in the same cwd reads the old or the new env, never a
+/// half-written one.
 fn write_env_file_atomic(
     path: &Path,
     env: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), String> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("env.{}.{n}.tmp", std::process::id()));
-    write_env_file(&tmp, env)?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("rename {} -> {}: {e}", tmp.display(), path.display())
-    })
+    write_env_file(path, env)
 }
 
 /// Keep the launcher files out of git: append the root-anchored
@@ -750,10 +742,29 @@ fn append_exclude_lines(exclude: &Path, lines: &[String]) -> std::io::Result<()>
 }
 
 /// TOML-quote a string value for a Codex `-c key=value` override (Codex parses the
-/// value as TOML). Wraps in double quotes, escaping `\` and `"`.
+/// value as TOML). Wraps in double quotes and escapes `\`, `"`, and control chars
+/// that are illegal unescaped inside TOML basic strings.
 fn toml_str(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || c == '\u{007F}' => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// A bare (unquoted) TOML key segment — what we can safely splice into a Codex
@@ -875,7 +886,29 @@ fn pi_server_name(name: &str) -> Option<&str> {
 /// a leading `!` would run the rest as a shell command and `$NAME` /
 /// `${NAME}` would expand, so `$` → `$$` and `!` → `$!` (pi's escapes).
 fn pi_literal(v: &str) -> String {
-    v.replace('$', "$$").replace('!', "$!")
+    let bytes = v.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b == b'$' || b == b'!') else {
+        return v.to_string();
+    };
+    let mut out = String::with_capacity(v.len() + 8);
+    let mut last = 0usize;
+    let mut i = first;
+    while i < bytes.len() {
+        let rep = match bytes[i] {
+            b'$' => "$$",
+            b'!' => "$!",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&v[last..i]);
+        out.push_str(rep);
+        i += 1;
+        last = i;
+    }
+    out.push_str(&v[last..]);
+    out
 }
 
 /// The per-session pi extension that hands this spawn's MCP servers to pi
@@ -978,28 +1011,43 @@ pub fn pi_mcp_extension(
     (Some(doc), names)
 }
 
-/// Write `body` to `path` owner-only (0600) before any byte lands, creating
-/// the parent; a pre-existing file is tightened first. For files that carry
-/// credentials or Keychain-resolved secrets.
+/// Write `body` to `path` owner-only (0600) atomically via a unique sibling
+/// temp file + rename, creating the parent. Never truncates an in-use file in
+/// place and never follows a pre-existing symlink at `path`. For files that
+/// carry credentials or Keychain-resolved secrets.
 pub fn write_private_file(path: &Path, body: &[u8]) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("open {}: {e}", path.display()))?;
-    // `mode` only applies on create: tighten a pre-existing file too, before
-    // the secrets are written into it.
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod {}: {e}", path.display()))?;
-    file.write_all(body)
-        .map_err(|e| format!("write {}: {e}", path.display()))
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("bad path {}", path.display()))?;
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+        file.write_all(body)
+            .map_err(|e| format!("write {}: {e}", tmp.display()))
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {} -> {}: {e}", tmp.display(), path.display())
+    })
 }
 
 /// `sh -c` program that loads a server's env file and execs the real server:
@@ -2552,5 +2600,32 @@ mod tests {
             1,
             "no temp file left"
         );
+    }
+
+    #[test]
+    fn toml_str_escapes_control_characters_into_valid_toml() {
+        let raw = "line1\nline2\r\t\"q\"\\b\u{0000}\u{0008}\u{000C}\u{001B}\u{007F}";
+        let encoded = toml_str(raw);
+        let doc: toml_edit::DocumentMut = format!("v = {encoded}")
+            .parse()
+            .expect("encoded string must be valid TOML");
+        assert_eq!(doc["v"].as_str(), Some(raw));
+    }
+
+    #[test]
+    fn write_private_file_is_atomic_0600_and_does_not_follow_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "untouched").unwrap();
+        let link = dir.path().join("creds.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        write_private_file(&link, b"secret-token").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "secret-token");
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 }

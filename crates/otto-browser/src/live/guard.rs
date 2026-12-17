@@ -100,13 +100,15 @@ pub fn is_beacon_or_analytics_url(url: &str) -> bool {
         "rollbar.com",
         "heapanalytics.com",
     ];
-    if BEACON_HOST_SUFFIXES
-        .iter()
-        .any(|sfx| host == *sfx || host.ends_with(&format!(".{sfx}")))
-    {
+    if BEACON_HOST_SUFFIXES.iter().any(|sfx| {
+        host == *sfx
+            || host
+                .strip_suffix(sfx)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    }) {
         return true;
     }
-    let path = parsed.path().to_ascii_lowercase();
+    let path = parsed.path();
     const BEACON_PATH_MARKERS: &[&str] = &[
         "/beacon",
         "/telemetry",
@@ -118,9 +120,24 @@ pub fn is_beacon_or_analytics_url(url: &str) -> bool {
         "/j/collect",
         "/g/collect",
     ];
-    BEACON_PATH_MARKERS
-        .iter()
-        .any(|m| path == *m || path.starts_with(&format!("{m}/")) || path.ends_with(m))
+    let pb = path.as_bytes();
+    BEACON_PATH_MARKERS.iter().any(|m| {
+        let mb = m.as_bytes();
+        let n = mb.len();
+        if pb.len() < n {
+            return false;
+        }
+        if pb[pb.len() - n..].eq_ignore_ascii_case(mb) {
+            return true;
+        }
+        // Zero-alloc equivalent of `path.to_ascii_lowercase().contains(&format!("{m}/"))`.
+        if pb.len() <= n {
+            return false;
+        }
+        let limit = pb.len() - n - 1;
+        (0..=limit)
+            .any(|i| pb[i] == b'/' && pb[i + n] == b'/' && pb[i..i + n].eq_ignore_ascii_case(mb))
+    })
 }
 
 /// Redact non-JSON request bodies (form-encoded, truncated JSON, plain text)
@@ -469,5 +486,34 @@ mod tests {
         let capped = format_body_preview(Some(&huge)).unwrap();
         assert!(capped.ends_with('…'));
         assert_eq!(capped.chars().count(), MAX_BODY_PREVIEW_CHARS + 1);
+    }
+
+    #[test]
+    fn perf_guard_is_beacon_url_zero_alloc_parity() {
+        assert!(is_beacon_or_analytics_url(
+            "https://sub.google-analytics.com/g/collect"
+        ));
+        assert!(is_beacon_or_analytics_url("https://google-analytics.com/x"));
+        assert!(!is_beacon_or_analytics_url(
+            "https://notgoogle-analytics.com/api/save"
+        ));
+        assert!(is_beacon_or_analytics_url(
+            "https://app.example.com/API/TELEMETRY/event"
+        ));
+        assert!(is_beacon_or_analytics_url("https://app.example.com/v1/rum"));
+        assert!(!is_beacon_or_analytics_url(
+            "https://app.example.com/v1/forum"
+        ));
+        let start = std::time::Instant::now();
+        for _ in 0..5_000 {
+            assert!(!is_beacon_or_analytics_url(
+                "https://app.example.com/v1/orders/create"
+            ));
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(250),
+            "5,000 beacon URL checks took {:?}",
+            start.elapsed()
+        );
     }
 }

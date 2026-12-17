@@ -129,12 +129,14 @@
   // G-143: an empty composer starts from the repository's commit.template.
   $effect(() => {
     const id = repoId;
-    api.get<CommitConfig>(`/repos/${id}/commit-config`).then((c) => {
-      if (id !== repoId || !c.template || subject || body) return;
+    let alive = true;
+    api.get<CommitConfig>(`/repos/${encodeURIComponent(id)}/commit-config`).then((c) => {
+      if (!alive || id !== repoId || !c.template || subject || body) return;
       const [first, ...rest] = c.template.split('\n');
       subject = first;
       body = rest.join('\n').trim();
     }).catch(() => {});
+    return () => { alive = false; };
   });
 
   /** git's 50/72 convention: a quiet count from 50, warning past 72. */
@@ -159,7 +161,7 @@
   /** ⋯ → Recent messages (G-142): your last subjects here, read from the log — nothing stored. */
   async function recentItems(): Promise<MenuItem[]> {
     const mine = who?.user_email ? `&author=${encodeURIComponent(who.user_email)}` : '';
-    const log = await api.get<CommitInfo[]>(`/repos/${repoId}/log?limit=30${mine}`).catch(() => [] as CommitInfo[]);
+    const log = await api.get<CommitInfo[]>(`/repos/${encodeURIComponent(repoId)}/log?limit=30${mine}`).catch(() => [] as CommitInfo[]);
     return [...new Set(log.map((c) => c.subject.trim()).filter(Boolean))].slice(0, 10).map((s) => ({ label: s, action: () => (subject = s) }));
   }
 

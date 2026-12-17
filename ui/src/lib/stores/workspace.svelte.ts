@@ -18,7 +18,7 @@ import { SCRATCH_WORKSPACE_ID, sessionVerbsApply } from './sessionScope';
 import type { WorkspaceBootPrefetch } from './workspaceBootPrefetch';
 import { runtimeFlagged } from './runtimeAttention.svelte';
 import { applyStatusPatches, canDropExited, mergeWorkspaceDiscovery, patchSessionIn, recordSessionChange, replaySessionChanges, staleStatusIds, type SessionChange, type SessionUpdates, type StatusPatch } from './sessionPatch';
-import { bucketSessions, hiddenFromAgents, idChunks, inThreadsScope, isForeground, isShownKind, isThreadSurfaceSession, partitionSessionsForWorkspace, sessionRoute, shownListQuery, visibleWorkingCount } from './sessionBuckets';
+import { BUCKET_COLLATOR, bucketSessions, hiddenFromAgents, idChunks, inThreadsScope, isForeground, isShownKind, isThreadSurfaceSession, partitionSessionsForWorkspace, sessionRoute, shownListQuery, visibleWorkingCount } from './sessionBuckets';
 import { whenIdle } from '../lazy-component.svelte';
 import { toastError } from '../toastError';
 import { loadErrorText } from '../loadError';
@@ -98,7 +98,8 @@ export type SplitAxis = Axis;
 class SupersededSession extends Error {}
 
 class WorkspaceStore {
-  workspaces: WorkspaceWithRole[] = $state([]);
+  workspaces: WorkspaceWithRole[] = $state.raw([]);
+  workspaceById: Map<Id, WorkspaceWithRole> = $derived(new Map(this.workspaces.map((w) => [w.id, w] as const)));
   currentId: Id | null = $state(null);
   /** The hidden scratch workspace (`GET /workspaces/scratch`) — null on a
    *  daemon without it. Its `root_path` is the daemon `$HOME`, the default cwd
@@ -244,12 +245,10 @@ class WorkspaceStore {
   /** Recently closed tab ids, newest last — the ⌘⇧T "reopen closed tab" stack.
    *  Close is non-destructive (the session lives on), so reopening is just
    *  re-adding the tab. Capped; ids whose session vanished are skipped. */
-  recentlyClosed: Id[] = $state([]);
+  recentlyClosed: Id[] = $state.raw([]);
   private closedThreads = new Set<Id>(); // those that were chat panes (no /sessions row: reopened as a thread)
 
-  current: WorkspaceWithRole | null = $derived(
-    this.workspaces.find((w) => w.id === this.currentId) ?? null,
-  );
+  current: WorkspaceWithRole | null = $derived(this.currentId ? (this.workspaceById.get(this.currentId) ?? null) : null);
 
   /** The caller's role in the current workspace. With NO workspace at all the
    *  only sessions are the scratch ones, where every user is an implicit
@@ -264,7 +263,7 @@ class WorkspaceStore {
    *  Editor+ in `s`'s own workspace (falling back to `myRole`), always true for scratch. */
   canEditSession(s: Session): boolean {
     if (s.workspace_id === SCRATCH_WORKSPACE_ID) return true;
-    const w = this.workspaces.find((x) => x.id === s.workspace_id);
+    const w = this.workspaceById.size === this.workspaces.length ? this.workspaceById.get(s.workspace_id) : this.workspaces.find((x) => x.id === s.workspace_id);
     return (w ? w.my_role : this.myRole) !== 'viewer';
   }
 
@@ -892,7 +891,7 @@ class WorkspaceStore {
         }
       }
       const archived = replaySessionChanges(next, updates, s => s.archived && this.belongsHere(s.workspace_id) && visibleOnThisDevice(s));
-      this.archivedSessions = archived.sort((a, b) => b.created_at.localeCompare(a.created_at));
+      this.archivedSessions = archived.sort((a, b) => BUCKET_COLLATOR.compare(b.created_at, a.created_at));
       this.archivedLoaded = true;
       this.archivedPages++;
       this.archivedHasMore = scopes.some((w) => this.archivedCursor[w] != null);
@@ -921,7 +920,7 @@ class WorkspaceStore {
           this.belongsHere(s.workspace_id) &&
           (this.statusMap[s.id] ?? s.status) !== 'exited',
       )
-      .sort((a, b) => b.last_active_at.localeCompare(a.last_active_at))
+      .sort((a, b) => BUCKET_COLLATOR.compare(b.last_active_at, a.last_active_at))
       .slice(0, 64);
     for (const s of live) ids.add(s.id);
     ids.delete(DB_PANE_ID);

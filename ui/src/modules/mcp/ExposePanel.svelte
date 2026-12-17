@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { toastError } from '../../lib/toastError';
@@ -36,13 +37,17 @@
     2,
   );
 
-  const loopbackPort = $derived.by(() => {
+  function resolveLoopbackPort(raw: string): number {
     try {
-      return Number(new URL(baseUrl()).port) || 7700;
+      const fallback = typeof location !== 'undefined' && location?.href ? location.href : 'http://127.0.0.1:7700';
+      const u = new URL(raw, fallback);
+      if (u.port) return Number(u.port) || 7700;
+      return u.protocol === 'https:' ? 443 : u.protocol === 'http:' ? 80 : 7700;
     } catch {
       return 7700;
     }
-  });
+  }
+  const loopbackPort = $derived(resolveLoopbackPort(baseUrl()));
 
   let networkOpen = $state(false);
   let networkLoaded = $state(false);
@@ -53,7 +58,17 @@
   let netPort = $state(7701);
   let netPortTouched = $state(false);
   let netBusy = $state(false);
+  let netSeq = 0;
+  let netAbort: AbortController | null = null;
+  let destroyed = false;
   const portConflict = $derived(netPort === loopbackPort);
+
+  onDestroy(() => {
+    destroyed = true;
+    netSeq++;
+    netAbort?.abort();
+    netAbort = null;
+  });
 
   async function copy(text: string, what: string): Promise<void> {
     try {
@@ -65,11 +80,16 @@
   }
 
   async function loadNetwork(): Promise<void> {
+    const seq = ++netSeq;
+    netAbort?.abort();
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    netAbort = ctl;
     networkLoading = true;
     networkForbidden = false;
     networkError = null;
     try {
-      const settings = await api.get<Record<string, unknown>>('/settings');
+      const settings = await api.get<Record<string, unknown>>('/settings', ctl?.signal);
+      if (destroyed || seq !== netSeq || ctl?.signal.aborted) return;
       const listener = settings['network_listener'] as
         | { enabled?: boolean; port?: number }
         | undefined;
@@ -81,18 +101,26 @@
         netPort = loopbackPort + 1;
       }
     } catch (e) {
+      if (destroyed || seq !== netSeq || ctl?.signal.aborted) return;
       if (e instanceof ApiError && e.status === 403) {
         networkForbidden = true;
       } else {
         networkError = loadErrorText(e);
       }
     } finally {
-      networkLoading = false;
+      if (!destroyed && seq === netSeq) networkLoading = false;
+      if (netAbort === ctl) netAbort = null;
     }
   }
 
   async function toggleNetwork(input: HTMLInputElement): Promise<void> {
-    if (!netEnabled && portConflict) {
+    if (netBusy) {
+      input.checked = netEnabled;
+      return;
+    }
+    const targetNext = !netEnabled;
+    const targetPort = netPort;
+    if (targetNext && targetPort === loopbackPort) {
       // One-way `checked`: the click already ticked the box — put it back.
       input.checked = netEnabled;
       toasts.error(
@@ -104,32 +132,43 @@
     // Leaving loopback is the one switch here that weakens a security default
     // (AGENTS.md) — say where it listens and who can reach it before doing it.
     if (
-      !netEnabled &&
+      targetNext &&
       !(await confirmer.ask(
-        `The daemon will also listen on 0.0.0.0:${netPort} (TLS, self-signed), so any machine that can reach this Mac on that port can try to connect. Every call still needs a valid access token. Takes effect after a daemon restart.`,
+        `The daemon will also listen on 0.0.0.0:${targetPort} (TLS, self-signed), so any machine that can reach this Mac on that port can try to connect. Every call still needs a valid access token. Takes effect after a daemon restart.`,
         { title: 'Allow network access?', confirmLabel: 'Allow network access', danger: true },
       ))
     ) {
-      input.checked = false;
+      input.checked = netEnabled;
+      return;
+    }
+    if (destroyed || netBusy) {
+      input.checked = netEnabled;
       return;
     }
     netBusy = true;
+    netSeq++;
+    netAbort?.abort();
+    netAbort = null;
+    networkLoading = false;
     try {
-      const next = !netEnabled;
       await api.put<Record<string, unknown>>('/settings', {
-        network_listener: { enabled: next, port: netPort },
+        network_listener: { enabled: targetNext, port: targetPort },
       });
-      netEnabled = next;
+      if (destroyed) return;
+      netEnabled = targetNext;
+      netPort = targetPort;
       toasts.success(
-        next ? 'Network access enabled' : 'Network access disabled',
+        targetNext ? 'Network access enabled' : 'Network access disabled',
         'Restart the daemon to apply the listener change.',
       );
     } catch (e) {
       // One-way `checked` — put the box back to what the daemon still has.
-      input.checked = netEnabled;
-      toastError('Couldn’t update the setting', e);
+      if (!destroyed) {
+        input.checked = netEnabled;
+        toastError('Couldn’t update the setting', e);
+      }
     } finally {
-      netBusy = false;
+      if (!destroyed) netBusy = false;
     }
   }
 

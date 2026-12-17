@@ -3,6 +3,7 @@
   // Lines as one JSON tree per line — the rendered half of Split for tabular
   // files. The IDE's editable grid (IdeCsvView) stays its full Preview.
   import JsonTree from '../JsonTree.svelte';
+  import { ListWindow } from '../../listWindow.svelte';
   import { parseDelimitedTable } from '../../render/previewText';
   import PreviewNotice from './PreviewNotice.svelte';
 
@@ -16,6 +17,8 @@
   const COL_WINDOW = 40;
   let colOffset = $state(0);
   const table = $derived(kind === 'jsonl' ? null : parseDelimitedTable(content, kind === 'tsv' ? '\t' : ','));
+  const rowLw = new ListWindow('tbody tr:not(.tw-spacer)', { min: 48, overscan: 12, rowH: 29 });
+  const rowWin = $derived(rowLw.range(table?.rows.length ?? 0));
   const colTotal = $derived(table?.headers.length ?? 0);
   const colStart = $derived(colTotal > COL_WINDOW ? Math.min(colOffset, Math.max(0, colTotal - COL_WINDOW)) : 0);
   const colEnd = $derived(Math.min(colTotal, colStart + COL_WINDOW));
@@ -65,7 +68,7 @@
     </div>
   {/if}
   <div class="fp-table-wrap">
-    <table class="fp-table">
+    <table class="fp-table" {@attach rowLw.attach}>
       <thead>
         <tr>
           {#each colIndices as idx (idx)}
@@ -74,13 +77,15 @@
         </tr>
       </thead>
       <tbody>
-        {#each table.rows as row, rIdx (rIdx)}
+        {#if rowWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan={colIndices.length} style:height="{rowWin.top}px"></td></tr>{/if}
+        {#each table.rows.slice(rowWin.start, rowWin.end) as row, j (rowWin.start + j)}
           <tr>
             {#each colIndices as cIdx (cIdx)}
               <td>{row[cIdx] ?? ''}</td>
             {/each}
           </tr>
         {/each}
+        {#if rowWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan={colIndices.length} style:height="{rowWin.bottom}px"></td></tr>{/if}
       </tbody>
     </table>
   </div>
@@ -120,6 +125,10 @@
     border-block-end: 1px solid var(--border);
     text-align: start;
     white-space: nowrap;
+  }
+  .tw-spacer td {
+    padding: 0;
+    border: 0;
   }
   .fp-table th {
     position: sticky;

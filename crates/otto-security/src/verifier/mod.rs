@@ -16,6 +16,8 @@ pub(crate) mod frameworks;
 pub(crate) mod polyglot;
 pub(crate) mod python;
 
+pub use frameworks::{framework_catalog_summary, FrameworkCatalogSummary, LanguageCatalogSummary};
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -35,7 +37,7 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// so deeply nested ASTs never risk overflowing worker thread stacks.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Version token included in the Opengrep incremental cache key whenever verifier behavior changes.
-pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-5";
+pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-9";
 
 /// Injection / dataflow CWEs eligible for Stage-2 deterministic taint refutation.
 /// Static crypto/PRNG/cookie configuration findings (CWE-326/327/328/330/614) are never
@@ -262,12 +264,21 @@ pub fn verify_sast_findings_with_options(
             };
             for ((m_start, m_end), analysis) in methods {
                 for sink in &analysis.detected_sinks {
-                    // Deduplicate against existing findings in the same enclosing method + CWE.
+                    // Deduplicate against existing Stage-1 findings in the same enclosing method
+                    // + CWE, and against existing `otto-verifier` findings on the exact same line
+                    // + CWE so two distinct sinks on different lines (e.g. Svelte `{@html}` and
+                    // `<iframe srcdoc={...}>`) never swallow each other.
                     let already_present = findings.iter().any(|existing| {
                         existing.path == rel_path
                             && existing.relevance != Some(FindingRelevance::LowConfidence)
                             && existing.cwe_ids.iter().any(|c| c == sink.cwe)
-                            && existing.line.is_some_and(|l| l >= *m_start && l <= *m_end)
+                            && existing.line.is_some_and(|l| {
+                                if existing.engine == "otto-verifier" {
+                                    l == sink.line
+                                } else {
+                                    l >= *m_start && l <= *m_end
+                                }
+                            })
                     });
                     if already_present {
                         continue;
@@ -376,7 +387,10 @@ fn might_contain_target_sink(src: &str) -> bool {
         || src.contains("putValue")
         || src.contains("Paths.get")
         || src.contains("Path.of")
-        || src.contains("Files.newInputStream")
+        || src.contains("Files.")
+        || src.contains("DocumentBuilderFactory")
+        || src.contains("SAXParserFactory")
+        || src.contains("XMLInputFactory")
         || src.contains("getWriter")
         || src.contains("sendError")
         || src.contains("sendRedirect")
@@ -386,6 +400,7 @@ fn might_contain_target_sink(src: &str) -> bool {
         || src.contains("Runtime.getRuntime")
         || src.contains("ProcessBuilder")
         || src.contains("DirContext")
+        || src.contains(".search(")
         || src.contains("XPath")
         || src.contains("executeQuery")
         || src.contains("executeUpdate")
@@ -536,7 +551,10 @@ fn analyze_java_source(
     let mut results = Vec::new();
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
-        if node.kind() == "method_declaration" {
+        if matches!(
+            node.kind(),
+            "method_declaration" | "constructor_declaration"
+        ) {
             let start = node.start_position().row as u64 + 1;
             let end = node.end_position().row as u64 + 1;
             let should_analyze = match only_lines {
@@ -2800,5 +2818,871 @@ function SafeCard(req: any) {
         assert!(!tsx_findings
             .iter()
             .any(|f| f.path == "Card.tsx" && f.line == Some(6)));
+    }
+
+    #[test]
+    fn framework_catalog_summary_is_programmatic_and_covers_all_ide_languages() {
+        let summary = framework_catalog_summary();
+        assert_eq!(summary.verifier_version, VERIFIER_VERSION);
+        assert_eq!(summary.languages.len(), 10); // 9 IDE languages with C & C++ split
+        let summed: usize = summary.languages.iter().map(|l| l.count).sum();
+        assert_eq!(summary.total_frameworks, summed);
+        assert!(summary.total_frameworks >= 1_000);
+        for lang in &summary.languages {
+            assert_eq!(lang.count, lang.frameworks.len());
+            assert!(lang.count >= 65, "language {} too small", lang.language);
+            let uniq: HashSet<&str> = lang.frameworks.iter().copied().collect();
+            assert_eq!(
+                uniq.len(),
+                lang.frameworks.len(),
+                "duplicate framework entry in {}",
+                lang.language
+            );
+        }
+        assert_eq!(
+            summary.c_frameworks,
+            frameworks::c_cpp::CATALOG_C_FRAMEWORKS.len()
+        );
+        assert_eq!(
+            summary.cpp_frameworks,
+            frameworks::c_cpp::CATALOG_CPP_FRAMEWORKS.len()
+        );
+    }
+
+    #[test]
+    fn svelte_script_functions_template_attrs_and_sveltekit_server_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Widget.svelte"),
+            r#"<script lang="ts">
+  import DOMPurify from "dompurify";
+  const params = new URLSearchParams(window.location.search);
+  const rawHtml = params.get("bio") ?? "";
+  const safeHtml = DOMPurify.sanitize(rawHtml);
+  function applyUnsafe(el: HTMLElement) {
+    el.innerHTML = rawHtml;
+  }
+  function applySafe(el: HTMLElement) {
+    el.innerHTML = DOMPurify.sanitize(rawHtml);
+  }
+</script>
+<div>{@html rawHtml}</div>
+<div>{@html safeHtml}</div>
+<iframe srcdoc={rawHtml}></iframe>
+<iframe srcdoc={safeHtml}></iframe>
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("+server.ts"),
+            r#"import { json, redirect } from "@sveltejs/kit";
+import type { RequestHandler } from "@sveltejs/kit";
+import { Pool } from "pg";
+const pool = new Pool();
+export const GET: RequestHandler = async ({ url }) => {
+  const next = url.searchParams.get("next") ?? "/";
+  throw redirect(302, next);
+};
+export const POST: RequestHandler = async ({ url }) => {
+  const q = url.searchParams.get("q") ?? "";
+  const rows = await pool.query("SELECT * FROM items WHERE name = $1", [q]);
+  return json(rows.rows);
+};
+export const PUT: RequestHandler = async () => {
+  throw redirect(302, "/dashboard");
+};
+"#,
+        )
+        .unwrap();
+
+        let mut findings = vec![
+            dummy_finding(dir.path(), "Widget.svelte", 10, "CWE-79"),
+            dummy_finding(dir.path(), "Widget.svelte", 14, "CWE-79"),
+            dummy_finding(dir.path(), "Widget.svelte", 16, "CWE-79"),
+            dummy_finding(dir.path(), "+server.ts", 11, "CWE-89"),
+            dummy_finding(dir.path(), "+server.ts", 15, "CWE-601"),
+        ];
+        let stats = verify_sast_findings(dir.path(), &mut findings, true);
+        assert!(
+            stats.refuted_safe_args >= 4,
+            "stats={stats:?} findings={findings:?}"
+        );
+        // Function inside `<script>` detects tainted innerHTML on line 7
+        assert!(findings.iter().any(|f| f.path == "Widget.svelte"
+            && f.line == Some(7)
+            && f.cwe_ids.contains(&"CWE-79".into())));
+        // Safe innerHTML inside `<script>` function on line 10 is refuted
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "Widget.svelte" && f.line == Some(10)));
+        // Unsanitized `{@html}` (line 13) and tainted `srcdoc={rawHtml}` (line 15) fire
+        assert!(findings
+            .iter()
+            .any(|f| f.path == "Widget.svelte" && f.line == Some(13)));
+        assert!(findings
+            .iter()
+            .any(|f| f.path == "Widget.svelte" && f.line == Some(15)));
+        // Safe `{@html safeHtml}` (line 14) and `srcdoc={safeHtml}` (line 16) refuted
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "Widget.svelte" && matches!(f.line, Some(14) | Some(16))));
+        // SvelteKit `+server.ts`: tainted redirect on line 7 fires; parameterized SQL (11) & constant redirect (15) refuted
+        assert!(findings.iter().any(|f| f.path == "+server.ts"
+            && f.line == Some(7)
+            && f.cwe_ids.contains(&"CWE-601".into())));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "+server.ts" && matches!(f.line, Some(11) | Some(15))));
+    }
+
+    #[test]
+    fn java_constructor_detects_tainted_sink_and_refutes_safe_args() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("CtorSvc.java"),
+            r#"import javax.servlet.http.*;
+import java.sql.*;
+public class CtorSvc {
+    public CtorSvc(HttpServletRequest req, Statement st) throws Exception {
+        String id = req.getParameter("id");
+        st.executeQuery("SELECT * FROM t WHERE id = '" + id + "'");
+        st.executeQuery("SELECT * FROM t WHERE id = 1");
+    }
+}
+"#,
+        )
+        .unwrap();
+        let mut findings = vec![
+            dummy_finding(dir.path(), "CtorSvc.java", 6, "CWE-89"),
+            dummy_finding(dir.path(), "CtorSvc.java", 7, "CWE-89"),
+        ];
+        let stats = verify_sast_findings(dir.path(), &mut findings, true);
+        assert_eq!(stats.refuted_safe_args, 1);
+        assert!(findings
+            .iter()
+            .any(|f| f.path == "CtorSvc.java" && f.line == Some(6)));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "CtorSvc.java" && f.line == Some(7)));
+    }
+
+    #[test]
+    fn round3_generic_ast_dataflow_improvements_across_all_languages() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Rust: Query(q) tuple_struct_pattern + immutable `&expr` borrow + tail-return `md5::compute`
+        std::fs::write(
+            dir.path().join("handlers.rs"),
+            r#"use axum::extract::Query;
+use std::process::Command;
+pub async fn run(pool: &sqlx::PgPool, Query(q): Query<Params>) {
+    let sql = format!("SELECT * FROM u WHERE n = '{}'", q.name);
+    let _ = sqlx::query(&sql).fetch_all(pool).await;
+    let _ = Command::new("sh").arg("-c").arg(&q.cmd).output();
+}
+pub fn weak_hash(data: &[u8]) -> md5::Digest {
+    md5::compute(data)
+}
+"#,
+        )
+        .unwrap();
+
+        // 2. C out-param snprintf + C++ direct constructor init
+        std::fs::write(
+            dir.path().join("c_out.c"),
+            r#"#include <stdio.h>
+#include <stdlib.h>
+void run(void) {
+    char *qs = getenv("QUERY_STRING");
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "echo %s", qs);
+    system(cmd);
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("cpp_init.cpp"),
+            r#"#include <cstdlib>
+#include <string>
+#include <bsoncxx/json.hpp>
+void run() {
+    std::string raw(std::getenv("QUERY_STRING"));
+    auto doc = bsoncxx::from_json(raw);
+}
+"#,
+        )
+        .unwrap();
+
+        // 3. Go []byte conversion + len(data) injection-safe integer
+        std::fs::write(
+            dir.path().join("go_conv.go"),
+            r#"package p
+import ("fmt"; "net/http"; "os")
+func h(w http.ResponseWriter, r *http.Request) {
+    msg := r.URL.Query().Get("msg")
+    _, _ = w.Write([]byte("<b>" + msg + "</b>"))
+    data, _ := os.ReadFile("/srv/static.txt")
+    _, _ = fmt.Fprintf(w, "%d", len(data))
+}
+"#,
+        )
+        .unwrap();
+
+        // 4. JS/TS object literal `{ $where: filter }`
+        std::fs::write(
+            dir.path().join("nosql.ts"),
+            r#"import express from "express";
+app.post("/q", async (req, res) => {
+    const f = String(req.body.filter ?? "");
+    const docs = await UserModel.find({ $where: f });
+    res.json(docs);
+});
+"#,
+        )
+        .unwrap();
+
+        // 5. Java class field DirContext + Paths.get().normalize() guard + stateful XXE
+        std::fs::write(
+            dir.path().join("JavaR3.java"),
+            r#"import java.nio.file.*;
+import javax.naming.directory.*;
+import javax.servlet.http.*;
+import javax.xml.parsers.*;
+public class JavaR3 {
+    private DirContext dirContext;
+    public Object ldap(HttpServletRequest req) throws Exception {
+        String uid = req.getParameter("uid");
+        return dirContext.search("dc=x", "(uid=" + uid + ")", new SearchControls());
+    }
+    public byte[] safePath(HttpServletRequest req) throws Exception {
+        Path p = Paths.get("/var/uploads", req.getParameter("f")).normalize();
+        if (!p.startsWith("/var/uploads/")) throw new SecurityException();
+        return Files.readAllBytes(p);
+    }
+    public Object xxeUnsafe(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        return dbf.newDocumentBuilder().parse(req.getInputStream());
+    }
+    public Object xxeSafe(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        return dbf.newDocumentBuilder().parse(req.getInputStream());
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // 6. C# stateful XmlDocument XmlResolver XXE vs default safe
+        std::fs::write(
+            dir.path().join("XmlCtrl.cs"),
+            r#"using System.Xml;
+using Microsoft.AspNetCore.Mvc;
+public class XmlCtrl {
+    public void Unsafe([FromBody] string xml) {
+        var doc = new XmlDocument { XmlResolver = new XmlUrlResolver() };
+        doc.LoadXml(xml);
+    }
+    public void Safe([FromBody] string xml) {
+        var doc = new XmlDocument();
+        doc.LoadXml(xml);
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // 7. Python realpath + negated startswith early return (must NOT FP!)
+        std::fs::write(
+            dir.path().join("py_path.py"),
+            r#"import os
+from flask import request, jsonify
+def read_safe():
+    name = request.args.get("f", "")
+    resolved = os.path.realpath(os.path.join("/srv/uploads", name))
+    if not resolved.startswith("/srv/uploads/"):
+        return jsonify({"err": "no"}), 403
+    with open(resolved, "r") as fh:
+        return jsonify({"n": len(fh.read())})
+"#,
+        )
+        .unwrap();
+
+        // 8. Svelte URI attr rejects HTML sanitizer, and SvelteMarkdown fires on tainted source
+        std::fs::write(
+            dir.path().join("Link.svelte"),
+            r#"<script lang="ts">
+  import DOMPurify from "dompurify";
+  const u = new URLSearchParams(window.location.search).get("u") ?? "";
+  const htmlSanitized = DOMPurify.sanitize(u);
+</script>
+<a href={htmlSanitized}>link</a>
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Markdown.svelte"),
+            r#"<script lang="ts">
+  const u = new URLSearchParams(window.location.search).get("u") ?? "";
+</script>
+<SvelteMarkdown source={u} />
+"#,
+        )
+        .unwrap();
+
+        let mut findings = vec![
+            dummy_finding(dir.path(), "JavaR3.java", 14, "CWE-22"),
+            dummy_finding(dir.path(), "JavaR3.java", 23, "CWE-611"),
+            dummy_finding(dir.path(), "py_path.py", 8, "CWE-22"),
+            dummy_finding(dir.path(), "Link.svelte", 6, "CWE-79"),
+        ];
+        let _stats = verify_sast_findings(dir.path(), &mut findings, true);
+
+        // Rust TPs fire
+        assert!(findings.iter().any(|f| f.path == "handlers.rs"
+            && f.line == Some(5)
+            && f.cwe_ids.contains(&"CWE-89".into())));
+        assert!(findings.iter().any(|f| f.path == "handlers.rs"
+            && f.line == Some(6)
+            && f.cwe_ids.contains(&"CWE-78".into())));
+        assert!(findings.iter().any(|f| f.path == "handlers.rs"
+            && f.line == Some(9)
+            && f.cwe_ids.contains(&"CWE-328".into())));
+        // C & C++ TPs fire
+        assert!(findings.iter().any(|f| f.path == "c_out.c"
+            && f.line == Some(7)
+            && f.cwe_ids.contains(&"CWE-78".into())));
+        assert!(findings.iter().any(|f| f.path == "cpp_init.cpp"
+            && f.line == Some(6)
+            && f.cwe_ids.contains(&"CWE-943".into())));
+        // Go []byte TP fires & len(data) does NOT FP
+        assert!(findings.iter().any(|f| f.path == "go_conv.go"
+            && f.line == Some(5)
+            && f.cwe_ids.contains(&"CWE-79".into())));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "go_conv.go" && f.line == Some(7)));
+        // JS/TS object literal NoSQLi fires
+        assert!(findings.iter().any(|f| f.path == "nosql.ts"
+            && f.line == Some(4)
+            && f.cwe_ids.contains(&"CWE-943".into())));
+        // Java LDAP field + unsafe XXE fire; safePath & safe XXE refuted with 0 FPs
+        assert!(findings.iter().any(|f| f.path == "JavaR3.java"
+            && f.line == Some(9)
+            && f.cwe_ids.contains(&"CWE-90".into())));
+        assert!(findings.iter().any(|f| f.path == "JavaR3.java"
+            && f.line == Some(18)
+            && f.cwe_ids.contains(&"CWE-611".into())));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "JavaR3.java" && matches!(f.line, Some(12) | Some(14) | Some(23))));
+        // C# unsafe XmlDocument fires, default safe does NOT
+        assert!(findings.iter().any(|f| f.path == "XmlCtrl.cs"
+            && f.line == Some(6)
+            && f.cwe_ids.contains(&"CWE-611".into())));
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "XmlCtrl.cs" && f.line == Some(10)));
+        // Python realpath + startswith guard refuted and does NOT FP
+        assert!(!findings
+            .iter()
+            .any(|f| f.path == "py_path.py" && f.line == Some(8)));
+        // Svelte href={DOMPurify.sanitize(u)} MUST NOT be refuted; SvelteMarkdown fires
+        assert!(findings
+            .iter()
+            .any(|f| f.path == "Link.svelte" && f.line == Some(6) && f.engine == "opengrep"));
+        assert!(findings.iter().any(|f| f.path == "Markdown.svelte"
+            && f.line == Some(4)
+            && f.cwe_ids.contains(&"CWE-79".into())));
+    }
+
+    #[test]
+    fn round3_xxe_owasp_soundness_and_rust_mutable_raw_borrows() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("XxeSoundness.java"),
+            r#"import javax.servlet.http.*;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.*;
+import javax.xml.stream.*;
+public class XxeSoundness {
+    public Object secureProcAlone(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setFeature("http://javax.xml.XMLConstants/feature/secure-processing", true);
+        return dbf.newDocumentBuilder().parse(req.getInputStream()); // line 9: MUST fire & NEVER refute
+    }
+    public Object extGeneralAlone(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+        return dbf.newDocumentBuilder().parse(req.getInputStream()); // line 14: MUST fire & NEVER refute
+    }
+    public Object accessSchemaAlone(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+        return dbf.newDocumentBuilder().parse(req.getInputStream()); // line 19: MUST fire & NEVER refute
+    }
+    public Object loadExtDtdAlone(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+        return dbf.newDocumentBuilder().parse(req.getInputStream()); // line 24: MUST fire & NEVER refute
+    }
+    public Object bothExtEntitiesDisabled(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+        dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        return dbf.newDocumentBuilder().parse(req.getInputStream()); // line 30: hardened & refuted
+    }
+    public Object reenabledDoctype(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", false);
+        return dbf.newDocumentBuilder().parse(req.getInputStream()); // line 36: invalidated -> MUST fire
+    }
+    public Object accessExternalDtdEmpty(HttpServletRequest req) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        return dbf.newDocumentBuilder().parse(req.getInputStream()); // line 41: hardened & refuted
+    }
+    public Object staxSupportDtdFalse(HttpServletRequest req) throws Exception {
+        XMLInputFactory xif = XMLInputFactory.newInstance();
+        xif.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        return xif.createXMLStreamReader(req.getInputStream()); // line 46: hardened & refuted
+    }
+    public Object staxReenabled(HttpServletRequest req) throws Exception {
+        XMLInputFactory xif = XMLInputFactory.newInstance();
+        xif.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        xif.setProperty(XMLInputFactory.SUPPORT_DTD, true);
+        return xif.createXMLStreamReader(req.getInputStream()); // line 52: invalidated -> MUST fire
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.path().join("borrows.rs"),
+            r#"use rusqlite::Connection;
+fn spaced_mut_borrow(conn: &Connection) {
+    let mut sql = String::from("SELECT 1");
+    mutate_sql(& mut sql);
+    let _ = conn.execute(&sql, []); // line 5: MUST NOT refute (havoc'd by `& mut`)
+}
+fn raw_mut_borrow(conn: &Connection) {
+    let mut sql = String::from("SELECT 1");
+    let _p = &raw mut sql;
+    let _ = conn.execute(&sql, []); // line 10: MUST NOT refute (havoc'd by `&raw mut`)
+}
+"#,
+        )
+        .unwrap();
+
+        // 1. Standalone augmentation check (no pre-seeded findings): unsafe lines MUST fire, safe lines MUST NOT.
+        let mut aug = Vec::new();
+        let _ = verify_sast_findings(dir.path(), &mut aug, true);
+        for unsafe_line in [9u64, 14, 19, 24, 36, 52] {
+            assert!(
+                aug.iter().any(|f| f.path == "XxeSoundness.java"
+                    && f.line == Some(unsafe_line)
+                    && f.cwe_ids.contains(&"CWE-611".into())),
+                "expected CWE-611 on unsafe line {unsafe_line}; got {aug:?}"
+            );
+        }
+        for safe_line in [30u64, 41, 46] {
+            assert!(
+                !aug.iter()
+                    .any(|f| f.path == "XxeSoundness.java" && f.line == Some(safe_line)),
+                "did not expect CWE-611 on hardened line {safe_line}; got {aug:?}"
+            );
+        }
+
+        // 2. Stage-1 refutation check: unsafe XXE and `& mut`/`&raw mut` borrows MUST NEVER refute;
+        //    complete OWASP XXE mitigations MUST refute.
+        let mut ref_findings = vec![
+            dummy_finding(dir.path(), "XxeSoundness.java", 9, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 14, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 19, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 24, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 30, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 36, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 41, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 46, "CWE-611"),
+            dummy_finding(dir.path(), "XxeSoundness.java", 52, "CWE-611"),
+            dummy_finding(dir.path(), "borrows.rs", 5, "CWE-89"),
+            dummy_finding(dir.path(), "borrows.rs", 10, "CWE-89"),
+        ];
+        let _ = verify_sast_findings(dir.path(), &mut ref_findings, false);
+        for kept_line in [9u64, 14, 19, 24, 36, 52] {
+            assert!(
+                ref_findings.iter().any(|f| f.path == "XxeSoundness.java"
+                    && f.line == Some(kept_line)
+                    && f.engine == "opengrep"),
+                "unsafe XXE line {kept_line} must NEVER be refuted"
+            );
+        }
+        for refuted_line in [30u64, 41, 46] {
+            assert!(
+                !ref_findings
+                    .iter()
+                    .any(|f| f.path == "XxeSoundness.java" && f.line == Some(refuted_line)),
+                "hardened XXE line {refuted_line} should be refuted"
+            );
+        }
+        for kept_rs_line in [5u64, 10] {
+            assert!(
+                ref_findings.iter().any(|f| f.path == "borrows.rs"
+                    && f.line == Some(kept_rs_line)
+                    && f.engine == "opengrep"),
+                "Rust borrow havoc line {kept_rs_line} must NEVER be refuted"
+            );
+        }
+    }
+
+    #[test]
+    fn round4_generic_ast_dataflow_and_soundness_upgrades() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. TS type assertions (`as`, `satisfies`, `!`) + `String(x)` + `.replace(...)` URL host-mutation bypass
+        std::fs::write(
+            dir.path().join("ts_casts.ts"),
+            r#"import Fastify from "fastify";
+import got from "got";
+import vm from "vm";
+const fastify = Fastify();
+fastify.get("/a", async (req, reply) => {
+  const url = String((req.query as Record<string, string>).url ?? "");
+  const body = await got.get(url).text(); // line 7: CWE-918
+  const code = String((req.query!).code ?? "");
+  vm.runInNewContext(code); // line 9: CWE-94
+  const host = String((req.query as Record<string, string>).host ?? "");
+  const replaced = "https://api.example.com/v1/".replace("api.example.com", host);
+  await got.get(replaced).text(); // line 12: CWE-918 (must NOT be exempted as fixed-host!)
+  return reply.send(body);
+});
+"#,
+        )
+        .unwrap();
+
+        // 2. Java SnakeYAML SafeConstructor vs unsafe, reassignment, and comment-spoofed constructor
+        std::fs::write(
+            dir.path().join("YamlR4.java"),
+            r#"import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
+import org.springframework.web.bind.annotation.*;
+public class YamlR4 {
+    public Object safe(@RequestParam("b") String b) {
+        Yaml y = new Yaml(new SafeConstructor());
+        return y.load(b); // line 7: SAFE (refutable)
+    }
+    public Object unsafeReassigned(@RequestParam("b") String b) {
+        Yaml y = new Yaml(new SafeConstructor());
+        y = new Yaml();
+        return y.load(b); // line 12: UNSAFE (reassigned -> MUST fire & NEVER refute)
+    }
+    public Object unsafeCommentSpoof(@RequestParam("b") String b) {
+        Yaml y = new Yaml(new CustomConstructor(/* not SafeConstructor */));
+        return y.load(b); // line 16: UNSAFE (non-SafeConstructor -> MUST fire & NEVER refute)
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // 3. Rust `.canonicalize().unwrap()` + non-root `PathBuf::from` vs root `"/"` & mutated `base.push`
+        std::fs::write(
+            dir.path().join("paths.rs"),
+            r#"use actix_web::web;
+use std::path::PathBuf;
+pub async fn safe_read(q: web::Query<String>) {
+    let base = PathBuf::from("/var/data").canonicalize().unwrap();
+    let cand = base.join(&q.file).canonicalize().unwrap();
+    if !cand.starts_with(&base) { return; }
+    let _ = tokio::fs::read_to_string(&cand).await; // line 7: SAFE
+}
+pub async fn root_base_unsafe(q: web::Query<String>) {
+    let base = PathBuf::from("/").canonicalize().unwrap();
+    let cand = base.join(&q.file).canonicalize().unwrap();
+    if !cand.starts_with(&base) { return; }
+    let _ = tokio::fs::read_to_string(&cand).await; // line 13: UNSAFE (root "/" rejected)
+}
+pub async fn mutated_base_unsafe(q: web::Query<String>) {
+    let mut base = PathBuf::from("/var/data");
+    base.push(&q.file);
+    let cand = base.join(&q.file).canonicalize().unwrap();
+    if !cand.starts_with(&base) { return; }
+    let _ = tokio::fs::read_to_string(&cand).await; // line 20: UNSAFE (`base.push` invalidated base)
+}
+"#,
+        )
+        .unwrap();
+
+        // 4. C# typed local `BinaryFormatter` + `using var ms = new MemoryStream(payload)`
+        std::fs::write(
+            dir.path().join("DeserCtrl.cs"),
+            r#"using System.IO;
+using System.Runtime.Serialization.Formatters.Binary;
+using Microsoft.AspNetCore.Mvc;
+public class DeserCtrl {
+    public object Run([FromBody] byte[] payload) {
+        var formatter = new BinaryFormatter();
+        using var ms = new MemoryStream(payload);
+        return formatter.Deserialize(ms); // line 8: CWE-502
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // 5. C++ `cpr::Url{target}` TP vs fixed-host var TN (never refutes Stage-1) + SOCI `<<`
+        std::fs::write(
+            dir.path().join("net_db.cpp"),
+            r#"#include <cstdlib>
+#include <string>
+#include <cpr/cpr.h>
+#include <soci/soci.h>
+void cpr_cases() {
+    std::string target(std::getenv("QUERY_STRING"));
+    auto r1 = cpr::Get(cpr::Url{target}); // line 7: CWE-918 TP
+    std::string fixed = "https://api.example.com/v1/items/" + target;
+    auto r2 = cpr::Get(cpr::Url{fixed}); // line 9: fixed-host TN (no augment, NEVER refutes Stage-1)
+}
+void soci_cases(soci::session &sql) {
+    std::string user(std::getenv("QUERY_STRING"));
+    std::string q = "SELECT id FROM t WHERE u = '" + user + "'";
+    std::string out;
+    sql.once << q, soci::into(out); // line 15: CWE-89 TP
+    sql.prepare << "SELECT id FROM t WHERE u = :u", soci::use(user), soci::into(out); // line 16: SAFE
+}
+"#,
+        )
+        .unwrap();
+
+        // Augmentation pass
+        let mut aug = Vec::new();
+        let _ = verify_sast_findings(dir.path(), &mut aug, true);
+        assert!(aug.iter().any(|f| f.path == "ts_casts.ts"
+            && f.line == Some(7)
+            && f.cwe_ids.contains(&"CWE-918".into())));
+        assert!(aug.iter().any(|f| f.path == "ts_casts.ts"
+            && f.line == Some(9)
+            && f.cwe_ids.contains(&"CWE-94".into())));
+        assert!(aug.iter().any(|f| f.path == "ts_casts.ts"
+            && f.line == Some(12)
+            && f.cwe_ids.contains(&"CWE-918".into())));
+        assert!(!aug
+            .iter()
+            .any(|f| f.path == "YamlR4.java" && f.line == Some(7)));
+        assert!(aug.iter().any(|f| f.path == "YamlR4.java"
+            && f.line == Some(12)
+            && f.cwe_ids.contains(&"CWE-502".into())));
+        assert!(aug.iter().any(|f| f.path == "YamlR4.java"
+            && f.line == Some(16)
+            && f.cwe_ids.contains(&"CWE-502".into())));
+        assert!(!aug
+            .iter()
+            .any(|f| f.path == "paths.rs" && f.line == Some(7)));
+        assert!(aug.iter().any(|f| f.path == "paths.rs"
+            && f.line == Some(13)
+            && f.cwe_ids.contains(&"CWE-22".into())));
+        assert!(aug.iter().any(|f| f.path == "paths.rs"
+            && f.line == Some(20)
+            && f.cwe_ids.contains(&"CWE-22".into())));
+        assert!(aug.iter().any(|f| f.path == "DeserCtrl.cs"
+            && f.line == Some(8)
+            && f.cwe_ids.contains(&"CWE-502".into())));
+        assert!(aug.iter().any(|f| f.path == "net_db.cpp"
+            && f.line == Some(7)
+            && f.cwe_ids.contains(&"CWE-918".into())));
+        assert!(!aug
+            .iter()
+            .any(|f| f.path == "net_db.cpp" && f.line == Some(9)));
+        assert!(aug.iter().any(|f| f.path == "net_db.cpp"
+            && f.line == Some(15)
+            && f.cwe_ids.contains(&"CWE-89".into())));
+        assert!(!aug
+            .iter()
+            .any(|f| f.path == "net_db.cpp" && f.line == Some(16)));
+
+        // Refutation pass: SafeConstructor & non-root Rust guard refute; reassigned Yaml,
+        // root "/" Rust base, and Stage-1 CWE-918 SSRF MUST NEVER refute!
+        let mut refs = vec![
+            dummy_finding(dir.path(), "YamlR4.java", 7, "CWE-502"),
+            dummy_finding(dir.path(), "YamlR4.java", 12, "CWE-502"),
+            dummy_finding(dir.path(), "YamlR4.java", 16, "CWE-502"),
+            dummy_finding(dir.path(), "paths.rs", 7, "CWE-22"),
+            dummy_finding(dir.path(), "paths.rs", 13, "CWE-22"),
+            dummy_finding(dir.path(), "paths.rs", 20, "CWE-22"),
+            dummy_finding(dir.path(), "net_db.cpp", 9, "CWE-918"),
+        ];
+        let _ = verify_sast_findings(dir.path(), &mut refs, false);
+        assert!(!refs
+            .iter()
+            .any(|f| f.path == "YamlR4.java" && f.line == Some(7)));
+        assert!(refs
+            .iter()
+            .any(|f| f.path == "YamlR4.java" && f.line == Some(12)));
+        assert!(refs
+            .iter()
+            .any(|f| f.path == "YamlR4.java" && f.line == Some(16)));
+        assert!(!refs
+            .iter()
+            .any(|f| f.path == "paths.rs" && f.line == Some(7)));
+        assert!(refs
+            .iter()
+            .any(|f| f.path == "paths.rs" && f.line == Some(13)));
+        assert!(refs
+            .iter()
+            .any(|f| f.path == "paths.rs" && f.line == Some(20)));
+        assert!(
+            refs.iter()
+                .any(|f| f.path == "net_db.cpp" && f.line == Some(9)),
+            "CWE-918 SSRF must keep mask == 0 and NEVER refute Stage-1 findings"
+        );
+    }
+
+    #[test]
+    fn round5_c_pointer_arithmetic_ssrf_and_catalog_summary_integrity() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("ptr_ssrf.c"),
+            r#"#include <stdlib.h>
+#include <curl/curl.h>
+void ptr_offset_ssrf(CURL *curl) {
+    char *q = getenv("QUERY_STRING");
+    const char *u = "https://api.example.com/v1/" + q[0];
+    curl_easy_setopt(curl, CURLOPT_URL, u); // line 6: MUST fire CWE-918 (C pointer arithmetic!)
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("DomPurifyHref.svelte"),
+            r#"<script lang="ts">
+  import DOMPurify from "dompurify";
+  const u = new URLSearchParams(window.location.search).get("u") ?? "";
+</script>
+<a href={DOMPurify.sanitize(u)}>go</a>
+<iframe srcdoc={DOMPurify.sanitize(u)}></iframe>
+"#,
+        )
+        .unwrap();
+
+        let mut aug = Vec::new();
+        let _ = verify_sast_findings(dir.path(), &mut aug, true);
+        assert!(
+            aug.iter().any(|f| f.path == "ptr_ssrf.c"
+                && f.line == Some(6)
+                && f.cwe_ids.contains(&"CWE-918".into())),
+            "C string literal + offset pointer arithmetic must NOT be exempted as fixed-host SSRF; got {aug:?}"
+        );
+        assert!(
+            aug.iter().any(|f| f.path == "DomPurifyHref.svelte"
+                && f.line == Some(5)
+                && f.cwe_ids.contains(&"CWE-79".into())),
+            "Svelte `<a href={{DOMPurify.sanitize(u)}}>` MUST fire CWE-79; got {aug:?}"
+        );
+        assert!(
+            !aug.iter()
+                .any(|f| f.path == "DomPurifyHref.svelte" && f.line == Some(6)),
+            "Svelte `<iframe srcdoc={{DOMPurify.sanitize(u)}}>` MUST stay clean; got {aug:?}"
+        );
+
+        let summary = framework_catalog_summary();
+        assert_eq!(summary.verifier_version, "otto-verifier-9");
+        assert_eq!(summary.languages.len(), 10);
+        assert!(summary.total_frameworks >= 1288);
+        let mut c_set = std::collections::HashSet::new();
+        let mut cpp_set = std::collections::HashSet::new();
+        for lang in &summary.languages {
+            assert!(lang.count >= 111, "{} count too low", lang.language);
+            let unique: std::collections::HashSet<&str> = lang.frameworks.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                lang.frameworks.len(),
+                "duplicate framework entry in {}",
+                lang.language
+            );
+            if lang.language == "C" {
+                c_set = unique;
+            } else if lang.language == "C++" {
+                cpp_set = unique;
+            }
+        }
+        assert!(
+            c_set.is_disjoint(&cpp_set),
+            "C and C++ framework lists must be disjoint"
+        );
+    }
+
+    /// Reproducible benchmark runner invoked by the scratch benchmark harness
+    /// (`OTTO_SEC_BENCH_MANIFEST` -> `OTTO_SEC_BENCH_OUT`). Ignored in normal CI runs.
+    #[test]
+    #[ignore = "invoked explicitly by the security benchmark harness"]
+    fn bench_runner() {
+        let manifest_path =
+            std::env::var("OTTO_SEC_BENCH_MANIFEST").expect("OTTO_SEC_BENCH_MANIFEST must be set");
+        let out_path = std::env::var("OTTO_SEC_BENCH_OUT").expect("OTTO_SEC_BENCH_OUT must be set");
+        let manifest_str = std::fs::read_to_string(&manifest_path).expect("read manifest");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&manifest_str).expect("parse manifest");
+        let corpus_dir = PathBuf::from(
+            manifest["corpus_dir"]
+                .as_str()
+                .expect("manifest.corpus_dir"),
+        );
+
+        // Mode 1: Standalone Stage-2 augmentation (empty Stage-1 input).
+        let mut aug_findings = Vec::new();
+        let aug_stats = verify_sast_findings(&corpus_dir, &mut aug_findings, true);
+
+        // Mode 2: Stage-1 FP refutation (synthetic Stage-1 finding on every manifest case).
+        let mut synth_findings = Vec::new();
+        if let Some(cases) = manifest["cases"].as_array() {
+            for case in cases {
+                let file = case["file"].as_str().unwrap_or_default();
+                let line = case["line"].as_u64().unwrap_or(0);
+                let cwe = case["cwe"].as_str().unwrap_or_default();
+                synth_findings.push(dummy_finding(&corpus_dir, file, line, cwe));
+            }
+        }
+        let refute_stats = verify_sast_findings(&corpus_dir, &mut synth_findings, false);
+
+        let to_json = |items: &[Finding]| -> Vec<serde_json::Value> {
+            items
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "file": f.path,
+                        "line": f.line.unwrap_or(0),
+                        "cwes": f.cwe_ids,
+                        "rule": f.rule,
+                        "engine": f.engine,
+                        "message": f.title,
+                    })
+                })
+                .collect()
+        };
+
+        let output = serde_json::json!({
+            "verifier_version": VERIFIER_VERSION,
+            "framework_catalog_summary": framework_catalog_summary(),
+            "augment_wall_ms": aug_stats.wall_ms,
+            "augment_stats": {
+                "files_verified": aug_stats.files_verified,
+                "methods_analyzed": aug_stats.methods_analyzed,
+                "augmented_findings": aug_stats.augmented_findings,
+            },
+            "augmented_findings": to_json(&aug_findings),
+            "refute_wall_ms": refute_stats.wall_ms,
+            "refute_stats": {
+                "files_verified": refute_stats.files_verified,
+                "methods_analyzed": refute_stats.methods_analyzed,
+                "refuted_dead_branch": refute_stats.refuted_dead_branch,
+                "refuted_safe_args": refute_stats.refuted_safe_args,
+            },
+            "refutation_remaining": to_json(&synth_findings),
+        });
+        std::fs::write(&out_path, serde_json::to_string_pretty(&output).unwrap())
+            .expect("write bench output");
     }
 }

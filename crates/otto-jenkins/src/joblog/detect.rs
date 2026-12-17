@@ -339,7 +339,9 @@ impl Detect<'_> {
                 } else if let Some(sec) = rest.strip_prefix("DONE ") {
                     st["done"] = true.into();
                     if let Ok(v) = sec.trim_end_matches('s').parse::<f64>() {
-                        st["seconds"] = v.into();
+                        if v.is_finite() && v >= 0.0 {
+                            st["seconds"] = v.into();
+                        }
                     }
                 } else if rest.starts_with("ERROR") {
                     st["error"] = true.into();
@@ -1066,13 +1068,19 @@ fn row(framework: &'static str, name: &str, result: &'static str, seconds: Optio
 fn secs(s: &str) -> Option<f64> {
     let s = s.trim().trim_start_matches('(').trim_end_matches(')');
     if let Some(ms) = s.strip_suffix("ms") {
-        return ms.trim().parse::<f64>().ok().map(|v| v / 1000.0);
+        return ms
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v / 1000.0);
     }
     s.trim_end_matches(" s")
         .trim_end_matches('s')
         .trim()
-        .parse()
+        .parse::<f64>()
         .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 /// A line one of the common test runners prints for a test or a summary.
@@ -1648,4 +1656,21 @@ fn k8s_row(s: &str) -> Option<(String, String)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod non_finite_tests {
+    use super::secs;
+
+    #[test]
+    fn secs_rejects_non_finite_and_negative_durations() {
+        assert_eq!(secs("(1.25s)"), Some(1.25));
+        assert_eq!(secs("(250ms)"), Some(0.25));
+        assert_eq!(secs("(NaNs)"), None);
+        assert_eq!(secs("(infs)"), None);
+        assert_eq!(secs("(-5s)"), None);
+        assert_eq!(secs("(NaNms)"), None);
+        assert_eq!(secs("(infms)"), None);
+        assert_eq!(secs("(-10ms)"), None);
+    }
 }

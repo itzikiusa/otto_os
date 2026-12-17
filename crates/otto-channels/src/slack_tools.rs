@@ -685,14 +685,21 @@ async fn find_users(
     let needle = q(&p, "q")
         .map(|v| v.trim().trim_start_matches('@').to_lowercase())
         .unwrap_or_default();
+    let ascii_needle = needle.is_ascii();
     let users = api.users().await;
     let hits: Vec<_> = users
         .iter()
         .filter(|u| {
             needle.is_empty()
-                || u.id.to_lowercase() == needle
-                || u.name.to_lowercase().contains(&needle)
-                || u.handle.to_lowercase().contains(&needle)
+                || if ascii_needle {
+                    u.id.eq_ignore_ascii_case(&needle)
+                        || crate::slack_api::contains_ascii_ci(&u.name, &needle)
+                        || crate::slack_api::contains_ascii_ci(&u.handle, &needle)
+                } else {
+                    u.id.to_lowercase() == needle
+                        || u.name.to_lowercase().contains(&needle)
+                        || u.handle.to_lowercase().contains(&needle)
+                }
         })
         .take(50)
         .cloned()

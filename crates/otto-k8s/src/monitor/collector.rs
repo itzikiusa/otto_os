@@ -760,7 +760,11 @@ pub async fn run_cycle(
 /// phase, limits — `pod_age_seconds` is derivable and never written)?
 fn status_changed(p: &PodSnap, old: Option<&PodSnap>) -> bool {
     let Some(o) = old else { return true };
-    let restarts = |x: &PodSnap| x.containers.values().map(|c| c.restarts).sum::<i64>();
+    let restarts = |x: &PodSnap| {
+        x.containers
+            .values()
+            .fold(0i64, |acc, c| acc.saturating_add(c.restarts))
+    };
     p.uid != o.uid
         || restarts(p) != restarts(o)
         || p.ready != o.ready
@@ -777,6 +781,35 @@ type NamespaceEvents = (Vec<EventHint>, Option<String>);
 /// events after that version, the API server closes it after
 /// [`EVENTS_WATCH_SECS`]; otherwise (first cycle, expired version, no
 /// gateway) a full list. Returns the hints and the version to resume from.
+fn namespace_events_watch_path(ns: &str, rv: &str) -> String {
+    let ns = crate::list_gateway::encode_query(ns);
+    let rv = crate::list_gateway::encode_query(rv);
+    format!(
+        "/api/v1/namespaces/{ns}/events?watch=1&resourceVersion={rv}&timeoutSeconds={EVENTS_WATCH_SECS}&allowWatchBookmarks=false"
+    )
+}
+
+fn namespace_events_path(ns: &str) -> String {
+    format!(
+        "/api/v1/namespaces/{}/events",
+        crate::list_gateway::encode_query(ns)
+    )
+}
+
+fn namespace_metrics_path(ns: &str) -> String {
+    format!(
+        "/apis/metrics.k8s.io/v1beta1/namespaces/{}/pods",
+        crate::list_gateway::encode_query(ns)
+    )
+}
+
+fn namespace_pods_path(ns: &str) -> String {
+    format!(
+        "/api/v1/namespaces/{}/pods",
+        crate::list_gateway::encode_query(ns)
+    )
+}
+
 async fn namespace_events(
     k: &Kubectl,
     gw: Option<&KubeProxy>,
@@ -785,9 +818,7 @@ async fn namespace_events(
     since: Option<DateTime<Utc>>,
 ) -> otto_core::Result<NamespaceEvents> {
     if let (Some(gw), Some(rv)) = (gw, rv.as_deref()) {
-        let path = format!(
-            "/api/v1/namespaces/{ns}/events?watch=1&resourceVersion={rv}&timeoutSeconds={EVENTS_WATCH_SECS}&allowWatchBookmarks=false"
-        );
+        let path = namespace_events_watch_path(ns, rv);
         if let Ok(r) = gw
             .get(
                 &path,
@@ -811,7 +842,7 @@ async fn namespace_events(
     if let Some(gw) = gw {
         if let Ok(r) = gw
             .get(
-                &format!("/api/v1/namespaces/{ns}/events"),
+                &namespace_events_path(ns),
                 Duration::from_secs(30),
                 256 * 1024 * 1024,
             )
@@ -872,7 +903,7 @@ async fn namespace_metrics(
     gw: Option<&KubeProxy>,
     ns: &str,
 ) -> otto_core::Result<Vec<resources::PodMetrics>> {
-    let path = format!("/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods");
+    let path = namespace_metrics_path(ns);
     if let Some(gw) = gw {
         if let Ok(r) = gw
             .get(&path, Duration::from_secs(30), 64 * 1024 * 1024)
@@ -935,7 +966,7 @@ async fn namespace_pods(
     if let Some(gw) = gw {
         if let Ok(r) = gw
             .get(
-                &format!("/api/v1/namespaces/{ns}/pods"),
+                &namespace_pods_path(ns),
                 Duration::from_secs(30),
                 256 * 1024 * 1024,
             )
@@ -1758,9 +1789,7 @@ async fn run_loop_inner(ctx: &dyn K8sCtx, cluster_id: Id, cancel: Arc<AtomicBool
         if ok && last_purge.is_none_or(|t| t.elapsed() >= PURGE_EVERY) {
             last_purge = Some(Instant::now());
             if needs_purge(cfg.retention_days, largest_retention(&repo).await) {
-                let cutoff = (Utc::now() - chrono::Duration::days(i64::from(cfg.retention_days)))
-                    .format("%Y-%m-%d")
-                    .to_string();
+                let cutoff = purge_cutoff_date(Utc::now(), cfg.retention_days);
                 for q in schema::purge_cluster_sql(cluster_id.as_str(), Some(&cutoff)) {
                     if let Err(e) = sink.exec(&q).await {
                         tracing::debug!("k8s monitor purge: {e}");
@@ -1790,6 +1819,15 @@ fn failure_backoff(interval: Duration, failures: u32) -> Duration {
 /// the shared table TTL.
 fn needs_purge(retention_days: u32, table_ttl_days: u32) -> bool {
     retention_days.clamp(1, 90) < table_ttl_days
+}
+
+/// Purge cutoff date (`YYYY-MM-DD`) using the same `1..=90` clamp as
+/// [`needs_purge`] so `retention_days == 0` never deletes today's data and
+/// extreme values never overflow `chrono::Duration::days`.
+fn purge_cutoff_date(now: DateTime<Utc>, retention_days: u32) -> String {
+    (now - chrono::Duration::days(i64::from(retention_days.clamp(1, 90))))
+        .format("%Y-%m-%d")
+        .to_string()
 }
 
 async fn largest_retention(repo: &K8sMonitorRepo) -> u32 {
@@ -2237,5 +2275,33 @@ mod tests {
         assert_eq!(sink.batches.lock().unwrap().len(), 2);
         assert_eq!(batcher.rows_written, 4);
         assert!(batcher.first_err.is_none());
+    }
+
+    #[test]
+    fn gateway_paths_encode_namespace_and_resource_version() {
+        let watch = namespace_events_watch_path("ns/../secrets", "123&limit=1#frag");
+        assert!(watch.starts_with("/api/v1/namespaces/ns%2F..%2Fsecrets/events?watch=1&resourceVersion=123%26limit%3D1%23frag&"));
+        assert_eq!(
+            namespace_events_path("a/b?c=1"),
+            "/api/v1/namespaces/a%2Fb%3Fc%3D1/events"
+        );
+        assert_eq!(
+            namespace_pods_path("a/b?c=1"),
+            "/api/v1/namespaces/a%2Fb%3Fc%3D1/pods"
+        );
+        assert_eq!(
+            namespace_metrics_path("a/b?c=1"),
+            "/apis/metrics.k8s.io/v1beta1/namespaces/a%2Fb%3Fc%3D1/pods"
+        );
+    }
+
+    #[test]
+    fn purge_cutoff_date_clamps_retention_days_to_match_needs_purge() {
+        let now = DateTime::parse_from_rfc3339("2026-06-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(purge_cutoff_date(now, 0), "2026-06-14");
+        assert_eq!(purge_cutoff_date(now, 1), "2026-06-14");
+        assert_eq!(purge_cutoff_date(now, u32::MAX), "2026-03-17");
     }
 }

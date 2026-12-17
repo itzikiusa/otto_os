@@ -1,4 +1,5 @@
 <script lang="ts">
+  const HISTORY_COLLATOR = new Intl.Collator();
   import { plural } from '../../lib/plural';
   // History tab — sectioned event timeline with section filter for the selected story.
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
@@ -85,7 +86,7 @@
   // and render a bounded slice so long stories stay responsive.
   const events = $derived.by(() => {
     const keyed = product.events.map((ev) => ({ ev, ts: Date.parse(ev.created_at) || 0 }));
-    keyed.sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : b.ev.id.localeCompare(a.ev.id)));
+    keyed.sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : HISTORY_COLLATOR.compare(b.ev.id, a.ev.id)));
     return keyed.map((k) => k.ev);
   });
   const shownEvents = $derived(events.slice(0, visibleLimit));

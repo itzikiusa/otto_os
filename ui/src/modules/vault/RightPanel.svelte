@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { VAULT_INT_FMT } from './graphTruncation';
   // Right panel: Backlinks (linked mentions) · Outgoing links · Outline ·
   // Properties (frontmatter) · OKF validation card (OKF vaults only).
   import { untrack } from 'svelte';
@@ -46,12 +47,14 @@
 
   async function openOrCreateOutgoing(dstPath: string | null, rawTarget: string, newTab = false): Promise<void> {
     linkPreview.hide();
+    const targetVault = vault.current?.id, targetWs = vault.wsId;
     let resolved = dstPath;
     const raw = rawTarget.split('#')[0]?.trim() ?? '';
     if (!resolved && raw) {
       resolved = resolverFrom(vault.note?.outgoing ?? [])(raw);
       if (!resolved && vault.current) {
         const hits = await vault.switcherQuery(raw).catch(() => []);
+        if (vault.current?.id !== targetVault || vault.wsId !== targetWs) return;
         const want = raw.replace(/\.md$/i, '').toLowerCase();
         const exact = hits.find((h) => {
           const p = h.path.replace(/\.md$/i, '').toLowerCase();
@@ -69,7 +72,7 @@
     if (!raw) return;
     const p = raw.endsWith('.md') ? raw : `${raw}.md`;
     const ok = await confirmer.ask(`Create “${p}”?`, { title: 'Create note', confirmLabel: 'Create', danger: false });
-    if (ok) void vault.createNote(p, `# ${raw}\n\n`);
+    if (ok && vault.current?.id === targetVault && vault.wsId === targetWs) void vault.createNote(p, `# ${raw}\n\n`);
   }
 
   const LIST_PAGE = 100;
@@ -173,7 +176,7 @@
         {#if filteredBacklinks.length === 0 && backlinkFilter.trim()}
           <div class="none">
             {hiddenBacklinks > 0
-              ? `No matches in the ${vault.backlinks.length.toLocaleString()} loaded backlinks (${hiddenBacklinks.toLocaleString()} more not yet loaded).`
+              ? `No matches in the ${VAULT_INT_FMT.format(vault.backlinks.length)} loaded backlinks (${VAULT_INT_FMT.format(hiddenBacklinks)} more not yet loaded).`
               : 'No matching backlinks'}
           </div>
         {/if}
@@ -193,7 +196,7 @@
           </button>
         {/each}
         {#if hiddenBacklinks > 0}
-          <button type="button" class="more" disabled={vault.loadingMoreBacklinks} onclick={() => void vault.loadMoreBacklinks()}>{vault.loadingMoreBacklinks ? 'Loading more backlinks…' : `Show more (${hiddenBacklinks.toLocaleString()} more)`}</button>
+          <button type="button" class="more" disabled={vault.loadingMoreBacklinks} onclick={() => void vault.loadMoreBacklinks()}>{vault.loadingMoreBacklinks ? 'Loading more backlinks…' : `Show more (${VAULT_INT_FMT.format(hiddenBacklinks)} more)`}</button>
         {/if}
       </LoadState>
     {/if}
@@ -350,7 +353,7 @@
           {/each}
           {#if vault.okfReport.errors.length > shownOkfErrors}
             <button type="button" class="more" onclick={() => (shownOkfErrors += OKF_PAGE * 2)}>
-              Show more errors ({(vault.okfReport.errors.length - shownOkfErrors).toLocaleString()} hidden)
+              Show more errors ({VAULT_INT_FMT.format(vault.okfReport.errors.length - shownOkfErrors)} hidden)
             </button>
           {/if}
           {#each vault.okfReport.warnings.slice(0, shownOkfWarnings) as f, i (i)}
@@ -361,7 +364,7 @@
           {/each}
           {#if vault.okfReport.warnings.length > shownOkfWarnings}
             <button type="button" class="more" onclick={() => (shownOkfWarnings += OKF_PAGE * 2)}>
-              Show more warnings ({(vault.okfReport.warnings.length - shownOkfWarnings).toLocaleString()} hidden)
+              Show more warnings ({VAULT_INT_FMT.format(vault.okfReport.warnings.length - shownOkfWarnings)} hidden)
             </button>
           {/if}
         {/if}

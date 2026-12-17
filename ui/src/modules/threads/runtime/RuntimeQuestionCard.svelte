@@ -27,6 +27,7 @@
   let error = $state<string | null>(null);
   const live = $derived(request.status === 'pending' && request.response_capability.type === 'live');
   const questions = $derived(request.questions ?? []);
+  const answerByQuestion = $derived(new Map((request.answers ?? []).map((a) => [a.question_id, a])));
   let restoredId = '';
   $effect(() => {
     const id = request.id;
@@ -129,7 +130,7 @@
           </label>
         {/if}
       {:else}
-        {@const answer = request.answers?.find((a) => a.question_id === q.id)}
+        {@const answer = answerByQuestion.get(q.id)}
         {#if answer}<p dir="auto">{answer.type === 'text' ? answer.text : answer.type === 'single' ? answer.value : answer.values.join(', ')}</p>{/if}
       {/if}
     </fieldset>

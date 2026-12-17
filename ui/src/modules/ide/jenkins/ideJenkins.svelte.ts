@@ -32,7 +32,7 @@ const CATALOG_CHECK_MS = 6 * 3600_000;
 const errorText = (e: unknown): string => (e instanceof Error && e.message ? e.message : 'The controller did not answer.');
 
 class IdeJenkins {
-  controllers = $state<JenkinsController[] | null>(null);
+  controllers = $state.raw<JenkinsController[] | null>(null);
   /** 'forbidden' (no Jenkins access in Otto) or why the list failed. */
   listError = $state<string | null>(null);
   lint = $state<Record<string, JenkinsLintState>>({});

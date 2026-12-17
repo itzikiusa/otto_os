@@ -583,15 +583,11 @@ impl SkillEvalsRepo {
         }
         let rows = sqlx::query("SELECT iter, scoring_json FROM skill_eval_iterations WHERE eval_id = ? AND scoring_json IS NOT NULL")
             .bind(eval_id).fetch_all(&mut *tx).await.map_err(dberr("select published scores"))?;
-        let best = rows
-            .iter()
-            .filter_map(|row| {
-                let score: EvalScore =
-                    serde_json::from_str(&row.get::<String, _>("scoring_json")).ok()?;
-                (score.proof_status != "pending")
-                    .then(|| (row.get::<i64, _>("iter"), score.composite))
-            })
-            .max_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        let best = best_published_score(rows.iter().filter_map(|row| {
+            let score: EvalScore =
+                serde_json::from_str(&row.get::<String, _>("scoring_json")).ok()?;
+            (score.proof_status != "pending").then(|| (row.get::<i64, _>("iter"), score.composite))
+        }));
         let (iter, score) =
             best.ok_or_else(|| Error::Internal("published score unavailable".into()))?;
         sqlx::query("UPDATE skill_evals SET summary = ?, best_iteration = ?, best_score = ?, composite_score = ? WHERE id = ?")
@@ -838,6 +834,13 @@ impl SkillEvalsRepo {
                 .map_err(dberr("skill eval iterations"))?;
         rows.iter().map(row_to_iteration).collect()
     }
+}
+
+fn best_published_score(candidates: impl IntoIterator<Item = (i64, f64)>) -> Option<(i64, f64)> {
+    candidates
+        .into_iter()
+        .filter(|(_, score)| score.is_finite())
+        .max_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
 }
 
 #[cfg(test)]
@@ -1385,5 +1388,18 @@ mod tests {
             matches!(miss_err, Error::Invalid(ref msg) if msg == "unknown workspace does-not-exist"),
             "unexpected error: {miss_err:?}"
         );
+    }
+
+    #[test]
+    fn best_published_score_ignores_non_finite_scores() {
+        let best = best_published_score([
+            (1, 72.5),
+            (2, f64::NAN),
+            (3, f64::INFINITY),
+            (4, 88.0),
+            (5, 88.0),
+        ]);
+        assert_eq!(best, Some((5, 88.0)));
+        assert_eq!(best_published_score([(1, f64::NAN)]), None);
     }
 }

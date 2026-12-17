@@ -23,6 +23,7 @@ export const DEFAULT_MAX_WAIT_SECS = 300;
 export const DEFAULT_BG_ARCHIVE_DAYS = 7;
 export const DEFAULT_LOW_DISK_GB = 10;
 const MAX_ARCHIVE_DAYS = 36_500;
+const MAX_ARCHIVE_DAYS_LABEL = MAX_ARCHIVE_DAYS.toLocaleString('en-US');
 
 export function pressureSummary(cores: number, perCore: number, seconds: number): string {
   const threshold = Number((cores * perCore).toFixed(3));
@@ -124,7 +125,7 @@ export function machineFormErrors(f: MachineForm): MachineErrors {
     e.buildWorkers = 'Enter a whole number of workers from 1 to 256.';
   }
   if (!whole(f.bgArchiveDays, MAX_ARCHIVE_DAYS)) {
-    e.bgArchiveDays = `Enter a whole number of days from 0 (never) to ${MAX_ARCHIVE_DAYS.toLocaleString('en-US')}.`;
+    e.bgArchiveDays = `Enter a whole number of days from 0 (never) to ${MAX_ARCHIVE_DAYS_LABEL}.`;
   }
   if (!blank(f.lowDiskGb) && !(typeof f.lowDiskGb === 'number' && f.lowDiskGb >= 0 && f.lowDiskGb <= 100_000)) {
     e.lowDiskGb = 'Enter a number of GB from 0 (no warning) to 100,000, or leave it blank for 10.';

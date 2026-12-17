@@ -22,7 +22,12 @@
   const SystemLoad = lazyComponent(() => import('./SystemLoad.svelte'));
   const RecentPerformance = lazyComponent(() => import('./RecentPerformance.svelte'));
   const table = $derived(operationTable(t.overview?.operations ?? [], t.operationModule, t.slowOnly ? t.slowThresholdMs : null, t.operationPage));
-  const date = (n: number | null | undefined) => (n ? new Date(n * 1000).toLocaleString() : 'Not yet');
+  const OTTO_DATE_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const date = (n: number | null | undefined) => {
+    if (!n || !Number.isFinite(n)) return 'Not yet';
+    const d = new Date(n * 1000);
+    return Number.isNaN(d.getTime()) ? 'Not yet' : OTTO_DATE_FMT.format(d);
+  };
   const active = $derived(t.suggestions.filter((s) => !s.dismissed));
   const resources = $derived.by(() => {
     const groups = new Map<

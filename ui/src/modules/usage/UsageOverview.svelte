@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const OV_INT_FMT = new Intl.NumberFormat();
+</script>
+
 <script lang="ts">
   // The selected window owns the headline. The calendar month projection
   // and subscription balances each follow their own time range.
@@ -110,7 +114,7 @@
         <div class="headline">
           <div class="spend-head">
             {@render scopeLine(summary.days)}
-            {#if usage.summaryAt}
+            {#if usage.summaryAt && Number.isFinite(usage.summaryAt) && Math.abs(usage.summaryAt) <= 8.64e15}
               <span class="updated" data-testid="usage-refreshed" title={usage.autoRefresh ? 'Refreshes every minute while visible' : 'Automatic refresh is paused'}>
                 {usage.summaryError ? 'Last updated' : 'Updated'} {outageTime(new Date(usage.summaryAt).toISOString())}{usage.autoRefresh ? '' : ' · Paused'}
               </span>
@@ -119,7 +123,7 @@
           {#if hasUsage}
             <div class="activity">
               <h3>
-                <strong title={summary.total_tokens.toLocaleString() + ' tokens'}>{cost ? '≈ ' + formatUsd(summary.total_cost_usd) : formatCount(summary.total_tokens)}</strong>
+                <strong title={OV_INT_FMT.format(summary.total_tokens) + ' tokens'}>{cost ? '≈ ' + formatUsd(summary.total_cost_usd) : formatCount(summary.total_tokens)}</strong>
                 {cost ? 'estimated' : 'tokens'}
               </h3>
               <span>{cost ? paceText : formatCount(summary.total_tokens / Math.max(summary.days, 1))} per day</span>
@@ -155,7 +159,7 @@
             <summary>Token breakdown</summary>
             <dl>
               {#each parts as segment (segment.label)}
-                <div><dt>{segment.label}</dt><dd>{Number.isFinite(segment.v) ? segment.v.toLocaleString() : 'Not reported'}</dd></div>
+                <div><dt>{segment.label}</dt><dd>{Number.isFinite(segment.v) ? OV_INT_FMT.format(segment.v) : 'Not reported'}</dd></div>
               {/each}
             </dl>
           </details>

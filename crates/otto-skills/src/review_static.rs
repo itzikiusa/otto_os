@@ -180,6 +180,7 @@ fn is_placeholder_path(p: &str) -> bool {
 /// Returns the cited relative paths, de-duplicated, in first-seen order.
 fn cited_references(prose: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let bytes = prose.as_bytes();
     let mut from = 0;
     while let Some(pos) = prose[from..].find("references/") {
@@ -196,11 +197,12 @@ fn cited_references(prose: &str) -> Vec<String> {
                 })
                 .unwrap_or(prose.len() - start);
         let raw = prose[start..end].trim_end_matches(['.', ':', ';']);
-        if boundary && raw.len() > "references/".len() && !is_placeholder_path(raw) {
-            let s = raw.to_string();
-            if !out.contains(&s) {
-                out.push(s);
-            }
+        if boundary
+            && raw.len() > "references/".len()
+            && !is_placeholder_path(raw)
+            && seen.insert(raw)
+        {
+            out.push(raw.to_string());
         }
         from = start + "references/".len();
     }
@@ -222,6 +224,7 @@ fn cited_references(prose: &str) -> Vec<String> {
 /// from a skill package we do not trust.
 fn cited_abs_paths(prose: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for token in prose.split(|c: char| {
         c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',')
     }) {
@@ -230,29 +233,32 @@ fn cited_abs_paths(prose: &str) -> Vec<String> {
         if !is_abs || t.len() < 6 || is_placeholder_path(t) || t.contains("://") {
             continue;
         }
-        let segs: Vec<&str> = t
+        let mut seg_count = 0usize;
+        let mut last_seg = "";
+        for seg in t
             .trim_start_matches('~')
             .split('/')
             .filter(|s| !s.is_empty())
-            .collect();
-        if segs.len() < 2 {
+        {
+            seg_count += 1;
+            last_seg = seg;
+        }
+        if seg_count < 2 {
             continue;
         }
         // A file extension: 1-5 chars, all alphabetic. `.go`/`.md` qualify;
         // the `.0` of a `1.0.0` version segment does not.
-        let has_ext = segs
-            .last()
-            .and_then(|s| s.rsplit_once('.'))
+        let has_ext = last_seg
+            .rsplit_once('.')
             .map(|(_, ext)| {
-                (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphabetic())
+                (1..=5).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphabetic())
             })
             .unwrap_or(false);
         if !has_ext {
             continue;
         }
-        let s = t.to_string();
-        if !out.contains(&s) {
-            out.push(s);
+        if seen.insert(t) {
+            out.push(t.to_string());
         }
     }
     out

@@ -51,6 +51,11 @@ pub fn validate_loopback_actuator_url(raw_url: &str) -> Result<String> {
             "Spring Boot Actuator inspector only allows loopback hosts (127.0.0.1, localhost, [::1]), rejected '{host}'"
         )));
     }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(Error::Invalid(
+            "actuator base_url must not contain query parameters or fragments".into(),
+        ));
+    }
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
@@ -528,4 +533,19 @@ pub async fn trigger_devtools_restart(
             trigger_path.display()
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_loopback_actuator_url_rejects_query_and_fragment() {
+        assert_eq!(
+            validate_loopback_actuator_url("http://127.0.0.1:8080/actuator/").unwrap(),
+            "http://127.0.0.1:8080/actuator"
+        );
+        assert!(validate_loopback_actuator_url("http://127.0.0.1:8080/actuator?x=1").is_err());
+        assert!(validate_loopback_actuator_url("http://localhost:8080/actuator#frag").is_err());
+    }
 }

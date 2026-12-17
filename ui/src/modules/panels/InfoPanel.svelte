@@ -146,15 +146,10 @@
     }
   }
 
+  const INFO_DT_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   function fmt(iso: string): string {
-    try {
-      return new Date(iso).toLocaleString(undefined, {
-        dateStyle: 'medium',
-        timeStyle: 'short',
-      });
-    } catch {
-      return iso;
-    }
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? iso : INFO_DT_FMT.format(d);
   }
 
   async function detach(): Promise<void> {

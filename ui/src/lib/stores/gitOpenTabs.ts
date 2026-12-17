@@ -15,7 +15,8 @@ export function writeOpenTabs(blob: GitOpenTabsState): void {
 
 export function readOpenTabs(): GitOpenTabsState | null {
   if (typeof localStorage === 'undefined') return null;
-  const raw = localStorage.getItem(OPEN_TABS_KEY);
+  let raw: string | null;
+  try { raw = localStorage.getItem(OPEN_TABS_KEY); } catch { return null; }
   if (!raw) return null;
   try {
     const p = JSON.parse(raw) as Partial<GitOpenTabsState>;

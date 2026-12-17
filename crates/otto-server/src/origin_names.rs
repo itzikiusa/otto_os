@@ -7,7 +7,6 @@
 //! filled on read ([`fill`]). Telegram updates carry the sender's name, which
 //! the trigger stores itself; Telegram chats keep their id.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use otto_channels::slack_api::SlackApi;
@@ -79,18 +78,19 @@ pub(crate) async fn fill(ctx: &ServerCtx, ws_id: &str, origins: Vec<(&mut Origin
         None
     };
     let users = otto_state::UsersRepo::new(ctx.pool.clone());
-    let mut people: HashMap<String, Option<String>> = HashMap::new();
+    let ids: Vec<_> = origins
+        .iter()
+        .filter_map(|(o, _)| {
+            (o.kind == "manual" && o.user_name.is_none()).then_some(o.user_id.as_ref())?
+        })
+        .cloned()
+        .collect();
+    let people = users.display_names_by_ids(&ids).await.unwrap_or_default();
     let mut lookups = Vec::new();
     for (o, ts) in origins {
         if o.kind == "manual" && o.user_name.is_none() {
-            let Some(id) = o.user_id.clone() else {
-                continue;
-            };
-            if !people.contains_key(&id) {
-                let name = users.get(&id).await.ok().map(|u| u.display_name);
-                people.insert(id.clone(), name.filter(|n| !n.trim().is_empty()));
-            }
-            o.user_name = people[&id].clone();
+            let name = o.user_id.as_deref().and_then(|id| people.get(id));
+            o.user_name = name.filter(|n| !n.trim().is_empty()).cloned();
             continue;
         }
         let Some(api) = api

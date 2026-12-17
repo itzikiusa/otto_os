@@ -488,3 +488,63 @@ async fn resources_capabilities_batch_matches_single_checks() {
         403
     );
 }
+
+#[test]
+fn perf_guard_validate_delegation_scales_linearly_on_large_policy() {
+    let delegate = User {
+        id: "delegate-user".into(),
+        username: "delegate".into(),
+        display_name: "Delegate".into(),
+        is_root: false,
+        disabled: false,
+        created_at: chrono::Utc::now(),
+    };
+    let mut old_rules = Vec::with_capacity(2_001);
+    old_rules.push(AccessRule {
+        id: "r-grantor".into(),
+        subject_kind: SubjectKind::User,
+        subject_id: delegate.id.clone(),
+        effect: RuleEffect::Allow,
+        operations: vec!["manage_access".into(), "db_query".into()],
+        grantable_operations: vec!["db_query".into()],
+        children: None,
+        credential_connection_id: None,
+    });
+    for i in 0..2_000 {
+        old_rules.push(AccessRule {
+            id: format!("r-u-{i}"),
+            subject_kind: SubjectKind::User,
+            subject_id: format!("other-{i}"),
+            effect: RuleEffect::Allow,
+            operations: vec!["db_query".into()],
+            grantable_operations: vec![],
+            children: Some(vec![format!("db_{}", i % 20)]),
+            credential_connection_id: None,
+        });
+    }
+    let old = AccessPolicy {
+        kind: ResourceKind::Connection,
+        resource_id: "conn-1".into(),
+        mode: AccessMode::Enforced,
+        revision: 1,
+        rules: old_rules,
+    };
+    let mut new = old.clone();
+    new.rules.push(AccessRule {
+        id: "r-added".into(),
+        subject_kind: SubjectKind::User,
+        subject_id: "new-user".into(),
+        effect: RuleEffect::Allow,
+        operations: vec!["db_query".into()],
+        grantable_operations: vec![],
+        children: Some(vec!["db_1".into()]),
+        credential_connection_id: None,
+    });
+    let started = std::time::Instant::now();
+    validate_delegation(&delegate, &[], &old, &new).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(200),
+        "validate_delegation on 2001 rules took {:?}",
+        started.elapsed()
+    );
+}

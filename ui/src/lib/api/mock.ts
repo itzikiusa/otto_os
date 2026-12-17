@@ -627,7 +627,7 @@ function problem(status: number, code: string, message: string) {
   return { status, json: { code, message } };
 }
 
-function newSessionFor(workspaceId: Id, req: any): Session {
+function newSessionFor(workspaceId: Id, req: { kind?: Session['kind'] | 'shell'; connection_id?: Id | null; provider?: string; title?: string; cwd?: string; meta?: Record<string, unknown> }): Session {
   const provider = req.kind === 'connection'
     ? connections.find((c) => c.id === req.connection_id)?.kind ?? 'custom'
     : (req.provider ?? 'shell');
@@ -639,7 +639,7 @@ function newSessionFor(workspaceId: Id, req: any): Session {
   const s: Session = {
     id: nid('ses'),
     workspace_id: workspaceId,
-    kind: req.kind ?? 'agent',
+    kind: (req.kind ?? 'agent') as Session['kind'],
     provider,
     title,
     status: 'running',

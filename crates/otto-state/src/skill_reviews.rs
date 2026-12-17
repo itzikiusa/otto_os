@@ -71,9 +71,17 @@ impl SkillReviewsRepo {
         let rows = sqlx::query("SELECT * FROM skill_reviews WHERE status = 'running' OR EXISTS (SELECT 1 FROM json_each(agents_json) WHERE json_extract(value, '$.status') IN ('pending','running','waiting')) OR json_extract(fix_json, '$.status') IN ('pending','running','waiting')")
             .fetch_all(&mut *tx).await.map_err(dberr("read interrupted skill reviews"))?;
         let count = rows.len() as u64;
+        struct RecoveryRow {
+            id: Id,
+            status: String,
+            error: Option<String>,
+            agents: String,
+            fixer: Option<String>,
+        }
+        let mut updates: Vec<RecoveryRow> = Vec::with_capacity(rows.len());
+        let reason = "interrupted by daemon restart; inspect partial work before retrying";
         for row in rows {
             let mut review = row_to_review(&row)?;
-            let reason = "interrupted by daemon restart; inspect partial work before retrying";
             for agent in review.agents.iter_mut().chain(review.fix_agent.iter_mut()) {
                 if matches!(agent.status.as_str(), "pending" | "running" | "waiting") {
                     agent.status = "error".into();
@@ -92,9 +100,64 @@ impl SkillReviewsRepo {
                 .map(serde_json::to_string)
                 .transpose()
                 .map_err(|e| Error::Internal(e.to_string()))?;
-            sqlx::query("UPDATE skill_reviews SET status = ?, error = ?, agents_json = ?, fix_json = ?, updated_at = ? WHERE id = ?")
-                .bind(&review.status).bind(&review.error).bind(agents).bind(fixer).bind(fmt(Utc::now())).bind(&review.id)
-                .execute(&mut *tx).await.map_err(dberr("recover skill review"))?;
+            updates.push(RecoveryRow {
+                id: review.id,
+                status: review.status,
+                error: review.error,
+                agents,
+                fixer,
+            });
+        }
+        let now = fmt(Utc::now());
+        // 9 binds per row + 1 shared updated_at = 541 <= 999 SQLite limit.
+        for chunk in updates.chunks(60) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+                sqlx::QueryBuilder::new("UPDATE skill_reviews SET status = CASE id ");
+            for u in chunk {
+                qb.push("WHEN ")
+                    .push_bind(&u.id)
+                    .push(" THEN ")
+                    .push_bind(&u.status)
+                    .push(" ");
+            }
+            qb.push("END, error = CASE id ");
+            for u in chunk {
+                qb.push("WHEN ")
+                    .push_bind(&u.id)
+                    .push(" THEN ")
+                    .push_bind(&u.error)
+                    .push(" ");
+            }
+            qb.push("END, agents_json = CASE id ");
+            for u in chunk {
+                qb.push("WHEN ")
+                    .push_bind(&u.id)
+                    .push(" THEN ")
+                    .push_bind(&u.agents)
+                    .push(" ");
+            }
+            qb.push("END, fix_json = CASE id ");
+            for u in chunk {
+                qb.push("WHEN ")
+                    .push_bind(&u.id)
+                    .push(" THEN ")
+                    .push_bind(&u.fixer)
+                    .push(" ");
+            }
+            qb.push("END, updated_at = ")
+                .push_bind(&now)
+                .push(" WHERE id IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for u in chunk {
+                    sep.push_bind(&u.id);
+                }
+            }
+            qb.push(")");
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("recover skill review"))?;
         }
         tx.commit()
             .await
@@ -606,5 +669,47 @@ mod tests {
 
         repo.delete(&rev.id).await.unwrap();
         assert!(repo.get(&rev.id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn perf_guard_fail_running_batches_recovery_updates() {
+        let repo = SkillReviewsRepo::new(pool().await);
+        let ws: Id = "ws-batch".into();
+        let mut ids = Vec::new();
+        for i in 0..12 {
+            let rev = repo
+                .create(
+                    &ws,
+                    &format!("skill-{i}"),
+                    "user",
+                    &format!("/skills/s{i}"),
+                    "focus",
+                    None,
+                )
+                .await
+                .unwrap();
+            repo.set_agents(
+                &rev.id,
+                &[SkillReviewAgent {
+                    name: "a".into(),
+                    provider: "claude".into(),
+                    model: "".into(),
+                    status: "running".into(),
+                    note: "".into(),
+                    session_id: None,
+                    findings: vec![],
+                }],
+            )
+            .await
+            .unwrap();
+            ids.push(rev.id);
+        }
+        assert_eq!(repo.fail_running().await.unwrap(), 12);
+        for id in ids {
+            let r = repo.get(&id).await.unwrap();
+            assert_eq!(r.status, "error");
+            assert!(r.error.as_deref().unwrap_or("").contains("daemon restart"));
+            assert_eq!(r.agents[0].status, "error");
+        }
     }
 }

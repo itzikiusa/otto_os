@@ -112,11 +112,11 @@
     try {
       // A retry must start at the failed DELETE, even if several rows landed.
       while (createdQuestionIds.length) {
-        await api.del(`/product/questions/${createdQuestionIds[0]}`);
+        await api.del(`/product/questions/${encodeURIComponent(createdQuestionIds[0])}`);
         createdQuestionIds.shift();
       }
       while (createdNoteIds.length) {
-        await api.del(`/product/notes/${createdNoteIds[0]}`);
+        await api.del(`/product/notes/${encodeURIComponent(createdNoteIds[0])}`);
         createdNoteIds.shift();
       }
       applied = false;
@@ -146,6 +146,8 @@
   }
 
   $effect(() => {
+    canvasSvg = null;
+    canvasThumbErr = null;
     if (action.type !== 'create_canvas') return;
     const src = action.mermaid?.trim();
     if (!src) return;
@@ -163,7 +165,7 @@
   });
 
   async function applyCanvas(): Promise<void> {
-    if (applying || action.type !== 'create_canvas') return;
+    if (applying || applied || action.type !== 'create_canvas') return;
     applying = true;
     try {
       const result = await applyChatAction(tid, action);

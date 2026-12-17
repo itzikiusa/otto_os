@@ -185,11 +185,13 @@ function splitWords(input: string): string[] {
     .filter(Boolean);
 }
 
+const LINE_COLLATOR = new Intl.Collator();
+
 export function transformStringManipulation(text: string, kind: StringManipKind): string {
   if (!text) return text;
   if (kind === 'upper') return text.toUpperCase();
   if (kind === 'lower') return text.toLowerCase();
-  if (kind === 'sort_lines') return text.split('\n').sort((a, b) => a.localeCompare(b)).join('\n');
+  if (kind === 'sort_lines') return text.split('\n').sort((a, b) => LINE_COLLATOR.compare(a, b)).join('\n');
   if (kind === 'unique_lines') return [...new Set(text.split('\n'))].join('\n');
   return text.split('\n').map((line) => {
     const words = splitWords(line);

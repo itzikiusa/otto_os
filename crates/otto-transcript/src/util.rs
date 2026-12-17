@@ -276,21 +276,33 @@ pub fn pr_label(url: &str) -> String {
 
 /// Guess a MIME type from a path's extension (previewable artifact kinds only).
 pub fn mime_for_path(path: &str) -> Option<&'static str> {
-    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
-    Some(match ext.as_str() {
-        "html" | "htm" => "text/html",
-        "md" | "markdown" => "text/markdown",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "pdf" => "application/pdf",
-        "csv" => "text/csv",
-        "json" => "application/json",
-        "txt" | "log" => "text/plain",
-        _ => return None,
-    })
+    let ext = path.rsplit('.').next()?;
+    let mime = if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
+        "text/html"
+    } else if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+        "text/markdown"
+    } else if ext.eq_ignore_ascii_case("png") {
+        "image/png"
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        "image/jpeg"
+    } else if ext.eq_ignore_ascii_case("gif") {
+        "image/gif"
+    } else if ext.eq_ignore_ascii_case("webp") {
+        "image/webp"
+    } else if ext.eq_ignore_ascii_case("svg") {
+        "image/svg+xml"
+    } else if ext.eq_ignore_ascii_case("pdf") {
+        "application/pdf"
+    } else if ext.eq_ignore_ascii_case("csv") {
+        "text/csv"
+    } else if ext.eq_ignore_ascii_case("json") {
+        "application/json"
+    } else if ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("log") {
+        "text/plain"
+    } else {
+        return None;
+    };
+    Some(mime)
 }
 
 /// Unix epoch milliseconds as RFC 3339 UTC with millisecond precision
@@ -418,5 +430,13 @@ mod tests {
             format_rfc3339_millis(-2_203_891_200_000),
             "1900-03-01T00:00:00.000Z"
         );
+    }
+
+    #[test]
+    fn perf_guard_mime_for_path_zero_alloc_ci() {
+        assert_eq!(mime_for_path("report.HTML"), Some("text/html"));
+        assert_eq!(mime_for_path("photo.JPEG"), Some("image/jpeg"));
+        assert_eq!(mime_for_path("notes.Markdown"), Some("text/markdown"));
+        assert_eq!(mime_for_path("archive.tar.gz"), None);
     }
 }

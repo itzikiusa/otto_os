@@ -195,9 +195,11 @@ export async function runWorktreeSetup(repo: Repo, path: string, online: (line: 
 async function saveWorktreeSetup(repo: Repo, command: string | null): Promise<void> {
   try {
     // Keyed by the main checkout: every worktree of the repository shares it.
-    const list = await api.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees?light=true`);
+    const [list, all] = await Promise.all([
+      api.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repo.id)}/worktrees?light=true`),
+      api.get<Record<string, unknown>>('/settings'),
+    ]);
     const key = list.find((w) => w.is_main)?.path ?? repo.path;
-    const all = await api.get<Record<string, unknown>>('/settings');
     const next: WorktreeSetupSetting = { ...((all.worktree_setup as WorktreeSetupSetting | undefined) ?? {}) };
     const cmd = command?.trim() ?? '';
     if (cmd) next[key] = { name: cmd.length > 40 ? `${cmd.slice(0, 39)}…` : cmd, command: cmd };

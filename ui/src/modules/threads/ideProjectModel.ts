@@ -13,6 +13,7 @@ import {
   parseNamedIdeProjectsJson,
 } from '../../lib/ideProjectsModel.ts';
 
+const IDE_PROJ_COLLATOR = new Intl.Collator();
 export const IDE_NAMED_PROJECTS_KEY = LS_IDE_PROJECTS;
 export const IDE_LAST_ROOT_KEY = 'otto.ide.lastRoot';
 export const IDE_ROOTS_KEY_PREFIX = 'otto.ide.roots:local:';
@@ -227,7 +228,7 @@ export function discoverIdeProjects(input: DiscoverIdeProjectsInput): IdeSidebar
 
   return out.sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    return a.name.localeCompare(b.name);
+    return IDE_PROJ_COLLATOR.compare(a.name, b.name);
   });
 }
 

@@ -496,12 +496,19 @@ export type LibraryView = 'library' | 'pinned' | 'recent';
 export type DirectoryColumn = 'name' | 'kind' | 'destination' | 'environment' | 'session';
 export type DirectoryOrder = { column: DirectoryColumn; descending: boolean; sessions?: ReadonlyMap<string, string> };
 
+const DIR_COLLATOR = new Intl.Collator(undefined, { numeric: true });
+
 // A saved profile stays in its folder, even after pinning or opening.
 // Recent uses an ID snapshot taken at entry so opening a tab never moves
 // the item under the pointer on return. Always resolve against current access.
 export function recentIds(items: readonly ListItem[]): string[] {
-  return items.filter(i => i.lastOpened).sort((a, b) =>
-    Date.parse(b.lastOpened!) - Date.parse(a.lastOpened!) || byName(a, b)).map(i => i.id);
+  const dec: { item: ListItem; ts: number }[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (it.lastOpened) dec.push({ item: it, ts: Date.parse(it.lastOpened) });
+  }
+  dec.sort((a, b) => b.ts - a.ts || byName(a.item, b.item));
+  return dec.map((d) => d.item.id);
 }
 
 export function directoryGroups(
@@ -512,10 +519,14 @@ export function directoryGroups(
     ? [{ key: view, label: null, items, section: null }]
     : groupItems(items, sections, narrowed, undefined, () => false);
   if (!order) return groups;
+  const dir = order.descending ? -1 : 1;
   const value = (item: ListItem) => order.column === 'session' ? order.sessions?.get(item.id) ?? 'zz'
     : order.column === 'kind' ? KIND_LABEL[item.kind] : item[order.column];
-  return groups.map(g => ({ ...g, items: [...g.items].sort((a, b) =>
-    (order.descending ? -1 : 1) * value(a).localeCompare(value(b), undefined, { numeric: true }) || byName(a, b)) }));
+  return groups.map(g => {
+    const dec = g.items.map((item) => ({ item, v: value(item) }));
+    dec.sort((a, b) => dir * DIR_COLLATOR.compare(a.v, b.v) || byName(a.item, b.item));
+    return { ...g, items: dec.map((d) => d.item) };
+  });
 }
 
 /** Resolve the active search match by connection ID so reordering never silently shifts selection. */

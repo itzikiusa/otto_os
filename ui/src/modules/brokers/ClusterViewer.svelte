@@ -89,7 +89,7 @@
     }
     tunnelState = 'connecting';
     void api
-      .post<TestClusterResp>(`/brokers/clusters/${id}/test`, {})
+      .post<TestClusterResp>(`/brokers/clusters/${encodeURIComponent(id)}/test`, {})
       .then((r) => {
         if (seq !== probeSeq || cluster.id !== id) return;
         if (r.ok) {
@@ -121,7 +121,7 @@
       tunnelError = null;
     }
     try {
-      const r = await api.post<TestClusterResp>(`/brokers/clusters/${id}/test`, {});
+      const r = await api.post<TestClusterResp>(`/brokers/clusters/${encodeURIComponent(id)}/test`, {});
       if (seq !== probeSeq || cluster.id !== id) return;
       if (r.ok) {
         lastLatencyMs = r.latency_ms;

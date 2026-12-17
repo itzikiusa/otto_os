@@ -573,6 +573,58 @@ async fn require_version_on(
     Ok(())
 }
 
+/// Batch-verify `(artifact_id, version_id)` pairs in chunked SQLite queries
+/// (`<= 200` pairs / `400` binds per statement), preserving the exact Conflict
+/// error for the first missing pair.
+async fn require_versions_on(
+    conn: &mut sqlx::SqliteConnection,
+    pairs: &[(&str, &str)],
+) -> Result<()> {
+    let mut unique: Vec<(&str, &str)> = Vec::with_capacity(pairs.len());
+    let mut seen: std::collections::HashSet<(&str, &str)> =
+        std::collections::HashSet::with_capacity(pairs.len());
+    for &pair in pairs {
+        if seen.insert(pair) {
+            unique.push(pair);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(());
+    }
+    let mut found: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::with_capacity(unique.len());
+    for chunk in unique.chunks(200) {
+        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+            sqlx::QueryBuilder::new("SELECT artifact_id, id FROM design_versions WHERE ");
+        for (i, &(artifact, version)) in chunk.iter().enumerate() {
+            if i > 0 {
+                qb.push(" OR ");
+            }
+            qb.push("(artifact_id = ")
+                .push_bind(artifact)
+                .push(" AND id = ")
+                .push_bind(version)
+                .push(")");
+        }
+        let rows = qb
+            .build()
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(dberr("design.reference.version"))?;
+        for r in rows {
+            found.insert((r.get::<String, _>("artifact_id"), r.get::<String, _>("id")));
+        }
+    }
+    for (artifact, version) in unique {
+        if !found.contains(&(artifact.to_string(), version.to_string())) {
+            return Err(Error::Conflict(format!(
+                "version {version} of {artifact} no longer exists; reload"
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn check_link_versions(conn: &mut sqlx::SqliteConnection, link: &NewLink) -> Result<()> {
     if let Some(id) = &link.src_version_id {
         require_version_on(conn, &link.src_artifact_id, id).await?;
@@ -882,21 +934,27 @@ impl Store {
             .map_err(dberr("design.artifact.all_ids"))
     }
 
-    /// Artifacts by id (unknown ids are skipped).
+    /// Artifacts by id (unknown ids are skipped), chunked for SQLite bind limits.
     pub async fn artifacts_by_ids(&self, ids: &[String]) -> Result<Vec<DesignArtifact>> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
-        let sql = format!("{ART_SELECT} WHERE a.id IN ({})", placeholders(ids.len()));
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-        for id in ids {
-            q = q.bind(id.as_str());
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let sql = format!("{ART_SELECT} WHERE a.id IN ({})", placeholders(chunk.len()));
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            for id in chunk {
+                q = q.bind(id.as_str());
+            }
+            let rows = q
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("design.artifact.by_ids"))?;
+            for r in &rows {
+                out.push(row_artifact(r)?);
+            }
         }
-        let rows = q
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("design.artifact.by_ids"))?;
-        rows.iter().map(row_artifact).collect()
+        Ok(out)
     }
 
     /// Slim `(artifact_id → workspace_id)` lookup for a batch of artifacts
@@ -1719,31 +1777,86 @@ impl Store {
         .fetch_all(&mut *tx)
         .await
         .map_err(dberr("design.links.replace.delete"))?;
-        for l in links {
-            check_link_versions(&mut tx, l).await?;
-            sqlx::query(
-                "INSERT OR IGNORE INTO design_links
-                 (id, src_artifact_id, src_version_id, src_node, dst_kind, dst_id, dst_node,
-                  rel, policy, pinned_version_id, origin, broken, meta_json, created_by, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'extracted', ?, ?, ?, ?)",
-            )
-            .bind(new_id())
-            .bind(&l.src_artifact_id)
-            .bind(&l.src_version_id)
-            .bind(&l.src_node)
-            .bind(&l.dst_kind)
-            .bind(&l.dst_id)
-            .bind(&l.dst_node)
-            .bind(&l.rel)
-            .bind(&l.policy)
-            .bind(&l.pinned_version_id)
-            .bind(i64::from(l.broken))
-            .bind(l.meta.to_string())
-            .bind(&l.created_by)
-            .bind(now())
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("design.links.replace.insert"))?;
+        if !links.is_empty() {
+            // Batch-verify every distinct (artifact_id, version_id) pair across
+            // all links instead of issuing 1-2 SELECT EXISTS queries per link.
+            let mut required: Vec<(&str, &str)> = Vec::new();
+            let mut seen_req: HashSet<(&str, &str)> = HashSet::new();
+            for l in links {
+                if let Some(id) = l.src_version_id.as_deref() {
+                    if seen_req.insert((l.src_artifact_id.as_str(), id)) {
+                        required.push((l.src_artifact_id.as_str(), id));
+                    }
+                }
+                if !l.broken && l.dst_kind == "artifact" {
+                    if let Some(id) = l.pinned_version_id.as_deref() {
+                        if seen_req.insert((l.dst_id.as_str(), id)) {
+                            required.push((l.dst_id.as_str(), id));
+                        }
+                    }
+                }
+            }
+            if !required.is_empty() {
+                let mut existing: HashSet<(String, String)> =
+                    HashSet::with_capacity(required.len());
+                let mut version_ids: Vec<&str> = required.iter().map(|(_, v)| *v).collect();
+                version_ids.sort_unstable();
+                version_ids.dedup();
+                for chunk in version_ids.chunks(500) {
+                    let sql = format!(
+                        "SELECT artifact_id, id FROM design_versions WHERE id IN ({})",
+                        placeholders(chunk.len())
+                    );
+                    let mut q =
+                        sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql.as_str()));
+                    for vid in chunk {
+                        q = q.bind(*vid);
+                    }
+                    let rows = q
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(dberr("design.reference.version"))?;
+                    existing.extend(rows);
+                }
+                for (artifact, version) in required {
+                    if !existing.contains(&(artifact.to_string(), version.to_string())) {
+                        return Err(Error::Conflict(format!(
+                            "version {version} of {artifact} no longer exists; reload"
+                        )));
+                    }
+                }
+            }
+
+            let created_at = now();
+            // 14 bound params per row -> chunk 50 rows (700 params < 999 SQLite cap).
+            for chunk in links.chunks(50) {
+                let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+                    "INSERT OR IGNORE INTO design_links \
+                     (id, src_artifact_id, src_version_id, src_node, dst_kind, dst_id, dst_node, \
+                      rel, policy, pinned_version_id, origin, broken, meta_json, created_by, created_at) ",
+                );
+                qb.push_values(chunk, |mut b, l| {
+                    b.push_bind(new_id())
+                        .push_bind(&l.src_artifact_id)
+                        .push_bind(&l.src_version_id)
+                        .push_bind(&l.src_node)
+                        .push_bind(&l.dst_kind)
+                        .push_bind(&l.dst_id)
+                        .push_bind(&l.dst_node)
+                        .push_bind(&l.rel)
+                        .push_bind(&l.policy)
+                        .push_bind(&l.pinned_version_id)
+                        .push("'extracted'")
+                        .push_bind(i64::from(l.broken))
+                        .push_bind(l.meta.to_string())
+                        .push_bind(&l.created_by)
+                        .push_bind(&created_at);
+                });
+                qb.build()
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(dberr("design.links.replace.insert"))?;
+            }
         }
         tx.commit()
             .await
@@ -2024,6 +2137,33 @@ impl Store {
         }))
     }
 
+    /// All `"<KEY> <title>"` labels for stories linked to `artifact_id` in one
+    /// joined query (eliminates N+1 `story_ids_for` + `story_label` per search index).
+    pub async fn story_labels_for(&self, artifact_id: &str) -> Result<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT ps.source_key, ps.title
+             FROM design_links dl
+             JOIN product_stories ps ON ps.id = dl.dst_id
+             WHERE dl.src_artifact_id = ? AND dl.dst_kind = 'story'
+             GROUP BY dl.dst_id
+             ORDER BY MIN(dl.created_at), dl.dst_id",
+        )
+        .bind(artifact_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("design.story.labels"))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                format!(
+                    "{} {}",
+                    r.get::<String, _>("source_key"),
+                    r.get::<String, _>("title")
+                )
+            })
+            .collect())
+    }
+
     /// A user's display name (`display_name`, else `username`); `None` for
     /// an unknown id (a system author) or a lookup error — names are cosmetic.
     pub async fn user_display_name(&self, user_id: &str) -> Option<String> {
@@ -2165,17 +2305,18 @@ impl Store {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(dberr("design.publish.begin"))?;
-        require_version_on(&mut tx, &p.artifact_id, &p.version_id).await?;
+        let mut pairs: Vec<(&str, &str)> = vec![(&p.artifact_id, &p.version_id)];
         if let Some(pins) = p.pinned_set.as_array() {
             for pin in pins {
                 if let (Some(a), Some(v)) = (
                     pin.get("artifact_id").and_then(Value::as_str),
                     pin.get("version_id").and_then(Value::as_str),
                 ) {
-                    require_version_on(&mut tx, a, v).await?;
+                    pairs.push((a, v));
                 }
             }
         }
+        require_versions_on(&mut tx, &pairs).await?;
         let id = new_id();
         sqlx::query(
             "INSERT INTO design_publishes

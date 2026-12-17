@@ -84,32 +84,65 @@ impl RenderCtx<'_> {
 // ---------------------------------------------------------------------------
 
 pub fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let rep = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        out.push_str(&s[start..i]);
+        out.push_str(rep);
+        start = i + 1;
     }
+    out.push_str(&s[start..]);
     out
 }
 
-/// Escaped text with line breaks kept (`\n` → `<br>`).
+/// Escaped text with line breaks kept (`\r\n` / `\n` → `<br>`) in one pass.
 pub fn esc_lines(s: &str) -> String {
-    esc(s).replace("\r\n", "<br>").replace('\n', "<br>")
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let (rep, step) = match bytes[i] {
+            b'&' => ("&amp;", 1),
+            b'<' => ("&lt;", 1),
+            b'>' => ("&gt;", 1),
+            b'"' => ("&quot;", 1),
+            b'\'' => ("&#39;", 1),
+            b'\r' if i + 1 < bytes.len() && bytes[i + 1] == b'\n' => ("<br>", 2),
+            b'\n' => ("<br>", 1),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&s[start..i]);
+        out.push_str(rep);
+        i += step;
+        start = i;
+    }
+    out.push_str(&s[start..]);
+    out
 }
 
 /// Lower-cased with every control / space character removed (what a browser
 /// ignores inside a scheme: `java\tscript:`).
 fn probe(s: &str) -> String {
-    s.chars()
-        .filter(|c| (*c as u32) > 0x20)
-        .collect::<String>()
-        .to_ascii_lowercase()
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if (c as u32) > 0x20 {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
 }
 
 /// `^[a-z][a-z0-9+.-]*:`.
@@ -1265,5 +1298,15 @@ mod tests {
             vec!["a\nb".to_string(), "c".to_string()]
         );
         assert_eq!(initials("Priya Natarajan"), "PN");
+    }
+
+    #[test]
+    fn perf_guard_esc_and_esc_lines_single_pass_parity() {
+        let sample = "a & b < c > \"d\" 'e'\r\nline2\nline3\rcafé";
+        assert_eq!(
+            esc_lines(sample),
+            "a &amp; b &lt; c &gt; &quot;d&quot; &#39;e&#39;<br>line2<br>line3\rcafé"
+        );
+        assert_eq!(probe("  JaVa\tScRiPt:alert(1) "), "javascript:alert(1)");
     }
 }

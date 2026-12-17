@@ -144,7 +144,20 @@ pub struct BuildPlan {
 
 /// A multibranch branch's item name: Jenkins encodes `/` (and `%`).
 fn branch_item(branch: &str) -> String {
-    branch.replace('%', "%25").replace('/', "%2F")
+    let mut out = String::with_capacity(branch.len());
+    let mut start = 0usize;
+    for (i, &b) in branch.as_bytes().iter().enumerate() {
+        let rep = match b {
+            b'%' => "%25",
+            b'/' => "%2F",
+            _ => continue,
+        };
+        out.push_str(&branch[start..i]);
+        out.push_str(rep);
+        start = i + 1;
+    }
+    out.push_str(&branch[start..]);
+    out
 }
 
 fn as_text(name: &str, v: &Value) -> Result<String, Error> {
@@ -218,7 +231,7 @@ pub async fn plan(
             let named: Vec<&str> = defs
                 .iter()
                 .map(|d| d.name.as_str())
-                .filter(|n| n.to_ascii_lowercase().contains("branch"))
+                .filter(|n| crate::reads::contains_ascii_ci(n, "branch"))
                 .collect();
             match named.as_slice() {
                 [one] => {

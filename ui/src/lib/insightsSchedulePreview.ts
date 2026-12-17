@@ -6,12 +6,35 @@ export const REPORTS = [
   { key: 'monthly', label: 'Monthly', hint: 'Covers the previous calendar month.' },
 ] as const;
 
+const UTC_DATE_FMT = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', dateStyle: 'medium' });
+
 // Report dates identify days on the daemon. Only the instant when a new
 // report becomes eligible should move into the viewer's time zone.
 function range(row: InsightsScheduleRow): string {
-  const date = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', dateStyle: 'medium' });
-  const start = date.format(new Date(row.start));
-  return row.start === row.end ? start : `${start} – ${date.format(new Date(row.end))}`;
+  const startMs = Date.parse(row.start);
+  const endMs = Date.parse(row.end);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || Math.abs(startMs) > 8.64e15 || Math.abs(endMs) > 8.64e15) {
+    return row.start === row.end ? row.start : `${row.start} – ${row.end}`;
+  }
+  const start = UTC_DATE_FMT.format(new Date(startMs));
+  return row.start === row.end ? start : `${start} – ${UTC_DATE_FMT.format(new Date(endMs))}`;
+}
+
+function formatInZone(ms: number, zone: string): string | null {
+  if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return null;
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      timeZone: zone || 'UTC',
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(ms);
+  } catch {
+    return new Intl.DateTimeFormat(undefined, {
+      timeZone: 'UTC',
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(ms);
+  }
 }
 
 export function schedulePreview(cfg: InsightsConfig | null, zone = Intl.DateTimeFormat().resolvedOptions().timeZone) {
@@ -34,15 +57,13 @@ export function schedulePreview(cfg: InsightsConfig | null, zone = Intl.DateTime
     if (row.state === 'running') running.push(period);
     if (row.state === 'paused') paused.push(period);
     const at = Date.parse(row.next_at ?? '');
-    if (!Number.isFinite(at)) {
+    if (!Number.isFinite(at) || Math.abs(at) > 8.64e15) {
       unknown.push(label);
       continue;
     }
     if (at < earliest) { earliest = at; labels.length = 0; }
     if (at === earliest) labels.push(label);
   }
-  const next = labels.length && !unknown.length ? new Intl.DateTimeFormat(undefined, {
-    timeZone: zone, dateStyle: 'medium', timeStyle: 'short',
-  }).format(earliest) : null;
+  const next = labels.length && !unknown.length ? formatInZone(earliest, zone) : null;
   return { due, running, paused, unknown, labels, next, earliest, zone };
 }

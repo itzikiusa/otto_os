@@ -355,7 +355,10 @@ export async function awsDownloadBlob(
   const total = lenHeader ? Number(lenHeader) : null;
   const disp = resp.headers.get('content-disposition') ?? '';
   const fnMatch = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disp);
-  const filename = fnMatch ? decodeURIComponent(fnMatch[1]) : null;
+  let filename: string | null = null;
+  if (fnMatch) {
+    try { filename = decodeURIComponent(fnMatch[1]); } catch { filename = fnMatch[1]; }
+  }
   if (!resp.body) {
     const blob = await resp.blob();
     onProgress?.(blob.size, blob.size);
@@ -364,12 +367,18 @@ export async function awsDownloadBlob(
   const reader = resp.body.getReader();
   const chunks: BlobPart[] = [];
   let received = 0;
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    received += value.byteLength;
-    onProgress?.(received, total);
+  let finished = false;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) { finished = true; break; }
+      chunks.push(value);
+      received += value.byteLength;
+      onProgress?.(received, total);
+    }
+  } finally {
+    if (!finished) void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
   return { blob: new Blob(chunks, { type: contentType }), filename, contentType };
 }

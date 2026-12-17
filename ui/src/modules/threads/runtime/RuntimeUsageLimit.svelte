@@ -79,10 +79,17 @@
   }
 
   async function setResume(at: number | null): Promise<void> {
+    if (busy) return;
+    const dt = at != null ? new Date(at) : null;
+    if (at != null && (!dt || Number.isNaN(dt.getTime()))) {
+      toastError('Couldn’t schedule the resume', new Error('Invalid reset timestamp'));
+      return;
+    }
+    const targetSession = sessionId;
     busy = true;
     try {
-      const s = await api.post<RuntimeSession>(`/runtime-sessions/${encodeURIComponent(sessionId)}/resume-at`, { at: at ? new Date(at).toISOString() : null } satisfies ResumeAtReq);
-      runtimeThreads.patchMeta(sessionId, s.meta ?? null);
+      const s = await api.post<RuntimeSession>(`/runtime-sessions/${encodeURIComponent(targetSession)}/resume-at`, { at: dt ? dt.toISOString() : null } satisfies ResumeAtReq);
+      runtimeThreads.patchMeta(targetSession, s.meta ?? null);
     } catch (e) {
       toastError(at ? 'Couldn’t schedule the resume' : 'Couldn’t cancel the resume', e);
     } finally {

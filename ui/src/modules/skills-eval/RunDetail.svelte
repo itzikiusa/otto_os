@@ -1,4 +1,6 @@
 <script lang="ts">
+  const RD_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtPollTime = (ms: number): string => { if (!Number.isFinite(ms)) return ''; const d = new Date(ms); return Number.isNaN(d.getTime()) ? '' : RD_TIME_FMT.format(d); };
   import { announce } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -222,49 +224,32 @@
 
   // --- header actions -------------------------------------------------------
   async function cancelRun(): Promise<void> {
-    if (!run || cancelling) return;
+    if (!run || cancelling || disposed) return;
+    const targetId = run.id;
     // Stopping loses the in-flight iteration's work; say so first.
-    if (
-      !(await confirmer.ask(`Stop the evaluation of ${run.source_skill}? The iteration in progress is abandoned; finished iterations and their scores are kept.`, {
-        title: 'Stop evaluation',
-        confirmLabel: 'Stop run',
-        danger: true,
-      }))
-    )
-      return;
+    if (!(await confirmer.ask(`Stop the evaluation of ${run.source_skill}? The iteration in progress is abandoned; finished iterations and their scores are kept.`, { title: 'Stop evaluation', confirmLabel: 'Stop run', danger: true }))) return;
+    if (disposed || cancelling || run?.id !== targetId) return;
     cancelling = true;
     try {
-      const r = await skillsEvalApi.cancel(run.id);
-      if (disposed) return;
+      const r = await skillsEvalApi.cancel(targetId);
+      if (disposed || run?.id !== targetId) return;
       applySnapshot(r, ++nextSnapshotSeq);
       toasts.info(r.status === 'cancelled' ? 'Evaluation stopped' : 'Evaluation already finished');
-    } catch (e) {
-      toastError('Couldn’t stop the evaluation', e);
-    } finally {
-      cancelling = false;
-    }
+    } catch (e) { if (!disposed) toastError('Couldn’t stop the evaluation', e); } finally { cancelling = false; }
   }
 
   async function deleteRun(): Promise<void> {
-    if (!run || deleting) return;
-    if (
-      !(await confirmer.ask(`Delete the evaluation of ${run.source_skill}? Its report, scores and iteration worktrees are removed. Skills you promoted to the library are kept.`, {
-        title: 'Delete evaluation',
-        confirmLabel: 'Delete',
-        danger: true,
-      }))
-    )
-      return;
+    if (!run || deleting || disposed) return;
+    const targetId = run.id;
+    if (!(await confirmer.ask(`Delete the evaluation of ${run.source_skill}? Its report, scores and iteration worktrees are removed. Skills you promoted to the library are kept.`, { title: 'Delete evaluation', confirmLabel: 'Delete', danger: true }))) return;
+    if (disposed || deleting || run?.id !== targetId) return;
     deleting = true;
     try {
-      await skillsEvalApi.remove(run.id);
+      await skillsEvalApi.remove(targetId);
+      if (disposed) return;
       toasts.info('Evaluation deleted');
-      ondeleted?.(run.id);
-    } catch (e) {
-      toastError('Couldn’t delete the evaluation', e);
-    } finally {
-      deleting = false;
-    }
+      ondeleted?.(targetId);
+    } catch (e) { if (!disposed) toastError('Couldn’t delete the evaluation', e); } finally { deleting = false; }
   }
 
   // --- per-validation retry -------------------------------------------------
@@ -497,7 +482,7 @@
       {#if run.error}<p class="rd-error"><Icon name="warning" size={12} /> {run.error}</p>{/if}
       {#if pollStaleError}
         <LoadState
-          what={lastPollOkAt ? `live updates (last updated ${new Date(lastPollOkAt).toLocaleTimeString()})` : 'live updates'}
+          what={lastPollOkAt ? `live updates (last updated ${fmtPollTime(lastPollOkAt)})` : 'live updates'}
           variant="compact"
           error={pollStaleError}
           empty

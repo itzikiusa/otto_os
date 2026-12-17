@@ -325,6 +325,7 @@ fn parse_kern_procargs2(raw: &[u8]) -> Option<String> {
 pub fn process_table() -> Vec<ProcInfo> {
     let out = match std::process::Command::new("ps")
         .args(["-axo", "pid=,ppid=,etime=,args="])
+        .stdin(std::process::Stdio::null())
         .output()
     {
         Ok(o) if o.status.success() => o.stdout,
@@ -551,6 +552,7 @@ pub fn process_cwd(pid: u32) -> Option<String> {
 pub fn process_cwd(pid: u32) -> Option<String> {
     let out = std::process::Command::new("lsof")
         .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+        .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     if !out.status.success() {

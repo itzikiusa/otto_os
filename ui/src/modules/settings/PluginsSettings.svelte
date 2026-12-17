@@ -1,4 +1,5 @@
 <script lang="ts">
+  const PLUG_DATE_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric' });
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { sectionLabel } from './sections';
@@ -30,7 +31,7 @@
     health_status?: 'running' | 'stopped' | 'error' | 'disabled';
   };
 
-  let list = $state<PluginAdminRow[]>([]);
+  let list = $state.raw<PluginAdminRow[]>([]);
   let loading = $state(true);
   let loadError = $state('');
   let source = $state('');
@@ -219,7 +220,7 @@
 
   function installedLabel(ts: string): string {
     const d = new Date(ts);
-    return Number.isNaN(d.getTime()) ? '' : `Installed ${d.toLocaleDateString()}`;
+    return Number.isNaN(d.getTime()) ? '' : `Installed ${PLUG_DATE_FMT.format(d)}`;
   }
 </script>
 

@@ -76,7 +76,7 @@
   // A deep proxy re-wrapped the whole site per keystroke and made every
   // section a new object, so the canvas re-rendered all of them.
   let doc = $state.raw<SiteDoc | null>(null);
-  let issues = $state<SiteIssue[]>([]);
+  let issues = $state.raw<SiteIssue[]>([]);
   let undoStack: SiteDoc[] = [];
   let redoStack: SiteDoc[] = [];
   // Panes (design.md): Pages · Layers · Blocks is the list pane (its views
@@ -279,8 +279,8 @@
   // ── Embeds + images (resolved lazily, cached per reference) ──────────────────
   let embeds = $state<Record<string, EmbedInfo>>({});
   let images = $state<Record<string, string | null>>({});
-  const pending = new Set<string>();
-  const blobUrls: string[] = [];
+  const pending = new Set<string>(), blobUrls = new Set<string>();
+  let destroyed = false;
   $effect(() => {
     const d = doc;
     if (!d) return;
@@ -293,7 +293,8 @@
               pending.add(src);
               void resolveEmbed(src).then((info) => {
                 pending.delete(src);
-                if (info.poster) blobUrls.push(info.poster);
+                if (destroyed) { if (info.poster) URL.revokeObjectURL(info.poster); return; }
+                if (info.poster) blobUrls.add(info.poster);
                 embeds = { ...embeds, [src]: info };
               });
             }
@@ -314,13 +315,12 @@
     pending.add(uri);
     void resolveImage(uri).then((u) => {
       pending.delete(uri);
-      if (u) blobUrls.push(u);
+      if (destroyed) { if (u) URL.revokeObjectURL(u); return; }
+      if (u) blobUrls.add(u);
       images = { ...images, [uri]: u };
     });
   }
-  onDestroy(() => {
-    for (const u of blobUrls) URL.revokeObjectURL(u);
-  });
+  onDestroy(() => { destroyed = true; for (const u of blobUrls) URL.revokeObjectURL(u); blobUrls.clear(); });
   const embedFn = $derived.by(() => {
     const m = embeds;
     return (uri: string): EmbedInfo | null => m[uri] ?? null;
@@ -341,7 +341,7 @@
         const stale = Object.keys(embeds).filter((u) => u.startsWith(`otto://design/${ev.artifact_id}`));
         if (stale.length) {
           const next = { ...embeds };
-          for (const u of stale) delete next[u];
+          for (const u of stale) { const p = next[u]?.poster; if (p) { URL.revokeObjectURL(p); blobUrls.delete(p); } delete next[u]; }
           embeds = next;
         }
       }
@@ -350,7 +350,7 @@
   });
 
   // ── Library ("From your library") ──────────────────────────────────────────
-  let libBlocks = $state<LibraryBlock[]>([]);
+  let libBlocks = $state.raw<LibraryBlock[]>([]);
   let libState = $state<'idle' | 'loading' | 'ready' | 'error'>('idle');
   async function loadLibrary(): Promise<void> {
     libState = 'loading';
@@ -465,29 +465,29 @@
     ctxMenu.show(e, items);
   }
   async function renameSection(sid: string): Promise<void> {
-    if (!doc) return;
-    const at = ops.findSection(doc, sid);
+    if (!doc || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetId = artifact.id, at = ops.findSection(doc, sid);
     const name = await confirmer.promptText('Layer name (shown in Layers and to Otto)', {
-      title: 'Rename section',
-      confirmLabel: 'Rename',
-      initial: at?.section.name ?? '',
+      title: 'Rename section', confirmLabel: 'Rename', initial: at?.section.name ?? '',
     });
-    if (name == null || !doc) return;
+    if (name == null || !doc || (typeof destroyed === 'boolean' && destroyed) || artifact.id !== targetId) return;
     commit(ops.updateSection(doc, sid, (s) => (name.trim() ? (s.name = name.trim().slice(0, 120)) : delete s.name)));
   }
   async function deleteSection(sid: string): Promise<void> {
-    if (!doc) return;
+    if (!doc || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetId = artifact.id;
     const ok = await confirmer.ask('Delete this section? Undo (⌘Z) or any earlier version brings it back.', { title: 'Delete section', danger: true, confirmLabel: 'Delete section' });
-    if (!ok || !doc) return;
+    if (!ok || !doc || (typeof destroyed === 'boolean' && destroyed) || artifact.id !== targetId) return;
     commit(ops.removeSection(doc, sid));
     select(null, null);
   }
 
   // ── Pages ──────────────────────────────────────────────────────────────────
   async function addPage(): Promise<void> {
-    if (!doc) return;
+    if (!doc || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetId = artifact.id;
     const title = await confirmer.promptText('Page title', { title: 'Add page', confirmLabel: 'Add page', placeholder: 'Pricing' });
-    if (!title?.trim() || !doc) return;
+    if (!title?.trim() || !doc || (typeof destroyed === 'boolean' && destroyed) || artifact.id !== targetId) return;
     const r = ops.addPage(doc, title.trim());
     commit(r.doc);
     pageId = r.id;
@@ -495,25 +495,20 @@
   }
   function pageMenu(id: string, e: MouseEvent): void {
     if (!doc) return;
-    const idx = doc.pages.findIndex((p) => p.id === id);
+    const targetId = artifact.id, idx = doc.pages.findIndex((p) => p.id === id);
     const items: MenuItem[] = [
       {
-        label: 'Rename…',
-        icon: 'edit',
+        label: 'Rename…', icon: 'edit',
         action: () =>
           void confirmer.promptText('Page title', { title: 'Rename page', confirmLabel: 'Rename', initial: doc!.pages[idx]?.title ?? '' }).then((t) => {
-            if (t?.trim() && doc) commit(ops.renamePage(doc, id, t.trim()));
+            if (t?.trim() && doc && !(typeof destroyed === 'boolean' && destroyed) && artifact.id === targetId) commit(ops.renamePage(doc, id, t.trim()));
           }),
       },
       {
-        label: 'Make home page',
-        icon: 'home',
-        disabled: idx === 0,
+        label: 'Make home page', icon: 'home', disabled: idx === 0,
         action: () => {
           if (!doc) return;
-          const next = ops.clone(doc);
-          const [p] = next.pages.splice(idx, 1);
-          const oldHome = next.pages[0];
+          const next = ops.clone(doc), [p] = next.pages.splice(idx, 1), oldHome = next.pages[0];
           if (oldHome) oldHome.slug = ops.slugify(oldHome.title) || 'page';
           p.slug = '';
           next.pages.unshift(p);
@@ -526,13 +521,12 @@
     ctxMenu.show(e, items);
   }
   async function deletePage(id: string): Promise<void> {
-    if (!doc) return;
-    const p = doc.pages.find((x) => x.id === id);
+    if (!doc || doc.pages.length <= 1 || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetId = artifact.id, p = doc.pages.find((x) => x.id === id);
     const ok = await confirmer.ask(`Delete the page “${p?.title}” and its ${p?.sections.length ?? 0} sections? Undo (⌘Z) or any earlier version brings it back.`, {
-      title: 'Delete page',
-      danger: true, confirmLabel: 'Delete page',
+      title: 'Delete page', danger: true, confirmLabel: 'Delete page',
     });
-    if (!ok || !doc) return;
+    if (!ok || !doc || doc.pages.length <= 1 || (typeof destroyed === 'boolean' && destroyed) || artifact.id !== targetId) return;
     commit(ops.removePage(doc, id));
   }
 

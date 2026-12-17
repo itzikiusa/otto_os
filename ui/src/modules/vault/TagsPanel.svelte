@@ -7,6 +7,7 @@
   import type { IconName } from '../../lib/components/Icon.svelte';
   import { vault } from './vault.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import { VAULT_COLLATOR } from './graphTruncation';
 
   interface Props {
     views: Snippet;
@@ -20,9 +21,9 @@
     const q = filter.trim().toLowerCase();
     const list = q ? vault.tags.filter((t) => t.tag.toLowerCase().includes(q)) : [...vault.tags];
     if (sortBy === 'alpha') {
-      list.sort((a, b) => a.tag.localeCompare(b.tag));
+      list.sort((a, b) => VAULT_COLLATOR.compare(a.tag, b.tag));
     } else {
-      list.sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+      list.sort((a, b) => b.count - a.count || VAULT_COLLATOR.compare(a.tag, b.tag));
     }
     return list;
   });

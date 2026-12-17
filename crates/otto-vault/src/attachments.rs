@@ -355,7 +355,7 @@ impl VaultEngine {
         self.store().upsert_file(id, &rel, size, mtime_ns).await?;
         let mut need_reconcile = false;
         {
-            let mut cached = state.cache.write().unwrap();
+            let mut cached = state.cache.write().unwrap_or_else(|e| e.into_inner());
             if let Some(cache) = cached.as_mut() {
                 need_reconcile = !cache.records.contains_key(&rel);
                 cache.upsert(crate::index::IndexRecord::file(rel.clone()));

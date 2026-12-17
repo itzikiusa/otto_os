@@ -219,7 +219,8 @@ async function handleClose(
   // archive that ends more than one session, or one that stops a working agent.
   const working = ids.filter((id) => isWorking(ctx, id)).length;
   if (ctx.confirmDestructive && (permanent || ids.length > 1 || working > 0 || byNameAmbiguous)) {
-    const titles = ids.map((id) => ctx.sessions.find((s) => s.id === id)?.title ?? id);
+    const byId = new Map(ctx.sessions.map((s) => [s.id, s.title]));
+    const titles = ids.map((id) => byId.get(id) ?? id);
     return { kind: 'confirm-close', ids, titles, permanent, working };
   }
   const count = await applyClose(ctx, ids, permanent);

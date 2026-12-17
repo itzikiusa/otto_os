@@ -11,7 +11,7 @@
   import {auth} from '../../lib/stores/auth.svelte';
   import {router} from '../../lib/router.svelte';
   import type {RecapMetadata} from '../../lib/api/room-recap-types';
-  let archives = $state<RecapMetadata[]>([]), selected = $state(''), loading = $state(true), error = $state(''), settings = $state(false);
+  let archives = $state.raw<RecapMetadata[]>([]), selected = $state(''), loading = $state(true), error = $state(''), settings = $state(false);
   onMount(() => { void load(); });
   async function load() { loading = true; error = ''; try { archives = await recapRequest<RecapMetadata[]>('/room-recaps'); if (!archives.some(a => a.id === selected)) selected = archives[0]?.id ?? ''; } catch (e) { error = loadErrorText(e); } finally { loading = false; } }
 </script>

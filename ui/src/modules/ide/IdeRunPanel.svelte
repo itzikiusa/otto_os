@@ -133,11 +133,12 @@
     }
   }
 
+  const RUN_TIME_FMT = new Intl.DateTimeFormat(undefined, { timeStyle: 'short' });
+  const RUN_DATETIME_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' });
   function sessionTime(s: IdeTestSession): string {
     const when = new Date(s.started_at);
     if (Number.isNaN(when.getTime())) return s.started_at;
-    const today = when.toDateString() === new Date().toDateString();
-    return today ? when.toLocaleTimeString(undefined, { timeStyle: 'short' }) : when.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
+    return when.toDateString() === new Date().toDateString() ? RUN_TIME_FMT.format(when) : RUN_DATETIME_FMT.format(when);
   }
 
   function sessionResult(s: IdeTestSession): string {

@@ -402,7 +402,8 @@ class UsageStore {
   /** Group, scope and date always describe the accepted snapshot. */
   exportName(group: string, extension = 'csv'): string {
     const scope = this.summary?.scope === 'own' ? 'own' : this.summaryOttoOnly ? 'otto' : 'all';
-    const date = this.summaryAt === null ? 'undated' : new Date(this.summaryAt).toISOString().slice(0, 10);
+    const dt = this.summaryAt === null ? null : new Date(this.summaryAt);
+    const date = dt && !Number.isNaN(dt.getTime()) ? dt.toISOString().slice(0, 10) : 'undated';
     return `otto-${group}-${this.summary?.days}d-${scope}-${date}.${extension}`;
   }
 

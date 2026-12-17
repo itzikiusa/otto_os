@@ -48,7 +48,7 @@
   let activeSubTab = $state<'debugger' | 'console'>(lsGet(SUBTAB_KEY) === 'console' ? 'console' : 'debugger');
   $effect(() => lsSet(SUBTAB_KEY, activeSubTab));
   let replInput = $state('');
-  let replHistory = $state<string[]>([]);
+  let replHistory = $state.raw<string[]>([]);
   let historyIdx = $state(-1);
   let evaluating = $state(false);
   /** Console position of evaluations on daemons that don't send `seq`. */

@@ -87,12 +87,20 @@ export function daysOf(s: Record<string, unknown>): { days: number[]; at: string
   return { days: [...days].sort((x, y) => x - y), at: `${m[2].padStart(2, '0')}:${m[1].padStart(2, '0')}` };
 }
 
+let cadenceCollator: Intl.Collator | null | undefined;
+function compareCadenceKey(a: string, b: string): number {
+  if (cadenceCollator === undefined) {
+    cadenceCollator = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function' ? new Intl.Collator() : null;
+  }
+  return cadenceCollator ? cadenceCollator.compare(a, b) : a.localeCompare(b);
+}
+
 /** Compare saved and newly composed schedules independent of JSON key
  *  order and the day picker’s choice of weekly, daily or simple cron. */
 export function routineTimingKey(s: Record<string, unknown>): string {
   const days = daysOf(s);
   if (days) return JSON.stringify(days);
-  return JSON.stringify(Object.entries(s).sort(([a], [b]) => a.localeCompare(b)));
+  return JSON.stringify(Object.entries(s).sort(([a], [b]) => compareCadenceKey(a, b)));
 }
 
 export function validRoutineTime(at: string): boolean {
@@ -106,13 +114,44 @@ export function scheduleForDays(days: number[], at: string): Record<string, unkn
   return { cadence: 'cron', expr: `${m || 0} ${h || 0} * * ${[...days].sort((x, y) => x - y).join(',')}` };
 }
 
+const tzFmtCache = new Map<string, Intl.DateTimeFormat>();
+const TZ_FMT_CACHE_MAX = 64;
+
+function tzFormatter(tz: string): Intl.DateTimeFormat {
+  let fmt = tzFmtCache.get(tz);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+      second: 'numeric',
+    });
+    if (tzFmtCache.size >= TZ_FMT_CACHE_MAX) tzFmtCache.clear();
+    tzFmtCache.set(tz, fmt);
+  }
+  return fmt;
+}
+
 /** `tz`'s offset from UTC at `at`, in ms. */
 function tzOffset(at: number, tz: string): number {
-  const p = Object.fromEntries(
-    new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' })
-      .formatToParts(new Date(at)).map((x) => [x.type, Number(x.value)]),
-  );
-  return Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second) - at;
+  const parts = tzFormatter(tz).formatToParts(new Date(at));
+  let year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    switch (p.type) {
+      case 'year': year = Number(p.value); break;
+      case 'month': month = Number(p.value); break;
+      case 'day': day = Number(p.value); break;
+      case 'hour': hour = Number(p.value); break;
+      case 'minute': minute = Number(p.value); break;
+      case 'second': second = Number(p.value); break;
+    }
+  }
+  return Date.UTC(year, month - 1, day, hour % 24, minute, second) - at;
 }
 
 /** The instant of a wall-clock time in `tz`, by the daemon's rule
@@ -222,8 +261,11 @@ export function timezones(current: string): { top: string[]; rest: string[]; reg
   const rest = all.filter((z) => !seen.has(z));
   const by = new Map<string, string[]>();
   for (const z of rest) {
-    const region = z.includes('/') ? z.slice(0, z.indexOf('/')) : 'Other';
-    by.set(region, [...(by.get(region) ?? []), z]);
+    const slash = z.indexOf('/');
+    const region = slash >= 0 ? z.slice(0, slash) : 'Other';
+    let bucket = by.get(region);
+    if (!bucket) { bucket = []; by.set(region, bucket); }
+    bucket.push(z);
   }
-  return { top, rest, regions: [...by.entries()].sort(([a], [b]) => a.localeCompare(b)) };
+  return { top, rest, regions: [...by.entries()].sort(([a], [b]) => compareCadenceKey(a, b)) };
 }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { VAULT_INT_FMT } from './graphTruncation';
   // Non-markdown file viewer for the vault center pane — "prebuilt viewers"
   // for everything agents drop next to the notes: OpenAPI specs (json/yaml)
   // get a structured API view, JSON pretty-prints, CSV/TSV render as tables,
@@ -348,7 +349,7 @@
         {#snippet row(line: string)}<div class="big-ln">{line}</div>{/snippet}
       </VirtualList>
       {#if bigLines.truncated}
-        <div class="notice">Showing the first {BIG_MAX_ROWS.toLocaleString()} lines.</div>
+        <div class="notice">Showing the first {VAULT_INT_FMT.format(BIG_MAX_ROWS)} lines.</div>
       {/if}
     {:else if isHtml && !showRaw && vault.fileText != null}
       {#key htmlSandbox}
@@ -380,7 +381,7 @@
         </table>
         {#if csvHidden > 0}
           <button class="mode-btn more-rows" onclick={() => (csvShown += CSV_PAGE * 5)}>
-            Show {Math.min(csvHidden, CSV_PAGE * 5).toLocaleString()} more rows ({csvHidden.toLocaleString()} hidden)
+            Show {VAULT_INT_FMT.format(Math.min(csvHidden, CSV_PAGE * 5))} more rows ({VAULT_INT_FMT.format(csvHidden)} hidden)
           </button>
         {/if}
         {#if csvTruncated}

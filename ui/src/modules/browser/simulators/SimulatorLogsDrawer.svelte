@@ -3,6 +3,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
+  import { ListWindow } from '../../../lib/listWindow.svelte';
   import type { SimLogServerMsg } from '../../../lib/api/types';
   import { followTail } from '../live/liveHelpers';
 
@@ -18,6 +19,13 @@
     onclear: () => void;
   }
   let { deviceName, logs, status = 'live', error = '', onretry, onclear }: Props = $props();
+  let bodyEl = $state<HTMLDivElement | null>(null);
+  const lw = new ListWindow('.simv-logline', { min: 100, overscan: 20, rowH: 20, selfScroll: true });
+  const win = $derived(lw.range(logs.length));
+  $effect(() => {
+    void win;
+    lw.measure(bodyEl);
+  });
 
   const statusLabel = $derived.by(() => {
     switch (status) {
@@ -54,7 +62,7 @@
       </button>
     </div>
   </div>
-  <div class="simv-logs-body scroll-thin" dir="ltr" use:followTail={logs}>
+  <div class="simv-logs-body scroll-thin" dir="ltr" bind:this={bodyEl} bind:clientHeight={lw.viewH} onscroll={lw.onscroll} use:followTail={logs}>
     {#if logs.length === 0 && (status === 'error' || status === 'disconnected')}
       <LoadState
         what="device logs"
@@ -77,12 +85,14 @@
           />
         </div>
       {/if}
-      {#each logs as line (line.id)}
+      {#if win.top}<div style:height="{win.top}px" aria-hidden="true"></div>{/if}
+      {#each logs.slice(win.start, win.end) as line (line.id)}
         <div class="simv-logline" class:err={line.level === 'error' || line.level === 'fatal'} class:warn={line.level === 'warn'}>
           <span class="simv-ltag">{line.tag || line.level}</span>
           <span class="simv-lmsg">{line.message}</span>
         </div>
       {/each}
+      {#if win.bottom}<div style:height="{win.bottom}px" aria-hidden="true"></div>{/if}
     {/if}
   </div>
 </div>

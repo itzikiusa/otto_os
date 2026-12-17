@@ -439,22 +439,21 @@ impl RetentionRepo {
     /// Each DELETE batch is a bounded `(work_item_id, ts)` range on
     /// `idx_work_events_item`.
     async fn prune_work_events(&self, cutoff: &str, idle_cutoff: &str, keep: i64) -> Result<u64> {
-        let items: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT work_item_id FROM work_events INDEXED BY idx_work_events_ts \
-             WHERE ts < ?",
+        // Compute (work_item_id, MAX(ts)) for every candidate item in ONE query
+        // instead of 1 + N per-item `SELECT MAX(ts)` roundtrips.
+        let items: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT work_item_id, MAX(ts) FROM work_events \
+             WHERE work_item_id IN ( \
+                 SELECT DISTINCT work_item_id FROM work_events INDEXED BY idx_work_events_ts \
+                 WHERE ts < ? \
+             ) GROUP BY work_item_id",
         )
         .bind(cutoff)
         .fetch_all(&self.pool)
         .await
         .map_err(dberr("retention: work_events scan"))?;
         let mut total = 0u64;
-        for item in items {
-            let newest: Option<String> =
-                sqlx::query_scalar("SELECT MAX(ts) FROM work_events WHERE work_item_id = ?")
-                    .bind(&item)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(dberr("retention: work_events newest"))?;
+        for (item, newest) in items {
             let idle = newest.as_deref().is_none_or(|n| n < idle_cutoff);
             let bound = if idle {
                 cutoff.to_string()
@@ -940,6 +939,35 @@ mod tests {
             )
             .await,
             500
+        );
+    }
+
+    #[tokio::test]
+    async fn perf_guard_prune_work_events_eliminates_per_item_max_queries() {
+        let pool = mem_pool().await;
+        let old = ago(60);
+        for i in 0..40 {
+            work_event(&pool, &format!("we-{i}"), &format!("item-{i}"), &old).await;
+        }
+        let probe = pool.statement_probe();
+        probe.reset();
+        let removed = RetentionRepo::new(pool.clone())
+            .prune_work_events(&ago(30), &ago(14), 5)
+            .await
+            .unwrap();
+        assert_eq!(removed, 40);
+        let stmts = probe.take();
+        let max_selects = stmts
+            .iter()
+            .filter(|s| s.contains("SELECT MAX(ts) FROM work_events WHERE work_item_id = ?"))
+            .count();
+        assert_eq!(
+            max_selects, 0,
+            "prune_work_events must use 1 GROUP BY query, not per-item MAX(ts): {stmts:#?}"
+        );
+        assert!(
+            stmts.iter().any(|s| s.contains("GROUP BY work_item_id")),
+            "expected batched GROUP BY work_item_id query: {stmts:#?}"
         );
     }
 }

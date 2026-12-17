@@ -96,10 +96,11 @@ impl LocalGit {
             ])
             .await
             .unwrap_or_default();
+        let name_set: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
         let tips: Vec<(&str, &str)> = heads
             .lines()
             .filter_map(|l| l.rsplit_once(' '))
-            .filter(|(n, _)| names.iter().any(|x| x == n))
+            .filter(|(n, _)| name_set.contains(n))
             .collect();
         if let Err(e) = self.keep_tips("branch-delete", &tips).await {
             return names.iter().map(|_| Err(e.clone())).collect();
@@ -109,9 +110,17 @@ impl LocalGit {
             Ok((_, out, ..)) => out,
             Err(_) => String::new(),
         };
+        let deleted_set: std::collections::HashSet<&str> = deleted
+            .lines()
+            .filter_map(|line| {
+                line.trim_start()
+                    .strip_prefix("Deleted branch ")
+                    .and_then(|rest| rest.rsplit_once(" (").map(|(name, _)| name))
+            })
+            .collect();
         let mut results = Vec::with_capacity(names.len());
         for name in names {
-            if deleted.contains(&format!("Deleted branch {name} (")) {
+            if deleted_set.contains(name.as_str()) {
                 results.push(Ok(()));
             } else {
                 results.push(self.delete_branch(name, force).await);

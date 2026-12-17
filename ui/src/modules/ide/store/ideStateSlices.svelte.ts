@@ -58,22 +58,22 @@ export interface IdeDebugLaunchMemo {
 }
 
 export class IdeTargetEnvState {
-  toolchains = $state<IdeToolchainEcosystem[]>([]);
-  detectedSdks = $state<IdeDetectedSdk[]>([]);
+  toolchains = $state.raw<IdeToolchainEcosystem[]>([]);
+  detectedSdks = $state.raw<IdeDetectedSdk[]>([]);
   toolchainsLoading = $state(false);
   toolchainsError = $state<string | null>(null);
-  installJobs = $state<IdeInstallJob[]>([]);
+  installJobs = $state.raw<IdeInstallJob[]>([]);
   projectEnv = $state<IdeProjectEnvironment | null>(null);
   effectiveEnv = $state<Record<string, string>>({});
   shellEnv = $state<IdeShellEnvResp | null>(null);
   shellEnvLoading = $state(false);
   shellEnvAttempted = $state(false);
   shellEnvError = $state<string | null>(null);
-  pythonVenvs = $state<IdePythonVenv[]>([]);
-  accelerators = $state<IdeMlAcceleratorInfo[]>([]);
-  dotenvFiles = $state<string[]>([]);
-  runConfigs = $state<IdeRunConfig[]>([]);
-  detectedConfigs = $state<IdeRunConfig[]>([]);
+  pythonVenvs = $state.raw<IdePythonVenv[]>([]);
+  accelerators = $state.raw<IdeMlAcceleratorInfo[]>([]);
+  dotenvFiles = $state.raw<string[]>([]);
+  runConfigs = $state.raw<IdeRunConfig[]>([]);
+  detectedConfigs = $state.raw<IdeRunConfig[]>([]);
   selectedConfigId = $state<string | null>(null);
   /** The test / main last launched from the gutter; selected as `GUTTER_TARGET_ID`. */
   gutterTarget = $state<IdeGutterItem | null>(null);
@@ -87,8 +87,8 @@ export class IdeTargetEnvState {
 
   buildToolOpen = $state(false);
   detectedBuildToolOverride = $state<'maven' | 'gradle' | null>(null);
-  activeMavenProfiles = $state<string[]>([]);
-  activeSpringProfiles = $state<string[]>([]);
+  activeMavenProfiles = $state.raw<string[]>([]);
+  activeSpringProfiles = $state.raw<string[]>([]);
   buildSkipTests = $state(false);
   buildOffline = $state(false);
 
@@ -136,8 +136,8 @@ export class IdeDebugState {
   /** Sessions whose Stop is in flight: Stop (or Restart) again kills them. */
   stopping = $state.raw<string[]>([]);
   expandedVariables = $state.raw<Record<number, IdeVariable[]>>({});
-  watches = $state<IdeWatch[]>([]);
-  replEntries = $state<IdeReplEntry[]>([]);
+  watches = $state.raw<IdeWatch[]>([]);
+  replEntries = $state.raw<IdeReplEntry[]>([]);
   debugLoading = $state(false);
   debugStreamActive = $state(false);
   lastDebugLaunch = $state<IdeDebugLaunchMemo | null>(null);
@@ -162,21 +162,21 @@ export class IdeDebugState {
 
 export class IdeCollabState {
   collabRoom = $state<IdeCollabRoom | null>(null);
-  collabRooms = $state<IdeCollabRoom[]>([]);
+  collabRooms = $state.raw<IdeCollabRoom[]>([]);
   collabInviteToken = $state<string | null>(null);
   collabShareHash = $state<string | null>(null);
   collabIsGuest = $state(false);
   collabPeerId = $state<string | null>(null);
   collabPeerSecret = $state<string | null>(null);
   collabGuestToken = $state<string | null>(null);
-  peerCursors = $state<IdePeerCursor[]>([]);
+  peerCursors = $state.raw<IdePeerCursor[]>([]);
   followingPeerId = $state<string | null>(null);
   sharedBuffers = $state<Record<string, { content: string; version: number }>>({});
   collabLoading = $state(false);
   collabError = $state<string | null>(null);
 
-  plugins = $state<IdePluginInfo[]>([]);
-  pluginCatalog = $state<IdePluginCatalogEntry[]>([]);
+  plugins = $state.raw<IdePluginInfo[]>([]);
+  pluginCatalog = $state.raw<IdePluginCatalogEntry[]>([]);
   pluginsLoading = $state(false);
   pluginsError = $state<string | null>(null);
 

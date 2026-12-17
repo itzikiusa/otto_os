@@ -46,6 +46,7 @@ impl Lightpanda {
         }
         if let Ok(out) = std::process::Command::new("which")
             .arg("lightpanda")
+            .stdin(std::process::Stdio::null())
             .output()
         {
             if out.status.success() {

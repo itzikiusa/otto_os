@@ -221,17 +221,30 @@ function parseTimestampMs(iso: string | null | undefined): number {
   return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
 }
 
+const EVENT_COLLATOR = new Intl.Collator();
+
+const EVENT_FULL_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
 /** Sort Kubernetes object events problems-first (Warning before Normal), newest-first within each group. */
 export function sortResourceEvents(events: readonly K8sEvent[]): K8sEvent[] {
-  return [...events].sort((a, b) => {
-    const aw = a.type !== 'Normal' ? 0 : 1;
-    const bw = b.type !== 'Normal' ? 0 : 1;
-    if (aw !== bw) return aw - bw;
-    const at = parseTimestampMs(a.last_seen);
-    const bt = parseTimestampMs(b.last_seen);
-    if (at !== bt) return bt - at;
-    return (b.last_seen ?? '').localeCompare(a.last_seen ?? '');
+  const decorated = new Array<{ ev: K8sEvent; warn: number; ms: number }>(events.length);
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    decorated[i] = { ev, warn: ev.type !== 'Normal' ? 0 : 1, ms: parseTimestampMs(ev.last_seen) };
+  }
+  decorated.sort((a, b) => {
+    if (a.warn !== b.warn) return a.warn - b.warn;
+    if (a.ms !== b.ms) return b.ms - a.ms;
+    return EVENT_COLLATOR.compare(b.ev.last_seen ?? '', a.ev.last_seen ?? '');
   });
+  return decorated.map((d) => d.ev);
 }
 
 /** Compact relative age (`45s ago`, `3m ago`, `2h ago`, `5d ago`) + full local timestamp for tooltips. */
@@ -245,7 +258,7 @@ export function formatEventTime(iso: string | null | undefined, nowMs = Date.now
   else if (sec < 3600) rel = `${Math.floor(sec / 60)}m ago`;
   else if (sec < 48 * 3600) rel = `${Math.floor(sec / 3600)}h ago`;
   else rel = `${Math.floor(sec / 86400)}d ago`;
-  return { rel, full: new Date(ms).toLocaleString() };
+  return { rel, full: EVENT_FULL_TIME_FMT.format(new Date(ms)) };
 }
 
 /** Split a Kubernetes label selector on top-level commas only so set-based

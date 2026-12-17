@@ -181,38 +181,53 @@
         icon: 'trash',
         danger: true,
         action: async () => {
+          if (deletingRooms.has(r.room.id) || destroyed) return;
           if (await confirmer.ask(`Delete channel “${r.room.name}” and its transcript? Member agents stay; only the channel and its messages go.`, { title: 'Delete channel', danger: true, confirmLabel: 'Delete' })) {
-            void personalAgents.deleteRoom(r.room.id).catch((e) => toasts.error('Couldn’t delete the channel', loadErrorText(e)));
+            if (deletingRooms.has(r.room.id) || destroyed) return;
+            deletingRooms.add(r.room.id);
+            void personalAgents.deleteRoom(r.room.id)
+              .catch((e) => { if (!destroyed) toasts.error('Couldn’t delete the channel', loadErrorText(e)); })
+              .finally(() => { deletingRooms.delete(r.room.id); });
           }
         },
       },
     ];
   }
 
+  const deletingRooms = new Set<string>();
+  const removingMembers = new Set<string>();
+  let destroyed = false;
+  $effect(() => () => { destroyed = true; });
+
   async function addMember(agentId: string): Promise<void> {
     if (!selectedId || !agentId) return;
     try {
       await personalAgents.addMember(selectedId, agentId);
     } catch (e) {
-      toasts.error('Couldn’t add the agent to the channel', loadErrorText(e));
+      if (!(typeof destroyed === 'boolean' && destroyed)) toasts.error('Couldn’t add the agent to the channel', loadErrorText(e));
     }
   }
 
   async function removeMember(agentId: string): Promise<void> {
     // Capture the room now: the selection can change while the dialog is open.
     const roomId = selectedId;
-    if (!roomId) return;
+    if (!roomId || (typeof destroyed === 'boolean' && destroyed)) return;
+    const key = `${roomId}:${agentId}`;
+    if (typeof removingMembers !== 'undefined' && removingMembers.has(key)) return;
     const name = personalAgents.agent(agentId)?.name ?? 'this agent';
     const channel = selected?.room.name ?? 'this channel';
     const ok = await confirmer.ask(
       `Remove ${name} from ${channel}? They stop posting here. The channel and its messages stay.`,
       { title: 'Remove from channel', danger: true, confirmLabel: 'Remove' },
     );
-    if (!ok) return;
+    if (!ok || (typeof destroyed === 'boolean' && destroyed) || (typeof removingMembers !== 'undefined' && removingMembers.has(key))) return;
+    if (typeof removingMembers !== 'undefined') removingMembers.add(key);
     try {
       await personalAgents.removeMember(roomId, agentId);
     } catch (e) {
-      toasts.error('Couldn’t remove the agent from the channel', loadErrorText(e));
+      if (!(typeof destroyed === 'boolean' && destroyed)) toasts.error('Couldn’t remove the agent from the channel', loadErrorText(e));
+    } finally {
+      if (typeof removingMembers !== 'undefined') removingMembers.delete(key);
     }
   }
 

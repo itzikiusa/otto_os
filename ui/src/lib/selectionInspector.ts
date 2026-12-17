@@ -33,10 +33,13 @@ export interface Selection {
   origin: string;
 }
 
+const SEL_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+
 function time(value: string | number | null | undefined): string | null {
   if (value == null) return null;
+  if (typeof value === 'number' && !Number.isFinite(value)) return null;
   const date = new Date(value);
-  return Number.isFinite(date.valueOf()) ? date.toLocaleString() : null;
+  return Number.isFinite(date.valueOf()) ? SEL_FULL_FMT.format(date) : null;
 }
 
 // A single click opens a preview tab. Accept only an exact match to the

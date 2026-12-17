@@ -181,12 +181,13 @@ fn convert(d: Dialect, md: &str) -> String {
         first = false;
         let t = lines[i].trim_start();
         // Fenced code block: verbatim (the language tag is dropped — Slack
-        // would print it as the first line).
-        if t.starts_with("```") || t.starts_with("~~~") {
-            let fence = &t[..3];
+        // would print it as the first line). Per CommonMark, a closing fence
+        // must use the same fence char, be at least as long as the opening
+        // fence, and contain only optional trailing spaces/tabs (no info string).
+        if let Some((fence_ch, fence_len)) = opening_fence(t) {
             let mut body: Vec<&str> = Vec::new();
             i += 1;
-            while i < lines.len() && !lines[i].trim_start().starts_with(fence) {
+            while i < lines.len() && !is_closing_fence(lines[i], fence_ch, fence_len) {
                 body.push(lines[i]);
                 i += 1;
             }
@@ -210,6 +211,29 @@ fn convert(d: Dialect, md: &str) -> String {
     out
 }
 
+fn opening_fence(trimmed: &str) -> Option<(u8, usize)> {
+    let ch = *trimmed.as_bytes().first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == ch).count();
+    if len < 3 {
+        return None;
+    }
+    // CommonMark: backtick fence info strings cannot contain backticks
+    // (otherwise e.g. ```` ```inline``` ```` is a code span, not a block).
+    if ch == b'`' && trimmed[len..].contains('`') {
+        return None;
+    }
+    Some((ch, len))
+}
+
+fn is_closing_fence(line: &str, fence_ch: u8, min_len: usize) -> bool {
+    let t = line.trim_start();
+    let len = t.bytes().take_while(|&b| b == fence_ch).count();
+    len >= min_len && t[len..].trim_matches([' ', '\t']).is_empty()
+}
+
 fn is_table_sep(t: &str) -> bool {
     t.contains('|')
         && t.contains('-')
@@ -218,6 +242,31 @@ fn is_table_sep(t: &str) -> bool {
 
 /// Pipe-table rows → aligned plain-text lines (the separator row becomes a
 /// dashed rule). Emphasis/backticks are stripped: a code block shows them raw.
+fn clean_table_cell(s: &str) -> String {
+    if !s.contains('*') && !s.contains('`') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            out.push_str(&s[start..i]);
+            i += 1;
+            start = i;
+        } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            out.push_str(&s[start..i]);
+            i += 2;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&s[start..]);
+    out
+}
+
 fn render_table(rows: &[&str]) -> Vec<String> {
     let cells: Vec<Option<Vec<String>>> = rows
         .iter()
@@ -228,11 +277,7 @@ fn render_table(rows: &[&str]) -> Vec<String> {
             }
             let t = t.strip_prefix('|').unwrap_or(t);
             let t = t.strip_suffix('|').unwrap_or(t);
-            Some(
-                t.split('|')
-                    .map(|c| c.trim().replace("**", "").replace('`', ""))
-                    .collect(),
-            )
+            Some(t.split('|').map(|c| clean_table_cell(c.trim())).collect())
         })
         .collect();
     let cols = cells.iter().flatten().map(Vec::len).max().unwrap_or(0);
@@ -589,5 +634,18 @@ let x = a < b && c;\n\
         );
         // Not a link: literal brackets.
         assert_eq!(to_slack_mrkdwn("[x] done"), "[x] done");
+    }
+
+    #[test]
+    fn nested_four_backtick_fenced_block_does_not_close_prematurely() {
+        let md = "````markdown\n```rust\nlet x = 1;\n```\n````";
+        let slack = to_slack_mrkdwn(md);
+        assert_eq!(slack, "```\n```rust\nlet x = 1;\n```\n```");
+        let tg = to_telegram_html(md);
+        assert_eq!(tg, "<pre>```rust\nlet x = 1;\n```</pre>");
+
+        // A 3-backtick block also must not close on a line carrying an info string.
+        let md2 = "```\n```rust\nlet y = 2;\n```";
+        assert_eq!(to_telegram_html(md2), "<pre>```rust\nlet y = 2;</pre>");
     }
 }

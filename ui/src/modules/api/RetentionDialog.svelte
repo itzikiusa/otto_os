@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const RET_INT_FMT = new Intl.NumberFormat();
+</script>
+
 <script lang="ts">
   // History retention (the home workspace's setting, opt-in): keep the newest N requests
   // and/or drop requests older than D days, and the newest N runs per
@@ -55,7 +59,7 @@
   <p class="lead">Every request you send is kept in history, including response bodies. Limit how much is kept; older requests are deleted for good.</p>
   {#if gauge}
     <p class="gauge">
-      Now: {gauge.history_rows.toLocaleString()} requests ({formatBytes(gauge.history_bytes)}) · {gauge.run_rows.toLocaleString()} automation runs ({formatBytes(gauge.run_bytes)})
+      Now: {RET_INT_FMT.format(gauge.history_rows)} requests ({formatBytes(gauge.history_bytes)}) · {RET_INT_FMT.format(gauge.run_rows)} automation runs ({formatBytes(gauge.run_bytes)})
     </p>
   {/if}
   <div class="field">
@@ -67,7 +71,7 @@
     <label for="ret-days">Delete requests older than (days)</label>
     <input dir="auto" id="ret-days" class="input" inputmode="numeric" bind:value={days}
       aria-invalid={d === null ? 'true' : undefined} aria-describedby="ret-days-hint" />
-    <span class="hint" id="ret-days-hint" class:bad={d === null}>{daysTooBig ? `Enter ${MAX_DAYS.toLocaleString()} days (100 years) or fewer.` : d === null ? 'Enter a whole number (0 = never).' : d === 0 ? 'Never delete by age.' : `Delete after ${d} days.`}</span>
+    <span class="hint" id="ret-days-hint" class:bad={d === null}>{daysTooBig ? `Enter ${RET_INT_FMT.format(MAX_DAYS)} days (100 years) or fewer.` : d === null ? 'Enter a whole number (0 = never).' : d === 0 ? 'Never delete by age.' : `Delete after ${d} days.`}</span>
   </div>
   <div class="field">
     <label for="ret-runs">Automation runs to keep (per automation)</label>

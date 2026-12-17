@@ -312,7 +312,8 @@
     }
     if (href.startsWith('#')) {
       // An in-note heading link: scroll this block, never the app's hash router.
-      const id = decodeURIComponent(href.slice(1));
+      let id = href.slice(1);
+      try { id = decodeURIComponent(id); } catch { /* malformed % — use raw fragment */ }
       (a.closest('.md')?.querySelector(`[id="${CSS.escape(id)}"]`) as HTMLElement | null)?.scrollIntoView({ block: 'start' });
       return true;
     }

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { plural } from '../../../lib/plural';
+  import { ListWindow } from '../../../lib/listWindow.svelte';
   import { now } from '../../../lib/stores/now.svelte';
   import type { K8sMonitorEvent } from '../../../lib/api/types';
   import type { K8sDrawerTab } from '../../../lib/stores/k8s.svelte';
@@ -18,9 +19,20 @@
   }
   let { events, onopenworkload, onopenpod }: Props = $props();
 
+  const MONITOR_TS_FMT = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  const evLw = new ListWindow('li:not(.lw-spacer)', { min: 40, overscan: 12, rowH: 34 });
+  const evWin = $derived(evLw.range(events.length));
+
   function fmtTs(ts: string): string {
     const d = new Date(ts.replace(' ', 'T') + (ts.endsWith('Z') ? '' : 'Z'));
-    return Number.isNaN(d.getTime()) ? ts : d.toLocaleString();
+    return Number.isNaN(d.getTime()) ? ts : MONITOR_TS_FMT.format(d);
   }
   function plannedBy(e: K8sMonitorEvent): string {
     const by = (e.detail?.planned_by as string | undefined) ?? '';
@@ -48,8 +60,9 @@
   }
 </script>
 
-<ol class="timeline" data-testid="k8s-monitor-events">
-  {#each events as e, i (`${e.ts}:${e.namespace}:${e.pod}:${e.kind}:${i}`)}
+<ol class="timeline" data-testid="k8s-monitor-events" {@attach evLw.attach}>
+  {#if evWin.top}<li class="lw-spacer" style:height="{evWin.top}px" aria-hidden="true"></li>{/if}
+  {#each events.slice(evWin.start, evWin.end) as e, j (`${e.ts}:${e.namespace}:${e.pod}:${e.kind}:${evWin.start + j}`)}
     {@const t = formatEventTime(e.ts, now())}
     {@const note = eventDetailNote(e)}
     {@const isRestart = e.kind === 'restart'}
@@ -84,6 +97,7 @@
       </span>
     </li>
   {/each}
+  {#if evWin.bottom}<li class="lw-spacer" style:height="{evWin.bottom}px" aria-hidden="true"></li>{/if}
 </ol>
 
 <style>
@@ -106,6 +120,13 @@
   }
   .timeline li:hover {
     background: var(--hover);
+  }
+  .timeline li.lw-spacer {
+    display: block;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    background: transparent;
   }
   .tdot {
     width: 8px;

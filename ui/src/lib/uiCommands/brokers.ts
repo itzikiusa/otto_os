@@ -27,6 +27,8 @@ import type {
 } from '../api/types';
 import { agentLabel, asUiError, capList, dismissOnAbort, createPagePort, highlightWhenReady, resolveByIdOrName, waitFor } from './pagePort';
 
+const BROKER_CMD_COLLATOR = new Intl.Collator();
+
 /** BrokersPage: the cluster sub-tab strip. */
 export const brokersPagePort = createPagePort<{ setTab(view: ClusterView): void }>('the Message Brokers page');
 
@@ -151,9 +153,8 @@ registerUiCommands('connections', {
       const all = await api.get<TopicSummary[]>(`/brokers/clusters/${c.id}/topics`);
       const q = (args.query ?? '').toLowerCase();
       const list = all
-        .filter((t) => args.include_internal || !t.internal)
-        .filter((t) => !q || t.name.toLowerCase().includes(q))
-        .sort((a, b) => a.name.localeCompare(b.name));
+        .filter((t) => (args.include_internal || !t.internal) && (!q || t.name.toLowerCase().includes(q)))
+        .sort((a, b) => BROKER_CMD_COLLATOR.compare(a.name, b.name));
       const { items, total, truncated } = capList(list);
       return { cluster: c.name, total, truncated, topics: items };
     } catch (e) {

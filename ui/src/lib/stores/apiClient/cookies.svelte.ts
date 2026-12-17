@@ -12,7 +12,7 @@ import type { ApiCookie } from './model';
 export type CookiesHost = Pick<ApiClientStore, 'base' | 'loadRequests' | 'loadEnvironments'>;
 
 export class ApiCookies {
-  cookies: ApiCookie[] = $state([]);
+  cookies: ApiCookie[] = $state.raw([]);
   cookiesLoading = $state(false);
   cookiesError: string | null = $state(null);
 

@@ -76,7 +76,7 @@
   let environment = $state<Environment>(init?.environment ?? 'dev');
   let color = $state(init?.color ?? COLORS[0].value);
 
-  let profiles = $state<DiscoveredProfile[]>([]);
+  let profiles = $state.raw<DiscoveredProfile[]>([]);
   let profilesLoading = $state(false);
   let profileFilter = $state('');
   let busy = $state(false);

@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const POD_COLLATOR = new Intl.Collator();
+</script>
+
 <script lang="ts">
   // Drawer "Pods" tab for a workload (Deployment / StatefulSet / DaemonSet /
   // ReplicaSet / Job / Rollout): the pods its `spec.selector` matches, with
@@ -59,7 +63,7 @@
       if (ac.signal.aborted) return;
       lastLoadMs = Date.now() - started;
       if (!r.notModified) {
-        const sorted = [...r.data.items].sort((a, b) => a.name.localeCompare(b.name));
+        const sorted = [...r.data.items].sort((a, b) => POD_COLLATOR.compare(a.name, b.name));
         pods = reuseByKey(pods, sorted, podKey);
         hasMetrics = r.data.has_metrics;
         validator = resourcesValidator(r.etag, r.data.version);

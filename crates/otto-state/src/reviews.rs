@@ -308,14 +308,29 @@ impl ReviewsRepo {
             .await
             .map_err(dberr("begin fail orphaned agents"))?;
         let mut settled = 0u64;
-        for (id, json, count) in updates {
-            sqlx::query("UPDATE pr_reviews SET agents_json = ? WHERE id = ?")
-                .bind(&json)
-                .bind(&id)
+        for chunk in updates.chunks(200) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+                sqlx::QueryBuilder::new("UPDATE pr_reviews SET agents_json = CASE id ");
+            for (id, json, count) in chunk {
+                qb.push("WHEN ")
+                    .push_bind(id)
+                    .push(" THEN ")
+                    .push_bind(json)
+                    .push(" ");
+                settled += *count;
+            }
+            qb.push("END WHERE id IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for (id, _, _) in chunk {
+                    sep.push_bind(id);
+                }
+            }
+            qb.push(")");
+            qb.build()
                 .execute(&mut *tx)
                 .await
                 .map_err(dberr("set agents"))?;
-            settled += count;
         }
         tx.commit()
             .await
@@ -916,6 +931,60 @@ impl ReviewsRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("set agent prompt"))?;
+        Ok(())
+    }
+
+    /// Batch-upsert all per-agent prompts for a review in chunked multi-row
+    /// statements (`<= 250` rows / `750` binds per statement) instead of `P`
+    /// sequential writes.
+    pub async fn set_agent_prompts(&self, review_id: &Id, prompts: &[String]) -> Result<()> {
+        if prompts.is_empty() {
+            return Ok(());
+        }
+        let indexed: Vec<(usize, &str)> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, p.as_str()))
+            .collect();
+        if indexed.len() <= 250 {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+                "INSERT INTO review_agent_prompts (review_id, agent_index, prompt) ",
+            );
+            qb.push_values(indexed, |mut b, (idx, prompt)| {
+                b.push_bind(review_id)
+                    .push_bind(idx as i64)
+                    .push_bind(prompt);
+            });
+            qb.push(" ON CONFLICT (review_id, agent_index) DO UPDATE SET prompt = excluded.prompt");
+            qb.build()
+                .execute(&self.pool)
+                .await
+                .map_err(dberr("set agent prompts"))?;
+            return Ok(());
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(dberr("begin set agent prompts"))?;
+        for chunk in indexed.chunks(250) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+                "INSERT INTO review_agent_prompts (review_id, agent_index, prompt) ",
+            );
+            qb.push_values(chunk, |mut b, (idx, prompt)| {
+                b.push_bind(review_id)
+                    .push_bind(*idx as i64)
+                    .push_bind(*prompt);
+            });
+            qb.push(" ON CONFLICT (review_id, agent_index) DO UPDATE SET prompt = excluded.prompt");
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("set agent prompts"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(dberr("commit set agent prompts"))?;
         Ok(())
     }
 
@@ -1679,5 +1748,51 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn perf_guard_set_agent_prompts_and_fail_orphaned_batch_updates() {
+        let pool = mem_pool().await;
+        let repo = ReviewsRepo::new(pool.clone());
+        let rev = repo.create_review(&"r1".into(), 42).await.unwrap();
+        let prompts: Vec<String> = (0..12).map(|i| format!("prompt-{i}")).collect();
+
+        let probe = pool.statement_probe();
+        probe.reset();
+        repo.set_agent_prompts(&rev.id, &[]).await.unwrap();
+        assert_eq!(probe.take().len(), 0);
+
+        repo.set_agent_prompts(&rev.id, &prompts).await.unwrap();
+        assert_eq!(
+            probe.take().len(),
+            1,
+            "12 agent prompts must upsert in 1 SQL statement"
+        );
+        for (i, expected) in prompts.iter().enumerate() {
+            assert_eq!(
+                repo.get_agent_prompt(&rev.id, i).await.unwrap().as_deref(),
+                Some(expected.as_str())
+            );
+        }
+
+        // Verify batched fail_orphaned_agents updates all orphaned rows accurately.
+        let mut orphan_ids = Vec::new();
+        for n in 1..=10 {
+            let r = repo.create_review(&"r1".into(), n).await.unwrap();
+            repo.set_agents(&r.id, &[agent("a", "running")])
+                .await
+                .unwrap();
+            repo.set_status(&r.id, ReviewStatus::Done, None)
+                .await
+                .unwrap();
+            orphan_ids.push(r.id);
+        }
+        let settled = repo.fail_orphaned_agents("restarted").await.unwrap();
+        assert_eq!(settled, 10);
+        for id in orphan_ids {
+            let r = repo.get_review(&id).await.unwrap();
+            assert_eq!(r.agents[0].status, "error");
+            assert_eq!(r.agents[0].note, "restarted");
+        }
     }
 }

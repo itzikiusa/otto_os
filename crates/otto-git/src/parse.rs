@@ -561,11 +561,15 @@ pub fn parse_submodule_status(out: &str) -> Vec<SubmoduleInfo> {
         if line.trim().is_empty() {
             continue;
         }
-        let (state_ch, rest) = line.split_at(1);
+        let mut chars = line.chars();
+        let Some(state_ch) = chars.next() else {
+            continue;
+        };
+        let rest = chars.as_str();
         let state = match state_ch {
-            "-" => "uninitialized",
-            "+" => "modified",
-            "U" => "conflict",
+            '-' => "uninitialized",
+            '+' => "modified",
+            'U' => "conflict",
             _ => "ok",
         };
         let mut it = rest.trim_start().splitn(2, ' ');
@@ -2514,5 +2518,18 @@ copy to copy.rs
             .iter()
             .all(|f| f.hunks.is_empty() && f.hunks_omitted == Some(true)));
         assert_eq!(s.total_added, Some(51));
+    }
+
+    #[test]
+    fn parse_submodule_status_skips_multibyte_utf8_leading_lines_without_panicking() {
+        let out =
+            "\u{feff}deadbeef sub/bom\n🚀\n日本語 malformed\n+0123456789abcdef libs/core (v1.2)\n";
+        let subs = parse_submodule_status(out);
+        assert!(
+            subs.iter().any(|s| s.path == "libs/core"
+                && s.state == "modified"
+                && s.describe.as_deref() == Some("v1.2")),
+            "valid entry after multi-byte lines must still parse: {subs:?}"
+        );
     }
 }

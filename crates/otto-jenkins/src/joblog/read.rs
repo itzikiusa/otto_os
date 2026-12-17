@@ -121,18 +121,53 @@ impl<'a> Cursor<'a> {
 }
 
 /// `needle` in `hay`: exact, or ignoring case (`needle` already lower-cased).
+/// Always returns a valid UTF-8 byte offset in `hay`.
 pub fn find(hay: &str, needle: &str, case: bool, scratch: &mut String) -> Option<usize> {
     if case {
         return hay.find(needle);
     }
-    scratch.clear();
-    if needle.is_ascii() {
-        scratch.push_str(hay);
-        scratch.make_ascii_lowercase();
-    } else {
-        scratch.push_str(&hay.to_lowercase());
+    if needle.is_empty() {
+        return Some(0);
     }
-    scratch.find(needle).map(|i| i.min(hay.len()))
+    if needle.is_ascii() {
+        // Direct zero-copy ASCII CI byte scan: avoids copying & lowercasing every
+        // line of a multi-megabyte build log into `scratch`.
+        let nb = needle.as_bytes();
+        let hb = hay.as_bytes();
+        if nb.len() > hb.len() {
+            return None;
+        }
+        let first = nb[0];
+        let first_is_alpha = first.is_ascii_lowercase();
+        let tail = &nb[1..];
+        for i in 0..=hb.len() - nb.len() {
+            let b = hb[i];
+            let hit = if first_is_alpha {
+                (b | 0x20) == first
+            } else {
+                b == first
+            };
+            if hit && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(tail) {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+    scratch.clear();
+    scratch.push_str(&hay.to_lowercase());
+    let match_byte = scratch.find(needle)?;
+    if match_byte == 0 {
+        return Some(0);
+    }
+    let mut folded = 0usize;
+    for (orig_byte, ch) in hay.char_indices() {
+        let ch_folded_len: usize = ch.to_lowercase().map(char::len_utf8).sum();
+        if match_byte < folded + ch_folded_len {
+            return Some(orig_byte);
+        }
+        folded += ch_folded_len;
+    }
+    Some(hay.len())
 }
 
 /// A search hit.
@@ -293,4 +328,40 @@ pub fn filter(
         true
     })?;
     Ok((total, hits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_insensitive_unicode_find_maps_byte_offset_back_to_original_hay() {
+        let mut scratch = String::new();
+        // 'İ' (U+0130) is 2 bytes in UTF-8, lowercases to "i\u{307}" (3 bytes).
+        let hay = "İİxÜbar";
+        let col = find(hay, "ü", false, &mut scratch).expect("must find Ü");
+        assert!(
+            hay.is_char_boundary(col),
+            "col {col} must be a char boundary"
+        );
+        assert_eq!(&hay[col..], "Übar");
+
+        // 'ẞ' (U+1E9E) is 3 bytes in UTF-8, lowercases to "ss" (2 bytes).
+        let hay2 = "ẞaÖend";
+        let col2 = find(hay2, "ö", false, &mut scratch).expect("must find Ö");
+        assert!(hay2.is_char_boundary(col2));
+        assert_eq!(&hay2[col2..], "Öend");
+    }
+
+    #[test]
+    fn perf_guard_zero_copy_ascii_ci_find() {
+        let mut scratch = String::new();
+        let hay = "2026-01-01 [INFO] Building Module AuthService -> FAILED_CHECK at line 99";
+        assert_eq!(find(hay, "failed_check", false, &mut scratch), Some(49));
+        assert_eq!(find(hay, "not_present", false, &mut scratch), None);
+        assert!(
+            scratch.is_empty() && scratch.capacity() == 0,
+            "ASCII CI find must never allocate or touch scratch buffer"
+        );
+    }
 }

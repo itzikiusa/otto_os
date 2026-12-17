@@ -333,7 +333,14 @@
     }
   }
 
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
+
   async function custom(): Promise<void> {
+    if (customPromptOpen || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetView = view;
     customPromptOpen = true;
     let picked: string | null = null;
     try {
@@ -347,8 +354,12 @@
     } finally {
       customPromptOpen = false;
     }
-    if (picked && picked.trim()) pick(view, picked.trim());
-    else searchEl?.focus();
+    if (typeof destroyed === 'boolean' && destroyed) return;
+    if (picked && picked.trim()) {
+      if (view === targetView) pick(targetView, picked.trim());
+    } else {
+      searchEl?.focus();
+    }
   }
 </script>
 

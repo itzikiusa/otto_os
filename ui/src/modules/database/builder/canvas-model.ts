@@ -131,12 +131,21 @@ export function walkCanvas(
       : extra?.items.length ? extra : null;
     joins.push({ type: on ? (type === 'CROSS' ? 'INNER' : type) : 'CROSS', table, on });
   };
+  const adj = new Map<string, string[]>();
+  for (const e of edges) {
+    let a = adj.get(e.fromUid);
+    if (!a) { a = []; adj.set(e.fromUid, a); }
+    a.push(e.toUid);
+    let b = adj.get(e.toUid);
+    if (!b) { b = []; adj.set(e.toUid, b); }
+    b.push(e.fromUid);
+  }
+  let qHead = 0;
   for (;;) {
-    while (queue.length) {
-      const cur = queue.shift() as string;
-      for (const e of edges) {
-        const other = e.fromUid === cur ? e.toUid : e.toUid === cur ? e.fromUid : null;
-        if (other && !inScope.has(other) && byUid.has(other)) join(byUid.get(other) as CardTable);
+    while (qHead < queue.length) {
+      const cur = queue[qHead++];
+      for (const other of adj.get(cur) ?? []) {
+        if (!inScope.has(other) && byUid.has(other)) join(byUid.get(other) as CardTable);
       }
     }
     const next = tables.find((t) => !inScope.has(t.uid) && (t.joinType || joinOn[t.uid]?.items.length));
@@ -151,8 +160,12 @@ export function walkCanvas(
  *  suggestions. */
 export function autoJoins(tables: CardTable[], edges: CanvasEdge[], uid: string): ReturnType<typeof fkSuggestions> {
   const mine = fkSuggestions(tables, edges).filter((s) => s.fromUid === uid || s.toUid === uid);
-  const other = (s: (typeof mine)[number]): string => (s.fromUid === uid ? s.toUid : s.fromUid);
-  return mine.filter((s) => mine.filter((x) => other(x) === other(s)).length === 1);
+  const counts = new Map<string, number>();
+  for (const s of mine) {
+    const o = s.fromUid === uid ? s.toUid : s.fromUid;
+    counts.set(o, (counts.get(o) ?? 0) + 1);
+  }
+  return mine.filter((s) => counts.get(s.fromUid === uid ? s.toUid : s.fromUid) === 1);
 }
 
 /** A join type change applies to every edge between the same two cards, so a

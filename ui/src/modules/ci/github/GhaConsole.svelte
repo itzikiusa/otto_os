@@ -9,6 +9,7 @@
     pins?: GhaPin[];
     pinWrite?: Promise<void>;
     workflows: Map<string, WorkflowsState>;
+    wfRev?: Map<string, number>;
     runs?: { wf: string; page: GhaRunList };
     view?: { key: string; view: GhaRunView };
   }
@@ -160,18 +161,23 @@
 
   const pinsRev = new Map<string, number>();
   async function loadPins(id: string): Promise<void> {
-    const rev = pinsRev.get(id);
-    let list: GhaPin[] = [];
+    const rev = (pinsRev.get(id) ?? 0) + 1;
+    pinsRev.set(id, rev);
     try {
-      list = await ghaApi.pins(id);
+      const list = await ghaApi.pins(id);
       if (rev !== pinsRev.get(id)) return;
       memFor(id).pins = list;
+      if (id !== connId) return;
+      pins = list;
+      land();
     } catch {
-      // No pins read: the groups show without them (Pin again from a row's menu).
+      // Transient read failure: keep any already-loaded pins; only unlock landing on cold start.
+      if (id !== connId || rev !== pinsRev.get(id)) return;
+      if (pins === null) {
+        pins = [];
+        land();
+      }
     }
-    if (id !== connId || rev !== pinsRev.get(id)) return;
-    pins = list;
-    land();
   }
 
   /** A cold start (nothing kept) opens the first run waiting for approval, else the first pin, else the newest run. */
@@ -191,8 +197,12 @@
     });
   });
   async function loadWorkflows(id: string, repo: string): Promise<void> {
+    const m = memFor(id);
+    const revs = (m.wfRev ??= new Map());
+    const rev = (revs.get(repo) ?? 0) + 1;
+    revs.set(repo, rev);
     const put = (st: WorkflowsState) => {
-      const m = memFor(id);
+      if (revs.get(repo) !== rev) return;
       m.workflows = new Map(m.workflows).set(repo, st);
       if (id === connId) workflows = m.workflows;
     };

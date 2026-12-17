@@ -588,8 +588,13 @@ impl CanvasRepo {
         created_by: Option<&Id>,
         throttle_secs: Option<i64>,
     ) -> Result<Option<Id>> {
-        if let Some(window) = throttle_secs {
-            let cutoff = fmt(Utc::now() - chrono::Duration::seconds(window));
+        if let Some(window) = throttle_secs.filter(|w| *w > 0) {
+            const MAX_THROTTLE_SECS: i64 = 60 * 60 * 24 * 365 * 100;
+            let clamped = window.min(MAX_THROTTLE_SECS);
+            let cutoff_dt = chrono::Duration::try_seconds(clamped)
+                .and_then(|d| Utc::now().checked_sub_signed(d))
+                .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC);
+            let cutoff = fmt(cutoff_dt);
             let recent: Option<String> = sqlx::query_scalar(
                 "SELECT id FROM canvas_scene_versions
                  WHERE scene_id = ? AND origin = ? AND created_at > ? LIMIT 1",
@@ -991,19 +996,22 @@ async fn insert_files(
     files: &[ExtFile],
     now: &str,
 ) -> Result<()> {
-    for f in files {
-        sqlx::query(
-            "INSERT OR IGNORE INTO canvas_files (sha256, mime, data_url, size, created_at)
-             VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(&f.sha256)
-        .bind(&f.mime)
-        .bind(&f.data_url)
-        .bind(f.data_url.len() as i64)
-        .bind(now)
-        .execute(&mut **tx)
-        .await
-        .map_err(dberr("insert canvas file"))?;
+    // 5 binds per row -> 150 rows = 750 binds (comfortably under SQLite's 999 limit).
+    for chunk in files.chunks(150) {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "INSERT OR IGNORE INTO canvas_files (sha256, mime, data_url, size, created_at) ",
+        );
+        qb.push_values(chunk, |mut b, f| {
+            b.push_bind(&f.sha256)
+                .push_bind(&f.mime)
+                .push_bind(&f.data_url)
+                .push_bind(f.data_url.len() as i64)
+                .push_bind(now);
+        });
+        qb.build()
+            .execute(&mut **tx)
+            .await
+            .map_err(dberr("insert canvas file"))?;
     }
     Ok(())
 }
@@ -1028,20 +1036,45 @@ async fn sync_scene_refs(
         return Ok(0);
     }
     let want: std::collections::HashSet<&str> = refs.iter().map(String::as_str).collect();
-    let mut dropped = 0;
-    for sha in have.iter().filter(|h| !want.contains(h.as_str())) {
-        dropped += sqlx::query("DELETE FROM canvas_scene_files WHERE scene_id = ? AND sha256 = ?")
-            .bind(scene_id)
-            .bind(sha)
+    let have_set: std::collections::HashSet<&str> = have.iter().map(String::as_str).collect();
+    let to_drop: Vec<&str> = have
+        .iter()
+        .map(String::as_str)
+        .filter(|h| !want.contains(h))
+        .collect();
+    let mut dropped = 0u64;
+    for chunk in to_drop.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "DELETE FROM canvas_scene_files WHERE scene_id = ",
+        );
+        qb.push_bind(scene_id);
+        qb.push(" AND sha256 IN (");
+        let mut sep = qb.separated(", ");
+        for sha in chunk {
+            sep.push_bind(*sha);
+        }
+        qb.push(")");
+        dropped += qb
+            .build()
             .execute(&mut **tx)
             .await
             .map_err(dberr("drop canvas scene file"))?
             .rows_affected();
     }
-    for sha in refs {
-        sqlx::query("INSERT OR IGNORE INTO canvas_scene_files (scene_id, sha256) VALUES (?, ?)")
-            .bind(scene_id)
-            .bind(sha)
+    let to_add: Vec<&str> = refs
+        .iter()
+        .map(String::as_str)
+        .filter(|r| !have_set.contains(r))
+        .collect();
+    // 2 binds per row -> 400 rows = 800 binds.
+    for chunk in to_add.chunks(400) {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "INSERT OR IGNORE INTO canvas_scene_files (scene_id, sha256) ",
+        );
+        qb.push_values(chunk, |mut b, sha| {
+            b.push_bind(scene_id).push_bind(*sha);
+        });
+        qb.build()
             .execute(&mut **tx)
             .await
             .map_err(dberr("add canvas scene file"))?;
@@ -2014,5 +2047,33 @@ mod tests {
                 .await,
             Err(Error::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn snapshot_handles_extreme_and_negative_throttle_without_panicking() {
+        let pool = mem_pool().await;
+        let repo = CanvasRepo::new(pool);
+        let scene = repo
+            .create(NewScene {
+                workspace_id: "w1".into(),
+                story_id: None,
+                title: "S".into(),
+                doc_json: "{}".into(),
+                provider: "claude".into(),
+                section: None,
+                created_by: "u1".into(),
+            })
+            .await
+            .unwrap();
+        let v1 = repo
+            .snapshot(&scene.id, "user", None, Some(-10))
+            .await
+            .unwrap();
+        assert!(v1.is_some());
+        let v2 = repo
+            .snapshot(&scene.id, "user", None, Some(i64::MAX))
+            .await
+            .unwrap();
+        assert!(v2.is_none(), "huge throttle window covers recent snapshot");
     }
 }

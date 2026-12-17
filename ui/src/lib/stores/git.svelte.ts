@@ -299,7 +299,7 @@ class GitStore {
     this.loading = true;
     const t = this.reposGen.begin();
     try {
-      const rawRepos = await api.get<Repo[]>(`/workspaces/${workspaceId}/repos`);
+      const rawRepos = await api.get<Repo[]>(`/workspaces/${encodeURIComponent(workspaceId)}/repos`);
       if (!t.current) return;
       const repos = rawRepos.filter((r) => !isBroadRepo(r));
       this.reposError = null;
@@ -357,7 +357,7 @@ class GitStore {
     this.notARepo = false;
     const t = this.detectGen.begin();
     try {
-      const repo = await api.post<Repo>(`/workspaces/${workspaceId}/repos/detect`, { path: cwd });
+      const repo = await api.post<Repo>(`/workspaces/${encodeURIComponent(workspaceId)}/repos/detect`, { path: cwd });
       if (!t.current) return;
       if (isBroadRepo(repo)) {
         this.notARepo = !this.primary;
@@ -534,7 +534,7 @@ class GitStore {
         let again = false;
         void (async () => {
           try {
-            const status = await api.post<RepoStatusResp | undefined>(`/repos/${repoId}/fetch${this.manualFetches.has(repoId) ? '' : '?background=true'}`); // a background one never queues behind a push
+            const status = await api.post<RepoStatusResp | undefined>(`/repos/${encodeURIComponent(repoId)}/fetch${this.manualFetches.has(repoId) ? '' : '?background=true'}`); // a background one never queues behind a push
             if (!status) { // G-074: 204 — the daemon skipped it (a push holds the network leg); nothing was fetched
               again = this.manualFetches.has(repoId); // a manual click joined it: ask once more, as manual
               if (!again) resolve(this.statusById[repoId] as RepoStatusResp);
@@ -679,13 +679,13 @@ class GitStore {
   }
 
   /** Merge `req.source` into `req.target`. Conflicts are a normal 200 result. */
-  mergeBranch(repoId: Id, req: MergeBranchReq): Promise<MergeResult> { return api.post<MergeResult>(`/repos/${repoId}/merge`, req); }
-  mergePreview(repoId: Id, source: string, target: string): Promise<MergePreview> { return api.post<MergePreview>(`/repos/${repoId}/merge/preview`, { source, target }); }
-  getMergeStatus(repoId: Id): Promise<MergeConflictStatus> { return api.get<MergeConflictStatus>(`/repos/${repoId}/merge/status`); }
-  getConflictFile(repoId: Id, path: string): Promise<ConflictFile> { return api.get<ConflictFile>(`/repos/${repoId}/conflict?path=${encodeURIComponent(path)}`); }
-  resolveConflict(repoId: Id, path: string, content: string): Promise<RepoStatusResp> { return api.post<RepoStatusResp>(`/repos/${repoId}/conflict/resolve`, { path, content }); }
-  completeMerge(repoId: Id, message?: string): Promise<MergeResult> { return api.post<MergeResult>(`/repos/${repoId}/merge/commit`, { message: message ?? null }); }
-  abortMerge(repoId: Id): Promise<RepoStatusResp> { return api.post<RepoStatusResp>(`/repos/${repoId}/merge/abort`); }
+  mergeBranch(repoId: Id, req: MergeBranchReq): Promise<MergeResult> { return api.post<MergeResult>(`/repos/${encodeURIComponent(repoId)}/merge`, req); }
+  mergePreview(repoId: Id, source: string, target: string): Promise<MergePreview> { return api.post<MergePreview>(`/repos/${encodeURIComponent(repoId)}/merge/preview`, { source, target }); }
+  getMergeStatus(repoId: Id): Promise<MergeConflictStatus> { return api.get<MergeConflictStatus>(`/repos/${encodeURIComponent(repoId)}/merge/status`); }
+  getConflictFile(repoId: Id, path: string): Promise<ConflictFile> { return api.get<ConflictFile>(`/repos/${encodeURIComponent(repoId)}/conflict?path=${encodeURIComponent(path)}`); }
+  resolveConflict(repoId: Id, path: string, content: string): Promise<RepoStatusResp> { return api.post<RepoStatusResp>(`/repos/${encodeURIComponent(repoId)}/conflict/resolve`, { path, content }); }
+  completeMerge(repoId: Id, message?: string): Promise<MergeResult> { return api.post<MergeResult>(`/repos/${encodeURIComponent(repoId)}/merge/commit`, { message: message ?? null }); }
+  abortMerge(repoId: Id): Promise<RepoStatusResp> { return api.post<RepoStatusResp>(`/repos/${encodeURIComponent(repoId)}/merge/abort`); }
 
   // WipPanel and agent UI commands share this commit path.
   /** Commit the index. `sign` absent → the repo's `commit.gpgsign` decides.

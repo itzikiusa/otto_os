@@ -61,9 +61,7 @@ pub(super) async fn complete_review_or_finish(
     cancel: Arc<AtomicBool>,
     retries: otto_agent_run::fanout::Retries,
 ) {
-    let configured = reg
-        .lock()
-        .unwrap()
+    let configured = super::lock_ok(reg)
         .get(run_id)
         .map(|entry| entry.run.review.clone())
         .unwrap_or_default();
@@ -577,7 +575,7 @@ pub(super) async fn run_review_loop_with_runner(
     cancel: Arc<AtomicBool>,
     retries: otto_agent_run::fanout::Retries,
 ) -> ReviewLoopResult {
-    let (configured_reviewers, max_iterations) = match reg.lock().unwrap().get(run_id) {
+    let (configured_reviewers, max_iterations) = match super::lock_ok(reg).get(run_id) {
         Some(entry) => (
             entry.run.review.reviewers.clone(),
             entry.run.review.max_iterations,
@@ -636,9 +634,7 @@ pub(super) async fn run_review_loop_with_runner(
         if cancel.load(Ordering::Relaxed) {
             return ReviewLoopResult::Cancelled;
         }
-        let reviewers = reg
-            .lock()
-            .unwrap()
+        let reviewers = super::lock_ok(reg)
             .get(run_id)
             .and_then(|entry| entry.run.review.rounds.last())
             .map(|round| round.reviewers.clone())

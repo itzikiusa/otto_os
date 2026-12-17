@@ -129,7 +129,7 @@
   // error for `public`/`db0` never bleeds onto another connection's schema.
   let failedNodes = $state<Map<string, string>>(new Map());
   let lazyCounts = $state<Record<string, string>>({});
-  let pins = $state<SchemaNode[]>([]);
+  let pins = $state.raw<SchemaNode[]>([]);
   $effect(() => { void database.selectedConnId; void database.schemaRoot; first = undefined; failedNodes = new Map(); lazyCounts = {}; pins = database.tree.loadPins(); });
   /** Open the path to the object shown in Structure, then focus its row. */
   async function locate(path: string): Promise<void> {

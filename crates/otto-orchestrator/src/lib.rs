@@ -337,6 +337,7 @@ pub async fn run_cli_exec_with(
             .args(exec_args)
             .args(&tail)
             .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output()
             .await

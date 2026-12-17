@@ -155,10 +155,18 @@ function objLabel(o: object): string {
   return Object.entries(m).filter(([, x]) => typeof x !== 'object').map(([k, x]) => `${k}: ${String(x)}`).join(', ');
 }
 
+function lowerMap(fm: Record<string, unknown>): Map<string, unknown> {
+  const lower = new Map<string, unknown>();
+  for (const [k, v] of Object.entries(fm)) lower.set(k.toLowerCase(), v);
+  return lower;
+}
+
 /** First present key wins (case-insensitive frontmatter keys). */
-function pick(fm: Record<string, unknown>, keys: string[]): unknown {
-  const lower = new Map(Object.entries(fm).map(([k, v]) => [k.toLowerCase(), v]));
-  for (const k of keys) if (lower.has(k)) return lower.get(k);
+function pick(lower: Map<string, unknown>, keys: string[]): unknown {
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (lower.has(k)) return lower.get(k);
+  }
   return undefined;
 }
 
@@ -167,24 +175,30 @@ export function noteKind(okfType: string | null | undefined): NoteKind | null {
   return KIND_BY_TYPE[okfType.trim().toLowerCase().replace(/[_-]+/g, ' ')] ?? null;
 }
 
-/** Body lines under the first heading whose text contains one of `words`,
- *  up to the next heading of the same or a higher level. */
-export function sectionLines(raw: string, words: string[]): string[] {
-  const lines = raw.split('\n');
+function sectionLinesFrom(lines: readonly string[], words: string[]): string[] {
   let start = -1, level = 0, fence = false;
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
-    if (/^(```|~~~)/.test(l)) fence = !fence;
+    if (l.startsWith('```') || l.startsWith('~~~')) fence = !fence;
     if (fence) continue;
     const h = /^(#{1,6})\s+(.*)$/.exec(l);
     if (!h) continue;
     if (start >= 0 && h[1].length <= level) return lines.slice(start, i);
-    if (start < 0 && words.some((w) => h[2].toLowerCase().includes(w))) {
-      start = i + 1;
-      level = h[1].length;
+    if (start < 0) {
+      const headingLower = h[2].toLowerCase();
+      if (words.some((w) => headingLower.includes(w))) {
+        start = i + 1;
+        level = h[1].length;
+      }
     }
   }
   return start >= 0 ? lines.slice(start) : [];
+}
+
+/** Body lines under the first heading whose text contains one of `words`,
+ *  up to the next heading of the same or a higher level. */
+export function sectionLines(raw: string, words: string[]): string[] {
+  return sectionLinesFrom(raw.split('\n'), words);
 }
 
 /** Bullet items + first table column (minus the header/separator rows) of a
@@ -217,17 +231,22 @@ function clean(s: string): string {
     .slice(0, 160);
 }
 
-/** Map a display value back to a resolved outgoing link (by raw target or
- *  alias, case-insensitive) so a card item can navigate. */
-function linkFor(value: string, outgoing: NoteLike['outgoing']): string | undefined {
-  const v = value.toLowerCase();
-  for (const o of outgoing) {
+/** Pre-index resolved outgoing links by lowercased target, basename and alias (first match wins). */
+function buildOutgoingIndex(outgoing: NoteLike['outgoing']): Map<string, string> {
+  const map = new Map<string, string>();
+  for (let i = 0; i < outgoing.length; i++) {
+    const o = outgoing[i];
     if (!o.dst_path) continue;
     const t = o.raw_target.replace(/\.md$/i, '').toLowerCase();
     const base = t.split('/').pop() ?? t;
-    if (v === t || v === base || (o.alias && v === o.alias.toLowerCase())) return o.dst_path;
+    if (!map.has(t)) map.set(t, o.dst_path);
+    if (!map.has(base)) map.set(base, o.dst_path);
+    if (o.alias) {
+      const a = o.alias.toLowerCase();
+      if (!map.has(a)) map.set(a, o.dst_path);
+    }
   }
-  return undefined;
+  return map;
 }
 
 const CARD_SPECS: { key: string; title: string; fm: string[]; headings: string[]; kinds?: NoteKind[] }[] = [
@@ -248,7 +267,7 @@ const HTTP_OP = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)/i;
 export function structuredModel(note: NoteLike): StructuredModel | null {
   const kind = noteKind(note.meta.okf_type);
   if (!kind || note.meta.reserved) return null;
-  const fm = mapping(note.meta.frontmatter);
+  const fm = lowerMap(mapping(note.meta.frontmatter));
   const owners = asList(pick(fm, ['owners', 'owner', 'team', 'maintainers', 'maintainer']));
   const statusRaw = pick(fm, ['status', 'state', 'lifecycle']);
   const status = typeof statusRaw === 'string' && statusRaw.trim() ? statusRaw.trim() : null;
@@ -263,16 +282,27 @@ export function structuredModel(note: NoteLike): StructuredModel | null {
     else if (typeof method === 'string' && typeof path === 'string') operation = { method: method.toUpperCase(), path };
   }
 
+  let rawLines: string[] | null = null;
+  const outgoingIdx = buildOutgoingIndex(note.outgoing);
   const cards: FieldCard[] = [];
   for (const spec of CARD_SPECS) {
     if (spec.kinds && !spec.kinds.includes(kind)) continue;
     let values = asList(pick(fm, spec.fm));
-    if (!values.length) values = sectionItems(sectionLines(note.raw, spec.headings));
+    if (!values.length) {
+      rawLines ??= note.raw.split('\n');
+      values = sectionItems(sectionLinesFrom(rawLines, spec.headings));
+    }
     if (!values.length) continue;
     const seen = new Set<string>();
-    const items = values
-      .filter((v) => (seen.has(v.toLowerCase()) ? false : (seen.add(v.toLowerCase()), true)))
-      .map((value) => ({ value, path: linkFor(value.split(':')[0].trim(), note.outgoing) }));
+    const items: FieldItem[] = [];
+    for (let i = 0; i < values.length; i++) {
+      const value = values[i];
+      const lower = value.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      const key = value.split(':')[0].trim().toLowerCase();
+      items.push({ value, path: outgoingIdx.get(key) });
+    }
     cards.push({ key: spec.key, title: spec.title, items });
   }
 

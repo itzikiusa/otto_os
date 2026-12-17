@@ -132,8 +132,10 @@ pub fn of_catalog(cat: &Catalog) -> Vec<Step> {
             }
         })
         .collect();
+    let mut seen: std::collections::HashSet<&str> =
+        cat.steps.iter().map(|s| s.name.as_str()).collect();
     for g in cat.globals.iter().filter(|g| g.name != "pipeline") {
-        if !out.iter().any(|s| s.name == g.name) {
+        if seen.insert(g.name.as_str()) {
             out.push(Step {
                 name: g.name.clone(),
                 kind: "variable",
@@ -152,16 +154,32 @@ pub fn of_catalog(cat: &Catalog) -> Vec<Step> {
 /// `q` is empty. At most `limit`, plus how many matched in all.
 pub fn search(steps: &[Step], q: &str, limit: usize) -> (Vec<Step>, usize) {
     let q = q.trim().to_lowercase();
+    let ascii_q = q.is_ascii();
     let rank = |s: &Step| {
-        let name = s.name.to_lowercase();
-        if q.is_empty() || name == q {
-            Some(0)
-        } else if name.contains(&q) {
-            Some(1)
-        } else if s.doc.to_lowercase().contains(&q) {
-            Some(2)
+        if q.is_empty() {
+            return Some(0);
+        }
+        if ascii_q {
+            if s.name.eq_ignore_ascii_case(&q) {
+                Some(0)
+            } else if crate::reads::contains_ascii_ci(&s.name, &q) {
+                Some(1)
+            } else if crate::reads::contains_ascii_ci(&s.doc, &q) {
+                Some(2)
+            } else {
+                None
+            }
         } else {
-            None
+            let name = s.name.to_lowercase();
+            if name == q {
+                Some(0)
+            } else if name.contains(&q) {
+                Some(1)
+            } else if s.doc.to_lowercase().contains(&q) {
+                Some(2)
+            } else {
+                None
+            }
         }
     };
     let mut hits: Vec<(u8, &Step)> = steps

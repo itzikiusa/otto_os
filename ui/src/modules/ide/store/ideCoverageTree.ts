@@ -9,26 +9,35 @@ export function coveragePct(covered: number, total: number): number {
 export interface CoverageTreeFile { path: string; name: string; covered: number; total: number; pct: number }
 export interface CoverageTreeDir { dir: string; files: CoverageTreeFile[]; covered: number; total: number; pct: number }
 
+const COVERAGE_COLLATOR = new Intl.Collator();
+
 /** The report's files grouped by directory (sorted), with per-file and per-directory totals. */
 export function coverageTree(files: readonly IdeCoverageFile[], query = ''): CoverageTreeDir[] {
   const q = query.trim().toLowerCase();
-  const dirs = new Map<string, CoverageTreeFile[]>();
-  for (const f of files) {
+  const dirs = new Map<string, { files: CoverageTreeFile[]; covered: number; total: number }>();
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
     if (q && !f.path.toLowerCase().includes(q)) continue;
     const cut = f.path.lastIndexOf('/');
     const dir = cut > 0 ? f.path.slice(0, cut) : '.';
     const covered = f.covered.length + f.partial.length;
     const total = covered + f.missed.length;
-    const item = { path: f.path, name: f.path.slice(cut + 1), covered, total, pct: coveragePct(covered, total) };
-    const list = dirs.get(dir);
-    if (list) list.push(item);
-    else dirs.set(dir, [item]);
+    const item: CoverageTreeFile = { path: f.path, name: f.path.slice(cut + 1), covered, total, pct: coveragePct(covered, total) };
+    let entry = dirs.get(dir);
+    if (!entry) {
+      entry = { files: [item], covered, total };
+      dirs.set(dir, entry);
+    } else {
+      entry.files.push(item);
+      entry.covered += covered;
+      entry.total += total;
+    }
   }
-  return [...dirs.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([dir, list]) => {
-      const covered = list.reduce((n, f) => n + f.covered, 0);
-      const total = list.reduce((n, f) => n + f.total, 0);
-      return { dir, files: list.sort((a, b) => a.name.localeCompare(b.name)), covered, total, pct: coveragePct(covered, total) };
-    });
+  const out: CoverageTreeDir[] = [];
+  for (const [dir, entry] of dirs) {
+    entry.files.sort((a, b) => COVERAGE_COLLATOR.compare(a.name, b.name));
+    out.push({ dir, files: entry.files, covered: entry.covered, total: entry.total, pct: coveragePct(entry.covered, entry.total) });
+  }
+  out.sort((a, b) => COVERAGE_COLLATOR.compare(a.dir, b.dir));
+  return out;
 }

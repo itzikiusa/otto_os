@@ -1211,13 +1211,12 @@ impl DesignService {
     /// Write `a`'s search row (title, tags, extracted text, linked story keys
     /// + titles, project name).
     async fn index_search(&self, a: &DesignArtifact, body: &str) {
-        let mut story = String::new();
-        for s in self.store.story_ids_for(&a.id).await.unwrap_or_default() {
-            if let Ok(Some(label)) = self.store.story_label(&s).await {
-                story.push_str(&label);
-                story.push(' ');
-            }
-        }
+        let story = self
+            .store
+            .story_labels_for(&a.id)
+            .await
+            .unwrap_or_default()
+            .join(" ");
         let project = match &a.project_id {
             Some(p) => self
                 .store
@@ -1789,13 +1788,23 @@ impl DesignService {
         self.scheduled_pass(window_secs, min_age_secs, false).await
     }
 
+    /// Upper bound on `min_age_secs` (100 years) so extreme inputs cannot
+    /// panic `chrono::Duration::seconds` or underflow `DateTime<Utc>`.
+    fn scheduled_prune_cutoff(now: DateTime<Utc>, min_age_secs: i64) -> DateTime<Utc> {
+        const MAX_AGE_SECS: i64 = 60 * 60 * 24 * 365 * 100;
+        let clamped = min_age_secs.clamp(0, MAX_AGE_SECS);
+        let delta = chrono::Duration::try_seconds(clamped).unwrap_or_default();
+        now.checked_sub_signed(delta)
+            .unwrap_or(DateTime::<Utc>::MIN_UTC)
+    }
+
     async fn scheduled_pass(
         &self,
         window_secs: i64,
         min_age_secs: i64,
         apply: bool,
     ) -> Result<PruneReport> {
-        let cutoff = Utc::now() - chrono::Duration::seconds(min_age_secs.max(0));
+        let cutoff = Self::scheduled_prune_cutoff(Utc::now(), min_age_secs);
         let ids = self
             .store
             .prune_candidates(&crate::store::stamp(cutoff))
@@ -3070,5 +3079,14 @@ mod tests {
                 .exists(updated.thumb_blob.as_deref().unwrap())
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn prune_scheduled_clamps_extreme_min_age_without_panicking() {
+        let (s, _dir, _rx) = svc().await;
+        let report = s.prune_scheduled_preview(60, i64::MAX).await.unwrap();
+        assert!(report.versions.is_empty());
+        let neg = s.prune_scheduled_preview(60, i64::MIN).await.unwrap();
+        assert!(neg.versions.is_empty());
     }
 }

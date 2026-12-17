@@ -116,6 +116,9 @@
   let steerTyped = $state(false);
   const notes = $derived(createStore.lastNotes[id] ?? []);
 
+  let loadSeq = 0;
+  let destroyed = false;
+
   $effect(() => {
     const pid = id;
     untrack(() => {
@@ -127,14 +130,23 @@
       if (createStore.soundReady === null) void createStore.loadSoundEngine();
       void load(pid);
     });
+    return () => {
+      loadSeq++;
+    };
+  });
+
+  $effect(() => () => {
+    destroyed = true;
+    loadSeq++;
   });
 
   async function load(pid: string): Promise<void> {
+    const seq = ++loadSeq;
     error = null;
     try {
       await createStore.refreshProduction(pid);
     } catch (e) {
-      error = loadErrorText(e);
+      if (seq === loadSeq && !destroyed && id === pid) error = loadErrorText(e);
     }
   }
 

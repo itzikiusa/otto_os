@@ -152,7 +152,7 @@ fn redacted(mut ctx: DiagnoseContext) -> DiagnoseContext {
     let mut n = 0usize;
     let mut clean = |s: &mut String| {
         let r = redact_data_text(s);
-        n += r.hits.iter().map(|h| h.count).sum::<usize>();
+        n = r.hits.iter().fold(n, |acc, h| acc.saturating_add(h.count));
         *s = r.value;
     };
     clean(&mut ctx.job);

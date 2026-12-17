@@ -1,3 +1,9 @@
+<script module lang="ts">
+  const PRQ_COLLATOR = new Intl.Collator();
+  const PRQ_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  const fmtPrqTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : PRQ_FULL_FMT.format(d); };
+</script>
+
 <script lang="ts">
   // PR review queue box: open pull requests and active/recent AI reviews across
   // workspace repos. Uses existing `/workspaces/{id}/repos` (or `/git/repos`),
@@ -124,7 +130,7 @@
             const { items, capped } = prQueuePage(repo, page);
             if (mine === seq && !signal?.aborted && items.length > 0) {
               partialPrs.push(...items);
-              partialPrs.sort((a, b) => (b.pr.updated_at ?? '').localeCompare(a.pr.updated_at ?? ''));
+              partialPrs.sort((a, b) => PRQ_COLLATOR.compare(b.pr.updated_at ?? '', a.pr.updated_at ?? ''));
               prs = partialPrs.slice();
               loaded = true;
               loading = false;
@@ -149,7 +155,7 @@
       }
 
       // Publish settled PR rows, then hydrate remote PR reviews.
-      nextPrs.sort((a, b) => (b.pr.updated_at ?? '').localeCompare(a.pr.updated_at ?? ''));
+      nextPrs.sort((a, b) => PRQ_COLLATOR.compare(b.pr.updated_at ?? '', a.pr.updated_at ?? ''));
       prs = nextPrs;
       cappedRepos = nextCapped;
       missingRepos = failedRepos > 0;
@@ -310,7 +316,7 @@
             </span>
             <Badge tone={row.badgeTone} label={row.badgeLabel} live={row.live} />
             {#if row.updatedAt}
-              <span class="ago" title={new Date(row.updatedAt).toLocaleString()}>{rel(row.updatedAt, { compact: true })}</span>
+              <span class="ago" title={fmtPrqTime(row.updatedAt)}>{rel(row.updatedAt, { compact: true })}</span>
             {/if}
             <span class="go" aria-hidden="true"><Icon name="chevronRight" size={12} /></span>
           </button>

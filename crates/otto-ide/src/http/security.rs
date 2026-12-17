@@ -11,7 +11,7 @@ use otto_core::domain::User;
 use otto_core::{Error, Result};
 use otto_security::routes_discovery::RouteDiscoveryReport;
 use otto_security::{
-    ManageScan, ProjectScans, RuntimeHints, ScanDetail, ScanSettings, ScanSummary, SeverityCounts,
+    ManageScan, RuntimeHints, ScanDetail, ScanSettings, ScanSummary, SeverityCounts,
     StartScanRequest,
 };
 use serde::Deserialize;
@@ -236,7 +236,7 @@ pub(super) async fn project(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<String>,
     Query(query): Query<ProjectOverviewQuery>,
-) -> ApiResult<Json<ProjectScans>> {
+) -> ApiResult<Json<Value>> {
     let roots = project_roots(&ctx, &user, &id).await?;
     let mut overview = ctx
         .ide()
@@ -265,7 +265,31 @@ pub(super) async fn project(
             }
         }
     }
-    Ok(Json(overview))
+    let mut body = serde_json::to_value(&overview)
+        .map_err(|err| Error::Internal(format!("serialize security overview: {err}")))?;
+    if let Some(obj) = body.as_object_mut() {
+        let catalog = otto_security::verifier::framework_catalog_summary();
+        let languages: Vec<Value> = catalog
+            .languages
+            .iter()
+            .map(|entry| {
+                json!({
+                    "language": entry.language,
+                    "module": entry.module,
+                    "count": entry.count,
+                })
+            })
+            .collect();
+        obj.insert(
+            "verifier_catalog".to_owned(),
+            json!({
+                "verifier_version": catalog.verifier_version,
+                "total_frameworks": catalog.total_frameworks,
+                "languages": languages,
+            }),
+        );
+    }
+    Ok(Json(body))
 }
 
 pub(super) async fn configure(
@@ -935,6 +959,27 @@ mod tests {
             .any(|e| e["method"] == "POST" && e["path"] == "/v1/payments"));
         assert_eq!(routes["openapi_spec"]["openapi"], "3.0.3");
         assert!(routes["openapi_spec"]["paths"]["/v1/users/{id}"]["get"].is_object());
+
+        // Security overview exposes programmatic Stage-2 verifier framework coverage.
+        let (status, overview) = send_json(
+            &app,
+            &user,
+            Method::GET,
+            &format!(
+                "/ide/projects/{project_id}/security?include_engines=false&include_dast=false"
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "overview: {overview}");
+        let expected = otto_security::verifier::framework_catalog_summary();
+        let cat = &overview["verifier_catalog"];
+        assert_eq!(cat["verifier_version"], json!(expected.verifier_version));
+        assert_eq!(cat["total_frameworks"], json!(expected.total_frameworks));
+        assert_eq!(
+            cat["languages"].as_array().map(Vec::len),
+            Some(expected.languages.len())
+        );
 
         ctx.ide().security.shutdown().await;
     }

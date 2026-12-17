@@ -23,6 +23,27 @@ use crate::scan::{self, WalkResult, MAX_FTS_BYTES};
 use crate::store::Store;
 use crate::types::*;
 
+trait MutexExt<T> {
+    fn lock_ok(&self) -> std::sync::MutexGuard<'_, T>;
+}
+impl<T> MutexExt<T> for Mutex<T> {
+    fn lock_ok(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+trait RwLockExt<T> {
+    fn read_ok(&self) -> std::sync::RwLockReadGuard<'_, T>;
+    fn write_ok(&self) -> std::sync::RwLockWriteGuard<'_, T>;
+}
+impl<T> RwLockExt<T> for std::sync::RwLock<T> {
+    fn read_ok(&self) -> std::sync::RwLockReadGuard<'_, T> {
+        self.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn write_ok(&self) -> std::sync::RwLockWriteGuard<'_, T> {
+        self.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// Reads served without a rescan for this long after the last one (freshness
 /// window — external edits surface within it; API/MCP writes rescan eagerly).
 /// The Vault page polls status every 5 s: at 5 s here every poll walked the
@@ -243,8 +264,7 @@ impl VaultEngine {
                 }
                 if self
                     .fts_failed_at
-                    .lock()
-                    .unwrap()
+                    .lock_ok()
                     .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30))
                 {
                     return false;
@@ -256,7 +276,7 @@ impl VaultEngine {
                             // The probe may have marked unchanged files for
                             // backfill. Do not leave them behind a fresh 10m
                             // timestamp if recovery was triggered by a read.
-                            for last in self.last_scan.lock().unwrap().values() {
+                            for last in self.last_scan.lock_ok().values() {
                                 last.store(0, Ordering::Relaxed);
                             }
                         }
@@ -264,7 +284,7 @@ impl VaultEngine {
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "vault FTS probe failed; retrying later");
-                        *self.fts_failed_at.lock().unwrap() = Some(std::time::Instant::now());
+                        *self.fts_failed_at.lock_ok() = Some(std::time::Instant::now());
                         false
                     }
                 }
@@ -428,19 +448,19 @@ impl VaultEngine {
         let _publication = state.publication.lock().await;
         self.store.delete_vault(id).await?;
         state.retire();
-        self.indexes.lock().unwrap().remove(&id);
-        self.last_scan.lock().unwrap().remove(&id);
-        self.generations.lock().unwrap().remove(&id);
-        self.graph_generations.lock().unwrap().remove(&id);
-        self.graph_cache.lock().unwrap().remove(&id);
-        self.status_counts.lock().unwrap().remove(&id);
+        self.indexes.lock_ok().remove(&id);
+        self.last_scan.lock_ok().remove(&id);
+        self.generations.lock_ok().remove(&id);
+        self.graph_generations.lock_ok().remove(&id);
+        self.graph_cache.lock_ok().remove(&id);
+        self.status_counts.lock_ok().remove(&id);
         self.search_index.evict_switcher(id);
         self.stop_watch(id);
         Ok(())
     }
 
     pub(crate) fn index_state(&self, id: i64) -> Arc<crate::index::IndexState> {
-        let state = self.indexes.lock().unwrap().entry(id).or_default().clone();
+        let state = self.indexes.lock_ok().entry(id).or_default().clone();
         state.touch();
         state
     }
@@ -455,8 +475,7 @@ impl VaultEngine {
     pub fn sweep_idle_with_ttl(&self, ttl: std::time::Duration) -> usize {
         let entries: Vec<(i64, Arc<crate::index::IndexState>)> = self
             .indexes
-            .lock()
-            .unwrap()
+            .lock_ok()
             .iter()
             .map(|(&id, st)| (id, Arc::clone(st)))
             .collect();
@@ -464,7 +483,7 @@ impl VaultEngine {
         for (id, state) in entries {
             if state.try_evict_idle(ttl) {
                 evicted += 1;
-                let mut gc = self.graph_cache.lock().unwrap();
+                let mut gc = self.graph_cache.lock_ok();
                 gc.remove(&id);
                 if gc.is_empty() {
                     gc.shrink_to_fit();
@@ -499,7 +518,7 @@ impl VaultEngine {
             return Ok(false);
         }
         if notes.len() == 1 {
-            if state.cache.read().unwrap().is_none() {
+            if state.cache.read_ok().is_none() {
                 return Ok(true);
             }
             self.index_prepared(id, state, notes.pop().unwrap(), false)
@@ -510,7 +529,7 @@ impl VaultEngine {
         let mut added_paths = Vec::new();
         let mut graph_changed = false;
         {
-            let cached = state.cache.read().unwrap();
+            let cached = state.cache.read_ok();
             let Some(index) = cached.as_ref() else {
                 return Ok(true);
             };
@@ -565,7 +584,7 @@ impl VaultEngine {
         #[cfg(test)]
         Self::pause_publication(state).await;
         {
-            let mut cached = state.cache.write().unwrap();
+            let mut cached = state.cache.write_ok();
             let cache = cached.as_mut().expect("publication owns cache");
             for record in records {
                 cache.upsert(record);
@@ -588,7 +607,7 @@ impl VaultEngine {
     ) -> Result<bool> {
         state.check_active()?;
         let (added, old_sig, old_tl_sig) = {
-            let cached = state.cache.read().unwrap();
+            let cached = state.cache.read_ok();
             let index = cached
                 .as_ref()
                 .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
@@ -628,7 +647,7 @@ impl VaultEngine {
             } else {
                 self.store.all_links_full(id).await?
             };
-            let cached = state.cache.read().unwrap();
+            let cached = state.cache.read_ok();
             let index = cached
                 .as_ref()
                 .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
@@ -674,8 +693,7 @@ impl VaultEngine {
         Self::pause_publication(state).await;
         state
             .cache
-            .write()
-            .unwrap()
+            .write_ok()
             .as_mut()
             .expect("publication owns cache")
             .upsert(record);
@@ -689,7 +707,7 @@ impl VaultEngine {
 
     #[cfg(test)]
     async fn pause_publication(state: &crate::index::IndexState) {
-        let pause = state.publication_pause.lock().unwrap().take();
+        let pause = state.publication_pause.lock_ok().take();
         if let Some((started, resume)) = pause {
             let _ = started.send(());
             let _ = resume.await;
@@ -737,22 +755,16 @@ impl VaultEngine {
     // -- scanning ---------------------------------------------------------------
 
     fn scan_lock(&self, id: i64) -> Arc<tokio::sync::Mutex<()>> {
-        self.scans.lock().unwrap().entry(id).or_default().clone()
+        self.scans.lock_ok().entry(id).or_default().clone()
     }
 
     fn last_scan_cell(&self, id: i64) -> Arc<AtomicI64> {
-        self.last_scan
-            .lock()
-            .unwrap()
-            .entry(id)
-            .or_default()
-            .clone()
+        self.last_scan.lock_ok().entry(id).or_default().clone()
     }
 
     pub(crate) fn generation(&self, id: i64) -> Arc<AtomicI64> {
         self.generations
-            .lock()
-            .unwrap()
+            .lock_ok()
             .entry(id)
             .or_insert_with(|| {
                 Arc::new(AtomicI64::new(
@@ -764,8 +776,7 @@ impl VaultEngine {
 
     pub(crate) fn graph_generation(&self, id: i64) -> Arc<AtomicI64> {
         self.graph_generations
-            .lock()
-            .unwrap()
+            .lock_ok()
             .entry(id)
             .or_insert_with(|| {
                 Arc::new(AtomicI64::new(
@@ -777,8 +788,7 @@ impl VaultEngine {
 
     pub(crate) fn write_lock(&self, root: &str) -> VaultWriteLock {
         self.writes
-            .lock()
-            .unwrap()
+            .lock_ok()
             .entry(root.to_string())
             .or_default()
             .clone()
@@ -798,7 +808,7 @@ impl VaultEngine {
 
     fn kick_scan_inner(self: &Arc<Self>, id: i64, rerun_if_active: bool) {
         {
-            let mut pending = self.pending_scans.lock().unwrap();
+            let mut pending = self.pending_scans.lock_ok();
             if let Some(rerun) = pending.get_mut(&id) {
                 if rerun_if_active {
                     *rerun = true;
@@ -812,7 +822,7 @@ impl VaultEngine {
             loop {
                 let _ = eng.scan(id).await;
                 let rerun = {
-                    let mut pending = eng.pending_scans.lock().unwrap();
+                    let mut pending = eng.pending_scans.lock_ok();
                     if pending.get(&id) == Some(&true) {
                         pending.insert(id, false);
                         true
@@ -868,7 +878,7 @@ impl VaultEngine {
         }
         let root = PathBuf::from(&v.root_path);
         if !root.is_dir() {
-            self.quiet_scans.lock().unwrap().remove(&id);
+            self.quiet_scans.lock_ok().remove(&id);
             self.store
                 .set_scan_state(
                     id,
@@ -884,7 +894,7 @@ impl VaultEngine {
         // A quiet vault (row already `idle`) skips the `scanning` write, and
         // its `idle` + `last_scan_at` write too unless the scan changed the
         // index — freshness rescans are mostly no-ops.
-        let quiet = self.quiet_scans.lock().unwrap().contains(&id);
+        let quiet = self.quiet_scans.lock_ok().contains(&id);
         if !quiet {
             self.store.set_scan_state(id, "scanning", false).await?;
         }
@@ -896,12 +906,12 @@ impl VaultEngine {
                 if !quiet || changed {
                     self.store.set_scan_state(id, "idle", true).await?;
                 }
-                self.quiet_scans.lock().unwrap().insert(id);
+                self.quiet_scans.lock_ok().insert(id);
                 self.last_scan_cell(id)
                     .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
             }
             Err(e) => {
-                self.quiet_scans.lock().unwrap().remove(&id);
+                self.quiet_scans.lock_ok().remove(&id);
                 let _ = self
                     .store
                     .set_scan_state(id, &format!("error: {e}"), false)
@@ -936,10 +946,10 @@ impl VaultEngine {
             .map_err(|e| Error::Internal(format!("walk join: {e}")))?
             .map_err(|e| Error::Internal(format!("walk: {e}")))?;
         #[cfg(test)]
-        let walk = self.scan_override.lock().unwrap().take().unwrap_or(walk);
+        let walk = self.scan_override.lock_ok().take().unwrap_or(walk);
         #[cfg(test)]
         {
-            let pause = self.scan_pause.lock().unwrap().take();
+            let pause = self.scan_pause.lock_ok().take();
             if let Some((started, resume)) = pause {
                 let _ = started.send(());
                 let _ = resume.await;
@@ -1060,8 +1070,7 @@ impl VaultEngine {
             }
             let added_files: Vec<String> = state
                 .cache
-                .read()
-                .unwrap()
+                .read_ok()
                 .as_ref()
                 .map(|cache| {
                     verified
@@ -1084,7 +1093,7 @@ impl VaultEngine {
             #[cfg(test)]
             Self::pause_publication(&state).await;
             {
-                let mut cached = state.cache.write().unwrap();
+                let mut cached = state.cache.write_ok();
                 if let Some(cache) = cached.as_mut() {
                     for (rel, ..) in verified {
                         cache.upsert(crate::index::IndexRecord::file(rel));
@@ -1141,7 +1150,7 @@ impl VaultEngine {
                 self.store.remove_files_batch(id, &files).await?;
                 #[cfg(test)]
                 Self::pause_publication(&state).await;
-                if let Some(cache) = state.cache.write().unwrap().as_mut() {
+                if let Some(cache) = state.cache.write_ok().as_mut() {
                     for rel in notes.iter().chain(files.iter()) {
                         cache.remove(rel);
                     }
@@ -1165,9 +1174,9 @@ impl VaultEngine {
             ));
         }
         let directories: HashSet<_> = walk.directories.into_iter().collect();
-        let mut indexed_dirs = state.disk_dirs.lock().unwrap();
+        let mut indexed_dirs = state.disk_dirs.lock_ok();
         if *indexed_dirs != directories {
-            *state.disk_dir_children.lock().unwrap() = rebuild_disk_dir_children(&directories);
+            *state.disk_dir_children.lock_ok() = rebuild_disk_dir_children(&directories);
             *indexed_dirs = directories;
             self.generation(id).fetch_add(1, Ordering::Relaxed);
         }
@@ -1192,13 +1201,11 @@ impl VaultEngine {
         let lock = self.scan_lock(id);
         let _guard = lock.lock().await;
         #[cfg(test)]
-        if self.scan_override.lock().unwrap().is_some() || self.scan_pause.lock().unwrap().is_some()
-        {
+        if self.scan_override.lock_ok().is_some() || self.scan_pause.lock_ok().is_some() {
             return Ok(false);
         }
         let state = self.index_state(id);
-        if state.cache.read().unwrap().is_none() || !state.disk_dirs_scanned.load(Ordering::Acquire)
-        {
+        if state.cache.read_ok().is_none() || !state.disk_dirs_scanned.load(Ordering::Acquire) {
             return Ok(false);
         }
         self.fts_ready().await;
@@ -1289,8 +1296,7 @@ impl VaultEngine {
                 if !verified.is_empty() {
                     let added_files: Vec<String> = state
                         .cache
-                        .read()
-                        .unwrap()
+                        .read_ok()
                         .as_ref()
                         .map(|cache| {
                             verified
@@ -1311,7 +1317,7 @@ impl VaultEngine {
                     };
                     self.store.upsert_files_batch(id, &verified).await?;
                     {
-                        let mut cached = state.cache.write().unwrap();
+                        let mut cached = state.cache.write_ok();
                         if let Some(cache) = cached.as_mut() {
                             for (rel, ..) in verified {
                                 cache.upsert(crate::index::IndexRecord::file(rel));
@@ -1358,7 +1364,7 @@ impl VaultEngine {
                     };
                     self.store.remove_notes_batch(id, &notes).await?;
                     self.store.remove_files_batch(id, &files).await?;
-                    if let Some(cache) = state.cache.write().unwrap().as_mut() {
+                    if let Some(cache) = state.cache.write_ok().as_mut() {
                         for rel in notes.iter().chain(files.iter()) {
                             cache.remove(rel);
                         }
@@ -1401,14 +1407,13 @@ impl VaultEngine {
         );
         let cached = self
             .status_counts
-            .lock()
-            .unwrap()
+            .lock_ok()
             .get(&id)
             .filter(|(k, _)| *k == key)
             .map(|(_, c)| *c);
         let (mut status, counts) = self.store.status_with_metadata(v, cached).await?;
         if cached.is_none() {
-            self.status_counts.lock().unwrap().insert(id, (key, counts));
+            self.status_counts.lock_ok().insert(id, (key, counts));
         }
         status.generation = Some(key.0.to_string());
         status.graph_generation = Some(key.1.to_string());
@@ -1746,7 +1751,7 @@ impl VaultEngine {
                     {
                         // Taken out first: no lock is held while the hook runs.
                         let hook = {
-                            let mut hooks = SAVE_RACE_HOOKS.lock().unwrap();
+                            let mut hooks = SAVE_RACE_HOOKS.lock_ok();
                             let at = hooks.iter().position(|(n, _)| n == name);
                             at.map(|i| hooks.remove(i).1)
                         };
@@ -1820,8 +1825,7 @@ impl VaultEngine {
         state.ensure(&self.store, id).await?;
         let mut entries = state
             .cache
-            .read()
-            .unwrap()
+            .read_ok()
             .as_ref()
             .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?
             .dir_unsorted(&rel);
@@ -1833,8 +1837,7 @@ impl VaultEngine {
             if self.stale_after(id).is_some() && state.disk_dirs_scanned.load(Ordering::Acquire) {
                 state
                     .disk_dir_children
-                    .lock()
-                    .unwrap()
+                    .lock_ok()
                     .get(&rel)
                     .cloned()
                     .unwrap_or_default()
@@ -1863,7 +1866,7 @@ impl VaultEngine {
                 reserved: false,
             });
         }
-        entries.sort_by_key(|e| (e.kind != "dir", !e.reserved, e.name.to_lowercase()));
+        entries.sort_by_cached_key(|e| (e.kind != "dir", !e.reserved, e.name.to_lowercase()));
         Ok(DirListing { path: rel, entries })
     }
 
@@ -1892,7 +1895,7 @@ impl VaultEngine {
         let state = self.index_state(id);
         state.ensure(&self.store, id).await?;
         {
-            let cache = state.cache.read().unwrap();
+            let cache = state.cache.read_ok();
             let index = cache
                 .as_ref()
                 .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
@@ -1956,7 +1959,7 @@ impl VaultEngine {
             .bytes(rel.clone(), content.as_bytes(), 0)
             .await?;
         let _publication = state.publication.lock().await;
-        if state.cache.read().unwrap().is_none() {
+        if state.cache.read_ok().is_none() {
             return Err(Error::Conflict(
                 "Vault index is refreshing; retry save".into(),
             ));
@@ -2050,8 +2053,7 @@ impl VaultEngine {
         let _publication = state.publication.lock().await;
         let added = !state
             .cache
-            .read()
-            .unwrap()
+            .read_ok()
             .as_ref()
             .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?
             .records
@@ -2108,8 +2110,7 @@ impl VaultEngine {
             .await?;
         state
             .cache
-            .write()
-            .unwrap()
+            .write_ok()
             .as_mut()
             .expect("publication owns cache")
             .upsert(crate::index::IndexRecord::file(rel.clone()));
@@ -2184,7 +2185,7 @@ impl VaultEngine {
         Self::end_autosaves(&v.root_path, &rel);
         let is_dir = entry.kind == "dir";
         let (removed_notes, removed_files) = {
-            let guard = state.cache.read().unwrap();
+            let guard = state.cache.read_ok();
             let mut notes = Vec::new();
             let mut files = Vec::new();
             if let Some(cache) = guard.as_ref() {
@@ -2220,18 +2221,18 @@ impl VaultEngine {
             if !removed_files.is_empty() {
                 self.store.remove_files_batch(id, &removed_files).await?;
             }
-            if let Some(cache) = state.cache.write().unwrap().as_mut() {
+            if let Some(cache) = state.cache.write_ok().as_mut() {
                 for p in removed_notes.iter().chain(removed_files.iter()) {
                     cache.remove(p);
                 }
             }
             if is_dir && state.disk_dirs_scanned.load(Ordering::Acquire) {
                 let prefix = format!("{rel}/");
-                let mut dirs = state.disk_dirs.lock().unwrap();
+                let mut dirs = state.disk_dirs.lock_ok();
                 let before = dirs.len();
                 dirs.retain(|d| d != &rel && !d.starts_with(&prefix));
                 if dirs.len() != before {
-                    *state.disk_dir_children.lock().unwrap() = rebuild_disk_dir_children(&dirs);
+                    *state.disk_dir_children.lock_ok() = rebuild_disk_dir_children(&dirs);
                 }
             }
             if !removed_notes.is_empty() || !removed_files.is_empty() {
@@ -2360,7 +2361,7 @@ impl VaultEngine {
         // index would keep the old path while the disk has the new one).
         // Moved-path map (old rel → new rel) and pre-move resolver from warm index.
         let (moved, ix_before) = {
-            let guard = state.cache.read().unwrap();
+            let guard = state.cache.read_ok();
             let ix = guard
                 .as_ref()
                 .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
@@ -2451,7 +2452,7 @@ impl VaultEngine {
         Self::end_autosaves(&root, &to_rel);
         #[cfg(test)]
         {
-            let pause = self.rename_pause.lock().unwrap().take();
+            let pause = self.rename_pause.lock_ok().take();
             if let Some((moved, resume)) = pause {
                 let _ = moved.send(());
                 let _ = resume.await;
@@ -2508,7 +2509,7 @@ impl VaultEngine {
         ix_after: &ResolveIndex,
     ) -> Result<i64> {
         #[cfg(test)]
-        if self.rename_fail.lock().unwrap().as_deref() == Some(src) {
+        if self.rename_fail.lock_ok().as_deref() == Some(src) {
             return Err(Error::Internal("injected rewrite failure".into()));
         }
         let src_now = src.to_string();
@@ -2741,7 +2742,7 @@ impl VaultEngine {
         // Acquire the index read lock ONLY long enough to grab/build the
         // generation-keyed Arc snapshot, then score off-lock on a blocking worker.
         let cands = {
-            let cached = state.cache.read().unwrap();
+            let cached = state.cache.read_ok();
             let ix = cached
                 .as_ref()
                 .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
@@ -2803,7 +2804,7 @@ impl VaultEngine {
         let mut misses: Vec<(usize, String, String)> = Vec::new();
         {
             let now = std::time::Instant::now();
-            let mut cache = self.backlink_ctx.lock().unwrap();
+            let mut cache = self.backlink_ctx.lock_ok();
             for (idx, (src, _, _, hash)) in rows.iter().enumerate() {
                 let key = (id, src.clone(), rel.clone());
                 if let Some((_, c, touched)) = cache
@@ -2846,7 +2847,7 @@ impl VaultEngine {
             .await
             .map_err(|e| Error::Internal(format!("backlink context join: {e}")))?;
             let now = std::time::Instant::now();
-            let mut cache = self.backlink_ctx.lock().unwrap();
+            let mut cache = self.backlink_ctx.lock_ok();
             if cache.len() + computed.len() >= 20_000 {
                 let mut oldest: Vec<_> = cache
                     .iter()
@@ -3014,8 +3015,7 @@ impl VaultEngine {
         let key = format!("{o:?}");
         let lookup = |gen: i64| -> Option<CachedGraph> {
             self.graph_cache
-                .lock()
-                .unwrap()
+                .lock_ok()
                 .get(&id)
                 .filter(|(g, _)| *g == gen)
                 .and_then(|(_, entries)| entries.iter().find(|(k, _)| *k == key))
@@ -3048,7 +3048,7 @@ impl VaultEngine {
         // Built against `gen`: if the shape moved meanwhile, a later request
         // sees a newer generation and rebuilds — never a stale hit.
         if est_bytes <= GRAPH_CACHE_MAX_BYTES_PER_VAULT {
-            let mut cache = self.graph_cache.lock().unwrap();
+            let mut cache = self.graph_cache.lock_ok();
             let entry = cache.entry(id).or_insert_with(|| (gen, Vec::new()));
             if entry.0 != gen {
                 *entry = (gen, Vec::new());
@@ -3082,7 +3082,7 @@ impl VaultEngine {
         let mut missing = Vec::new();
         {
             let state = self.index_state(id);
-            let guard = state.cache.read().unwrap();
+            let guard = state.cache.read_ok();
             if let Some(ix) = guard.as_ref() {
                 for p in paths {
                     if meta.contains_key(p) {
@@ -3459,7 +3459,7 @@ impl VaultEngine {
         }
         let cached_notes = {
             let state = self.index_state(id);
-            let guard = state.cache.read().unwrap();
+            let guard = state.cache.read_ok();
             guard.as_ref().map(|ix| {
                 ix.records
                     .values()
@@ -3699,9 +3699,17 @@ pub(crate) fn fts_expr(text: &str) -> String {
                 }
                 phrase.push(c);
             }
-            let cleaned: String = phrase.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !cleaned.is_empty() {
-                out.push(format!("\"{cleaned}\""));
+            let mut quoted = String::with_capacity(phrase.len() + 2);
+            quoted.push('"');
+            for (i, word) in phrase.split_whitespace().enumerate() {
+                if i > 0 {
+                    quoted.push(' ');
+                }
+                quoted.push_str(word);
+            }
+            if quoted.len() > 1 {
+                quoted.push('"');
+                out.push(quoted);
             }
         } else {
             let mut term = String::new();
@@ -4412,5 +4420,21 @@ mod graph_json_tests {
         // Next read transparently re-hydrates from SQLite.
         state.ensure(&engine.store, id).await.unwrap();
         assert!(state.cache.read().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn engine_recovers_after_poisoned_registry_locks() {
+        let engine = Arc::new(VaultEngine::new(otto_state::db::test_pool().await));
+        let poison = engine.clone();
+        let _ = std::thread::spawn(move || {
+            let _a = poison.indexes.lock().unwrap();
+            let _b = poison.last_scan.lock().unwrap();
+            let _c = poison.graph_cache.lock().unwrap();
+            let _d = poison.status_counts.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        let _state = engine.index_state(42);
+        assert_eq!(engine.sweep_idle_with_ttl(std::time::Duration::ZERO), 0);
     }
 }

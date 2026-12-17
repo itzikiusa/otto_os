@@ -132,17 +132,27 @@ export function stripIdeContextBlocks(text: string): string {
   return text.replace(/<ide_context\b[^>]*>[\s\S]*?<\/ide_context>[ \t]*\r?\n?/gi, '').replace(IDE_PROPOSAL_INSTRUCTION, '').replace(/^echo:[ \t]+(?=```)/i, 'echo:\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+const CONTEXT_ATTR_RE = /\b([a-z_]+)="([^"]*)"/gi;
+function parseContextAttrs(attrs: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  CONTEXT_ATTR_RE.lastIndex = 0;
+  for (let m = CONTEXT_ATTR_RE.exec(attrs); m !== null; m = CONTEXT_ATTR_RE.exec(attrs)) {
+    const key = m[1].toLowerCase();
+    if (!(key in map)) map[key] = unescapeHtml(m[2]);
+  }
+  return map;
+}
+
 export function parseIdeContextChipsFromPrompt(text: string): ParsedPromptContextSummary[] {
   const out: ParsedPromptContextSummary[] = [];
   if (!text) return out;
   for (const block of text.matchAll(/<ide_context\b[^>]*>([\s\S]*?)<\/ide_context>/gi)) {
     for (const tag of block[1].matchAll(/<context\b([^>]*)>/gi)) {
-      const attrs = tag[1];
-      const read = (n: string): string | undefined => { const m = new RegExp(`\\b${n}="([^"]*)"`, 'i').exec(attrs); return m ? unescapeHtml(m[1]) : undefined; };
-      const label = read('label') ?? '';
+      const a = parseContextAttrs(tag[1]);
+      const label = a.label ?? '';
       if (!label) continue;
-      const sLine = Number(read('start_line') ?? ''), eLine = Number(read('end_line') ?? '');
-      out.push({ kind: (read('kind') ?? 'file') as IdeContextKind, label, path: read('path'), startLine: Number.isFinite(sLine) && sLine > 0 ? sLine : undefined, endLine: Number.isFinite(eLine) && eLine > 0 ? eLine : undefined, language: read('language') });
+      const sLine = Number(a.start_line ?? ''), eLine = Number(a.end_line ?? '');
+      out.push({ kind: (a.kind ?? 'file') as IdeContextKind, label, path: a.path, startLine: Number.isFinite(sLine) && sLine > 0 ? sLine : undefined, endLine: Number.isFinite(eLine) && eLine > 0 ? eLine : undefined, language: a.language });
     }
   }
   return out;
@@ -159,18 +169,14 @@ export function extractIdeContextChipsFromPrompt(text: string): {
   let idx = 0;
   for (const block of text.matchAll(/<ide_context\b[^>]*>([\s\S]*?)<\/ide_context>/gi)) {
     for (const tag of block[1].matchAll(/<context\b([^>]*)>\r?\n?([\s\S]*?)\r?\n?<\/context>/gi)) {
-      const attrs = tag[1];
+      const a = parseContextAttrs(tag[1]);
       const body = unescapeHtml(tag[2] ?? '');
-      const read = (n: string): string | undefined => {
-        const m = new RegExp(`\\b${n}="([^"]*)"`, 'i').exec(attrs);
-        return m ? unescapeHtml(m[1]) : undefined;
-      };
-      const label = read('label') ?? '';
+      const label = a.label ?? '';
       if (!label) continue;
-      const sLine = Number(read('start_line') ?? '');
-      const eLine = Number(read('end_line') ?? '');
-      const kind = (read('kind') ?? 'file') as IdeContextKind;
-      const path = read('path');
+      const sLine = Number(a.start_line ?? '');
+      const eLine = Number(a.end_line ?? '');
+      const kind = (a.kind ?? 'file') as IdeContextKind;
+      const path = a.path;
       const startLine = Number.isFinite(sLine) && sLine > 0 ? sLine : undefined;
       const endLine = Number.isFinite(eLine) && eLine > 0 ? eLine : undefined;
       chips.push({
@@ -181,7 +187,7 @@ export function extractIdeContextChipsFromPrompt(text: string): {
         path,
         startLine,
         endLine,
-        language: read('language'),
+        language: a.language,
         snippet: body,
       });
     }

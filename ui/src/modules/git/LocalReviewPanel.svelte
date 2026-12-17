@@ -41,20 +41,18 @@
   let refsLoading = $state(true);
   let selectedBase = $state('');
   let review: Review | null = $state(null);
-  let history: Review[] = $state([]);
+  let history: Review[] = $state.raw([]);
   let reviewLoading = $state(true);
   let starting = $state(false);
   let cancelling = $state(false);
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let alive = true;
   let disposed = false;
-  let refsGen = 0;
-  let reviewGen = 0;
+  let refsGen = 0, reviewGen = 0, pinnedGen = 0;
   onDestroy(() => {
     disposed = true;
     alive = false;
-    refsGen++;
-    reviewGen++;
+    refsGen++; reviewGen++; pinnedGen++;
     if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
     if (pinnedTimer !== null) { clearTimeout(pinnedTimer); pinnedTimer = null; }
   });
@@ -81,27 +79,27 @@
   function clearPinnedTimer(): void { if (pinnedTimer !== null) { clearTimeout(pinnedTimer); pinnedTimer = null; } }
   $effect(() => {
     const id = focusId;
-    pinned = null;
-    pinnedError = null;
+    pinned = null; pinnedError = null; pinnedGen++;
     clearPinnedTimer();
     if (id) void loadPinned(id);
-    return () => clearPinnedTimer();
+    return () => { pinnedGen++; clearPinnedTimer(); };
   });
 
   async function loadPinned(id: string, silent = false): Promise<void> {
+    const gen = ++pinnedGen;
     clearPinnedTimer();
     if (!silent) pinnedLoading = true;
     try {
       const r = await api.get<Review>(`/reviews/${encodeURIComponent(id)}`);
-      if (focusId !== id || disposed) return;
+      if (gen !== pinnedGen || focusId !== id || disposed) return;
       pinned = r;
       if (r.status === 'running') {
-        pinnedTimer = setTimeout(() => { if (!disposed && focusId === id) void loadPinned(id, true); }, appLive.connected() ? 10_000 : 2500);
+        pinnedTimer = setTimeout(() => { if (!disposed && gen === pinnedGen && focusId === id) void loadPinned(id, true); }, appLive.connected() ? 10_000 : 2500);
       }
     } catch (e) {
-      if (focusId === id && !disposed && !silent) pinnedError = e instanceof ApiError && e.status === 404 ? 'This review no longer exists.' : loadErrorText(e);
+      if (gen === pinnedGen && focusId === id && !disposed && !silent) pinnedError = e instanceof ApiError && e.status === 404 ? 'This review no longer exists.' : loadErrorText(e);
     } finally {
-      if (focusId === id && !disposed && !silent) pinnedLoading = false;
+      if (gen === pinnedGen && focusId === id && !disposed && !silent) pinnedLoading = false;
     }
   }
 
@@ -124,7 +122,7 @@
     void loadRefs(rid);
     void loadExisting(rid);
     repoCfg = null;
-    void api.get<RepoReviewConfigResp>(`/repos/${rid}/review-config`).then((r) => { if (alive && !disposed && rid === repoId) repoCfg = r; }).catch(() => {});
+    void api.get<RepoReviewConfigResp>(`/repos/${encodeURIComponent(rid)}/review-config`).then((r) => { if (alive && !disposed && rid === repoId) repoCfg = r; }).catch(() => {});
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       alive = false;
@@ -189,7 +187,7 @@
     reviewLoading = true;
     historyError = null;
     try {
-      const runs = await api.get<Review[]>(`/repos/${rid}/local-reviews`);
+      const runs = await api.get<Review[]>(`/repos/${encodeURIComponent(rid)}/local-reviews`);
       if (disposed || !alive || gen !== reviewGen || rid !== repoId) return;
       history = runs;
       // Clean slate by default: a finished run (done/error) is kept in history
@@ -269,7 +267,7 @@
       return;
     }
     try {
-      const r = await api.get<Review>(`/repos/${rid}/local-review`);
+      const r = await api.get<Review>(`/repos/${encodeURIComponent(rid)}/local-review`);
       if (stale()) return;
       review = r;
       if (history.length > 0) {
@@ -304,7 +302,7 @@
     budgetWarned = false;
     checked = {};
     try {
-      const newRun = await api.post<Review>(`/repos/${rid}/local-review`, { base: selectedBase });
+      const newRun = await api.post<Review>(`/repos/${encodeURIComponent(rid)}/local-review`, { base: selectedBase });
       if (disposed || !alive || gen !== reviewGen || rid !== repoId) return;
       // Prepend new run; keep existing runs as history
       review = newRun;
@@ -325,7 +323,7 @@
     if (pollTimer !== null) clearTimeout(pollTimer);
     cancelling = true;
     try {
-      const updated = await api.post<Review>(`/reviews/${review.id}/cancel`, {});
+      const updated = await api.post<Review>(`/reviews/${encodeURIComponent(review.id)}/cancel`, {});
       if (disposed || !alive || rid !== repoId) return;
       reviewGen++;
       review = updated;
@@ -400,7 +398,7 @@
       return;
     }
     try {
-      const session = await api.post<Session>(`/reviews/${review.id}/handoff`, {
+      const session = await api.post<Session>(`/reviews/${encodeURIComponent(review.id)}/handoff`, {
         provider,
         comment_ids: checkedIds,
       });

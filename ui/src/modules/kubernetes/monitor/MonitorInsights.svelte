@@ -28,9 +28,9 @@
   import { K8S_WATCHDOG_MARK } from '../../personal-agents/templates';
   import { verdictOf } from './monitor-util';
 
-  let agent = $state<PersonalAgent | null>(null);
-  let runs = $state<PersonalAgentRun[]>([]);
-  let selected = $state<PersonalAgentRun | null>(null);
+  let agent = $state.raw<PersonalAgent | null>(null);
+  let runs = $state.raw<PersonalAgentRun[]>([]);
+  let selected = $state.raw<PersonalAgentRun | null>(null);
   /** Phone: the runs are the page until one is opened. */
   let phoneOpen = $state(false);
   let report = $state('');
@@ -120,7 +120,11 @@
       await personalAgentsApi.run(agent.id);
       if (version !== loadVersion) return;
       toasts.success('Watchdog started', 'The report appears here when the run finishes.');
-      refreshTimer = setTimeout(() => void load(), 4000);
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        void load();
+      }, 4000);
     } catch (e) {
       if (version === loadVersion) toastError('Couldn’t run the insights', e);
     } finally {

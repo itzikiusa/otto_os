@@ -66,18 +66,18 @@ export class OptionCache<T> {
 const DB_QUERY_KINDS = new Set(['mysql', 'postgres', 'redis', 'mongodb', 'clickhouse']);
 
 export class InspectorOptions {
-  readonly repos = new OptionCache<Repo>((wsId) => api.get<Repo[]>(`/workspaces/${wsId}/repos`));
+  readonly repos = new OptionCache<Repo>((wsId) => api.get<Repo[]>(`/workspaces/${encodeURIComponent(wsId)}/repos`));
   readonly dbConnections = new OptionCache<Connection>((wsId) =>
-    api.get<Connection[]>(`/workspaces/${wsId}/connections`).then((all) => all.filter((c) => DB_QUERY_KINDS.has(c.kind))),
+    api.get<Connection[]>(`/workspaces/${encodeURIComponent(wsId)}/connections`).then((all) => all.filter((c) => DB_QUERY_KINDS.has(c.kind))),
   );
   readonly brokerClusters = new OptionCache<BrokerCluster>((wsId) =>
-    api.get<BrokerCluster[]>(`/workspaces/${wsId}/brokers/clusters`),
+    api.get<BrokerCluster[]>(`/workspaces/${encodeURIComponent(wsId)}/brokers/clusters`),
   );
   readonly brokerTopics = new OptionCache<TopicSummary>((cid) =>
     api.get<TopicSummary[]>(`/brokers/clusters/${encodeURIComponent(cid)}/topics`),
   );
   readonly stories = new OptionCache<ProductStory>((wsId) =>
-    api.get<ProductStory[]>(`/workspaces/${wsId}/product/stories`),
+    api.get<ProductStory[]>(`/workspaces/${encodeURIComponent(wsId)}/product/stories`),
   );
   /** Issue accounts are per user, not per workspace: one key. */
   readonly accounts = new OptionCache<IssueAccount>(() => listIssueAccounts());

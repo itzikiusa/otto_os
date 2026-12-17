@@ -246,6 +246,19 @@ fn the_bom_and_crlf_go_and_any_chunking_gives_the_same_lines() {
     }
 }
 
+#[test]
+fn short_leading_line_does_not_leave_bom_strip_armed_for_later_lines() {
+    let (mut buf, mut first, mut out) = (Vec::new(), true, Vec::new());
+    // First chunk is a 1-byte blank line; second chunk begins with a literal BOM
+    // on line 2, which must be preserved verbatim (only byte 0 of the stream is a BOM).
+    buf.extend_from_slice(b"\n");
+    take_lines(&mut buf, &mut first, |l, _| out.push(l.to_vec()));
+    assert!(!first, "first must clear once non-BOM bytes are seen");
+    buf.extend_from_slice(b"\xEF\xBB\xBFsecond\n");
+    take_lines(&mut buf, &mut first, |l, _| out.push(l.to_vec()));
+    assert_eq!(out, vec![b"".to_vec(), b"\xEF\xBB\xBFsecond".to_vec()]);
+}
+
 /// xorshift: deterministic random logs without a new crate.
 struct Rng(u64);
 impl Rng {

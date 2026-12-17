@@ -5,11 +5,11 @@ impl Room {
     pub fn presentation_action(&mut self, actor: &str, action: RoomAction) -> Result<()> {
         match action {
             RoomAction::RequestPresent => {
-                self.members
+                let member = self
+                    .members
                     .get_mut(actor)
-                    .unwrap()
-                    .view
-                    .presenter_requested = true
+                    .ok_or_else(|| forbidden("Join the room first"))?;
+                member.view.presenter_requested = true;
             }
             RoomAction::GrantPresent { member_id, allowed } => {
                 self.host(actor)?;
@@ -137,9 +137,10 @@ impl Room {
                 // Host stop revokes presenting permission, so a non-compliant
                 // publisher cannot immediately start another source.
                 if actor == self.host && owner != actor {
-                    let m = self.members.get_mut(&owner).unwrap();
-                    m.view.presenter_allowed = false;
-                    m.present_until = None;
+                    if let Some(m) = self.members.get_mut(&owner) {
+                        m.view.presenter_allowed = false;
+                        m.present_until = None;
+                    }
                 }
             }
             RoomAction::Subscribe {

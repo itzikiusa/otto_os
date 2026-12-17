@@ -24,8 +24,10 @@ export function parseIdentity(text: string): { user_name: string; user_email: st
 
 /** Ask who commits in this repository and save it there; null when dismissed. */
 export async function askIdentity(repoId: string, cfg?: CommitConfig | null): Promise<CommitConfig | null> {
-  const { confirmer } = await import('./confirm.svelte');
-  const { api } = await import('./api/client');
+  const [{ confirmer }, { api }] = await Promise.all([
+    import('./confirm.svelte'),
+    import('./api/client'),
+  ]);
   const now = cfg?.user_email ? `${cfg.user_name ?? ''} <${cfg.user_email}>` : '';
   const text = await confirmer.promptText('Commits in this repository are recorded with this name and email.', {
     title: 'Commit identity', placeholder: 'Ada Lovelace <ada@example.com>', initial: now, confirmLabel: 'Save',

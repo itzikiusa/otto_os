@@ -83,9 +83,11 @@ impl ScriptSecrets {
         let sent = serde_json::to_string(&json!([after.url, after.headers, after.body]))
             .unwrap_or_default();
         for key in self.values.keys() {
+            if !names_key(code, key) {
+                continue;
+            }
             let placeholder = Self::placeholder(key);
-            if !names_key(code, key)
-                || sent.contains(&placeholder)
+            if sent.contains(&placeholder)
                 || out
                     .vars
                     .iter()
@@ -103,7 +105,46 @@ impl ScriptSecrets {
 
 /// Whether `code` names `key` as a string literal (`'KEY'`, `"KEY"`, `` `KEY` ``).
 fn names_key(code: &str, key: &str) -> bool {
-    ['\'', '"', '`']
-        .iter()
-        .any(|quote| code.contains(&format!("{quote}{key}{quote}")))
+    let cb = code.as_bytes();
+    let kb = key.as_bytes();
+    if cb.len() < kb.len() + 2 {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = code[offset..].find(key) {
+        let pos = offset + rel;
+        let end = pos + kb.len();
+        if pos > 0 && end < cb.len() {
+            let q = cb[pos - 1];
+            if matches!(q, b'\'' | b'"' | b'`') && cb[end] == q {
+                return true;
+            }
+        }
+        // Advance past this match start on a valid UTF-8 boundary.
+        let step = code[pos..].chars().next().map_or(1, char::len_utf8);
+        offset = pos + step;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perf_guard_names_key_zero_alloc_exact_quote_parity() {
+        let code = r#"const a = pm.environment.get("API_KEY"); const b = pm.variables.get('TOKEN_2'); const c = `SECRET_3`;"#;
+        assert!(names_key(code, "API_KEY"));
+        assert!(names_key(code, "TOKEN_2"));
+        assert!(names_key(code, "SECRET_3"));
+        assert!(!names_key(code, "API_KE"));
+        assert!(!names_key(code, "MISSING"));
+        // Mismatched quotes must not match.
+        assert!(!names_key("const x = \"MIXED';", "MIXED"));
+        // Earlier unquoted occurrence must not prevent finding a later quoted occurrence.
+        assert!(names_key(
+            "const TOKEN = pm.environment.get('TOKEN');",
+            "TOKEN"
+        ));
+    }
 }

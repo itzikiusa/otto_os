@@ -27,8 +27,8 @@ import type {
   VaultRevisionDetail,
 } from './types';
 
-const base = (ws: string) => `/workspaces/${ws}/vault/vaults`;
 const enc = encodeURIComponent;
+const base = (ws: string) => `/workspaces/${enc(ws)}/vault/vaults`;
 
 export function listVaults(ws: string) {
   return api.get<Vault[]>(base(ws));

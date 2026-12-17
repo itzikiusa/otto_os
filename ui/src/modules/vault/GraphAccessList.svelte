@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { VAULT_INT_FMT } from './graphTruncation';
   // Accessible node list for Vault GraphView: keyboard and screen-reader users
   // can browse nodes, open a note, focus its neighborhood, or copy its wikilink.
   import Icon from '../../lib/components/Icon.svelte';
@@ -59,7 +60,7 @@
       onclick={() => (expanded = !expanded)}
     >
       <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} noflip />
-      <span>Nodes &amp; connections ({nodeCount.toLocaleString()})</span>
+      <span>Nodes &amp; connections ({VAULT_INT_FMT.format(nodeCount)})</span>
     </button>
     {#if expanded}
       <ul class="gal-list" aria-label="Graph nodes">
@@ -105,7 +106,7 @@
       </ul>
       {#if rows.total > rows.items.length}
         <button type="button" class="gal-more" onclick={() => (limit += 50)}>
-          Show more ({(rows.total - rows.items.length).toLocaleString()} more)
+          Show more ({VAULT_INT_FMT.format(rows.total - rows.items.length)} more)
         </button>
       {/if}
     {/if}

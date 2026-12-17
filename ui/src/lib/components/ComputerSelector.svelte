@@ -49,7 +49,10 @@
         seen.add(key);
       }
       for (const target of saved) {
-        const host = target.name === target.origin ? undefined : new URL(target.origin).host;
+        let host: string | undefined;
+        if (target.name !== target.origin) {
+          try { host = new URL(target.origin).host; } catch { host = target.origin; }
+        }
         const qualify = host && repeated.has(target.name.toLowerCase());
         items.push({
           label: qualify ? `${target.name} · ${host}` : target.name, hint: qualify ? undefined : host,

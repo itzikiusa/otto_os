@@ -78,7 +78,7 @@
   const LOCAL_ID = 'local-blender';
   const canAdmin = $derived(auth.can('design', 'admin'));
 
-  let providers = $state<Media3dProvider[]>([]);
+  let providers = $state.raw<Media3dProvider[]>([]);
   let presets = $state<GameAssetPreset[]>([]);
   let loadingProviders = $state(true);
   let loadingPresets = $state(true);

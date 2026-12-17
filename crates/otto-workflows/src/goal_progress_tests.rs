@@ -773,3 +773,12 @@ fn bug4_twelve_failed_deliverables_with_long_provider_errors_stay_under_telegram
         "link must be preserved even when deliverables overflow: {fin}"
     );
 }
+
+#[test]
+fn format_num_does_not_saturate_large_integral_values() {
+    assert_eq!(format_num(72.0), "72");
+    assert_eq!(format_num(9.5), "9.5");
+    assert_eq!(format_num(1e20), "100000000000000000000");
+    assert_eq!(format_num(-1e20), "-100000000000000000000");
+    assert_ne!(format_num(1e30), i64::MAX.to_string());
+}

@@ -14,7 +14,7 @@ export function patchWorkflow(id: string, body: UpdateWorkflowReq): Promise<Work
 /** In-flight workflow runs (pending|running) across a workspace, newest first.
  *  Backs the "Running" sidebar list. */
 export function listActiveWorkflowRuns(workspaceId: string): Promise<ActiveWorkflowRun[]> {
-  return api.get<ActiveWorkflowRun[]>(`/workspaces/${workspaceId}/workflow-runs/active`);
+  return api.get<ActiveWorkflowRun[]>(`/workspaces/${encodeURIComponent(workspaceId)}/workflow-runs/active`);
 }
 
 /** Re-enter a FINISHED run in place. Default: retry a single errored step.
@@ -27,7 +27,7 @@ export function retryRunNode(
   nodeId: string,
   includeDownstream = false,
 ): Promise<WorkflowRun> {
-  return api.post<WorkflowRun>(`/workflow-runs/${runId}/retry-node`, {
+  return api.post<WorkflowRun>(`/workflow-runs/${encodeURIComponent(runId)}/retry-node`, {
     node_id: nodeId,
     include_downstream: includeDownstream,
   });
@@ -45,7 +45,7 @@ export function listWorkflowVersions(id: string, options: {limit?: number; befor
 
 /** Restore a version's graph as a new version; returns the updated workflow. */
 export function restoreWorkflowVersion(id: string, v: number, note?: string): Promise<Workflow> {
-  return api.post<Workflow>(`/workflows/${id}/versions/${v}/restore`, note ? { note } : {});
+  return api.post<Workflow>(`/workflows/${encodeURIComponent(id)}/versions/${v}/restore`, note ? { note } : {});
 }
 
 

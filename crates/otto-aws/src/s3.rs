@@ -364,9 +364,9 @@ pub fn is_texty(content_type: Option<&str>, key: &str) -> bool {
         return true;
     }
     if ct.is_empty() || ct == "application/octet-stream" || ct == "binary/octet-stream" {
-        let ext = key.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        let ext = key.rsplit('.').next().unwrap_or("");
         // `.gz`-style suffixes are NOT text even if the stem is.
-        return TEXT_EXTS.contains(&ext.as_str());
+        return TEXT_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e));
     }
     false
 }
@@ -422,11 +422,11 @@ pub fn preview_kind(content_type: Option<&str>, key: &str) -> PreviewKind {
         return PreviewKind::Pdf;
     }
     if ct.is_empty() || ct == "application/octet-stream" || ct == "binary/octet-stream" {
-        let ext = key.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-        if IMAGE_EXTS.contains(&ext.as_str()) {
+        let ext = key.rsplit('.').next().unwrap_or("");
+        if IMAGE_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)) {
             return PreviewKind::Image;
         }
-        if ext == "pdf" {
+        if ext.eq_ignore_ascii_case("pdf") {
             return PreviewKind::Pdf;
         }
     }

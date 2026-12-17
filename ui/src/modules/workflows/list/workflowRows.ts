@@ -43,29 +43,62 @@ export function workflowRow(w: Summary, now: number) {
 }
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+const workflowHaystack = new WeakMap<Workflow, { nodesRef: unknown; name: string; desc: string; text: string }>();
+
+function haystackOf(w: Workflow): string {
+  const nodes = w.graph?.nodes;
+  const desc = w.description ?? '';
+  const hit = workflowHaystack.get(w);
+  if (hit && hit.nodesRef === nodes && hit.name === w.name && hit.desc === desc) return hit.text;
+  const parts: string[] = [w.name, desc];
+  if (nodes) for (let i = 0; i < nodes.length; i++) parts.push(nodes[i].name);
+  const text = parts.join(' ').toLowerCase();
+  workflowHaystack.set(w, { nodesRef: nodes, name: w.name, desc, text });
+  return text;
+}
+
 export function libraryRows(workflows: readonly Workflow[], query: string, filter: LibraryFilter, sort: LibrarySort): Workflow[] {
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const shown = workflows.filter(w => {
-    if (filter === 'active' && !active(w)) return false;
-    if (filter === 'needs' && inboxFold(stateOf(w) ?? 'unknown') !== 'needs') return false;
-    if (filter === 'failed' && stateOf(w) !== 'failed') return false;
-    if (filter === 'unused' && (w.last_run || active(w))) return false;
-    if (!terms.length) return true;
-    const text = [w.name, w.description, ...(w.graph?.nodes ?? []).map(n => n.name)].join(' ').toLowerCase();
-    return terms.every(t => text.includes(t));
-  });
+  const shown: { w: Workflow; r: number; ts: number }[] = [];
+  const byUpdated = sort === 'updated';
+  const needRank = sort === 'last-run';
+  const needTs = sort !== 'name';
+  for (let i = 0; i < workflows.length; i++) {
+    const w = workflows[i];
+    if (filter === 'active' && !active(w)) continue;
+    if (filter === 'needs' && inboxFold(stateOf(w) ?? 'unknown') !== 'needs') continue;
+    if (filter === 'failed' && stateOf(w) !== 'failed') continue;
+    if (filter === 'unused' && (w.last_run || active(w))) continue;
+    if (terms.length) {
+      const text = haystackOf(w);
+      let ok = true;
+      for (let j = 0; j < terms.length; j++) if (!text.includes(terms[j])) { ok = false; break; }
+      if (!ok) continue;
+    }
+    const rawStamp = byUpdated ? w.updated_at : w.last_run?.ended_at;
+    shown.push({
+      w,
+      r: needRank ? (active(w) ? 0 : w.last_run ? 1 : 2) : 0,
+      ts: needTs && rawStamp ? Date.parse(rawStamp) : 0,
+    });
+  }
   // Never rank a recently edited but never-run definition above actual runs.
-  const stamp = (w: Workflow) => sort === 'updated' ? w.updated_at : w.last_run?.ended_at;
-  const rank = (w: Workflow) => active(w) ? 0 : w.last_run ? 1 : 2;
-  return shown.sort((a, b) => {
-    if (sort === 'last-run' && rank(a) !== rank(b)) return rank(a) - rank(b);
-    const ta = stamp(a), tb = stamp(b);
-    if (sort !== 'name' && ta !== tb) return (tb ? Date.parse(tb) : 0) - (ta ? Date.parse(ta) : 0);
-    return collator.compare(a.name, b.name);
+  shown.sort((a, b) => {
+    if (needRank && a.r !== b.r) return a.r - b.r;
+    if (needTs && a.ts !== b.ts) return b.ts - a.ts;
+    return collator.compare(a.w.name, b.w.name);
   });
+  return shown.map((x) => x.w);
 }
 
 /** Goals fold apart from authored workflows while keeping the caller's order. */
 export function splitGoals<W extends Pick<Workflow, 'origin'>>(list: readonly W[]): { workflows: W[]; goals: W[] } {
-  return { workflows: list.filter((w) => w.origin !== 'goal'), goals: list.filter((w) => w.origin === 'goal') };
+  const workflows: W[] = [];
+  const goals: W[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const w = list[i];
+    if (w.origin === 'goal') goals.push(w);
+    else workflows.push(w);
+  }
+  return { workflows, goals };
 }

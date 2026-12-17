@@ -26,7 +26,7 @@
   let saving = $state(false);
   let error = $state('');
   let picker = $state<string | null>(null);
-  let vaults = $state<Vault[] | null>(null);
+  let vaults = $state.raw<Vault[] | null>(null);
   let vaultId = $state('');
   let generation = 0;
   const label = $derived(kind === 'memory' ? 'Memory' : 'Context');

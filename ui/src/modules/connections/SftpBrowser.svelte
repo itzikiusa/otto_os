@@ -352,7 +352,7 @@
     await uploadWithOverwrite(conn.id, localPath, remotePath, {
       signal: uploadAbort.signal,
       postTransfer: async (id, lp, rp) => {
-        const started = await api.post<SftpTransfer>(`/connections/${id}/sftp/transfers?overwrite=true`, {
+        const started = await api.post<SftpTransfer>(`/connections/${encodeURIComponent(id)}/sftp/transfers?overwrite=true`, {
           direction: 'upload', local_path: lp, remote_path: rp,
         });
         void sftp.loadTransfers(id);
@@ -436,7 +436,7 @@
       if (!ok || !writeReady()) return;
     }
     try {
-      await api.post(`/connections/${conn.id}/sftp/mkdir`, { path: targetPath });
+      await api.post(`/connections/${encodeURIComponent(conn.id)}/sftp/mkdir`, { path: targetPath });
       if (targetCurrent() && sftp.state(conn.id).cwd === frozenDir) await refreshDir();
     } catch (err) {
       toastError('Couldn’t create the item', err);

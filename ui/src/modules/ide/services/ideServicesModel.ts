@@ -50,18 +50,59 @@ export function serviceRows(
   groupOf: (cfg: IdeRunConfig) => string,
 ): ServiceRow[] {
   const ids = new Set(configs.map((c) => c.id));
+  // Pre-index runs & debug sessions in O(R + D) so mapping C configs is O(C + R + D) instead of O(C * (R + D)).
+  // Keep earliest running run + earliest overall run per key so id-matched & title-matched runs merge identically to `mine.find(running) ?? mine[0]`.
+  type RunSlot = { first?: { r: IdeRunState; idx: number }; running?: { r: IdeRunState; idx: number } };
+  const recordRun = (map: Map<string, RunSlot>, key: string, r: IdeRunState, idx: number): void => {
+    let slot = map.get(key);
+    if (!slot) { slot = {}; map.set(key, slot); }
+    if (!slot.first) slot.first = { r, idx };
+    if (!slot.running && r.status === 'running') slot.running = { r, idx };
+  };
+  const runByConfigId = new Map<string, RunSlot>();
+  const runByTitle = new Map<string, RunSlot>();
+  for (let i = 0; i < runs.length; i++) {
+    const r = runs[i];
+    if (r.config_id && ids.has(r.config_id)) recordRun(runByConfigId, r.config_id, r, i);
+    else recordRun(runByTitle, r.title, r, i);
+  }
+  const pickRun = (a: RunSlot | undefined, b: RunSlot | undefined): IdeRunState | null => {
+    const ar = a?.running, br = b?.running;
+    if (ar && br) return ar.idx <= br.idx ? ar.r : br.r;
+    if (ar) return ar.r;
+    if (br) return br.r;
+    const af = a?.first, bf = b?.first;
+    if (af && bf) return af.idx <= bf.idx ? af.r : bf.r;
+    return af?.r ?? bf?.r ?? null;
+  };
+  const debugByConfigId = new Map<string, ServiceDebugSession>();
+  for (let i = 0; i < debugs.length; i++) {
+    const d = debugs[i];
+    if (d.configId && !debugByConfigId.has(d.configId)) debugByConfigId.set(d.configId, d);
+  }
   return configs.map((cfg) => {
-    const mine = runs.filter((r) => (r.config_id && ids.has(r.config_id) ? r.config_id === cfg.id : r.title === cfg.name));
-    const run = mine.find((r) => r.status === 'running') ?? mine[0] ?? null;
-    const debug = debugs.find((d) => d.configId === cfg.id) ?? null;
+    const run = pickRun(runByConfigId.get(cfg.id), runByTitle.get(cfg.name));
+    const debug = debugByConfigId.get(cfg.id) ?? null;
     const state = serviceState(run, debug);
     const live = state === 'running' || state === 'debugging' || state === 'paused' || state === 'stopping';
     return { cfg, group: groupOf(cfg), state, live, run, debug };
   });
 }
 
+const BASE_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' });
+const ID_COLLATOR = new Intl.Collator();
+const serviceHaystackCache = new WeakMap<ServiceRow, { groupLabel: string; hay: string }>();
+
+function serviceHaystack(r: ServiceRow, gLabel: string): string {
+  const cached = serviceHaystackCache.get(r);
+  if (cached && cached.groupLabel === gLabel) return cached.hay;
+  const hay = `${r.cfg.name}\0${r.cfg.runner}\0${gLabel}`.toLowerCase();
+  serviceHaystackCache.set(r, { groupLabel: gLabel, hay });
+  return hay;
+}
+
 const byName = (a: ServiceRow, b: ServiceRow): number =>
-  a.cfg.name.localeCompare(b.cfg.name, undefined, { sensitivity: 'base' }) || a.cfg.id.localeCompare(b.cfg.id);
+  BASE_COLLATOR.compare(a.cfg.name, b.cfg.name) || ID_COLLATOR.compare(a.cfg.id, b.cfg.id);
 
 /** Running and debugging first, then alphabetical (case-insensitive). */
 export function sortServices(rows: readonly ServiceRow[]): ServiceRow[] {
@@ -82,20 +123,23 @@ export function serviceItems(
 ): ServiceItem[] {
   const q = filter.trim().toLowerCase();
   const shown = q
-    ? rows.filter((r) => [r.cfg.name, r.cfg.runner, groupLabel(r.group)].some((s) => s.toLowerCase().includes(q)))
+    ? rows.filter((r) => serviceHaystack(r, groupLabel(r.group)).includes(q))
     : rows;
   const groups = new Map<string, ServiceRow[]>();
   for (const r of sortServices(shown)) {
     const g = r.live ? LIVE_GROUP : r.group;
-    groups.set(g, [...(groups.get(g) ?? []), r]);
+    let bucket = groups.get(g);
+    if (!bucket) { bucket = []; groups.set(g, bucket); }
+    bucket.push(r);
   }
   const label = (g: string): string => (g === LIVE_GROUP ? 'Running' : groupLabel(g));
   const order = [...groups.keys()].sort((a, b) =>
-    Number(b === LIVE_GROUP) - Number(a === LIVE_GROUP) || label(a).localeCompare(label(b), undefined, { sensitivity: 'base' }));
+    Number(b === LIVE_GROUP) - Number(a === LIVE_GROUP) || BASE_COLLATOR.compare(label(a), label(b)));
+  const collapsedSet = new Set(collapsed);
   const out: ServiceItem[] = [];
   for (const g of order) {
     const list = groups.get(g) ?? [];
-    const isCollapsed = collapsed.includes(g);
+    const isCollapsed = collapsedSet.has(g);
     out.push({ kind: 'group', id: g, label: label(g), count: list.length, collapsed: isCollapsed });
     // Inside its own folder's group the "[folder] " prefix of a detected name says nothing.
     const prefix = g === LIVE_GROUP ? null : `[${label(g)}] `;

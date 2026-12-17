@@ -13,7 +13,7 @@
 
   const MAX_SHOWN = 30;
   let query = $state('');
-  let hits = $state<VaultSwitchHit[]>([]);
+  let hits = $state.raw<VaultSwitchHit[]>([]);
   let sel = $state(0);
   let input = $state<HTMLInputElement | undefined>();
   let seq = 0;

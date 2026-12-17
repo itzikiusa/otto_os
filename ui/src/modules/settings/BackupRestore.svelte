@@ -1,4 +1,6 @@
 <script lang="ts">
+  const BR_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtBrTime = (ts: string): string => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : BR_TIME_FMT.format(d); };
   import { onDestroy } from 'svelte';
   import { plural } from '../../lib/plural';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -136,7 +138,9 @@
         return;
       }
       const count = plural(Object.keys(data.settings).length, 'setting');
-      const snap = restore && manifest?.snapshot_at ? new Date(manifest.snapshot_at).toLocaleString() : 'an unknown date';
+      const snap = restore && manifest?.snapshot_at
+        ? (typeof fmtBrTime === 'function' ? fmtBrTime(manifest.snapshot_at) : new Date(manifest.snapshot_at).toLocaleString())
+        : 'an unknown date';
       const ok = restore
         ? await confirmer.ask(
             `Overwrite ${count} with the values in “${file.name}” (taken ${snap}, daemon ${manifest?.daemon_version})? Workspaces, sessions and credentials stay unchanged.`,

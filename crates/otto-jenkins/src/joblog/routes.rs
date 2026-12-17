@@ -899,7 +899,10 @@ fn agent_view(log: &std::path::Path, o: &Outline, want: Option<u32>) -> std::io:
     let mut hits = 0usize;
     let mut clean = |s: &str| -> String {
         let r = redact_data_text(s);
-        hits += r.hits.iter().map(|h| h.count).sum::<usize>();
+        hits = r
+            .hits
+            .iter()
+            .fold(hits, |acc, h| acc.saturating_add(h.count));
         r.value
     };
     let stages: Vec<Value> = o.stages[1..]

@@ -270,13 +270,42 @@ async fn list_apps(
         )
         .await?;
     let needle = q.q.as_deref().map(str::to_lowercase).unwrap_or_default();
+    let ascii_needle = needle.is_ascii();
+    let matches_name = |name: &str| -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        if !ascii_needle {
+            return name.to_lowercase().contains(&needle);
+        }
+        let nb = needle.as_bytes();
+        let hb = name.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0];
+        let first_is_alpha = first.is_ascii_lowercase();
+        let tail = &nb[1..];
+        for i in 0..=hb.len() - nb.len() {
+            let b = hb[i];
+            let hit = if first_is_alpha {
+                (b | 0x20) == first
+            } else {
+                b == first
+            };
+            if hit && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(tail) {
+                return true;
+            }
+        }
+        false
+    };
     let mut rows: Vec<ArgoCdApp> = list
         .get("items")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice)
         .iter()
         .map(apps::app_row)
-        .filter(|a| a.name.to_lowercase().contains(&needle))
+        .filter(|a| matches_name(&a.name))
         .collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(Json(rows))

@@ -77,7 +77,7 @@
     bundled: 'the bundled catalog',
     provider: 'the Claude / Codex / Antigravity skill folders',
   };
-  let failedSources = $state<CatalogSource[]>([]);
+  let failedSources = $state.raw<CatalogSource[]>([]);
   let sourceErrorMsg = $state<Record<string, string>>({});
   // A partial retry only supersedes the reads it actually repeats.
   const sourceSeq: Record<CatalogSource, number> = { library: 0, provider: 0, bundled: 0 };

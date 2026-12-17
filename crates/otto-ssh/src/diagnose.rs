@@ -137,18 +137,35 @@ const PATTERNS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Pick the explanatory line out of ssh / sftp stderr and attach a fix hint.
-pub fn diagnose(stderr: &str) -> SshDiagnosis {
-    let lines: Vec<&str> = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !is_noise(l))
-        .collect();
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let first_is_alpha = first.is_ascii_lowercase();
+    let tail = &nb[1..];
+    for i in 0..=hb.len() - nb.len() {
+        let b = hb[i];
+        let hit = if first_is_alpha {
+            (b | 0x20) == first
+        } else {
+            b == first
+        };
+        if hit && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(tail) {
+            return true;
+        }
+    }
+    false
+}
+
+fn diagnose_lines(lines: &[&str]) -> SshDiagnosis {
     for (needle, hint) in PATTERNS {
-        if let Some(line) = lines
-            .iter()
-            .find(|l| l.to_ascii_lowercase().contains(needle))
-        {
+        if let Some(line) = lines.iter().find(|l| contains_ascii_ci(l, needle)) {
             return SshDiagnosis {
                 line: (*line).to_string(),
                 hint: Some(hint),
@@ -156,9 +173,19 @@ pub fn diagnose(stderr: &str) -> SshDiagnosis {
         }
     }
     SshDiagnosis {
-        line: lines.last().map(|l| l.to_string()).unwrap_or_default(),
+        line: lines.last().map(|l| (*l).to_string()).unwrap_or_default(),
         hint: None,
     }
+}
+
+/// Pick the explanatory line out of ssh / sftp stderr and attach a fix hint.
+pub fn diagnose(stderr: &str) -> SshDiagnosis {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !is_noise(l))
+        .collect();
+    diagnose_lines(&lines)
 }
 
 /// How many trailing lines of a terminal's output [`diagnose_terminal_output`]
@@ -171,9 +198,14 @@ const TERMINAL_TAIL_LINES: usize = 40;
 /// session's earlier output cannot shadow the failure that ended it.
 pub fn diagnose_terminal_output(output: &str) -> SshDiagnosis {
     let plain = strip_ansi(output);
-    let lines: Vec<&str> = plain.lines().collect();
-    let start = lines.len().saturating_sub(TERMINAL_TAIL_LINES);
-    diagnose(&lines[start..].join("\n"))
+    let raw_lines: Vec<&str> = plain.lines().collect();
+    let start = raw_lines.len().saturating_sub(TERMINAL_TAIL_LINES);
+    let filtered: Vec<&str> = raw_lines[start..]
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !is_noise(l))
+        .collect();
+    diagnose_lines(&filtered)
 }
 
 /// Drop CSI (`ESC [ … final`), OSC (`ESC ] … BEL|ESC \\`) and two-byte `ESC x`

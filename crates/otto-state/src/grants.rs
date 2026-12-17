@@ -345,20 +345,24 @@ impl GrantsRepo {
             .await
             .map_err(|e| Error::Internal(format!("delete grants: {e}")))?;
 
-        for (feature, cap) in grants {
-            // Skip Capability::None — it's the absence of a row, not a stored state.
-            if *cap == Capability::None {
-                continue;
-            }
-            sqlx::query(
-                "INSERT INTO user_feature_grants (user_id, feature, capability) VALUES (?, ?, ?)",
-            )
-            .bind(user_id)
-            .bind(feature.as_str())
-            .bind(cap.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Error::Internal(format!("insert grant: {e}")))?;
+        let active: Vec<(Feature, Capability)> = grants
+            .iter()
+            .copied()
+            .filter(|(_, cap)| *cap != Capability::None)
+            .collect();
+        for chunk in active.chunks(250) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO user_feature_grants (user_id, feature, capability) ",
+            );
+            qb.push_values(chunk, |mut b, (feature, cap)| {
+                b.push_bind(user_id)
+                    .push_bind(feature.as_str())
+                    .push_bind(cap.as_str());
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Internal(format!("insert grant: {e}")))?;
         }
 
         tx.commit()
@@ -461,19 +465,24 @@ impl GrantsRepo {
             .await
             .map_err(|e| Error::Internal(format!("delete plugin grants: {e}")))?;
 
-        for (slug, cap) in grants {
-            if *cap == Capability::None {
-                continue;
-            }
-            sqlx::query(
-                "INSERT INTO plugin_feature_grants (user_id, plugin_key, capability) VALUES (?, ?, ?)",
-            )
-            .bind(user_id)
-            .bind(slug)
-            .bind(cap.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Error::Internal(format!("insert plugin grant: {e}")))?;
+        let active: Vec<(&str, Capability)> = grants
+            .iter()
+            .filter(|(_, cap)| *cap != Capability::None)
+            .map(|(slug, cap)| (slug.as_str(), *cap))
+            .collect();
+        for chunk in active.chunks(250) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO plugin_feature_grants (user_id, plugin_key, capability) ",
+            );
+            qb.push_values(chunk, |mut b, (slug, cap)| {
+                b.push_bind(user_id)
+                    .push_bind(*slug)
+                    .push_bind(cap.as_str());
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Internal(format!("insert plugin grant: {e}")))?;
         }
 
         tx.commit()

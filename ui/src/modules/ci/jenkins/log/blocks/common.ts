@@ -15,7 +15,8 @@ export function lineRows([from, end]: JenkinsLogRange, lang?: string, numbered =
 
 export const plainPart: PartRenderer = (p) => lineRows(p.lines);
 
-export const count = (n: number, one: string, many = `${one}s`): string => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+export const BLOCK_INT_FMT = new Intl.NumberFormat();
+export const count = (n: number, one: string, many = `${one}s`): string => `${BLOCK_INT_FMT.format(n)} ${n === 1 ? one : many}`;
 
 /** Keep the first `keep` rows; the rest go into one closed fold ("12 more lines"). */
 export function foldTail(rows: BodyRow[], keep: number, id: string, label: (n: number) => string): BodyRow[] {

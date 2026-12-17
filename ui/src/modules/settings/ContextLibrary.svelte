@@ -54,7 +54,7 @@
   let tab: Tab = $state('skills');
   /** Phone: the editor is pushed over the list ("‹ Skills"). */
   let phoneOpen = $state(false);
-  let entries: Entry[] = $state([]);
+  let entries: Entry[] = $state.raw([]);
   let defaultSoul: string | null = $state(null);
   let defaultBusy = $state(false);
   let defaultError = $state('');

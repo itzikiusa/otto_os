@@ -15,11 +15,12 @@ export const setFollowSubmodules = (repoId: string, on: boolean): void => lsSet(
 
 export async function followSubmodules(repoId: string): Promise<void> {
   if (!followsSubmodules(repoId)) return;
-  const list = await api.get<SubmoduleInfo[]>(`/repos/${repoId}/submodules`).catch(() => [] as SubmoduleInfo[]);
+  const encRepo = encodeURIComponent(repoId);
+  const list = await api.get<SubmoduleInfo[]>(`/repos/${encRepo}/submodules`).catch(() => [] as SubmoduleInfo[]);
   const moved = list.filter((s) => s.state === 'modified');
   if (moved.length === 0) return;
   const skipped: string[] = [];
-  for (const s of moved) await api.post(`/repos/${repoId}/submodules/update`, { path: s.path }).catch(() => skipped.push(s.path));
+  for (const s of moved) await api.post(`/repos/${encRepo}/submodules/update`, { path: s.path }).catch(() => skipped.push(s.path));
   const done = moved.length - skipped.length;
   toasts.info(`${plural(done, 'submodule')} updated`, skipped.length ? `Skipped (local changes or unreachable): ${skipped.join(', ')}` : undefined);
 }

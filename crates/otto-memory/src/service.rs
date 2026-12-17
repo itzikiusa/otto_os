@@ -596,11 +596,7 @@ impl MemoryService {
                 break;
             }
         }
-        hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
         hits.truncate(limit);
         // Bump access counts in the BACKGROUND — it's non-critical and a write,
         // so it must never make a search wait on the SQLite write lock.

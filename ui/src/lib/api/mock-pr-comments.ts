@@ -1,12 +1,16 @@
 // Mock-mode PR review + comment writes (ui/src/lib/api/mock.ts routes them):
 // approve / request changes and withdrawing them, editing and deleting your
 // own comment, and reactions. "You" on the forge is MOCK_ME (mock-prs.ts).
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import type { PrComment, PrReaction, ReactionKey } from './types';
 import { MOCK_ME } from './mock-prs';
 
 type Out = { status?: number; json?: unknown } | undefined;
-type MockRoute = { method: string; re: RegExp; handle: (m: RegExpMatchArray, body: any, q: URLSearchParams) => Out };
+interface PrCommentMockBody {
+  add?: string[];
+  remove?: string[];
+  body?: unknown;
+}
+type MockRoute = { method: string; re: RegExp; handle: (m: RegExpMatchArray, body: PrCommentMockBody | undefined, q: URLSearchParams) => Out };
 /** The mutable mock PR the routes act on. */
 export interface MockPrRef {
   comments: PrComment[];
@@ -39,8 +43,8 @@ export function prReviewMockRoutes(find: Find): MockRoute[] {
       handle: (m, body) => {
         const p = pr(m);
         if (!p) return notFound('pr');
-        const add: string[] = body.add ?? [];
-        const remove: string[] = body.remove ?? [];
+        const add: string[] = body?.add ?? [];
+        const remove: string[] = body?.remove ?? [];
         const keep = (l: string[] | undefined): string[] => (l ?? []).filter((n) => !remove.includes(n));
         p.approved_by = keep(p.approved_by);
         p.changes_by = keep(p.changes_by);

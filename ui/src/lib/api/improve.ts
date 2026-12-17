@@ -12,29 +12,31 @@ import type {
   UpdateSelfImprovementReq,
 } from './types';
 
+const enc = encodeURIComponent;
+
 export const improveApi = {
   getConfig: (wsId: string) =>
-    api.get<SelfImprovementConfig>(`/workspaces/${wsId}/self-improvement`),
+    api.get<SelfImprovementConfig>(`/workspaces/${enc(wsId)}/self-improvement`),
   putConfig: (wsId: string, body: UpdateSelfImprovementReq) =>
-    api.put<SelfImprovementConfig>(`/workspaces/${wsId}/self-improvement`, body),
+    api.put<SelfImprovementConfig>(`/workspaces/${enc(wsId)}/self-improvement`, body),
   runNow: (wsId: string) =>
-    api.post<RunNowResp>(`/workspaces/${wsId}/self-improvement/run`),
+    api.post<RunNowResp>(`/workspaces/${enc(wsId)}/self-improvement/run`),
   listRuns: (wsId: string) =>
-    api.get<ImprovementRun[]>(`/workspaces/${wsId}/improvement/runs`),
+    api.get<ImprovementRun[]>(`/workspaces/${enc(wsId)}/improvement/runs`),
   getRun: (runId: string) =>
     api.get<{ run: ImprovementRun; edits: ImprovementEdit[] }>(
-      `/improvement/runs/${runId}`,
+      `/improvement/runs/${enc(runId)}`,
     ),
   listEdits: (wsId: string, status = 'pending') =>
     api.get<ImprovementEdit[]>(
-      `/workspaces/${wsId}/improvement/edits?status=${status}`,
+      `/workspaces/${enc(wsId)}/improvement/edits?status=${enc(status)}`,
     ),
   approve: (eid: string) =>
-    api.post<ImprovementEdit>(`/improvement/edits/${eid}/approve`),
+    api.post<ImprovementEdit>(`/improvement/edits/${enc(eid)}/approve`),
   reject: (eid: string) =>
-    api.post<ImprovementEdit>(`/improvement/edits/${eid}/reject`),
+    api.post<ImprovementEdit>(`/improvement/edits/${enc(eid)}/reject`),
   rollback: (eid: string) =>
-    api.post<ImprovementEdit>(`/improvement/edits/${eid}/rollback`),
+    api.post<ImprovementEdit>(`/improvement/edits/${enc(eid)}/rollback`),
   // Across every workspace the caller can see / change.
   summary: () => api.get<SelfImprovementSummary>('/self-improvement'),
   setEnabledAll: (enabled: boolean) =>

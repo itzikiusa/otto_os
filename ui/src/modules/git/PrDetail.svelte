@@ -100,10 +100,10 @@
       if (route) router.go(route);
       return;
     }
-    ctxMenu.show(e, previewUrls.map((p) => ({
-      label: p.name, hint: new URL(p.url).hostname, icon: 'globe',
-      action: () => { const route = buildBrowserRoute(p.url, 'live'); if (route) router.go(route); },
-    })));
+    ctxMenu.show(e, previewUrls.map((p) => {
+      let hint = p.url; try { hint = new URL(p.url).hostname; } catch { /* malformed preview URL */ }
+      return { label: p.name, hint, icon: 'globe', action: () => { const route = buildBrowserRoute(p.url, 'live'); if (route) router.go(route); } };
+    }));
   }
   const loadPrFile = $derived(prDiffFileLoader(repoId, number));
   let diffAbort: AbortController | null = null, prAbort: AbortController | null = null, commitsAbort: AbortController | null = null;
@@ -193,7 +193,7 @@
     prAbort?.abort(); const ctl = new AbortController(); prAbort = ctl;
     if (!quiet) loading = true;
     try {
-      const raw = await api.get<PrDetail>(`/repos/${rid}/prs/${num}${fresh ? '?fresh=true' : ''}`, ctl.signal);
+      const raw = await api.get<PrDetail>(`/repos/${encodeURIComponent(rid)}/prs/${num}${fresh ? '?fresh=true' : ''}`, ctl.signal);
       if (disposed || ctl.signal.aborted || rid !== repoId || num !== number) return false;
       if (raw.number != null && raw.number !== num) { clearStalePrState(rid, num); prError = `Received pull request #${raw.number} instead of #${num}.`; return false; }
       const next = reviewReconciler.reconcile(rid, num, raw, isMe, myName, () => {
@@ -228,7 +228,7 @@
   async function loadCommits(rid: string, num: number): Promise<void> {
     commitsAbort?.abort(); const ctl = new AbortController(); commitsAbort = ctl;
     try {
-      const next = await api.get<PrCommit[]>(`/repos/${rid}/prs/${num}/commits`, ctl.signal);
+      const next = await api.get<PrCommit[]>(`/repos/${encodeURIComponent(rid)}/prs/${num}/commits`, ctl.signal);
       if (disposed || ctl.signal.aborted || rid !== repoId || num !== number) return;
       prCommitsCache.set(prKey(rid, num), next);
       commits = next; commitsError = null;
@@ -246,7 +246,7 @@
     if (hit || (!fresh && pr?.ci_status === 'none')) { checks = hit ?? EMPTY_CHECKS; checksLoading = false; if (pr) onloaded?.(forRow(pr)); return; }
     checksLoading = true; checks = null;
     try {
-      const c = await api.bg.get<PrChecksResp>(`/repos/${rid}/prs/${num}/checks${fresh ? '?fresh=true' : ''}`);
+      const c = await api.bg.get<PrChecksResp>(`/repos/${encodeURIComponent(rid)}/prs/${num}/checks${fresh ? '?fresh=true' : ''}`);
       if (disposed || seq !== checksSeq || rid !== repoId || num !== number) return;
       setCachedPrChecks(key, c); checks = c; checksError = null; if (pr) onloaded?.(forRow(pr));
     } catch (e) { if (!disposed && seq === checksSeq && rid === repoId && num === number) checksError = loadErrorText(e); }
@@ -272,7 +272,7 @@
       if (disposed || !pr) return;
       prDetailCache.delete(prKey(rid, num));
       try {
-        const raw = await api.get<PrDetail>(`/repos/${rid}/prs/${num}`, signal);
+        const raw = await api.get<PrDetail>(`/repos/${encodeURIComponent(rid)}/prs/${num}`, signal);
         if (disposed || signal.aborted || rid !== repoId || num !== number || !pr) return;
         if (raw.number != null && raw.number !== num) { clearStalePrState(rid, num); prError = `Received pull request #${raw.number} instead of #${num}.`; return false; }
         const { detail: next, ownReviewSettled } = reviewReconciler.reconcileWithMeta(rid, num, raw, isMe, myName);
@@ -376,7 +376,7 @@
     busy = 'edit';
     try {
       invalidatePr(repoId, number);
-      await api.patch(`/repos/${repoId}/prs/${number}`, { title: editTitle, description: editDesc });
+      await api.patch(`/repos/${encodeURIComponent(repoId)}/prs/${number}`, { title: editTitle, description: editDesc });
       if (disposed) return;
       editMode = false;
       await load(repoId, number);
@@ -405,7 +405,7 @@
       if (diffHead) req.commit_id = diffHead;
     }
     invalidatePr(rid, num);
-    const posted = await api.post<PrComment>(`/repos/${rid}/prs/${num}/comments`, req);
+    const posted = await api.post<PrComment>(`/repos/${encodeURIComponent(rid)}/prs/${num}/comments`, req);
     rememberReviewedHead(rid, num, diffHead); // "Changes since your review" starts here
     if (disposed || rid !== repoId || num !== number) return;
     if (pr && typeof posted?.id === 'string' && posted.id !== '') {
@@ -417,7 +417,7 @@
   async function resolveThread(threadId: string, resolved: boolean): Promise<void> {
     try {
       invalidatePr(repoId, number);
-      await api.post(`/repos/${repoId}/prs/${number}/comments/${encodeURIComponent(threadId)}/resolve`, { resolved });
+      await api.post(`/repos/${encodeURIComponent(repoId)}/prs/${number}/comments/${encodeURIComponent(threadId)}/resolve`, { resolved });
       if (disposed) return;
       toasts.success(resolved ? 'Thread resolved' : 'Thread reopened');
       await load(repoId, number, true);
@@ -494,7 +494,7 @@
     busy = kind;
     try {
       invalidatePr(repoId, number);
-      await post(() => api.post(`/repos/${repoId}/prs/${number}/${kind}${approve ? pinQuery(diffHead || pr?.head_sha) : ''}`));
+      await post(() => api.post(`/repos/${encodeURIComponent(repoId)}/prs/${number}/${kind}${approve ? pinQuery(diffHead || pr?.head_sha) : ''}`));
       if (approve) { rememberReviewedHead(repoId, number, diffHead || pr?.head_sha || ''); reviewReconciler.note(repoId, number, 'approved'); }
       if (disposed) return;
       toasts.success(`PR ${approve ? 'approved' : closeCopy.toastDone}`, `#${number}`);
@@ -522,7 +522,7 @@
     busy = 'request-changes';
     try {
       invalidatePr(repoId, number);
-      await post(() => api.post(`/repos/${repoId}/prs/${number}/request-changes`, { body: requestChangesBody.trim() || null }));
+      await post(() => api.post(`/repos/${encodeURIComponent(repoId)}/prs/${number}/request-changes`, { body: requestChangesBody.trim() || null }));
       rememberReviewedHead(repoId, number, diffHead || pr?.head_sha || ''); reviewReconciler.note(repoId, number, 'changes');
       if (disposed) return;
       toasts.success('Changes requested', `PR #${number}`);
@@ -604,14 +604,14 @@
     const active = () => !disposed && pickSeq === seq && commitSha === sha;
     commitSha = sha; commitDiff = null; commitError = null; commitLoading = !!sha;
     if (!sha) return;
-    const url = `/repos/${repoId}/diff?target=${encodeURIComponent(pickTarget(sha))}&summary=true`;
+    const url = `/repos/${encodeURIComponent(repoId)}/diff?target=${encodeURIComponent(pickTarget(sha))}&summary=true`;
     try {
       let d: DiffResp;
       try {
         d = await api.get<DiffResp>(url);
       } catch {
         if (!active()) return;
-        await api.post(`/repos/${repoId}/fetch`); // Not local yet: retry once.
+        await api.post(`/repos/${encodeURIComponent(repoId)}/fetch`); // Not local yet: retry once.
         if (!active()) return;
         d = await api.get<DiffResp>(url);
       }

@@ -84,8 +84,15 @@
   let scrollTimer: ReturnType<typeof setTimeout> | undefined;
   function onScroll(): void {
     clearTimeout(scrollTimer);
-    scrollTimer = setTimeout(() => { if (listEl) view.scrollTop = Math.round(listEl.scrollTop); }, 200);
+    scrollTimer = setTimeout(() => {
+      scrollTimer = undefined;
+      if (listEl) view.scrollTop = Math.round(listEl.scrollTop);
+    }, 200);
   }
+  $effect(() => () => {
+    clearTimeout(scrollTimer);
+    scrollTimer = undefined;
+  });
 
   function toggleGroup(id: string): void {
     view.collapsed = view.collapsed.includes(id) ? view.collapsed.filter((g) => g !== id) : [...view.collapsed, id];

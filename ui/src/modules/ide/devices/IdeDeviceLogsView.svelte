@@ -1,10 +1,12 @@
 <script lang="ts">
   // Live iOS Simulator / Android Emulator log stream viewer (`WS /ws/simulators/{id}/logs`).
+  import { tick } from 'svelte';
   import Badge from '../../../lib/components/Badge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
   import { simulatorsApi } from '../../../lib/api/simulators';
+  import { ListWindow } from '../../../lib/listWindow.svelte';
   import type { SimDevice, SimLogLevel, SimLogServerMsg } from '../../../lib/api/types';
   import { ideAgent } from '../store/ideAgentController.svelte';
 
@@ -21,6 +23,7 @@
     tag: string;
     pid: number | null;
     message: string;
+    searchLower: string;
   }
 
   const MAX_ROWS = 1200;
@@ -43,6 +46,7 @@
   let connError = $state<string | null>(null);
   let seq = 0;
   let scrollEl = $state<HTMLDivElement | undefined>(undefined);
+  const lw = new ListWindow('.sim-log-row', { min: 120, overscan: 20, rowH: 22, selfScroll: true });
   let sock: WebSocket | null = null;
   let pendingRows: LogRow[] = [];
   let flushRaf: number | null = null;
@@ -55,6 +59,7 @@
   function flushPending(): void {
     flushRaf = null;
     if (pendingRows.length === 0) return;
+    const nearBottom = !!scrollEl && scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 90;
     const batch = pendingRows;
     pendingRows = [];
     const combined = rows.length + batch.length;
@@ -62,8 +67,12 @@
       combined > MAX_ROWS
         ? [...rows.slice(Math.max(0, combined - MAX_ROWS)), ...batch].slice(-MAX_ROWS)
         : [...rows, ...batch];
-    if (scrollEl && scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 90) {
-      scrollEl.scrollTop = scrollEl.scrollHeight;
+    if (nearBottom) {
+      void tick().then(() => {
+        if (!scrollEl) return;
+        scrollEl.scrollTop = scrollEl.scrollHeight;
+        lw.rel = scrollEl.scrollTop;
+      });
     }
   }
 
@@ -118,13 +127,15 @@
       }
       if (msg.type === 'log') {
         if (paused) return;
+        const tag = msg.tag ?? '';
         pendingRows.push({
           seq: ++seq,
           ts: msg.ts,
           level: msg.level,
-          tag: msg.tag ?? '',
+          tag,
           pid: msg.pid ?? null,
           message: msg.message,
+          searchLower: `${tag}\0${msg.message}`.toLowerCase(),
         });
         if (flushRaf === null) {
           flushRaf = requestAnimationFrame(flushPending);
@@ -160,11 +171,18 @@
     const q = debouncedFilter.trim().toLowerCase();
     const minRank =
       minLevel === 'error' ? 4 : minLevel === 'warn' ? 3 : minLevel === 'info' ? 2 : 0;
+    if (minRank === 0 && !q) return rows;
     return rows.filter((r) => {
       if (LEVEL_RANK[r.level] < minRank) return false;
       if (!q) return true;
-      return r.message.toLowerCase().includes(q) || r.tag.toLowerCase().includes(q);
+      return r.searchLower.includes(q);
     });
+  });
+
+  const win = $derived(lw.range(filteredRows.length));
+  $effect(() => {
+    void win;
+    lw.measure(scrollEl ?? null);
   });
 
   function copyVisibleLogs(): void {
@@ -256,7 +274,7 @@
     <div class="sim-log-err" use:announceShown={{ text: connError, assertive: true }}>{connError}</div>
   {/if}
 
-  <div class="sim-logs-scroll mono" dir="ltr" bind:this={scrollEl}>
+  <div class="sim-logs-scroll mono" dir="ltr" bind:this={scrollEl} bind:clientHeight={lw.viewH} onscroll={lw.onscroll}>
     {#if device.state !== 'booted'}
       <div class="sim-logs-empty">Boot {device.name} to stream live device logs.</div>
     {:else if filteredRows.length === 0}
@@ -264,7 +282,8 @@
         {rows.length === 0 ? 'Waiting for log entries…' : 'No log lines match the current filter.'}
       </div>
     {:else}
-      {#each filteredRows as row (row.seq)}
+      {#if win.top}<div class="sim-log-spacer" style:height="{win.top}px" aria-hidden="true"></div>{/if}
+      {#each filteredRows.slice(win.start, win.end) as row (row.seq)}
         <div class="sim-log-row" data-level={row.level}>
           <span class="sim-log-lvl">{row.level.slice(0, 1).toUpperCase()}</span>
           {#if row.tag}<span class="sim-log-tag">{row.tag}</span>{/if}
@@ -282,6 +301,7 @@
           {/if}
         </div>
       {/each}
+      {#if win.bottom}<div class="sim-log-spacer" style:height="{win.bottom}px" aria-hidden="true"></div>{/if}
     {/if}
   </div>
 </div>
@@ -303,6 +323,7 @@
     line-height: 1.45; display: flex; flex-direction: column; gap: 2px;
   }
   .sim-logs-empty { color: var(--text-dim); padding: 16px 8px; text-align: center; }
+  .sim-log-spacer { flex-shrink: 0; }
   .sim-log-row {
     display: flex; align-items: baseline; gap: 6px; padding-block: 1px; padding-inline: 4px;
     border-radius: var(--radius-s); min-inline-size: 0;

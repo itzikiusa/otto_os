@@ -106,9 +106,13 @@
   function bundledBody(src: string): string {
     const header = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(src);
     let fields = header?.[1] ?? '';
-    for (const [key, value] of [['name', name], ['description', description], ['category', category]]) {
+    const entries: readonly [string, string, RegExp][] = [
+      ['name', name, /^name:.*(?:\r?\n[ \t]+.*)*/m],
+      ['description', description, /^description:.*(?:\r?\n[ \t]+.*)*/m],
+      ['category', category, /^category:.*(?:\r?\n[ \t]+.*)*/m],
+    ];
+    for (const [key, value, field] of entries) {
       if (!value.trim()) continue;
-      const field = new RegExp(`^${key}:.*(?:\\r?\\n[ \\t]+.*)*`, 'm');
       const line = `${key}: ${scalar(value)}`;
       fields = field.test(fields) ? fields.replace(field, () => line) : `${line}\n${fields}`;
     }

@@ -19,7 +19,7 @@ function legacyOpenKey(): string | null {
 }
 
 export class WorkbenchOpenState {
-  openConnIds: Id[] = $state([]);
+  openConnIds: Id[] = $state.raw([]);
   selectedConnId: Id | null = $state(null);
   // Registered by the lazy workbench. Only read by the library or the
   // session picker, so typing in a query does not rebuild the session list.
@@ -32,7 +32,7 @@ export class WorkbenchOpenState {
       .filter(({ tab }) => !!tab.statement.trim() && (tab.savedQueryId ? tab.statement !== tab.savedBase : tab.statement !== tab.ran_statement))
       .map(({ connId }) => connId));
   }
-  sshTabs: SshTab[] = $state([]);
+  sshTabs: SshTab[] = $state.raw([]);
   connStatus: Map<Id, ConnStatus> = $state(new Map());
   readonly sshLiveness = new SvelteMap<string, SshLiveness>();
   // A short-lived SSH process can exit between the initial terminal snapshot

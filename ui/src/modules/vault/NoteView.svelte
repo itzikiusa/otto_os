@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { VAULT_INT_FMT } from './graphTruncation';
   // The note pane: breadcrumb + edit⇄split⇄read toggle, CodeMirror markdown
   // editor (autosave + wikilink completion + md-assist bar) and sanitized
   // reading view (wikilink nav, interactive checklists, lightbox zoom, note
@@ -108,13 +109,9 @@
   // -- image & diagram lightbox ------------------------------------------------
   let lightbox = $state<{ src: string; alt: string; path: string | null; revoke?: boolean } | null>(null);
   let lastZoomTrigger: HTMLElement | null = null;
-  function closeLightbox(): void {
-    if (lightbox?.revoke) URL.revokeObjectURL(lightbox.src);
-    lightbox = null;
-    const prev = lastZoomTrigger;
-    lastZoomTrigger = null;
-    if (prev && prev.isConnected) requestAnimationFrame(() => prev.focus());
-  }
+  function revokeLightbox(): void { if (lightbox?.revoke) URL.revokeObjectURL(lightbox.src); lightbox = null; }
+  function openLightbox(next: { src: string; alt: string; path: string | null; revoke?: boolean }): void { if (lightbox?.revoke && lightbox.src !== next.src) URL.revokeObjectURL(lightbox.src); lightbox = next; }
+  function closeLightbox(): void { revokeLightbox(); const prev = lastZoomTrigger; lastZoomTrigger = null; if (prev && prev.isConnected) requestAnimationFrame(() => prev.focus()); }
 
   // -- reading view + monotonic draftRev for split preview ---------------------
   let offThreadDone = $state(0);
@@ -161,9 +158,9 @@
     if (splitTimer) clearTimeout(splitTimer);
     if (savedFlashTimer) clearTimeout(savedFlashTimer);
     if (compTimer) clearTimeout(compTimer);
-    compAbort?.abort();
-    if (lightbox?.revoke) URL.revokeObjectURL(lightbox.src);
+    compAbort?.abort(); revokeLightbox();
   });
+  $effect(() => { void noteKey; untrack(() => { if (lightbox) revokeLightbox(); }); });
 
   const renderSource = $derived(vault.viewMode === 'split' ? splitDraft : (vault.note?.raw ?? ''));
   const renderKey = $derived.by(() => {
@@ -391,7 +388,7 @@
     if (img instanceof HTMLImageElement && img.src && !img.closest('a')) {
       e.preventDefault();
       lastZoomTrigger = (zoomBtn as HTMLElement | null) ?? img;
-      lightbox = { src: img.src, alt: img.alt || 'Image', path: img.getAttribute('data-asset') };
+      openLightbox({ src: img.src, alt: img.alt || 'Image', path: img.getAttribute('data-asset') });
       return;
     }
     const t = targetEl.closest('a.otto-ref, a.internal-link, a.embed-title, span.tag, div.note-embed');
@@ -437,8 +434,9 @@
     if (raw && t.getAttribute('data-unresolved')) {
       e.preventDefault();
       const p = raw.endsWith('.md') ? raw : `${raw}.md`;
+      const targetVault = vault.current?.id, targetWs = vault.wsId;
       void confirmer.ask(`Create “${p}”?`, { title: 'Create note', confirmLabel: 'Create', danger: false }).then((ok) => {
-        if (ok) void vault.createNote(p, `# ${raw}\n\n`);
+        if (ok && vault.current?.id === targetVault && vault.wsId === targetWs) void vault.createNote(p, `# ${raw}\n\n`);
       });
     }
   }
@@ -512,7 +510,7 @@
     if (!host) return;
     untrack(() => {
       hydrateDiagrams(host, dark, (blobUrl, diagramKind) => {
-        lightbox = { src: blobUrl, alt: `${diagramKind.toUpperCase()} diagram`, path: null, revoke: true };
+        openLightbox({ src: blobUrl, alt: `${diagramKind.toUpperCase()} diagram`, path: null, revoke: true });
       }, () => import('../canvas/d2'));
     });
   });
@@ -592,9 +590,9 @@
   const crumb = $derived((vault.notePath ?? '').split('/'));
   const noteText = $derived(vault.editing ? vault.draft : (vault.note?.raw ?? ''));
   const stats = $derived(readingStats(noteText));
-  const vaultCounts = $derived(`${(vault.status?.notes ?? vault.current?.notes ?? 0).toLocaleString()} notes · ${(vault.status?.links ?? vault.current?.links ?? 0).toLocaleString()} links`);
+  const vaultCounts = $derived(`${VAULT_INT_FMT.format(vault.status?.notes ?? vault.current?.notes ?? 0)} notes · ${VAULT_INT_FMT.format(vault.status?.links ?? vault.current?.links ?? 0)} links`);
   const unresolved = $derived(vault.status?.unresolved ?? 0);
-  const statsTitle = $derived(`${stats.words.toLocaleString()} words · ~${stats.minutes} min read · ${noteText.length.toLocaleString()} chars · ${vaultCounts}${unresolved ? ` · ${unresolved.toLocaleString()} unresolved` : ''}`);
+  const statsTitle = $derived(`${VAULT_INT_FMT.format(stats.words)} words · ~${stats.minutes} min read · ${VAULT_INT_FMT.format(noteText.length)} chars · ${vaultCounts}${unresolved ? ` · ${VAULT_INT_FMT.format(unresolved)} unresolved` : ''}`);
   const STRUCTURED_KEY = 'otto.vault.structuredView';
   let structuredOn = $state((() => { try { return localStorage.getItem(STRUCTURED_KEY) !== 'off'; } catch { return true; } })());
   const structured = $derived(vault.note && vault.viewMode === 'read' ? structuredModel(vault.note) : null);
@@ -608,7 +606,7 @@
   function openMoreNoteActions(e: MouseEvent): void {
     const items: MenuItem[] = [
       ...(structured ? [{ label: structuredOn ? 'Hide structured panels' : 'Show structured panels', icon: 'layout' as const, action: toggleStructured }] : []),
-      { label: 'Backlinks', icon: 'link', hint: vault.backlinksTotal.toLocaleString(), action: onbacklinks },
+      { label: 'Backlinks', icon: 'link', hint: VAULT_INT_FMT.format(vault.backlinksTotal), action: onbacklinks },
       { label: 'Note edit history', icon: 'clock', action: () => void vault.openHistory(vault.notePath ?? '') },
       { label: refineShown ? 'Hide Refine with Otto' : 'Refine with Otto', icon: 'sparkle', action: ontogglerefine },
     ];

@@ -476,7 +476,7 @@ fn parse_window(slot: &str, w: &Value, taken_at: DateTime<Utc>) -> Option<LimitW
                 .get("resetsInSeconds")
                 .or_else(|| w.get("resets_in_seconds"))
                 .and_then(Value::as_i64)?;
-            taken_at.checked_add_signed(chrono::Duration::seconds(secs))
+            chrono::Duration::try_seconds(secs).and_then(|d| taken_at.checked_add_signed(d))
         });
     let window_minutes = w
         .get("windowDurationMins")
@@ -486,7 +486,7 @@ fn parse_window(slot: &str, w: &Value, taken_at: DateTime<Utc>) -> Option<LimitW
         .and_then(|v| {
             v.as_u64().or_else(|| {
                 v.as_f64()
-                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .filter(|f| f.is_finite() && *f > 0.0 && *f < u64::MAX as f64)
                     .map(|f| f.round() as u64)
             })
         })
@@ -968,5 +968,17 @@ done"#,
                 .used_percent,
             7.0
         );
+    }
+
+    #[test]
+    fn parse_window_extreme_resets_in_seconds_returns_none_instead_of_panicking() {
+        let now = Utc::now();
+        let w = serde_json::json!({
+            "usedPercent": 42.0,
+            "resetsInSeconds": i64::MAX
+        });
+        let parsed = parse_window("5h", &w, now).expect("valid window");
+        assert_eq!(parsed.used_percent, 42.0);
+        assert_eq!(parsed.resets_at, None);
     }
 }

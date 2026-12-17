@@ -100,7 +100,7 @@
 
   // The digest's timeline, kept beside the run's files.
   // (A reviewer or the summarizer has none: the host passes no nodeId.)
-  let items = $state<DigestItem[] | null>(null);
+  let items = $state.raw<DigestItem[] | null>(null);
   let itemsError = $state<string | null>(null);
   let itemsRetry = $state(0);
   $effect(() => {

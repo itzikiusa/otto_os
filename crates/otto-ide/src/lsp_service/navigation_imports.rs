@@ -515,7 +515,26 @@ pub(super) fn go_preview_has_receiver_type(preview: &str, recv_type: &str) -> bo
     ty_base == recv_type
 }
 
+type GoQualCacheEntry = (String, (regex::Regex, regex::Regex));
+
 fn go_qualifier_patterns(qualifier: &str) -> Option<(regex::Regex, regex::Regex)> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<GoQualCacheEntry>>,
+    > = std::sync::OnceLock::new();
+    let cache =
+        CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)));
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|(k, _)| k == qualifier) {
+            let pair = guard[pos].1.clone();
+            if pos + 1 < guard.len() {
+                if let Some(entry) = guard.remove(pos) {
+                    guard.push_back(entry);
+                }
+            }
+            return Some(pair);
+        }
+    }
     let esc = regex::escape(qualifier);
     let decl = regex::Regex::new(&format!(
         r"\b{esc}\s+\*?([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b"
@@ -524,7 +543,15 @@ fn go_qualifier_patterns(qualifier: &str) -> Option<(regex::Regex, regex::Regex)
     let assign = regex::Regex::new(&format!(
         r"\b{esc}(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)?\s*:?=\s*&?([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b"
     )).ok()?;
-    Some((decl, assign))
+    let pair = (decl, assign);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.iter().any(|(k, _)| k == qualifier) {
+        if guard.len() >= 64 {
+            guard.pop_front();
+        }
+        guard.push_back((qualifier.to_string(), pair.clone()));
+    }
+    Some(pair)
 }
 
 fn infer_go_var_or_field_pkg_in_source(
@@ -591,4 +618,24 @@ fn resolve_go_field_or_var_import(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    #[test]
+    fn perf_guard_go_qualifier_patterns_cached() {
+        let warm = go_qualifier_patterns("svc").unwrap();
+        assert!(warm.0.is_match("svc *auth.Client"));
+        let start = std::time::Instant::now();
+        for _ in 0..1_000 {
+            assert!(go_qualifier_patterns("svc").is_some());
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(100),
+            "1,000 cached go_qualifier_patterns calls took {:?}",
+            start.elapsed()
+        );
+    }
 }

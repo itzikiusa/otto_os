@@ -39,9 +39,23 @@
   const METRICS_MIN_MS = 4000;
   const METRICS_MAX_MS = 10_000;
 
+  const NUM_FMT = new Intl.NumberFormat();
+  const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
   function fmtNum(n: number): string {
-    return n.toLocaleString();
+    return NUM_FMT.format(n);
   }
+  function fmtTime(ms: number): string {
+    if (!Number.isFinite(ms)) return '';
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? '' : TIME_FMT.format(d);
+  }
+  const brokerMetricsByKey = $derived.by(() => {
+    const map = new Map<string, NonNullable<typeof metrics>['brokers'][number]>();
+    for (const m of metrics?.brokers ?? []) {
+      if (!map.has(m.instance)) map.set(m.instance, m);
+    }
+    return map;
+  });
 
   $effect(() => {
     const id = clusterId;
@@ -232,14 +246,14 @@
         <h4>Throughput (messages/sec)</h4>
         {#if sparkPoints.length > 1}
           <span class="spark-scale mono">
-            Peak {Math.round(peakRate).toLocaleString()}/s · Now {currentRate !== null ? Math.round(currentRate).toLocaleString() : '—'}/s
+            Peak {fmtNum(Math.round(peakRate))}/s · Now {currentRate !== null ? fmtNum(Math.round(currentRate)) : '—'}/s
           </span>
         {/if}
       </div>
       {#if sparkPoints.length > 1}
         <div class="spark-wrap">
           <div class="spark-axis mono" aria-hidden="true">
-            <span>{Math.round(peakRate).toLocaleString()}/s</span>
+            <span>{fmtNum(Math.round(peakRate))}/s</span>
             <span>0</span>
           </div>
           <div class="spark">
@@ -247,7 +261,7 @@
               <div
                 class="bar"
                 style="height: {Math.max(2, (p.messages_per_sec / peakRate) * 100)}%"
-                title="{Math.round(p.messages_per_sec).toLocaleString()}/s · {new Date(p.ts_ms).toLocaleTimeString()}"
+                title="{fmtNum(Math.round(p.messages_per_sec))}/s · {fmtTime(p.ts_ms)}"
               ></div>
             {/each}
           </div>
@@ -261,9 +275,7 @@
       <h4>Brokers</h4>
       <div class="brokers">
         {#each overview.brokers as b (b.id)}
-          {@const bm = metrics?.brokers.find(
-            (m) => m.instance === String(b.id) || m.instance === b.host,
-          ) ?? metrics?.brokers[0]}
+          {@const bm = brokerMetricsByKey.get(String(b.id)) ?? brokerMetricsByKey.get(b.host) ?? metrics?.brokers[0]}
           <div class="broker">
             <div class="broker-head">
               <span class="mono">#{b.id}</span>

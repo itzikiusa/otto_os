@@ -80,11 +80,15 @@ export function workerCounts(entries: readonly { row: WorkRow; state: WorkState 
   return counts;
 }
 
+const WORK_EV_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+
 export function checkpoint(state: WorkState, row: WorkRow, runtime?: RuntimeSession | null, now = Date.now()) {
   switch (state) {
     case 'Scheduled': {
-      const at = new Date(String(runtime?.meta?.resume_at));
-      return 'Resume requested for ' + at.toLocaleString() + (at.getTime() <= now ? ' · Refresh to confirm start' : '');
+      const raw = String(runtime?.meta?.resume_at);
+      const at = new Date(raw);
+      const valid = !Number.isNaN(at.getTime());
+      return 'Resume requested for ' + (valid ? WORK_EV_FULL_FMT.format(at) : raw) + (valid && at.getTime() <= now ? ' · Refresh to confirm start' : '');
     }
     case 'Waiting': return row.status === 'Question' ? 'Answer the question' : row.status === 'Approval' ? 'Review the approval' : 'Review the request';
     case 'Active':

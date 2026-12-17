@@ -184,17 +184,26 @@ impl SettingsRepo {
             self.invalidate(key);
         }
         let r = async {
+            if values.is_empty() {
+                return Ok(());
+            }
+            let pairs: Vec<(&str, String)> = values
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.to_string()))
+                .collect();
             let mut tx = self.pool.begin().await.map_err(dberr("put settings tx"))?;
-            for (key, value) in values {
-                sqlx::query(
-                    "INSERT INTO settings (key, value_json) VALUES (?, ?)
-                     ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
-                )
-                .bind(key)
-                .bind(value.to_string())
-                .execute(&mut *tx)
-                .await
-                .map_err(dberr("put setting"))?;
+            for chunk in pairs.chunks(400) {
+                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "INSERT INTO settings (key, value_json) ",
+                );
+                qb.push_values(chunk, |mut b, (key, val)| {
+                    b.push_bind(*key).push_bind(val);
+                });
+                qb.push(" ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json");
+                qb.build()
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(dberr("put setting"))?;
             }
             tx.commit().await.map_err(dberr("put settings commit"))
         }

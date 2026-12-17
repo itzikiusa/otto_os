@@ -1,3 +1,17 @@
+<script module lang="ts">
+  const EV_COLLATOR = new Intl.Collator();
+  const EV_DAY_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+  const EV_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  function fmtEvDay(iso: string): string {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? '' : EV_DAY_FMT.format(d);
+  }
+  function fmtEvFull(iso: string): string {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? '' : EV_FULL_FMT.format(d);
+  }
+</script>
+
 <script lang="ts">
   import { plural } from '../../../lib/plural';
   // Evidence for one learned rule / proposal: a vertical timeline of the design
@@ -24,11 +38,10 @@
     evidence
       .map((id) => signals[id])
       .filter((s): s is DesignSignal => !!s)
-      .sort((a, b) => b.created_at.localeCompare(a.created_at)),
+      .sort((a, b) => EV_COLLATOR.compare(b.created_at, a.created_at)),
   );
   const missing = $derived(evidence.length - items.length);
   const summary = (s: DesignSignal) => assistSignalSummary(s.kind, s.payload) ?? signalSummary(s);
-  const day = (iso: string) => new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 </script>
 
 <!-- The body of the Learned rules Detail pane ("Evidence"; it owns the title and Close). -->
@@ -45,7 +58,7 @@
           <span class="dot" aria-hidden="true"></span>
           <div class="ev card">
             <div class="row">
-              <strong title={new Date(s.created_at).toLocaleString()}>{day(s.created_at)}</strong>
+              <strong title={fmtEvFull(s.created_at)}>{fmtEvDay(s.created_at)}</strong>
               <span class="kind tone-{signalTone(s.kind)}">{signalKindLabel(s.kind)}</span>
               <span class="dim when">{rel(s.created_at)}</span>
             </div>

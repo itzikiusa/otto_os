@@ -17,7 +17,7 @@ export interface CaseOrderHost {
 export class CaseOrder {
   /** Flat ordered case ids (mirrors the run's cases but can be locally
    *  rearranged before persisting). */
-  ids = $state<string[]>([]);
+  ids = $state.raw<string[]>([]);
   dragSrcId = $state<string | null>(null);
   dragOverId = $state<string | null>(null);
   saving = $state(false);

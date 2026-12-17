@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   // Remote CRUD for one repo (`GET|POST /repos/{id}/remotes`). URLs arrive with
   // any `user:password@` userinfo already stripped by the daemon, so nothing
@@ -32,45 +33,61 @@
    *  the misleading "This repository has no remotes" empty state. */
   let loadFailed = $state(false);
   let loadRev = $state(0);
+  let loadSeq = 0;
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    ++loadSeq;
+    ++testRev;
+  });
 
   $effect(() => {
     const id = repoId;
     void loadRev;
+    const seq = ++loadSeq;
     loading = true;
     loadFailed = false;
     api
-      .get<RemoteInfo[]>(`/repos/${id}/remotes`)
+      .get<RemoteInfo[]>(`/repos/${encodeURIComponent(id)}/remotes`)
       .then((rows) => {
+        if (destroyed || seq !== loadSeq || repoId !== id) return;
         remotes = rows;
         error = null;
       })
       .catch((e: unknown) => {
+        if (destroyed || seq !== loadSeq || repoId !== id) return;
         error = loadErrorText(e);
         loadFailed = true;
       })
       .finally(() => {
-        loading = false;
+        if (!destroyed && seq === loadSeq) loading = false;
       });
   });
 
   /** `label` is the success title; `verb` names the failure ("Couldn’t add the
    *  remote"). `inline`: the failure shows only under the form (G-206). */
-  async function send(req: RemoteOpReq, label: string, verb: string, inline = false): Promise<boolean> {
+  async function send(req: RemoteOpReq, label: string, verb: string, inline = false, targetRepo = repoId): Promise<boolean> {
+    if (busy || destroyed || repoId !== targetRepo) return false;
     busy = req.name;
     error = null;
     try {
-      remotes = await api.post<RemoteInfo[]>(`/repos/${repoId}/remotes`, req);
-      if (req.name === 'origin' || req.new_name === 'origin') invalidatePr(repoId);
-      git.bumpRefs(repoId); // the toolbar re-reads whether any remote exists
+      const next = await api.post<RemoteInfo[]>(`/repos/${encodeURIComponent(targetRepo)}/remotes`, req);
+      if (req.name === 'origin' || req.new_name === 'origin') invalidatePr(targetRepo);
+      git.bumpRefs(targetRepo); // the toolbar re-reads whether any remote exists
+      if (destroyed || repoId !== targetRepo) return true;
+      ++loadSeq;
+      loading = false;
+      remotes = next;
       loadFailed = false;
       toasts.success(label, req.new_name ?? req.name);
       return true;
     } catch (e) {
+      if (destroyed || repoId !== targetRepo) return false;
       error = loadErrorText(e);
       if (!inline) toastError(`Couldn’t ${verb}`, e);
       return false;
     } finally {
-      busy = '';
+      if (!destroyed && busy === req.name) busy = '';
     }
   }
 
@@ -91,57 +108,66 @@
     check = null;
   }
   async function testUrl(): Promise<void> {
+    const targetRepo = repoId;
     const rev = ++testRev;
     check = 'busy';
     try {
-      const result = await api.post<RemoteCheckResp>(`/repos/${repoId}/remote-check`, { url: form.url.trim() });
-      if (rev === testRev) check = result;
+      const result = await api.post<RemoteCheckResp>(`/repos/${encodeURIComponent(targetRepo)}/remote-check`, { url: form.url.trim() });
+      if (!destroyed && rev === testRev && repoId === targetRepo) check = result;
     } catch (e) {
-      if (rev === testRev) check = { result: 'error', message: loadErrorText(e) };
+      if (!destroyed && rev === testRev && repoId === targetRepo) check = { result: 'error', message: loadErrorText(e) };
     }
   }
 
   async function addRemote(): Promise<void> {
     const { name, url, push } = { name: form.name.trim(), url: form.url.trim(), push: form.push.trim() };
     if (!name || !url || busy) return;
-    if (!(await send({ op: 'add', name, url }, 'Remote added', 'add the remote', true))) return;
+    const targetRepo = repoId;
+    if (!(await send({ op: 'add', name, url }, 'Remote added', 'add the remote', true, targetRepo))) return;
+    if (destroyed || repoId !== targetRepo) return;
     form = { name: '', url: '', push: '' };
     clearTest();
-    if (push && !(await send({ op: 'set_push_url', name, url: push }, 'Push URL set', 'set the push URL', true))) {
-      error = `${name} was added, but the push URL was not saved. Use Edit push URL before pushing. ${error}`;
+    if (push && !(await send({ op: 'set_push_url', name, url: push }, 'Push URL set', 'set the push URL', true, targetRepo))) {
+      if (!destroyed && repoId === targetRepo) error = `${name} was added, but the push URL was not saved. Use Edit push URL before pushing. ${error}`;
     }
   }
 
   async function renameRemote(r: RemoteInfo): Promise<void> {
+    if (busy) return;
+    const targetRepo = repoId;
     const next = await confirmer.promptText(`New name for \`${r.name}\`. Branches tracking it follow the rename.`, {
       title: 'Rename remote',
       confirmLabel: 'Rename',
       initial: r.name,
       validate: (v) => (/^[A-Za-z0-9._/-]+$/.test(v.trim()) && !v.trim().startsWith('-') ? null : 'Letters, digits, . _ / - only'),
     });
-    if (!next || next.trim() === r.name) return;
-    await send({ op: 'rename', name: r.name, new_name: next.trim() }, 'Remote renamed', 'rename the remote');
+    if (!next || next.trim() === r.name || destroyed || busy || repoId !== targetRepo) return;
+    await send({ op: 'rename', name: r.name, new_name: next.trim() }, 'Remote renamed', 'rename the remote', false, targetRepo);
   }
 
   async function editUrl(r: RemoteInfo, push = false): Promise<void> {
+    if (busy) return;
+    const targetRepo = repoId;
     const initial = push ? r.push_url ?? r.fetch_url : r.fetch_url;
     const url = await confirmer.promptText(push ? `Where should pushes to \`${r.name}\` go? Fetch keeps its current URL.` : `New URL for \`${r.name}\``, {
       title: push ? 'Edit push URL' : 'Edit remote URL',
       confirmLabel: 'Save',
       initial,
     });
-    if (!url?.trim() || url.trim() === initial) return;
-    await send({ op: push ? 'set_push_url' : 'set_url', name: r.name, url: url.trim() }, 'Remote updated', 'update the remote');
+    if (!url?.trim() || url.trim() === initial || destroyed || busy || repoId !== targetRepo) return;
+    await send({ op: push ? 'set_push_url' : 'set_url', name: r.name, url: url.trim() }, 'Remote updated', 'update the remote', false, targetRepo);
   }
 
   async function removeRemote(r: RemoteInfo): Promise<void> {
+    if (busy) return;
+    const targetRepo = repoId;
     const ok = await confirmer.ask(`Remove remote \`${r.name}\`? Local branches are kept.`, {
       title: 'Remove remote',
       confirmLabel: 'Remove',
       danger: true,
     });
-    if (!ok) return;
-    await send({ op: 'remove', name: r.name }, 'Remote removed', 'remove the remote');
+    if (!ok || destroyed || busy || repoId !== targetRepo) return;
+    await send({ op: 'remove', name: r.name }, 'Remote removed', 'remove the remote', false, targetRepo);
   }
 </script>
 

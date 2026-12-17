@@ -9,6 +9,8 @@ pub(crate) const LLDB_PYTHON_DAP_BRIDGE: &str = r#"
 import json, os, re, sys, threading, time
 import lldb
 
+_ZIG_ESC = str.maketrans({'\\': '\\\\', '"': '\\"', '\n': '\\n', '\r': '\\r', '\t': '\\t'})
+
 _raw_in = os.fdopen(os.dup(0), 'rb', 0)
 _raw_out = os.fdopen(os.dup(1), 'wb', 0)
 _out_lock = threading.Lock()
@@ -86,7 +88,7 @@ class _LldbDapBridge:
                         try:
                             text = data.decode('utf-8')
                             if all(ch.isprintable() or ch in '\t\r\n' for ch in text):
-                                esc = text.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
+                                esc = text.translate(_ZIG_ESC)
                                 suffix = '...' if length > read_len else ''
                                 return f'"{esc}{suffix}" (len={length})'
                         except Exception:

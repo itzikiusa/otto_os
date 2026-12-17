@@ -98,14 +98,20 @@
 
   const timeline = $derived.by<Entry[]>(() => {
     if (!data) return [];
-    const out: Entry[] = [
-      ...data.items
-        // Waiting approvals have their own panel above.
-        .filter((i) => i.kind !== 'approval_waiting')
-        .map((item) => ({ key: `i${item.seq}`, at: item.at, kind: 'item' as const, item })),
-      ...(data.runs ?? []).map((run) => ({ key: `r${run.id}`, at: run.started_at, kind: 'run' as const, run })),
-    ];
-    return out.sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 120);
+    const keyed: { entry: Entry; ts: number }[] = [];
+    for (const item of data.items) {
+      // Waiting approvals have their own panel above.
+      if (item.kind === 'approval_waiting') continue;
+      keyed.push({ entry: { key: `i${item.seq}`, at: item.at, kind: 'item', item }, ts: Date.parse(item.at) });
+    }
+    for (const run of data.runs ?? []) {
+      keyed.push({ entry: { key: `r${run.id}`, at: run.started_at, kind: 'run', run }, ts: Date.parse(run.started_at) });
+    }
+    keyed.sort((a, b) => b.ts - a.ts);
+    const limit = Math.min(keyed.length, 120);
+    const out = new Array<Entry>(limit);
+    for (let i = 0; i < limit; i++) out[i] = keyed[i].entry;
+    return out;
   });
   const waiting = $derived((data?.approvals ?? []).filter((a) => a.status === 'pending'));
   let approvalDetails = $state<Record<string, McpApproval>>({});
@@ -188,8 +194,10 @@
     return a.title?.trim() || toolName(a.tool);
   }
 
+  const RUN_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   async function stopRun(run: PersonalAgentRun): Promise<void> {
-    const when = new Date(run.started_at).toLocaleString();
+    const started = new Date(run.started_at);
+    const when = Number.isNaN(started.getTime()) ? run.started_at : RUN_FULL_FMT.format(started);
     const name = run.summary?.trim() || `${modeLabel(run)} run`;
     const ok = await confirmer.ask(
       `Stop “${name}”, started ${when}? Its agent session is stopped and nothing is delivered.`,

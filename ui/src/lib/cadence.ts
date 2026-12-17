@@ -4,22 +4,36 @@
 // "Mondays at 09:00 · UTC"), never "every 1440 min"; §7: no local formatters.
 
 const WEEKDAY_PLURAL = ['Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays', 'Sundays'];
+const LOCAL_DT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/;
+const RUN_AT_FMT_CACHE = new Map<string, Intl.DateTimeFormat>();
 
 /** A `once` schedule's `run_at` as a `datetime-local` value in `tz`: a local
  *  wall time passes through; an RFC3339 instant is shown in the timezone. */
 export function runAtLocal(raw: string, tz: string): string {
   const local = raw.trim().replace(' ', 'T');
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(local)) return local.slice(0, 16);
+  if (LOCAL_DT_RE.test(local)) return local.slice(0, 16);
   const d = new Date(raw);
   if (Number.isNaN(d.getTime())) return '';
+  const zone = tz || 'UTC';
   try {
-    const parts = Object.fromEntries(
-      new Intl.DateTimeFormat('en-CA', {
-        timeZone: tz || 'UTC', year: 'numeric', month: '2-digit', day: '2-digit',
+    let fmt = RUN_AT_FMT_CACHE.get(zone);
+    if (!fmt) {
+      fmt = new Intl.DateTimeFormat('en-CA', {
+        timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
         hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-      }).formatToParts(d).map((p) => [p.type, p.value]),
-    );
-    return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+      });
+      if (RUN_AT_FMT_CACHE.size >= 64) RUN_AT_FMT_CACHE.clear();
+      RUN_AT_FMT_CACHE.set(zone, fmt);
+    }
+    let year = '', month = '', day = '', hour = '', minute = '';
+    for (const p of fmt.formatToParts(d)) {
+      if (p.type === 'year') year = p.value;
+      else if (p.type === 'month') month = p.value;
+      else if (p.type === 'day') day = p.value;
+      else if (p.type === 'hour') hour = p.value;
+      else if (p.type === 'minute') minute = p.value;
+    }
+    return `${year}-${month}-${day}T${hour}:${minute}`;
   } catch {
     return d.toISOString().slice(0, 16);
   }

@@ -551,16 +551,45 @@ impl SchemaRegistry {
             let may_match_schema_type = ["avro", "json", "protobuf"]
                 .iter()
                 .any(|t| t.contains(needle.as_str()));
+            let ascii_needle = needle.is_ascii();
+            let contains_ci = |haystack: &str| -> bool {
+                if !ascii_needle {
+                    return haystack.to_lowercase().contains(&needle);
+                }
+                let nb = needle.as_bytes();
+                let hb = haystack.as_bytes();
+                if nb.is_empty() {
+                    return true;
+                }
+                if nb.len() > hb.len() {
+                    return false;
+                }
+                let first = nb[0];
+                let first_is_alpha = first.is_ascii_lowercase();
+                let tail = &nb[1..];
+                for i in 0..=hb.len() - nb.len() {
+                    let b = hb[i];
+                    let hit = if first_is_alpha {
+                        (b | 0x20) == first
+                    } else {
+                        b == first
+                    };
+                    if hit && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(tail) {
+                        return true;
+                    }
+                }
+                false
+            };
             let mut misses = Vec::new();
             for name in &names {
-                if name.to_lowercase().contains(&needle) {
+                if contains_ci(name) {
                     matched.insert(name.clone());
                 } else if let Some(meta) = self
                     .subject_meta_cache
                     .get(name)
                     .filter(|meta| meta.0.elapsed() < SUBJECTS_TTL)
                 {
-                    if meta.1.schema_type.to_lowercase().contains(&needle) {
+                    if contains_ci(&meta.1.schema_type) {
                         matched.insert(name.clone());
                     }
                 } else if may_match_schema_type {
@@ -571,7 +600,7 @@ impl SchemaRegistry {
                 // Use the returned summaries for this request even when the bounded
                 // shared cache evicts entries during a large scan.
                 for subject in self.fetch_latest_subjects(misses, true).await {
-                    if subject.schema_type.to_lowercase().contains(&needle) {
+                    if contains_ci(&subject.schema_type) {
                         matched.insert(subject.subject);
                     }
                 }

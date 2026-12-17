@@ -1,4 +1,5 @@
 <script lang="ts">
+  const SI_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   import { announce, announceShown, focusAppContent } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
   import { NO_WORKSPACE } from '../../lib/labels';
@@ -48,10 +49,10 @@
 
   let cfg: SelfImprovementConfig | null = $state(null);
   let allowlistText = $state('');
-  let runs: ImprovementRun[] = $state([]);
+  let runs: ImprovementRun[] = $state.raw([]);
   let reviewsError = $state('');
   let runsError = $state('');
-  let pending: ImprovementEdit[] = $state([]);
+  let pending: ImprovementEdit[] = $state.raw([]);
   // The SAVED on/off state drives the calm “off” page, not the form toggle.
   let savedEnabled = $state(false);
   let loading = $state(false);
@@ -317,7 +318,7 @@
     evolving = true;
     evolveResult = null;
     try {
-      const { run_id } = await api.post<{ run_id: string }>(`/sessions/${activeSession.id}/evolve`);
+      const { run_id } = await api.post<{ run_id: string }>(`/sessions/${encodeURIComponent(activeSession.id)}/evolve`);
       // Poll until the run settles.
       let ticks = 0;
       let settled = false;
@@ -381,7 +382,7 @@
   function fmtDate(s: string | null): string {
     if (!s) return '';
     const d = new Date(s);
-    return Number.isNaN(d.getTime()) ? s : d.toLocaleString();
+    return Number.isNaN(d.getTime()) ? s : SI_TIME_FMT.format(d);
   }
 
   // a11y-6-01: announce at the state edge — a status element inserted

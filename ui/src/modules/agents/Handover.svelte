@@ -3,6 +3,7 @@
   // workspace — a freshly spawned CLI or an existing running one. Otto gathers
   // the source agent's recent work (+ git state), summarizes it, and types a
   // handover brief into the target. Optionally review/edit the brief first.
+  import { onDestroy } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
@@ -67,6 +68,8 @@
   let briefNote = $state('');
   let briefLoading = $state(false);
   let busy = $state(false);
+  let destroyed = false;
+  onDestroy(() => { destroyed = true; });
 
   async function requestClose(): Promise<void> {
     if (busy || briefLoading) return;
@@ -76,7 +79,7 @@
         confirmLabel: 'Discard',
         danger: true,
       });
-      if (!ok) return;
+      if (!ok || destroyed || busy || briefLoading) return;
     }
     onclose();
   }
@@ -109,12 +112,16 @@
   }
 
   async function generateBrief(): Promise<void> {
-    if (briefLoading || !canSubmit) return;
+    const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
+    const isBusy = () => typeof busy === 'boolean' && busy;
+    if (briefLoading || isBusy() || !canSubmit) return;
+    const targetSession = sessionId;
     briefLoading = true;
     briefNote = '';
     try {
       const options = { focus: focus.trim() || null, include_git: includeGit, fast };
-      const resp = await api.post<HandoverBriefResp>(`/sessions/${sessionId}/handover/brief`, options);
+      const resp = await api.post<HandoverBriefResp>(`/sessions/${encodeURIComponent(targetSession)}/handover/brief`, options);
+      if (isDestroyed() || sessionId !== targetSession) return;
       if (options.focus !== (focus.trim() || null) || options.include_git !== includeGit || options.fast !== fast) {
         toasts.info('Handover settings changed', 'Generate a new brief to review your latest changes.');
         return;
@@ -127,18 +134,20 @@
           : '';
       phase = 'review';
     } catch (e) {
-      toastError('Couldn’t generate brief', e);
+      if (!isDestroyed()) toastError('Couldn’t generate brief', e);
     } finally {
-      briefLoading = false;
+      if (!isDestroyed()) briefLoading = false;
     }
   }
 
   async function send(briefText: string | null): Promise<void> {
+    const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
     if (busy || !canSubmit) return;
     // Null tells the daemon to generate fresh context. A cleared review
     // must deliver only the focus note, or wait for the user to add text.
     const focusOnly = briefText !== null && !briefText.trim();
     if (focusOnly && !focus.trim()) return;
+    const targetSession = sessionId;
     busy = true;
     try {
       const req: HandoverReq = {
@@ -149,9 +158,9 @@
         fast,
         archive_source: archiveSource,
       };
-      const session = await api.post<Session>(`/sessions/${sessionId}/handover`, req);
+      const session = await api.post<Session>(`/sessions/${encodeURIComponent(targetSession)}/handover`, req);
       ws.addSession(session); // adds (if new) + navigates to the target session
-      onclose();
+      if (!isDestroyed()) onclose();
       const where = mode === 'new' ? `new ${provider} agent` : (session.title ?? 'the agent');
       toasts.success(
         'Handover started',
@@ -160,13 +169,17 @@
           : `Preparing the brief for ${where} — it’ll arrive shortly.`,
       );
     } catch (e) {
-      toastError('Couldn’t hand over the session', e);
+      if (!isDestroyed()) toastError('Couldn’t hand over the session', e);
     } finally {
-      busy = false;
+      if (!isDestroyed()) busy = false;
     }
   }
 
   async function primary(): Promise<void> {
+    const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
+    const isBriefLoading = () => typeof briefLoading === 'boolean' && briefLoading;
+    if (busy || isBriefLoading() || !canSubmit) return;
+    const targetSession = sessionId;
     const sending = phase === 'review' || !reviewBrief;
     if (sending && archiveSource) {
       const title = source?.title ?? 'this session';
@@ -174,7 +187,7 @@
         `Hand over and archive “${title}”? The source session closes when you confirm receipt.`,
         { title: 'Hand over and archive', confirmLabel: 'Hand over and archive', danger: true },
       );
-      if (!ok) return;
+      if (!ok || isDestroyed() || busy || isBriefLoading() || sessionId !== targetSession) return;
     }
     if (phase === 'review') {
       void send(brief);

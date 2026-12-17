@@ -39,7 +39,11 @@ export function attentionItems(
       out.push({ kind: 'approval', id: r.id, at: r.created_at ?? null, requestKind: r.kind });
     }
   }
-  out.sort((a, b) => (Date.parse(a.at ?? '') || Infinity) - (Date.parse(b.at ?? '') || Infinity));
+  if (out.length > 1) {
+    const keyed = out.map((item, idx) => ({ item, idx, ts: item.at ? (Date.parse(item.at) || Infinity) : Infinity }));
+    keyed.sort((a, b) => (a.ts - b.ts) || (a.idx - b.idx));
+    for (let i = 0; i < keyed.length; i++) out[i] = keyed[i].item;
+  }
   return secret ? [{ kind: 'secret', id: secret.request_id, at: null }, ...out] : out;
 }
 

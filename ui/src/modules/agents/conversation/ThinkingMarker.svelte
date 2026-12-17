@@ -7,6 +7,8 @@
   import Markdown from './Markdown.svelte';
   import { fmtTokens } from './format';
 
+  const THINK_INT_FMT = new Intl.NumberFormat();
+
   interface Props {
     /** Thinking blocks / Codex reasoning items this marker stands for. */
     count?: number;
@@ -53,7 +55,7 @@
         {codex
           ? 'Codex does not save its reasoning to the rollout — only that it happened.'
           : `${agentName === 'Claude' ? 'Claude Code' : agentName} does not save the reasoning text to the transcript — only that it happened.`}
-        {#if tokens}This response spent {tokens.toLocaleString()} tokens thinking.{/if}
+        {#if tokens}This response spent {THINK_INT_FMT.format(tokens)} tokens thinking.{/if}
       </p>
     {/if}
   {/if}

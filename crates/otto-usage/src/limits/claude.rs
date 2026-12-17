@@ -419,7 +419,7 @@ pub(crate) fn served(
 ) -> Option<(LimitStatus, DateTime<Utc>, Vec<WindowLimit>)> {
     let taken_at = e.windows.values().map(|w| w.observed_at).min()?;
     let mut list: Vec<(&String, &ClaudeWindow)> = e.windows.iter().collect();
-    list.sort_by_key(|(id, w)| (w.rank, (*id).clone()));
+    list.sort_by(|a, b| a.1.rank.cmp(&b.1.rank).then_with(|| a.0.cmp(b.0)));
     let windows = list
         .into_iter()
         .map(|(id, w)| {
@@ -704,5 +704,29 @@ mod tests {
         assert!(w[0].reset_since_snapshot);
         assert_eq!(w[0].used_percent, None);
         assert!(served(&ClaudeEntry::default(), t).is_none());
+    }
+
+    #[test]
+    fn perf_guard_served_sorts_windows_by_rank_then_id() {
+        let t = at("2026-11-12T10:00:00Z");
+        let mut e = ClaudeEntry::default();
+        for (id, rank) in [("z_win", 1), ("a_win", 1), ("primary", 0)] {
+            e.windows.insert(
+                id.into(),
+                ClaudeWindow {
+                    name: id.into(),
+                    minutes: Some(60),
+                    used_percent: 10.0,
+                    resets_at: None,
+                    observed_at: t,
+                    rank,
+                    active: true,
+                    severity: None,
+                },
+            );
+        }
+        let (_, _, windows) = served(&e, t).unwrap();
+        let ids: Vec<&str> = windows.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, vec!["primary", "a_win", "z_win"]);
     }
 }

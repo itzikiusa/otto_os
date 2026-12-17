@@ -9,12 +9,38 @@ export interface FirePreview {
   error: string;
 }
 
+const FIRE_FMT_CACHE_MAX = 64;
+const fireFmtByTz = new Map<string, Intl.DateTimeFormat | null>();
+const FALLBACK_FIRE_FMT = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
+function fireFmtFor(tz: string): Intl.DateTimeFormat | null {
+  if (fireFmtByTz.has(tz)) return fireFmtByTz.get(tz)!;
+  let fmt: Intl.DateTimeFormat | null = null;
+  try {
+    fmt = new Intl.DateTimeFormat(undefined, { timeZone: tz, weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  } catch {
+    fmt = null;
+  }
+  if (fireFmtByTz.size >= FIRE_FMT_CACHE_MAX) fireFmtByTz.clear();
+  fireFmtByTz.set(tz, fmt);
+  return fmt;
+}
+
 /** A fire time in the schedule's own timezone ("Mon, Oct 27, 09:00"). */
 export function fireLabel(at: string, tz: string): string {
+  const d = new Date(at);
+  const fmt = fireFmtFor(tz);
   try {
-    return new Date(at).toLocaleString(undefined, { timeZone: tz, weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return (fmt ?? FALLBACK_FIRE_FMT).format(d);
   } catch {
-    return new Date(at).toLocaleString();
+    return d.toString();
   }
 }
 

@@ -44,36 +44,47 @@
   );
   let k9sSheet = $state(false);
   let testing: Record<string, boolean> = $state({});
+  const removingIds = new Set<string>();
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
 
   function open(c: K8sCluster): void {
     router.go(`kubernetes/${encodeURIComponent(c.id)}`);
   }
 
   async function test(c: K8sCluster): Promise<void> {
+    if (testing[c.id] || (typeof destroyed === 'boolean' && destroyed)) return;
     testing = { ...testing, [c.id]: true };
     try {
       const r = await k8sApi.testCluster(c.id);
+      if (typeof destroyed === 'boolean' && destroyed) return;
       if (r.ok) toasts.success(`Reached ${c.name}`, `${r.server_version ?? ''} · ${r.latency_ms} ms`.trim());
       else toasts.error(`Couldn’t reach ${c.name}`, r.message);
       void k8s.loadCapabilities(c.id, true);
     } catch (e) {
-      toastError(`Couldn’t test ${c.name}`, e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError(`Couldn’t test ${c.name}`, e);
     } finally {
       testing = { ...testing, [c.id]: false };
     }
   }
 
   async function remove(c: K8sCluster): Promise<void> {
+    if ((typeof removingIds !== 'undefined' && removingIds.has(c.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
     const ok = await confirmer.ask(
       `Remove cluster “${c.name}”? Otto only forgets the row${c.source === 'kubeconfig' ? ' (your kubeconfig file is untouched)' : ' and removes the kubeconfig Otto wrote for it'}; nothing in the cluster changes.`,
       { title: 'Remove cluster', confirmLabel: 'Remove', danger: true },
     );
-    if (!ok) return;
+    if (!ok || (typeof removingIds !== 'undefined' && removingIds.has(c.id)) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (typeof removingIds !== 'undefined') removingIds.add(c.id);
     try {
       await k8s.deleteCluster(c.id);
-      toasts.success('Cluster removed', c.name);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toasts.success('Cluster removed', c.name);
     } catch (e) {
-      toastError('Couldn’t remove the cluster', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t remove the cluster', e);
+    } finally {
+      if (typeof removingIds !== 'undefined') removingIds.delete(c.id);
     }
   }
 

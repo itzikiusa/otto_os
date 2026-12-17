@@ -31,6 +31,12 @@
   let expanded = $state<boolean | null>(null);
   let panel: HTMLElement;
   let loadGeneration = 0;
+  let destroyed = false;
+
+  $effect(() => () => {
+    destroyed = true;
+    loadGeneration++;
+  });
 
   let data = $state<McpAutoApproveList | null>(null);
   let loading = $state(false);
@@ -85,6 +91,10 @@
   }
 
   async function setEnabled(rule: McpAutoApproveRule, enabled: boolean, input: HTMLInputElement): Promise<void> {
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) {
+      input.checked = rule.enabled;
+      return;
+    }
     if (
       enabled &&
       !(await confirmer.ask(
@@ -95,20 +105,26 @@
       input.checked = false;
       return;
     }
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) {
+      input.checked = rule.enabled;
+      return;
+    }
     busy = rule.id;
     try {
       await mcpCpExtraApi.updateAutoApprove(rule.id, { enabled });
+      if (typeof destroyed === 'boolean' && destroyed) return;
       await load();
-      onchange();
+      if (!(typeof destroyed === 'boolean' && destroyed)) onchange();
     } catch (e) {
       input.checked = rule.enabled;
-      toastError('Couldn’t update the rule', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t update the rule', e);
     } finally {
       busy = null;
     }
   }
 
   async function remove(rule: McpAutoApproveRule): Promise<void> {
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     if (
       !(await confirmer.ask(`Delete “${rule.name}”? Other rules for ${targetLabel(rule)} stay in effect.`, {
         title: 'Delete auto-approve rule',
@@ -117,14 +133,16 @@
       }))
     )
       return;
+    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
     busy = rule.id;
     try {
       await mcpCpExtraApi.deleteAutoApprove(rule.id);
+      if (typeof destroyed === 'boolean' && destroyed) return;
       toasts.success('Rule deleted', rule.name);
       await load();
-      onchange();
+      if (!(typeof destroyed === 'boolean' && destroyed)) onchange();
     } catch (e) {
-      toastError('Couldn’t delete the rule', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t delete the rule', e);
     } finally {
       busy = null;
     }

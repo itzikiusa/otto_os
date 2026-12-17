@@ -791,13 +791,28 @@ impl ConfluenceClient {
 /// - Otherwise → title contains-match, optionally filtered by space:
 ///   `type=page [and space="{key}"] and title ~ "{escaped_query}"`.
 ///   Inside the CQL string literal `"` becomes `\"` and `\` becomes `\\`.
+fn escape_cql_literal(q: &str) -> String {
+    let mut out = String::with_capacity(q.len());
+    let mut start = 0usize;
+    for (i, &b) in q.as_bytes().iter().enumerate() {
+        if b == b'\\' || b == b'"' {
+            out.push_str(&q[start..i]);
+            out.push('\\');
+            out.push(b as char);
+            start = i + 1;
+        }
+    }
+    out.push_str(&q[start..]);
+    out
+}
+
 pub fn build_page_cql(space_key: Option<&str>, query: &str) -> String {
     let q = query.trim();
     if q.chars().all(|c| c.is_ascii_digit()) && !q.is_empty() {
         return format!("type=page and id={q}");
     }
     // Escape CQL string literal: backslash first, then double-quote.
-    let escaped: String = q.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = escape_cql_literal(q);
 
     let space_clause = match space_key {
         Some(k) if !k.trim().is_empty() => format!(" and space=\"{}\"", k.trim()),
@@ -813,7 +828,7 @@ pub fn build_page_text_cql(space_key: Option<&str>, query: &str) -> String {
     if q.chars().all(|c| c.is_ascii_digit()) && !q.is_empty() {
         return format!("type=page and id={q}");
     }
-    let escaped: String = q.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = escape_cql_literal(q);
     let space_clause = match space_key {
         Some(k) if !k.trim().is_empty() => format!(" and space=\"{}\"", k.trim()),
         _ => String::new(),
@@ -1603,32 +1618,50 @@ pub fn storage_lossy_elements(storage: &str) -> Vec<String> {
         "ac:inline-comment-marker",
     ];
     const KNOWN_MACROS: [&str; 6] = ["code", "info", "note", "warning", "tip", "status"];
-    let lc = storage.to_ascii_lowercase();
-    let mut out: Vec<String> = Vec::new();
-    for tag in LOSSY_TAGS {
-        if lc.contains(&format!("<{tag}")) {
-            out.push(tag.to_string());
+    let bytes = storage.as_bytes();
+    let mut found_tags = [false; 6];
+    let mut macros: Vec<String> = Vec::new();
+    let mut seen_macros: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut pos = 0usize;
+    while let Some(rel) = storage[pos..].find('<') {
+        let start = pos + rel;
+        let tag_start = start + 1;
+        if starts_with_ci(storage, tag_start, "ac:structured-macro") {
+            let end = storage[start..]
+                .find('>')
+                .map(|i| start + i)
+                .unwrap_or(bytes.len());
+            let name = extract_attr(&storage[start..end], "ac:name")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if !KNOWN_MACROS.contains(&name.as_str()) {
+                let label = if name.is_empty() {
+                    "unnamed macro".to_string()
+                } else {
+                    format!("{name} macro")
+                };
+                if seen_macros.insert(label.clone()) {
+                    macros.push(label);
+                }
+            }
+            pos = end;
+            continue;
         }
-    }
-    let mut from = 0;
-    while let Some(rel) = lc[from..].find("<ac:structured-macro") {
-        let start = from + rel;
-        let end = lc[start..].find('>').map(|i| start + i).unwrap_or(lc.len());
-        let name = extract_attr(&storage[start..end], "ac:name")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if !KNOWN_MACROS.contains(&name.as_str()) {
-            let label = if name.is_empty() {
-                "unnamed macro".to_string()
-            } else {
-                format!("{name} macro")
-            };
-            if !out.contains(&label) {
-                out.push(label);
+        for (idx, tag) in LOSSY_TAGS.iter().enumerate() {
+            if !found_tags[idx] && starts_with_ci(storage, tag_start, tag) {
+                found_tags[idx] = true;
+                break;
             }
         }
-        from = end;
+        pos = tag_start;
     }
+    let mut out: Vec<String> = Vec::with_capacity(6 + macros.len());
+    for (idx, tag) in LOSSY_TAGS.iter().enumerate() {
+        if found_tags[idx] {
+            out.push((*tag).to_string());
+        }
+    }
+    out.extend(macros);
     out
 }
 
@@ -1663,23 +1696,30 @@ fn strip_tags(s: &str) -> String {
 }
 
 /// Extract the value of a named attribute from tag inner content.
-/// Handles both `name="value"` and `name='value'`.
+/// Handles both `name="value"` and `name='value'` with zero needle allocations.
 fn extract_attr(tag_inner: &str, attr: &str) -> Option<String> {
-    // Look for `attr="`  or `attr='`
-    let needle_dq = format!("{}=\"", attr);
-    let needle_sq = format!("{}='", attr);
-
-    if let Some(start) = tag_inner.find(&needle_dq) {
-        let after = &tag_inner[start + needle_dq.len()..];
-        let end = after.find('"').unwrap_or(after.len());
-        return Some(after[..end].to_string());
+    fn find_quoted<'a>(hay: &'a str, attr: &str, quote: u8) -> Option<&'a str> {
+        let mut from = 0usize;
+        let hb = hay.as_bytes();
+        while let Some(pos) = hay[from..].find(attr) {
+            let after_attr = from + pos + attr.len();
+            if hb.get(after_attr) == Some(&b'=') && hb.get(after_attr + 1) == Some(&quote) {
+                let val_start = after_attr + 2;
+                let rest = &hay[val_start..];
+                let end = rest.find(quote as char).unwrap_or(rest.len());
+                return Some(&rest[..end]);
+            }
+            from = after_attr.max(from + 1);
+            if attr.is_empty() {
+                break;
+            }
+        }
+        None
     }
-    if let Some(start) = tag_inner.find(&needle_sq) {
-        let after = &tag_inner[start + needle_sq.len()..];
-        let end = after.find('\'').unwrap_or(after.len());
-        return Some(after[..end].to_string());
+    if let Some(val) = find_quoted(tag_inner, attr, b'"') {
+        return Some(val.to_string());
     }
-    None
+    find_quoted(tag_inner, attr, b'\'').map(str::to_string)
 }
 
 /// Collapse runs of 3+ newlines into exactly 2.

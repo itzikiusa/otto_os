@@ -130,10 +130,10 @@ class IdeAgentSharedState {
   freshContext = $state<boolean>(false);
   reopening = $state<boolean>(false);
   composerText = $state('');
-  attachments = $state<ComposerFile[]>([]);
+  attachments = $state.raw<ComposerFile[]>([]);
   sending = $state(false);
   error = $state<string | null>(null);
-  contexts = $state<IdeContextChip[]>([]);
+  contexts = $state.raw<IdeContextChip[]>([]);
   appliedUndoByProposalId = $state<Record<string, string>>({});
   runtimeSession = $state<RuntimeSessionPort | null>(getIdeRuntimeSessionPort());
   composerUi = $state<RuntimeComposerUiPort | null>(getIdeRuntimeComposerUi());

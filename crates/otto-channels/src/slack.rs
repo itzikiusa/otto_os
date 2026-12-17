@@ -376,9 +376,30 @@ pub(crate) fn decode_slack_text(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    if !out.contains('&') {
+        return out;
+    }
+    let mut decoded = String::with_capacity(out.len());
+    let mut cursor = out.as_str();
+    while let Some(pos) = cursor.find('&') {
+        decoded.push_str(&cursor[..pos]);
+        let tail = &cursor[pos..];
+        if let Some(after) = tail.strip_prefix("&lt;") {
+            decoded.push('<');
+            cursor = after;
+        } else if let Some(after) = tail.strip_prefix("&gt;") {
+            decoded.push('>');
+            cursor = after;
+        } else if let Some(after) = tail.strip_prefix("&amp;") {
+            decoded.push('&');
+            cursor = after;
+        } else {
+            decoded.push('&');
+            cursor = &tail[1..];
+        }
+    }
+    decoded.push_str(cursor);
+    decoded
 }
 
 /// Message subtypes that announce channel membership changes rather than carry
@@ -409,7 +430,11 @@ fn is_human_edit(event: &serde_json::Value) -> bool {
     if message["hidden"].as_bool() == Some(true) {
         return false;
     }
-    let secs = |v: &serde_json::Value| v.as_str().and_then(|t| t.parse::<f64>().ok());
+    let secs = |v: &serde_json::Value| {
+        v.as_str()
+            .and_then(|t| t.parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n >= 0.0)
+    };
     let Some(edited) = secs(&message["edited"]["ts"]) else {
         return false;
     };
@@ -2390,5 +2415,26 @@ mod tests {
             }
         }
         assert_eq!(permits.len(), 8);
+    }
+
+    #[test]
+    fn is_human_edit_rejects_non_finite_and_negative_timestamps() {
+        let nan_edit = serde_json::json!({
+            "message": { "edited": { "ts": "NaN" } }
+        });
+        assert!(!is_human_edit(&nan_edit));
+        let inf_edit = serde_json::json!({
+            "message": { "edited": { "ts": "inf" } }
+        });
+        assert!(!is_human_edit(&inf_edit));
+        let neg_edit = serde_json::json!({
+            "message": { "edited": { "ts": "-1.0" } }
+        });
+        assert!(!is_human_edit(&neg_edit));
+        let valid_edit = serde_json::json!({
+            "event_ts": "1700000010.000100",
+            "message": { "edited": { "ts": "1700000005.000100" } }
+        });
+        assert!(is_human_edit(&valid_edit));
     }
 }

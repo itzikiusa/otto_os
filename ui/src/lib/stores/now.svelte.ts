@@ -83,10 +83,8 @@ export function nowMinute(): number {
 }
 
 function toMs(ts: number | string | Date): number {
-  if (typeof ts === 'number') return ts;
-  if (ts instanceof Date) return ts.getTime();
-  const n = Date.parse(ts);
-  return Number.isNaN(n) ? 0 : n;
+  const n = typeof ts === 'number' ? ts : ts instanceof Date ? ts.getTime() : Date.parse(ts);
+  return Number.isFinite(n) && Math.abs(n) <= 8.64e15 ? n : 0;
 }
 
 export interface RelOptions {
@@ -102,16 +100,19 @@ export interface RelOptions {
  * ONE relative-time formatter (content.md §7): pass `{ compact: true }` instead
  * of writing a local "3m" ladder.
  */
+const SHORT_DATE_FMT = new Intl.DateTimeFormat();
+
 export function rel(ts: number | string | Date, opts: RelOptions = {}): string {
   const t = toMs(ts);
   if (!t) return '';
   // Subscribe only as finely as the label can change. Under a minute it flips
-  // every second ("now", "5s", …), so it follows the 1 s tick; at ≥ 1 minute
-  // ("3m ago", "2h ago", "4d ago", date) it follows the 60 s minute tick
-  // instead, eliminating ~95%+ of app-wide 1 Hz reactive churn.
+  // every second ("now", "5s", …), at 1 min..30 days it follows the 60 s minute
+  // tick, and past 30 days the static date never changes on clock ticks.
   const cur = untrack(() => clock.ms);
+  const absCur = Math.abs(cur - t);
+  if (absCur >= 2_592_000_000) return SHORT_DATE_FMT.format(new Date(t));
   let nowMs: number;
-  if (Math.abs(cur - t) >= 60_000) {
+  if (absCur >= 60_000) {
     void clock.minuteMs;
     nowMs = cur;
   } else {
@@ -126,7 +127,7 @@ export function rel(ts: number | string | Date, opts: RelOptions = {}): string {
   else if (s < 3600) body = `${Math.floor(s / 60)}m`;
   else if (s < 86400) body = `${Math.floor(s / 3600)}h`;
   else if (s < 2592000) body = `${Math.floor(s / 86400)}d`;
-  else return new Date(t).toLocaleDateString();
+  else return SHORT_DATE_FMT.format(new Date(t));
   if (future) return `in ${body}`;
   return opts.compact ? body : `${body} ago`;
 }

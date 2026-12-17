@@ -20,6 +20,28 @@ const VOID = new Set([
 ]);
 /** Content copied verbatim (script/textarea) or CSS-formatted (style). */
 const RAW = new Set(['script', 'style', 'textarea', 'pre']);
+const rawCloseReCache = new Map<string, RegExp>();
+const inlineCloseReCache = new Map<string, RegExp>();
+
+function getRawCloseRe(name: string): RegExp {
+  let re = rawCloseReCache.get(name);
+  if (!re) {
+    if (rawCloseReCache.size >= 32) rawCloseReCache.clear();
+    re = new RegExp(`</\\s*${name}\\s*>`, 'gi');
+    rawCloseReCache.set(name, re);
+  }
+  return re;
+}
+
+function getInlineCloseRe(name: string): RegExp {
+  let re = inlineCloseReCache.get(name);
+  if (!re) {
+    if (inlineCloseReCache.size >= 64) inlineCloseReCache.clear();
+    re = new RegExp(`([^<]{0,80})</\\s*${name}\\s*>`, 'iy');
+    inlineCloseReCache.set(name, re);
+  }
+  return re;
+}
 /** Kept inline with their text ("<b>x</b>" stays one line when short). */
 const INLINE = new Set([
   'a',
@@ -152,10 +174,10 @@ export function formatHtml(src: string, indent = '  '): string {
     // Raw-content elements: copy verbatim to the matching close tag; <style>
     // additionally gets CSS re-indented (that's where minified mockups hurt).
     if (RAW.has(name) && !selfClosed) {
-      const closeRe = new RegExp(`</\\s*${name}\\s*>`, 'i');
-      const rest = src.slice(end);
-      const cm = closeRe.exec(rest);
-      const inner = cm ? rest.slice(0, cm.index) : rest;
+      const closeRe = getRawCloseRe(name);
+      closeRe.lastIndex = end;
+      const cm = closeRe.exec(src);
+      const inner = cm ? src.slice(end, cm.index) : src.slice(end);
       const closeTag = cm ? cm[0] : '';
       emit(tag);
       if (inner.trim()) {
@@ -175,8 +197,9 @@ export function formatHtml(src: string, indent = '  '): string {
 
     // Short inline element with plain text content → keep on one line.
     if (INLINE.has(name) && !selfClosed) {
-      const rest = src.slice(end);
-      const cm = new RegExp(`^([^<]{0,80})</\\s*${name}\\s*>`, 'i').exec(rest);
+      const inlineRe = getInlineCloseRe(name);
+      inlineRe.lastIndex = end;
+      const cm = inlineRe.exec(src);
       if (cm) {
         emit(tag + cm[1].replace(/\s+/g, ' ') + `</${name}>`);
         i = end + cm[0].length;

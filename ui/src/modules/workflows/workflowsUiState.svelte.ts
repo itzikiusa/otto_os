@@ -24,7 +24,7 @@ class WorkflowsUiState {
     if (!wsId || this.generating || !desc) return null;
     this.generating = true;
     try {
-      const wf = await api.post<Workflow>(`/workspaces/${wsId}/workflows/generate`, {
+      const wf = await api.post<Workflow>(`/workspaces/${encodeURIComponent(wsId)}/workflows/generate`, {
         description: desc,
       });
       this.prompt = '';

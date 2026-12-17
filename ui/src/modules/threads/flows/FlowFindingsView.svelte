@@ -27,12 +27,35 @@
   let verdict = $state('');
   /** Request evidence by id: the record, or the reason it couldn't load. */
   let requests = $state.raw<Record<string, SecurityRequestRecord | string>>({});
+  let requestsRunId = '';
+  let requestsGen = 0;
+  const requestsInFlight = new Set<string>();
+
+  $effect(() => {
+    const rid = snap.run.id;
+    if (rid === requestsRunId) return;
+    requestsRunId = rid;
+    requestsGen++;
+    requestsInFlight.clear();
+    requests = {};
+  });
+
   async function loadRequest(id: string): Promise<void> {
+    const runId = snap.run.id;
+    const gen = requestsGen;
+    const flightKey = `${runId}\0${id}`;
     if (requests[id] && typeof requests[id] !== 'string') return;
+    if (requestsInFlight.has(flightKey)) return;
+    requestsInFlight.add(flightKey);
     try {
-      requests = { ...requests, [id]: await getSecurityRequest(snap.run.id, id) };
+      const rec = await getSecurityRequest(runId, id);
+      if (gen !== requestsGen || snap.run.id !== runId) return;
+      requests = { ...requests, [id]: rec };
     } catch (e) {
+      if (gen !== requestsGen || snap.run.id !== runId) return;
       requests = { ...requests, [id]: loadErrorText(e) };
+    } finally {
+      requestsInFlight.delete(flightKey);
     }
   }
   const triaged = $derived(snap.findings.some((f) => f.verdict));

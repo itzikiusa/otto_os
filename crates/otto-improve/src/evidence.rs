@@ -4,7 +4,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use otto_core::{domain::Session, Result};
 use otto_state::{ImprovementsRepo, SessionsRepo};
 use otto_transcript::Provider;
@@ -187,8 +187,7 @@ pub(crate) async fn collect(
             digest = next_digest;
         }
     }
-    let since =
-        otto_state::convert::fmt(Utc::now() - Duration::hours(i64::from(lookback_hours.max(1))));
+    let since = otto_state::convert::fmt(crate::config::lookback_since(lookback_hours, Utc::now()));
     let trail = improvements
         .learning_trail(&session.id, checkpoint.trail_id.as_deref(), &since)
         .await?;

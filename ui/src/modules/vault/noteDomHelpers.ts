@@ -414,10 +414,14 @@ export function attachDiagramToolbar(
   zoomBtn.textContent = 'Zoom';
   zoomBtn.title = 'Open diagram full size';
   zoomBtn.setAttribute('aria-label', 'Zoom diagram');
+  let lastZoomUrl: string | null = null;
   zoomBtn.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (lastZoomUrl) URL.revokeObjectURL(lastZoomUrl);
     const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
-    onZoom(URL.createObjectURL(blob), kind);
+    const nextUrl = URL.createObjectURL(blob);
+    lastZoomUrl = nextUrl;
+    onZoom(nextUrl, kind);
   });
 
   const copyBtn = document.createElement('button');

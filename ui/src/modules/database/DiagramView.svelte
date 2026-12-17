@@ -40,7 +40,7 @@
   const DEFAULT_SHOWN = 12;
 
   // ── State ──────────────────────────────────────────────────────────────────
-  let databases = $state<{ name: string; path: string }[]>([]);
+  let databases = $state.raw<{ name: string; path: string }[]>([]);
   let selectedDb = $state<string>(''); // db path (NodePath id, e.g. `db:shop`)
   // Raw: the graph is only ever replaced wholesale — a deep proxy made every
   // edge/column read on the drag path go through the proxy traps.

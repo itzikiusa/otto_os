@@ -128,34 +128,45 @@ export function editKey(
   return { reason: `“${table}” has no primary key or unique NOT NULL key in this result, so rows can’t be safely targeted for edits.` };
 }
 
+const LIT_BS = "'(?:[^'\\\\]|\\\\.|'')*'";
+const LIT_STD = "'(?:[^']|'')*'";
+const STRIP_COMMENTS_BS_RE = new RegExp(`(${LIT_BS}|"(?:[^"]|"")*"|\`(?:[^\`]|\`\`)*\`)|--[^\\n]*|/\\*[\\s\\S]*?\\*/`, 'g');
+const STRIP_COMMENTS_STD_RE = new RegExp(`(${LIT_STD}|"(?:[^"]|"")*"|\`(?:[^\`]|\`\`)*\`)|--[^\\n]*|/\\*[\\s\\S]*?\\*/`, 'g');
+const LIT_BS_RE = new RegExp(LIT_BS, 'g');
+const LIT_STD_RE = new RegExp(LIT_STD, 'g');
+const IDENT_PG = '(?:[A-Za-z_$][\\w$]*|"(?:[^"]|"")+")';
+const IDENT_OTHER = '(?:[A-Za-z_$][\\w$]*|`(?:[^`]|``)+`|"(?:[^"]|"")+")';
+const SELECT_PG_RE = new RegExp(`^select\\s+(.+?)\\s+from\\s+(${IDENT_PG})(?:\\s*\\.\\s*(${IDENT_PG}))?(?=\\s|$)([\\s\\S]*)$`, 'i');
+const SELECT_OTHER_RE = new RegExp(`^select\\s+(.+?)\\s+from\\s+(${IDENT_OTHER})(?:\\s*\\.\\s*(${IDENT_OTHER}))?(?=\\s|$)([\\s\\S]*)$`, 'i');
+const DIRECT_PG_RE = new RegExp(`^${IDENT_PG}$`);
+const DIRECT_OTHER_RE = new RegExp(`^${IDENT_OTHER}$`);
+
 /** Parse a simple SELECT … FROM <table>. Returns {db, table} or null. */
 export function parseSimpleSelect(sql: string, engine: DbEngine | null = null): { db: string | null; table: string } | null {
   // Comments go (strings and quoted names kept as written, C-263); string
   // bodies are blanked for the keyword test, so `'a--b'` or `-- JOIN` count for nothing.
-  const lit = backslashEscapes(engine) ? "'(?:[^'\\\\]|\\\\.|'')*'" : "'(?:[^']|'')*'";
+  const bs = backslashEscapes(engine);
   const s = sql
-    .replace(new RegExp(`(${lit}|"(?:[^"]|"")*"|\`(?:[^\`]|\`\`)*\`)|--[^\\n]*|/\\*[\\s\\S]*?\\*/`, 'g'), (_m, q) => q ?? ' ')
+    .replace(bs ? STRIP_COMMENTS_BS_RE : STRIP_COMMENTS_STD_RE, (_m, q) => q ?? ' ')
     .trim().replace(/;\s*$/, '');
   // This is a deliberately small grammar, not a general SQL parser. Editing
   // requires a proven base-column name for BOTH SET and the primary-key WHERE.
   // Aliases, expressions and table modifiers remain read-only.
-  if (/;|\bjoin\b|\bgroup\s+by\b|\bunion\b|\bdistinct\b|\bhaving\b/i.test(s.replace(new RegExp(lit, 'g'), "''"))) return null;
+  if (/;|\bjoin\b|\bgroup\s+by\b|\bunion\b|\bdistinct\b|\bhaving\b/i.test(s.replace(bs ? LIT_BS_RE : LIT_STD_RE, "''"))) return null;
   // A quoted name holds any character but its quote, which it doubles (C-285).
-  const ident = engine === 'postgres'
-    ? '(?:[A-Za-z_$][\\w$]*|"(?:[^"]|"")+")'
-    : '(?:[A-Za-z_$][\\w$]*|`(?:[^`]|``)+`|"(?:[^"]|"")+")';
-  const match = s.match(new RegExp(`^select\\s+(.+?)\\s+from\\s+(${ident})(?:\\s*\\.\\s*(${ident}))?(?=\\s|$)([\\s\\S]*)$`, 'i'));
+  const isPg = engine === 'postgres';
+  const match = s.match(isPg ? SELECT_PG_RE : SELECT_OTHER_RE);
   if (!match) return null;
-  const unquote = (v: string) => engine === 'postgres' && !v.startsWith('"')
+  const unquote = (v: string) => isPg && !v.startsWith('"')
     ? v.toLowerCase()
     : /^[`"]/.test(v) ? v.slice(1, -1).replaceAll(v[0] + v[0], v[0]) : v;
   const projection = match[1].trim();
   // MySQL's default mode treats "id" as a string literal, whose result
   // column is also named id. Only PostgreSQL proves identifier semantics.
-  if (engine !== 'postgres' && projection.includes('"')) return null;
+  if (!isPg && projection.includes('"')) return null;
   if (projection !== '*') {
     const names = projection.split(',').map((part) => part.trim());
-    const direct = new RegExp(`^${ident}$`);
+    const direct = isPg ? DIRECT_PG_RE : DIRECT_OTHER_RE;
     if (!names.every((name) => direct.test(name))) return null;
     if (new Set(names.map((name) => unquote(name).toLowerCase())).size !== names.length) return null;
   }

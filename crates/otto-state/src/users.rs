@@ -119,6 +119,42 @@ impl UsersRepo {
         row_to_user(&r)
     }
 
+    /// Batch-resolve `(id -> display_name)` for many user IDs in chunked `IN (...)`
+    /// queries instead of N sequential `get()` calls. Missing IDs are omitted.
+    pub async fn display_names_by_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let mut unique: Vec<&str> = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(id.as_str()) {
+                unique.push(id.as_str());
+            }
+        }
+        let mut out = std::collections::HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(500) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+                sqlx::QueryBuilder::new("SELECT id, display_name FROM users WHERE id IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for id in chunk {
+                    sep.push_bind(*id);
+                }
+            }
+            qb.push(")");
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("user display names"))?;
+            for r in rows {
+                out.insert(r.get::<String, _>("id"), r.get::<String, _>("display_name"));
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn get_by_username(&self, username: &str) -> Result<UserRecord> {
         let r = sqlx::query("SELECT * FROM users WHERE username = ?")
             .bind(username)
@@ -205,5 +241,38 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn perf_guard_display_names_by_ids_batches_in_single_query() {
+        let pool = crate::db::test_pool().await;
+        let users = UsersRepo::new(pool.clone());
+        let mut ids = Vec::new();
+        for i in 0..20 {
+            let u = users
+                .create(&format!("u{i}"), "hash", &format!("User {i}"), false)
+                .await
+                .unwrap();
+            ids.push(u.id);
+        }
+        let mut req = ids.clone();
+        req.push(ids[0].clone());
+        req.push("missing-user".into());
+
+        let probe = pool.statement_probe();
+        probe.reset();
+        assert!(users.display_names_by_ids(&[]).await.unwrap().is_empty());
+        assert_eq!(probe.take().len(), 0);
+
+        let map = users.display_names_by_ids(&req).await.unwrap();
+        assert_eq!(
+            probe.take().len(),
+            1,
+            "20 user display names must resolve in 1 SQL query"
+        );
+        assert_eq!(map.len(), 20);
+        assert_eq!(map.get(&ids[0]).map(String::as_str), Some("User 0"));
+        assert_eq!(map.get(&ids[19]).map(String::as_str), Some("User 19"));
+        assert!(!map.contains_key("missing-user"));
     }
 }

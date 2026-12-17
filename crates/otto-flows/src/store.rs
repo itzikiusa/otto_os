@@ -349,23 +349,32 @@ impl Store {
 
     pub async fn seed_presets(&self, rows: &[FlowPreset]) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut existing_map: std::collections::HashMap<String, (Option<String>, String)> =
+            std::collections::HashMap::with_capacity(rows.len());
+        for chunk in rows.chunks(500) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+                "SELECT id, created_by, updated_at FROM thread_flow_presets WHERE id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for row in chunk {
+                sep.push_bind(&row.id);
+            }
+            qb.push(")");
+            let fetched: Vec<(String, Option<String>, String)> =
+                qb.build_query_as().fetch_all(&mut *tx).await.map_err(db)?;
+            for (id, created_by, updated_at) in fetched {
+                existing_map.insert(id, (created_by, updated_at));
+            }
+        }
+        // Compare instants, not text: stored rows say `Z`, chrono writes `+00:00`.
+        let factory =
+            |at: &str| chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| t.timestamp() == 0);
         for row in rows {
-            let existing = sqlx::query_as::<_, (Option<String>, String)>(
-                "SELECT created_by, updated_at FROM thread_flow_presets WHERE id = ?",
-            )
-            .bind(&row.id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db)?;
-            // Compare instants, not text: stored rows say `Z`, chrono writes `+00:00`.
-            let factory = |at: &str| {
-                chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| t.timestamp() == 0)
-            };
-            match existing {
+            match existing_map.get(&row.id) {
                 None => put(&mut tx, row).await?,
                 // Refresh untouched factory built-ins so new defaults (e.g. unlimited step time)
                 // reach existing databases without clobbering user edits or workspace overrides.
-                Some((None, updated_at)) if factory(&updated_at) => put(&mut tx, row).await?,
+                Some((None, updated_at)) if factory(updated_at) => put(&mut tx, row).await?,
                 Some(_) => {}
             }
         }
@@ -632,7 +641,8 @@ async fn record(conn: &mut SqliteConnection, run: &str, payloads: &mut Payloads)
     for (kind, value) in payloads.iter_mut() {
         let checkpoint = *kind == "checkpoint";
         let limit = if checkpoint { 128 * 1024 } else { 64 * 1024 };
-        if value.to_string().len() > limit {
+        let mut serialized = value.to_string();
+        if serialized.len() > limit {
             // Never fail a commit on one oversized text: clip it, keeping
             // a checkpoint's key intact (the envelope is well under 1 KiB).
             tracing::warn!(%run, %kind, "clipping an oversized Thread Flow audit payload");
@@ -652,11 +662,12 @@ async fn record(conn: &mut SqliteConnection, run: &str, payloads: &mut Payloads)
             if !checkpoint && let Value::Object(map) = value {
                 map.insert("_clipped".into(), Value::Bool(true));
             }
+            serialized = value.to_string();
         }
         if checkpoint && let Some(key) = value["key"].as_str() {
             keys.push(key.to_string());
         }
-        events.push((*kind, value.to_string()));
+        events.push((*kind, serialized));
     }
     sqlx::query(
         "INSERT INTO thread_flow_events (run_id, kind, payload_json, created_at)

@@ -196,8 +196,8 @@
   // Display position → ORIGINAL column index. Everything row-side (values,
   // edits, menus, filters) keeps speaking original indices. Pinned columns
   // lead `cols` so their sticky offsets stack cleanly from the row-number edge.
-  let order = $state<number[]>([]);
-  let pinnedCols = $state<number[]>([]);
+  let order = $state.raw<number[]>([]);
+  let pinnedCols = $state.raw<number[]>([]);
   const baseCols = $derived(
     visibleOrder(order.length === result.columns.length ? order : result.columns.map((_c, i) => i), result.columns, hidden),
   );

@@ -110,7 +110,7 @@
   let selectedEffort = $state<EffortLevel | null>(null);
   let interactionMode = $state<InteractionMode>('full');
   let prompt = $state('');
-  let stageContext = $state<ComposerContext[]>([]);
+  let stageContext = $state.raw<ComposerContext[]>([]);
   let ownError = $state('');
   let busy = $state(false);
   let composerBoxEl = $state<HTMLDivElement | null>(null);

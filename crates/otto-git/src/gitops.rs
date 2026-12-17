@@ -196,7 +196,12 @@ impl LocalGit {
             return Err(Error::Conflict(format!("branch {branch} already exists")));
         }
         let path = sibling_worktree_path(self.path(), branch);
-        if tokio::fs::try_exists(&path).await.unwrap_or(true) {
+        let path_occupied = match tokio::fs::symlink_metadata(&path).await {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        };
+        if path_occupied {
             return Err(Error::Conflict(format!(
                 "{} already exists",
                 path.display()
@@ -369,6 +374,17 @@ impl LocalGit {
                 None
             }
         });
+        let mut remote_branch_suffixes: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(remote_refs.len());
+        for r in &remote_refs {
+            let mut rest = r.as_str();
+            while let Some((_, tail)) = rest.split_once('/') {
+                if !tail.is_empty() {
+                    remote_branch_suffixes.insert(tail);
+                }
+                rest = tail;
+            }
+        }
         for w in rows.iter_mut() {
             w.base = base_ref.clone();
             if w.prunable || w.head.is_empty() {
@@ -383,9 +399,8 @@ impl LocalGit {
                         (w.ahead, w.behind) = (a, b);
                     }
                 }
-                let suffix = format!("/{branch}");
                 w.on_remote = (w.upstream.is_some() && !w.upstream_gone)
-                    || remote_refs.iter().any(|r| r.ends_with(&suffix));
+                    || remote_branch_suffixes.contains(branch.as_str());
             }
         }
         // Compute all worktrees' `(unmerged, unpushed)` counts in ONE `git2`

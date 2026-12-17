@@ -19,10 +19,29 @@ pub struct RerankSignals {
 
 /// Apply light priors on top of the fused base score.
 pub fn rerank_score(base: f32, s: &RerankSignals, half_life_days: f32) -> f32 {
-    let recency = 0.5f32.powf(s.recency_days / half_life_days.max(0.1));
-    let usage = (1.0 + s.access_count as f32).ln();
+    let base = if base.is_finite() { base } else { 0.0 };
+    let recency_days = if s.recency_days.is_finite() {
+        s.recency_days.max(0.0)
+    } else {
+        0.0
+    };
+    let half_life = if half_life_days.is_finite() {
+        half_life_days.max(0.1)
+    } else {
+        30.0
+    };
+    let recency = 0.5f32.powf(recency_days / half_life);
+    let usage = (1.0 + s.access_count.max(0) as f32).ln();
+    let unit = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let quality = unit(s.confidence) * unit(s.salience);
     let scope = if s.scope_match { 0.15 } else { 0.0 };
-    base * (1.0 + 0.3 * recency + 0.05 * usage + 0.2 * (s.confidence * s.salience)) + scope
+    base * (1.0 + 0.3 * recency + 0.05 * usage + 0.2 * quality) + scope
 }
 
 /// Render already-ranked [`MemoryHit`]s into a tight, provenance-cited
@@ -139,10 +158,24 @@ fn short_date(ts: &str) -> Option<&str> {
 /// Defang inline text so code fences, newlines, and control characters cannot
 /// break markdown structure or inject instructions.
 fn defang_inline(s: &str) -> String {
-    s.replace('`', "ʼ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if word.contains('`') {
+            for ch in word.chars() {
+                if ch == '`' {
+                    out.push('ʼ');
+                } else {
+                    out.push(ch);
+                }
+            }
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
 }
 
 /// Truncate `s` to at most `max_bytes` on a UTF-8 char boundary, appending `…`
@@ -256,5 +289,40 @@ mod tests {
             md.len()
         );
         assert!(std::str::from_utf8(md.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn rerank_score_handles_negative_access_count_and_non_finite_inputs() {
+        let neg_one = RerankSignals {
+            recency_days: 1.0,
+            access_count: -1,
+            confidence: 0.8,
+            salience: 0.8,
+            scope_match: false,
+        };
+        let neg_five = RerankSignals {
+            recency_days: f32::NAN,
+            access_count: -5,
+            confidence: f32::NAN,
+            salience: f32::INFINITY,
+            scope_match: true,
+        };
+        let s1 = rerank_score(1.0, &neg_one, 30.0);
+        let s2 = rerank_score(1.0, &neg_five, f32::NAN);
+        assert!(s1.is_finite() && s1 > 0.0, "access_count=-1 produced {s1}");
+        assert!(
+            s2.is_finite() && s2 > 0.0,
+            "non-finite inputs produced {s2}"
+        );
+    }
+
+    #[test]
+    fn perf_guard_defang_inline_single_pass_parity() {
+        assert_eq!(
+            defang_inline("  foo   bar\n\t`code`\rbaz  "),
+            "foo bar ʼcodeʼ baz"
+        );
+        assert_eq!(defang_inline("plain"), "plain");
+        assert_eq!(defang_inline("   "), "");
     }
 }

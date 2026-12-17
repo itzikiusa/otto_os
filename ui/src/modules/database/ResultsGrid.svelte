@@ -751,7 +751,7 @@
   const sorting = $derived(sortCol !== null && sortDir !== null);
 
   /** Secondary sort keys after sortCol / sortDir (Shift+click a header, C-218). */
-  let sortThen = $state<SortKey[]>([]);
+  let sortThen = $state.raw<SortKey[]>([]);
   const sortKeys = $derived<SortKey[]>(sortCol !== null && sortDir !== null ? [{ col: sortCol, dir: sortDir }, ...sortThen] : []);
   function setSort(col: number | null, dir: 'asc' | 'desc' | null = null): void { [sortCol, sortDir, sortThen] = [col, col === null ? null : dir, []]; }
   function cycleSort(colIndex: number, add = false): void {

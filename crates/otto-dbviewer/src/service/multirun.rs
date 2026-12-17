@@ -251,9 +251,10 @@ impl DbViewerService {
         }
 
         // Resolve every target's connection; one engine for the whole run.
-        let mut conns: Vec<Connection> = Vec::new();
+        let mut conns: Vec<Connection> = Vec::with_capacity(spec.targets.len());
         let mut engine: Option<Engine> = None;
-        let mut seen: Vec<(Id, Option<String>)> = Vec::new();
+        let mut seen: std::collections::HashSet<(Id, Option<String>)> =
+            std::collections::HashSet::with_capacity(spec.targets.len());
         for t in &spec.targets {
             let conn = self.connections.get(&t.connection_id).await?;
             let e = Engine::from_kind(conn.kind).ok_or_else(|| {
@@ -278,13 +279,12 @@ impl DbViewerService {
                 t.connection_id.clone(),
                 crate::access::canonical_node(t.node.as_deref()),
             );
-            if seen.contains(&key) {
+            if !seen.insert(key.clone()) {
                 return Err(Error::Invalid(format!(
                     "target '{}' is listed twice",
                     target_label(&conn, key.1.as_deref())
                 )));
             }
-            seen.push(key);
             if t.cluster_mode == ClusterMode::Custom {
                 let name = t.cluster_name.as_deref().map(str::trim).unwrap_or("");
                 if !cluster::valid_cluster_name(name) {
@@ -303,9 +303,13 @@ impl DbViewerService {
         // the script never uses would just repeat the same statement.
         let mode = PlaceholderMode::for_engine(engine);
         let placeholders = params::placeholder_names(template, mode);
+        let param_names: std::collections::HashSet<&str> =
+            spec.params.iter().map(|p| p.name.as_str()).collect();
+        let placeholder_set: std::collections::HashSet<&str> =
+            placeholders.iter().map(String::as_str).collect();
         let missing: Vec<String> = placeholders
             .iter()
-            .filter(|n| !spec.params.iter().any(|p| &p.name == *n))
+            .filter(|n| !param_names.contains(n.as_str()))
             .map(|n| format!(":{n}"))
             .collect();
         if !missing.is_empty() {
@@ -316,7 +320,7 @@ impl DbViewerService {
         }
         let mut warnings = Vec::new();
         for p in &spec.params {
-            if !placeholders.contains(&p.name) {
+            if !placeholder_set.contains(p.name.as_str()) {
                 if p.values.len() > 1 {
                     return Err(Error::Invalid(format!(
                         "parameter `{}` is not used by the script — sweeping it would run the \
@@ -618,7 +622,7 @@ impl DbViewerService {
             .collect();
         let db = Scope::parse(node).and_then(|s| s.database().map(str::to_string));
         let where_db = match db {
-            Some(name) => format!("'{}'", name.replace('\\', "\\\\").replace('\'', "\\'")),
+            Some(name) => params::quote_escaped_single_pass(&name, b'\'', b'\\', b'\'', true),
             None => "currentDatabase()".into(),
         };
         let engine = self
@@ -662,7 +666,8 @@ impl DbViewerService {
         }
         let mut conns: Vec<Connection> = Vec::with_capacity(spec.targets.len());
         let mut engine: Option<Engine> = None;
-        let mut seen: Vec<(Id, Option<String>)> = Vec::with_capacity(spec.targets.len());
+        let mut seen: std::collections::HashSet<(Id, Option<String>)> =
+            std::collections::HashSet::with_capacity(spec.targets.len());
         for t in &spec.targets {
             let conn = self.connections.get(&t.connection_id).await?;
             let e = Engine::from_kind(conn.kind).ok_or_else(|| {
@@ -687,13 +692,12 @@ impl DbViewerService {
                 t.connection_id.clone(),
                 crate::access::canonical_node(t.node.as_deref()),
             );
-            if seen.contains(&key) {
+            if !seen.insert(key.clone()) {
                 return Err(Error::Invalid(format!(
                     "target '{}' is listed twice",
                     target_label(&conn, key.1.as_deref())
                 )));
             }
-            seen.push(key);
             if t.cluster_mode == ClusterMode::Custom {
                 let name = t.cluster_name.as_deref().map(str::trim).unwrap_or("");
                 if !cluster::valid_cluster_name(name) {
@@ -709,9 +713,13 @@ impl DbViewerService {
         let engine = engine.expect("at least one target");
         let mode = PlaceholderMode::for_engine(engine);
         let placeholders = params::placeholder_names(template_sql, mode);
+        let param_names: std::collections::HashSet<&str> =
+            spec.params.iter().map(|p| p.name.as_str()).collect();
+        let placeholder_set: std::collections::HashSet<&str> =
+            placeholders.iter().map(String::as_str).collect();
         let missing: Vec<String> = placeholders
             .iter()
-            .filter(|n| !spec.params.iter().any(|p| &p.name == *n))
+            .filter(|n| !param_names.contains(n.as_str()))
             .map(|n| format!(":{n}"))
             .collect();
         if !missing.is_empty() {
@@ -721,7 +729,7 @@ impl DbViewerService {
             )));
         }
         for p in &spec.params {
-            if !placeholders.contains(&p.name) && p.values.len() > 1 {
+            if !placeholder_set.contains(p.name.as_str()) && p.values.len() > 1 {
                 return Err(Error::Invalid(format!(
                     "parameter `{}` is not used by the script — sweeping it would run the \
                      same statement {} times",

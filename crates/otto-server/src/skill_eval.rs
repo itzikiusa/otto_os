@@ -204,10 +204,11 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
     let name = archive.to_string_lossy().to_lowercase();
     let status = if name.ends_with(".zip") {
         std::process::Command::new("unzip")
-            .arg("-o")
+            .args(["-o", "-P", ""])
             .arg(archive)
             .arg("-d")
             .arg(dest)
+            .stdin(std::process::Stdio::null())
             .status()
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".gz") {
         // `tar -xzf` handles .tar.gz/.tgz; for a bare .gz tar still unwraps a
@@ -217,6 +218,7 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
             .arg(archive)
             .arg("-C")
             .arg(dest)
+            .stdin(std::process::Stdio::null())
             .status()
     } else {
         return Err(Error::Invalid(format!(
@@ -1688,12 +1690,12 @@ async fn run_skill_eval_core(
         iter_composites
             .iter()
             .cloned()
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .max_by(|a, b| cmp_finite_score(a.1, b.1))
             .unwrap_or((1, 0.0))
     } else {
         history
             .iter()
-            .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+            .max_by(|a, b| cmp_finite_score(a.2, b.2))
             .map(|(i, _, s)| (*i, *s))
             .unwrap_or((1, 0.0))
     };
@@ -1913,12 +1915,10 @@ fn build_validation_prompt(
     const DIFF_CAP: usize = 6_000;
     let diff_section = match diff_context {
         Some(d) if !d.trim().is_empty() => {
-            let capped: String = d.chars().take(DIFF_CAP).collect();
-            let truncation_note = if d.chars().count() > DIFF_CAP {
-                "\n[… diff truncated …]"
-            } else {
-                ""
-            };
+            let (capped, truncation_note) = d
+                .char_indices()
+                .nth(DIFF_CAP)
+                .map_or((d, ""), |(at, _)| (&d[..at], "\n[… diff truncated …]"));
             format!(
                 "\nPre-computed diff (use this rather than re-running `git diff`):\n\
                  ```\n{capped}{truncation_note}\n```\n"
@@ -2574,6 +2574,11 @@ async fn get_promote_gate(
     Ok(Json(iteration_gate(&ctx, &eval, it).await))
 }
 
+fn cmp_finite_score(a: f64, b: f64) -> std::cmp::Ordering {
+    let f = |x: f64| if x.is_finite() { x } else { f64::NEG_INFINITY };
+    f(a).total_cmp(&f(b))
+}
+
 /// The named iteration, or the run's best, or the highest-composite one.
 fn pick_iteration<'a>(
     eval: &'a SkillEval,
@@ -2590,7 +2595,7 @@ fn pick_iteration<'a>(
     eval.iterations.iter().max_by(|a, b| {
         let sa = a.scoring.as_ref().map(|s| s.composite).unwrap_or(a.score);
         let sb = b.scoring.as_ref().map(|s| s.composite).unwrap_or(b.score);
-        sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+        cmp_finite_score(sa, sb)
     })
 }
 
@@ -3549,6 +3554,16 @@ mod tests {
             (3, "z".into(), 70.0),
         ];
         assert_eq!(best_iter(&h), 2);
+    }
+
+    #[test]
+    fn cmp_finite_score_never_crowns_nan_over_finite_winner() {
+        let a = [(1, 0.85_f64), (2, f64::NAN)];
+        let b = [(1, f64::NAN), (2, 0.85_f64)];
+        let win_a = a.iter().copied().max_by(|x, y| cmp_finite_score(x.1, y.1));
+        let win_b = b.iter().copied().max_by(|x, y| cmp_finite_score(x.1, y.1));
+        assert_eq!(win_a, Some((1, 0.85)));
+        assert_eq!(win_b, Some((2, 0.85)));
     }
 }
 

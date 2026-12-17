@@ -131,10 +131,11 @@ export function foldAll(open: boolean): FoldState {
 }
 
 /** The stage and its ancestors (open them all to reveal a line inside). */
-export function stageChain(outline: JenkinsLogOutline, id: number): number[] {
-  const byId = new Map(outline.stages.map((s) => [s.id, s]));
+export function stageChain(outline: JenkinsLogOutline, id: number, byId?: ReadonlyMap<number, JenkinsLogStage>): number[] {
+  const map = byId ?? new Map(outline.stages.map((s) => [s.id, s]));
   const out: number[] = [];
-  for (let s = byId.get(id); s && s.kind !== 'root'; s = s.parent === undefined ? undefined : byId.get(s.parent)) out.unshift(s.id);
+  for (let s = map.get(id); s && s.kind !== 'root'; s = s.parent === undefined ? undefined : map.get(s.parent)) out.push(s.id);
+  out.reverse();
   return out;
 }
 
@@ -224,10 +225,10 @@ export function buildRows(d: LogData, f: FoldState, o: RowOptions): Row[] {
 }
 
 /** "Build › Unit": a stage's path (the root has none). */
-export function stagePath(outline: JenkinsLogOutline, id: number): string {
-  const byId = new Map(outline.stages.map((s) => [s.id, s]));
-  return stageChain(outline, id)
-    .map((s) => byId.get(s)?.name ?? '')
+export function stagePath(outline: JenkinsLogOutline, id: number, byId?: ReadonlyMap<number, JenkinsLogStage>): string {
+  const map = byId ?? new Map(outline.stages.map((s) => [s.id, s]));
+  return stageChain(outline, id, map)
+    .map((s) => map.get(s)?.name ?? '')
     .join(' › ');
 }
 
@@ -237,12 +238,23 @@ export function buildFilterRows(
   f: { hits: { line: number; stage: number; block: number; text: string; ts?: number }[]; blocks: ReadonlyMap<number, JenkinsLogBlock>; next?: number },
 ): Row[] {
   const out: Row[] = [];
+  const byId = new Map<number, JenkinsLogStage>();
+  for (let i = 0; i < outline.stages.length; i++) {
+    const s = outline.stages[i];
+    byId.set(s.id, s);
+  }
+  const pathCache = new Map<number, string>();
   let at = '';
   for (const h of f.hits) {
     const here = `${h.stage}/${h.block}`;
     if (here !== at) {
       at = here;
-      out.push({ t: 'ctx', key: `c${h.line}`, depth: 0, line: h.line, path: stagePath(outline, h.stage), block: f.blocks.get(h.block) });
+      let path = pathCache.get(h.stage);
+      if (path === undefined) {
+        path = stagePath(outline, h.stage, byId);
+        pathCache.set(h.stage, path);
+      }
+      out.push({ t: 'ctx', key: `c${h.line}`, depth: 0, line: h.line, path, block: f.blocks.get(h.block) });
     }
     out.push({ t: 'hit', key: `h${h.line}`, depth: 1, line: h.line, text: h.text, ts: h.ts });
   }
@@ -311,15 +323,29 @@ export function stepHit(k: number, step: number, count: number): number {
  *  windows must be dropped. Stages not loaded, or not loaded to their end,
  *  cost nothing. */
 export function tailPatches(prev: JenkinsLogOutline, next: JenkinsLogOutline, pages: ReadonlyMap<number, StagePage>): { stages: number[]; lines: boolean } {
-  const before = new Map(prev.stages.map((s) => [s.id, s]));
+  const before = new Map<number, JenkinsLogStage>();
+  for (let i = 0; i < prev.stages.length; i++) before.set(prev.stages[i].id, prev.stages[i]);
+  // Index child end lines by parent once so the check below stays O(S) instead of O(S²).
+  const childEnds = new Map<number, Set<number>>();
+  for (let i = 0; i < next.stages.length; i++) {
+    const c = next.stages[i];
+    if (c.parent === undefined) continue;
+    let ends = childEnds.get(c.parent);
+    if (!ends) {
+      ends = new Set();
+      childEnds.set(c.parent, ends);
+    }
+    ends.add(c.lines[1]);
+  }
   const stages: number[] = [];
-  for (const s of next.stages) {
+  for (let i = 0; i < next.stages.length; i++) {
+    const s = next.stages[i];
     const page = pages.get(s.id);
     if (!page || page.next !== undefined) continue;
     const p = before.get(s.id);
     if (p && p.blocks === s.blocks && p.status === s.status) {
       // Grown only through a child stage at its end (a running branch): its own blocks did not change.
-      if (p.lines[1] === s.lines[1] || next.stages.some((c) => c.parent === s.id && c.lines[1] === s.lines[1])) continue;
+      if (p.lines[1] === s.lines[1] || childEnds.get(s.id)?.has(s.lines[1])) continue;
     }
     stages.push(s.id);
   }

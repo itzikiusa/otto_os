@@ -85,7 +85,7 @@ export class AttachmentUrls {
     this.errors = restErr;
     const run = (async (): Promise<string | null> => {
       try {
-        const url = await authedBlobUrl(`/product/attachments/${id}`);
+        const url = await authedBlobUrl(`/product/attachments/${encodeURIComponent(id)}`);
         if (gen !== this.#gen) {
           URL.revokeObjectURL(url); // stale — never cached, so free it now
           return null;
@@ -123,7 +123,7 @@ export class AttachmentUrls {
     this.errors = restErr;
     const run = (async (): Promise<string | null> => {
       try {
-        const rawUrl = await authedBlobUrl(`/product/attachments/${id}`);
+        const rawUrl = await authedBlobUrl(`/product/attachments/${encodeURIComponent(id)}`);
         if (gen !== this.#gen) {
           URL.revokeObjectURL(rawUrl);
           return null;

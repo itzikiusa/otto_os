@@ -14,7 +14,7 @@ export async function takeSide(repoId: string, path: string, side: 'ours' | 'the
   );
   if (!ok) return;
   try {
-    onstatus(await api.post<RepoStatusResp>(`/repos/${repoId}/conflict/resolve`, { path, content: '', side }));
+    onstatus(await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(repoId)}/conflict/resolve`, { path, content: '', side }));
     toasts.success('Resolved', `${path} — kept ${side}`);
   } catch (e) {
     toastError('Couldn’t resolve the conflict', e);

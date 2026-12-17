@@ -783,17 +783,80 @@ async fn validate_policy_references(
     tx: &mut Transaction<'_, Sqlite>,
     policy: &AccessPolicy,
 ) -> Result<()> {
+    if policy.rules.is_empty() {
+        return Ok(());
+    }
+    let mut user_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut group_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut conn_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for rule in &policy.rules {
-        let (table, context) = match rule.subject_kind {
-            SubjectKind::User => ("users", "user"),
-            SubjectKind::Group => ("access_groups", "access group"),
+        match rule.subject_kind {
+            SubjectKind::User => {
+                user_ids.insert(rule.subject_id.as_str());
+            }
+            SubjectKind::Group => {
+                group_ids.insert(rule.subject_id.as_str());
+            }
+        }
+        if let Some(cid) = &rule.credential_connection_id {
+            conn_ids.insert(cid.as_str());
+        }
+    }
+    let existing_users = fetch_existing_ids(tx, "users", &user_ids).await?;
+    let existing_groups = fetch_existing_ids(tx, "access_groups", &group_ids).await?;
+    let existing_conns = fetch_existing_ids(tx, "connections", &conn_ids).await?;
+    for rule in &policy.rules {
+        let (ok, context) = match rule.subject_kind {
+            SubjectKind::User => (existing_users.contains(rule.subject_id.as_str()), "user"),
+            SubjectKind::Group => (
+                existing_groups.contains(rule.subject_id.as_str()),
+                "access group",
+            ),
         };
-        ensure_exists(tx, table, &rule.subject_id, context).await?;
-        if let Some(connection_id) = &rule.credential_connection_id {
-            ensure_exists(tx, "connections", connection_id, "credential connection").await?;
+        if !ok {
+            return Err(Error::Invalid(format!(
+                "{context} '{}' does not exist",
+                rule.subject_id
+            )));
+        }
+        if let Some(cid) = &rule.credential_connection_id {
+            if !existing_conns.contains(cid.as_str()) {
+                return Err(Error::Invalid(format!(
+                    "credential connection '{cid}' does not exist"
+                )));
+            }
         }
     }
     Ok(())
+}
+
+async fn fetch_existing_ids(
+    tx: &mut Transaction<'_, Sqlite>,
+    table: &str,
+    ids: &std::collections::HashSet<&str>,
+) -> Result<std::collections::HashSet<String>> {
+    let mut found = std::collections::HashSet::with_capacity(ids.len());
+    if ids.is_empty() {
+        return Ok(found);
+    }
+    let list: Vec<&str> = ids.iter().copied().collect();
+    for chunk in list.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT id FROM ");
+        qb.push(table);
+        qb.push(" WHERE id IN (");
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(*id);
+        }
+        qb.push(")");
+        let rows: Vec<String> = qb
+            .build_query_scalar()
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(dberr("validate access reference"))?;
+        found.extend(rows);
+    }
+    Ok(found)
 }
 
 async fn ensure_exists(

@@ -92,6 +92,9 @@ function isPathWithinScope(resolvedPath: string, resolvedScope: string): boolean
   return normP === normS || normP.startsWith(`${normS}/`);
 }
 
+let lastReplaceReKey = '';
+let lastReplaceRe: RegExp | null | undefined;
+
 function bufferCouldMatchReplace(
   content: string,
   query: string,
@@ -99,11 +102,16 @@ function bufferCouldMatchReplace(
 ): boolean {
   if (!query) return false;
   if (opts.regex) {
-    try {
-      return new RegExp(query, opts.caseSensitive ? 'm' : 'im').test(content);
-    } catch {
-      return true;
+    const key = `${opts.caseSensitive ? 1 : 0}:${query}`;
+    if (key !== lastReplaceReKey) {
+      lastReplaceReKey = key;
+      try {
+        lastReplaceRe = new RegExp(query, opts.caseSensitive ? 'm' : 'im');
+      } catch {
+        lastReplaceRe = null;
+      }
     }
+    return lastReplaceRe ? lastReplaceRe.test(content) : true;
   }
   return opts.caseSensitive
     ? content.includes(query)

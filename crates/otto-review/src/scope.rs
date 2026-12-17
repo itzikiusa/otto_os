@@ -102,11 +102,15 @@ pub fn validate(plan: &ReviewScopePlan) -> Result<(), String> {
 
 pub fn validate_prior_findings(plan: &ReviewScopePlan, ids: &[String]) -> Result<(), String> {
     validate(plan)?;
-    if plan.prior_findings.len() != ids.len()
-        || ids
-            .iter()
-            .any(|id| !plan.prior_findings.iter().any(|p| p.finding_id == *id))
-    {
+    if plan.prior_findings.len() != ids.len() {
+        return Err("Scope assessment must account for exactly every previous finding".into());
+    }
+    let assessed: std::collections::HashSet<&str> = plan
+        .prior_findings
+        .iter()
+        .map(|p| p.finding_id.as_str())
+        .collect();
+    if ids.iter().any(|id| !assessed.contains(id.as_str())) {
         return Err("Scope assessment must account for exactly every previous finding".into());
     }
     Ok(())

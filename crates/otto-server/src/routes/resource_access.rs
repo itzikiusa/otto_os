@@ -4,12 +4,14 @@ use otto_core::access::{AccessPolicy, AccessRule, RuleEffect, SubjectKind};
 use otto_core::domain::User;
 use otto_core::{Error, Id, Result};
 
+use std::collections::{HashMap, HashSet};
+
 /// Validate a delegated edit against the caller's existing grantable ceiling.
 /// The persisted old policy, never the submitted policy, determines authority.
-fn applies(rule: &AccessRule, user: &User, groups: &[Id]) -> bool {
+fn applies(rule: &AccessRule, user: &User, groups: &HashSet<&str>) -> bool {
     match rule.subject_kind {
         SubjectKind::User => rule.subject_id == user.id,
-        SubjectKind::Group => groups.contains(&rule.subject_id),
+        SubjectKind::Group => groups.contains(rule.subject_id.as_str()),
     }
 }
 fn covers(rule: &AccessRule, child: Option<&str>) -> bool {
@@ -35,27 +37,51 @@ fn validate_delegation(
     if old.mode != new.mode || old.kind != new.kind || old.resource_id != new.resource_id {
         return Err(deny());
     }
-    let changed: Vec<&AccessRule> = old
+    let group_set: HashSet<&str> = groups.iter().map(String::as_str).collect();
+    let mut old_by_id: HashMap<&str, Vec<&AccessRule>> = HashMap::with_capacity(old.rules.len());
+    let mut allow_rules: Vec<&AccessRule> = Vec::new();
+    let mut deny_rules: Vec<&AccessRule> = Vec::new();
+    for r in &old.rules {
+        old_by_id.entry(r.id.as_str()).or_default().push(r);
+        if applies(r, user, &group_set) {
+            if r.effect == RuleEffect::Allow {
+                allow_rules.push(r);
+            } else {
+                deny_rules.push(r);
+            }
+        }
+    }
+    let mut new_by_id: HashMap<&str, Vec<&AccessRule>> = HashMap::with_capacity(new.rules.len());
+    for r in &new.rules {
+        new_by_id.entry(r.id.as_str()).or_default().push(r);
+    }
+    let has = |m: &HashMap<&str, Vec<&AccessRule>>, r: &AccessRule| {
+        m.get(r.id.as_str()).is_some_and(|v| v.contains(&r))
+    };
+    let changed = old
         .rules
         .iter()
-        .filter(|r| !new.rules.contains(r))
-        .chain(new.rules.iter().filter(|r| !old.rules.contains(r)))
-        .collect();
-    for rule in changed {
-        // A caller cannot grant itself privileges through a direct rule or
-        // through any of its groups, nor manufacture further delegation rights.
-        if applies(rule, user, groups) || !rule.grantable_operations.is_empty() {
+        .filter(|r| !has(&new_by_id, r))
+        .map(|r| (true, r))
+        .chain(
+            new.rules
+                .iter()
+                .filter(|r| !has(&old_by_id, r))
+                .map(|r| (false, r)),
+        );
+    for (from_old, rule) in changed {
+        if applies(rule, user, &group_set) || !rule.grantable_operations.is_empty() {
             return Err(deny());
         }
-        if old.rules.contains(rule) && rule.effect == RuleEffect::Deny {
+        if from_old && rule.effect == RuleEffect::Deny {
             return Err(deny());
         }
         if let Some(profile) = &rule.credential_connection_id {
-            if !old
-                .rules
-                .iter()
-                .any(|r| r.id == rule.id && r.credential_connection_id.as_ref() == Some(profile))
-            {
+            let kept = old_by_id.get(rule.id.as_str()).is_some_and(|v| {
+                v.iter()
+                    .any(|r| r.credential_connection_id.as_ref() == Some(profile))
+            });
+            if !kept {
                 return Err(deny());
             }
         }
@@ -65,16 +91,11 @@ fn validate_delegation(
         };
         for child in scopes {
             for op in &rule.operations {
-                let authority = old.rules.iter().any(|r| {
-                    applies(r, user, groups)
-                        && covers(r, child)
-                        && r.effect == RuleEffect::Allow
-                        && r.grantable_operations.contains(op)
-                });
-                let restricted = old.rules.iter().any(|r| {
-                    applies(r, user, groups)
-                        && r.effect == RuleEffect::Deny
-                        && (covers(r, child) || child.is_none())
+                let authority = allow_rules
+                    .iter()
+                    .any(|r| covers(r, child) && r.grantable_operations.contains(op));
+                let restricted = deny_rules.iter().any(|r| {
+                    (covers(r, child) || child.is_none())
                         && (r.operations.contains(op)
                             || r.operations
                                 .iter()

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use otto_core::{Error, Result};
@@ -556,8 +557,12 @@ fn is_go_tidy_diff(stdout: &str) -> bool {
     lines.next() == Some(headers.0)
         && lines.next() == Some(headers.1)
         && lines.next().is_some_and(|hunk| {
-            Regex::new(r"^@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@$")
-                .expect("valid unified diff hunk pattern")
+            static RE_HUNK: OnceLock<Regex> = OnceLock::new();
+            RE_HUNK
+                .get_or_init(|| {
+                    Regex::new(r"^@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@$")
+                        .expect("valid unified diff hunk pattern")
+                })
                 .is_match(hunk)
         })
         && lines.any(|line| line.starts_with(['+', '-']))
@@ -696,19 +701,8 @@ pub fn bump_manifest_version_in_place_scoped(
                 .iter()
                 .find(|i| i.name == module || i.name.ends_with(&format!(":{module}")))?;
             if let Some(prop) = &hit.property_name {
-                let re = Regex::new(&format!(
-                    r"(<{}>\s*)[^<]*?(\s*</{}>)",
-                    regex::escape(prop),
-                    regex::escape(prop)
-                ))
-                .ok()?;
-                if re.is_match(content) {
-                    return Some(
-                        re.replace(content, |caps: &regex::Captures<'_>| {
-                            format!("{}{}{}", &caps[1], new_ver, &caps[2])
-                        })
-                        .into_owned(),
-                    );
+                if let Some(updated) = replace_xml_property_tag(content, prop, new_ver) {
+                    return Some(updated);
                 }
             }
             if hit.managed_in.is_some() || hit.current_version.is_empty() {
@@ -904,6 +898,71 @@ pub(super) fn merge_go_mod_requires(content: &str) -> String {
     }
     header_lines.push(String::new());
     header_lines.join("\n")
+}
+
+/// Zero-regex replacement for Maven `<prop>...</prop>` tags matching
+/// `(<prop>\s*)[^<]*?(\s*</prop>)`, preserving surrounding whitespace.
+fn replace_xml_property_tag(content: &str, prop: &str, new_ver: &str) -> Option<String> {
+    if prop.is_empty() {
+        return None;
+    }
+    let bytes = content.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = content[from..].find(prop) {
+        let prop_start = from + rel;
+        let prop_end = prop_start + prop.len();
+        from = prop_end;
+        if prop_start == 0 || bytes[prop_start - 1] != b'<' || bytes.get(prop_end) != Some(&b'>') {
+            continue;
+        }
+        let after_open = prop_end + 1;
+        // Find the next `</prop>` without an intervening `<`.
+        let lt_rel = content[after_open..].find('<')?;
+        let close_start = after_open + lt_rel;
+        if bytes.get(close_start + 1) != Some(&b'/') {
+            continue;
+        }
+        let close_prop_start = close_start + 2;
+        let close_prop_end = close_prop_start + prop.len();
+        if content
+            .get(close_prop_start..close_prop_end)
+            .is_some_and(|s| s == prop)
+            && bytes.get(close_prop_end) == Some(&b'>')
+        {
+            let inner = &content[after_open..close_start];
+            let lead_ws = inner.len() - inner.trim_start().len();
+            let trail_ws = inner[lead_ws..].len() - inner[lead_ws..].trim_end().len();
+            let mut out = String::with_capacity(
+                content.len() - (inner.len() - lead_ws - trail_ws) + new_ver.len(),
+            );
+            out.push_str(&content[..after_open + lead_ws]);
+            out.push_str(new_ver);
+            out.push_str(&content[close_start - trail_ws..]);
+            return Some(out);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod xml_prop_perf_tests {
+    use super::replace_xml_property_tag;
+
+    #[test]
+    fn perf_guard_replace_xml_property_tag_parity() {
+        let pom = "<properties>\n  <jackson.version> 2.15.0 </jackson.version>\n</properties>";
+        assert_eq!(
+            replace_xml_property_tag(pom, "jackson.version", "2.18.2").as_deref(),
+            Some("<properties>\n  <jackson.version> 2.18.2 </jackson.version>\n</properties>")
+        );
+        // Nested tag inside property is skipped (matches `[^<]*?`), later valid tag matches.
+        let nested = "<ver><inner/>1.0</ver><ver>1.2.3</ver>";
+        assert_eq!(
+            replace_xml_property_tag(nested, "ver", "2.0.0").as_deref(),
+            Some("<ver><inner/>1.0</ver><ver>2.0.0</ver>")
+        );
+        assert!(replace_xml_property_tag(pom, "missing.ver", "1.0").is_none());
+    }
 }
 
 #[cfg(test)]

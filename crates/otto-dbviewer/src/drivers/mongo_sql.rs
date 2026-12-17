@@ -37,8 +37,16 @@ struct Ctx {
 /// shorthand / a JSON command).
 pub fn looks_like_sql(statement: &str) -> bool {
     let t = statement.trim_start();
-    let head: String = t.chars().take(6).collect::<String>().to_ascii_lowercase();
-    head == "select"
+    let Some(head) = t.get(..6) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case("select") {
+        return false;
+    }
+    match t.as_bytes().get(6) {
+        None => true,
+        Some(&b) => !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.')),
+    }
 }
 
 /// Translate a SQL `SELECT` into the Mongo runner shorthand. Returns the
@@ -769,6 +777,11 @@ mod tests {
     fn looks_like_sql_detects_select() {
         assert!(looks_like_sql("SELECT * FROM c"));
         assert!(looks_like_sql("  select a from c"));
+        assert!(looks_like_sql("SELECT*FROM c"));
+        assert!(looks_like_sql("SELECT(1)"));
+        assert!(!looks_like_sql("selected.find({})"));
+        assert!(!looks_like_sql("selectors.countDocuments({})"));
+        assert!(!looks_like_sql("select_items.find({})"));
         assert!(!looks_like_sql("db.c.find({})"));
         assert!(!looks_like_sql("{ \"collection\": \"c\" }"));
     }

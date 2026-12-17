@@ -25,26 +25,56 @@
     { label: '5m', secs: 300 },
   ];
 
+  let destroyed = false;
+  let confirming = false;
+  $effect(() => () => { destroyed = true; });
+
   async function newDashboard(): Promise<void> {
-    const name = await confirmer.promptText('Dashboard name', {
-      title: 'New dashboard',
-      confirmLabel: 'Create',
-    });
-    if (name) await database.createDashboard(name);
+    if ((typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetWs = ws.currentId;
+    confirming = true;
+    try {
+      const name = await confirmer.promptText('Dashboard name', {
+        title: 'New dashboard',
+        confirmLabel: 'Create',
+      });
+      if (!name || (typeof destroyed === 'boolean' && destroyed) || ws.currentId !== targetWs) return;
+      await database.createDashboard(name);
+    } finally {
+      confirming = false;
+    }
   }
   async function rename(): Promise<void> {
-    if (!dashboard) return;
-    const name = await confirmer.promptText('Rename dashboard', {
-      title: 'Rename dashboard',
-      confirmLabel: 'Rename',
-      initial: dashboard.name,
-    });
-    if (name && name !== dashboard.name) await database.renameDashboard(dashboard.id, name);
+    if (!dashboard || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetId = dashboard.id;
+    const prevName = dashboard.name;
+    const targetWs = ws.currentId;
+    confirming = true;
+    try {
+      const name = await confirmer.promptText('Rename dashboard', {
+        title: 'Rename dashboard',
+        confirmLabel: 'Rename',
+        initial: prevName,
+      });
+      if (!name || name === prevName || (typeof destroyed === 'boolean' && destroyed) || ws.currentId !== targetWs || dashboard?.id !== targetId) return;
+      await database.renameDashboard(targetId, name);
+    } finally {
+      confirming = false;
+    }
   }
   async function remove(): Promise<void> {
-    if (!dashboard) return;
-    if (await confirmer.ask(`Delete dashboard “${dashboard.name}” and its widgets?`, { title: 'Delete dashboard', confirmLabel: 'Delete', danger: true })) {
-      await database.deleteDashboard(dashboard.id);
+    if (!dashboard || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetId = dashboard.id;
+    const targetName = dashboard.name;
+    const targetWs = ws.currentId;
+    confirming = true;
+    try {
+      if (await confirmer.ask(`Delete dashboard “${targetName}” and its widgets?`, { title: 'Delete dashboard', confirmLabel: 'Delete', danger: true })) {
+        if ((typeof destroyed === 'boolean' && destroyed) || ws.currentId !== targetWs || dashboard?.id !== targetId) return;
+        await database.deleteDashboard(targetId);
+      }
+    } finally {
+      confirming = false;
     }
   }
 

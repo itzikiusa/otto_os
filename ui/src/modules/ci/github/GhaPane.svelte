@@ -1,3 +1,8 @@
+<script module lang="ts">
+  const GHA_INT_FMT = new Intl.NumberFormat();
+  const GHA_TIME_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
+</script>
+
 <script lang="ts">
   // The GitHub Actions console's pane (DESIGN §3, the jobs pane's family):
   // the filter, then Waiting for approval (runs whose deployment waits for a
@@ -44,7 +49,7 @@
   const selKey = $derived(
     (rows.find((r) => r.kind === 'run' && r.run.id === selRun) ?? rows.find((r) => r.kind === 'wf' && selWf === `${r.repo}#${r.id}`))?.key ?? null,
   );
-  const resetAt = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const resetAt = (iso: string) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : GHA_TIME_FMT.format(d); };
   function onmenu(e: MouseEvent, r: PaneRow): void {
     const items = rowmenu(r);
     if (!items.length) return;
@@ -128,7 +133,7 @@
     {/if}
   </div>
   {#snippet footer()}
-    {#if rate?.low}<p class="rate" data-testid="gha-rate">GitHub rate limit: {rate.remaining.toLocaleString()} of {rate.limit.toLocaleString()} left until {resetAt(rate.reset_at)}</p>{/if}
+    {#if rate?.low}<p class="rate" data-testid="gha-rate">GitHub rate limit: {GHA_INT_FMT.format(rate.remaining)} of {GHA_INT_FMT.format(rate.limit)} left until {resetAt(rate.reset_at)}</p>{/if}
   {/snippet}
 </ListPane>
 

@@ -97,7 +97,7 @@
     if (scope !== 'session' || !id) return;
     const request = new AbortController();
     threadLoading = true;
-    api.get<RuntimeSession[]>(`/workspaces/${id}/runtime-sessions`, request.signal).then(
+    api.get<RuntimeSession[]>(`/workspaces/${encodeURIComponent(id)}/runtime-sessions`, request.signal).then(
       (rows) => {
         if (request.signal.aborted) return;
         threads = rows.filter((s) => s.status !== 'closed');

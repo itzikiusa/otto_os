@@ -76,11 +76,13 @@ async fn account(pool: &DbPool, user: &Id, id: &Id) -> Result<GitAccount> {
 
 /// Trimmed, `owner/name`, unique, at most [`MAX_REPOS`].
 fn clean_repos(repos: Vec<String>) -> Result<Vec<String>> {
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::with_capacity(repos.len().min(MAX_REPOS));
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(repos.len().min(MAX_REPOS));
     for r in repos {
         let r = r.trim().trim_end_matches(".git").to_string();
         check_repo(&r)?;
-        if !out.iter().any(|o| o.eq_ignore_ascii_case(&r)) {
+        if seen.insert(r.to_ascii_lowercase()) {
             out.push(r);
         }
     }

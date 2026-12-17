@@ -96,9 +96,11 @@ export type EscapeRow =
 
 /** The escape list grouped by file (paths sorted), filtered to `kinds`, folded groups collapsed. */
 export function escapeRows(items: readonly GoEscapeItem[], kinds: readonly GoEscapeKind[], folded: readonly string[]): EscapeRow[] {
+  const kindSet = new Set(kinds);
+  const foldedSet = new Set(folded);
   const byFile = new Map<string, GoEscapeItem[]>();
   for (const it of items) {
-    if (!kinds.includes(it.kind)) continue;
+    if (!kindSet.has(it.kind)) continue;
     const list = byFile.get(it.path);
     if (list) list.push(it);
     else byFile.set(it.path, [it]);
@@ -106,19 +108,25 @@ export function escapeRows(items: readonly GoEscapeItem[], kinds: readonly GoEsc
   const rows: EscapeRow[] = [];
   for (const path of [...byFile.keys()].sort()) {
     const list = byFile.get(path)!;
-    const isFolded = folded.includes(path);
+    const isFolded = foldedSet.has(path);
     rows.push({ kind: 'file', path, count: list.length, folded: isFolded });
     if (!isFolded) for (const item of list) rows.push({ kind: 'item', item });
   }
   return rows;
 }
 
+const HEAP_KIND_SET: ReadonlySet<GoEscapeKind> = new Set(HEAP_KINDS);
+
 /** Editor gutter notes for the heap kinds, when the person switched them on. */
 export function escapeAnnotations(view: GoOptView): { path: string; line: number; message: string; severity: 'info' }[] {
   if (!view.annotate || !view.escape) return [];
-  return view.escape.items
-    .filter((i) => HEAP_KINDS.includes(i.kind))
-    .map((i) => ({ path: i.path, line: i.line, message: `Escape analysis: ${i.message}`, severity: 'info' as const }));
+  const out: { path: string; line: number; message: string; severity: 'info' }[] = [];
+  for (const i of view.escape.items) {
+    if (HEAP_KIND_SET.has(i.kind)) {
+      out.push({ path: i.path, line: i.line, message: `Escape analysis: ${i.message}`, severity: 'info' });
+    }
+  }
+  return out;
 }
 
 /** The node the flame graph is zoomed to (the deepest name of `zoom` that still exists). */
@@ -136,22 +144,24 @@ export function flameFocus(root: GoFlameNode, zoom: readonly string[]): { node: 
 
 export interface FlameRect { node: GoFlameNode; depth: number; x: number; w: number; path: string[] }
 
+const US_NUM_FMT = new Intl.NumberFormat('en-US');
+
 /** Icicle layout of `root`'s subtree: x and w are shares (0..1) of `root.value`; rects
  *  narrower than `minW` are dropped (with their children). */
 export function flameRects(root: GoFlameNode, base: readonly string[] = [], minW = 0.002): FlameRect[] {
   const out: FlameRect[] = [];
   const total = root.value || 1;
-  const walk = (n: GoFlameNode, depth: number, x: number, path: string[]): void => {
-    const w = n.value / total;
-    if (w < minW) return;
+  const walk = (n: GoFlameNode, depth: number, x: number, w: number, path: string[]): void => {
     out.push({ node: n, depth, x, w, path });
     let cx = x;
     for (const c of n.children ?? []) {
-      walk(c, depth + 1, cx, [...path, c.name]);
-      cx += c.value / total;
+      const cw = c.value / total;
+      if (cw >= minW) walk(c, depth + 1, cx, cw, [...path, c.name]);
+      cx += cw;
     }
   };
-  walk(root, 0, 0, [...base]);
+  const rootW = root.value / total;
+  if (rootW >= minW) walk(root, 0, 0, rootW, [...base]);
   return out;
 }
 
@@ -170,7 +180,7 @@ export function formatValue(v: number, unit: string): string {
     if (abs >= 1024) return `${(v / 1024).toFixed(1)} kB`;
     return `${v} B`;
   }
-  return v.toLocaleString('en-US');
+  return US_NUM_FMT.format(v);
 }
 
 /** Uncommitted Go files (absolute) from the IDE's git status: every repo's changes but deletions. */

@@ -1,3 +1,7 @@
+<script module lang="ts">
+  const DAILY_INT_FMT = new Intl.NumberFormat();
+</script>
+
 <script lang="ts">
   // The Usage page's one chart: activity per day (tokens by default, cost one tap
   // away). Hand-rolled SVG, no dependencies: labelled y ticks, thinned day
@@ -102,7 +106,7 @@
   function showX(i: number, n: number): boolean {
     return i % Math.max(1, Math.ceil((64 * n) / Math.max(1, SVG_W - AXIS_L))) === 0;
   }
-  const dayText = (d: DailyUsage): string => `${shortDay(d.day)} · ${d.total_tokens.toLocaleString()} tokens${cost ? ' · ≈ ' + formatUsd(d.cost_usd) : ''}`;
+  const dayText = (d: DailyUsage): string => `${shortDay(d.day)} · ${DAILY_INT_FMT.format(d.total_tokens)} tokens${cost ? ' · ≈ ' + formatUsd(d.cost_usd) : ''}`;
 
   interface DailyBar {
     d: DailyUsage;
@@ -141,7 +145,7 @@
         }
       }
       const ariaLabel = dayText(d);
-      const breakdown = rawSegs.map((s) => `${s.label} ${s.v.toLocaleString()}`).join(' · ');
+      const breakdown = rawSegs.map((s) => `${s.label} ${DAILY_INT_FMT.format(s.v)}`).join(' · ');
       out[i] = {
         d,
         cx,
@@ -212,7 +216,7 @@
           <button class="icon-btn step-day" title="Next day" aria-label="Next day" disabled={selectedIndex >= dayKeys.length - 1} onclick={() => step(1)}><Icon name="chevronRight" size={14} /></button>
         </div>
         <p role="status">
-          <span class="sr-only">{selected.day} · </span>{selected.total_tokens.toLocaleString()} tokens{#if cost} · ≈ {formatUsd(selected.cost_usd)}{/if}
+          <span class="sr-only">{selected.day} · </span>{DAILY_INT_FMT.format(selected.total_tokens)} tokens{#if cost} · ≈ {formatUsd(selected.cost_usd)}{/if}
           {#if comparison}<span class="comparison">{comparison}</span>{/if}
         </p>
         {#if models.length}

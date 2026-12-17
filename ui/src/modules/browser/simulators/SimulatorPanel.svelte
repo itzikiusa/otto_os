@@ -29,7 +29,7 @@
   }
   let { currentUrl = '', onmirror }: Props = $props();
 
-  let devices = $state<SimDevice[]>([]);
+  let devices = $state.raw<SimDevice[]>([]);
   let status = $state<SimulatorsStatus | null>(null);
   let loading = $state(true);
   let error = $state('');

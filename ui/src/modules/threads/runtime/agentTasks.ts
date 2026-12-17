@@ -379,14 +379,17 @@ export function agentTasks(
       const rawDueMs = Date.parse(b.due_at);
       if (Number.isFinite(rawDueMs) && latestActivityMs > rawDueMs + 5_000) {
         status = 'done';
-        endedAt = new Date(rawDueMs).toISOString();
+        const dt = new Date(rawDueMs);
+        endedAt = Number.isNaN(dt.getTime()) ? null : dt.toISOString();
       }
     } else if (timerMatch && b.started_at) {
       const durSec = Number(timerMatch[1]);
-      const dueMs = Date.parse(b.started_at) + (durSec + 5) * 1000;
+      const startMs = Date.parse(b.started_at);
+      const dueMs = startMs + (durSec + 5) * 1000;
       if (Number.isFinite(dueMs) && latestActivityMs > dueMs) {
         status = 'done';
-        endedAt = new Date(Date.parse(b.started_at) + durSec * 1000).toISOString();
+        const dt = new Date(startMs + durSec * 1000);
+        endedAt = Number.isNaN(dt.getTime()) ? null : dt.toISOString();
       }
     }
 
@@ -558,13 +561,18 @@ export function agentTasks(
   }
 
   const at = (iso: string | null): number => (iso ? Date.parse(iso) : 0);
+  const runningDec: { row: AgentTask; ts: number }[] = [];
+  const finishedDec: { row: AgentTask; ts: number }[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (isActiveTask(row)) runningDec.push({ row, ts: at(row.startedAt) });
+    else finishedDec.push({ row, ts: at(row.endedAt ?? row.startedAt) });
+  }
+  runningDec.sort((a, b) => a.ts - b.ts);
+  finishedDec.sort((a, b) => b.ts - a.ts);
   return {
-    running: rows
-      .filter(isActiveTask)
-      .sort((a, b) => at(a.startedAt) - at(b.startedAt)),
-    finished: rows
-      .filter((r) => !isActiveTask(r))
-      .sort((a, b) => at(b.endedAt ?? b.startedAt) - at(a.endedAt ?? a.startedAt)),
+    running: runningDec.map((x) => x.row),
+    finished: finishedDec.map((x) => x.row),
   };
 }
 

@@ -52,13 +52,15 @@ import type {
   UpdateMcpServerReq,
 } from './types';
 
+const enc = encodeURIComponent;
+
 export const mcpApi = {
-  list: (wsId: Id) => api.get<McpServer[]>(`/workspaces/${wsId}/mcp-servers`),
+  list: (wsId: Id) => api.get<McpServer[]>(`/workspaces/${enc(wsId)}/mcp-servers`),
   create: (wsId: Id, body: CreateMcpServerReq) =>
-    api.post<McpServer>(`/workspaces/${wsId}/mcp-servers`, body),
+    api.post<McpServer>(`/workspaces/${enc(wsId)}/mcp-servers`, body),
   update: (id: Id, body: UpdateMcpServerReq) =>
-    api.patch<McpServer>(`/mcp-servers/${id}`, body),
-  remove: (id: Id) => api.del<void>(`/mcp-servers/${id}`),
+    api.patch<McpServer>(`/mcp-servers/${enc(id)}`, body),
+  remove: (id: Id) => api.del<void>(`/mcp-servers/${enc(id)}`),
 };
 
 /** Build a `?key=value` query string from defined fields only. */
@@ -113,44 +115,44 @@ function fetchPendingApprovals(opts: { signal?: AbortSignal; force?: boolean } =
 export const mcpCpApi = {
   attention: approvalFeed,
   // --- registry / health / discovery ---
-  cpList: (wsId: Id) => api.get<McpServerDetail[]>(`/workspaces/${wsId}/mcp/servers`),
+  cpList: (wsId: Id) => api.get<McpServerDetail[]>(`/workspaces/${enc(wsId)}/mcp/servers`),
   cpCreate: (wsId: Id, body: CreateMcpControlServerReq) =>
-    api.post<McpServerDetail>(`/workspaces/${wsId}/mcp/servers`, body),
-  cpGet: (id: Id) => api.get<McpServerWithTools>(`/mcp/servers/${id}`),
+    api.post<McpServerDetail>(`/workspaces/${enc(wsId)}/mcp/servers`, body),
+  cpGet: (id: Id) => api.get<McpServerWithTools>(`/mcp/servers/${enc(id)}`),
   cpUpdate: (id: Id, body: UpdateMcpControlServerReq) =>
-    api.patch<McpServerDetail>(`/mcp/servers/${id}`, body),
-  cpDelete: (id: Id) => api.del<void>(`/mcp/servers/${id}`),
-  cpHealth: (id: Id) => api.post<McpServerDetail>(`/mcp/servers/${id}/health`),
-  cpDiscover: (id: Id) => api.post<McpToolView[]>(`/mcp/servers/${id}/discover`),
+    api.patch<McpServerDetail>(`/mcp/servers/${enc(id)}`, body),
+  cpDelete: (id: Id) => api.del<void>(`/mcp/servers/${enc(id)}`),
+  cpHealth: (id: Id) => api.post<McpServerDetail>(`/mcp/servers/${enc(id)}/health`),
+  cpDiscover: (id: Id) => api.post<McpToolView[]>(`/mcp/servers/${enc(id)}/discover`),
   // --- OAuth sign-in of a remote server (tokens stay in the Keychain) ---
   cpOAuthStart: (id: Id, body: { client_id?: string; client_secret?: string }) =>
-    api.post<{ authorization_url: string; authorization_host: string; server: string; server_host: string | null }>(`/mcp/servers/${id}/oauth/start`, body),
-  cpOAuthStatus: (id: Id) => api.get<McpOAuthStatus>(`/mcp/servers/${id}/oauth`),
-  cpOAuthSignOut: (id: Id) => api.del<void>(`/mcp/servers/${id}/oauth`),
+    api.post<{ authorization_url: string; authorization_host: string; server: string; server_host: string | null }>(`/mcp/servers/${enc(id)}/oauth/start`, body),
+  cpOAuthStatus: (id: Id) => api.get<McpOAuthStatus>(`/mcp/servers/${enc(id)}/oauth`),
+  cpOAuthSignOut: (id: Id) => api.del<void>(`/mcp/servers/${enc(id)}/oauth`),
 
   // --- tools + per-tool permission + the governed invoke (tester / gateway) ---
-  cpTools: (id: Id) => api.get<McpToolView[]>(`/mcp/servers/${id}/tools`),
+  cpTools: (id: Id) => api.get<McpToolView[]>(`/mcp/servers/${enc(id)}/tools`),
   cpPatchTool: (toolId: Id, body: PatchMcpToolReq) =>
-    api.patch<McpToolView>(`/mcp/tools/${toolId}`, body),
+    api.patch<McpToolView>(`/mcp/tools/${enc(toolId)}`, body),
   cpInvoke: (serverId: Id, name: string, body: McpInvokeReq) =>
     api.post<McpInvokeResp>(
-      `/mcp/servers/${serverId}/tools/${encodeURIComponent(name)}/invoke`,
+      `/mcp/servers/${enc(serverId)}/tools/${encodeURIComponent(name)}/invoke`,
       body,
     ),
 
   // --- allowlists ---
   cpAllowlist: (wsId: Id) =>
-    api.get<McpAllowlistEntry[]>(`/workspaces/${wsId}/mcp/allowlist`),
+    api.get<McpAllowlistEntry[]>(`/workspaces/${enc(wsId)}/mcp/allowlist`),
   cpSetAllowlist: (wsId: Id, body: SetMcpAllowlistReq) =>
-    api.put<void>(`/workspaces/${wsId}/mcp/allowlist`, body),
+    api.put<void>(`/workspaces/${enc(wsId)}/mcp/allowlist`, body),
 
   // --- policy-as-code ---
   cpPolicies: (wsId?: Id) =>
     api.get<McpPolicy[]>(`/mcp/policies${qs({ workspace_id: wsId })}`),
   cpCreatePolicy: (body: CreateMcpPolicyReq) => api.post<McpPolicy>(`/mcp/policies`, body),
   cpUpdatePolicy: (id: Id, body: UpdateMcpPolicyReq) =>
-    api.patch<McpPolicy>(`/mcp/policies/${id}`, body),
-  cpDeletePolicy: (id: Id) => api.del<void>(`/mcp/policies/${id}`),
+    api.patch<McpPolicy>(`/mcp/policies/${enc(id)}`, body),
+  cpDeletePolicy: (id: Id) => api.del<void>(`/mcp/policies/${enc(id)}`),
   cpExportPolicies: () => api.get<McpPolicyExport>(`/mcp/policies/export`),
   cpImportPolicies: (body: ImportMcpPoliciesReq) =>
     api.post<ImportMcpPoliciesResp>(`/mcp/policies/import`, body),
@@ -175,7 +177,7 @@ export const mcpCpApi = {
     if (approvalFeed.busy[id]) throw new Error('A decision is already in progress.');
     approvalFeed.busy[id] = body.approved ? 'approve' : 'deny';
     try {
-      const res = await api.post<McpApproval>(`/mcp/approvals/${id}/decide`, body);
+      const res = await api.post<McpApproval>(`/mcp/approvals/${enc(id)}/decide`, body);
       if (owner === approvalFeed.user) {
         invalidatePendingApprovals();
         approvalFeed.settle(id);
@@ -240,5 +242,5 @@ export const mcpCpApi = {
 export const mcpTokensApi = {
   list: () => api.get<{ tokens: McpTokenInfo[] }>(`/mcp/tokens`),
   create: (body: CreateMcpTokenReq) => api.post<CreateMcpTokenResp>(`/mcp/tokens`, body),
-  revoke: (id: Id) => api.del<void>(`/mcp/tokens/${id}`),
+  revoke: (id: Id) => api.del<void>(`/mcp/tokens/${enc(id)}`),
 };

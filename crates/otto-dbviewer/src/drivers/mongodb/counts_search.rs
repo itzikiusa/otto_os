@@ -115,8 +115,10 @@ impl MongoDriver {
                     Some(COUNT_INLINE_BUDGET),
                 )
                 .await;
+            let fetched_map: std::collections::HashMap<String, String> =
+                fetched.into_iter().collect();
             for (idx, label) in to_fetch {
-                if let Some((_, detail)) = fetched.iter().find(|(l, _)| l == &label) {
+                if let Some(detail) = fetched_map.get(&label) {
                     nodes[idx].detail = Some(detail.clone());
                 }
             }
@@ -185,11 +187,13 @@ impl MongoDriver {
                 cache.get(&(cache_key.clone(), schema_key.clone()))
             {
                 if !*prev_trunc && !prev_q.is_empty() && needle.starts_with(prev_q.as_str()) {
-                    let matching = prev_hits
+                    let mut hits: Vec<ObjectHit> = prev_hits
                         .iter()
-                        .filter(|h| h.name.to_lowercase().contains(&needle));
-                    let mut hits: Vec<ObjectHit> = matching.clone().take(limit).cloned().collect();
-                    let truncated = matching.count() > limit;
+                        .filter(|h| contains_ci_lower(&h.name, &needle))
+                        .take(limit.saturating_add(1))
+                        .cloned()
+                        .collect();
+                    let truncated = hits.len() > limit;
                     hits.truncate(limit);
                     return Ok(ObjectSearchResult {
                         hits,
@@ -249,7 +253,7 @@ impl MongoDriver {
                 Err(_) => continue,
             };
             for name in names {
-                if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
+                if !needle.is_empty() && !contains_ci_lower(&name, &needle) {
                     continue;
                 }
                 if hits.len() >= limit {
@@ -302,4 +306,45 @@ fn regex_escape(s: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+/// Zero-allocation case-insensitive substring check (`needle_lower` is already
+/// lowercased; ASCII fast-path falls back to `.to_lowercase()` only for non-ASCII).
+pub(super) fn contains_ci_lower(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0];
+        let first_upper = first.to_ascii_uppercase();
+        let end = hb.len() - nb.len();
+        let mut i = 0usize;
+        while i <= end {
+            let b = hb[i];
+            if (b == first || b == first_upper) && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+#[cfg(test)]
+mod perf_guard_tests {
+    use super::*;
+
+    #[test]
+    fn perf_guard_mongo_contains_ci_lower_zero_alloc_parity() {
+        assert!(contains_ci_lower("UserSessions_2026", "sessions"));
+        assert!(!contains_ci_lower("UserSessions_2026", "orders"));
+        assert!(contains_ci_lower("CaféLogs", "café"));
+        assert!(contains_ci_lower("anything", ""));
+    }
 }

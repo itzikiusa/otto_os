@@ -29,6 +29,8 @@
   interface IndexedLogLine extends ContainerLogLine {
     id: number;
     gap?: boolean;
+    /** Pre-lowercased search haystack (text + timestamp) built once on ingest. */
+    searchHaystack: string;
   }
 
   import { diagnosticsFor } from './diagnostics';
@@ -94,7 +96,7 @@
       if (l.gap) return !q;
       if (streamFilter !== 'all' && l.stream !== streamFilter) return false;
       if (!q) return true;
-      return l.text.toLowerCase().includes(q) || (l.timestamp?.toLowerCase().includes(q) ?? false);
+      return l.searchHaystack.includes(q);
     });
   });
 
@@ -102,11 +104,13 @@
     return raw.map((line) => {
       const clamped = clampLogLineText(line.text);
       if (clamped.clamped) byteTrimmed = true;
+      const searchHaystack = (line.timestamp ? `${clamped.text}\0${line.timestamp}` : clamped.text).toLowerCase();
       return {
         stream: line.stream,
         timestamp: line.timestamp,
         text: clamped.text,
         id: nextLineId++,
+        searchHaystack,
       };
     });
   }
@@ -118,6 +122,7 @@
       stream: 'tty',
       text,
       gap: true,
+      searchHaystack: '',
     };
   }
 

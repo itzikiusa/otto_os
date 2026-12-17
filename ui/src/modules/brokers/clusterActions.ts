@@ -9,7 +9,7 @@ import type { BrokerCluster, ConnectionSection, TestClusterResp } from '../../li
 
 export async function testConn(c: BrokerCluster) {
   try {
-    const r = await api.post<TestClusterResp>(`/brokers/clusters/${c.id}/test`, {});
+    const r = await api.post<TestClusterResp>(`/brokers/clusters/${encodeURIComponent(c.id)}/test`, {});
     if (r.ok) toasts.success('Connected', `${r.message} · ${r.latency_ms}ms`);
     else toasts.error('Couldn’t connect', r.message);
   } catch (e) {

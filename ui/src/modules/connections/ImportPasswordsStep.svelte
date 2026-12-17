@@ -17,7 +17,7 @@
     if (!secret || busy) return;
     busy = c.id;
     try {
-      await api.patch<Connection>(`/connections/${c.id}`, {
+      await api.patch<Connection>(`/connections/${encodeURIComponent(c.id)}`, {
         name: c.name, kind: c.kind, params: c.params, secret, first_command: c.first_command, section_id: c.section_id,
       });
       saved = { ...saved, [c.id]: true };

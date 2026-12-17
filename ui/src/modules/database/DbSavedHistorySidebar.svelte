@@ -14,6 +14,7 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { rel } from '../../lib/stores/now.svelte';
   import { rememberWork } from '../../lib/rememberWork';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import { dbSidebarState } from './dbSidebarState.svelte';
   import type { DbSavedQuery } from '../../lib/api/types';
 
@@ -71,6 +72,8 @@
       lowered(h, h.error ? `${h.statement}\n${h.error}` : h.statement).includes(s),
     );
   });
+  const histLw = new ListWindow('.hist-item', { min: 80, overscan: 15, rowH: 30 });
+  const histWin = $derived(histLw.range(filteredHistory.length));
 
   // "reports/daily" files a query under a collapsible "reports" group; a filter shows every match.
   const savedGroups = $derived(savedQueryGroups(filteredSaved));
@@ -253,8 +256,10 @@
         onaction={() => (dbSidebarState.historySearch = '')}
       />
     {:else}
-      {#each filteredHistory as h (h.id)}
-        <div class="side-row">
+      <div {@attach histLw.attach}>
+      {#if histWin.top}<div style:height="{histWin.top}px" aria-hidden="true"></div>{/if}
+      {#each filteredHistory.slice(histWin.start, histWin.end) as h (h.id)}
+        <div class="side-row hist-item">
           <button
             class="side-row-main hist-row"
             class:bad={!h.ok}
@@ -268,6 +273,8 @@
           </button>
         </div>
       {/each}
+      {#if histWin.bottom}<div style:height="{histWin.bottom}px" aria-hidden="true"></div>{/if}
+      </div>
     {/if}
     {#if database.canLoadMoreHistory && database.history.length > 0}
       <button class="load-more" onclick={() => database.loadMoreHistory()} disabled={database.historyLoadingMore}>

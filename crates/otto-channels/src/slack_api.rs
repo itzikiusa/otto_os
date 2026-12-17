@@ -331,13 +331,51 @@ fn store_names_cache(key: String, users: Arc<Vec<DirUser>>, names: Arc<Names>, c
     );
 }
 
+pub(crate) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let first_is_alpha = first.is_ascii_lowercase();
+    let tail = &nb[1..];
+    for i in 0..=hb.len() - nb.len() {
+        let b = hb[i];
+        let matched = if first_is_alpha {
+            (b | 0x20) == first
+        } else {
+            b == first
+        };
+        if matched && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(tail) {
+            return true;
+        }
+    }
+    false
+}
+
 fn resolve_unique_from_users(users: &[DirUser], handle: &str) -> SlackResult<DirUser> {
-    let needle = handle.trim().to_lowercase();
+    let trimmed = handle.trim();
+    if trimmed.is_empty() {
+        return Err(SlackError::new("users.list", "user_not_found"));
+    }
+    let ascii = trimmed.is_ascii();
+    let needle = if ascii {
+        String::new()
+    } else {
+        trimmed.to_lowercase()
+    };
     let mut matches = std::collections::BTreeMap::new();
     for person in users {
-        if !needle.is_empty()
-            && (person.handle.to_lowercase() == needle || person.name.to_lowercase() == needle)
-        {
+        let hit = if ascii {
+            person.handle.eq_ignore_ascii_case(trimmed) || person.name.eq_ignore_ascii_case(trimmed)
+        } else {
+            person.handle.to_lowercase() == needle || person.name.to_lowercase() == needle
+        };
+        if hit {
             matches.insert(person.id.clone(), person.clone());
         }
     }
@@ -562,7 +600,11 @@ impl SlackApi {
             for c in v["channels"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
                 if let Some(conv) = parse_conversation(c, &names) {
                     let keep = needle.as_deref().is_none_or(|n| {
-                        conv.name.to_lowercase().contains(n) || conv.id.to_lowercase() == n
+                        if n.is_ascii() {
+                            contains_ascii_ci(&conv.name, n) || conv.id.eq_ignore_ascii_case(n)
+                        } else {
+                            conv.name.to_lowercase().contains(n) || conv.id.to_lowercase() == n
+                        }
                     });
                     if keep {
                         out.push(conv);
@@ -950,6 +992,9 @@ pub fn parse_when(s: &str, now: DateTime<Utc>) -> Result<String, String> {
     };
     if let Some(unit) = s.chars().last().filter(|c| "mhdw".contains(*c)) {
         let n: i64 = s[..s.len() - 1].trim().parse().map_err(|_| bad())?;
+        if n < 0 {
+            return Err(bad());
+        }
         let mins = n.saturating_mul(match unit {
             'm' => 1,
             'h' => 60,

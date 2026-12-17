@@ -74,15 +74,17 @@ export function kindLabel(k: string): string {
   return k === 'adhoc' ? 'Ad-hoc' : k[0].toUpperCase() + k.slice(1);
 }
 
+const INSIGHTS_INT_FMT = new Intl.NumberFormat();
+
 export function statText(k: MetricKey, v: number): string {
   const n = Math.round(v);
   if (k === 'achievement') return `${n}% achieved`;
-  if (k === 'toolErrors') return `${n.toLocaleString()} ${n === 1 ? 'error' : 'errors'}`;
-  return `${n.toLocaleString()} ${n === 1 ? 'session' : 'sessions'}`;
+  if (k === 'toolErrors') return `${INSIGHTS_INT_FMT.format(n)} ${n === 1 ? 'error' : 'errors'}`;
+  return `${INSIGHTS_INT_FMT.format(n)} ${n === 1 ? 'session' : 'sessions'}`;
 }
 
 export function statTitle(k: MetricKey, v: number): string {
-  return `${METRIC_LABEL[k]}: ${k === 'achievement' ? `${Math.round(v)}%` : Math.round(v).toLocaleString()}`;
+  return `${METRIC_LABEL[k]}: ${k === 'achievement' ? `${Math.round(v)}%` : INSIGHTS_INT_FMT.format(Math.round(v))}`;
 }
 
 export function summarizeActions(

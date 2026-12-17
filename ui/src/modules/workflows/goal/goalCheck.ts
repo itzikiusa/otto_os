@@ -270,14 +270,32 @@ export function criterionRows(
   checkpoints?: readonly WorkflowCheckpoint[],
 ): CriterionRow[] {
   const goalByKey = new Map<string, GoalCriterion>();
-  for (const gc of goal?.criteria ?? []) goalByKey.set(criterionKey(gc.step_id, gc.id), gc);
+  const goalById = new Map<string, GoalCriterion>();
+  for (const gc of goal?.criteria ?? []) {
+    goalByKey.set(criterionKey(gc.step_id, gc.id), gc);
+    if (!goalById.has(gc.id)) goalById.set(gc.id, gc);
+  }
+  const awaitingSet = new Set(awaiting);
   const cpHistory = checkpointHistoryByCriterion(checkpoints);
 
-  const lookupResult = (stepId: string, id: string): CriterionResult | undefined => {
-    if (!check) return undefined;
-    if (isCheckMap(check)) return check.get(stepId)?.criteria.find((r) => r.id === id);
-    return check.criteria.find((r) => r.id === id);
-  };
+  const checkResultByKey = new Map<string, CriterionResult>();
+  if (check) {
+    if (isCheckMap(check)) {
+      for (const [stepId, co] of check) {
+        for (const r of co.criteria) {
+          const k = criterionKey(stepId, r.id);
+          if (!checkResultByKey.has(k)) checkResultByKey.set(k, r);
+        }
+      }
+    } else {
+      for (const r of check.criteria) {
+        if (!checkResultByKey.has(r.id)) checkResultByKey.set(r.id, r);
+      }
+    }
+  }
+  const checkIsMap = isCheckMap(check);
+  const lookupResult = (stepId: string, id: string): CriterionResult | undefined =>
+    check ? checkResultByKey.get(checkIsMap ? criterionKey(stepId, id) : id) : undefined;
 
   if (criteria.length) {
     return criteria.map((c) => {
@@ -285,8 +303,8 @@ export function criterionRows(
       const step_name = 'step_name' in c ? c.step_name : '';
       const key = criterionKey(step_id, c.id);
       const r = lookupResult(step_id, c.id);
-      const gc = goalByKey.get(key) ?? (!step_id ? goal?.criteria?.find((x) => x.id === c.id) : undefined);
-      const isAwaiting = gc ? Boolean(gc.awaiting) : awaiting.includes(c.id);
+      const gc = goalByKey.get(key) ?? (!step_id ? goalById.get(c.id) : undefined);
+      const isAwaiting = gc ? Boolean(gc.awaiting) : awaitingSet.has(c.id);
       const state: CriterionState = isAwaiting
         ? 'verify'
         : r
@@ -326,8 +344,10 @@ export function criterionRows(
       for (const r of co.criteria) {
         const key = criterionKey(step_id, r.id);
         const gc = goalByKey.get(key);
-        const isAwaiting = gc ? Boolean(gc.awaiting) : awaiting.includes(r.id);
+        const isAwaiting = gc ? Boolean(gc.awaiting) : awaitingSet.has(r.id);
         const state: CriterionState = isAwaiting ? 'verify' : r.met ? 'met' : 'not_met';
+        const fromCp = cpHistory.get(key);
+        const fromGoal = gc?.history;
         rows.push({
           key,
           step_id,
@@ -339,14 +359,14 @@ export function criterionRows(
           ...splitEvidence(r.evidence ?? ''),
           by: r.verified_by ?? '',
           progress: r.progress ?? gc?.progress,
-          history: (cpHistory.get(key)?.length ?? 0) > (gc?.history?.length ?? 0) ? (cpHistory.get(key) ?? []) : (gc?.history ?? []),
+          history: (fromCp?.length ?? 0) > (fromGoal?.length ?? 0) ? (fromCp ?? []) : (fromGoal ?? []),
         });
       }
     }
     if (rows.length) return rows;
   } else if (check) {
     return check.criteria.map((r) => {
-      const state: CriterionState = awaiting.includes(r.id) ? 'verify' : r.met ? 'met' : 'not_met';
+      const state: CriterionState = awaitingSet.has(r.id) ? 'verify' : r.met ? 'met' : 'not_met';
       return {
         key: criterionKey('', r.id),
         step_id: '',

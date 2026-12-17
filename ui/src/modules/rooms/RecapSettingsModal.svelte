@@ -1,5 +1,5 @@
 <script lang="ts">
-  import {onMount} from 'svelte';
+  import {onDestroy, onMount} from 'svelte';
   import {announceShown} from '../../lib/announce.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -9,9 +9,29 @@
   let {onclose}: {onclose: () => void} = $props();
   let config = $state<RecapEngineSettings>({whisper_executable: '', whisper_model: '', language: 'auto', threads: 2});
   let capability = $state<RecapCapabilities | null>(null), loading = $state(true), busy = $state(false), error = $state(''), loaded = $state(false), loadError = $state('');
+  let loadSeq = 0, loadAbort: AbortController | null = null, destroyed = false;
   onMount(() => { void load(); });
-  async function load() { loading = true; error = ''; loadError = ''; try { [config, capability] = await Promise.all([recapRequest<RecapEngineSettings>('/room-recap-settings'), recapRequest<RecapCapabilities>('/room-recap-capabilities')]); loaded = true; } catch (e) { loadError = loadErrorText(e); if (loaded) error = loadError; } finally { loading = false; } }
-  async function save() { busy = true; error = ''; try { await recapRequest('/room-recap-settings', config, undefined, 'PUT'); await load(); } catch (e) { error = e instanceof TypeError ? loadErrorText(e) : e instanceof Error ? e.message : 'Couldn’t save settings.'; } finally { busy = false; } }
+  onDestroy(() => { destroyed = true; loadSeq++; loadAbort?.abort(); loadAbort = null; });
+  async function load() {
+    const seq = ++loadSeq; loadAbort?.abort(); const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null; loadAbort = ctl;
+    loading = true; error = ''; loadError = '';
+    try {
+      const [nextCfg, nextCap] = await Promise.all([recapRequest<RecapEngineSettings>('/room-recap-settings', undefined, ctl?.signal), recapRequest<RecapCapabilities>('/room-recap-capabilities', undefined, ctl?.signal)]);
+      if (destroyed || seq !== loadSeq || ctl?.signal.aborted) return;
+      config = nextCfg; capability = nextCap; loaded = true;
+    } catch (e) {
+      if (destroyed || seq !== loadSeq || ctl?.signal.aborted) return;
+      loadError = loadErrorText(e); if (loaded) error = loadError;
+    } finally {
+      if (!destroyed && seq === loadSeq) loading = false;
+      if (loadAbort === ctl) loadAbort = null;
+    }
+  }
+  async function save() {
+    if (busy) return;
+    busy = true; error = '';
+    try { await recapRequest('/room-recap-settings', config, undefined, 'PUT'); if (!destroyed) await load(); } catch (e) { if (!destroyed) error = e instanceof TypeError ? loadErrorText(e) : e instanceof Error ? e.message : 'Couldn’t save settings.'; } finally { if (!destroyed) busy = false; }
+  }
 </script>
 <Modal title="Local recap engines" width={600} {onclose}>
   <p>Spoken transcription runs locally with whisper.cpp and a multilingual model. Summary generation uses your signed-in Codex subscription. No API key is needed.</p>

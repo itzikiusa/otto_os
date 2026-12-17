@@ -85,7 +85,7 @@ pub(crate) fn code_mask_for_line(lang: &str, line: &str, in_block_comment: &mut 
     mask
 }
 
-fn fill_code_mask_for_line(
+pub(crate) fn fill_code_mask_for_line(
     lang: &str,
     line: &str,
     in_block_comment: &mut bool,

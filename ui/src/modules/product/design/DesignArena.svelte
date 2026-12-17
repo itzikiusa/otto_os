@@ -1,4 +1,6 @@
 <script lang="ts">
+  const ARENA_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const fmtArenaTime = (v: string | number): string => { const d = new Date(v); return Number.isNaN(d.getTime()) ? String(v) : ARENA_TIME_FMT.format(d); };
   import { formatBytes } from '../../../lib/metric-format';
   import { rowMenu as rowMenuKeys } from '../../../lib/rowMenu';
   import { plural } from '../../../lib/plural';
@@ -108,7 +110,7 @@
   const isEpic = $derived(!!story && (story.tree_kind === 'epic' || children.length > 0));
 
   // ── Attachments ────────────────────────────────────────────────────────────
-  let ownAtts = $state<ProductAttachment[]>([]);
+  let ownAtts = $state.raw<ProductAttachment[]>([]);
   /** child story id → its attachments (epic mode only). */
   let childAtts = $state<Record<string, ProductAttachment[]>>({});
   /** child story id → load error message (Codex UX #89: partial failure never hides loaded files). */
@@ -196,8 +198,7 @@
   let boardBox = $state<HTMLDivElement | null>(null);
   let viewportEl = $state<HTMLDivElement | null>(null);
   /** The mounted 3D viewport instance (exposes `snapshotPng()`). */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let sceneView = $state<any>(null);
+  let sceneView = $state<unknown>(null);
   let glbInput = $state<HTMLInputElement | null>(null);
 
   $effect(() => savePref('product.design.device', device));
@@ -258,17 +259,15 @@
   // `keepStory`: the classic arena closed ON the story's Design tab — flush only, the story stays selected.
   let { keepStory = false }: { keepStory?: boolean } = $props();
   onDestroy(() => {
-    mockupAssist.close();
+    if (listReloadTimer) { clearTimeout(listReloadTimer); listReloadTimer = null; }
+    loadSeq++; childSeq++; mockupAssist.close();
     const id = selectedId;
     // Flush the pending edit first, THEN release every cached blob URL + base (leaving the story).
     void (id ? product.flushAttachmentContent(id).catch(() => null) : Promise.resolve()).finally(() => keepStory || product.teardown());
   });
 
   let listReloadTimer: ReturnType<typeof setTimeout> | null = null;
-  function scheduleListReload(): void {
-    if (listReloadTimer) clearTimeout(listReloadTimer);
-    listReloadTimer = setTimeout(() => void loadAll(true), 300);
-  }
+  function scheduleListReload(): void { if (listReloadTimer) clearTimeout(listReloadTimer); listReloadTimer = setTimeout(() => { listReloadTimer = null; void loadAll(true); }, 300); }
 
   /** Overlapping list loads (story switch, list reload) race: only the newest
    *  one, for the story still selected, commits — a slow answer for story A
@@ -1003,7 +1002,7 @@
       <div class="stage-status" data-save-state={saveState}>
         <span>{countLabel}</span>
         <span class="dot">·</span>
-        <span class="save" class:warn={saveState === 'conflict' || saveState === 'error' || !!localInvalid} title={savedAt ? `Saved ${new Date(savedAt).toLocaleString()}` : undefined}>{saveLabel}</span>
+        <span class="save" class:warn={saveState === 'conflict' || saveState === 'error' || !!localInvalid} title={savedAt ? `Saved ${fmtArenaTime(savedAt)}` : undefined}>{saveLabel}</span>
         {#if saveState === 'conflict'}
           <button class="link" onclick={() => att && resolveConflict(att, source)}>Resolve…</button>
         {/if}

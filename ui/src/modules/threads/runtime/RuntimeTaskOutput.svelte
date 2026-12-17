@@ -24,33 +24,73 @@
   let error = $state<string | null>(null);
   let el = $state<HTMLPreElement | null>(null);
   let poller: Poller | null = null;
+  let loadSeq = 0;
+  let loadAbort: AbortController | null = null;
+  let lastTarget = '';
 
-  async function load(): Promise<boolean> {
+  async function load(pollSignal?: AbortSignal): Promise<boolean> {
+    const sid = sessionId;
+    const tid = taskId;
+    const seq = ++loadSeq;
+    loadAbort?.abort();
+    const ac = new AbortController();
+    loadAbort = ac;
+    const onPollAbort = () => ac.abort();
+    if (pollSignal?.aborted) ac.abort();
+    pollSignal?.addEventListener('abort', onPollAbort, { once: true });
     const follow = !el || el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
     try {
-      out = await api.get<RuntimeTaskOutput>(`/runtime-sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}/output`);
+      const next = await api.get<RuntimeTaskOutput>(
+        `/runtime-sessions/${encodeURIComponent(sid)}/tasks/${encodeURIComponent(tid)}/output`,
+        ac.signal,
+      );
+      if (seq !== loadSeq || ac.signal.aborted || sessionId !== sid || taskId !== tid) return false;
+      out = next;
       missing = false;
       error = null;
-      if (follow) void tick().then(() => el && (el.scrollTop = el.scrollHeight));
+      if (follow) {
+        void tick().then(() => {
+          if (seq === loadSeq && el) el.scrollTop = el.scrollHeight;
+        });
+      }
       return true;
     } catch (e) {
+      if (seq !== loadSeq || ac.signal.aborted || sessionId !== sid || taskId !== tid) return false;
       missing = e instanceof ApiError && e.status === 404;
       error = missing ? null : loadErrorText(e);
       return false;
+    } finally {
+      pollSignal?.removeEventListener('abort', onPollAbort);
+      if (loadAbort === ac) loadAbort = null;
     }
   }
   $effect(() => {
-    void sessionId;
-    void taskId;
+    const target = `${sessionId}\0${taskId}`;
+    if (target !== lastTarget) {
+      lastTarget = target;
+      loadSeq++;
+      loadAbort?.abort();
+      loadAbort = null;
+      out = null;
+      missing = false;
+      error = null;
+    }
     if (!live) {
       void load();
-      return;
+      return () => {
+        loadSeq++;
+        loadAbort?.abort();
+        loadAbort = null;
+      };
     }
-    const p = pollWhileVisible(load, { ms: POLL_MS });
+    const p = pollWhileVisible((sig) => load(sig), { ms: POLL_MS });
     poller = p;
     return () => {
       p.stop();
       poller = null;
+      loadSeq++;
+      loadAbort?.abort();
+      loadAbort = null;
     };
   });
 </script>

@@ -12,6 +12,14 @@ use otto_sessions::SessionManager;
 
 use crate::turn_oracle::{self, CompleteVia, Phase};
 
+fn truncate_in_place(s: &mut String, max: usize) {
+    if s.len() > max {
+        if let Some((at, _)) = s.char_indices().nth(max) {
+            s.truncate(at);
+        }
+    }
+}
+
 /// Clamp an activity snapshot to the documented bounds (§2): ≤ 40 sub-agents,
 /// ids ≤ 64 chars, descriptions ≤ 80 — so even a 40-agent sweep adds under
 /// 12 KiB to `nodes_json` and the WS frame, well inside
@@ -19,15 +27,13 @@ use crate::turn_oracle::{self, CompleteVia, Phase};
 pub fn bound_activity(mut a: NodeActivity) -> NodeActivity {
     a.subagents.truncate(40);
     for s in &mut a.subagents {
-        if s.id.chars().count() > 64 {
-            s.id = s.id.chars().take(64).collect();
-        }
-        if s.description.chars().count() > 80 {
-            s.description = s.description.chars().take(80).collect();
-        }
+        truncate_in_place(&mut s.id, 64);
+        truncate_in_place(&mut s.description, 80);
     }
-    a.phase = a.phase.chars().take(200).collect();
-    a.hold_reason = a.hold_reason.map(|r| r.chars().take(200).collect());
+    truncate_in_place(&mut a.phase, 200);
+    if let Some(ref mut r) = a.hold_reason {
+        truncate_in_place(r, 200);
+    }
     a
 }
 
@@ -371,4 +377,21 @@ pub async fn e2e_subagent_sequence(
     tokio::time::sleep(hold.saturating_sub(half)).await;
     let _ = log_tx.send("📄 handoff file written".to_string());
     let _ = log_tx.send("✓ step complete (handoff + idle turn)".to_string());
+}
+
+#[cfg(test)]
+mod perf_guard_tests {
+    use super::*;
+
+    #[test]
+    fn perf_guard_truncate_in_place_utf8_parity() {
+        let mut s = "é".repeat(64);
+        assert!(s.len() > 64);
+        truncate_in_place(&mut s, 64);
+        assert_eq!(s.chars().count(), 64);
+
+        let mut over = format!("{}xyz", "é".repeat(64));
+        truncate_in_place(&mut over, 64);
+        assert_eq!(over, "é".repeat(64));
+    }
 }

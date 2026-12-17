@@ -402,30 +402,28 @@
   }
 
   async function blockout(): Promise<void> {
-    if (!guardAgent()) return;
-    const p = await confirmer.promptText(
-      'Describe the scene. Otto writes a fresh scene3d blockout as a new agent version (the current one stays in history).',
-      { title: 'Blockout from prompt', confirmLabel: 'Generate blockout', placeholder: 'A rewards card on a plinth, soft studio light, hero angle' },
-    );
-    if (p) await startAssist(blockoutPrompt(p), 'generate', 'Blocking out the scene');
+    if (!guardAgent() || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetId = artifact.id;
+    const p = await confirmer.promptText('Describe the scene. Otto writes a fresh scene3d blockout as a new agent version (the current one stays in history).', {
+      title: 'Blockout from prompt', confirmLabel: 'Generate blockout', placeholder: 'A rewards card on a plinth, soft studio light, hero angle',
+    });
+    if (p && !(typeof destroyed === 'boolean' && destroyed) && artifact.id === targetId && guardAgent()) await startAssist(blockoutPrompt(p), 'generate', 'Blocking out the scene');
   }
 
   async function refineInBlender(): Promise<void> {
-    if (!guardAgent()) return;
+    if (!guardAgent() || (typeof destroyed === 'boolean' && destroyed)) return;
+    const targetId = artifact.id;
     let blender = 'Blender detection unavailable';
     try {
       const s = await api.get<{ installed: boolean; version: string | null }>('/product/design/blender');
       blender = s.installed ? `Blender ${s.version ?? ''} is installed.`.replace('  ', ' ') : 'Blender isn’t installed — Otto will refine the scene file directly.';
-    } catch {
-      /* keep the neutral line */
-    }
+    } catch { /* keep the neutral line */ }
+    if ((typeof destroyed === 'boolean' && destroyed) || artifact.id !== targetId || !guardAgent()) return;
     const p = await confirmer.promptText(
-      `${blender} Otto runs one agent turn that may drive Blender through the Blender MCP server (MCP → Blender template). ` +
-        'Every Blender MCP tool call asks for your approval first, and the Blender Foundation notes it runs model-generated code without guards. ' +
-        'The result lands as a new agent version. What should change?',
+      `${blender} Otto runs one agent turn that may drive Blender through the Blender MCP server (MCP → Blender template). Every Blender MCP tool call asks for your approval first, and the Blender Foundation notes it runs model-generated code without guards. The result lands as a new agent version. What should change?`,
       { title: 'Refine in Blender (MCP)', confirmLabel: 'Start refine', placeholder: 'Softer edges on the card, add a subtle chip emboss' },
     );
-    if (p) await startAssist(blenderRefinePrompt(p), 'refine', 'Refining in Blender');
+    if (p && !(typeof destroyed === 'boolean' && destroyed) && artifact.id === targetId && guardAgent()) await startAssist(blenderRefinePrompt(p), 'refine', 'Refining in Blender');
   }
 
   function generateMenu(e: MouseEvent): void {

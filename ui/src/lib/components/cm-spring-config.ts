@@ -34,6 +34,10 @@ export const SPRING_BOOT_CONFIG_PROPS: readonly SpringPropSpec[] = (rawCatalog a
     ...(p.allowed_values && p.allowed_values.length > 0 ? { allowed: p.allowed_values } : {}),
   }));
 
+const SPRING_PROP_BY_KEY = new Map<string, SpringPropSpec>(SPRING_BOOT_CONFIG_PROPS.map((p) => [p.key, p]));
+const LOGGING_ROOT_SPEC = SPRING_PROP_BY_KEY.get('logging.level.root');
+const SPRING_PROPS_INDEXED = SPRING_BOOT_CONFIG_PROPS.map((spec) => ({ spec, keyLower: spec.key.toLowerCase() }));
+
 export function isSpringConfigPath(filePath: string): boolean {
   const base = (filePath.split(/[\\/]/).pop() ?? '').toLowerCase();
   return (
@@ -43,12 +47,9 @@ export function isSpringConfigPath(filePath: string): boolean {
 }
 
 function lookupSpec(key: string): SpringPropSpec | undefined {
-  const exact = SPRING_BOOT_CONFIG_PROPS.find((p) => p.key === key);
+  const exact = SPRING_PROP_BY_KEY.get(key);
   if (exact) return exact;
-  if (key.startsWith('logging.level.')) {
-    return SPRING_BOOT_CONFIG_PROPS.find((p) => p.key === 'logging.level.root');
-  }
-  return undefined;
+  return key.startsWith('logging.level.') ? LOGGING_ROOT_SPEC : undefined;
 }
 
 function inferYamlParentPrefix(lines: string[], targetIdx: number): string[] {
@@ -108,24 +109,27 @@ export function completeSpringConfigAt(
       const spec = lookupSpec(key);
       if (!spec?.allowed?.length) return null;
       const valPrefix = before.slice(eqIdx + 1).trimStart();
+      const valLower = valPrefix.toLowerCase();
       const from = pos - valPrefix.length;
       const options: Completion[] = spec.allowed
-        .filter((v) => !valPrefix || v.toLowerCase().startsWith(valPrefix.toLowerCase()))
+        .filter((v) => !valLower || v.toLowerCase().startsWith(valLower))
         .map((v) => ({ label: v, type: 'enum', detail: spec.type, info: spec.info }));
       return options.length ? { from, options } : null;
     }
     if (!explicit && trimmedBefore.length < 2) return null;
     const from = pos - trimmedBefore.length;
     const q = trimmedBefore.toLowerCase();
-    const options: Completion[] = SPRING_BOOT_CONFIG_PROPS
-      .filter((p) => !q || p.key.toLowerCase().includes(q))
-      .map((p) => ({
+    const options: Completion[] = [];
+    for (const { spec: p, keyLower } of SPRING_PROPS_INDEXED) {
+      if (q && !keyLower.includes(q)) continue;
+      options.push({
         label: p.key,
         type: 'property',
         detail: p.defaultValue ? `${p.type} = ${p.defaultValue}` : p.type,
         info: p.info,
         apply: `${p.key}=`,
-      }));
+      });
+    }
     return options.length ? { from, options } : null;
   }
 
@@ -141,9 +145,10 @@ export function completeSpringConfigAt(
     const spec = lookupSpec(fullKey);
     if (!spec?.allowed?.length) return null;
     const valPrefix = before.slice(colonIdx + 1).trimStart();
+    const valLower = valPrefix.toLowerCase();
     const from = pos - valPrefix.length;
     const options: Completion[] = spec.allowed
-      .filter((v) => !valPrefix || v.toLowerCase().startsWith(valPrefix.toLowerCase()))
+      .filter((v) => !valLower || v.toLowerCase().startsWith(valLower))
       .map((v) => ({ label: v, type: 'enum', detail: spec.type, info: spec.info }));
     return options.length ? { from, options } : null;
   }

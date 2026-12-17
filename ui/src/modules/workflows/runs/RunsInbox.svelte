@@ -150,7 +150,7 @@
       minIntervalMs: 5_000,
       run: async (signal) => {
         try {
-          const page = await api.bg.get<RunListPage>(`/workspaces/${wid}/workflow-runs?${key}`, signal);
+          const page = await api.bg.get<RunListPage>(`/workspaces/${encodeURIComponent(wid)}/workflow-runs?${key}`, signal);
           if (signal.aborted) return;
           const incoming = page.items.map(fromHistory);
           const preserveTail = !firstFetch && loadedMore;
@@ -186,7 +186,7 @@
     loadingMore = true;
     moreError = null;
     try {
-      const page = await api.get<RunListPage>(`/workspaces/${wid}/workflow-runs?${params(cursor)}`, ac.signal);
+      const page = await api.get<RunListPage>(`/workspaces/${encodeURIComponent(wid)}/workflow-runs?${params(cursor)}`, ac.signal);
       // Drop reply if workspace, filter, or cursor moved while in flight.
       if (ac.signal.aborted || seq !== moreSeq || workspaceId !== wid || params() !== filterKey || next !== cursor) return;
       const existingIds = new Set(recent.map((x) => x.id));

@@ -352,6 +352,20 @@ impl<W: Write> ExportSink<W> {
     }
 }
 
+/// Write `bytes` to `out`, doubling any `b'"'` bytes using chunked slice copies.
+#[inline]
+fn write_csv_quoted_body(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            out.extend_from_slice(&bytes[start..i]);
+            out.extend_from_slice(b"\"\"");
+            start = i + 1;
+        }
+    }
+    out.extend_from_slice(&bytes[start..]);
+}
+
 /// Write an already-guarded text cell into `out` with CSV/TSV escaping and zero
 /// intermediate `String` allocations.
 fn write_escaped_str(out: &mut Vec<u8>, s: &str, format: ExportFormat) {
@@ -360,23 +374,17 @@ fn write_escaped_str(out: &mut Vec<u8>, s: &str, format: ExportFormat) {
         out.extend_from_slice(br#""""#);
         return;
     }
+    let bytes = s.as_bytes();
     match format {
         ExportFormat::Csv | ExportFormat::CsvWithNames => {
-            let needs_quote = s
-                .as_bytes()
+            let needs_quote = bytes
                 .iter()
                 .any(|&b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
             if !needs_quote {
-                out.extend_from_slice(s.as_bytes());
+                out.extend_from_slice(bytes);
             } else {
                 out.push(b'"');
-                for &b in s.as_bytes() {
-                    if b == b'"' {
-                        out.extend_from_slice(b"\"\"");
-                    } else {
-                        out.push(b);
-                    }
-                }
+                write_csv_quoted_body(out, bytes);
                 out.push(b'"');
             }
         }
@@ -384,20 +392,25 @@ fn write_escaped_str(out: &mut Vec<u8>, s: &str, format: ExportFormat) {
         ExportFormat::Tsv | ExportFormat::TsvWithNames => {
             // A leading quote would start an RFC-style quoted field in the
             // importer. Escape it while retaining TabSeparated line escapes.
-            if s.starts_with('"') {
+            if bytes[0] == b'"' {
                 out.push(b'\\');
             }
-            for &b in s.as_bytes() {
-                match b {
-                    b'\t' => out.extend_from_slice(b"\\t"),
-                    b'\n' => out.extend_from_slice(b"\\n"),
-                    b'\r' => out.extend_from_slice(b"\\r"),
-                    b'\\' => out.extend_from_slice(b"\\\\"),
-                    _ => out.push(b),
-                }
+            let mut start = 0usize;
+            for (i, &b) in bytes.iter().enumerate() {
+                let esc: &[u8] = match b {
+                    b'\t' => b"\\t",
+                    b'\n' => b"\\n",
+                    b'\r' => b"\\r",
+                    b'\\' => b"\\\\",
+                    _ => continue,
+                };
+                out.extend_from_slice(&bytes[start..i]);
+                out.extend_from_slice(esc);
+                start = i + 1;
             }
+            out.extend_from_slice(&bytes[start..]);
         }
-        _ => out.extend_from_slice(s.as_bytes()),
+        _ => out.extend_from_slice(bytes),
     }
 }
 
@@ -417,24 +430,18 @@ fn write_guarded_escaped_value(out: &mut Vec<u8>, v: &Value, format: ExportForma
                 write_escaped_str(out, s, format);
                 return;
             }
+            let bytes = s.as_bytes();
             match format {
                 ExportFormat::Csv | ExportFormat::CsvWithNames => {
-                    let needs_quote = s
-                        .as_bytes()
+                    let needs_quote = bytes
                         .iter()
                         .any(|&b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
                     if !needs_quote {
                         out.push(b'\'');
-                        out.extend_from_slice(s.as_bytes());
+                        out.extend_from_slice(bytes);
                     } else {
                         out.extend_from_slice(b"\"'");
-                        for &b in s.as_bytes() {
-                            if b == b'"' {
-                                out.extend_from_slice(b"\"\"");
-                            } else {
-                                out.push(b);
-                            }
-                        }
+                        write_csv_quoted_body(out, bytes);
                         out.push(b'"');
                     }
                 }
@@ -444,7 +451,7 @@ fn write_guarded_escaped_value(out: &mut Vec<u8>, v: &Value, format: ExportForma
                 }
                 _ => {
                     out.push(b'\'');
-                    out.extend_from_slice(s.as_bytes());
+                    out.extend_from_slice(bytes);
                 }
             }
         }
@@ -1307,5 +1314,28 @@ mod tests {
         assert_eq!(got2, counts2);
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "second\n");
         assert!(!stage2.exists());
+    }
+
+    #[test]
+    fn perf_guard_export_chunked_csv_and_tsv_escaping_parity() {
+        let mut out = Vec::new();
+        write_escaped_str(&mut out, "plain_value_123", ExportFormat::Tsv);
+        assert_eq!(out, b"plain_value_123");
+
+        out.clear();
+        write_escaped_str(&mut out, "\"a\tb\nc\rd\\e", ExportFormat::Tsv);
+        assert_eq!(out, br#"\"a\tb\nc\rd\\e"#);
+
+        out.clear();
+        write_escaped_str(&mut out, "say \"hi\", world", ExportFormat::Csv);
+        assert_eq!(out, br#""say ""hi"", world""#);
+
+        out.clear();
+        write_guarded_escaped_value(
+            &mut out,
+            &Value::String("=SUM(\"A1\",\"B1\")".into()),
+            ExportFormat::Csv,
+        );
+        assert_eq!(out, br#""'=SUM(""A1"",""B1"")""#);
     }
 }

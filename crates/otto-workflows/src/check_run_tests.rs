@@ -299,3 +299,13 @@ async fn bracketed_review_step_compound_rule_and_ceiling_rule() {
     assert_eq!(p2.values.get("steps.bench.latency"), Some(&json!(300)));
     assert!(p2.label.as_deref().unwrap_or("").contains("300"));
 }
+
+#[test]
+fn json_number_keeps_large_integral_floats_instead_of_saturating() {
+    assert_eq!(json_number(72.0), json!(72));
+    assert_eq!(json_number(9.5), json!(9.5));
+    // >= 2^63: integral as an f64 but outside i64; must not become i64::MAX.
+    assert_eq!(json_number(1e20), json!(1e20));
+    assert_eq!(json_number(-1e30), json!(-1e30));
+    assert_ne!(json_number(1e20), json!(i64::MAX));
+}

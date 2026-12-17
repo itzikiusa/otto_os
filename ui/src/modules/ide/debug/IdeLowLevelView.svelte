@@ -7,6 +7,7 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import { ListWindow } from '../../../lib/listWindow.svelte';
   import { api } from '../../../lib/api/client';
   import type {
     IdeDebugDisassembleResp, IdeDebugEvaluateResp, IdeDebugReadMemoryResp, IdeDebugSessionSnapshot,
@@ -31,33 +32,53 @@
   let draft = $state(untrack(() => lowLevel.address));
   let address = $state<string | null>(null);
   let offset = $state(0);
-  let rows = $state<HexRow[]>([]);
-  let instructions = $state<DisasmRow[]>([]);
+  let rows = $state.raw<HexRow[]>([]);
+  let instructions = $state.raw<DisasmRow[]>([]);
+  const hexLw = new ListWindow('tbody tr:not(.tw-spacer)', { min: 48, overscan: 12, rowH: 20 });
+  const asmLw = new ListWindow('tbody tr:not(.tw-spacer)', { min: 48, overscan: 12, rowH: 20 });
+  const hexWin = $derived(hexLw.range(rows.length));
+  const asmWin = $derived(asmLw.range(instructions.length));
   let loading = $state(false);
   let error = $state<string | null>(null);
   let bodyEl = $state<HTMLDivElement>();
 
+  let reqSeq = 0;
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+    reqSeq++;
+  });
+
   async function readMemory(): Promise<void> {
-    if (!address || !paused) return;
+    if (typeof destroyed === 'boolean' && destroyed) return;
+    if (!address || !paused) { if (typeof reqSeq === 'number') reqSeq++; loading = false; return; }
+    const seq = typeof reqSeq === 'number' ? ++reqSeq : 0;
+    const stale = () => (typeof destroyed === 'boolean' && destroyed) || (typeof reqSeq === 'number' && seq !== reqSeq);
     loading = true; error = null;
     try {
       const r = await api.post<IdeDebugReadMemoryResp>(`${base}/memory`, { memory_reference: address, offset, count: MEMORY_PAGE });
+      if (stale()) return;
       rows = hexRows(r.address, r.data, r.unreadable_bytes);
-    } catch (e) { rows = []; error = loadErrorText(e); }
-    finally { loading = false; }
+    } catch (e) { if (!stale()) { rows = []; error = loadErrorText(e); } }
+    finally { if (!stale()) loading = false; }
   }
 
   async function goTo(input: string): Promise<void> {
     const text = input.trim();
-    if (!text) return;
+    if (!text || (typeof destroyed === 'boolean' && destroyed)) return;
+    const seq = typeof reqSeq === 'number' ? ++reqSeq : 0;
+    const stale = () => (typeof destroyed === 'boolean' && destroyed) || (typeof reqSeq === 'number' && seq !== reqSeq);
     error = null;
     let addr = literalAddress(text);
     if (!addr) {
+      loading = true;
       try {
         const r = await api.post<IdeDebugEvaluateResp>(`${base}/evaluate`, { expression: text, frame_id: dbg.active_frame_id ?? undefined, context: 'watch' });
+        if (stale()) return;
         addr = addressOfResult(r);
         if (!addr) { error = `${text} = ${r.result}: not an address. Try &${text}.`; rows = []; return; }
-      } catch (e) { error = loadErrorText(e); rows = []; return; }
+      } catch (e) { if (!stale()) { error = loadErrorText(e); rows = []; } return; }
+      finally { if (!stale()) loading = false; }
     }
     lowLevel.address = text;
     address = addr;
@@ -66,15 +87,27 @@
   }
 
   async function disassemble(): Promise<void> {
-    if (!ip || !paused) { instructions = []; return; }
+    if (typeof destroyed === 'boolean' && destroyed) return;
+    if (!ip || !paused) { if (typeof reqSeq === 'number') reqSeq++; loading = false; instructions = []; return; }
+    const seq = typeof reqSeq === 'number' ? ++reqSeq : 0;
+    const targetIp = ip;
+    const stale = () => (typeof destroyed === 'boolean' && destroyed) || (typeof reqSeq === 'number' && seq !== reqSeq);
     loading = true; error = null;
     try {
-      const r = await api.post<IdeDebugDisassembleResp>(`${base}/disassemble`, { memory_reference: ip, instruction_offset: -16, instruction_count: 48 });
+      const r = await api.post<IdeDebugDisassembleResp>(`${base}/disassemble`, { memory_reference: targetIp, instruction_offset: -16, instruction_count: 48 });
+      if (stale()) return;
       instructions = disasmRows(r.instructions);
-    } catch (e) { instructions = []; error = loadErrorText(e); }
-    finally { loading = false; }
+    } catch (e) { if (!stale()) { instructions = []; error = loadErrorText(e); } }
+    finally { if (!stale()) loading = false; }
+    if (stale()) return;
+    const curIdx = instructions.findIndex((row) => row.kind === 'ins' && sameAddress(row.ins.address, targetIp));
+    if (curIdx >= 0 && bodyEl) {
+      const targetTop = Math.max(0, curIdx * asmLw.rowH - (bodyEl.clientHeight || 300) / 2);
+      bodyEl.scrollTop = targetTop;
+      asmLw.rel = targetTop;
+    }
     await tick();
-    bodyEl?.querySelector('tr[aria-current="true"]')?.scrollIntoView({ block: 'center' });
+    if (!stale()) bodyEl?.querySelector('tr[aria-current="true"]')?.scrollIntoView({ block: 'center' });
   }
 
   function page(delta: number): void { offset += delta * MEMORY_PAGE; void readMemory(); }
@@ -123,11 +156,13 @@
         {#snippet emptyView()}
           <EmptyState icon="search" title="No address yet" body="Enter an address, an expression such as &buf, or pick View memory on a variable." />
         {/snippet}
-        <table class="ll-hex mono" dir="ltr" data-testid="ide-memory-rows">
+        <table class="ll-hex mono" dir="ltr" data-testid="ide-memory-rows" {@attach hexLw.attach}>
           <tbody>
-            {#each rows as r (r.address)}
+            {#if hexWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="3" style:height="{hexWin.top}px"></td></tr>{/if}
+            {#each rows.slice(hexWin.start, hexWin.end) as r (r.address)}
               <tr><th scope="row">{r.address}</th><td>{r.hex.join(' ')}</td><td class="ll-ascii">{r.ascii}</td></tr>
             {/each}
+            {#if hexWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="3" style:height="{hexWin.bottom}px"></td></tr>{/if}
           </tbody>
         </table>
       </LoadState>
@@ -136,9 +171,10 @@
         {#snippet emptyView()}
           <EmptyState icon="search" title="No instructions" body="The selected frame has no instruction address." />
         {/snippet}
-        <table class="ll-asm mono" dir="ltr" data-testid="ide-disasm-rows">
+        <table class="ll-asm mono" dir="ltr" data-testid="ide-disasm-rows" {@attach asmLw.attach}>
           <tbody>
-            {#each instructions as row (row.key)}
+            {#if asmWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="4" style:height="{asmWin.top}px"></td></tr>{/if}
+            {#each instructions.slice(asmWin.start, asmWin.end) as row (row.key)}
               {#if row.kind === 'source'}
                 <tr class="ll-src"><td colspan="4">{row.label}</td></tr>
               {:else}
@@ -151,6 +187,7 @@
                 </tr>
               {/if}
             {/each}
+            {#if asmWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="4" style:height="{asmWin.bottom}px"></td></tr>{/if}
           </tbody>
         </table>
       </LoadState>
@@ -176,4 +213,5 @@
   .ll-src td { padding-block-start: 6px; color: var(--accent-text); }
   .ll-asm tr.is-current { background: var(--accent-soft); }
   .ll-asm tr.is-current th, .ll-asm tr.is-current td { color: var(--accent-text); }
+  .tw-spacer td { padding: 0; border: 0; }
 </style>

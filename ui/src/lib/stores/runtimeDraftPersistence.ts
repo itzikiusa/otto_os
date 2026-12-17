@@ -104,15 +104,26 @@ const equal = (a: unknown, b: unknown): boolean =>
 /** Only acknowledged content is removed; edits made during the request survive. */
 export function acknowledgeDraft(current: RuntimeDraftContent, sent: RuntimeDraftContent): void {
   if (current.text === sent.text) current.text = '';
-  const remaining = [...sent.images];
-  current.images = current.images.filter(image => {
-    const index = remaining.findIndex(s =>
-      s.name === image.name && s.mime === image.mime && s.data_base64 === image.data_base64);
-    if (index === -1) return true;
-    remaining.splice(index, 1);
-    return false;
-  });
-  current.context = current.context.filter(x => !sent.context.some(s => equal(s, x)));
+  if (sent.images.length > 0 && current.images.length > 0) {
+    const imgKey = (s: { name: string; mime: string; data_base64: string }) =>
+      `${s.name.length}:${s.name}|${s.mime.length}:${s.mime}|${s.data_base64}`;
+    const counts = new Map<string, number>();
+    for (const s of sent.images) {
+      const k = imgKey(s);
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    current.images = current.images.filter(image => {
+      const k = imgKey(image);
+      const n = counts.get(k) ?? 0;
+      if (n <= 0) return true;
+      counts.set(k, n - 1);
+      return false;
+    });
+  }
+  if (sent.context.length > 0 && current.context.length > 0) {
+    const sentContextKeys = new Set(sent.context.map(s => JSON.stringify(s)));
+    current.context = current.context.filter(x => !sentContextKeys.has(JSON.stringify(x)));
+  }
   if (current.fresh_context === sent.fresh_context) current.fresh_context = false;
   if (sent.provider && current.provider === sent.provider) current.provider = null;
 }
@@ -122,12 +133,14 @@ export function acknowledgeDraft(current: RuntimeDraftContent, sent: RuntimeDraf
 export const MAX_DRAFT_JSON_BYTES = 24 * 1024 * 1024;
 const TOO_LARGE = 'Draft too large to save (24 MB limit). Remove an attachment.';
 
+let utf8Encoder: TextEncoder | null = null;
+
 /** The transport wraps the draft in { revision, draft } and sends UTF-8.
  *  Base64 is ASCII, so avoid allocating a second upload-sized buffer. */
 function requestBytes(json: string, revision: number): number {
   const envelope = JSON.stringify({ revision, draft: null }).length - 'null'.length;
   if (!/[^\x00-\x7f]/.test(json)) return envelope + json.length;
-  return envelope + new TextEncoder().encode(json).byteLength;
+  return envelope + (utf8Encoder ??= new TextEncoder()).encode(json).byteLength;
 }
 
 /** A save the daemon refused for its content (413 size, 400 invalid): the
@@ -199,10 +212,12 @@ export class DraftPersistence {
           Object.assign(this.current, { [key]: record.draft[key] });
         }
         if (!equal(addedContext, before.context)) {
-          this.current.context = [...record.draft.context.filter(x => !addedContext.some(c => c.id === x.id)), ...addedContext];
+          const addedCtxIds = new Set(addedContext.map(c => c.id));
+          this.current.context = [...record.draft.context.filter(x => !addedCtxIds.has(x.id)), ...addedContext];
         }
         if (!equal(addedImages, before.images)) {
-          this.current.images = [...record.draft.images.filter(x => !addedImages.some(c => equal(c, x))), ...addedImages];
+          const addedImgKeys = new Set(addedImages.map(c => JSON.stringify(c)));
+          this.current.images = [...record.draft.images.filter(x => !addedImgKeys.has(JSON.stringify(x))), ...addedImages];
         }
       }
       this.loaded = true;

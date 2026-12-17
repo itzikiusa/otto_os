@@ -28,6 +28,8 @@ export function withoutRemoteHeads(r: RefsResp): RefsResp {
     : r;
 }
 
+const REF_COLLATOR = new Intl.Collator();
+
 export function groupBranches(list: RefBranch[]): { loose: BranchLeaf[]; folders: BranchFolder[] } {
   const loose: BranchLeaf[] = [];
   const folderMap = new Map<string, BranchLeaf[]>();
@@ -45,8 +47,8 @@ export function groupBranches(list: RefBranch[]): { loose: BranchLeaf[]; folders
   }
   const folders = [...folderMap.entries()]
     .map(([name, leaves]) => ({ name, leaves }))
-    .sort((a, b) => a.name.localeCompare(b.name));
-  loose.sort((a, b) => a.label.localeCompare(b.label));
+    .sort((a, b) => REF_COLLATOR.compare(a.name, b.name));
+  loose.sort((a, b) => REF_COLLATOR.compare(a.label, b.label));
   return { loose, folders };
 }
 
@@ -54,7 +56,7 @@ export function groupBranches(list: RefBranch[]): { loose: BranchLeaf[]; folders
  *  time (remote refs, older daemons) follow in name order. */
 export function recentBranches(list: RefBranch[]): { loose: BranchLeaf[]; folders: BranchFolder[] } {
   const loose = list.map((b) => ({ b, label: b.name }));
-  loose.sort((x, y) => (y.b.tip_time ?? 0) - (x.b.tip_time ?? 0) || x.label.localeCompare(y.label));
+  loose.sort((x, y) => (y.b.tip_time ?? 0) - (x.b.tip_time ?? 0) || REF_COLLATOR.compare(x.label, y.label));
   return { loose, folders: [] };
 }
 

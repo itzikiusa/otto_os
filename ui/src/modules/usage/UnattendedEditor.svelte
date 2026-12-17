@@ -17,8 +17,15 @@
   let original = $state('');
   let loading = $state(false);
   let saving = $state(false);
+  let confirming = $state(false);
   let loadError = $state('');
   let saveError = $state('');
+  let loadSeq = 0;
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+    loadSeq++;
+  });
   const dirty = $derived(!!report && JSON.stringify(draft) !== original);
   const rows = $derived(report?.windows ?? []);
   const row = $derived(selectedWindow(draft, rows));
@@ -35,35 +42,50 @@
   }
 
   async function refresh() {
-    if (loading || saving || dirty) return;
+    if (loading || saving || confirming || dirty || (typeof destroyed === 'boolean' && destroyed)) return;
+    const seq = ++loadSeq;
     loading = true;
     loadError = '';
     try {
-      reset(await api.get<UnattendedStatus>(path));
+      const next = await api.get<UnattendedStatus>(path);
+      if ((typeof destroyed === 'boolean' && destroyed) || seq !== loadSeq) return;
+      reset(next);
     } catch (error) {
+      if ((typeof destroyed === 'boolean' && destroyed) || seq !== loadSeq) return;
       loadError = loadErrorText(error);
     } finally {
-      loading = false;
+      if (!(typeof destroyed === 'boolean' && destroyed) && seq === loadSeq) loading = false;
     }
   }
   onMount(() => { void refresh(); });
 
   async function save(off: boolean) {
-    if (saving || loading || (!off && problem)) return;
+    if (saving || loading || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed) || (!off && problem)) return;
     const update: UnattendedUpdate = off ? { action: 'disable' } : { action: 'enable', config: $state.snapshot(draft) };
     const title = off ? 'Turn off the unattended budget?' : 'Apply this budget across all workspaces?';
     const summary = off
       ? 'Future starts will no longer check this reserve or stop time. Existing spend caps remain in place.'
       : `${row?.label} · ${readingText(row, draft.timezone)}\n\nPause at ${draft.reserve_percent}% or less, or without a fresh reading. Check each start against a ${draft.interval_minutes} minute interval. ${draft.renew_until ? 'Renew from ' + draft.stop_at + ' until ' + draft.renew_until : 'Stop at ' + draft.stop_at} (${draft.timezone}).\n\n${scope}`;
-    if (!(await confirmer.ask(summary, { title, confirmLabel: off ? 'Turn off' : 'Apply budget' }))) return;
+    if (typeof confirming === 'boolean') confirming = true;
+    let ok = false;
+    try {
+      ok = await confirmer.ask(summary, { title, confirmLabel: off ? 'Turn off' : 'Apply budget' });
+    } finally {
+      if (typeof confirming === 'boolean') confirming = false;
+    }
+    if (!ok || saving || loading || (typeof destroyed === 'boolean' && destroyed)) return;
     saving = true;
     saveError = '';
     try {
-      reset(await api.put<UnattendedStatus>(path, update));
+      const next = await api.put<UnattendedStatus>(path, update);
+      if (typeof loadSeq === 'number') loadSeq++;
+      loading = false;
+      if (typeof destroyed === 'boolean' && destroyed) return;
+      reset(next);
       announce('Unattended budget saved. ' + status);
       if (off) onclose();
     } catch (error) {
-      saveError = loadErrorText(error);
+      if (!(typeof destroyed === 'boolean' && destroyed)) saveError = loadErrorText(error);
     } finally {
       saving = false;
     }
