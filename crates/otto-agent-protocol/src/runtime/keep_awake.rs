@@ -47,6 +47,9 @@ impl AgentRuntime {
                     (true, false) => {
                         match tokio::process::Command::new("/usr/bin/caffeinate")
                             .args(["-i", "-w", &pid])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
                             .kill_on_drop(true)
                             .spawn()
                         {

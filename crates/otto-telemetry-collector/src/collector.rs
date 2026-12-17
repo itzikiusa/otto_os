@@ -31,10 +31,21 @@ const TAR_EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Go heap soft limit, kept below the memory_limiter hard limit (192 MiB) so
 /// the runtime collects before the limiter starts refusing data.
 const GOMEMLIMIT: &str = "160MiB";
+pub(crate) struct OwnerLock(std::fs::File);
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        // Explicit `LOCK_UN` releases the BSD `flock` immediately even if a
+        // concurrent thread's `fork`/`posix_spawn` briefly bumped the kernel
+        // `fileglob` refcount on this `O_CLOEXEC` descriptor before `execve`.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(crate) struct Collector {
     child: Child,
     sampled: Option<crate::resource::CollectorRegistration>,
-    _owner_lock: Option<Arc<std::fs::File>>,
+    _owner_lock: Option<Arc<OwnerLock>>,
     /// Periodic copy-truncate of `collector.log`; aborted when dropped.
     _log_rotator: Option<LogRotator>,
     pub endpoint: String,
@@ -552,7 +563,7 @@ pub(crate) async fn recover_orphans(dir: &Path) -> Result<()> {
     let owner_lock = acquire_owner_lock(&absolute_dir).await?;
     recover_unlocked(&absolute_dir, owner_lock).await
 }
-async fn recover_unlocked(dir: &Path, owner_lock: Arc<std::fs::File>) -> Result<()> {
+async fn recover_unlocked(dir: &Path, owner_lock: Arc<OwnerLock>) -> Result<()> {
     let dir = dir.to_owned();
     // spawn_blocking cannot be canceled once running. Its closure owns the
     // lock until all identity checks/signals finish, even if this future drops.
@@ -562,7 +573,7 @@ async fn recover_unlocked(dir: &Path, owner_lock: Arc<std::fs::File>) -> Result<
     })
     .await?
 }
-async fn acquire_owner_lock(dir: &Path) -> Result<Arc<std::fs::File>> {
+async fn acquire_owner_lock(dir: &Path) -> Result<Arc<OwnerLock>> {
     let path = dir.join("collector-owner.lock");
     tokio::task::spawn_blocking(move || {
         let mut options = std::fs::OpenOptions::new();
@@ -578,7 +589,7 @@ async fn acquire_owner_lock(dir: &Path) -> Result<Arc<std::fs::File>> {
         file.try_lock().map_err(|_| {
             anyhow::anyhow!("managed collector belongs to a live owner; refusing duplicate startup")
         })?;
-        Ok(Arc::new(file))
+        Ok(Arc::new(OwnerLock(file)))
     })
     .await?
 }

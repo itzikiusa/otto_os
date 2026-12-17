@@ -231,7 +231,7 @@ fn parse_docker_inspect_json(raw: &str) -> Vec<VerifiedEphemeralEntry> {
             .pointer("/Config/Labels/org.testcontainers")
             .and_then(Value::as_str)
             == Some("true")
-            || image.to_ascii_lowercase().contains("testcontainers");
+            || crate::scratches::contains_ascii_ci_lower(&image, b"testcontainers");
         let env_map = parse_container_env(item.pointer("/Config/Env"));
         let Some(ports_obj) = item
             .pointer("/NetworkSettings/Ports")

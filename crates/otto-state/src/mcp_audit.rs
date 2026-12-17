@@ -113,15 +113,27 @@ fn truncated_doc(shaped: &str, original: &str) -> String {
 
 /// `Some(head + marker + tail)` when `s` is over the cap, else `None`.
 fn truncate_str(s: &str) -> Option<String> {
+    if s.len() <= ARG_STRING_CAP {
+        return None;
+    }
     let total = s.chars().count();
     if total <= ARG_STRING_CAP {
         return None;
     }
-    let head: String = s.chars().take(ARG_STRING_EDGE).collect();
-    let tail: String = s.chars().skip(total - ARG_STRING_EDGE).collect();
+    let head_end = s
+        .char_indices()
+        .nth(ARG_STRING_EDGE)
+        .map_or(s.len(), |(i, _)| i);
+    let tail_start = s
+        .char_indices()
+        .rev()
+        .nth(ARG_STRING_EDGE - 1)
+        .map_or(0, |(i, _)| i);
     Some(format!(
-        "{head}…[truncated: {total} chars, sha256 {}]…{tail}",
-        content_digest_hex(s.as_bytes())
+        "{}…[truncated: {total} chars, sha256 {}]…{}",
+        &s[..head_end],
+        content_digest_hex(s.as_bytes()),
+        &s[tail_start..]
     ))
 }
 
@@ -349,5 +361,25 @@ mod tests {
         assert_eq!(recent[1].tool, "otto_db_schema");
         assert!(recent[1].ok);
         assert_eq!(recent[1].rows, Some(7));
+    }
+
+    #[test]
+    fn perf_guard_truncate_str_parity() {
+        assert!(truncate_str("short").is_none());
+        // Multi-byte UTF-8 whose byte len > ARG_STRING_CAP but char count == ARG_STRING_CAP.
+        let exact = "é".repeat(ARG_STRING_CAP);
+        assert!(exact.len() > ARG_STRING_CAP);
+        assert!(truncate_str(&exact).is_none());
+
+        let over = format!(
+            "{}é{}",
+            "A".repeat(ARG_STRING_EDGE),
+            "Z".repeat(ARG_STRING_CAP)
+        );
+        let total = over.chars().count();
+        let out = truncate_str(&over).expect("must truncate");
+        assert!(out.starts_with(&"A".repeat(ARG_STRING_EDGE)));
+        assert!(out.ends_with(&"Z".repeat(ARG_STRING_EDGE)));
+        assert!(out.contains(&format!("…[truncated: {total} chars, sha256 ")));
     }
 }

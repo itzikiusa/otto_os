@@ -30,11 +30,15 @@ pub(super) fn normalize(req: &RuntimePromptReq) -> std::borrow::Cow<'_, RuntimeP
 }
 
 pub(super) fn attachment_bytes(req: &RuntimePromptReq) -> usize {
-    req.images
+    let img_bytes = req
+        .images
         .iter()
-        .map(|i| i.data_base64.len())
-        .sum::<usize>()
-        + req.files.iter().map(|f| f.data_base64.len()).sum::<usize>()
+        .fold(0usize, |acc, i| acc.saturating_add(i.data_base64.len()));
+    let file_bytes = req
+        .files
+        .iter()
+        .fold(0usize, |acc, f| acc.saturating_add(f.data_base64.len()));
+    img_bytes.saturating_add(file_bytes)
 }
 
 /// Refuse queueing `req` behind what already waits (a clear 4xx, never a
@@ -45,8 +49,10 @@ pub(super) fn check_queue_room(queue: &[QueuedRecord], req: &RuntimePromptReq) -
             "{MAX_QUEUED_PROMPTS} messages are already queued — wait for the agent, or remove one"
         )));
     }
-    let held: usize = queue.iter().map(|q| attachment_bytes(&q.req)).sum();
-    if held + attachment_bytes(req) > MAX_QUEUED_BYTES {
+    let held = queue.iter().fold(0usize, |acc, q| {
+        acc.saturating_add(attachment_bytes(&q.req))
+    });
+    if held.saturating_add(attachment_bytes(req)) > MAX_QUEUED_BYTES {
         return Err(Error::PayloadTooLarge(format!(
             "the queued messages' attachments would exceed {} MiB — wait for the agent, or remove one",
             MAX_QUEUED_BYTES / (1024 * 1024)
@@ -145,5 +151,22 @@ mod tests {
         let normalized = normalize(&req);
         assert_eq!(normalized.model.as_deref(), Some("one"));
         assert_eq!(normalized.effort.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn check_queue_room_rejects_oversized_attachments() {
+        let big = "x".repeat(MAX_QUEUED_BYTES + 1);
+        let mut req = RuntimePromptReq::of("attach");
+        req.files.push(otto_core::agent_runtime::PromptFile {
+            mime: "application/octet-stream".into(),
+            name: "big.bin".into(),
+            data_base64: big,
+            path: None,
+        });
+        assert_eq!(attachment_bytes(&req), MAX_QUEUED_BYTES + 1);
+        assert!(matches!(
+            check_queue_room(&[], &req),
+            Err(Error::PayloadTooLarge(_))
+        ));
     }
 }

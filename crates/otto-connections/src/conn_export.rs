@@ -697,7 +697,11 @@ pub fn render(
     if matches!(format, "json" | "csv") {
         result.warnings.push("Local paths and free-form commands are retained as configuration. Referenced SSH/private-key files are not read. Review custom command text before sharing.".into());
     }
-    if result.files.iter().map(|f| f.content.len()).sum::<usize>() > 32 * 1024 * 1024 {
+    let total_bytes = result
+        .files
+        .iter()
+        .fold(0usize, |acc, f| acc.saturating_add(f.content.len()));
+    if total_bytes > 32 * 1024 * 1024 {
         return Err(invalid(
             "Connection export exceeds 32 MiB; select fewer workspaces",
         ));

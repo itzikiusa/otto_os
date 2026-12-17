@@ -363,11 +363,12 @@ pub(crate) fn backlink_context_from_file(
                 };
                 if matched {
                     let t = line_buf.trim();
-                    return Some(if t.chars().count() > 240 {
-                        t.chars().take(240).collect()
+                    let end = if t.len() <= 240 {
+                        t.len()
                     } else {
-                        t.to_string()
-                    });
+                        t.char_indices().nth(240).map_or(t.len(), |(i, _)| i)
+                    };
+                    return Some(t[..end].to_string());
                 }
             }
             Err(_) => return None,

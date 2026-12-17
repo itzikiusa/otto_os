@@ -63,15 +63,18 @@ pub fn nudge_text(title: &str, description: Option<&str>) -> String {
 /// Board text → one safe line: newlines/tabs become spaces, every other
 /// control character (ESC, CR, NUL …) is dropped, whitespace collapsed.
 pub fn sanitize_prompt_text(s: &str) -> String {
-    let mapped: String = s
-        .chars()
-        .filter_map(|c| match c {
-            '\n' | '\t' | '\r' => Some(' '),
-            c if c.is_control() => None,
-            c => Some(c),
-        })
-        .collect();
-    mapped.split_whitespace().collect::<Vec<_>>().join(" ")
+    let (mut out, mut gap) = (String::with_capacity(s.len()), false);
+    for c in s.chars() {
+        if matches!(c, '\n' | '\t' | '\r') || (!c.is_control() && c.is_whitespace()) {
+            gap = !out.is_empty();
+        } else if !c.is_control() {
+            if std::mem::take(&mut gap) {
+                out.push(' ');
+            }
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Can this session receive a nudge at all? Only an AGENT session whose PTY is
@@ -539,5 +542,14 @@ mod tests {
             "compiling otto-server v0.1.0"
         ));
         assert_eq!(MAX_DEFER, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn perf_guard_sanitize_prompt_text_parity() {
+        assert_eq!(
+            sanitize_prompt_text("  hello \t\r\n world \x1b[31m a\x0bb  "),
+            "hello world [31m ab"
+        );
+        assert_eq!(sanitize_prompt_text(" \x00\x0b\t\n "), "");
     }
 }

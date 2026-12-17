@@ -3699,9 +3699,17 @@ pub(crate) fn fts_expr(text: &str) -> String {
                 }
                 phrase.push(c);
             }
-            let cleaned: String = phrase.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !cleaned.is_empty() {
-                out.push(format!("\"{cleaned}\""));
+            let mut quoted = String::with_capacity(phrase.len() + 2);
+            quoted.push('"');
+            for (i, word) in phrase.split_whitespace().enumerate() {
+                if i > 0 {
+                    quoted.push(' ');
+                }
+                quoted.push_str(word);
+            }
+            if quoted.len() > 1 {
+                quoted.push('"');
+                out.push(quoted);
             }
         } else {
             let mut term = String::new();

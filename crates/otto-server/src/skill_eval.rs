@@ -1915,12 +1915,10 @@ fn build_validation_prompt(
     const DIFF_CAP: usize = 6_000;
     let diff_section = match diff_context {
         Some(d) if !d.trim().is_empty() => {
-            let capped: String = d.chars().take(DIFF_CAP).collect();
-            let truncation_note = if d.chars().count() > DIFF_CAP {
-                "\n[… diff truncated …]"
-            } else {
-                ""
-            };
+            let (capped, truncation_note) = d
+                .char_indices()
+                .nth(DIFF_CAP)
+                .map_or((d, ""), |(at, _)| (&d[..at], "\n[… diff truncated …]"));
             format!(
                 "\nPre-computed diff (use this rather than re-running `git diff`):\n\
                  ```\n{capped}{truncation_note}\n```\n"

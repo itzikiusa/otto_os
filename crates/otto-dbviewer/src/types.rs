@@ -1891,11 +1891,13 @@ pub fn cap_cell_tracked(v: serde_json::Value, truncated: &mut bool) -> serde_jso
     use serde_json::Value;
     match v {
         Value::String(s) => {
-            let len = s.chars().count();
-            if len > MAX_CELL_CHARS {
+            if s.len() <= MAX_CELL_CHARS {
+                return Value::String(s);
+            }
+            if let Some((at, _)) = s.char_indices().nth(MAX_CELL_CHARS) {
                 *truncated = true;
-                let kept: String = s.chars().take(MAX_CELL_CHARS).collect();
-                Value::String(format!("{kept}…[truncated {} chars]", len - MAX_CELL_CHARS))
+                let rest = s[at..].chars().count();
+                Value::String(format!("{}…[truncated {rest} chars]", &s[..at]))
             } else {
                 Value::String(s)
             }
@@ -3298,5 +3300,26 @@ mod tests {
         let preview = statement_preview(&huge);
         assert_eq!(preview.chars().count(), 80);
         assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn perf_guard_cap_cell_tracked_parity() {
+        let mut trunc = false;
+        let short = cap_cell_tracked(serde_json::Value::String("café".into()), &mut trunc);
+        assert!(!trunc);
+        assert_eq!(short, serde_json::Value::String("café".into()));
+
+        // Multi-byte UTF-8 string whose byte length exceeds MAX_CELL_CHARS but char count does not.
+        let exact_chars = "é".repeat(MAX_CELL_CHARS);
+        assert!(exact_chars.len() > MAX_CELL_CHARS);
+        let kept = cap_cell_tracked(serde_json::Value::String(exact_chars.clone()), &mut trunc);
+        assert!(!trunc);
+        assert_eq!(kept, serde_json::Value::String(exact_chars));
+
+        // 3 chars over the cap must truncate with exact remaining char count.
+        let over = format!("{}xyz", "é".repeat(MAX_CELL_CHARS));
+        let capped = cap_cell_tracked(serde_json::Value::String(over), &mut trunc);
+        assert!(trunc);
+        assert!(capped.as_str().unwrap().ends_with("…[truncated 3 chars]"));
     }
 }
