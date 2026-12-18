@@ -85,7 +85,7 @@
       ...Object.values(runtimeThreads.byId).filter((r) => r.workspace_id === targetWs),
       ...ws.sessions.filter((s) => isThreadSession(s) && s.workspace_id === targetWs),
     ]
-      .sort((a, b) => b.last_active_at.localeCompare(a.last_active_at))
+      .sort((a, b) => (a.last_active_at < b.last_active_at ? 1 : a.last_active_at > b.last_active_at ? -1 : 0))
       .map((s) => s.cwd ?? '')
       .filter(Boolean),
   );

@@ -1323,7 +1323,7 @@ impl MediaService {
     }
 
     pub async fn preview_tts(&self, req: SynthesizeTtsReq) -> Result<(String, Vec<u8>)> {
-        if req.text.chars().count() > 160 {
+        if req.text.len() > 160 && req.text.chars().nth(160).is_some() {
             return Err(Error::Invalid(
                 "Voice previews are limited to 160 characters".into(),
             ));
@@ -1362,7 +1362,7 @@ impl MediaService {
         if text.is_empty() {
             return Err(Error::Invalid("text cannot be empty".into()));
         }
-        if text.chars().count() > MAX_TTS_TEXT_CHARS {
+        if text.len() > MAX_TTS_TEXT_CHARS && text.chars().nth(MAX_TTS_TEXT_CHARS).is_some() {
             return Err(Error::Invalid(format!(
                 "text is at most {MAX_TTS_TEXT_CHARS} characters"
             )));
@@ -1493,16 +1493,8 @@ impl MediaService {
 
     /// Write a clip's audio into the clip store (atomically); returns its path.
     pub(crate) async fn write_clip_file(&self, file_name: &str, bytes: &[u8]) -> Result<PathBuf> {
-        let dir = self.tts_clips_dir();
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| Error::Internal(format!("create TTS clips dir: {e}")))?;
-        let clip_path = dir.join(file_name);
-        let tmp_path = dir.join(format!(".{file_name}.tmp"));
-        tokio::fs::write(&tmp_path, bytes)
-            .await
-            .map_err(|e| Error::Internal(format!("write TTS clip: {e}")))?;
-        tokio::fs::rename(&tmp_path, &clip_path)
+        let clip_path = self.tts_clips_dir().join(file_name);
+        otto_core::fs_atomic::write_atomic_async(&clip_path, bytes)
             .await
             .map_err(|e| Error::Internal(format!("persist TTS clip: {e}")))?;
         Ok(clip_path)

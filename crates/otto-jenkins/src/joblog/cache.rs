@@ -420,31 +420,8 @@ async fn finish(e: &mut Entry, root: &Path) {
     };
     let (path, root, keep) = (e.outline_path.clone(), root.to_path_buf(), e.log.clone());
     let _ = tokio::task::spawn_blocking(move || {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = with_ext(&path, &format!(".{}.{seq}.tmp", std::process::id()));
-        let write_res = (|| -> std::io::Result<()> {
-            let file = std::fs::File::create(&tmp)?;
-            let mut writer = std::io::BufWriter::new(file);
-            serde_json::to_writer(&mut writer, &saved)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            writer.flush()?;
-            writer.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-            Ok(())
-        })();
-        match write_res {
-            Ok(()) => {
-                if let Err(err) = std::fs::rename(&tmp, &path) {
-                    let _ = std::fs::remove_file(&tmp);
-                    tracing::warn!(error = %err, path = %path.display(), "jenkins joblog: outline rename failed");
-                }
-            }
-            Err(err) => {
-                let _ = std::fs::remove_file(&tmp);
-                tracing::warn!(error = %err, path = %tmp.display(), "jenkins joblog: outline write failed");
-            }
+        if let Err(err) = otto_core::fs_atomic::write_atomic_json(&path, &saved, None) {
+            tracing::warn!(error = %err, path = %path.display(), "jenkins joblog: outline write failed");
         }
         evict(&root, CAP_BYTES, &keep);
     })

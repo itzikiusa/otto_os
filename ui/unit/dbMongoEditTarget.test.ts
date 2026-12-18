@@ -1,4 +1,5 @@
 import * as blobText from '../src/lib/database/blob-text.ts';
+import * as safeJson from '../src/lib/safeJson.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -18,6 +19,8 @@ function pureModule(name: string, dir = '../src/modules/database/'): Record<stri
       ? pureModule('edit-sql', dir)
       : path === '../../lib/database/sql-dialect.ts'
       ? pureModule('sql-dialect', '../src/lib/database/')
+      : path === '../../lib/safeJson.ts'
+      ? safeJson
       : ({cellStr:String, isComplex:(v: unknown)=>v!==null && typeof v==='object', compactJson:JSON.stringify}) };
   runInNewContext(ts.transpileModule(readFileSync(new URL(`${dir}${name}.ts`, import.meta.url), 'utf8'),
     { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, context);

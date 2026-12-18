@@ -81,7 +81,7 @@
   const scanCache = new Map<ImportSource, ImportScanResult>();
 
   // Step 2 — scan of one tool or a picked file.
-  let activeSource = $state<ImportSource | null>(null);
+  let activeSource = $state.raw<ImportSource | null>(null);
   let activeSourceStatus = $state.raw<SourceStatus | null>(null);
   let fileName = $state<string | null>(null);
   let fileInput = $state<HTMLInputElement | null>(null);

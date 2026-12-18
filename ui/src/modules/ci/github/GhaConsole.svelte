@@ -99,7 +99,7 @@
   let runsError = $state('');
   let view = $state.raw<GhaRunView | null>(null);
   let viewError = $state('');
-  let dispatchFor = $state<{ repo: string; workflow: number; ref?: string } | null>(null);
+  let dispatchFor = $state.raw<{ repo: string; workflow: number; ref?: string } | null>(null);
   let reviewOpen = $state(false);
   /** Bumped after an action: the run is read again now (and followed while it runs). */
   let runNonce = $state(0);

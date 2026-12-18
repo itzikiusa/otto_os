@@ -187,41 +187,11 @@ impl RollupDirtyState {
 }
 
 /// Atomically persist rollup dirty-date state without holding any mutex:
-/// streams JSON directly through `BufWriter` to a unique temp file in the same
-/// directory, flushes + `sync_all`s, and renames into place.
+/// streams JSON directly through `BufWriter` to a `create_new` sibling temp file,
+/// flushes + `sync_all`s, and renames into place via `otto_core::fs_atomic`.
 fn persist_rollup_state(state_path: &Path, state: &PersistedRollupState) {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-
-    if let Some(parent) = state_path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::warn!("usage: create_dir_all {}: {e}", parent.display());
-            return;
-        }
-    }
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = state_path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let file = std::fs::File::create(&tmp)?;
-        let mut writer = std::io::BufWriter::new(file);
-        serde_json::to_writer(&mut writer, state)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        writer.flush()?;
-        writer
-            .into_inner()
-            .map_err(|e| e.into_error())?
-            .sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        tracing::warn!("usage: write {}: {e}", tmp.display());
-        return;
-    }
-    if let Err(e) = std::fs::rename(&tmp, state_path) {
-        let _ = std::fs::remove_file(&tmp);
-        tracing::warn!("usage: rename {}: {e}", state_path.display());
+    if let Err(e) = otto_core::fs_atomic::write_atomic_json(state_path, state, None) {
+        tracing::warn!("usage: persist rollup state {}: {e}", state_path.display());
     }
 }
 

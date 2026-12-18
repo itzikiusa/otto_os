@@ -778,7 +778,11 @@ mod tests {
     #[tokio::test]
     async fn failed_storage_write_cannot_report_success() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(write_source(&dir.path().join("absent/file"), b"new source")
+        // A regular file standing in as parent directory forces a real ENOTDIR
+        // write failure even when atomic writes lazily create missing parents.
+        let blocker = dir.path().join("not-a-dir");
+        tokio::fs::write(&blocker, b"x").await.unwrap();
+        assert!(write_source(&blocker.join("file"), b"new source")
             .await
             .is_err());
         let path = dir.path().join("source");

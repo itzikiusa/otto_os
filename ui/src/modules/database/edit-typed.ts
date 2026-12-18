@@ -4,6 +4,7 @@
 import { compactJson, isComplex, SET_EMPTY, SET_NULL } from './results-format';
 import { valueKind } from '../../lib/jsonTree/expansion-plan';
 import type { TypedValue } from './edit-types';
+import { safeJsonParse, safeJsonParseResult } from '../../lib/safeJson.ts';
 
 /** The editor text a stored value pre-fills for its `valueKind`. */
 export function typedRaw(v: unknown): string {
@@ -48,11 +49,7 @@ export function typedToJs(tv: TypedValue): unknown {
     case 'number':
       return Number(tv.raw);
     case 'json':
-      try {
-        return JSON.parse(tv.raw);
-      } catch {
-        return tv.raw;
-      }
+      return safeJsonParse<unknown>(tv.raw, tv.raw);
     case 'objectId':
       return { $oid: tv.raw };
     case 'date':
@@ -74,13 +71,8 @@ export function cellDraftTyped(raw: string, live: unknown): TypedValue {
   if (raw === SET_EMPTY) return { kind: 'string', raw: '' };
   if (typeof live === 'number' && /^-?\d+(\.\d+)?$/.test(raw)) return { kind: 'number', raw };
   if (typeof live === 'boolean' && (raw === 'true' || raw === 'false')) return { kind: 'bool', raw };
-  if (isComplex(live)) {
-    try {
-      JSON.parse(raw);
-      return { kind: 'json', raw };
-    } catch {
-      /* not JSON — a string */
-    }
+  if (isComplex(live) && safeJsonParseResult(raw).ok) {
+    return { kind: 'json', raw };
   }
   return { kind: 'string', raw };
 }

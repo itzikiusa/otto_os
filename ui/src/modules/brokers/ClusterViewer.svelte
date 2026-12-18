@@ -41,9 +41,9 @@
   let tab = $state<Tab>(untrack(() => brokers.tabFor(cluster.id)));
   let testing = $state(false);
   let lastLatencyMs = $state<number | null>(null);
-  let replayPrefill = $state<ReplayPrefill | null>(null);
+  let replayPrefill = $state.raw<ReplayPrefill | null>(null);
   let replayPrefillSeq = 0;
-  let topicJump = $state<TopicJumpTarget | null>(null);
+  let topicJump = $state.raw<TopicJumpTarget | null>(null);
   let topicJumpSeq = 0;
 
   function setTab(next: Tab): void {

@@ -46,7 +46,16 @@ fn remember_bucket_region(t: &Target, bucket: &str, region: &str) {
     if guard.len() >= BUCKET_REGION_MAX && !guard.contains_key(&key) {
         guard.retain(|_, (at, _)| at.elapsed() < BUCKET_REGION_TTL);
         if guard.len() >= BUCKET_REGION_MAX {
-            guard.clear();
+            let evict_n = (BUCKET_REGION_MAX / 8).max(1).min(guard.len());
+            let mut by_age: Vec<((String, String), Instant)> =
+                guard.iter().map(|(k, (at, _))| (k.clone(), *at)).collect();
+            if by_age.len() > evict_n {
+                by_age.select_nth_unstable_by_key(evict_n, |(_, at)| *at);
+                by_age.truncate(evict_n);
+            }
+            for (k, _) in by_age {
+                guard.remove(&k);
+            }
         }
     }
     guard.insert(key, (Instant::now(), region.to_string()));

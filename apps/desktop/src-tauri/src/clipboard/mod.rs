@@ -20,8 +20,7 @@ pub mod history;
 mod mac;
 
 use std::fs;
-use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Condvar, Mutex};
@@ -118,17 +117,10 @@ fn on_main<T: Send + 'static>(
 
 // ---- storage ---------------------------------------------------------------
 
-/// Owner-only, atomic (temp + rename).
+/// Owner-only, atomic (`create_new` sibling temp + mode `0o600` + `sync_all` + `rename`).
+/// Requires the caller's `0700` private directory to already exist.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(bytes)?;
-    fs::rename(&tmp, path)
+    crate::fs_atomic::write_atomic_mode_existing_dir(path, bytes, Some(0o600))
 }
 
 fn private_dir(dir: &Path) -> std::io::Result<()> {

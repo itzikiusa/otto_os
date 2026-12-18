@@ -268,6 +268,7 @@ PARTITION BY (cluster_id, event_date)
 ORDER BY (cluster_id, ts)
 TTL event_date + INTERVAL {ttl} DAY;"
     );
+    use std::fmt::Write as _;
     for r in ROLLUPS {
         let keep = keep_days(r.keep_days, ttl);
         // Daily partitions drop whole; coarser ones keep exact retention.
@@ -276,7 +277,8 @@ TTL event_date + INTERVAL {ttl} DAY;"
         } else {
             ""
         };
-        s.push_str(&format!(
+        let _ = write!(
+            s,
             "
 
 CREATE TABLE IF NOT EXISTS {table} (
@@ -299,9 +301,10 @@ ORDER BY (cluster_id, metric, toStartOfHour(t), namespace, workload, pod, series
 TTL t + INTERVAL {keep} DAY{drop_parts};",
             table = r.table,
             part = r.partition,
-        ));
+        );
     }
-    s.push_str(&format!(
+    let _ = write!(
+        s,
         "
 
 CREATE TABLE IF NOT EXISTS {LATEST_TABLE} (
@@ -332,7 +335,7 @@ PARTITION BY (cluster_id, toYYYYMM(t))
 ORDER BY (cluster_id, t, namespace, workload, pod)
 TTL t + INTERVAL {ttl} DAY;",
         latest = LATEST_KEEP_DAYS,
-    ));
+    );
     s
 }
 
@@ -374,7 +377,9 @@ pub fn wide_schema_sql(retention_days: u32) -> String {
             ""
         };
         let settings = format!("SETTINGS index_granularity = {WIDE_GRANULARITY}{drop_parts}");
-        s.push_str(&format!(
+        use std::fmt::Write as _;
+        let _ = write!(
+            s,
             ";
 
 CREATE TABLE IF NOT EXISTS {wl} (
@@ -408,7 +413,7 @@ TTL t + INTERVAL {keep} DAY
             pod = w.pod_table,
             part = w.partition,
             prefix = w.prefix,
-        ));
+        );
     }
     s
 }
@@ -665,7 +670,8 @@ pub fn purge_cluster_sql(cluster_id: &str, before_date: Option<&str>) -> Vec<Str
     let mk = |table: &str, date_expr: &str| {
         let mut q = format!("DELETE FROM {table} WHERE cluster_id = {cid}");
         if let Some(d) = before_date {
-            q.push_str(&format!(" AND {date_expr} < {}", sql_str(d)));
+            use std::fmt::Write as _;
+            let _ = write!(q, " AND {date_expr} < {}", sql_str(d));
         }
         q
     };

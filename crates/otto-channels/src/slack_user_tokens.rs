@@ -286,7 +286,12 @@ pub fn pick<'a>(teams: &'a [SlackMe], want: Option<&str>, scope: &AsMe) -> Resul
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
     let mut aliases = allowed.iter().copied().filter(|m| {
-        !looks_like_id && (m.team.to_lowercase() == w || subdomain(&m.url).is_some_and(|s| s == w))
+        !looks_like_id
+            && (if w.is_ascii() {
+                m.team.eq_ignore_ascii_case(&w)
+            } else {
+                m.team.to_lowercase() == w
+            } || subdomain(&m.url).is_some_and(|s| s == w))
     });
     let team = aliases.next().ok_or_else(|| {
         Error::Invalid(format!(

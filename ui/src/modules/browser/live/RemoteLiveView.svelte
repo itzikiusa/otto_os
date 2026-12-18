@@ -75,7 +75,7 @@
   /** Per-frame meter updates land here (plain — not reactive); the 1 s clock
    *  publishes them to `meter`, so a frame writes no reactive state. */
   let meterLive = EMPTY_METER;
-  let session = $state<BrowserLiveSession | null>(null);
+  let session = $state.raw<BrowserLiveSession | null>(null);
   let cursor = $state('default');
   let kbdFocused = $state(false);
   /** Watch-only: this viewer lacks Edit (the daemon said `forbidden`). */
@@ -84,7 +84,7 @@
   let tookOverFromAgent = $state(false);
   let banner = $state<{ tone: 'warn' | 'info'; text: string; action?: { label: string; run: () => void } } | null>(null);
   let pageDialog = $state<Extract<ServerMsg, { type: 'dialog' }> | null>(null);
-  let approval = $state<{ id: string; title: string; detail: McpApproval | null; resourceType: string | null; bodyPreview: string | null } | null>(null);
+  let approval = $state.raw<{ id: string; title: string; detail: McpApproval | null; resourceType: string | null; bodyPreview: string | null } | null>(null);
   let deciding = $state(false);
   let decideError = $state('');
   let lastEmulationKey = '';

@@ -184,7 +184,7 @@ pub fn clean_pin(pin: Option<CommentPin>) -> Result<Option<CommentPin>> {
         .filter(|f| !f.is_empty());
     if frame
         .as_ref()
-        .is_some_and(|f| f.chars().count() > MAX_FRAME_CHARS)
+        .is_some_and(|f| f.len() > MAX_FRAME_CHARS && f.chars().nth(MAX_FRAME_CHARS).is_some())
     {
         return Err(Error::Invalid(format!(
             "a pin's frame id is at most {MAX_FRAME_CHARS} characters"
@@ -207,10 +207,9 @@ fn clean_opt_name(raw: Option<String>, field: &str) -> Result<Option<String>> {
                 .to_string()
         })
         .filter(|s| !s.is_empty());
-    if cleaned
-        .as_ref()
-        .is_some_and(|s| s.chars().count() > MAX_PIN_3D_NAME_CHARS)
-    {
+    if cleaned.as_ref().is_some_and(|s| {
+        s.len() > MAX_PIN_3D_NAME_CHARS && s.chars().nth(MAX_PIN_3D_NAME_CHARS).is_some()
+    }) {
         return Err(Error::Invalid(format!(
             "pin_3d.{field} is at most {MAX_PIN_3D_NAME_CHARS} characters"
         )));

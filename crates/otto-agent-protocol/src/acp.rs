@@ -3401,7 +3401,7 @@ impl StructuredDriver for AcpDriver {
             init.meta = Some(meta.clone());
         }
         // Elicitation is a draft ACP capability not yet exposed by our pinned SDK.
-        let mut init = serde_json::to_value(init).expect("initialize serializes");
+        let mut init = serde_json::to_value(init).unwrap_or_else(|_| json!({"protocolVersion": 1}));
         init["clientCapabilities"]["elicitation"] = json!({"form":{}});
         self.client_capabilities(&mut init);
         let (id, line) = self.request(M_INITIALIZE, init);

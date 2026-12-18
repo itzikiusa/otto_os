@@ -1,4 +1,4 @@
-import { safeJsonParse } from '../../../lib/safeJson.ts';
+import { safeJsonParse, safeJsonParseResult } from '../../../lib/safeJson.ts';
 // A review rule is a named combination of report filters. Persist only the
 // label and explicit conditions, never findings or a free-text search.
 import type { SecurityCheck, SecurityFinding, SecuritySeverity } from '../../../lib/api/types';
@@ -174,9 +174,9 @@ function sameConditions(a: ReviewRule, b: ReviewRule) {
 }
 
 export function previewRuleImport(text: string, local: readonly ReviewRule[]) {
-  let file: unknown;
-  try { file = JSON.parse(text); }
-  catch { throw new Error('Invalid JSON. Choose a saved views export.'); }
+  const parsedFile = safeJsonParseResult<unknown>(text);
+  if (!parsedFile.ok) throw new Error('Invalid JSON. Choose a saved views export.');
+  const file: unknown = parsedFile.value;
   if (!file || typeof file !== 'object' || !('format' in file) || file.format !== format ||
     !('rules' in file) || !Array.isArray(file.rules) || !('version' in file) || Object.keys(file).length !== 3) {
     throw new Error('Choose a JSON file exported from Saved views.');

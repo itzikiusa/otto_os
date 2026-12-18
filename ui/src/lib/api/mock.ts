@@ -11,6 +11,7 @@ import { accessMockRoutes } from './mock-access';
 import { usageLimitsMockRoutes } from './mock-usage-limits';
 import { mockRuntimeCaps, runtimeMockRoutes } from './mock-runtime';
 import { workflowsMockRoutes } from './mock-workflows';
+import { safeJsonParse, safeJsonParseObject } from '../safeJson.ts';
 import type {
   AwsAccount, AwsPermissions, MetricUnit,
   RdsInstance,
@@ -1417,8 +1418,8 @@ const routes: Route[] = [
     re: /^\/workspaces\/([^/]+)\/api-client\/grpc\/invoke$/,
     handle: (_m, body) => {
       const reqBody = (body as { body?: string })?.body ?? '{}';
-      let name = 'world';
-      try { name = JSON.parse(reqBody).name || 'world'; } catch { /* ignore */ }
+      const parsedReq = safeJsonParseObject<{ name?: string }>(reqBody, {});
+      const name = parsedReq.name || 'world';
       const payload = JSON.stringify({ message: `Hello, ${name}!`, tags: ['mock'] }, null, 2);
       return {
         json: {
@@ -2477,8 +2478,8 @@ class MockStreamSocket {
     this.onmessage?.(new MessageEvent('message', { data: JSON.stringify(obj) }));
   }
   send(raw: string): void {
-    let msg: { action?: string; kind?: string; data?: string };
-    try { msg = JSON.parse(raw); } catch { return; }
+    const msg = safeJsonParseObject<{ action?: string; kind?: string; data?: string } | null>(raw, null);
+    if (!msg) return;
     if (msg.action === 'open') {
       if (msg.kind === 'sse') {
         this.later(40, () => this.emit({ type: 'open', detail: '200 — streaming events (mock)' }));
@@ -2551,8 +2552,9 @@ class MockTermSocket {
   send(raw: string): void {
     if (this.closed) return;
     try {
-      const msg = JSON.parse(raw);
-      if (msg.type === 'input') {
+      const msg = safeJsonParseObject<{ type?: string; data?: string } | null>(raw, null);
+      if (!msg) return;
+      if (msg.type === 'input' && typeof msg.data === 'string') {
         const text = base64ToText(msg.data);
         for (const ch of text) {
           if (ch === '\r') {
@@ -2666,11 +2668,7 @@ export function setupMock(): void {
     const method = (init?.method ?? 'GET').toUpperCase();
     let body: unknown;
     if (init?.body && typeof init.body === 'string') {
-      try {
-        body = JSON.parse(init.body);
-      } catch {
-        body = undefined;
-      }
+      body = safeJsonParse<unknown>(init.body, undefined);
     }
     await new Promise((r) => setTimeout(r, LATENCY * (0.5 + Math.random())));
     const out = handleApi(method, path, body);

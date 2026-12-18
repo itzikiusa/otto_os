@@ -81,7 +81,7 @@
   let profileFilter = $state('');
   let busy = $state(false);
   let error = $state('');
-  let saved = $state<AwsAccount | null>(null);
+  let saved = $state.raw<AwsAccount | null>(null);
   let testResult = $state.raw<AwsTestResp | null>(null);
   let testing = $state(false);
 

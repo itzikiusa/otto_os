@@ -132,6 +132,23 @@ pub struct FinishRun {
 
 // --- Row mapping -----------------------------------------------------------
 
+macro_rules! scheduled_task_cols {
+    () => {
+        "id, workspace_id, name, kind, prompt, skill, provider, model, \
+         cwd, schedule_json, destination_json, enabled, timezone, workflow_id, sandbox, max_retries, \
+         notify_on_change, keep_background_jobs, schedule_generation, admission_generation, \
+         last_run_at, last_status, next_run_at, armed_at, created_by, created_at, updated_at"
+    };
+}
+
+macro_rules! scheduled_task_run_cols {
+    () => {
+        "id, task_id, workspace_id, status, trigger, started_at, \
+         finished_at, summary, report_path, report_rel, delivered, delivery_error, error, session_id, \
+         report_hash, attempts, skipped_delivery, workflow_run_id, created_at"
+    };
+}
+
 fn row_to_task(r: &sqlx::sqlite::SqliteRow) -> Result<ScheduledTask> {
     let sched_raw: String = r.get("schedule_json");
     let dest_raw: String = r.get("destination_json");
@@ -324,11 +341,15 @@ impl ScheduledTasksRepo {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(dberr("begin task conversion"))?;
-        let captured = sqlx::query("SELECT * FROM scheduled_tasks WHERE id = ?")
-            .bind(&task.id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(dberr("check task for conversion"))?;
+        let captured = sqlx::query(concat!(
+            "SELECT ",
+            scheduled_task_cols!(),
+            " FROM scheduled_tasks WHERE id = ?"
+        ))
+        .bind(&task.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(dberr("check task for conversion"))?;
         let current = row_to_task(&captured)?;
         if current.updated_at != task.updated_at
             || current.admission_generation != task.admission_generation
@@ -388,18 +409,24 @@ impl ScheduledTasksRepo {
     }
 
     pub async fn get(&self, id: &str) -> Result<ScheduledTask> {
-        let row = sqlx::query("SELECT * FROM scheduled_tasks WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("scheduled task not found"))?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            scheduled_task_cols!(),
+            " FROM scheduled_tasks WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("scheduled task not found"))?;
         row_to_task(&row)
     }
 
     pub async fn list_by_workspace(&self, ws: &str) -> Result<Vec<ScheduledTask>> {
-        let rows = sqlx::query(
-            "SELECT * FROM scheduled_tasks WHERE workspace_id = ? ORDER BY created_at DESC",
-        )
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            scheduled_task_cols!(),
+            " FROM scheduled_tasks WHERE workspace_id = ? ORDER BY created_at DESC"
+        ))
         .bind(ws)
         .fetch_all(&self.pool)
         .await
@@ -409,10 +436,14 @@ impl ScheduledTasksRepo {
 
     /// All enabled tasks across every workspace — the scheduler's tick query.
     pub async fn list_enabled(&self) -> Result<Vec<ScheduledTask>> {
-        let rows = sqlx::query("SELECT * FROM scheduled_tasks WHERE enabled = 1")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("list enabled scheduled tasks"))?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            scheduled_task_cols!(),
+            " FROM scheduled_tasks WHERE enabled = 1"
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list enabled scheduled tasks"))?;
         rows.iter().map(row_to_task).collect()
     }
 
@@ -420,13 +451,17 @@ impl ScheduledTasksRepo {
     /// `next_run_at` cursor populated, skipping distant future tasks and
     /// already-completed one-shot tasks (M20).
     pub async fn list_enabled_due(&self, cutoff_rfc3339: &str) -> Result<Vec<ScheduledTask>> {
-        let rows = sqlx::query(
-            "SELECT * FROM scheduled_tasks WHERE enabled = 1 AND next_run_at <= ?
-             UNION ALL
-             SELECT * FROM scheduled_tasks WHERE enabled = 1 AND next_run_at IS NULL
-               AND NOT (last_run_at IS NOT NULL AND json_extract(schedule_json, '$.cadence') = 'once')
-             ORDER BY next_run_at, id",
-        )
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            scheduled_task_cols!(),
+            " FROM scheduled_tasks WHERE enabled = 1 AND next_run_at <= ? \
+             UNION ALL \
+             SELECT ",
+            scheduled_task_cols!(),
+            " FROM scheduled_tasks WHERE enabled = 1 AND next_run_at IS NULL \
+               AND NOT (last_run_at IS NOT NULL AND json_extract(schedule_json, '$.cadence') = 'once') \
+             ORDER BY next_run_at, id"
+        ))
         .bind(cutoff_rfc3339)
         .fetch_all(&self.pool)
         .await
@@ -493,11 +528,15 @@ impl ScheduledTasksRepo {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(dberr("begin scheduled task edit"))?;
-        let row = sqlx::query("SELECT * FROM scheduled_tasks WHERE id=?")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(dberr("scheduled task for edit"))?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            scheduled_task_cols!(),
+            " FROM scheduled_tasks WHERE id=?"
+        ))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(dberr("scheduled task for edit"))?;
         let current = row_to_task(&row)?;
         let effective_schedule = p.schedule.as_ref().unwrap_or(&current.schedule);
         let effective_tz = p.timezone.as_deref().unwrap_or(&current.timezone);
@@ -565,11 +604,15 @@ impl ScheduledTasksRepo {
         .execute(&mut *tx)
         .await
         .map_err(dberr("update scheduled task"))?;
-        let row = sqlx::query("SELECT * FROM scheduled_tasks WHERE id=?")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(dberr("updated scheduled task"))?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            scheduled_task_cols!(),
+            " FROM scheduled_tasks WHERE id=?"
+        ))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(dberr("updated scheduled task"))?;
         let updated = row_to_task(&row)?;
         let next = if rearm {
             next_run(&updated)
@@ -935,11 +978,15 @@ impl ScheduledTasksRepo {
         sqlx::query("UPDATE scheduled_task_runs SET status = 'canceled', finished_at = ? WHERE id = ? AND status = 'running'")
             .bind(fmt(Utc::now())).bind(run_id).execute(&mut *tx).await
             .map_err(dberr("fence scheduled workflow parent"))?;
-        let row = sqlx::query("SELECT * FROM scheduled_task_runs WHERE id = ?")
-            .bind(run_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(dberr("read canceled scheduled run"))?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            scheduled_task_run_cols!(),
+            " FROM scheduled_task_runs WHERE id = ?"
+        ))
+        .bind(run_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(dberr("read canceled scheduled run"))?;
         let run = row_to_run(&row)?;
         let mut canceled_child = None;
         if run.status == "canceled" {
@@ -1015,11 +1062,15 @@ impl ScheduledTasksRepo {
     }
 
     pub async fn get_run(&self, run_id: &str) -> Result<ScheduledTaskRun> {
-        let row = sqlx::query("SELECT * FROM scheduled_task_runs WHERE id = ?")
-            .bind(run_id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("scheduled task run not found"))?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            scheduled_task_run_cols!(),
+            " FROM scheduled_task_runs WHERE id = ?"
+        ))
+        .bind(run_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("scheduled task run not found"))?;
         row_to_run(&row)
     }
 
@@ -1102,10 +1153,12 @@ impl ScheduledTasksRepo {
     /// `running` rows that handed off to a workflow run — left alone by
     /// [`Self::reap_running`] so boot can re-attach their waiters (S3-303).
     pub async fn list_running_workflow_handoffs(&self) -> Result<Vec<ScheduledTaskRun>> {
-        let rows = sqlx::query(
-            "SELECT * FROM scheduled_task_runs WHERE status = 'running' \
-             AND workflow_run_id IS NOT NULL ORDER BY started_at",
-        )
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            scheduled_task_run_cols!(),
+            " FROM scheduled_task_runs WHERE status = 'running' \
+             AND workflow_run_id IS NOT NULL ORDER BY started_at"
+        ))
         .fetch_all(&self.pool)
         .await
         .map_err(dberr("list running workflow hand-offs"))?;

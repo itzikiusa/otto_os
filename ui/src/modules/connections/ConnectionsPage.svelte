@@ -135,7 +135,7 @@
   const labels = $derived(connectionLabels(allItems, row => row.kind === 'kafka' ? row.environment : row.destination || row.environment, 'suffix'));
   const hasQuery = $derived(q.trim().length > 0);
   let view = $state<LibraryView>('library');
-  let order = $state<DirectoryOrder | null>(null);
+  let order = $state.raw<DirectoryOrder | null>(null);
   let recent = $state.raw<string[]>([]);
   let sessionsOpen = $state(false);
   const openIds = $derived(sessions.open);
@@ -379,11 +379,11 @@
   function rowStatus(item: ListItem) {
     return testing[item.id] ? null : sessions.status(item);
   }
-  let form = $state<{ existing: Connection | null; prefill: ConnectionPrefill | null; kinds: ConnectionKind[] } | null>(null);
+  let form = $state.raw<{ existing: Connection | null; prefill: ConnectionPrefill | null; kinds: ConnectionKind[] } | null>(null);
   let importOpen = $state(false);
-  let clusterForm = $state<{ cluster: BrokerCluster | null } | null>(null);
-  let sftpFor = $state<Connection | null>(null);
-  let accessFor = $state<Connection | null>(null);
+  let clusterForm = $state.raw<{ cluster: BrokerCluster | null } | null>(null);
+  let sftpFor = $state.raw<Connection | null>(null);
+  let accessFor = $state.raw<Connection | null>(null);
   function closeSftp(): void {
     sftpFor = null; // SftpBrowser releases its state and in-flight operations on destroy.
   }

@@ -25,7 +25,6 @@ pub mod html;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -396,9 +395,8 @@ fn parse_reader<R: std::io::Read>(reader: R) -> Option<Catalog> {
     Some(cat)
 }
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Written through a unique temporary file, in a folder only the daemon user can read.
+/// Written through a unique `create_new` temporary file with `0o600` initial mode,
+/// in a `0o700` folder only the daemon user can read.
 async fn write_private(path: &Path, cat: &Catalog) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(path);
     tokio::fs::create_dir_all(dir).await?;
@@ -407,42 +405,10 @@ async fn write_private(path: &Path, cat: &Catalog) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await?;
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("catalog.json");
-    let tmp = dir.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
     let path_owned = path.to_path_buf();
     let cat_owned = cat.clone();
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        use std::io::Write;
-        let write_res = (|| -> std::io::Result<()> {
-            let file = std::fs::File::create(&tmp)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
-            let mut writer = std::io::BufWriter::new(file);
-            serde_json::to_writer(&mut writer, &cat_owned)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            writer.flush()?;
-            writer
-                .into_inner()
-                .map_err(|e| e.into_error())?
-                .sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        if let Err(e) = std::fs::rename(&tmp, &path_owned) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        Ok(())
+    tokio::task::spawn_blocking(move || {
+        otto_core::fs_atomic::write_atomic_json(&path_owned, &cat_owned, Some(0o600))
     })
     .await
     .map_err(std::io::Error::other)?

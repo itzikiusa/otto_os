@@ -672,8 +672,10 @@ fn scrape_client(skip_tls_verify: bool, socks_proxy: Option<&str>) -> Result<req
         .build()
         .map_err(|e| Error::Internal(format!("metrics client: {e}")))?;
     let mut cache = SCRAPE_CLIENTS.lock().unwrap_or_else(|p| p.into_inner());
-    if cache.len() >= SCRAPE_CLIENTS_MAX {
-        cache.clear();
+    if cache.len() >= SCRAPE_CLIENTS_MAX && !cache.contains_key(&key) {
+        if let Some(victim) = cache.keys().next().cloned() {
+            cache.remove(&victim);
+        }
     }
     Ok(cache.entry(key).or_insert(client).clone())
 }

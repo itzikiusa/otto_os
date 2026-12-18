@@ -32,7 +32,7 @@
 
   // ── Add/Edit form (shared modal) ────────────────────────────────────────
   let formOpen = $state(false);
-  let editing: BrowserCredential | null = $state(null);
+  let editing: BrowserCredential | null = $state.raw(null);
   let fDomain = $state('');
   let fUsername = $state('');
   let fPassword = $state('');
@@ -44,7 +44,7 @@
   /** The one credential whose password is currently shown, plus the value
    *  itself — cleared on dismiss or after 30 s so it doesn't linger in DOM. */
   const REVEAL_AUTO_HIDE_MS = 30_000;
-  let revealed: { id: string; password: string } | null = $state(null);
+  let revealed: { id: string; password: string } | null = $state.raw(null);
   let revealingId: string | null = $state(null);
   let revealTimer: ReturnType<typeof setTimeout> | null = null;
 

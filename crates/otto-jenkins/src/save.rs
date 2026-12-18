@@ -116,14 +116,21 @@ pub async fn to_dir<E: Display>(
     let mut body = std::pin::pin!(body);
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(|e| Error::Upstream(format!("The download stopped: {e}")))?;
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| Error::Internal(format!("Couldn't write {}: {e}", path.display())))?;
+        let map_write_err = |e: std::io::Error| match e.kind() {
+            std::io::ErrorKind::PermissionDenied => {
+                Error::Forbidden(format!("Permission denied writing {}: {e}", path.display()))
+            }
+            _ => Error::Internal(format!("Couldn't write {}: {e}", path.display())),
+        };
+        file.write_all(&chunk).await.map_err(map_write_err)?;
         bytes += chunk.len() as u64;
     }
-    file.flush()
-        .await
-        .map_err(|e| Error::Internal(format!("Couldn't write {}: {e}", path.display())))?;
+    file.flush().await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => {
+            Error::Forbidden(format!("Permission denied writing {}: {e}", path.display()))
+        }
+        _ => Error::Internal(format!("Couldn't write {}: {e}", path.display())),
+    })?;
     guard.0 = None;
     Ok(Saved {
         path: path.to_string_lossy().into_owned(),

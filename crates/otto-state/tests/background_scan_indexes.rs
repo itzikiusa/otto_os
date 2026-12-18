@@ -1180,3 +1180,196 @@ async fn iter3_0309_indexes_eliminate_scans_and_prove_10x_speedup_on_5k_rows() {
          canvas_files_agg: {scan_cf:?}->{idx_cf:?} ({cf_speedup:.1}x)"
     );
 }
+
+#[tokio::test]
+async fn iter4_0310_audit_drops_50_redundant_indexes_and_verifies_plans() {
+    use std::time::Instant;
+
+    let pool = pool().await;
+
+    // 1. All 50 redundant / superseded / exact-duplicate indexes dropped in 0310 are gone.
+    let dropped_names = [
+        "idx_notifications_user_created",
+        "idx_design_links_pinned_version",
+        "idx_scheduled_task_runs_running",
+        "idx_design_artifacts_source_kind",
+        "idx_agent_rooms_ws",
+        "idx_connection_sections_ws_scope",
+        "idx_repos_ws",
+        "idx_agent_tasks_session",
+        "idx_broker_lag_alerts_cluster",
+        "idx_browser_ann_ws_url",
+        "idx_browser_tabs_ws",
+        "idx_db_saved_ws",
+        "idx_golden_ws_repo",
+        "idx_matrix_ws",
+        "idx_git_accounts_user",
+        "idx_improvement_edits_run",
+        "idx_improvement_edits_ws_status",
+        "idx_pr_review_comments_review",
+        "idx_mockup_annotations_att",
+        "idx_repo_rules_ws",
+        "idx_skill_evals_matrix",
+        "idx_aws_accounts_name",
+        "idx_canvas_scenes_story",
+        "database_change_events_change",
+        "idx_db_dash_ws",
+        "idx_db_widget_ws",
+        "idx_finding_events_finding",
+        "idx_network_profiles_workspace",
+        "idx_notifications_created",
+        "idx_product_analyses_story",
+        "idx_product_events_story",
+        "idx_product_notes_story",
+        "idx_product_questions_story",
+        "idx_product_tcruns_story",
+        "idx_product_testcases_run",
+        "idx_projects_workspace",
+        "idx_workflow_triggers_workflow",
+        "idx_agent_runtime_entities_seq",
+        "idx_api_history_ws",
+        "idx_canvas_scenes_ws",
+        "idx_code_symbols_repo",
+        "idx_design_links_dst",
+        "idx_design_links_src_rel",
+        "idx_media_3d_jobs_workspace",
+        "idx_media_audio_jobs_workspace",
+        "idx_media_tts_clips_workspace",
+        "idx_pr_reviews_repo_pr",
+        "idx_api_collections_ws",
+        "idx_api_environments_ws",
+        "idx_api_automations_ws",
+    ];
+    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (",
+    );
+    let mut sep = qb.separated(", ");
+    for name in dropped_names {
+        sep.push_bind(name);
+    }
+    qb.push(")");
+    let still_present: Vec<String> = qb.build_query_scalar().fetch_all(&pool).await.unwrap();
+    assert!(
+        still_present.is_empty(),
+        "0310 dropped indexes still present: {still_present:?}"
+    );
+
+    // 2. Iter-3 audit proof: `idx_canvas_scene_versions_scene_id` (0309) and
+    //    `idx_canvas_scene_versions_scene` (0152) serve DISTINCT query plans.
+    //    `(scene_id)` has implicit `(scene_id, rowid)` order for `ORDER BY rowid DESC`
+    //    with NO TEMP B-TREE, whereas `(scene_id, created_at)` serves the throttle range.
+    let d_rowid = plan(
+        &pool,
+        "SELECT id FROM canvas_scene_versions WHERE scene_id = 'sc1' ORDER BY rowid DESC",
+    )
+    .await;
+    uses(&d_rowid, "idx_canvas_scene_versions_scene_id");
+    assert!(
+        !d_rowid.iter().any(|s| s.contains("TEMP B-TREE")),
+        "expected no TEMP B-TREE for rowid DESC: {d_rowid:?}"
+    );
+
+    let d_throttle = plan(
+        &pool,
+        "SELECT id FROM canvas_scene_versions \
+         WHERE scene_id = 'sc1' AND origin = 'user' AND created_at > '2026-01-01T00:00:00Z' LIMIT 1",
+    )
+    .await;
+    uses(&d_throttle, "idx_canvas_scene_versions_scene");
+
+    // 3. Verify `design_artifacts` source_kind lookup uses the 0139 UNIQUE partial index
+    //    after dropping the redundant 0307 left-prefix index.
+    let d_src = plan(
+        &pool,
+        "SELECT id FROM design_artifacts WHERE source_kind IS NOT NULL AND source_kind = 'canvas'",
+    )
+    .await;
+    uses(&d_src, "idx_design_artifacts_source");
+
+    // 4. Verify all 5 newly added 0310 composite ordering indexes eliminate SCANs & TEMP B-TREEs.
+    for (sql, idx) in [
+        (
+            "SELECT id FROM api_collections WHERE workspace_id = 'w1' ORDER BY position, name",
+            "idx_api_collections_ws_pos_name",
+        ),
+        (
+            "SELECT id FROM api_environments WHERE workspace_id = 'w1' ORDER BY name, id",
+            "idx_api_environments_ws_name_id",
+        ),
+        (
+            "SELECT id FROM api_automations WHERE workspace_id = 'w1' ORDER BY created_at, name",
+            "idx_api_automations_ws_created_name",
+        ),
+        (
+            "SELECT id FROM access_groups ORDER BY name, id",
+            "idx_access_groups_name_id",
+        ),
+        (
+            "SELECT id FROM access_roles ORDER BY resource_kind, name, id",
+            "idx_access_roles_kind_name_id",
+        ),
+    ] {
+        let d = plan(&pool, sql).await;
+        uses(&d, idx);
+        assert!(
+            !d.iter().any(|s| s.contains("TEMP B-TREE")),
+            "unexpected TEMP B-TREE for `{sql}`: {d:?}"
+        );
+    }
+
+    // 5. Prove >=10x speedup on 5k-row api_environments ordered workspace lookup
+    //    (indexed composite vs forced table scan + TEMP B-TREE sort).
+    sqlx::query(
+        "INSERT INTO workspaces(id,name,root_path,created_at) \
+         VALUES('w1','W1','/tmp/w1','2026-01-01T00:00:00Z'), \
+               ('w_other','W2','/tmp/w2','2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let env_vars = format!("{{\"pad\":\"{}\"}}", "v".repeat(1024));
+    let mut tx = pool.begin().await.unwrap();
+    for i in 0..10_000i64 {
+        let ws = if i == 9_999 { "w1" } else { "w_other" };
+        sqlx::query(
+            "INSERT INTO api_environments(id,workspace_id,name,variables_json,is_active,created_at) \
+             VALUES(?,?,?,?,1,'2026-01-01T00:00:00Z')",
+        )
+        .bind(format!("env_{i}"))
+        .bind(ws)
+        .bind(format!("Env {i:05}"))
+        .bind(&env_vars)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    sqlx::query("ANALYZE").execute(&pool).await.unwrap();
+
+    let q_scan = "SELECT id FROM api_environments NOT INDEXED WHERE workspace_id = 'w1' ORDER BY name, id LIMIT 1";
+    let q_idx =
+        "SELECT id FROM api_environments WHERE workspace_id = 'w1' ORDER BY name, id LIMIT 1";
+    let mut conn = pool.acquire().await.unwrap();
+
+    let t0 = Instant::now();
+    for _ in 0..20 {
+        let rows: Vec<(String,)> = sqlx::query_as(q_scan).fetch_all(&mut *conn).await.unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+    let scan_dt = t0.elapsed();
+
+    let t0 = Instant::now();
+    for _ in 0..20 {
+        let rows: Vec<(String,)> = sqlx::query_as(q_idx).fetch_all(&mut *conn).await.unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+    let idx_dt = t0.elapsed();
+    let speedup = scan_dt.as_secs_f64() / idx_dt.as_secs_f64().max(1e-9);
+    assert!(
+        speedup >= 10.0,
+        "expected >=10x speedup for indexed api_environments ordered lookup: {speedup:.1}x ({scan_dt:?} -> {idx_dt:?})"
+    );
+    eprintln!(
+        "[0310 10k-row speedup] api_environments_ws_name_id: {scan_dt:?}->{idx_dt:?} ({speedup:.1}x), dropped 50 redundant indexes"
+    );
+}

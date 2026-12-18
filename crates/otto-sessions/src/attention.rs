@@ -35,24 +35,7 @@ pub fn blocking_notification(payload: &Value) -> Option<&str> {
 
 /// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be ASCII lowercase).
 fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
-    let hb = haystack.as_bytes();
-    if needle_lower.len() > hb.len() {
-        return false;
-    }
-    let first = needle_lower[0];
-    let first_upper = first.to_ascii_uppercase();
-    let end = hb.len() - needle_lower.len();
-    let mut i = 0usize;
-    while i <= end {
-        let b = hb[i];
-        if (b == first || b == first_upper)
-            && hb[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    crate::host_util::contains_ascii_icase(haystack.as_bytes(), needle_lower)
 }
 
 #[cfg(test)]
@@ -106,5 +89,16 @@ mod tests {
             assert!(is_background(&s), "{source}");
             assert!(!attention_wanted(&s), "{source}");
         }
+    }
+
+    #[test]
+    fn contains_ascii_ci_handles_empty_needle_without_panic() {
+        assert!(contains_ascii_ci("anything", b""));
+        assert!(contains_ascii_ci("", b""));
+        assert!(contains_ascii_ci(
+            "Waiting For Your Input",
+            b"waiting for your input"
+        ));
+        assert!(!contains_ascii_ci("short", b"longer needle"));
     }
 }

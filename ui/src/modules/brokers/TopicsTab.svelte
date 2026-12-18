@@ -66,7 +66,7 @@
   let cleanupFilter = $state('');
   let page = $state(1);
   let selected = $state<string | null>(null);
-  let activeJump = $state<TopicJumpTarget | null>(null);
+  let activeJump = $state.raw<TopicJumpTarget | null>(null);
   let lastJumpSeq = 0;
 
   let sortCol = $state<SortCol>('name');

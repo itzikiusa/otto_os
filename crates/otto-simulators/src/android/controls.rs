@@ -176,7 +176,10 @@ pub async fn send_input(
             ]
         }
         InputAction::Text { text } => {
-            if text.is_empty() || text.chars().count() > MAX_INPUT_TEXT_CHARS {
+            if text.is_empty()
+                || (text.len() > MAX_INPUT_TEXT_CHARS
+                    && text.chars().nth(MAX_INPUT_TEXT_CHARS).is_some())
+            {
                 return Err(otto_core::Error::Invalid(
                     "text input must be 1..=16384 characters".into(),
                 ));

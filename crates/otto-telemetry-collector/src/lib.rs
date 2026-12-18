@@ -720,9 +720,7 @@ impl TelemetryService {
         self.persisted_loaded.store(true, Ordering::Release);
         self.ensure_private_dir().await?;
         let bytes = serde_json::to_vec(&*self.persisted.read().unwrap_or_else(|e| e.into_inner()))?;
-        let pending = self.dir.join("analysis.pending.json");
-        tokio::fs::write(&pending, bytes).await?;
-        tokio::fs::rename(pending, self.dir.join("analysis.json")).await?;
+        collector::write_atomic_async(&self.dir.join("analysis.json"), &bytes).await?;
         Ok(())
     }
     pub async fn dismiss(&self, id: &str) -> Result<()> {

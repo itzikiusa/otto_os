@@ -30,7 +30,7 @@
   let { currentUrl = '', onmirror }: Props = $props();
 
   let devices = $state.raw<SimDevice[]>([]);
-  let status = $state<SimulatorsStatus | null>(null);
+  let status = $state.raw<SimulatorsStatus | null>(null);
   let loading = $state(true);
   let error = $state('');
   /** Per-platform listing failures: those devices are missing, not absent. */

@@ -98,11 +98,15 @@ impl DelegationsRepo {
     }
 
     pub async fn get(&self, id: &str) -> Result<PersonalAgentDelegation> {
-        let row = sqlx::query("SELECT * FROM personal_agent_delegations WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("delegation not found"))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, lead_agent_id, lead_thread_id, member_agent_id, \
+                    member_name, task, status, summary, created_at, finished_at, delivered_at \
+             FROM personal_agent_delegations WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("delegation not found"))?;
         row_to(&row)
     }
 
@@ -167,7 +171,10 @@ impl DelegationsRepo {
 
     pub async fn running_for_lead(&self, lead_id: &str) -> Result<Vec<PersonalAgentDelegation>> {
         let rows = sqlx::query(
-            "SELECT * FROM personal_agent_delegations WHERE lead_agent_id = ? AND status = 'running' ORDER BY created_at DESC",
+            "SELECT id, workspace_id, lead_agent_id, lead_thread_id, member_agent_id, \
+                    member_name, task, status, summary, created_at, finished_at, delivered_at \
+             FROM personal_agent_delegations WHERE lead_agent_id = ? AND status = 'running' \
+             ORDER BY created_at DESC",
         )
         .bind(lead_id)
         .fetch_all(&self.pool)
@@ -183,7 +190,9 @@ impl DelegationsRepo {
         limit: i64,
     ) -> Result<Vec<PersonalAgentDelegation>> {
         let rows = sqlx::query(
-            "SELECT * FROM personal_agent_delegations \
+            "SELECT id, workspace_id, lead_agent_id, lead_thread_id, member_agent_id, \
+                    member_name, task, status, summary, created_at, finished_at, delivered_at \
+             FROM personal_agent_delegations \
              WHERE lead_agent_id = ? OR member_agent_id = ? \
              ORDER BY created_at DESC LIMIT ?",
         )
@@ -201,7 +210,9 @@ impl DelegationsRepo {
     /// never delivered.
     pub async fn undelivered(&self) -> Result<Vec<PersonalAgentDelegation>> {
         let rows = sqlx::query(
-            "SELECT * FROM personal_agent_delegations WHERE delivered_at IS NULL \
+            "SELECT id, workspace_id, lead_agent_id, lead_thread_id, member_agent_id, \
+                    member_name, task, status, summary, created_at, finished_at, delivered_at \
+             FROM personal_agent_delegations WHERE delivered_at IS NULL \
              ORDER BY created_at",
         )
         .fetch_all(&self.pool)

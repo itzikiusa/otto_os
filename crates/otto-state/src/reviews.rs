@@ -53,6 +53,12 @@ pub struct ReviewsRepo {
 // Row mappers
 // ---------------------------------------------------------------------------
 
+macro_rules! pr_review_comment_cols {
+    () => {
+        "id, review_id, path, line, severity, body, state, posted, created_at"
+    };
+}
+
 fn row_to_comment(r: &sqlx::sqlite::SqliteRow) -> Result<ReviewComment> {
     let line_raw: Option<i64> = r.get("line");
     let posted_raw: i64 = r.get("posted");
@@ -60,7 +66,7 @@ fn row_to_comment(r: &sqlx::sqlite::SqliteRow) -> Result<ReviewComment> {
         id: r.get("id"),
         review_id: r.get("review_id"),
         path: r.get("path"),
-        line: line_raw.map(|v| v as u32),
+        line: line_raw.and_then(|v| u32::try_from(v).ok()),
         severity: CommentSeverity::parse(&r.get::<String, _>("severity"))
             .ok_or_else(|| Error::Internal("bad severity".into()))?,
         body: r.get("body"),
@@ -81,7 +87,7 @@ fn row_to_review(r: &sqlx::sqlite::SqliteRow, comments: Vec<ReviewComment>) -> R
     Ok(Review {
         id: r.get("id"),
         repo_id: r.get("repo_id"),
-        pr_number: pr_number_raw as u64,
+        pr_number: u64::try_from(pr_number_raw).unwrap_or(0),
         status: ReviewStatus::parse(&r.get::<String, _>("status"))
             .ok_or_else(|| Error::Internal("bad review status".into()))?,
         error: r.get("error"),
@@ -249,7 +255,10 @@ impl ReviewsRepo {
     /// Every review still marked `running`, without comments (the daemon's
     /// restart recovery reads only the rows: agents, scope plan, status).
     pub async fn list_running(&self) -> Result<Vec<Review>> {
-        let rows = sqlx::query("SELECT * FROM pr_reviews WHERE status = 'running'")
+        let rows = sqlx::query(
+            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, created_at \
+             FROM pr_reviews WHERE status = 'running'",
+        )
             .fetch_all(&self.pool)
             .await
             .map_err(dberr("list running reviews"))?;
@@ -515,7 +524,10 @@ impl ReviewsRepo {
     /// Fetch a review by id, loading its comments in parallel.
     pub async fn get_review(&self, id: &Id) -> Result<Review> {
         let row_fut = async {
-            sqlx::query("SELECT * FROM pr_reviews WHERE id = ?")
+            sqlx::query(
+            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, created_at \
+             FROM pr_reviews WHERE id = ?",
+        )
                 .bind(id)
                 .fetch_one(&self.pool)
                 .await
@@ -530,7 +542,10 @@ impl ReviewsRepo {
     /// runs this on every review event, and a re-run review keeps hundreds of
     /// decided comments it would decode for nothing.
     pub async fn review_head(&self, id: &Id) -> Result<Review> {
-        let row = sqlx::query("SELECT * FROM pr_reviews WHERE id = ?")
+        let row = sqlx::query(
+            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, created_at \
+             FROM pr_reviews WHERE id = ?",
+        )
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -578,7 +593,8 @@ impl ReviewsRepo {
     /// Fetch the most-recent review for a (repo, pr_number) pair, with its comments.
     pub async fn latest_for_pr(&self, repo_id: &Id, pr_number: u64) -> Result<Option<Review>> {
         let row = sqlx::query(
-            "SELECT * FROM pr_reviews WHERE repo_id = ? AND pr_number = ?
+            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, created_at \
+             FROM pr_reviews WHERE repo_id = ? AND pr_number = ?
              ORDER BY created_at DESC LIMIT 1",
         )
         .bind(repo_id)
@@ -635,7 +651,7 @@ impl ReviewsRepo {
         Ok(PriorReviewRow {
             id: r.get("id"),
             repo_id: r.get("repo_id"),
-            pr_number: pr_number_raw as u64,
+            pr_number: u64::try_from(pr_number_raw).unwrap_or(0),
             status: ReviewStatus::parse(&r.get::<String, _>("status"))
                 .ok_or_else(|| Error::Internal("bad review status".into()))?,
             scope_plan: r
@@ -720,11 +736,14 @@ impl ReviewsRepo {
 
     /// Fetch a single comment by id.
     pub async fn get_comment(&self, id: &Id) -> Result<ReviewComment> {
-        let row = sqlx::query("SELECT * FROM pr_review_comments WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("review comment"))?;
+        let row = sqlx::query(
+            "SELECT id, review_id, path, line, severity, body, state, posted, created_at \
+             FROM pr_review_comments WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("review comment"))?;
         row_to_comment(&row)
     }
 
@@ -862,7 +881,8 @@ impl ReviewsRepo {
     /// batched query instead of N+1).
     pub async fn list_for_pr(&self, repo_id: &Id, pr_number: i64) -> Result<Vec<Review>> {
         let rows = sqlx::query(
-            "SELECT * FROM pr_reviews WHERE repo_id = ? AND pr_number = ?
+            "SELECT id, repo_id, pr_number, status, error, agents_json, scope_plan_json, created_at \
+             FROM pr_reviews WHERE repo_id = ? AND pr_number = ?
              ORDER BY created_at DESC",
         )
         .bind(repo_id)
@@ -879,9 +899,11 @@ impl ReviewsRepo {
         let mut by_review: HashMap<String, Vec<ReviewComment>> =
             HashMap::with_capacity(review_ids.len());
         for chunk in review_ids.chunks(500) {
-            let mut qb = QueryBuilder::<Sqlite>::new(
-                "SELECT * FROM pr_review_comments WHERE review_id IN (",
-            );
+            let mut qb = QueryBuilder::<Sqlite>::new(concat!(
+                "SELECT ",
+                pr_review_comment_cols!(),
+                " FROM pr_review_comments WHERE review_id IN ("
+            ));
             let mut sep = qb.separated(", ");
             for id in chunk {
                 sep.push_bind(id);
@@ -1085,12 +1107,15 @@ impl ReviewsRepo {
     // -- private helpers --------------------------------------------------
 
     async fn comments_for_review(&self, review_id: &Id) -> Result<Vec<ReviewComment>> {
-        let rows =
-            sqlx::query("SELECT * FROM pr_review_comments WHERE review_id = ? ORDER BY created_at")
-                .bind(review_id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("review comments"))?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            pr_review_comment_cols!(),
+            " FROM pr_review_comments WHERE review_id = ? ORDER BY created_at"
+        ))
+        .bind(review_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("review comments"))?;
         rows.iter().map(row_to_comment).collect()
     }
 }

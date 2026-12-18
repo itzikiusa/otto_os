@@ -44,10 +44,16 @@
       : []),
     { label: 'Write tests', prompt: 'Write tests for this file, following the project’s existing test style.' },
   ]);
+  let suggestionFocusRaf = 0;
+  $effect(() => () => { if (suggestionFocusRaf) { cancelAnimationFrame(suggestionFocusRaf); suggestionFocusRaf = 0; } });
   function useSuggestion(prompt: string): void {
     if (ideAgent.composerText) return;
     ideAgent.composerText = prompt;
-    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('[data-testid="ide-agent-composer"]')?.focus());
+    if (suggestionFocusRaf) cancelAnimationFrame(suggestionFocusRaf);
+    suggestionFocusRaf = requestAnimationFrame(() => {
+      suggestionFocusRaf = 0;
+      document.querySelector<HTMLTextAreaElement>('[data-testid="ide-agent-composer"]')?.focus();
+    });
   }
   const PtyConversationView = lazyComponent(loadPtyConversationView);
 
@@ -144,13 +150,15 @@
   $effect(() => {
     const sig = contextSig;
     const count = ideAgent.contexts.length;
+    let raf = 0;
     if (sig && ideAgent.sessionId && (prevContextSig === null || (sig !== prevContextSig && count >= prevContextCount))) {
-      requestAnimationFrame(() => {
+      raf = requestAnimationFrame(() => {
         document.querySelector<HTMLElement>('[data-testid="ide-agent-composer"]')?.focus({ preventScroll: true });
       });
     }
     prevContextSig = sig;
     prevContextCount = count;
+    return () => { if (raf) cancelAnimationFrame(raf); };
   });
 
   function proposalsFor(item: Extract<TurnItem, { type: 'assistant_message' }>): IdeCodeProposal[] {

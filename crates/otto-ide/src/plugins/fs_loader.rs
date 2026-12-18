@@ -227,13 +227,24 @@ pub(super) fn resolve_local_source_path(raw: &str) -> Result<PathBuf> {
     )))
 }
 
+const MAX_PLUGIN_COPY_DEPTH: usize = 32;
+
 pub(super) fn copy_plugin_dir(src: &Path, dst: &Path) -> Result<()> {
+    copy_plugin_dir_bounded(src, dst, 0)
+}
+
+fn copy_plugin_dir_bounded(src: &Path, dst: &Path, depth: usize) -> Result<()> {
+    if depth > MAX_PLUGIN_COPY_DEPTH {
+        return Err(Error::Invalid(format!(
+            "plugin directory exceeds maximum nesting depth ({MAX_PLUGIN_COPY_DEPTH})"
+        )));
+    }
     std::fs::create_dir_all(dst)
-        .map_err(|e| Error::Internal(format!("create '{}': {e}", dst.display())))?;
-    let entries = std::fs::read_dir(src)
-        .map_err(|e| Error::Internal(format!("read '{}': {e}", src.display())))?;
+        .map_err(|e| crate::target::map_io_err("create plugin dir", dst, e))?;
+    let entries =
+        std::fs::read_dir(src).map_err(|e| crate::target::map_io_err("read plugin dir", src, e))?;
     for entry in entries {
-        let entry = entry.map_err(|e| Error::Internal(format!("dir entry: {e}")))?;
+        let entry = entry.map_err(|e| crate::target::map_io_err("read plugin entry", src, e))?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if matches!(name_str.as_ref(), ".git" | "node_modules" | "target") {
@@ -241,16 +252,16 @@ pub(super) fn copy_plugin_dir(src: &Path, dst: &Path) -> Result<()> {
         }
         let file_type = entry
             .file_type()
-            .map_err(|e| Error::Internal(format!("stat '{}': {e}", name_str)))?;
+            .map_err(|e| crate::target::map_io_err("stat plugin entry", &entry.path(), e))?;
         if file_type.is_symlink() {
             continue;
         }
         let dst_path = dst.join(&name);
         if file_type.is_dir() {
-            copy_plugin_dir(&entry.path(), &dst_path)?;
+            copy_plugin_dir_bounded(&entry.path(), &dst_path, depth + 1)?;
         } else if file_type.is_file() {
             std::fs::copy(entry.path(), &dst_path)
-                .map_err(|e| Error::Internal(format!("copy '{}': {e}", name_str)))?;
+                .map_err(|e| crate::target::map_io_err("copy plugin file", &dst_path, e))?;
         }
     }
     Ok(())

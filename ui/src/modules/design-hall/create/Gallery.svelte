@@ -107,7 +107,7 @@
         ...prods.map((p): Entry => ({ key: `p:${p.id}`, at: p.updated_at, type: 'scene', p })),
         ...arts.filter((a) => a.format === 'glb' && !inside.has(a.id)).map((a): Entry => ({ key: `a:${a.id}`, at: a.created_at, type: 'model', a })),
         ...clips.filter((c) => !inside.has(c.id)).map((c): Entry => ({ key: `c:${c.id}`, at: c.created_at, type: 'clip', c })),
-      ].sort((x, y) => y.at.localeCompare(x.at));
+      ].sort((x, y) => (x.at < y.at ? 1 : x.at > y.at ? -1 : 0));
     } catch (e) {
       // A quiet refresh that fails keeps what is shown.
       if (mine === generation && (!quiet || !entries.length)) error = loadErrorText(e);

@@ -325,23 +325,64 @@ impl Collector {
         bail!("collector readiness timed out")
     }
 }
-/// Write `bytes` atomically to `path` via a sibling temp file + rename so a
-/// crash mid-write never leaves a truncated collector config or digest stamp.
-async fn write_atomic_async(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!(
-        "tmp.{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    if let Err(e) = tokio::fs::write(&tmp, bytes).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e).with_context(|| format!("write temp file {}", tmp.display()));
-    }
-    if let Err(e) = tokio::fs::rename(&tmp, path).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
+/// Write `bytes` atomically to `path` via a unique sibling temp file opened
+/// with `create_new(true)` + mode `0o600` (symlink-safe, zero `0o666` race
+/// window), `sync_all`, and `rename`, executed in a single `spawn_blocking` hop.
+pub(crate) async fn write_atomic_async(path: &Path, bytes: &[u8]) -> Result<()> {
+    let path = path.to_path_buf();
+    let owned = bytes.to_vec();
+    tokio::task::spawn_blocking(move || write_atomic_sync(&path, &owned))
+        .await
+        .context("atomic write worker panicked")?
+}
+
+fn write_atomic_sync(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("atomic write: {} has no parent dir", path.display()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("atomic write: {} has no file name", path.display()))?
+        .to_string_lossy();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.otto-tmp-{}-{seq}", std::process::id()));
+
+    let open_tmp = |p: &Path| -> std::io::Result<std::fs::File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(p)
+    };
+
+    let mut file = match open_tmp(&tmp) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create dir {}", parent.display()))?;
+            }
+            open_tmp(&tmp).with_context(|| format!("create temp file {}", tmp.display()))?
+        }
+        Err(e) => return Err(e).with_context(|| format!("create temp file {}", tmp.display())),
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("commit {} -> {}", tmp.display(), path.display()));
     }
     Ok(())
 }
@@ -1024,5 +1065,31 @@ mod archive_cleanup_tests {
             pooled_ns < uncached_ns,
             "pooled client ({pooled_ns}ns) should be dramatically faster than uncached ({uncached_ns}ns)"
         );
+    }
+
+    #[tokio::test]
+    async fn write_atomic_async_sets_0600_and_cleans_up_temp_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("collector.json");
+        write_atomic_async(&target, b"{\"ok\":true}").await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"ok\":true}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Renaming onto a directory must fail and remove the staging temp file.
+        let occupied = dir.path().join("occupied");
+        std::fs::create_dir_all(&occupied).unwrap();
+        assert!(write_atomic_async(&occupied, b"x").await.is_err());
+        let mut rd = tokio::fs::read_dir(dir.path()).await.unwrap();
+        let mut leftover = false;
+        while let Some(e) = rd.next_entry().await.unwrap() {
+            if e.file_name().to_string_lossy().contains(".otto-tmp-") {
+                leftover = true;
+            }
+        }
+        assert!(!leftover, "staging temp file must be cleaned up on error");
     }
 }

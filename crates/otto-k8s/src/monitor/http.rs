@@ -490,12 +490,17 @@ async fn test_probes(
                         "name": probe.name, "ok": (200..300).contains(&r.status), "status": r.status, "ms": r.ms, "port": port,
                         "samples": samples, "sample_count": parsed.samples.len(), "labels": parsed.labels,
                         "parse_errors": parsed.parse_errors, "capped": parsed.capped,
-                        "body_preview": r.body.chars().take(400).collect::<String>(),
+                        "body_preview": otto_core::text::clip_chars(&r.body, 400),
                     }));
                 }
-                Err(e) => out.push(
-                    json!({"name": probe.name, "ok": false, "port": port, "error": e.to_string()}),
-                ),
+                Err(e) => {
+                    if matches!(e, Error::Internal(_)) {
+                        tracing::error!(probe = %probe.name, error = %e, "k8s probe internal error");
+                    }
+                    out.push(
+                        json!({"name": probe.name, "ok": false, "port": port, "error": e.public_message()}),
+                    );
+                }
             }
         }
     }

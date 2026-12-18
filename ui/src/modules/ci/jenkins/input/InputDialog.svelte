@@ -49,7 +49,7 @@
   let { controller, job, number, inputId, onclose, onanswered, facts = [], canAnswer = true }: Props = $props();
   const uid = $props.id();
 
-  let data = $state<JenkinsPendingInputs | null>(null);
+  let data = $state.raw<JenkinsPendingInputs | null>(null);
   let error = $state('');
   let loading = $state(true);
   let busy = $state(false);

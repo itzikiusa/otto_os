@@ -59,6 +59,7 @@
   // first read (not a new build) reads nothing; a list read under FRESH_MS
   // ago (a return to the tab) is not read again.
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let loadRaf = 0;
   let first = true;
   let lastKey = '';
   let lastNewest = '';
@@ -76,10 +77,13 @@
       first = false;
       if (kept) return;
       clearTimeout(timer);
-      timer = setTimeout(() => requestAnimationFrame(() => load()), delay);
+      if (loadRaf) { cancelAnimationFrame(loadRaf); loadRaf = 0; }
+      timer = setTimeout(() => {
+        loadRaf = requestAnimationFrame(() => { loadRaf = 0; void load(); });
+      }, delay);
     });
   });
-  $effect(() => () => clearTimeout(timer));
+  $effect(() => () => { clearTimeout(timer); if (loadRaf) { cancelAnimationFrame(loadRaf); loadRaf = 0; } });
 
   const s = $derived(data?.summary);
   const bars = $derived(s ? durationBars(s.durations) : []);

@@ -135,7 +135,7 @@
   const spark = $derived.by(() => {
     const d = summary?.daily ?? [];
     if (d.length < 2) return '';
-    const sorted = [...d].sort((a, b) => a.day.localeCompare(b.day));
+    const sorted = [...d].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
     let max = 0.0001;
     for (let i = 0; i < sorted.length; i++) {
       const c = sorted[i].cost_usd;

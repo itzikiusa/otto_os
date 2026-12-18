@@ -1,6 +1,8 @@
-//! Match existing govulncheck diagnostics to the precise Trivy dependency.
+//! Match existing govulncheck diagnostics to the precise Go SCA dependency
+//! (across Trivy, OSV-Scanner, Grype, and govulncheck, including nested
+//! monorepo `**/go.mod` modules).
 //! Never infer absence from an OSV catalogue entry, incomplete output, a
-//! different module version, a nested module, or a package-level scan.
+//! different module version, an unrelated sibling module, or a package-level scan.
 use super::MAX_STEPS;
 use crate::{Check, Finding, FindingRelevance, ReachState, ReachStep, Reachability, Severity};
 use serde_json::Value;
@@ -198,20 +200,71 @@ pub(crate) fn parse_govulncheck_stream(bytes: &[u8]) -> GovulncheckReport {
 const NO_CALL_REASON: &str =
     "govulncheck found no call in this build. Other build tags or dynamic dispatch may differ.";
 
+fn is_supported_go_sca_engine(engine: &str) -> bool {
+    matches!(
+        engine.trim().to_ascii_lowercase().as_str(),
+        "trivy" | "osv-scanner" | "osv" | "grype" | "govulncheck"
+    )
+}
+
+fn module_rel_prefix(root: &Path, module_dir: &Path) -> Option<String> {
+    if module_dir == root {
+        return Some(String::new());
+    }
+    if let Ok(rel) = module_dir.strip_prefix(root) {
+        return Some(crate::consensus::normalize_path(&rel.to_string_lossy()));
+    }
+    let root_norm = crate::consensus::normalize_root(&root.to_string_lossy());
+    let mod_norm = crate::consensus::normalize_root(&module_dir.to_string_lossy());
+    if mod_norm == root_norm {
+        return Some(String::new());
+    }
+    let prefix = format!("{root_norm}/");
+    mod_norm
+        .strip_prefix(&prefix)
+        .map(crate::consensus::normalize_path)
+}
+
+fn finding_matches_go_module_manifest(finding_path: &str, mod_rel: &str) -> bool {
+    let norm = crate::consensus::normalize_path(finding_path);
+    if mod_rel.is_empty() {
+        matches!(norm.as_str(), "go.mod" | "go.sum")
+    } else {
+        let Some(rest) = norm.strip_prefix(mod_rel).and_then(|s| s.strip_prefix('/')) else {
+            return false;
+        };
+        matches!(rest, "go.mod" | "go.sum")
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn apply_govulncheck_reachability(
     findings: &mut [Finding],
     root: &Path,
     report: &GovulncheckReport,
 ) -> usize {
+    apply_govulncheck_reachability_for_module(findings, root, root, report)
+}
+
+pub(crate) fn apply_govulncheck_reachability_for_module(
+    findings: &mut [Finding],
+    root: &Path,
+    module_dir: &Path,
+    report: &GovulncheckReport,
+) -> usize {
     if !report.complete {
         return 0;
     }
+    let Some(mod_rel) = module_rel_prefix(root, module_dir) else {
+        return 0;
+    };
+    let root_norm = crate::consensus::normalize_root(&root.to_string_lossy());
     let mut lowered = 0;
     for f in findings {
-        if f.engine != "trivy"
+        if !is_supported_go_sca_engine(&f.engine)
             || f.check != Check::Vulnerability
-            || Path::new(&f.root) != root
-            || !matches!(f.path.as_str(), "go.mod" | "go.sum")
+            || crate::consensus::normalize_root(&f.root) != root_norm
+            || !finding_matches_go_module_manifest(&f.path, &mod_rel)
             || f.relevance == Some(FindingRelevance::RuntimeMitigated)
         {
             continue;

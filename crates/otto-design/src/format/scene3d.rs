@@ -840,7 +840,7 @@ fn check_id<'a>(at: &str, id: &'a str, seen: &mut HashSet<&'a str>) -> Result<()
 }
 
 fn check_str(at: &str, s: &str, max: usize) -> Result<(), Error> {
-    if s.chars().count() > max {
+    if s.len() > max && s.chars().nth(max).is_some() {
         return Err(bad(format!("{at} exceeds {max} characters")));
     }
     Ok(())

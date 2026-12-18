@@ -782,9 +782,11 @@ impl WSpan {
     }
 
     fn time_filter(&self) -> String {
-        let mut s = format!("t >= toDateTime({})", self.from);
+        use std::fmt::Write as _;
+        let mut s = String::with_capacity(48);
+        let _ = write!(s, "t >= toDateTime({})", self.from);
         if let Some(to) = self.to {
-            s.push_str(&format!(" AND t < toDateTime({to})"));
+            let _ = write!(s, " AND t < toDateTime({to})");
         }
         s
     }

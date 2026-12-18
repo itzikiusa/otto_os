@@ -4,6 +4,7 @@
 //! run left behind (D-015).
 
 use std::fs;
+#[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -172,20 +173,7 @@ fn write_job(job: &Job) -> Result<(PathBuf, PathBuf), String> {
     let plist_path = job.updates.join(format!("{LABEL}.plist"));
     let log = job.updates.join(format!("finish-{}.log", chrono_stamp()));
     let write = |p: &Path, s: &str, mode: u32| -> std::io::Result<()> {
-        let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
-        if let Err(e) = fs::write(&tmp, s) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        if let Err(e) = fs::rename(&tmp, p) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        Ok(())
+        crate::fs_atomic::write_atomic_mode(p, s.as_bytes(), Some(mode))
     };
     write(&script, SCRIPT, 0o700)
         .and_then(|_| write(&plist_path, &plist(job, &script, &log), 0o600))
@@ -231,14 +219,8 @@ fn chrono_stamp() -> String {
 }
 
 fn write_result(updates: &Path, r: &LastResult) {
-    let Ok(bytes) = serde_json::to_vec(r) else {
-        return;
-    };
     let path = result_path(updates);
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    if fs::write(&tmp, &bytes).is_err() || fs::rename(&tmp, &path).is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
+    let _ = crate::fs_atomic::write_atomic_json(&path, r, Some(0o600));
 }
 
 pub fn read_result(updates: &Path) -> Option<LastResult> {

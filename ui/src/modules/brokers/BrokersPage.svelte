@@ -41,12 +41,12 @@
 
   type Tab = ClusterView;
   let tab = $state<Tab>(untrack(() => (brokers.selectedId ? brokers.tabFor(brokers.selectedId) : 'overview')));
-  let replayPrefill = $state<ReplayPrefill | null>(null);
+  let replayPrefill = $state.raw<ReplayPrefill | null>(null);
   let replayPrefillSeq = 0;
-  let topicJump = $state<TopicJumpTarget | null>(null);
+  let topicJump = $state.raw<TopicJumpTarget | null>(null);
   let topicJumpSeq = 0;
   let formOpen = $state(false);
-  let editTarget = $state<BrokerCluster | null>(null);
+  let editTarget = $state.raw<BrokerCluster | null>(null);
   let testing = $state(false), topicOpen = $state(false); // reading a topic: cluster actions move to ⋯
 
   function setTab(next: Tab): void {

@@ -63,7 +63,11 @@ pub async fn last_runs(pool: &DbPool, workspace_id: &Id) -> Result<Vec<(Id, Last
                 ended_at: ended,
                 duration_ms,
             };
-            (r.get("workflow_id"), run, r.get::<i64, _>("running") as u32)
+            (
+                r.get("workflow_id"),
+                run,
+                u32::try_from(r.get::<i64, _>("running")).unwrap_or(0),
+            )
         })
         .collect())
 }

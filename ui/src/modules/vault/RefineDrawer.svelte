@@ -77,7 +77,8 @@
   }
   $effect(() => {
     void prompt;
-    requestAnimationFrame(resizePrompt);
+    const raf = requestAnimationFrame(resizePrompt);
+    return () => cancelAnimationFrame(raf);
   });
 
   /** Rough line delta (multiset diff) — enough for a "+N / −M lines" summary. */

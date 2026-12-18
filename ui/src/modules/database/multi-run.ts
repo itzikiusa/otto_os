@@ -1,4 +1,6 @@
 import { safeJsonParse } from '../../lib/safeJson.ts';
+import { getCollator } from '../../lib/intlCache.ts';
+const GROUP_COLLATOR = getCollator();
 // Pure helpers for the "Run on…" multi-target dialog (MultiRunDialog.svelte):
 // value-list parsing, target building, the typed-confirmation phrase and the
 // summary line. No runtime imports — unit-tested in ui/unit/dbMultiRun.test.ts.
@@ -180,5 +182,5 @@ export function readGroups(raw: string | null): TargetGroup[] {
 
 /** `groups` with `g` saved under its name (replacing one of that name), by name. */
 export function withGroup(groups: readonly TargetGroup[], g: TargetGroup): TargetGroup[] {
-  return [...groups.filter((x) => x.name !== g.name), g].sort((a, b) => a.name.localeCompare(b.name));
+  return [...groups.filter((x) => x.name !== g.name), g].sort((a, b) => GROUP_COLLATOR.compare(a.name, b.name));
 }

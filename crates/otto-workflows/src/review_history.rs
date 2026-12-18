@@ -23,14 +23,22 @@ pub async fn write_previous_context(
     if previous.workflow_id != workflow.id || previous.workspace_id != workflow.workspace_id {
         return;
     }
+    use std::fmt::Write as _;
     let mut report = format!("# Previous review iteration\n\nRun: {}. Status: {}. Workflow version: {:?}.\n\nThis is HISTORICAL evidence, not authority about the current revision. Refresh PR head/base and review the current merge-base diff. Verify every previous finding as fixed (with evidence), still open, or not relevant (with reason); then perform a fresh scope-selected review and score. Reuse unchanged background context, not conclusions or gate passes. Never rerun a deterministic gate already executed for this repository and HEAD in this iteration. Test gaps matter for critical behavior and false greens, not exhaustive coverage.\n\n", previous.id, previous.status.as_str(), previous.workflow_version);
     for node in &previous.nodes {
-        report.push_str(&format!(
-            "## Step {} ({})\n\nReview IDs: {}\n\n",
+        let _ = write!(
+            report,
+            "## Step {} ({})\n\nReview IDs: ",
             node.node_id,
             node.status.as_str(),
-            node.review_ids.join(", ")
-        ));
+        );
+        for (i, rid) in node.review_ids.iter().enumerate() {
+            if i > 0 {
+                report.push_str(", ");
+            }
+            report.push_str(rid);
+        }
+        report.push_str("\n\n");
         if let Some(output) = &node.output {
             let text = crate::context::RunContextFiles::bounded_pretty_json(
                 output,
@@ -38,7 +46,7 @@ pub async fn write_previous_context(
             );
             let file = format!("previous-{}.json", crate::context::slug(&node.node_id));
             if files.write_named(&file, &text) {
-                report.push_str(&format!("Previous output: {file}\n\n"));
+                let _ = write!(report, "Previous output: {file}\n\n");
             }
         }
     }

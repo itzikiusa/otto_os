@@ -321,31 +321,44 @@ impl Stage<'_> {
                     s.checks.push(check);
                     added += 1;
                 }
-                let mut summary = format!("{task_count} tasks and {added} checks recorded.");
+                use std::fmt::Write as _;
+                let mut summary = String::with_capacity(192);
+                let _ = write!(summary, "{task_count} tasks and {added} checks recorded.");
                 if let Some(goal) = goal.filter(|g| !g.trim().is_empty()) {
-                    summary.push_str(&format!("\nGoal: {}", goal.trim()));
-                    s.run.goal = Some(goal.trim().to_string());
+                    let trimmed = goal.trim();
+                    let _ = write!(summary, "\nGoal: {trimmed}");
+                    s.run.goal = Some(trimmed.to_string());
                 }
                 if refused > 0 {
-                    summary.push_str(&format!(
-                        "\n{refused} checks over the limit of {} were refused.",
-                        MAX_CHECKS
-                    ));
+                    let _ = write!(
+                        summary,
+                        "\n{refused} checks over the limit of {MAX_CHECKS} were refused."
+                    );
                 }
                 if dropped > 0 {
-                    summary.push_str(&format!(
+                    let _ = write!(
+                        summary,
                         "\n{dropped} metric checks without a measuring command or a numeric target were dropped."
-                    ));
+                    );
                 }
                 if not_relevant > 0 {
-                    summary.push_str(&format!("\n{not_relevant} preset checks are not relevant to this change."));
+                    let _ = write!(
+                        summary,
+                        "\n{not_relevant} preset checks are not relevant to this change."
+                    );
                 }
                 if added == 0 && s.checks.is_empty() {
                     summary.push_str("\nThe plan returned no checks, so Verify runs the build gate.");
                 }
                 let dropped = self.choose_stages(s, &stages, now);
                 if !dropped.is_empty() {
-                    summary.push_str(&format!("\nNot needed: {}", dropped.join("; ")));
+                    summary.push_str("\nNot needed: ");
+                    for (i, d) in dropped.iter().enumerate() {
+                        if i > 0 {
+                            summary.push_str("; ");
+                        }
+                        summary.push_str(d);
+                    }
                 }
                 checkpoint(out, "task-review", stages.task_review.run == Some(true));
                 checkpoint(out, &self.key("task-board"), &summary);

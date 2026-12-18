@@ -78,7 +78,7 @@
   let resetTopic = $state('');
   // Dry-run preview state.
   let dryRunLoading = $state(false);
-  let dryRunResult = $state<DryRunResp | null>(null);
+  let dryRunResult = $state.raw<DryRunResp | null>(null);
   const blockedBy = $derived(resetWarning(dryRunResult, selected)); // the preview's refusal warning
 
   // Phone: the group list is the page until one is tapped (pushed, "‹ Groups").

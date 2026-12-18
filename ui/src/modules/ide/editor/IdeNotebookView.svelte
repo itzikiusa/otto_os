@@ -21,6 +21,7 @@
   import { confirmer } from '../../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { loadErrorText } from '../../../lib/loadError';
+  import { safeJsonParseObject } from '../../../lib/safeJson';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
   import { ide } from '../ideStore.svelte';
@@ -192,12 +193,8 @@
     const q = new URLSearchParams({ root: ide.target.root, notebook_path: targetPath });
     void streamIdeSse(`/ide/notebooks/stream?${q}`, {}, ctl.signal, (raw) => {
       if (ctl.signal.aborted || path !== targetPath) return;
-      let ev: IdeNotebookStreamEvent | (NotebookStreamEventInput & { run_id?: string });
-      try {
-        ev = JSON.parse(raw) as IdeNotebookStreamEvent | (NotebookStreamEventInput & { run_id?: string });
-      } catch {
-        return;
-      }
+      const ev = safeJsonParseObject<IdeNotebookStreamEvent | (NotebookStreamEventInput & { run_id?: string }) | null>(raw, null);
+      if (!ev) return;
       if (ev.kind === 'status') {
         kernelStatus = ev.state === 'none' ? null : (ev as IdeNotebookKernelStatus);
       } else if (ev.kind === 'output' || ev.kind === 'output_delta' || ev.kind === 'output_append' || ev.kind === 'output_snapshot' || ev.kind === 'clear_output') {

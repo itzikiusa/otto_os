@@ -351,11 +351,26 @@ impl AuthCache {
                 !hashes.is_empty()
             });
             if self.entries.len() >= MAX_ENTRIES {
-                // A cache miss is safe. Clear in one bounded pass instead of
-                // introducing per-hit LRU contention or unbounded retention.
-                self.entries.clear();
-                self.by_user.clear();
-                self.managed_rev.clear();
+                // Evict only the oldest ~12.5% of entries so hot tokens stay warm
+                // instead of forcing a thundering-herd SQLite reload for all users.
+                let evict_n = (MAX_ENTRIES / 8).max(1);
+                let mut by_age: Vec<(String, Instant)> = self
+                    .entries
+                    .iter()
+                    .map(|e| (e.key().clone(), e.value().1))
+                    .collect();
+                if by_age.len() > evict_n {
+                    by_age.select_nth_unstable_by_key(evict_n, |(_, at)| *at);
+                    by_age.truncate(evict_n);
+                }
+                for (k, _) in by_age {
+                    self.entries.remove(&k);
+                    self.managed_rev.remove(&k);
+                }
+                self.by_user.retain(|_, hashes| {
+                    hashes.retain(|hash| self.entries.contains_key(hash));
+                    !hashes.is_empty()
+                });
             } else {
                 self.managed_rev
                     .retain(|hash, _| self.entries.contains_key(hash));

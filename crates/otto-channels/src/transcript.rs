@@ -593,14 +593,20 @@ fn terminal_preview(cmd: &str, home: &str) -> String {
     let abbreviated = abbreviate_home(cmd.trim(), home);
 
     // Cap lines first (a heredoc can be hundreds of lines), then total chars.
-    let mut truncated = abbreviated.lines().count() > MAX_LINES;
-    let mut out: String = abbreviated
-        .lines()
-        .take(MAX_LINES)
-        .collect::<Vec<_>>()
-        .join("\n");
-    if out.chars().count() > MAX_CHARS {
-        out = out.chars().take(MAX_CHARS).collect();
+    let mut out = String::with_capacity(abbreviated.len().min(MAX_CHARS + 32));
+    let mut truncated = false;
+    for (count, line) in abbreviated.lines().enumerate() {
+        if count == MAX_LINES {
+            truncated = true;
+            break;
+        }
+        if count > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if let Some((cut, _)) = out.char_indices().nth(MAX_CHARS) {
+        out.truncate(cut);
         truncated = true;
     }
     if truncated {

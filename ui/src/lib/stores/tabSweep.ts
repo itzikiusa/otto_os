@@ -21,7 +21,22 @@ export type StaleReason = 'gone' | 'archived';
  *  such as the docked DB Explorer, nor `threads` — a structured thread has no
  *  session row, so "absent" would prove nothing), each once. */
 export function sweepIds(tabs: readonly Id[], panes: readonly Id[], threads: readonly Id[] = []): Id[] {
-  return [...new Set([...tabs, ...panes])].filter((id) => !id.startsWith('__') && !threads.includes(id));
+  const threadSet = threads.length > 0 ? new Set(threads) : null;
+  const seen = new Set<Id>();
+  const out: Id[] = [];
+  for (const id of tabs) {
+    if (!seen.has(id) && !id.startsWith('__') && !threadSet?.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  for (const id of panes) {
+    if (!seen.has(id) && !id.startsWith('__') && !threadSet?.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
 }
 
 /**

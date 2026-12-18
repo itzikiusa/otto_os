@@ -79,8 +79,7 @@ pub fn copy_into(
         out.push(r);
     }
     all.extend(out.iter().cloned());
-    let json = serde_json::to_vec_pretty(&all).map_err(std::io::Error::other)?;
-    otto_core::fs_atomic::write_atomic(&context.join(ATTACHMENTS_FILE), &json)?;
+    otto_core::fs_atomic::write_atomic_json_pretty(&context.join(ATTACHMENTS_FILE), &all, None)?;
     Ok(out)
 }
 

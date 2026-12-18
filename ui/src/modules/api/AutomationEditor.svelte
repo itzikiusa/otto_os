@@ -10,6 +10,7 @@
   // polls the saved report.
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { router } from '../../lib/router.svelte';
   import { editableAssertion, editableExtract, editableSteps, findPartialExtractions, movedArrow, rowKey, savedSteps, type EditableStep } from './automationInput';
   import { KIND_LABEL, NO_VALUE_OPS, OP_LABEL, RUN_STATUS } from './automationLabels';
@@ -49,7 +50,7 @@
   let environmentId = $state('');
   let stopOnFailure = $state(false);
   let datasetText = $state('');
-  let historyRun = $state<ApiAutomationRun | null>(null);
+  let historyRun = $state.raw<ApiAutomationRun | null>(null);
   let loadedFor = $state<string | null>(null);
   let noMoreOlderRuns = $state(false);
   let loadingOlderRuns = $state(false);
@@ -242,12 +243,17 @@
     if (disposed || !automation || apiClient.running) return;
     let dataset: Record<string, unknown>[] = [];
     datasetError = '';
-    try {
-      if (datasetText.trim()) dataset = JSON.parse(datasetText);
-      if (!Array.isArray(dataset) || dataset.some((r) => !r || Array.isArray(r) || typeof r !== 'object')) throw new Error('Use a JSON array of objects.');
-    } catch (e) {
-      datasetError = `Dataset rows aren’t valid: ${loadErrorText(e)}`;
-      return;
+    if (datasetText.trim()) {
+      const parsed = safeJsonParseResult<Record<string, unknown>[]>(datasetText);
+      if (!parsed.ok) {
+        datasetError = `Dataset rows aren’t valid: ${loadErrorText(parsed.error)}`;
+        return;
+      }
+      if (!Array.isArray(parsed.value) || parsed.value.some((r) => !r || Array.isArray(r) || typeof r !== 'object')) {
+        datasetError = 'Dataset rows aren’t valid: Use a JSON array of objects.';
+        return;
+      }
+      dataset = parsed.value;
     }
     const explicitNone = environmentId === NO_ENV_SENTINEL;
     const targetEnv = explicitNone
@@ -308,8 +314,12 @@
   // The report sits below the steps: bring it into view when a run finishes
   // (or from the header's result chip) so a Run never ends off-screen.
   let reportEl = $state<HTMLElement | null>(null);
+  let reportScrollRaf = 0;
+  $effect(() => () => { if (reportScrollRaf) { cancelAnimationFrame(reportScrollRaf); reportScrollRaf = 0; } });
   function showReport(): void {
-    requestAnimationFrame(() => {
+    if (reportScrollRaf) cancelAnimationFrame(reportScrollRaf);
+    reportScrollRaf = requestAnimationFrame(() => {
+      reportScrollRaf = 0;
       reportEl?.scrollIntoView({ block: 'start', behavior: scrollBehavior() });
     });
   }

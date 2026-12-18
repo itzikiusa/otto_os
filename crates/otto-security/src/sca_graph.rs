@@ -16,7 +16,7 @@
 //! serialized `Finding` JSON schema.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -1846,11 +1846,50 @@ fn lockfile_kind_for_name(file_name: &str) -> Option<LockfileEcosystem> {
 
 /// Resolve the lockfile path on disk for an SCA finding (checking the finding's own
 /// path, sibling lockfiles in the same directory, and ancestor directories up to `root`).
+fn is_safe_relative_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && !path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+}
+
+/// Verify that `abs_path` is a non-symlink regular file strictly contained inside
+/// `root_canon` and return its canonical path and metadata.
+fn contained_regular_file(
+    root_canon: &Path,
+    abs_path: &Path,
+) -> Option<(PathBuf, std::fs::Metadata)> {
+    let sym_meta = std::fs::symlink_metadata(abs_path).ok()?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return None;
+    }
+    let file_canon = std::fs::canonicalize(abs_path).ok()?;
+    if !file_canon.starts_with(root_canon) {
+        return None;
+    }
+    Some((file_canon, sym_meta))
+}
+
+fn safe_read_contained_lockfile(root_canon: &Path, abs_path: &Path) -> Option<String> {
+    let (file_canon, sym_meta) = contained_regular_file(root_canon, abs_path)?;
+    if sym_meta.len() == 0 || sym_meta.len() > MAX_LOCKFILE_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(&file_canon).ok()
+}
+
 fn resolve_lockfile_for_finding(
     root: &Path,
+    root_canon: &Path,
     finding_rel_path: &str,
 ) -> Option<(String, PathBuf, LockfileEcosystem)> {
     let rel = Path::new(finding_rel_path);
+    if !is_safe_relative_path(rel) {
+        return None;
+    }
     let fname = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let lower = fname.to_ascii_lowercase();
 
@@ -1864,13 +1903,13 @@ fn resolve_lockfile_for_finding(
             format!("{}/go.mod", dir.to_string_lossy().replace('\\', "/"))
         };
         let go_mod_abs = root.join(&go_mod_rel);
-        if go_mod_abs.is_file() {
+        if contained_regular_file(root_canon, &go_mod_abs).is_some() {
             return Some((go_mod_rel, go_mod_abs, LockfileEcosystem::Go));
         }
     }
     if let Some(eco) = lockfile_kind_for_name(fname) {
         let abs = root.join(rel);
-        if abs.is_file() {
+        if contained_regular_file(root_canon, &abs).is_some() {
             return Some((finding_rel_path.to_owned(), abs, eco));
         }
     }
@@ -1900,7 +1939,7 @@ fn resolve_lockfile_for_finding(
                 format!("{}/{cand_name}", dir.to_string_lossy().replace('\\', "/"))
             };
             let cand_abs = root.join(&cand_rel);
-            if cand_abs.is_file() {
+            if contained_regular_file(root_canon, &cand_abs).is_some() {
                 return Some((cand_rel, cand_abs, eco));
             }
         }
@@ -1910,15 +1949,12 @@ fn resolve_lockfile_for_finding(
 }
 
 fn load_lockfile_graph(
+    root_canon: &Path,
     rel_path: &str,
     abs_path: &Path,
     eco: LockfileEcosystem,
 ) -> Option<LockfileGraph> {
-    let meta = std::fs::metadata(abs_path).ok()?;
-    if meta.len() == 0 || meta.len() > MAX_LOCKFILE_BYTES {
-        return None;
-    }
-    let content = std::fs::read_to_string(abs_path).ok()?;
+    let content = safe_read_contained_lockfile(root_canon, abs_path)?;
     let graph = match eco {
         LockfileEcosystem::Cargo => LockfileGraph::parse_cargo_lock(rel_path, &content),
         LockfileEcosystem::Npm => LockfileGraph::parse_package_lock_json(rel_path, &content),
@@ -1929,10 +1965,7 @@ fn load_lockfile_graph(
                 LockfileGraph::parse_go_mod_and_sum(rel_path, "", Some(&content))
             } else {
                 let sum_path = abs_path.with_file_name("go.sum");
-                let sum_content = std::fs::metadata(&sum_path)
-                    .ok()
-                    .filter(|m| m.len() <= MAX_LOCKFILE_BYTES)
-                    .and_then(|_| std::fs::read_to_string(&sum_path).ok());
+                let sum_content = safe_read_contained_lockfile(root_canon, &sum_path);
                 LockfileGraph::parse_go_mod_and_sum(rel_path, &content, sum_content.as_deref())
             }
         }
@@ -1946,15 +1979,24 @@ fn build_chain_reach_steps(
     dep_path: &DependencyPath,
 ) -> (Vec<ReachStep>, bool) {
     let truncated = dep_path.nodes.len() > MAX_CHAIN_STEPS;
-    let total = dep_path.nodes.len();
-    let steps = dep_path
-        .nodes
-        .iter()
-        .take(MAX_CHAIN_STEPS)
+    let selected: Vec<&PackageNode> = if truncated {
+        dep_path
+            .nodes
+            .iter()
+            .take(MAX_CHAIN_STEPS - 1)
+            .chain(dep_path.nodes.last())
+            .collect()
+    } else {
+        dep_path.nodes.iter().collect()
+    };
+    let emitted = selected.len();
+    let steps = selected
+        .into_iter()
         .enumerate()
         .map(|(i, node)| {
-            let symbol = if i + 1 == total {
-                // Final hop carries the full `Introduced through` chain for UI display.
+            let symbol = if i + 1 == emitted {
+                // Final emitted hop is always the target package and carries the full
+                // `Introduced through` chain for UI display, even when truncated.
                 format!("{} (via {})", node.label(), dep_path.chain_label)
             } else {
                 node.label()
@@ -1987,6 +2029,7 @@ pub fn enrich_sca_findings(roots: &[PathBuf], findings: &mut [Finding]) -> ScaEn
         let key = crate::consensus::normalize_root(&r.to_string_lossy());
         root_lookup.insert(key, r.clone());
     }
+    let mut root_canon_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
 
     // Cache parsed graphs by `(root_key, lockfile_rel_path)` so each lockfile is parsed once.
     let mut cache: HashMap<(String, String), Option<LockfileGraph>> = HashMap::new();
@@ -2012,16 +2055,24 @@ pub fn enrich_sca_findings(roots: &[PathBuf], findings: &mut [Finding]) -> ScaEn
         if !root_path.is_dir() {
             continue;
         }
+        let Some(root_canon) = root_canon_cache
+            .entry(root_key.clone())
+            .or_insert_with(|| std::fs::canonicalize(&root_path).ok())
+            .clone()
+        else {
+            continue;
+        };
 
         let rel_norm = crate::consensus::normalize_path(&finding.path);
-        let Some((lock_rel, lock_abs, eco)) = resolve_lockfile_for_finding(&root_path, &rel_norm)
+        let Some((lock_rel, lock_abs, eco)) =
+            resolve_lockfile_for_finding(&root_path, &root_canon, &rel_norm)
         else {
             continue;
         };
 
         let cache_key = (root_key, lock_rel.clone());
         let graph_opt = cache.entry(cache_key).or_insert_with(|| {
-            let parsed = load_lockfile_graph(&lock_rel, &lock_abs, eco);
+            let parsed = load_lockfile_graph(&root_canon, &lock_rel, &lock_abs, eco);
             if parsed.is_some() {
                 stats.lockfiles_parsed += 1;
             }
@@ -2036,8 +2087,11 @@ pub fn enrich_sca_findings(roots: &[PathBuf], findings: &mut [Finding]) -> ScaEn
             continue;
         };
 
-        // 1. Backfill exact 1-based lockfile line number when missing.
-        if finding.line.is_none() {
+        // 1. Backfill exact 1-based lockfile line number ONLY when the finding itself
+        //    points to the same lockfile (never overwrite a sibling manifest's line
+        //    such as `package.json`, `Cargo.toml`, or `go.sum` with the lockfile's line).
+        let lock_rel_norm = crate::consensus::normalize_path(&lock_rel);
+        if finding.line.is_none() && lock_rel_norm == rel_norm {
             if let Some(line) = dep_path.target_line {
                 finding.line = Some(line);
                 finding.end_line = Some(line);
@@ -2571,5 +2625,178 @@ version = "0.40.0"
             elapsed_ms < 50.0,
             "Cargo.lock DAG build + BFS took {elapsed_ms:.2}ms (budget: <50ms)"
         );
+    }
+
+    #[test]
+    fn sibling_manifest_finding_does_not_overwrite_line_with_lockfile_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_json = r#"{"name":"web","version":"1.0.0","dependencies":{"express":"^4.18.0"}}"#;
+        let pkg_lock = r#"{
+  "name": "web",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "web",
+      "version": "1.0.0",
+      "dependencies": { "express": "^4.18.0" }
+    },
+    "node_modules/express": {
+      "version": "4.18.2",
+      "dependencies": { "qs": "6.11.0" }
+    },
+    "node_modules/qs": {
+      "version": "6.11.0"
+    }
+  }
+}"#;
+        std::fs::write(dir.path().join("package.json"), pkg_json).unwrap();
+        std::fs::write(dir.path().join("package-lock.json"), pkg_lock).unwrap();
+
+        // Finding reported against `package.json` must NOT receive `package-lock.json`'s line,
+        // while its ReachStep chain accurately cites `package-lock.json` + exact target line.
+        let mut manifest_finding =
+            make_sca_finding(dir.path(), "package.json", "qs", "6.11.0", Some("6.11.2"));
+        let mut lockfile_finding = make_sca_finding(
+            dir.path(),
+            "package-lock.json",
+            "qs",
+            "6.11.0",
+            Some("6.11.2"),
+        );
+
+        let mut findings = vec![manifest_finding.clone(), lockfile_finding.clone()];
+        let stats = enrich_sca_findings(&[dir.path().to_path_buf()], &mut findings);
+        manifest_finding = findings[0].clone();
+        lockfile_finding = findings[1].clone();
+
+        assert_eq!(stats.findings_enriched, 2);
+        assert_eq!(stats.lines_backfilled, 1);
+        assert_eq!(
+            manifest_finding.line, None,
+            "package.json line must not be overwritten with package-lock.json line"
+        );
+        assert_eq!(manifest_finding.end_line, None);
+        let reach = manifest_finding.reachability.as_ref().unwrap();
+        assert_eq!(reach.steps.len(), 3);
+        assert_eq!(
+            reach.steps.last().unwrap().path.as_deref(),
+            Some("package-lock.json")
+        );
+        assert!(reach.steps.last().unwrap().line.is_some());
+
+        // Finding directly on `package-lock.json` DOES backfill its exact line.
+        assert_eq!(lockfile_finding.line, reach.steps.last().unwrap().line);
+    }
+
+    #[test]
+    fn truncated_dependency_chain_preserves_target_and_via_summary() {
+        let mut graph = LockfileGraph::new(LockfileEcosystem::Npm, "package-lock.json");
+        let total_nodes = MAX_CHAIN_STEPS + 6;
+        let mut nodes = Vec::with_capacity(total_nodes);
+        for i in 0..total_nodes {
+            let name = format!("pkg-{i:02}");
+            let ver = "1.0.0".to_owned();
+            let id = graph.add_node(
+                name.clone(),
+                ver.clone(),
+                Some((i + 1) as u64),
+                i == 0,
+                i == 1,
+            );
+            if i > 0 {
+                graph.add_edge(i - 1, id);
+            }
+            nodes.push(graph.nodes[id].clone());
+        }
+        let chain_label = nodes
+            .iter()
+            .map(PackageNode::label)
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        let dep_path = DependencyPath {
+            target_line: nodes.last().and_then(|n| n.line),
+            direct_parent: Some(nodes[1].clone()),
+            nodes,
+            chain_label,
+            is_direct: false,
+        };
+
+        let (steps, truncated) = build_chain_reach_steps(&graph, &dep_path);
+        assert!(truncated);
+        assert_eq!(steps.len(), MAX_CHAIN_STEPS);
+        let last = steps.last().expect("non-empty steps");
+        let sym = last.symbol.as_deref().unwrap_or("");
+        assert!(
+            sym.starts_with(&format!("pkg-{:02}@1.0.0 (via ", total_nodes - 1)),
+            "truncated chain final step must preserve target + (via ...) summary, got: {sym}"
+        );
+        assert_eq!(last.line, Some(total_nodes as u64));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_and_out_of_root_lockfiles() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let external_lock = outside.path().join("Cargo.lock");
+        std::fs::write(
+            &external_lock,
+            r#"version = 4
+[[package]]
+name = "victim"
+version = "0.1.0"
+dependencies = ["evil"]
+
+[[package]]
+name = "evil"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+        )
+        .unwrap();
+
+        // 1. Direct symlink lockfile inside workspace pointing outside.
+        symlink(&external_lock, workspace.path().join("Cargo.lock")).unwrap();
+        let mut f_sym = make_sca_finding(
+            workspace.path(),
+            "Cargo.lock",
+            "evil",
+            "1.0.0",
+            Some("1.0.1"),
+        );
+
+        // 2. Parent-traversal finding path attempting to escape workspace root.
+        let mut f_escape = make_sca_finding(
+            workspace.path(),
+            "../Cargo.lock",
+            "evil",
+            "1.0.0",
+            Some("1.0.1"),
+        );
+
+        // 3. Symlinked subdirectory containing a real lockfile outside workspace.
+        symlink(outside.path(), workspace.path().join("linked-sub")).unwrap();
+        let mut f_sub = make_sca_finding(
+            workspace.path(),
+            "linked-sub/Cargo.lock",
+            "evil",
+            "1.0.0",
+            Some("1.0.1"),
+        );
+
+        let mut findings = vec![f_sym.clone(), f_escape.clone(), f_sub.clone()];
+        let stats = enrich_sca_findings(&[workspace.path().to_path_buf()], &mut findings);
+        f_sym = findings[0].clone();
+        f_escape = findings[1].clone();
+        f_sub = findings[2].clone();
+
+        assert_eq!(stats.lockfiles_parsed, 0);
+        assert_eq!(stats.findings_enriched, 0);
+        assert!(f_sym.reachability.as_ref().unwrap().steps.is_empty());
+        assert!(f_escape.reachability.as_ref().unwrap().steps.is_empty());
+        assert!(f_sub.reachability.as_ref().unwrap().steps.is_empty());
     }
 }

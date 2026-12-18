@@ -5,6 +5,7 @@
   import JsonTree from '../JsonTree.svelte';
   import { ListWindow } from '../../listWindow.svelte';
   import { parseDelimitedTable } from '../../render/previewText';
+  import { safeJsonParseResult } from '../../safeJson';
   import PreviewNotice from './PreviewNotice.svelte';
 
   interface Props {
@@ -34,11 +35,11 @@
     const lines = content.split(/\r?\n/);
     for (let i = 0; i < lines.length && values.length < JSONL_MAX; i++) {
       if (!lines[i].trim()) continue;
-      try {
-        values.push(JSON.parse(lines[i]));
-      } catch (e) {
-        return { values, error: { line: i + 1, message: e instanceof SyntaxError ? e.message : 'Invalid JSON' } };
+      const parsed = safeJsonParseResult<unknown>(lines[i]);
+      if (!parsed.ok) {
+        return { values, error: { line: i + 1, message: parsed.error instanceof SyntaxError ? parsed.error.message : 'Invalid JSON' } };
       }
+      values.push(parsed.value);
     }
     return { values, error: null };
   });

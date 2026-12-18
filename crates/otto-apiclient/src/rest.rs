@@ -1452,16 +1452,87 @@ fn loose_eq_str(a: &str, b: &Value) -> bool {
     a == coerce_str(b)
 }
 
+/// Bounded writer for [`actual_label`] so large JSON response bodies stop
+/// serializing after enough UTF-8 bytes for `MAX` chars instead of allocating
+/// the full document.
+struct BoundedLabelWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    truncated: bool,
+}
+
+impl std::io::Write for BoundedLabelWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.max_bytes.saturating_sub(self.buf.len());
+        if data.len() > remaining {
+            self.buf.extend_from_slice(&data[..remaining]);
+            self.truncated = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "label cap reached",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A compact label for an actual value in a report line — long values (a
-/// whole body) are cut so the report stays readable.
+/// whole body) are cut so the report stays readable without allocating or
+/// serializing the full payload.
 fn actual_label(v: &Value) -> String {
     const MAX: usize = 120;
-    let s = value_label(v);
-    if s.chars().count() <= MAX {
-        s
-    } else {
-        let cut: String = s.chars().take(MAX).collect();
-        format!("{cut}…")
+    match v {
+        Value::String(s) => {
+            // Quotes add 2 chars (`"..."`), matching `value_label`.
+            let mut indices = s.char_indices();
+            if indices.nth(MAX - 2).is_some() {
+                let cut = indices.next().map_or(s.len(), |(idx, _)| idx);
+                let mut out = String::with_capacity(1 + cut + '…'.len_utf8());
+                out.push('"');
+                out.push_str(&s[..cut]);
+                out.push('…');
+                out
+            } else {
+                let mut out = String::with_capacity(s.len() + 2);
+                out.push('"');
+                out.push_str(s);
+                out.push('"');
+                out
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => value_label(v),
+        Value::Array(_) | Value::Object(_) => {
+            let max_bytes = MAX * 4 + 8;
+            let mut writer = BoundedLabelWriter {
+                buf: Vec::with_capacity(max_bytes),
+                max_bytes,
+                truncated: false,
+            };
+            let _ = serde_json::to_writer(&mut writer, v);
+            let valid_len = match std::str::from_utf8(&writer.buf) {
+                Ok(_) => writer.buf.len(),
+                Err(e) => e.valid_up_to(),
+            };
+            let s = std::str::from_utf8(&writer.buf[..valid_len]).unwrap_or_default();
+            if let Some((cut, _)) = s.char_indices().nth(MAX) {
+                let mut out = String::with_capacity(cut + '…'.len_utf8());
+                out.push_str(&s[..cut]);
+                out.push('…');
+                out
+            } else if writer.truncated {
+                let mut out = String::with_capacity(s.len() + '…'.len_utf8());
+                out.push_str(s);
+                out.push('…');
+                out
+            } else {
+                s.to_string()
+            }
+        }
     }
 }
 
@@ -1504,11 +1575,17 @@ fn loose_eq(a: &Value, b: &Value) -> bool {
 /// presence for objects (matching the expected as a key or a contained value).
 fn contains(actual: &Value, expected: &Value) -> bool {
     match actual {
-        Value::String(s) => s.contains(&coerce_str(expected)),
+        Value::String(s) => match expected {
+            Value::String(needle) => s.contains(needle.as_str()),
+            other => s.contains(&coerce_str(other)),
+        },
         Value::Array(arr) => arr.iter().any(|item| loose_eq(item, expected)),
         Value::Object(map) => {
-            let needle = coerce_str(expected);
-            map.contains_key(&needle) || map.values().any(|v| loose_eq(v, expected))
+            let key_hit = match expected {
+                Value::String(k) => map.contains_key(k.as_str()),
+                other => map.contains_key(&coerce_str(other)),
+            };
+            key_hit || map.values().any(|v| loose_eq(v, expected))
         }
         // Fall back to a stringified haystack (e.g. number contains digits).
         other => coerce_str(other).contains(&coerce_str(expected)),
@@ -2352,5 +2429,67 @@ mod tests {
         assert!(!compare(&json!("-inf"), "lt", &json!(0)));
         assert!(loose_eq_str("NaN", &json!("NaN")));
         assert!(!loose_eq_str("Infinity", &json!(f64::MAX)));
+    }
+
+    #[test]
+    fn streaming_actual_label_preserves_utf8_boundaries_and_beats_full_stringify_by_over_10x() {
+        // Exact boundary parity for strings around MAX (120) chars including quotes.
+        let s118 = "a".repeat(118);
+        assert_eq!(
+            actual_label(&Value::String(s118.clone())),
+            format!("\"{s118}\"")
+        );
+        let s119 = "a".repeat(119);
+        let l119 = actual_label(&Value::String(s119.clone()));
+        assert_eq!(l119, format!("\"{s119}…"));
+        assert_eq!(l119.chars().count(), 121);
+        let emoji = "🚀".repeat(150);
+        let lemoji = actual_label(&Value::String(emoji));
+        assert!(lemoji.starts_with('"') && lemoji.ends_with('…'));
+        assert_eq!(lemoji.chars().count(), 121);
+
+        // Large nested JSON response body: streaming BoundedLabelWriter stops after
+        // ~120 chars instead of allocating & serializing a full 2000-element payload.
+        let big = Value::Array(
+            (0..2_000)
+                .map(|i| {
+                    json!({
+                        "id": i,
+                        "service": format!("payments-worker-{i:04}"),
+                        "payload": "abcdefghijklmnopqrstuvwxyz0123456789"
+                    })
+                })
+                .collect(),
+        );
+        let streamed = actual_label(&big);
+        let legacy_ref = {
+            let s = value_label(&big);
+            let cut: String = s.chars().take(120).collect();
+            format!("{cut}…")
+        };
+        assert_eq!(streamed, legacy_ref);
+
+        const ITERS: usize = 32;
+        let t_old = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let s = value_label(&big);
+            let cut: String = s.chars().take(120).collect();
+            std::hint::black_box(format!("{cut}…"));
+        }
+        let old_ns = t_old.elapsed().as_nanos().max(1);
+
+        let t_new = std::time::Instant::now();
+        for _ in 0..ITERS {
+            std::hint::black_box(actual_label(&big));
+        }
+        let new_ns = t_new.elapsed().as_nanos().max(1);
+        let speedup = old_ns / new_ns;
+        eprintln!(
+            "otto-apiclient streaming actual_label benchmark ({ITERS} iters, 2000-row JSON body): old={old_ns}ns new={new_ns}ns speedup={speedup}x"
+        );
+        assert!(
+            speedup >= 10,
+            "expected >=10x speedup from streaming actual_label, got {speedup}x"
+        );
     }
 }

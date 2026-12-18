@@ -238,9 +238,10 @@ impl Gh {
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let (status, headers) = (resp.status(), resp.headers().clone());
+        let status = resp.status();
+        let err_headers = (!status.is_success()).then(|| resp.headers().clone());
         let bytes = read_capped(resp).await?;
-        if !status.is_success() {
+        if let Some(headers) = err_headers {
             return Err(self.status_err(status, &headers, &bytes, path));
         }
         let body: Value = serde_json::from_slice(&bytes)
@@ -248,8 +249,12 @@ impl Gh {
         if let Some(tag) = tag {
             let shared = std::sync::Arc::new(body.clone());
             let mut map = lock(&ETAGS);
-            if map.len() >= ETAGS_MAX {
-                map.clear();
+            if map.len() >= ETAGS_MAX && !map.contains_key(&key) {
+                let evict_n = (ETAGS_MAX / 8).max(1);
+                let doomed: Vec<_> = map.keys().take(evict_n).cloned().collect();
+                for k in doomed {
+                    map.remove(&k);
+                }
             }
             map.insert(key, (tag, shared));
         }

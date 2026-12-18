@@ -162,7 +162,7 @@
   let batchFailures = $state.raw<string[]>([]);
   let batchSuccesses = $state.raw<string[]>([]);
   let preserveBatchSuccesses = $state(false);
-  let batchProgress = $state<{ done: number; total: number } | null>(null);
+  let batchProgress = $state.raw<{ done: number; total: number } | null>(null);
   let savedTerminalCounts: Record<string, number> | null = null;
   let savedTerminalProvider = '';
   let savedTerminalModel = '';

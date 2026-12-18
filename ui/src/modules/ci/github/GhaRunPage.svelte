@@ -63,7 +63,7 @@
   let factsOpen = $state(false);
   const folded = $derived(viewport.isPhone && !factsOpen);
   // A step picked in the graph: the log shows it (per job: the log is keyed by job).
-  let step = $state<{ id: number; name: string } | null>(null);
+  let step = $state.raw<{ id: number; name: string } | null>(null);
 
   const tabs = $derived([
     { id: 'log' as GhaTab, label: 'Log' },

@@ -72,7 +72,7 @@
 
   // Wizard (create / edit) — mounted fresh per open.
   let wizardOpen = $state(false);
-  let wizardAccount = $state<AwsAccount | null>(null);
+  let wizardAccount = $state.raw<AwsAccount | null>(null);
 
   $effect(()=>resourceAccess.subscribe(change=>{
     if(change.type==='reset' || (change.type==='decision' && change.kind==='aws_account' && change.before?.operations.configure?.allowed && !change.after?.operations.configure?.allowed)){wizardOpen=false;wizardAccount=null;}

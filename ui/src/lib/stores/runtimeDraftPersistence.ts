@@ -1,4 +1,5 @@
 import type { RuntimeDraftContent, RuntimeDraftRecord } from '../api/types';
+import { safeJsonClone, safeJsonParseResult } from '../safeJson.ts';
 
 interface ComposerContent {
   text: string;
@@ -92,7 +93,7 @@ const DRAFT_KEYS: readonly (keyof RuntimeDraftContent)[] = [
 ];
 const copy = <T>(v: T): T => {
   if (v === undefined) return undefined as T;
-  const cloned = JSON.parse(JSON.stringify(v)) as T;
+  const cloned = safeJsonClone(v);
   if (v && typeof v === 'object' && 'model' in (v as Record<string, unknown>) && (v as Record<string, unknown>).model === undefined) {
     (cloned as Record<string, unknown>).model = undefined;
   }
@@ -303,7 +304,12 @@ export class DraftPersistence {
         this.status('error', TOO_LARGE);
         return;
       }
-      const snapshot = JSON.parse(currentJson) as RuntimeDraftContent;
+      const parsedSnapshot = safeJsonParseResult<RuntimeDraftContent>(currentJson);
+      if (!parsedSnapshot.ok) {
+        this.status('error', 'Couldn’t serialize draft cleanly. Retry to keep your changes.');
+        return;
+      }
+      const snapshot = parsedSnapshot.value;
       this.status('saving');
       this.inSaveCall = true;
       try {

@@ -7,6 +7,7 @@ import { compileSafeRegExp } from '../regexCache.ts';
 
 import type { ApiKeyVal } from './types';
 import { evalScript } from './scriptEval.ts';
+import { safeJsonParseResult } from '../safeJson.ts';
 
 export interface PreRequestReq {
   method: string;
@@ -275,8 +276,9 @@ export function runPostResponse(code: string, resp: ResponseCtx, vars: Record<st
     json: () => {
       if (!jsonMemoInit) {
         jsonMemoInit = true;
-        try { jsonMemoVal = JSON.parse(resp.bodyText); }
-        catch (e) { jsonMemoErr = e; }
+        const parsed = safeJsonParseResult<unknown>(resp.bodyText);
+        if (parsed.ok) jsonMemoVal = parsed.value;
+        else jsonMemoErr = parsed.error;
       }
       if (jsonMemoErr !== undefined) throw jsonMemoErr;
       return jsonMemoVal;

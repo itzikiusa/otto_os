@@ -65,7 +65,7 @@
   const binary = $derived(k === 'image' || k === 'pdf');
   // Large JSON documents require an explicit render click so live typing pauses
   // don't repeatedly parse a huge object graph on the main thread.
-  let manualJson = $state<{ path: string; text: string } | null>(null);
+  let manualJson = $state.raw<{ path: string; text: string } | null>(null);
   const jsonPaused = $derived(
     k === 'json' &&
       text.length > PREVIEW_LARGE_JSON_CHARS &&

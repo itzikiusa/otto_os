@@ -7,7 +7,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { downloadBlob } from '../../lib/downloadBlob';
-  import { safeJsonParse } from '../../lib/safeJson';
+  import { safeJsonParse, safeJsonParseResult } from '../../lib/safeJson';
 
   let exporting = $state(false);
   let busy = $state(false);
@@ -71,7 +71,9 @@
     busy = true;
     try {
       if (file.size > 256 * 1024 * 1024) throw new Error('This archive exceeds the 256 MiB import limit.');
-      const data: unknown = JSON.parse(await file.text());
+      const parsedArchive = safeJsonParseResult<unknown>(await file.text());
+      if (!parsedArchive.ok) throw parsedArchive.error;
+      const data: unknown = parsedArchive.value;
       if (!data || typeof data !== 'object' || !('archive_format' in data) || data.archive_format !== 2) {
         throw new Error('Choose an Otto data archive (format 2). Older settings backups use the settings restore section below.');
       }

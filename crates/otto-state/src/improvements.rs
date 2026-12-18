@@ -237,11 +237,15 @@ impl ImprovementsRepo {
         sqlx::query("INSERT INTO improvement_runs (id, workspace_id, trigger, status, started_at) VALUES (?, ?, ?, 'running', ?)")
             .bind(&id).bind(ws).bind(trigger.as_str()).bind(fmt(Utc::now()))
             .execute(&mut *tx).await.map_err(dberr("create run"))?;
-        let row = sqlx::query("SELECT * FROM improvement_runs WHERE id = ?")
-            .bind(&id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(dberr("created run"))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, trigger, status, summary, sessions_reviewed, \
+                    applied, pending, error, started_at, finished_at \
+             FROM improvement_runs WHERE id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(dberr("created run"))?;
         let run = row_to_run(&row)?;
         tx.commit()
             .await
@@ -279,17 +283,23 @@ impl ImprovementsRepo {
     }
 
     pub async fn get_run(&self, id: &Id) -> Result<ImprovementRun> {
-        let r = sqlx::query("SELECT * FROM improvement_runs WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("run"))?;
+        let r = sqlx::query(
+            "SELECT id, workspace_id, trigger, status, summary, sessions_reviewed, \
+                    applied, pending, error, started_at, finished_at \
+             FROM improvement_runs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("run"))?;
         row_to_run(&r)
     }
 
     pub async fn list_runs(&self, ws: &Id, limit: i64) -> Result<Vec<ImprovementRun>> {
         let rows = sqlx::query(
-            "SELECT * FROM improvement_runs WHERE workspace_id = ? \
+            "SELECT id, workspace_id, trigger, status, summary, sessions_reviewed, \
+                    applied, pending, error, started_at, finished_at \
+             FROM improvement_runs WHERE workspace_id = ? \
              ORDER BY started_at DESC LIMIT ?",
         )
         .bind(ws)
@@ -447,21 +457,30 @@ impl ImprovementsRepo {
     }
 
     pub async fn get_edit(&self, id: &Id) -> Result<ImprovementEdit> {
-        let r = sqlx::query("SELECT * FROM improvement_edits WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("edit"))?;
+        let r = sqlx::query(
+            "SELECT id, run_id, workspace_id, target, target_ref, target_path, kind, risk, \
+                    status, rationale, evidence_json, before_content, after_content, applied_at, \
+                    actor, created_at \
+             FROM improvement_edits WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("edit"))?;
         row_to_edit(&r)
     }
 
     pub async fn list_edits_by_run(&self, run_id: &Id) -> Result<Vec<ImprovementEdit>> {
-        let rows =
-            sqlx::query("SELECT * FROM improvement_edits WHERE run_id = ? ORDER BY created_at")
-                .bind(run_id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("edits"))?;
+        let rows = sqlx::query(
+            "SELECT id, run_id, workspace_id, target, target_ref, target_path, kind, risk, \
+                    status, rationale, evidence_json, before_content, after_content, applied_at, \
+                    actor, created_at \
+             FROM improvement_edits WHERE run_id = ? ORDER BY created_at",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("edits"))?;
         rows.iter().map(row_to_edit).collect()
     }
 
@@ -471,7 +490,10 @@ impl ImprovementsRepo {
         status: ImprovementEditStatus,
     ) -> Result<Vec<ImprovementEdit>> {
         let rows = sqlx::query(
-            "SELECT * FROM improvement_edits WHERE workspace_id = ? AND status = ? \
+            "SELECT id, run_id, workspace_id, target, target_ref, target_path, kind, risk, \
+                    status, rationale, evidence_json, before_content, after_content, applied_at, \
+                    actor, created_at \
+             FROM improvement_edits WHERE workspace_id = ? AND status = ? \
              ORDER BY created_at DESC",
         )
         .bind(ws)

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { getCollator } from '../../../lib/intlCache';
+  const ROUTES_COLLATOR = getCollator();
   import { api } from '../../../lib/api/client';
   import { copyWithToast } from '../../../lib/clipboard';
   import { loadErrorText } from '../../../lib/loadError';
@@ -8,6 +10,7 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import { TableWindow } from '../../../lib/tableWindow.svelte';
   import { getCachedSecurityRoutes, setCachedSecurityRoutes } from './projectSecurity.svelte';
   import { downloadDiscoveredOpenApi } from './securityReportExport';
 
@@ -20,6 +23,7 @@
 
   type AuthPostureFilter = 'all' | 'public' | 'unannotated' | 'auth';
   const METHOD_PILLS = ['ALL', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
+  const routesTw = new TableWindow(80, 15);
 
   let { base, projectName, onOpenEndpoint, onClose }: Props = $props();
 
@@ -56,7 +60,7 @@
   const uniqueRepos = $derived.by(() => {
     const names = new Set<string>();
     for (const ep of report?.endpoints ?? []) names.add(ep.repo);
-    return [...names].sort((a, b) => a.localeCompare(b));
+    return [...names].sort((a, b) => ROUTES_COLLATOR.compare(a, b));
   });
 
   const hasActiveRouteFilters = $derived(
@@ -79,6 +83,7 @@
     }
     return out;
   });
+  const routesWin = $derived(routesTw.range(filteredEndpoints.length));
 
   function clearRouteFilters(): void {
     search = '';
@@ -221,7 +226,7 @@
         onaction={clearRouteFilters}
       />
     {:else}
-      <div class="sec-routes-list-wrap">
+      <div class="sec-routes-list-wrap" bind:clientHeight={routesTw.viewH} onscroll={routesTw.onscroll} {@attach routesTw.attach}>
         <table class="sec-routes-table">
           <thead>
             <tr>
@@ -234,7 +239,8 @@
             </tr>
           </thead>
           <tbody>
-            {#each filteredEndpoints.slice(0, 200) as ep (`${ep.root}:${ep.method}:${ep.path}`)}
+            {#if routesWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="6" style:height="{routesWin.top}px"></td></tr>{/if}
+            {#each filteredEndpoints.slice(routesWin.start, routesWin.end) as ep (`${ep.root}:${ep.method}:${ep.path}`)}
               <tr>
                 <td><Badge tone={methodTone(ep.method)} label={ep.method} /></td>
                 <td class="sec-route-path"><code>{ep.path}</code></td>
@@ -277,11 +283,9 @@
                 </td>
               </tr>
             {/each}
+            {#if routesWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="6" style:height="{routesWin.bottom}px"></td></tr>{/if}
           </tbody>
         </table>
-        {#if filteredEndpoints.length > 200}
-          <p class="sec-muted">Showing first 200 of {filteredEndpoints.length} routes. Download OpenAPI JSON for the complete list.</p>
-        {/if}
       </div>
     {/if}
   {/if}

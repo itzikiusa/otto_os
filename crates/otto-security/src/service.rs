@@ -813,6 +813,49 @@ impl SecurityScans {
                 tracker.record_extra_step_complete(&findings);
             }
         }
+        if settings.checks.contains(&crate::Check::Misconfiguration)
+            && !roots.is_empty()
+            && crate::iac_scanner::has_iac_files(roots).await
+        {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            if let Some(tracker) = progress {
+                tracker.add_extra_steps(1);
+                tracker.set_stage(
+                    ScanStage::Scanning,
+                    "Scanning Infrastructure-as-Code & containers with otto-iac",
+                    Some(crate::iac_scanner::ENGINE_NAME),
+                    None,
+                );
+            }
+            let roots_owned = roots.to_vec();
+            let settings_owned = settings.clone();
+            let cancel_owned = cancel.clone();
+            if let Some((iac_run, mut iac_findings)) = tokio::task::spawn_blocking(move || {
+                crate::iac_scanner::scan_roots_blocking(
+                    &roots_owned,
+                    &settings_owned,
+                    &cancel_owned,
+                )
+            })
+            .await
+            .map_err(|_| Error::Internal("native IaC scanner worker stopped".into()))??
+            {
+                crate::relevance::evaluate_relevance(&mut iac_findings, hints);
+                runs.push(iac_run);
+                findings.append(&mut iac_findings);
+                if findings.len() > crate::report::MAX_FINDINGS * 2 {
+                    truncated |= crate::report::sort_and_truncate_findings(
+                        &mut findings,
+                        crate::report::MAX_FINDINGS,
+                    );
+                }
+            }
+            if let Some(tracker) = progress {
+                tracker.record_extra_step_complete(&findings);
+            }
+        }
         if self.extra_scanners_enabled.load(Ordering::Relaxed) {
             let extra_engines = crate::extra_scanners::ExtraScannerEngines {
                 gosec: &self.gosec,
@@ -839,13 +882,18 @@ impl SecurityScans {
         {
             let roots_owned = roots.to_vec();
             let mut moved_findings = std::mem::take(&mut findings);
-            let (enriched_findings, sca_stats) = tokio::task::spawn_blocking(move || {
-                let stats =
-                    crate::sca_graph::enrich_sca_findings(&roots_owned, &mut moved_findings);
-                (moved_findings, stats)
-            })
-            .await
-            .map_err(|_| Error::Internal("SCA dependency-graph worker stopped".into()))?;
+            let (enriched_findings, sca_stats, reach_stats) =
+                tokio::task::spawn_blocking(move || {
+                    let sca_stats =
+                        crate::sca_graph::enrich_sca_findings(&roots_owned, &mut moved_findings);
+                    let reach_stats = crate::reachability::polyglot::enrich_polyglot_reachability(
+                        &roots_owned,
+                        &mut moved_findings,
+                    );
+                    (moved_findings, sca_stats, reach_stats)
+                })
+                .await
+                .map_err(|_| Error::Internal("SCA dependency-graph worker stopped".into()))?;
             findings = enriched_findings;
             tracing::debug!(
                 lockfiles_parsed = sca_stats.lockfiles_parsed,
@@ -853,6 +901,14 @@ impl SecurityScans {
                 lines_backfilled = sca_stats.lines_backfilled,
                 elapsed_us = sca_stats.elapsed_us,
                 "SCA lockfile dependency-path enrichment complete"
+            );
+            tracing::debug!(
+                scopes_indexed = reach_stats.scopes_indexed,
+                source_files_scanned = reach_stats.source_files_scanned,
+                findings_called = reach_stats.findings_called,
+                findings_no_call = reach_stats.findings_no_call,
+                elapsed_us = reach_stats.elapsed_us,
+                "polyglot import & symbol call-graph reachability complete"
             );
         }
         let consensus_stats = crate::consensus::cluster_and_deduplicate(&mut findings);

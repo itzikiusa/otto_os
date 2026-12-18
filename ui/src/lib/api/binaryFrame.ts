@@ -9,6 +9,8 @@
 //
 // Pure, zero runtime imports — unit-testable directly in plain Node.
 
+import { safeJsonParseResult } from '../safeJson.ts';
+
 export const BINARY_FRAME_VERSION = 1;
 
 const textDecoder = new TextDecoder();
@@ -28,12 +30,9 @@ export function decodeBinaryFrame<T>(
   const len = view.getUint32(1, false);
   const payloadStart = 5 + len;
   if (len <= 0 || payloadStart > buf.byteLength) return null;
-  let header: T;
-  try {
-    header = JSON.parse(textDecoder.decode(new Uint8Array(buf, 5, len))) as T;
-  } catch {
-    return null;
-  }
+  const decoded = safeJsonParseResult<T>(textDecoder.decode(new Uint8Array(buf, 5, len)));
+  if (!decoded.ok) return null;
+  const header = decoded.value;
   if (validate && !validate(header)) return null;
   return { header, bytes: new Uint8Array(buf, payloadStart) };
 }

@@ -18,7 +18,7 @@
   import { confirmer } from '../../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { guardUnsaved } from '../../../lib/leaveGuard';
-  import { loadErrorText } from '../../../lib/loadError';
+  import { loadErrorText } from '../../../lib/loadError'; import { safeJsonParseResult } from '../../../lib/safeJson';
   import { defaultAgentProvider } from '../../../lib/providers';
   import { router } from '../../../lib/router.svelte';
   import { rel } from '../../../lib/stores/now.svelte';
@@ -757,7 +757,7 @@
     <textarea dir="auto" class="ed-instr" rows="28" aria-label={zoom.label} value={zoomText}
       oninput={(e) => { const v = e.currentTarget.value, f = zoom!.field; let val: unknown = v;
         // A JSON field stores the parsed value; half-typed JSON never replaces an object/array (loop steps).
-        if (zoom!.label.includes('JSON') && v.trim()) { try { val = JSON.parse(v); } catch { if (zoomValue && typeof zoomValue === 'object') return; } }
+        if (zoom!.label.includes('JSON') && v.trim()) { const r = safeJsonParseResult<unknown>(v); if (r.ok) val = r.value; else if (zoomValue && typeof zoomValue === 'object') return; }
         edit((n) => (n.params = withParam(n.params, f, val))); }}></textarea>
   </Modal>
 {/if}

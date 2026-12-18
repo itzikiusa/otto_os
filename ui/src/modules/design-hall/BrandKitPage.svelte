@@ -42,7 +42,7 @@
   const kits = $derived(
     library.brandKits
       .filter((h) => h.artifact.format === 'otto-brand' && h.artifact.status !== 'archived')
-      .sort((a, b) => b.artifact.updated_at.localeCompare(a.artifact.updated_at)),
+      .sort((a, b) => (a.artifact.updated_at < b.artifact.updated_at ? 1 : a.artifact.updated_at > b.artifact.updated_at ? -1 : 0)),
   );
   const canEdit = $derived(auth.can('design', 'edit'));
 

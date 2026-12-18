@@ -21,7 +21,8 @@
       name = '';
       creating = false;
       template = vault.current?.okf ? 'concept' : 'blank';
-      requestAnimationFrame(() => input?.focus());
+      const raf = requestAnimationFrame(() => input?.focus());
+      return () => cancelAnimationFrame(raf);
     }
   });
 

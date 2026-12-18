@@ -13,6 +13,7 @@
 // two in step. Unit-tested: ui/unit/brandTokens.test.ts.
 
 import { isValidTokenName } from '../../../lib/design/tokenGrammar.ts';
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 import type {
   BrandDoc,
   BrandFontRole,
@@ -618,12 +619,8 @@ export function normalizeBrandDoc(raw: unknown, fallbackName = 'Brand kit'): Bra
 
 /** Parse a kit's source; null when it isn't a JSON object. */
 export function parseBrandDoc(text: string, fallbackName?: string): BrandDoc | null {
-  try {
-    const v: unknown = JSON.parse(text);
-    return rec(v) ? normalizeBrandDoc(v, fallbackName) : null;
-  } catch {
-    return null;
-  }
+  const res = safeJsonParseResult<unknown>(text);
+  return res.ok && rec(res.value) ? normalizeBrandDoc(res.value, fallbackName) : null;
 }
 
 /** The stored form (stable, pretty-printed). */

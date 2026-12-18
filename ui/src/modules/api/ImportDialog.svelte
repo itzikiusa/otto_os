@@ -34,7 +34,7 @@
   let busy = $state(false);
   let pmKey = $state('');
   let pmRemember = $state(true);
-  let pmSummary = $state<PostmanSyncSummary | null>(null);
+  let pmSummary = $state.raw<PostmanSyncSummary | null>(null);
   let fileInput = $state<HTMLInputElement | null>(null);
 
   async function importCurl(): Promise<void> {

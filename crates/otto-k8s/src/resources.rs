@@ -2942,8 +2942,11 @@ pub async fn detail_sections(
             out.insert("events".into(), json!(events));
         }
         Some(Err(e)) => {
+            if matches!(e, Error::Internal(_)) {
+                tracing::error!(error = %e, "k8s resource events internal error");
+            }
             out.insert("events".into(), json!([]));
-            out.insert("events_error".into(), Value::String(e.to_string()));
+            out.insert("events_error".into(), Value::String(e.public_message()));
         }
         None => {
             out.insert("events".into(), json!([]));

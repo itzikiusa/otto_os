@@ -133,7 +133,7 @@
       if (!libNames.has(b.name)) opts.push({ name: b.name, source: 'bundled', label: `${b.name} · bundled` });
     for (const p of provider)
       opts.push({ name: p.name, source: p.provider, label: `${p.name} · ${p.provider}` });
-    opts.sort((a, b) => a.name.localeCompare(b.name));
+    opts.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     // Keep a pre-filled hand-off target the fresh list doesn't carry.
     const keep = skillOpts.filter((o) => `${o.source}:${o.name}` === fSkill && !opts.some((n) => n.source === o.source && n.name === o.name));
     skillOpts = [...keep, ...opts];

@@ -237,64 +237,64 @@ fn finding_to_memory(f: &Finding) -> NewMemory {
 
 /// Render the Proof Pack as a human-readable markdown artifact.
 pub fn render_markdown(pack: &ReviewProofPack) -> String {
+    use std::fmt::Write as _;
     let s = &pack.summary;
-    let mut md = String::new();
-    md.push_str(&format!("# Proof Pack — review {}\n\n", pack.review_id));
-    md.push_str(&format!("_Generated {}_\n\n", pack.generated_at));
+    let mut md =
+        String::with_capacity(512 + pack.findings.len() * 384 + pack.repo_rules.len() * 96);
+    let _ = writeln!(md, "# Proof Pack — review {}\n", pack.review_id);
+    let _ = writeln!(md, "_Generated {}_\n", pack.generated_at);
     md.push_str("## Summary\n\n");
-    md.push_str(&format!(
-        "- Findings: **{}** (verified {}, fixed {}, open {})\n- With fixing commit: {} · With regression test: {}\n\n",
+    let _ = writeln!(
+        md,
+        "- Findings: **{}** (verified {}, fixed {}, open {})\n- With fixing commit: {} · With regression test: {}\n",
         s.total, s.verified, s.fixed, s.open, s.with_commit, s.with_test
-    ));
+    );
     md.push_str("## Findings\n\n");
     for entry in &pack.findings {
         let f = &entry.finding;
-        md.push_str(&format!(
-            "### [{}] {} — {}\n\n",
+        let _ = writeln!(
+            md,
+            "### [{}] {} — {}\n",
             f.severity.as_str(),
             f.title,
             f.status.as_str()
-        ));
+        );
         if let Some(p) = &f.path {
-            let range = match (f.line, f.line_end) {
-                (Some(a), Some(b)) if b != a => format!("{p}:{a}-{b}"),
-                (Some(a), _) => format!("{p}:{a}"),
-                _ => p.clone(),
-            };
-            md.push_str(&format!("- Location: `{range}`\n"));
+            match (f.line, f.line_end) {
+                (Some(a), Some(b)) if b != a => {
+                    let _ = writeln!(md, "- Location: `{p}:{a}-{b}`");
+                }
+                (Some(a), _) => {
+                    let _ = writeln!(md, "- Location: `{p}:{a}`");
+                }
+                _ => {
+                    let _ = writeln!(md, "- Location: `{p}`");
+                }
+            }
         }
         if let Some(c) = f.linked_commit.as_deref().filter(|s| !s.is_empty()) {
-            md.push_str(&format!("- Fixed by commit: `{c}`\n"));
+            let _ = writeln!(md, "- Fixed by commit: `{c}`");
         }
         if let Some(t) = f.linked_test.as_deref().filter(|s| !s.is_empty()) {
-            md.push_str(&format!("- Guarded by test: `{t}`\n"));
+            let _ = writeln!(md, "- Guarded by test: `{t}`");
         }
         if let Some(j) = &f.jira_key {
-            md.push_str(&format!("- Jira: {j}\n"));
+            let _ = writeln!(md, "- Jira: {j}");
         }
         if !f.evidence.trim().is_empty() {
-            md.push_str(&format!(
-                "\n**Evidence**\n\n```\n{}\n```\n",
-                f.evidence.trim()
-            ));
+            let _ = writeln!(md, "\n**Evidence**\n\n```\n{}\n```", f.evidence.trim());
         }
         if !f.agent_reasoning_summary.trim().is_empty() {
-            md.push_str(&format!(
-                "\n**Reasoning:** {}\n",
-                f.agent_reasoning_summary.trim()
-            ));
+            let _ = writeln!(md, "\n**Reasoning:** {}", f.agent_reasoning_summary.trim());
         }
         if let Some(fix) = f.suggested_fix.as_deref().filter(|s| !s.trim().is_empty()) {
-            md.push_str(&format!("\n**Suggested fix:** {}\n", fix.trim()));
+            let _ = writeln!(md, "\n**Suggested fix:** {}", fix.trim());
         }
         // Event timeline (the audit trail).
         if !entry.events.is_empty() {
             md.push_str("\n**Timeline**\n\n");
             for ev in &entry.events {
-                md.push_str(&format!(
-                    "- `{}` {} by {}\n",
-                    ev.created_at, ev.kind, ev.actor
-                ));
+                let _ = writeln!(md, "- `{}` {} by {}", ev.created_at, ev.kind, ev.actor);
             }
         }
         md.push('\n');
@@ -302,7 +302,7 @@ pub fn render_markdown(pack: &ReviewProofPack) -> String {
     if !pack.repo_rules.is_empty() {
         md.push_str("## Repo rules generated\n\n");
         for r in &pack.repo_rules {
-            md.push_str(&format!("- **{}** — {}\n", r.title, r.body.trim()));
+            let _ = writeln!(md, "- **{}** — {}", r.title, r.body.trim());
         }
     }
     md

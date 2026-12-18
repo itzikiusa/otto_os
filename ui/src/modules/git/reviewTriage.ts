@@ -1,4 +1,6 @@
 import type { CommentTriage, ReviewComment, ReviewTriage } from '../../lib/api/types';
+import { getCollator } from '../../lib/intlCache.ts';
+const TRIAGE_COLLATOR = getCollator();
 
 // How the review panel decides what "Post all" sends. A draft comment and its
 // tracked finding are triaged together (GET /reviews/{id}/triage links them):
@@ -65,7 +67,7 @@ export function groupByFile(cs: ReviewComment[]): { path: string | null; comment
     bucket.push(c);
   }
   return [...groups.entries()]
-    .sort(([a], [b]) => (a === null ? 1 : b === null ? -1 : a.localeCompare(b)))
+    .sort(([a], [b]) => (a === null ? 1 : b === null ? -1 : TRIAGE_COLLATOR.compare(a, b)))
     .map(([path, list]) => {
       list.sort((x, y) => (SEV_RANK[x.severity] ?? 3) - (SEV_RANK[y.severity] ?? 3) || (x.line ?? 0) - (y.line ?? 0));
       return { path, comments: list };

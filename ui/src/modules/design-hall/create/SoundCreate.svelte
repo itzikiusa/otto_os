@@ -64,7 +64,7 @@
       mapi.listTtsClips({ workspace_id: wsId, kind: 'music', limit: 30 }).catch(() => []),
     ]);
     if (seq !== clipsSeq || destroyed || ws.currentId !== wsId) return;
-    clips = [...s, ...m].sort((a, b) => b.created_at.localeCompare(a.created_at));
+    clips = [...s, ...m].sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
   }
 
   async function make(): Promise<void> {

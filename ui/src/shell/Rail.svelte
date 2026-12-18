@@ -128,6 +128,8 @@
     return { shown: modules.slice(0, count), more: [...modules.slice(count), ...split.more] };
   });
 
+  let focusHeadingRaf = 0;
+  $effect(() => () => { if (focusHeadingRaf) { cancelAnimationFrame(focusHeadingRaf); focusHeadingRaf = 0; } });
   function openCustomizeSidebar(): void {
     ui.sidebarEditMode = true;
     if (viewport.isTablet) viewport.toggleTabletRail(true);
@@ -140,7 +142,10 @@
       return true;
     };
     void tick().then(() => {
-      if (!focusHeading()) requestAnimationFrame(() => void focusHeading());
+      if (!focusHeading()) {
+        if (focusHeadingRaf) cancelAnimationFrame(focusHeadingRaf);
+        focusHeadingRaf = requestAnimationFrame(() => { focusHeadingRaf = 0; void focusHeading(); });
+      }
     });
   }
 

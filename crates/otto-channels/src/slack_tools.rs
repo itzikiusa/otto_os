@@ -458,7 +458,12 @@ async fn me_test(
         match store::retest(s.secrets(), &base, &user.0.id, &team_id).await {
             Ok(me) => json!({"ok": true, "team": SlackMeView::from(me)}),
             Err(Error::NotFound(m)) => return Err(Error::NotFound(m).into()),
-            Err(e) => json!({"ok": false, "error": e.to_string()}),
+            Err(e) => {
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(team_id = %team_id, error = %e, "slack me_test internal error");
+                }
+                json!({"ok": false, "error": e.public_message()})
+            }
         },
     ))
 }

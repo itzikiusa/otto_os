@@ -10,6 +10,7 @@ import { daemonReads } from '../daemonReads';
 import { serviceHealth } from '../stores/serviceHealth.svelte';
 import { inheritedLane, type Lane } from './lane';
 import { lsGet, lsRemove, lsSet, ssGet, ssRemove, ssSet } from '../storage';
+import { safeJsonParseObject, safeJsonParseResult } from '../safeJson.ts';
 
 export class ApiError extends Error {
   code: string;
@@ -398,12 +399,8 @@ async function problemOf(resp: Response): Promise<ApiError> {
   } catch {
     // unreadable body — fall through to statusText
   }
-  try {
-    const parsed: unknown = JSON.parse(text);
-    if (parsed && typeof parsed === 'object') return new ApiError(resp.status, parsed as Problem);
-  } catch {
-    // not JSON — use the text itself
-  }
+  const parsed = safeJsonParseObject<Problem | null>(text, null);
+  if (parsed) return new ApiError(resp.status, parsed);
   const plain = text.trim();
   if (plain && !/^<(?:!doctype|html)\b/i.test(plain)) {
     const message = plain.length > PLAIN_ERROR_MAX ? `${plain.slice(0, PLAIN_ERROR_MAX)}…` : plain;
@@ -469,7 +466,8 @@ async function requestOnce<T>(
       // Network transfer finished — release the concurrency slot / Web Lock
       // before synchronous JSON.parse so queued requests don't stall behind decode.
       onBodyDone?.();
-      result = text.trim() === '' ? (undefined as T) : (JSON.parse(text) as T);
+      if (text.trim() === '') result = undefined as T;
+      else { const parsed = safeJsonParseResult<T>(text); if (!parsed.ok) throw parsed.error; result = parsed.value; }
     }
     const decodeElapsed = performance.now() - decodeStart;
     if (!path.startsWith('/telemetry') && decodeElapsed >= 5) {
@@ -869,7 +867,7 @@ export async function postNdjsonStream(
   const drain = (chunk: string): void => {
     buf += chunk;
     let nl: number;
-    while ((nl = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1); if (line) onLine(JSON.parse(line) as unknown); }
+    while ((nl = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1); if (line) { const parsed = safeJsonParseResult<unknown>(line); if (!parsed.ok) throw parsed.error; onLine(parsed.value); } }
   };
   try {
     for (;;) {
@@ -880,7 +878,7 @@ export async function postNdjsonStream(
     finished = true;
     drain(decoder.decode());
     const tail = buf.trim();
-    if (tail) onLine(JSON.parse(tail) as unknown);
+    if (tail) { const parsed = safeJsonParseResult<unknown>(tail); if (!parsed.ok) throw parsed.error; onLine(parsed.value); }
   } finally {
     if (!finished) void reader.cancel().catch(() => {});
     reader.releaseLock();

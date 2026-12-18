@@ -124,11 +124,14 @@ fn rewrap_pem(value: &str) -> std::result::Result<std::borrow::Cow<'_, str>, Str
                 "the {label} block holds something other than base64 between its markers"
             ));
         }
-        out.push_str(&format!("{BEGIN}{label}-----\n"));
-        // All ASCII (checked above), so every 64-byte chunk is a whole str.
+        use std::fmt::Write as _;
+        let _ = writeln!(out, "{BEGIN}{label}-----");
+        // All ASCII (checked above), so every 64-byte chunk is valid UTF-8.
         for line in body.as_bytes().chunks(64) {
-            out.push_str(&String::from_utf8_lossy(line));
-            out.push('\n');
+            if let Ok(chunk) = std::str::from_utf8(line) {
+                out.push_str(chunk);
+                out.push('\n');
+            }
         }
         out.push_str(&footer);
         out.push('\n');

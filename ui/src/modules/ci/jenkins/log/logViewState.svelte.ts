@@ -7,7 +7,7 @@
 // are dropped by age and count. Plain TypeScript (no runes): the log view
 // copies what it needs into its own state and patches here on change.
 
-import { safeJsonParseObject } from '../../../../lib/safeJson.ts';
+import { safeJsonClone, safeJsonParseObject } from '../../../../lib/safeJson.ts';
 export type LogMode = 'structured' | 'raw';
 export type TimeMode = 'clock' | 'elapsed' | 'off';
 
@@ -192,7 +192,7 @@ export function patchLogView(key: string, patch: Partial<LogViewState>): LogView
 
 /** A plain deep copy (also of a Svelte state proxy, which structuredClone refuses). */
 function clone<T>(v: T): T {
-  return JSON.parse(JSON.stringify(v)) as T;
+  return safeJsonClone(v);
 }
 
 export function getLogPrefs(): LogPrefs {

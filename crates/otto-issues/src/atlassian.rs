@@ -210,7 +210,10 @@ fn atlassian_redirect_policy(allow_loopback: bool) -> reqwest::redirect::Policy 
     })
 }
 
-fn build_client_for(https_only: bool, allow_loopback: bool) -> reqwest::Client {
+fn build_client_for(
+    https_only: bool,
+    allow_loopback: bool,
+) -> std::result::Result<reqwest::Client, String> {
     let builder = if allow_loopback {
         reqwest::Client::builder().no_proxy()
     } else {
@@ -222,10 +225,10 @@ fn build_client_for(https_only: bool, allow_loopback: bool) -> reqwest::Client {
         .https_only(https_only)
         .redirect(atlassian_redirect_policy(allow_loopback))
         .build()
-        .expect("build hardened Atlassian reqwest client")
+        .map_err(|e| format!("build hardened Atlassian HTTP client: {e}"))
 }
 
-static ATTACHMENT_HOP_CLIENTS: [OnceLock<reqwest::Client>; 4] = [
+static ATTACHMENT_HOP_CLIENTS: [OnceLock<std::result::Result<reqwest::Client, String>>; 4] = [
     OnceLock::new(),
     OnceLock::new(),
     OnceLock::new(),
@@ -237,7 +240,7 @@ static ATTACHMENT_HOP_CLIENTS: [OnceLock<reqwest::Client>; 4] = [
 pub(crate) fn build_attachment_hop_client(
     https_only: bool,
     allow_loopback: bool,
-) -> reqwest::Client {
+) -> Result<reqwest::Client> {
     let idx = (usize::from(https_only) << 1) | usize::from(allow_loopback);
     ATTACHMENT_HOP_CLIENTS[idx]
         .get_or_init(|| {
@@ -252,20 +255,19 @@ pub(crate) fn build_attachment_hop_client(
                 .https_only(https_only)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .expect("build hardened Atlassian attachment hop reqwest client")
+                .map_err(|e| format!("build hardened Atlassian attachment hop client: {e}"))
         })
         .clone()
+        .map_err(Error::Internal)
 }
 
 /// A shared `reqwest::Client` for `key`, built on first use and kept in a
 /// bounded (least-recently-used) cache so its connection pool is reused.
-/// Falls back to a fresh client when the lock is poisoned (callers stay
-/// infallible).
 pub(crate) fn cached_client_for(
     key: &str,
     https_only: bool,
     allow_loopback: bool,
-) -> reqwest::Client {
+) -> std::result::Result<reqwest::Client, String> {
     let mut h = DefaultHasher::new();
     key.hash(&mut h);
     https_only.hash(&mut h);
@@ -278,18 +280,18 @@ pub(crate) fn cached_client_for(
         if let Some(c) = map.get_mut(&k) {
             *clock = clock.wrapping_add(1);
             c.used = *clock;
-            return c.client.clone();
+            return Ok(c.client.clone());
         }
     }
     // Build the TLS client outside the cache mutex so other requests never stall
     // behind root-store / pool construction.
-    let client = build_client_for(https_only, allow_loopback);
+    let client = build_client_for(https_only, allow_loopback)?;
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     let (clock, map) = &mut *guard;
     *clock = clock.wrapping_add(1);
     if let Some(c) = map.get_mut(&k) {
         c.used = *clock;
-        return c.client.clone();
+        return Ok(c.client.clone());
     }
     while map.len() >= CLIENT_CACHE_MAX {
         let oldest = map.iter().min_by_key(|(_, c)| c.used).map(|(k, _)| *k);
@@ -305,12 +307,12 @@ pub(crate) fn cached_client_for(
             used: *clock,
         },
     );
-    client
+    Ok(client)
 }
 
 #[cfg(test)]
 pub(crate) fn cached_client(key: &str) -> reqwest::Client {
-    cached_client_for(key, true, false)
+    cached_client_for(key, true, false).unwrap()
 }
 
 /// The mapped error for a non-2xx answer: `<what> failed (<status>): <body…>`.
@@ -405,14 +407,14 @@ impl AtlassianTransport {
             "Basic {}",
             B64.encode(format!("{email}:{token}").as_bytes())
         );
-        let (allow_loopback, transport_err) = match validate_account_base_url(&base) {
+        let (allow_loopback, mut transport_err) = match validate_account_base_url(&base) {
             Ok(is_loopback) => (is_loopback, None),
             Err(e) => (false, Some(e)),
         };
         let https_only = !allow_loopback || base.trim_start().starts_with("https://");
         // Refused sites get a strict guarded https-only client too: a backstop
         // should any path ever reach the client without `http()`.
-        let http = if transport_err.is_some() {
+        let client_res = if transport_err.is_some() {
             build_client_for(true, false)
         } else {
             cached_client_for(
@@ -420,6 +422,15 @@ impl AtlassianTransport {
                 https_only,
                 allow_loopback,
             )
+        };
+        let http = match client_res {
+            Ok(c) => c,
+            Err(e) => {
+                if transport_err.is_none() {
+                    transport_err = Some(e);
+                }
+                reqwest::Client::new()
+            }
         };
         Self {
             base,
@@ -827,7 +838,7 @@ mod tests {
             }
         });
 
-        let client = build_client_for(false, true);
+        let client = build_client_for(false, true).unwrap();
         let resp = client
             .get(format!("http://{addr}/err"))
             .send()
@@ -855,7 +866,7 @@ mod tests {
             }
         });
 
-        let client = build_client_for(false, true);
+        let client = build_client_for(false, true).unwrap();
         let resp = client
             .get(format!("http://{addr}/rest/api/3/search"))
             .send()

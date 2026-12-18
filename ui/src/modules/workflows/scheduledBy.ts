@@ -4,6 +4,8 @@
 // permission gate are unit-tested without a DOM (unit/scheduledByTasks.test.ts).
 import type { Capability, Feature, ScheduledTask } from '../../lib/api/types';
 import { cadenceLabel } from '../../lib/cadence';
+import { getCollator } from '../../lib/intlCache.ts';
+const SCHED_COLLATOR = getCollator();
 
 export interface ScheduledByRow {
   id: string;
@@ -24,7 +26,7 @@ export function scheduledByTasks(tasks: readonly ScheduledTask[], workflowId: st
       cadence: cadenceLabel(t.schedule, t.timezone, { cronWords: true }) + (t.enabled ? '' : ' · paused'),
       route: `scheduled-tasks/${encodeURIComponent(t.id)}`,
     }))
-    .sort((a, b) => a.name.localeCompare(b.name));
+    .sort((a, b) => SCHED_COLLATOR.compare(a.name, b.name));
 }
 
 /** Only a person who can open Scheduled tasks is told about them (and the list

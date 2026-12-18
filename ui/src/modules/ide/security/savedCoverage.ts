@@ -1,5 +1,7 @@
 // Report-level engine lists do not prove a check completed on each language.
 // A companion file is local evidence only. It never changes the saved report.
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
+
 const families = {
   sca: 'Dependencies (SCA)', sast: 'Source (SAST)', dast: 'Running app (DAST)',
   secrets: 'Secrets', configuration: 'Configuration', history: 'History', edge: 'Edge / CDN',
@@ -45,8 +47,9 @@ function label(v: unknown): v is string {
 }
 
 export function readCoverage(text: string, report: string, roots: readonly string[]): SavedCoverage {
-  let data: unknown;
-  try { data = JSON.parse(text); } catch { throw new Error('Choose a valid JSON file.'); }
+  const parsed = safeJsonParseResult<unknown>(text);
+  if (!parsed.ok) throw new Error('Choose a valid JSON file.');
+  const data: unknown = parsed.value;
   if (!object(data) || data.version !== 1 || !Array.isArray(data.rows) || !data.rows.length)
     throw new Error('Choose a version 1 coverage file with at least one requested check.');
   if (!report || data.report !== report) throw new Error('This file belongs to a different report.');

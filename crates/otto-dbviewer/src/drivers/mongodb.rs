@@ -2283,10 +2283,12 @@ fn mongosh_script_prelude(uri: &str, database: Option<&str>) -> String {
     // Switching after the connect keeps the URI's own auth database: rewriting the URI path would
     // change the default authSource of a conn_string that does not name one.
     if let Some(database) = database.map(str::trim).filter(|d| !d.is_empty()) {
-        prelude.push_str(&format!(
-            "db = db.getSiblingDB({});\n",
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            prelude,
+            "db = db.getSiblingDB({});",
             Value::String(database.to_string())
-        ));
+        );
     }
     prelude
 }

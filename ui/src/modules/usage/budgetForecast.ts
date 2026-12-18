@@ -47,7 +47,7 @@ export function recentDailyPace(
     byDay.set(p.day, (byDay.get(p.day) ?? 0) + Math.max(0, p.cost_usd));
   }
   if (byDay.size === 0) return null;
-  const sorted = [...byDay.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const sorted = [...byDay.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   const spanDays = Math.min(paceDays, Math.max(1, windowDays));
   const slice = sorted.slice(-spanDays);
   const sum = slice.reduce((acc, [, v]) => acc + v, 0);

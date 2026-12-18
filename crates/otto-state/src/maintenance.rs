@@ -428,29 +428,11 @@ pub fn estimate_offline_compact_ms(s: &DbStats) -> u64 {
     (live.saturating_mul(1000) / OFFLINE_COMPACT_BYTES_PER_SEC).max(500) as u64
 }
 
-/// Atomically write a small state marker file via a same-directory temp file,
-/// `sync_all`, and rename so crashes never leave half-written markers.
+/// Atomically write a small state marker file via `otto_core::fs_atomic`
+/// (`create_new` sibling temp file + `sync_all` + rename) plus directory fsync
+/// so crashes never leave half-written markers.
 fn atomic_write_marker(path: &Path, content: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let tmp = sibling(
-        path,
-        &format!(
-            ".tmp.{}.{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        ),
-    );
-    let mut f = std::fs::File::create(&tmp)?;
-    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    drop(f);
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    otto_core::fs_atomic::write_atomic(path, content.as_bytes())?;
     fsync_dir(path);
     Ok(())
 }

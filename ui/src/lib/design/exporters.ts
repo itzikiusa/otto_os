@@ -7,6 +7,7 @@
 import { renderMermaid } from '../render/mermaid';
 import type { ExcalidrawModuleLike } from '../excalidraw/excalidraw-build';
 import { downloadBlob as triggerBlobDownload } from '../downloadBlob';
+import { safeJsonParseObject } from '../safeJson.ts';
 
 /** Trigger a download of a Blob. */
 export function downloadBlob(blob: Blob, filename: string): void {
@@ -87,11 +88,10 @@ export async function mermaidToPng(source: string, filename: string): Promise<vo
 }
 
 function parseExcalidrawScene(source: string): { elements: unknown[]; appState: Record<string, unknown>; files: unknown } {
-  const parsed: unknown = JSON.parse(source);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+  const rec = safeJsonParseObject<{ elements?: unknown; appState?: unknown; files?: unknown } | null>(source, null);
+  if (!rec) {
     throw new Error('Invalid Excalidraw scene JSON');
   }
-  const rec = parsed as { elements?: unknown; appState?: unknown; files?: unknown };
   const appState = rec.appState && typeof rec.appState === 'object' && !Array.isArray(rec.appState)
     ? (rec.appState as Record<string, unknown>)
     : {};

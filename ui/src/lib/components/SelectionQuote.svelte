@@ -13,7 +13,7 @@
   }
   let { root, within, onquote }: Props = $props();
 
-  let pick = $state<{ text: string; top: number; inlineStart: number } | null>(null);
+  let pick = $state.raw<{ text: string; top: number; inlineStart: number } | null>(null);
 
   function read(): void {
     const sel = typeof window === 'undefined' ? null : window.getSelection();

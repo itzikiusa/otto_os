@@ -161,14 +161,28 @@ pub(crate) fn sweep_dead_mux_dirs(parent: &Path) {
             .flatten()
             .flatten()
         {
-            let _ = std::process::Command::new("ssh")
+            if let Ok(mut child) = std::process::Command::new("ssh")
                 .arg("-o")
                 .arg(format!("ControlPath={}", sock.path().display()))
                 .args(["-O", "exit", "omux-sweep"])
                 .stdin(quiet())
                 .stdout(quiet())
                 .stderr(quiet())
-                .status();
+                .spawn()
+            {
+                let deadline = Instant::now() + TEARDOWN_CMD_TIMEOUT;
+                loop {
+                    if child.try_wait().ok().flatten().is_some() {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(entry.path());
     }
@@ -195,8 +209,29 @@ pub(crate) fn ensure_mux_dir(base_override: Option<&Path>) -> Result<PathBuf> {
             dir
         }
     };
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| Error::Internal(format!("create ssh mux dir: {e}")))?;
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(Error::Internal(format!(
+                "refusing non-directory ssh mux path {}",
+                dir.display()
+            )));
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder
+                .create(&dir)
+                .map_err(|e| Error::Internal(format!("create ssh mux dir: {e}")))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| Error::Internal(format!("create ssh mux dir: {e}")))?;
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -954,4 +989,27 @@ fn ensure_mux_reaper(pool: &Arc<MuxPool>) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_mux_dir_refuses_symlink_path() {
+        let dir = std::env::temp_dir().join(format!("otto-mux-symtest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = dir.join("sym-mux");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = ensure_mux_dir(Some(&link)).unwrap_err();
+        assert!(
+            err.to_string().contains("non-directory"),
+            "expected symlink refusal, got {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

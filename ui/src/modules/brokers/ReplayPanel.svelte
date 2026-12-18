@@ -13,6 +13,8 @@
 
 <script lang="ts">
   import { onDestroy, tick } from 'svelte';
+  import { getCollator } from '../../lib/intlCache';
+  const TOPIC_COLLATOR = getCollator();
   import { announce } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
   // DLQ/Replay panel. Lets an operator re-publish selected messages from a
@@ -54,7 +56,7 @@
   // Switching a keyed cluster or leaving Replay retires an unanswered approval.
   function leaveReplay(): void { running = false; }
   onDestroy(leaveReplay);
-  let result = $state<ReplayResp | null>(null);
+  let result = $state.raw<ReplayResp | null>(null);
   let targetTopicEl = $state<HTMLInputElement>();
   let loadedClusterId: string | null = null;
   let lastAppliedPrefillKey: string | null = null;
@@ -84,7 +86,7 @@
       .get<TopicSummary[]>(`/brokers/clusters/${encodeURIComponent(cid)}/topics`)
       .then((list) => {
         if (alive && cluster.id === cid) {
-          topicNames = list.filter((t) => !t.internal).map((t) => t.name).sort((a, b) => a.localeCompare(b));
+          topicNames = list.filter((t) => !t.internal).map((t) => t.name).sort((a, b) => TOPIC_COLLATOR.compare(a, b));
         }
       })
       .catch(() => {});

@@ -368,7 +368,7 @@ export function mergeStepChildren(
     return false;
   };
 
-  const family = sessions.filter(belongsToStep).sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const family = sessions.filter(belongsToStep).sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0));
   const out: StepChild[] = [];
   const recordedIds = new Set<string>();
   const recordedThreadIds = new Set<string>();

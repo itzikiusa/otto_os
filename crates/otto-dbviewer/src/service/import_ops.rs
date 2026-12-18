@@ -382,7 +382,8 @@ impl DbViewerService {
             );
             if let Ok(res) = run(sql).await {
                 if let Some(v) = res.rows.first().and_then(|r| r.first()) {
-                    note.push_str(&format!("; {col} sequence now at {v}"));
+                    use std::fmt::Write as _;
+                    let _ = write!(note, "; {col} sequence now at {v}");
                 }
             }
         }

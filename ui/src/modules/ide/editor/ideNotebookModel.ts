@@ -1,6 +1,8 @@
 // Pure nbformat v4.5 Jupyter Notebook (.ipynb) parser, serializer, cell mutations,
 // and safe rich-output normalizer (pure TypeScript, unit-tested directly in Node).
 
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
+
 export type NotebookCellType = 'code' | 'markdown' | 'raw';
 
 export interface NotebookOutput {
@@ -157,7 +159,12 @@ export function parseIpynb(raw: string): { doc: NotebookDoc; parseError: string 
   const trimmed = (raw ?? '').trim();
   if (!trimmed) return { doc: createEmptyNotebook(), parseError: null };
   try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    const res = safeJsonParseResult<Record<string, unknown>>(trimmed);
+    if (!res.ok) {
+      const msg = res.error instanceof Error ? res.error.message : String(res.error);
+      return { doc: createEmptyNotebook(), parseError: `Invalid notebook JSON: ${msg}` };
+    }
+    const parsed = res.value;
     if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.cells)) {
       return { doc: createEmptyNotebook(), parseError: 'File is valid JSON but missing a "cells" array.' };
     }

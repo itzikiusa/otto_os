@@ -133,12 +133,24 @@ export function isRunning(engine: ProcessEngine, r: Pick<ProcessRow, 'state'>): 
 }
 
 export function runningCount(engine: ProcessEngine, rows: readonly ProcessRow[]): number {
-  return rows.filter((r) => isRunning(engine, r)).length;
+  let count = 0;
+  for (let i = 0; i < rows.length; i++) if (isRunning(engine, rows[i])) count++;
+  return count;
 }
 
 /** Running rows first, the longest-running first — where a stuck statement is. */
 export function byRunningTime(engine: ProcessEngine, rows: readonly ProcessRow[]): ProcessRow[] {
-  return [...rows].sort((a, b) => Number(isRunning(engine, b)) - Number(isRunning(engine, a)) || (b.seconds ?? 0) - (a.seconds ?? 0));
+  const running: ProcessRow[] = [];
+  const idle: ProcessRow[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (isRunning(engine, r)) running.push(r);
+    else idle.push(r);
+  }
+  const bySecondsDesc = (a: ProcessRow, b: ProcessRow) => (b.seconds ?? 0) - (a.seconds ?? 0);
+  running.sort(bySecondsDesc);
+  idle.sort(bySecondsDesc);
+  return running.length === 0 ? idle : idle.length === 0 ? running : [...running, ...idle];
 }
 
 /** `query` stops the statement; `connection` (PostgreSQL, MySQL) closes the session. */

@@ -7,6 +7,7 @@ import { indentUnit } from '@codemirror/language';
 import { EditorSelection, EditorState, Prec, StateEffect, StateField, type Extension } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
 import { IDE_CURSOR_POS_KEY, isSecretIdePath } from './cm-ide-drafts.ts';
+import { safeJsonParse } from '../safeJson.ts';
 import {
   clampSelectionToDoc,
   computeMinimalTextUpdate,
@@ -225,9 +226,11 @@ function ensureSessionPositionsLoaded(storage?: Storage | null): void {
   try {
     const raw = store.getItem(IDE_CURSOR_POS_KEY);
     if (!raw) return;
-    const parsed = JSON.parse(raw) as
+    const parsed = safeJsonParse<
       | Array<[string, [number, number, number]]>
-      | Record<string, { anchor?: number; head?: number; scrollTop?: number }>;
+      | Record<string, { anchor?: number; head?: number; scrollTop?: number }>
+      | null
+    >(raw, null);
     if (Array.isArray(parsed)) {
       for (const entry of parsed) {
         if (!Array.isArray(entry) || typeof entry[0] !== 'string' || !Array.isArray(entry[1])) continue;

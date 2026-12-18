@@ -266,7 +266,10 @@ pub(crate) fn recover(
     if current != journal.after {
         return Err(Error::Conflict(format!("stash history changed outside Otto during recovery; no history overwritten; recovery refs retained ({}). Inspect with git reflog before retrying", journal_path.display())));
     }
-    let desired = &journal.after[0].new;
+    let Some(first_after) = journal.after.first() else {
+        return Ok(journal.pins);
+    };
+    let desired = &first_after.new;
     if current_target == *desired {
         return Ok(journal.pins);
     }

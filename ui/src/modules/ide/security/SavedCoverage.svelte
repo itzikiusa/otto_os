@@ -24,24 +24,44 @@
     return labels;
   });
 
+  let loadSeq = 0;
+  let lastReport = '';
+  $effect(() => {
+    const r = report;
+    if (lastReport && r !== lastReport) {
+      loadSeq++;
+      evidence = null;
+      omitted = [];
+      error = '';
+      pending = false;
+    }
+    lastReport = r;
+    return () => { loadSeq++; };
+  });
+
   async function load() {
     if (!file || pending) return;
     const selected = file.files?.[0];
     if (!selected) return;
     file.value = '';
+    const seq = ++loadSeq;
+    const targetReport = report;
     error = '';
     pending = true;
     try {
       if (selected.size > 16 * 1024 * 1024) throw new Error('Choose a coverage file up to 16 MiB.');
-      const next = readCoverage(await selected.text(), report, roots);
+      const next = readCoverage(await selected.text(), targetReport, roots);
+      if (seq !== loadSeq || report !== targetReport) return;
       omitted = omittedChecks(evidence, next);
       evidence = next;
       gaps = false;
       page = 0;
     } catch (e) {
-      error = e instanceof Error ? e.message : 'Choose a readable coverage file.';
+      if (seq === loadSeq && report === targetReport) {
+        error = e instanceof Error ? e.message : 'Choose a readable coverage file.';
+      }
     } finally {
-      pending = false;
+      if (seq === loadSeq) pending = false;
     }
   }
   function clear() {

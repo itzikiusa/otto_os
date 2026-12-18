@@ -364,8 +364,12 @@ pub(in crate::workflow_engine) async fn execute(
     require_opened(open, opened_n, &prs)?;
     // Back-compat: mirror the primary (first) PR's fields at the top level,
     // alongside the full `prs[]` and an `opened` flag/count.
-    let mut outm = prs[0].as_object().cloned().unwrap_or_default();
-    outm.insert("prs".into(), Value::Array(prs.clone()));
+    let mut outm = prs
+        .first()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    outm.insert("prs".into(), Value::Array(prs));
     outm.insert("opened".into(), json!(open && opened_n > 0));
     outm.insert("opened_count".into(), json!(opened_n));
     outm.insert(

@@ -5,6 +5,7 @@ import type { InsightKind, InsightReport, InsightRunPeriod, InsightsConfig } fro
 import { confirmer } from '../../lib/confirm.svelte';
 import { insightsReadError } from '../../lib/insightsReadError';
 import { loadErrorText } from '../../lib/loadError';
+import { safeJsonParseResult } from '../../lib/safeJson.ts';
 import { toasts } from '../../lib/toast.svelte';
 import { toastError } from '../../lib/toastError';
 import { capabilitiesApi, type ModuleCapability } from './capabilities';
@@ -380,7 +381,13 @@ class InsightsStore {
     const html = this.reports.find((r) => r.html_path)?.html_path;
     const path = html ? indexPathFrom(html) : null;
     try {
-      const next = parseIndex(path ? JSON.parse(await insightsApi.readText(path)) : null);
+      let rawIndex: unknown = null;
+      if (path) {
+        const res = safeJsonParseResult<unknown>(await insightsApi.readText(path));
+        if (!res.ok) throw res.error;
+        rawIndex = res.value;
+      }
+      const next = parseIndex(rawIndex);
       if (request === this.indexRequest) this.index = next;
     } catch {
       if (request === this.indexRequest) this.index = parseIndex(null); // Fall back to summaries.

@@ -631,14 +631,10 @@ impl SessionManager {
         let claimed = self
             .ensure_claimed_for_family(claimed_base, claimed_by_family, family)
             .await;
-        let unclaimed: Vec<&String> = found_ids
-            .iter()
-            .filter(|id| !claimed.contains(id.as_str()))
-            .collect();
-        if unclaimed.len() == 1 {
-            Some(unclaimed[0].clone())
-        } else {
-            None
+        let mut unclaimed = found_ids.iter().filter(|id| !claimed.contains(id.as_str()));
+        match (unclaimed.next(), unclaimed.next()) {
+            (Some(only), None) => Some(only.clone()),
+            _ => None,
         }
     }
 }

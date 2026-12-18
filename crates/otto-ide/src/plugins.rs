@@ -331,7 +331,7 @@ impl IdePluginRegistry {
             return Err(Error::NotFound(format!("IDE plugin '{slug}' not found")));
         }
         std::fs::remove_dir_all(&target_dir)
-            .map_err(|e| Error::Internal(format!("failed to remove plugin '{slug}': {e}")))?;
+            .map_err(|e| crate::target::map_io_err("remove plugin", &target_dir, e))?;
         let mut state = self.load_state();
         state.enabled.remove(slug);
         self.save_state(&state)?;

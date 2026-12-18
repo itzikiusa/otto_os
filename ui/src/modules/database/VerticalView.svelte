@@ -23,6 +23,7 @@
   import { onMount, tick, untrack } from 'svelte';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import Icon from '../../lib/components/Icon.svelte';
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { registerFindProvider } from '../../lib/findProviders';
   import { downloadBlob } from '../../lib/downloadBlob';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -215,11 +216,8 @@
     if (d === SET_NULL || d === '') return { value: null, draft: true };
     if (d === SET_EMPTY) return { value: '', draft: true };
     if (isComplex(live)) {
-      try {
-        return { value: JSON.parse(d), draft: true };
-      } catch {
-        /* a scalar draft over a complex value — shown as text */
-      }
+      const res = safeJsonParseResult<unknown>(d);
+      if (res.ok) return { value: res.value, draft: true };
     }
     return { value: d, draft: true };
   }

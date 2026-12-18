@@ -1084,10 +1084,13 @@ impl TableSnapshot {
         order.sort_by(|&ia, &ib| compare_snapshot_rows(&self.rows[ia], &self.rows[ib], sort, desc));
         let arc = Arc::new(order);
         let mut m = self.sorted_orders.lock().unwrap_or_else(|e| e.into_inner());
-        if m.len() >= 16 {
-            m.clear();
+        let key = (sort.to_string(), desc);
+        if m.len() >= 16 && !m.contains_key(&key) {
+            if let Some(victim) = m.keys().next().cloned() {
+                m.remove(&victim);
+            }
         }
-        m.insert((sort.to_string(), desc), arc.clone());
+        m.insert(key, arc.clone());
         arc
     }
 }

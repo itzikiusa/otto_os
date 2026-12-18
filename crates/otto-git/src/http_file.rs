@@ -243,24 +243,20 @@ async fn find_staged_rename_orig(repo_dir: &FsPath, rel_path: &str) -> Option<St
         return None;
     }
 
-    let fields: Vec<&[u8]> = buf.split(|&b| b == 0).collect();
-    let mut i = 0;
-    while i < fields.len() {
-        let status = fields[i];
+    let mut parts = buf.split(|&b| b == 0);
+    while let Some(status) = parts.next() {
         if status.is_empty() {
-            i += 1;
             continue;
         }
         if status.first() == Some(&b'R') || status.first() == Some(&b'C') {
-            let orig = fields.get(i + 1).copied()?;
-            let dest = fields.get(i + 2).copied()?;
+            let orig = parts.next()?;
+            let dest = parts.next()?;
             if dest == rel_path.as_bytes() {
                 let orig_str = std::str::from_utf8(orig).ok()?;
                 return normalize_repo_rel_path(orig_str).ok();
             }
-            i += 3;
         } else {
-            i += 2;
+            let _ = parts.next();
         }
     }
     None

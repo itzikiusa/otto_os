@@ -79,8 +79,8 @@ fn row_to_iteration(r: &sqlx::sqlite::SqliteRow) -> Result<EvalIteration> {
     Ok(EvalIteration {
         id: r.get("id"),
         eval_id: r.get("eval_id"),
-        iter: r.get::<i64, _>("iter") as u32,
-        base_iter: base_iter.map(|v| v as u32),
+        iter: u32::try_from(r.get::<i64, _>("iter")).unwrap_or(0),
+        base_iter: base_iter.and_then(|v| u32::try_from(v).ok()),
         skill_name: r.get("skill_name"),
         skill_before: r.get("skill_before"),
         skill_after: r.get("skill_after"),
@@ -113,12 +113,12 @@ fn row_to_eval(r: &sqlx::sqlite::SqliteRow, iterations: Vec<EvalIteration>) -> R
         source_skill: r.get("source_skill"),
         task: r.get("task"),
         impl_cli: r.get("impl_cli"),
-        target_iterations: r.get::<i64, _>("target_iterations") as u32,
+        target_iterations: u32::try_from(r.get::<i64, _>("target_iterations")).unwrap_or(0),
         status: SkillEvalStatus::parse(&r.get::<String, _>("status"))
             .ok_or_else(|| Error::Internal("bad skill eval status".into()))?,
         error: r.get("error"),
         summary: r.get("summary"),
-        best_iteration: best_iter.map(|v| v as u32),
+        best_iteration: best_iter.and_then(|v| u32::try_from(v).ok()),
         best_score: r.get("best_score"),
         iterations,
         config,
@@ -650,11 +650,17 @@ impl SkillEvalsRepo {
     /// Iterations come from ONE joined query for the whole matrix (matching
     /// [`Self::list_for_workspace`], `1+N -> 2` queries).
     pub async fn list_for_matrix(&self, matrix_id: &str) -> Result<Vec<SkillEval>> {
-        let rows = sqlx::query("SELECT * FROM skill_evals WHERE matrix_id = ? ORDER BY created_at")
-            .bind(matrix_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("list matrix evals"))?;
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, source_skill, task, impl_cli, target_iterations, status, \
+                    error, summary, best_iteration, best_score, config_json, mode, golden_task_id, \
+                    matrix_id, dim_provider, dim_skill, dim_prompt, composite_score, promoted, \
+                    promoted_at, promoted_by, created_at \
+             FROM skill_evals WHERE matrix_id = ? ORDER BY created_at",
+        )
+        .bind(matrix_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list matrix evals"))?;
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -686,21 +692,33 @@ impl SkillEvalsRepo {
 
     /// Fetch a single iteration.
     pub async fn get_iteration(&self, iter_id: &Id) -> Result<EvalIteration> {
-        let row = sqlx::query("SELECT * FROM skill_eval_iterations WHERE id = ?")
-            .bind(iter_id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("skill eval iteration"))?;
+        let row = sqlx::query(
+            "SELECT id, eval_id, iter, base_iter, skill_name, skill_before, skill_after, \
+                    impl_provider, impl_session_id, impl_summary, worktree_path, status, note, \
+                    score, agents_json, improvement_summary, skill_diff, scoring_json, \
+                    human_rating, human_note, human_rater, created_at \
+             FROM skill_eval_iterations WHERE id = ?",
+        )
+        .bind(iter_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("skill eval iteration"))?;
         row_to_iteration(&row)
     }
 
     /// Fetch a run by id with all its iterations (oldest first).
     pub async fn get_eval(&self, id: &Id) -> Result<SkillEval> {
-        let row = sqlx::query("SELECT * FROM skill_evals WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("skill eval"))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, source_skill, task, impl_cli, target_iterations, status, \
+                    error, summary, best_iteration, best_score, config_json, mode, golden_task_id, \
+                    matrix_id, dim_provider, dim_skill, dim_prompt, composite_score, promoted, \
+                    promoted_at, promoted_by, created_at \
+             FROM skill_evals WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("skill eval"))?;
         let iterations = self.iterations_for_eval(id).await?;
         row_to_eval(&row, iterations)
     }
@@ -709,7 +727,11 @@ impl SkillEvalsRepo {
     /// Iterations come from ONE query for the whole workspace (was one per run).
     pub async fn list_for_workspace(&self, workspace_id: &Id) -> Result<Vec<SkillEval>> {
         let rows = sqlx::query(
-            "SELECT * FROM skill_evals WHERE workspace_id = ? ORDER BY created_at DESC",
+            "SELECT id, workspace_id, source_skill, task, impl_cli, target_iterations, status, \
+                    error, summary, best_iteration, best_score, config_json, mode, golden_task_id, \
+                    matrix_id, dim_provider, dim_skill, dim_prompt, composite_score, promoted, \
+                    promoted_at, promoted_by, created_at \
+             FROM skill_evals WHERE workspace_id = ? ORDER BY created_at DESC",
         )
         .bind(workspace_id)
         .fetch_all(&self.pool)
@@ -798,12 +820,12 @@ impl SkillEvalsRepo {
                 source_skill: r.get("source_skill"),
                 task: r.get("task"),
                 impl_cli: r.get("impl_cli"),
-                target_iterations: r.get::<i64, _>("target_iterations") as u32,
+                target_iterations: u32::try_from(r.get::<i64, _>("target_iterations")).unwrap_or(0),
                 status: SkillEvalStatus::parse(&r.get::<String, _>("status"))
                     .ok_or_else(|| Error::Internal("bad skill eval status".into()))?,
                 error: r.get("error"),
                 summary: r.get("summary"),
-                best_iteration: best_iter.map(|v| v as u32),
+                best_iteration: best_iter.and_then(|v| u32::try_from(v).ok()),
                 best_score: r.get("best_score"),
                 mode: r.try_get("mode").unwrap_or_else(|_| "generate".into()),
                 golden_task_id: r.try_get("golden_task_id").ok().flatten(),
@@ -816,7 +838,7 @@ impl SkillEvalsRepo {
                     .try_get::<i64, _>("promoted")
                     .map(|v| v != 0)
                     .unwrap_or(false),
-                iteration_count: r.get::<i64, _>("iteration_count") as u32,
+                iteration_count: u32::try_from(r.get::<i64, _>("iteration_count")).unwrap_or(0),
                 created_at: ts(&created_raw)?,
             });
         }
@@ -826,12 +848,17 @@ impl SkillEvalsRepo {
     // -- private helpers ----------------------------------------------------
 
     async fn iterations_for_eval(&self, eval_id: &Id) -> Result<Vec<EvalIteration>> {
-        let rows =
-            sqlx::query("SELECT * FROM skill_eval_iterations WHERE eval_id = ? ORDER BY iter")
-                .bind(eval_id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("skill eval iterations"))?;
+        let rows = sqlx::query(
+            "SELECT id, eval_id, iter, base_iter, skill_name, skill_before, skill_after, \
+                    impl_provider, impl_session_id, impl_summary, worktree_path, status, note, \
+                    score, agents_json, improvement_summary, skill_diff, scoring_json, \
+                    human_rating, human_note, human_rater, created_at \
+             FROM skill_eval_iterations WHERE eval_id = ? ORDER BY iter",
+        )
+        .bind(eval_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("skill eval iterations"))?;
         rows.iter().map(row_to_iteration).collect()
     }
 }

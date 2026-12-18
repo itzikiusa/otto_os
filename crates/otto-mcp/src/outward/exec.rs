@@ -1304,10 +1304,12 @@ fn code_search_call(args: &Value) -> Result<SelfCall, Error> {
         seg(&q)
     );
     if let Some(p) = args.get("path").and_then(Value::as_str) {
-        path.push_str(&format!("&path={}", seg(p)));
+        path.push_str("&path=");
+        push_seg(&mut path, p);
     }
     if let Some(m) = args.get("max_results").and_then(u64_lenient) {
-        path.push_str(&format!("&max={m}"));
+        use std::fmt::Write as _;
+        let _ = write!(path, "&max={m}");
     }
     Ok(SelfCall::get(path))
 }
@@ -1503,7 +1505,8 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                path.push_str(&format!("?workspace_id={}", seg(ws)));
+                path.push_str("?workspace_id=");
+                push_seg(&mut path, ws);
             }
             SelfCall::get(path)
         }
@@ -1759,8 +1762,14 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                     .filter(|s| !s.trim().is_empty())
             };
             match (opt("cql"), opt("query")) {
-                (Some(cql), _) => path.push_str(&format!("&cql={}", seg(cql))),
-                (None, Some(q)) => path.push_str(&format!("&q={}", seg(q))),
+                (Some(cql), _) => {
+                    path.push_str("&cql=");
+                    push_seg(&mut path, cql);
+                }
+                (None, Some(q)) => {
+                    path.push_str("&q=");
+                    push_seg(&mut path, q);
+                }
                 (None, None) => {
                     return Err(Error::Invalid(
                         "search_confluence needs `query` or `cql`".into(),
@@ -1772,7 +1781,8 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
             }
             for k in ["start", "limit"] {
                 if let Some(n) = args.get(k).and_then(u64_lenient) {
-                    path.push_str(&format!("&{k}={n}"));
+                    use std::fmt::Write as _;
+                    let _ = write!(path, "&{k}={n}");
                 }
             }
             if let Some(s) = args
@@ -1780,7 +1790,8 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                path.push_str(&format!("&space={}", seg(s)));
+                path.push_str("&space=");
+                push_seg(&mut path, s);
             }
             SelfCall::get(path)
         }
@@ -1983,12 +1994,15 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(if focus.is_some() { "local" } else { "full" });
-            path.push_str(&format!("?mode={}", seg(mode)));
+            path.push_str("?mode=");
+            push_seg(&mut path, mode);
             if let Some(f) = focus {
-                path.push_str(&format!("&path={}", seg(f)));
+                path.push_str("&path=");
+                push_seg(&mut path, f);
             }
             if let Some(d) = args.get("depth").and_then(u64_lenient) {
-                path.push_str(&format!("&depth={d}"));
+                use std::fmt::Write as _;
+                let _ = write!(path, "&depth={d}");
             }
             SelfCall::get(path)
         }
@@ -2050,7 +2064,8 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                path.push_str(&format!("&version={}", seg(v)));
+                path.push_str("&version=");
+                push_seg(&mut path, v);
             }
             SelfCall::get(path)
         }
@@ -2348,13 +2363,17 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 (None, None) => "&tail=true".to_string(),
             };
             let limit = args.get("limit").and_then(i64_lenient).unwrap_or(50);
-            q.push_str(&format!("&limit={limit}"));
+            {
+                use std::fmt::Write as _;
+                let _ = write!(q, "&limit={limit}");
+            }
             if let Some(sid) = args
                 .get("session_id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                q.push_str(&format!("&session_id={}", seg(sid)));
+                q.push_str("&session_id=");
+                push_seg(&mut q, sid);
             }
             SelfCall::get(format!(
                 "/api/v1/agent-rooms/{}/messages?{}",
@@ -2643,7 +2662,8 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                path.push_str(&format!("&ns={}", seg(ns)));
+                path.push_str("&ns=");
+                push_seg(&mut path, ns);
             }
             SelfCall::get(path)
         }

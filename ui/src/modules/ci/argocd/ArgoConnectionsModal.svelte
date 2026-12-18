@@ -36,7 +36,7 @@
   const canAdmin = $derived(auth.can('ci', 'admin'));
 
   // null = the list; 'new' = add form; a connection = edit form.
-  let editing = $state<ArgoCdConnection | 'new' | null>(null);
+  let editing = $state.raw<ArgoCdConnection | 'new' | null>(null);
   let name = $state('');
   let url = $state('');
   let token = $state('');

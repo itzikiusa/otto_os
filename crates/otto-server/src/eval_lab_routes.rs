@@ -279,7 +279,16 @@ async fn create_matrix(
             }
         }
     }
-    let sample = cell_req(&req, &req.providers[0], &req.skills[0], &req.prompts[0]);
+    let (Some(first_provider), Some(first_skill), Some(first_prompt)) = (
+        req.providers.first(),
+        req.skills.first(),
+        req.prompts.first(),
+    ) else {
+        return Err(ApiError(Error::Invalid(
+            "matrix requires at least one provider, skill, and prompt".into(),
+        )));
+    };
+    let sample = cell_req(&req, first_provider, first_skill, first_prompt);
     if total.saturating_mul(crate::skill_eval::eval_work_units(&sample).map_err(ApiError)?) > 256 {
         return Err(ApiError(Error::Invalid(
             "a matrix allows at most 256 implementation/validation steps".into(),

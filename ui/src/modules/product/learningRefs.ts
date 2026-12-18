@@ -2,6 +2,8 @@
 // `refHref` enforces http(s) schemes (stripping control/whitespace chars first)
 // so AI-suggested or imported learning refs can never produce javascript:/data: links.
 
+import { safeJsonParseResult } from '../../lib/safeJson.ts';
+
 export interface LearningRef {
   type: string;
   ref: string;
@@ -40,9 +42,9 @@ export function learningRefClass(type: string): string {
 
 /** Keep invalid advanced input editable. Never turn malformed JSON into [] on save. */
 export function checkLearningRefs(value: string): { rows: LearningRef[]; error: string } {
-  let rows: unknown;
-  try { rows = JSON.parse(value.trim() || '[]'); }
-  catch { return { rows: [], error: 'Check the JSON syntax or clear the field.' }; }
+  const parsed = safeJsonParseResult<unknown>(value.trim() || '[]');
+  if (!parsed.ok) return { rows: [], error: 'Check the JSON syntax or clear the field.' };
+  const rows = parsed.value;
   if (!Array.isArray(rows) || rows.some(r => !r || typeof r !== 'object' || Array.isArray(r) ||
     typeof r.type !== 'string' || typeof r.ref !== 'string' || (r.label != null && typeof r.label !== 'string'))) {
     return { rows: [], error: 'Use an array of objects with type, ref and an optional label.' };

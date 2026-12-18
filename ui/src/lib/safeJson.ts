@@ -32,7 +32,7 @@ export function safeJsonParseWith<T>(
 }
 
 /** Parse a JSON string into a plain object, returning `fallback` when missing, invalid, null, array, or primitive. */
-export function safeJsonParseObject<T extends object>(
+export function safeJsonParseObject<T extends object | null>(
   raw: string | null | undefined,
   fallback: T,
 ): T {
@@ -71,5 +71,17 @@ export function safeJsonParseResult<T = unknown>(raw: string | null | undefined)
     return { ok: true, value: JSON.parse(raw) as T };
   } catch (error) {
     return { ok: false, error };
+  }
+}
+
+/** Deep-clone a JSON-serializable value (safe with Svelte 5 `$state` proxies).
+ *  Returns `value` unchanged when serialization fails or yields undefined. */
+export function safeJsonClone<T>(value: T): T {
+  try {
+    const serialized = JSON.stringify(value);
+    if (typeof serialized !== 'string') return value;
+    return JSON.parse(serialized) as T;
+  } catch {
+    return value;
   }
 }

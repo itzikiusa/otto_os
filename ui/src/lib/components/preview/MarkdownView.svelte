@@ -202,7 +202,8 @@
     if (n === null || !host) return;
     const el = host;
     // After the DOM for this html is in place.
-    requestAnimationFrame(() => scrollToEl(n < 0 ? null : (el.querySelectorAll('h1,h2,h3,h4,h5,h6')[n] ?? null)));
+    const raf = requestAnimationFrame(() => scrollToEl(n < 0 ? null : (el.querySelectorAll('h1,h2,h3,h4,h5,h6')[n] ?? null)));
+    return () => cancelAnimationFrame(raf);
   });
 
   $effect(() => {

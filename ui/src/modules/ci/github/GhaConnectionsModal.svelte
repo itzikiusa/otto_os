@@ -32,7 +32,7 @@
   const canEdit = $derived(auth.can('ci', 'edit'));
   const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
-  let editing = $state<GhaConnection | 'new' | null>(null);
+  let editing = $state.raw<GhaConnection | 'new' | null>(null);
   let accountId = $state('');
   let name = $state('');
   let repos = $state.raw<string[]>([]);

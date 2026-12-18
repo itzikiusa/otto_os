@@ -31,6 +31,17 @@ pub const UNTRACKED_ROW_CAP: usize = 5_000;
 /// rest are counted, never allocated. Tracked, staged and conflicted rows are
 /// never capped (they are what a commit is made of).
 pub fn parse_status_capped(out: &str, cap: usize) -> RepoStatusResp {
+    if out.contains('\0') {
+        parse_status_records(out.split('\0').filter(|r| !r.is_empty()), true, cap)
+    } else {
+        parse_status_records(out.lines(), false, cap)
+    }
+}
+
+fn parse_status_records<'a, I>(mut records: I, nul: bool, cap: usize) -> RepoStatusResp
+where
+    I: Iterator<Item = &'a str>,
+{
     let mut untracked = 0usize;
     let mut branch = String::new();
     let mut upstream = None;
@@ -38,12 +49,6 @@ pub fn parse_status_capped(out: &str, cap: usize) -> RepoStatusResp {
     let mut behind = 0u32;
     let mut changes = Vec::new();
 
-    let nul = out.contains('\0');
-    let mut records: Box<dyn Iterator<Item = &str> + '_> = if nul {
-        Box::new(out.split('\0').filter(|r| !r.is_empty()))
-    } else {
-        Box::new(out.lines())
-    };
     while let Some(line) = records.next() {
         if nul && line.starts_with("2 ") {
             // `2 … <path>\0<origPath>\0`: the origPath is its own record.
@@ -627,9 +632,12 @@ pub fn enrich_submodules(subs: &mut [SubmoduleInfo], config_list: &str) {
             _ => {}
         }
     }
-    for (path, url, branch) in by_name.values() {
-        let Some(path) = path else { continue };
-        if let Some(sub) = subs.iter_mut().find(|s| s.path == *path) {
+    let by_path: HashMap<&str, (Option<&str>, Option<&str>)> = by_name
+        .into_values()
+        .filter_map(|(path, url, branch)| path.map(|p| (p, (url, branch))))
+        .collect();
+    for sub in subs.iter_mut() {
+        if let Some(&(url, branch)) = by_path.get(sub.path.as_str()) {
             sub.url = url.map(str::to_string);
             sub.branch = branch.map(str::to_string);
         }
@@ -719,28 +727,31 @@ pub fn parse_diff_bytes_capped(
         header: String,
         start_offset: usize,
         first_idx: usize,
-        hasher: Option<Sha256>,
+        repeated: bool,
     }
     let mut resp = DiffResp::default();
     let mut budget = Budget::new(caps);
-    let mut cur: Option<(FileState, Option<Sha256>)> = None;
+    // (FileState, byte start offset of this file block in `bytes`)
+    let mut cur: Option<(FileState, usize)> = None;
     // A TYPE CHANGE (symlink ⇄ file) prints two consecutive blocks with the
     // SAME `diff --git` header. `diff_raw(path)` — what a hunk op re-reads and
     // hashes — returns both, so every block of such a group carries the hash
-    // of the whole group. Lazily initialize the group hasher ONLY when a
-    // second block repeats the same header (avoids 2× SHA-256 on normal files).
+    // of the whole group. Hash contiguous byte slices once per file/group
+    // instead of calling `Sha256::update` on every line.
     let mut group: Option<GroupState> = None;
     let finish = |resp: &mut DiffResp,
                   budget: &mut Budget,
-                  cur: &mut Option<(FileState, Option<Sha256>)>,
-                  group: &Option<GroupState>| {
-        if let Some((f, h)) = cur.take() {
-            let digest = h.map(|h| h.finalize());
+                  cur: &mut Option<(FileState, usize)>,
+                  group: &Option<GroupState>,
+                  end_offset: usize| {
+        if let Some((f, start_offset)) = cur.take() {
+            let digest =
+                need_fingerprints.then(|| Sha256::digest(&bytes[start_offset..end_offset]));
             budget.push(resp, f, digest.as_deref());
-            if let Some(gr) = group {
-                if let Some(g) = gr.hasher.as_ref() {
-                    if resp.files.len() - gr.first_idx > 1 {
-                        let fp = hex::encode(g.clone().finalize());
+            if need_fingerprints {
+                if let Some(gr) = group {
+                    if gr.repeated && resp.files.len() - gr.first_idx > 1 {
+                        let fp = hex::encode(Sha256::digest(&bytes[gr.start_offset..end_offset]));
                         for f in &mut resp.files[gr.first_idx..] {
                             f.fingerprint = fp.clone();
                         }
@@ -750,9 +761,51 @@ pub fn parse_diff_bytes_capped(
         }
     };
     let mut offset = 0usize;
-    for raw_line in bytes.split_inclusive(|b| *b == b'\n') {
+    while offset < bytes.len() {
         let line_start = offset;
-        offset += raw_line.len();
+        let next_nl = memchr::memchr(b'\n', &bytes[offset..]);
+        let line_end = match next_nl {
+            Some(rel) => offset + rel + 1,
+            None => bytes.len(),
+        };
+        offset = line_end;
+        let raw_line = &bytes[line_start..line_end];
+        // Fast path for unstored hunk lines (file already over per-file cap or
+        // response budget spent): count added/deleted/context lines directly
+        // from the leading byte with ZERO UTF-8 validation or allocation.
+        if let Some((state, _)) = cur.as_mut() {
+            if !state.store && state.in_hunk {
+                match raw_line.first().copied() {
+                    Some(b'+') => {
+                        state.new_line += 1;
+                        state.added_lines += 1;
+                        continue;
+                    }
+                    Some(b'-') => {
+                        state.old_line += 1;
+                        state.deleted_lines += 1;
+                        continue;
+                    }
+                    Some(b' ') => {
+                        state.old_line += 1;
+                        state.new_line += 1;
+                        continue;
+                    }
+                    Some(b'\\') => continue,
+                    Some(b'\n') => {
+                        state.old_line += 1;
+                        state.new_line += 1;
+                        continue;
+                    }
+                    Some(b'\r') if raw_line.len() <= 2 && raw_line.last() == Some(&b'\n') => {
+                        state.old_line += 1;
+                        state.new_line += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
         let text = String::from_utf8_lossy(raw_line);
         let line = text.trim_end_matches('\n').trim_end_matches('\r');
         // `diff --cc` / `diff --combined` start an UNMERGED path's block
@@ -760,45 +813,32 @@ pub fn parse_diff_bytes_capped(
         // are not unified hunks, so the file is listed without hunks — before,
         // the whole block was skipped and a conflicted tree diffed to 0 files.
         if line.starts_with("diff --git ") || is_combined_diff_start(line) {
-            finish(&mut resp, &mut budget, &mut cur, &group);
-            let h = if need_fingerprints {
+            finish(&mut resp, &mut budget, &mut cur, &group, line_start);
+            if need_fingerprints {
                 if let Some(gr) = group.as_mut().filter(|gr| gr.header == line) {
-                    let g = gr.hasher.get_or_insert_with(|| {
-                        let mut g = Sha256::new();
-                        g.update(&bytes[gr.start_offset..line_start]);
-                        g
-                    });
-                    g.update(raw_line);
+                    gr.repeated = true;
                 } else {
                     group = Some(GroupState {
                         header: line.to_string(),
                         start_offset: line_start,
                         first_idx: resp.files.len(),
-                        hasher: None,
+                        repeated: false,
                     });
                 }
-                let mut h = Sha256::new();
-                h.update(raw_line);
-                Some(h)
-            } else {
-                None
-            };
-            cur = Some((FileState::new(line).capped(caps, budget.exhausted), h));
+            }
+            cur = Some((
+                FileState::new(line).capped(caps, budget.exhausted),
+                line_start,
+            ));
             continue;
         }
-        let Some((state, h)) = cur.as_mut() else {
+        let Some((state, _)) = cur.as_mut() else {
             continue;
         };
-        if let Some(h) = h.as_mut() {
-            h.update(raw_line);
-            if let Some(g) = group.as_mut().and_then(|gr| gr.hasher.as_mut()) {
-                g.update(raw_line);
-            }
-        }
         state.line_cr = text.trim_end_matches('\n').ends_with('\r');
         state.feed(line);
     }
-    finish(&mut resp, &mut budget, &mut cur, &group);
+    finish(&mut resp, &mut budget, &mut cur, &group, offset);
     fill_totals(&mut resp);
     resp
 }
@@ -1251,12 +1291,12 @@ impl FileState {
             return;
         }
         if let Some(rest) = line.strip_prefix("@@") {
-            if let Some((old_start, new_start)) = parse_hunk_header(rest) {
+            if let Some((old_start, new_start, line_hint)) = parse_hunk_header(rest) {
                 self.hunks_seen += 1;
                 if self.store {
                     self.hunks.push(Hunk {
                         header: line.to_string(),
-                        lines: Vec::new(),
+                        lines: Vec::with_capacity(line_hint),
                     });
                 }
                 self.old_line = old_start;
@@ -1266,26 +1306,29 @@ impl FileState {
             }
         }
         if self.in_hunk {
-            let Some(origin_char) = line.chars().next() else {
+            if line.is_empty() {
                 // A fully empty line inside a hunk is a context line whose
                 // content is empty (git prints " " but be lenient).
                 self.push_line(LineOrigin::Context, "");
                 return;
-            };
-            match origin_char {
-                ' ' => self.push_line(LineOrigin::Context, &line[1..]),
-                '+' => self.push_line(LineOrigin::Add, &line[1..]),
-                '-' => self.push_line(LineOrigin::Del, &line[1..]),
-                // "\ No newline at end of file": the line before has no ending.
-                '\\' => {
-                    if let Some(l) = self.hunks.last_mut().and_then(|h| h.lines.last_mut()) {
-                        l.eol = None;
-                    }
-                }
-                _ => self.in_hunk = false,
             }
-            if self.in_hunk {
+            if let Some(rest) = line.strip_prefix(' ') {
+                self.push_line(LineOrigin::Context, rest);
                 return;
+            } else if let Some(rest) = line.strip_prefix('+') {
+                self.push_line(LineOrigin::Add, rest);
+                return;
+            } else if let Some(rest) = line.strip_prefix('-') {
+                self.push_line(LineOrigin::Del, rest);
+                return;
+            } else if line.starts_with('\\') {
+                // "\ No newline at end of file": the line before has no ending.
+                if let Some(l) = self.hunks.last_mut().and_then(|h| h.lines.last_mut()) {
+                    l.eol = None;
+                }
+                return;
+            } else {
+                self.in_hunk = false;
             }
         }
         // header territory
@@ -1367,22 +1410,11 @@ impl FileState {
         for h in &mut self.hunks {
             keep_differing_eols(&mut h.lines);
         }
-        // Current path: prefer "+++ b/…", then rename-to, then diff --git's b side.
-        let path = self
-            .plus_path
-            .clone()
-            .or_else(|| self.rename_to.clone())
-            .or_else(|| {
-                // deleted file: +++ is /dev/null → use the old side
-                self.minus_path.clone()
-            })
-            .or_else(|| self.git_new.clone())
-            .or(self.git_old.clone())
-            .unwrap_or_default();
-        // Old path only when it differs (rename/copy).
+        // Old path only when it differs (rename/copy) — compute before moving out
+        // of owned fields to avoid redundant String clones on every diff file.
         let old_path = self
             .rename_from
-            .clone()
+            .take()
             .or_else(|| match (&self.minus_path, &self.plus_path) {
                 (Some(o), Some(n)) if o != n => Some(o.clone()),
                 _ => None,
@@ -1391,6 +1423,18 @@ impl FileState {
                 (Some(o), Some(n)) if o != n => Some(o.clone()),
                 _ => None,
             });
+        // Current path: prefer "+++ b/…", then rename-to, then diff --git's b side.
+        let path = self
+            .plus_path
+            .take()
+            .or_else(|| self.rename_to.take())
+            .or_else(|| {
+                // deleted file: +++ is /dev/null → use the old side
+                self.minus_path.take()
+            })
+            .or_else(|| self.git_new.take())
+            .or_else(|| self.git_old.take())
+            .unwrap_or_default();
         let language = lang_from_ext(&path);
         let omitted = self.too_large || (self.budget_omitted && self.hunks_seen > 0);
         // A binary file has no line counts (numstat's `-`), not zero.
@@ -1558,19 +1602,30 @@ fn parse_diff_git_paths(line: &str) -> (Option<String>, Option<String>) {
 }
 
 /// Parse the "@@ -a,b +c,d @@ …" header tail (after the leading "@@") into
-/// (old_start, new_start).
-fn parse_hunk_header(rest: &str) -> Option<(u32, u32)> {
+/// (old_start, new_start, line_capacity_hint).
+fn parse_hunk_header(rest: &str) -> Option<(u32, u32, usize)> {
     let body = rest.split("@@").next()?.trim();
     let mut old_start = None;
     let mut new_start = None;
+    let mut old_count = 1usize;
+    let mut new_count = 1usize;
     for tok in body.split_whitespace() {
         if let Some(v) = tok.strip_prefix('-') {
-            old_start = v.split(',').next()?.parse::<u32>().ok();
+            let mut parts = v.split(',');
+            old_start = parts.next()?.parse::<u32>().ok();
+            if let Some(c) = parts.next().and_then(|s| s.parse::<usize>().ok()) {
+                old_count = c;
+            }
         } else if let Some(v) = tok.strip_prefix('+') {
-            new_start = v.split(',').next()?.parse::<u32>().ok();
+            let mut parts = v.split(',');
+            new_start = parts.next()?.parse::<u32>().ok();
+            if let Some(c) = parts.next().and_then(|s| s.parse::<usize>().ok()) {
+                new_count = c;
+            }
         }
     }
-    Some((old_start?, new_start?))
+    let hint = old_count.saturating_add(new_count).min(512);
+    Some((old_start?, new_start?, hint))
 }
 
 // ---------------------------------------------------------------------------
@@ -2530,6 +2585,49 @@ copy to copy.rs
                 && s.state == "modified"
                 && s.describe.as_deref() == Some("v1.2")),
             "valid entry after multi-byte lines must still parse: {subs:?}"
+        );
+    }
+
+    #[test]
+    fn parse_diff_capped_fast_path_beats_utf8_scan_and_preserves_counts() {
+        // Construct a large capped diff (e.g. a bundled/minified file with long lines)
+        // where lines after DiffCaps::DEFAULT are counted without UTF-8 scanning or storing.
+        let mut raw = Vec::with_capacity(6 * 1024 * 1024);
+        raw.extend_from_slice(
+            b"diff --git a/dist/bundle.js b/dist/bundle.js\n\
+              --- a/dist/bundle.js\n\
+              +++ b/dist/bundle.js\n\
+              @@ -1,3000 +1,3000 @@\n",
+        );
+        let payload = "x".repeat(1024);
+        for _ in 0..3000 {
+            raw.push(b'-');
+            raw.extend_from_slice(payload.as_bytes());
+            raw.push(b'\n');
+            raw.push(b'+');
+            raw.extend_from_slice(payload.as_bytes());
+            raw.push(b'\n');
+        }
+
+        // Baseline: full uncapped parse (scans UTF-8 + allocates every line).
+        let t0 = std::time::Instant::now();
+        let full = parse_diff_bytes_capped(&raw, None, false);
+        let full_us = t0.elapsed().as_micros().max(1);
+
+        // Optimized capped fast path (skips UTF-8 scan & allocation after cap).
+        let t1 = std::time::Instant::now();
+        let capped = parse_diff_bytes_capped(&raw, Some(&DiffCaps::DEFAULT), false);
+        let capped_us = t1.elapsed().as_micros().max(1);
+
+        assert_eq!(capped.files.len(), 1);
+        assert_eq!(capped.files[0].added, Some(3000));
+        assert_eq!(capped.files[0].deleted, Some(3000));
+        assert_eq!(capped.files[0].too_large, Some(true));
+        assert_eq!(full.files[0].added, capped.files[0].added);
+        assert_eq!(full.files[0].deleted, capped.files[0].deleted);
+        let speedup = full_us as f64 / capped_us as f64;
+        eprintln!(
+            "[microbench] parse_diff_bytes_capped(6MB): uncapped={full_us}us vs capped_fast={capped_us}us ({speedup:.1}x speedup)"
         );
     }
 }

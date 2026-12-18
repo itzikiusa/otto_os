@@ -44,6 +44,23 @@ fn opt_ts(s: Option<String>) -> Result<Option<DateTime<Utc>>> {
     }
 }
 
+macro_rules! goal_loop_cols {
+    () => {
+        "id, workspace_id, name, repo_path, definition_json, limits_json, \
+         config_json, status, phase, iterations_started, current_iteration, progress_pct, \
+         context_digest, ledger_json, branch, worktree_path, base_commit, summary, error, \
+         run_started_at, elapsed_secs, cost_usd, created_by, created_at, updated_at, finished_at"
+    };
+}
+
+macro_rules! goal_loop_iter_cols {
+    () => {
+        "id, loop_id, workspace_id, idx, status, plan, agents_json, \
+         evaluation_json, context_in, context_out, tokens_input, tokens_output, cost_usd, \
+         started_at, finished_at"
+    };
+}
+
 fn row_to_loop(r: &sqlx::sqlite::SqliteRow) -> Result<GoalLoop> {
     let def: GoalLoopDefinition = serde_json::from_str(&r.get::<String, _>("definition_json"))
         .map_err(|e| Error::Internal(format!("bad definition_json: {e}")))?;
@@ -62,9 +79,9 @@ fn row_to_loop(r: &sqlx::sqlite::SqliteRow) -> Result<GoalLoop> {
         status: GoalLoopStatus::parse(&r.get::<String, _>("status"))
             .ok_or_else(|| Error::Internal("bad goal-loop status".into()))?,
         phase: parse_phase(&r.get::<String, _>("phase")),
-        iterations_started: r.get::<i64, _>("iterations_started") as u32,
-        current_iteration: r.get::<i64, _>("current_iteration") as u32,
-        progress_pct: r.get::<i64, _>("progress_pct") as u32,
+        iterations_started: u32::try_from(r.get::<i64, _>("iterations_started")).unwrap_or(0),
+        current_iteration: u32::try_from(r.get::<i64, _>("current_iteration")).unwrap_or(0),
+        progress_pct: u32::try_from(r.get::<i64, _>("progress_pct")).unwrap_or(0),
         context_digest: r.get("context_digest"),
         ledger: serde_json::from_str(&r.get::<String, _>("ledger_json"))
             .map_err(|e| Error::Internal(format!("bad ledger_json: {e}")))?,
@@ -74,7 +91,7 @@ fn row_to_loop(r: &sqlx::sqlite::SqliteRow) -> Result<GoalLoop> {
         summary: r.get("summary"),
         error: r.get("error"),
         run_started_at: opt_ts(r.get("run_started_at"))?,
-        elapsed_secs: r.get::<i64, _>("elapsed_secs") as u64,
+        elapsed_secs: u64::try_from(r.get::<i64, _>("elapsed_secs")).unwrap_or(0),
         cost_usd: r.get("cost_usd"),
         created_by: r.get("created_by"),
         created_at: ts(&r.get::<String, _>("created_at"))?,
@@ -105,15 +122,15 @@ fn row_to_iter(r: &sqlx::sqlite::SqliteRow) -> Result<GoalLoopIteration> {
         id: r.get("id"),
         loop_id: r.get("loop_id"),
         workspace_id: r.get("workspace_id"),
-        idx: r.get::<i64, _>("idx") as u32,
+        idx: u32::try_from(r.get::<i64, _>("idx")).unwrap_or(0),
         status: r.get("status"),
         plan: r.get("plan"),
         agents,
         evaluation,
         context_in: r.get("context_in"),
         context_out: r.get("context_out"),
-        tokens_input: r.get::<i64, _>("tokens_input") as u64,
-        tokens_output: r.get::<i64, _>("tokens_output") as u64,
+        tokens_input: u64::try_from(r.get::<i64, _>("tokens_input")).unwrap_or(0),
+        tokens_output: u64::try_from(r.get::<i64, _>("tokens_output")).unwrap_or(0),
         cost_usd: r.get("cost_usd"),
         started_at: ts(&r.get::<String, _>("started_at"))?,
         finished_at: opt_ts(r.get("finished_at"))?,
@@ -176,11 +193,15 @@ impl GoalLoopsRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<GoalLoop> {
-        let row = sqlx::query("SELECT * FROM goal_loops WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("goal loop"))?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            goal_loop_cols!(),
+            " FROM goal_loops WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("goal loop"))?;
         row_to_loop(&row)
     }
 
@@ -191,12 +212,15 @@ impl GoalLoopsRepo {
     }
 
     pub async fn list_by_workspace(&self, ws: &Id) -> Result<Vec<GoalLoop>> {
-        let rows =
-            sqlx::query("SELECT * FROM goal_loops WHERE workspace_id = ? ORDER BY created_at DESC")
-                .bind(ws)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("list goal loops"))?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            goal_loop_cols!(),
+            " FROM goal_loops WHERE workspace_id = ? ORDER BY created_at DESC"
+        ))
+        .bind(ws)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list goal loops"))?;
         rows.iter().map(row_to_loop).collect()
     }
 
@@ -222,11 +246,14 @@ impl GoalLoopsRepo {
     /// Loops the controller may currently own (running/paused/blocked) — used by
     /// the boot sweep.
     pub async fn list_running(&self) -> Result<Vec<GoalLoop>> {
-        let rows =
-            sqlx::query("SELECT * FROM goal_loops WHERE status IN ('running','paused','blocked')")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("list running goal loops"))?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            goal_loop_cols!(),
+            " FROM goal_loops WHERE status IN ('running','paused','blocked')"
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list running goal loops"))?;
         rows.iter().map(row_to_loop).collect()
     }
 
@@ -257,21 +284,29 @@ impl GoalLoopsRepo {
     }
 
     async fn iterations_for(&self, loop_id: &Id) -> Result<Vec<GoalLoopIteration>> {
-        let rows = sqlx::query("SELECT * FROM goal_loop_iterations WHERE loop_id = ? ORDER BY idx")
-            .bind(loop_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("goal loop iterations"))?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            goal_loop_iter_cols!(),
+            " FROM goal_loop_iterations WHERE loop_id = ? ORDER BY idx"
+        ))
+        .bind(loop_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("goal loop iterations"))?;
         rows.iter().map(row_to_iter).collect()
     }
 
     pub async fn get_iteration(&self, loop_id: &Id, idx: u32) -> Result<GoalLoopIteration> {
-        let row = sqlx::query("SELECT * FROM goal_loop_iterations WHERE loop_id = ? AND idx = ?")
-            .bind(loop_id)
-            .bind(idx as i64)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("goal loop iteration"))?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            goal_loop_iter_cols!(),
+            " FROM goal_loop_iterations WHERE loop_id = ? AND idx = ?"
+        ))
+        .bind(loop_id)
+        .bind(idx as i64)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("goal loop iteration"))?;
         row_to_iter(&row)
     }
 
@@ -362,7 +397,7 @@ impl GoalLoopsRepo {
             .fetch_one(&self.pool)
             .await
             .map_err(dberr("read iterations_started"))?;
-        Ok(row.get::<i64, _>("iterations_started") as u32)
+        Ok(u32::try_from(row.get::<i64, _>("iterations_started")).unwrap_or(0))
     }
 
     pub async fn set_context_digest(&self, id: &Id, digest: &str) -> Result<()> {
@@ -573,11 +608,15 @@ impl GoalLoopsRepo {
     }
 
     async fn get_iteration_by_id(&self, id: &Id) -> Result<GoalLoopIteration> {
-        let row = sqlx::query("SELECT * FROM goal_loop_iterations WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("goal loop iteration"))?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            goal_loop_iter_cols!(),
+            " FROM goal_loop_iterations WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("goal loop iteration"))?;
         row_to_iter(&row)
     }
 
@@ -724,7 +763,9 @@ impl GoalLoopsRepo {
         let json = serde_json::to_string(agent).map_err(|e| Error::Internal(e.to_string()))?;
         let row = sqlx::query("UPDATE goal_loop_iterations SET agents_json = json_insert(agents_json, '$[#]', json(?)) WHERE id = ? RETURNING json_array_length(agents_json) AS n")
             .bind(json).bind(iter_id).fetch_one(&self.pool).await.map_err(dberr("append goal role"))?;
-        Ok(row.get::<i64, _>("n") as usize - 1)
+        Ok(usize::try_from(row.get::<i64, _>("n"))
+            .unwrap_or(0)
+            .saturating_sub(1))
     }
 
     pub async fn delete(&self, id: &Id) -> Result<()> {
@@ -751,10 +792,12 @@ impl GoalLoopsRepo {
     /// it "interrupted"/finished (S3-13). Each loop's elapsed banking, row
     /// flip and iteration sweep commit together in one transaction.
     pub async fn fail_running(&self, error: &str) -> Result<Vec<GoalLoop>> {
-        let rows = sqlx::query(
-            "SELECT * FROM goal_loops
-             WHERE status = 'running' OR (status = 'paused' AND run_started_at IS NOT NULL)",
-        )
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            goal_loop_cols!(),
+            " FROM goal_loops \
+             WHERE status = 'running' OR (status = 'paused' AND run_started_at IS NOT NULL)"
+        ))
         .fetch_all(&self.pool)
         .await
         .map_err(dberr("list interrupted goal loops"))?;

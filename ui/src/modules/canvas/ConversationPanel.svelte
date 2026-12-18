@@ -183,7 +183,7 @@
     void loadHistory();
   }
 
-  let replacedDraftBackup = $state<{ sceneId: string; source: string; title: string } | null>(null);
+  let replacedDraftBackup = $state.raw<{ sceneId: string; source: string; title: string } | null>(null);
   const currentHasLocalDraft = $derived(
     !!canvas.currentId && (canvas.dirty || !!canvas.docSaveErrors[canvas.currentId]),
   );

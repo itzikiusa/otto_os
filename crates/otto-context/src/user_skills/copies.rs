@@ -153,9 +153,7 @@ fn set_recorded_hash(dir: &Path, name: &str, hash: Option<&str>) -> io::Result<(
     if !changed {
         return Ok(());
     }
-    let json = serde_json::to_string_pretty(&map)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    crate::library::write_atomic(&dir.join(HASHES_FILE), json.as_bytes())
+    otto_core::fs_atomic::write_atomic_json_pretty(&dir.join(HASHES_FILE), &map, None)
 }
 
 /// Record what Otto just wrote at `dir/<name>` (`None`: Otto no longer has a

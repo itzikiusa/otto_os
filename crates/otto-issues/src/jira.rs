@@ -1548,7 +1548,7 @@ impl JiraClient {
                     .map_err(|e| Error::Invalid(format!("{what} redirect: {e}")))?;
             }
             let hop_client =
-                crate::atlassian::build_attachment_hop_client(saw_https, self.t.allow_loopback);
+                crate::atlassian::build_attachment_hop_client(saw_https, self.t.allow_loopback)?;
             // Cross-origin redirect (same-origin redirects were already followed
             // by the initial client): NEVER forward `Authorization`.
             let next_req = hop_client.get(next.clone());

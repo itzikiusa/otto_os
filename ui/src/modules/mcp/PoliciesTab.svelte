@@ -11,6 +11,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { plural } from '../../lib/plural';
   import { loadErrorText } from '../../lib/loadError';
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { mcpCpApi } from '../../lib/api/mcp';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -109,17 +110,16 @@
   let importing = $state(false);
 
   async function doImport(): Promise<void> {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(importText);
-    } catch (e) {
-      toastError('Invalid JSON', e);
+    const parsedRes = safeJsonParseResult<unknown>(importText);
+    if (!parsedRes.ok) {
+      toastError('Invalid JSON', parsedRes.error);
       return;
     }
+    const parsed: unknown = parsedRes.value;
     // Accept either the exported {version, policies} doc or a bare policies array.
     const list = Array.isArray(parsed)
       ? parsed
-      : ((parsed as { policies?: unknown }).policies ?? []);
+      : (parsed && typeof parsed === 'object' ? (parsed as { policies?: unknown }).policies ?? [] : null);
     if (!Array.isArray(list)) {
       toasts.error('Expected a policies array or an exported {version, policies} document');
       return;

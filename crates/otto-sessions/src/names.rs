@@ -428,21 +428,21 @@ fn clean_token(tok: &str) -> &str {
 /// its normal handling (e.g. AI orchestration).
 pub fn resolve_address(text: &str, sessions: &[Addressable]) -> Addressed {
     let trimmed = text.trim_start();
-    let words: Vec<&str> = trimmed.split_whitespace().collect();
-    if words.is_empty() {
+    let Some(first_word) = trimmed.split_whitespace().next() else {
         return Addressed {
             targets: vec![],
             text: text.to_string(),
             broadcast: false,
         };
-    }
+    };
 
     // Explicit broadcast keyword (only as the very first token).
-    let first = clean_token(words[0]).to_lowercase();
-    if matches!(
-        first.as_str(),
-        "all" | "everyone" | "broadcast" | "everybody"
-    ) {
+    let first = clean_token(first_word);
+    if first.eq_ignore_ascii_case("all")
+        || first.eq_ignore_ascii_case("everyone")
+        || first.eq_ignore_ascii_case("broadcast")
+        || first.eq_ignore_ascii_case("everybody")
+    {
         let rest = strip_leading_words(trimmed, 1);
         return Addressed {
             targets: sessions.iter().map(|s| s.id.clone()).collect(),
@@ -450,6 +450,7 @@ pub fn resolve_address(text: &str, sessions: &[Addressable]) -> Addressed {
             broadcast: true,
         };
     }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
 
     // Pre-compute each session's answer tokens once.
     let token_sets: Vec<(String, HashSet<String>)> = sessions

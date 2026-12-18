@@ -362,7 +362,8 @@ fn mongo_host(host: &str, port: Option<u16>) -> String {
         host.to_string()
     };
     if let Some(port) = port {
-        address.push_str(&format!(":{port}"));
+        use std::fmt::Write as _;
+        let _ = write!(address, ":{port}");
     }
     address
 }

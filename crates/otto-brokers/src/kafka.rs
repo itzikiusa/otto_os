@@ -424,10 +424,10 @@ struct PeekLease<'a> {
 }
 
 impl PeekLease<'_> {
-    fn consumer(&self) -> &BaseConsumer<QuietContext> {
+    fn consumer(&self) -> Result<&BaseConsumer<QuietContext>> {
         self.consumer
             .as_ref()
-            .expect("lease holds a consumer until drop")
+            .ok_or_else(|| Error::Internal("peek lease missing consumer handle".into()))
     }
 }
 
@@ -1573,7 +1573,7 @@ impl KafkaClient {
         // Pooled peek consumer (one bootstrap/TLS/SASL handshake per cluster,
         // not per peek); returned to the pool on every exit path by the guard.
         let lease = self.peek_lease()?;
-        let consumer = lease.consumer();
+        let consumer = lease.consumer()?;
         let ConsumeAssignment {
             ranges,
             high_of,
@@ -1836,13 +1836,14 @@ impl KafkaClient {
         }
         let parts: Vec<i32> = by_part.keys().copied().collect();
         let lease = self.peek_lease()?;
-        let consumer = lease.consumer();
+        let consumer = lease.consumer()?;
 
         let wm_targets: Vec<(&str, i32)> = parts.iter().map(|&p| (topic, p)).collect();
         let wm = self.batch_watermarks(&wm_targets);
         let mut ranges = Vec::with_capacity(parts.len());
         let mut tpl = TopicPartitionList::new();
-        let mut remaining_by_part: HashMap<i32, std::collections::VecDeque<i64>> = HashMap::new();
+        let mut remaining_by_part: HashMap<i32, std::collections::VecDeque<i64>> =
+            HashMap::with_capacity(parts.len());
         for &p in &parts {
             let (low, high) = wm.get(&(topic.to_string(), p)).copied().ok_or_else(|| {
                 Error::Upstream(format!(
@@ -2924,7 +2925,7 @@ mod tests {
         let mut ptrs = std::collections::HashSet::new();
         for _ in 0..PEEK_POOL_MAX {
             let l = client.peek_lease().unwrap();
-            ptrs.insert(l.consumer().client().native_ptr() as usize);
+            ptrs.insert(l.consumer().unwrap().client().native_ptr() as usize);
             leases.push(l);
         }
         // A 5th caller must block until one lease returns, then reuse a pooled handle.
@@ -2932,7 +2933,7 @@ mod tests {
         let c2 = std::sync::Arc::clone(&client);
         let waiter = std::thread::spawn(move || {
             let l = c2.peek_lease().unwrap();
-            let ptr = l.consumer().client().native_ptr() as usize;
+            let ptr = l.consumer().unwrap().client().native_ptr() as usize;
             let _ = tx.send(ptr);
         });
         assert!(

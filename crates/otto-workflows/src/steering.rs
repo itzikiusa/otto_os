@@ -70,8 +70,7 @@ pub fn queue(dir: &Path, raw: &str, by: &str) -> Result<Vec<Note>> {
 }
 
 fn write_queue(dir: &Path, notes: &[Note]) -> Result<()> {
-    let bytes = serde_json::to_vec(notes).map_err(|e| Error::Internal(e.to_string()))?;
-    otto_core::fs_atomic::write_atomic(&dir.join(FILE), &bytes)
+    otto_core::fs_atomic::write_atomic_json(&dir.join(FILE), notes, None)
         .map_err(|e| Error::Internal(format!("write steering notes: {e}")))
 }
 
@@ -169,8 +168,9 @@ pub fn section(notes: &[Note]) -> String {
         "\n\n[steering]\nNotes from {} while this run was going (newest last):\n",
         names.join(", ")
     );
+    use std::fmt::Write as _;
     for (i, n) in notes.iter().enumerate() {
-        out.push_str(&format!("{}. {}\n", i + 1, n.text));
+        let _ = writeln!(out, "{}. {}", i + 1, n.text);
     }
     out
 }

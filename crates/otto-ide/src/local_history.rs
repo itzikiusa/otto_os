@@ -58,7 +58,21 @@ fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
     if nb.len() > hb.len() {
         return false;
     }
-    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+    let first = nb[0].to_ascii_lowercase();
+    let first_is_alpha = first.is_ascii_lowercase();
+    let tail = &nb[1..];
+    for i in 0..=hb.len() - nb.len() {
+        let b = hb[i];
+        let hit = if first_is_alpha {
+            (b | 0x20) == first
+        } else {
+            b == first
+        };
+        if hit && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(tail) {
+            return true;
+        }
+    }
+    false
 }
 
 struct StagingDirGuard(PathBuf);
@@ -138,7 +152,8 @@ impl LocalHistoryStore {
         let key = canon_root.to_string_lossy();
         let mut hasher = Sha256::new();
         hasher.update(key.as_bytes());
-        let bucket = hex::encode(hasher.finalize())[..16].to_string();
+        let digest = hasher.finalize();
+        let bucket = hex::encode(&digest[..8]);
         let dir = self.base_dir.join(&bucket);
         (bucket, dir)
     }

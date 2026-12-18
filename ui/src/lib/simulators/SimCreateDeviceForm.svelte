@@ -3,7 +3,7 @@
   // Strictly filters Android system images to `installed === true` and gates
   // any inline iOS runtime download CTA on `canOfferIosRuntimeDownload`.
   // Can be rendered inline (Browser SimulatorPanel) or inside a Modal (IDE).
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import Icon from '../components/Icon.svelte';
   import LoadState from '../components/LoadState.svelte';
   import { toasts } from '../toast.svelte';
@@ -72,11 +72,20 @@
     return !!androidImageId;
   });
 
+  let catalogSeq = 0;
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+    catalogSeq++;
+  });
+
   async function loadCatalog(): Promise<void> {
+    const seq = ++catalogSeq;
     loading = true;
     error = '';
     try {
       const c = await simulatorsApi.catalog();
+      if (destroyed || seq !== catalogSeq) return;
       catalog = c;
       const runtimes = c.ios_runtimes.filter((r) => r.available);
       if (!iosRuntimeId && runtimes.length > 0) iosRuntimeId = runtimes[0].id;
@@ -96,9 +105,9 @@
         androidProfileId = preferred.id;
       }
     } catch (e) {
-      error = loadErrorText(e);
+      if (!destroyed && seq === catalogSeq) error = loadErrorText(e);
     } finally {
-      loading = false;
+      if (!destroyed && seq === catalogSeq) loading = false;
     }
   }
 

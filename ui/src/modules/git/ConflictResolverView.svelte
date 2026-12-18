@@ -104,8 +104,9 @@
         op = s.op ?? null;
         // Prefer the daemon's authoritative list; fall back to the seed.
         const files = s.conflicted_files;
+        const fileSet = new Set(files);
         choicesByFile = conflictChoices(id, `${s.op}\0${s.source}\0${s.step?.sha}`);
-        for (const f of [...choicesByFile.keys()]) if (!files.includes(f)) choicesByFile.delete(f);
+        for (const f of [...choicesByFile.keys()]) if (!fileSet.has(f)) choicesByFile.delete(f);
         pending = [...files];
         resolved = new Set();
         selected = files[0] ?? null;

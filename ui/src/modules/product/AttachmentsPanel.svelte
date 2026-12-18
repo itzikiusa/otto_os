@@ -88,13 +88,16 @@
   /** Load the attachment list from the server. */
   /** A failed load — inline with Retry, never as the "drop files here" hint. */
   let loadError = $state<string | null>(null);
+  let attLoadSeq = 0;
+  $effect(() => () => { attLoadSeq++; });
   async function loadAttachments(): Promise<void> {
+    const seq = ++attLoadSeq;
     const owns = product.captureSelection();
     localAttLoading = true;
     loadError = null;
     try {
       const list = await product.listAttachments();
-      if (!owns()) return;
+      if (seq !== attLoadSeq || !owns()) return;
       localAtts = list;
       if (typeof IntersectionObserver === 'undefined') {
         for (const att of list) {
@@ -102,9 +105,9 @@
         }
       }
     } catch (e) {
-      if (owns()) loadError = loadErrorText(e);
+      if (seq === attLoadSeq && owns()) loadError = loadErrorText(e);
     } finally {
-      if (owns()) localAttLoading = false;
+      if (seq === attLoadSeq && owns()) localAttLoading = false;
     }
   }
 

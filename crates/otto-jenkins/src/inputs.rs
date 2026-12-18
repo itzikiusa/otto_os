@@ -178,6 +178,7 @@ pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
 /// case-insensitive)? An empty pattern matches nothing.
 pub fn matches_pattern(pattern: &str, text: &str) -> bool {
     let mut text_lower: Option<String> = None;
+    let mut word_lower = String::new();
     for raw in pattern.split(',') {
         let word = raw.trim();
         if word.is_empty() {
@@ -189,7 +190,11 @@ pub fn matches_pattern(pattern: &str, text: &str) -> bool {
             }
         } else {
             let tl = text_lower.get_or_insert_with(|| text.to_lowercase());
-            if tl.contains(&word.to_lowercase()) {
+            word_lower.clear();
+            for ch in word.chars() {
+                word_lower.extend(ch.to_lowercase());
+            }
+            if tl.contains(word_lower.as_str()) {
                 return true;
             }
         }

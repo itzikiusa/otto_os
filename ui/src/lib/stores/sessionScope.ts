@@ -22,7 +22,8 @@ export function workspaceCommandScope<S extends { id: string; workspace_id: stri
   openTabs: readonly string[],
 ): S[] {
   if (currentId === null) return sessions.slice();
-  return sessions.filter((s) => s.workspace_id !== SCRATCH_WORKSPACE_ID || openTabs.includes(s.id));
+  const openSet = new Set(openTabs);
+  return sessions.filter((s) => s.workspace_id !== SCRATCH_WORKSPACE_ID || openSet.has(s.id));
 }
 
 /** Whether the session verbs that act on the focused pane's session (⌘W

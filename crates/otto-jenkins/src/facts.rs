@@ -340,7 +340,7 @@ pub(crate) fn from_row(r: &sqlx::sqlite::SqliteRow) -> BuildFacts {
     BuildFacts {
         controller_id: r.get("controller_id"),
         job: r.get("job"),
-        number: r.get::<i64, _>("number") as u64,
+        number: u64::try_from(r.get::<i64, _>("number")).unwrap_or(0),
         result: r.get("result"),
         building: r.get::<i64, _>("building") != 0,
         timestamp: r.get("timestamp"),

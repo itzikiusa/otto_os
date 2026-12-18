@@ -63,6 +63,7 @@
   import { snapshotFromResponse } from './responseDiff';
   import { formatResponseTextSize, looksBinary, mimeOf } from './responseKind';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { isTouchFirst } from '../../lib/enterSends';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -144,8 +145,8 @@
     const entry = getBodyCache(r);
     if (!entry.parsedOk) {
       entry.parsedOk = true;
-      try { entry.parsed = JSON.parse(r.body); }
-      catch { entry.parsed = undefined; }
+      const res = safeJsonParseResult(r.body);
+      entry.parsed = res.ok ? res.value : undefined;
       touchBodyCache(r, entry);
     }
     return entry.parsed;
@@ -163,12 +164,11 @@
     // Yield one macrotask so the "Formatting…" label paints before heavy work.
     setTimeout(() => {
       try {
-        const nextParsed = JSON.parse(targetBody);
+        const parsedRes = safeJsonParseResult(targetBody);
+        if (!parsedRes.ok) return void toasts.error('Couldn’t format JSON', 'The response isn’t valid JSON.');
         const { text: nextPretty } = safeReindentJson(targetBody);
-        if (resp?.body === targetBody) manualFormatted = { body: targetBody, parsed: nextParsed, pretty: nextPretty };
-      } catch {
-        toasts.error('Couldn’t format JSON', 'The response isn’t valid JSON.');
-      } finally {
+        if (resp?.body === targetBody) manualFormatted = { body: targetBody, parsed: parsedRes.value, pretty: nextPretty };
+      } catch { toasts.error('Couldn’t format JSON', 'The response isn’t valid JSON.'); } finally {
         formattingLarge = false;
       }
     }, 0);

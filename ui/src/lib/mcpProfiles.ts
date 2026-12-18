@@ -11,12 +11,38 @@ export function canonical(name: string): string {
   return n.startsWith('otto_') ? n.slice(5) : n;
 }
 
+interface GroupIndex {
+  exact: Map<string, McpToolGroup>;
+  prefixed: McpToolGroup[];
+}
+const groupIndexCache = new WeakMap<readonly McpToolGroup[], GroupIndex>();
+
+function indexGroups(groups: readonly McpToolGroup[]): GroupIndex {
+  let cached = groupIndexCache.get(groups);
+  if (cached) return cached;
+  const exact = new Map<string, McpToolGroup>();
+  const prefixed: McpToolGroup[] = [];
+  for (const g of groups) {
+    for (const t of g.tools) {
+      if (!exact.has(t)) exact.set(t, g);
+    }
+    if (g.prefixes.length > 0) prefixed.push(g);
+  }
+  cached = { exact, prefixed };
+  groupIndexCache.set(groups, cached);
+  return cached;
+}
+
 /** The group a tool belongs to (exact names first, then prefix families). */
 export function groupOf(groups: McpToolGroup[], tool: string): McpToolGroup | undefined {
   const key = canonical(tool);
-  return (
-    groups.find((g) => g.tools.includes(key)) ?? groups.find((g) => g.prefixes.some((p) => key.startsWith(p)))
-  );
+  const idx = indexGroups(groups);
+  const direct = idx.exact.get(key);
+  if (direct) return direct;
+  for (const g of idx.prefixed) {
+    if (g.prefixes.some((p) => key.startsWith(p))) return g;
+  }
+  return undefined;
 }
 
 type ProfileTools = Pick<McpProfile, 'all_tools' | 'groups' | 'include_tools' | 'exclude_tools'>;
@@ -33,8 +59,37 @@ export function profileAllows(groups: McpToolGroup[], p: ProfileTools, tool: str
 
 /** The listed tools a profile shows (prefix-only families not counted). */
 export function profileTools(groups: McpToolGroup[], p: ProfileTools): string[] {
-  const all = [...new Set(groups.flatMap((g) => g.tools).concat(p.include_tools.map(canonical)))];
-  return all.filter((t) => profileAllows(groups, p, t));
+  const idx = indexGroups(groups);
+  const excludeSet = new Set(p.exclude_tools.map(canonical));
+  const includeSet = new Set(p.include_tools.map(canonical));
+  const groupSet = new Set(p.groups);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const consider = (rawTool: string): void => {
+    const key = canonical(rawTool);
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (excludeSet.has(key)) return;
+    if (p.all_tools || includeSet.has(key)) {
+      out.push(key);
+      return;
+    }
+    let g = idx.exact.get(key);
+    if (!g) {
+      for (const candidate of idx.prefixed) {
+        if (candidate.prefixes.some((pref) => key.startsWith(pref))) {
+          g = candidate;
+          break;
+        }
+      }
+    }
+    if (g && groupSet.has(g.id)) out.push(key);
+  };
+  for (const g of groups) {
+    for (const t of g.tools) consider(t);
+  }
+  for (const t of p.include_tools) consider(t);
+  return out;
 }
 
 /** One line under a profile's name: "All tools" / "Database, Confluence · 12 tools". */

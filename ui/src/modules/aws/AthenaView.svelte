@@ -90,7 +90,7 @@
   let qstate = $state<AthenaQueryState | null>(null);
   let scanned = $state(0);
   let execMs = $state(0);
-  let pageState = $state<AthenaPageState | null>(null);
+  let pageState = $state.raw<AthenaPageState | null>(null);
   const currentPage = $derived(currentAthenaPage(pageState));
   const result = $derived(currentPage?.result ?? null);
   const hasPrevPage = $derived(hasPrevAthenaPage(pageState));

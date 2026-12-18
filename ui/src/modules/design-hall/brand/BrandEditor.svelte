@@ -2,7 +2,7 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { plural } from '../../../lib/plural';
-  import { loadErrorText } from '../../../lib/loadError';
+  import { loadErrorText } from '../../../lib/loadError'; import { safeJsonParseObject } from '../../../lib/safeJson';
   // Brand Kit editor (`#/design/brand/<id>`): one `otto-brand/1` kit.
   //
   //   left  — Colors (live contrast) · Typography · Spacing & radius · Logos ·
@@ -228,7 +228,8 @@
     impactLoading = true;
     impactError = null;
     try {
-      const r = await brandImpact(id, JSON.parse(text) as BrandDoc, c.signal);
+      const parsed = safeJsonParseObject<BrandDoc | null>(text, null); if (!parsed) return;
+      const r = await brandImpact(id, parsed, c.signal);
       if (c.signal.aborted) return;
       draftImpact = r;
       impactFor = text;

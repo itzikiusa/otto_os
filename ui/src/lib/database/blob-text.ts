@@ -3,6 +3,7 @@ import { getNumberFormat } from '../intlCache.ts';
 // columns can use this text projection, never arbitrary base64-looking strings.
 import { textToBase64 } from '../b64.ts';
 import { binaryCellBytes } from './binary-cells.ts';
+import { safeJsonParseResult } from '../safeJson.ts';
 
 export interface BlobColumn { binary?: boolean; type_hint?: string | null }
 export interface BlobText { source: string; json: boolean }
@@ -37,7 +38,7 @@ function withoutBom(source: string): string {
 /** Parse only to validate syntax, including scalar JSON. Never serialize
  * the parsed value: doing so rounds numbers and discards duplicate keys. */
 export function validJson(source: string): boolean {
-  try { JSON.parse(withoutBom(source)); return true; } catch { return false; }
+  return safeJsonParseResult(withoutBom(source)).ok;
 }
 
 // Preserve all original lexemes, including escapes, exponents and key order.

@@ -16,6 +16,7 @@
   import { prettySource, validJson } from '../../lib/database/blob-text';
   import { downloadBlob } from '../../lib/downloadBlob';
   import { imageMime } from './grid-format';
+  import { safeJsonParseResult } from '../../lib/safeJson';
 
   interface Props {
     flow: EditFlow;
@@ -105,11 +106,8 @@
     const trimmed = v.raw.trim();
     if (!((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']')))) return undefined;
     if (trimmed.length > 512 * 1024) return undefined;
-    try {
-      return JSON.parse(trimmed);
-    } catch {
-      return undefined;
-    }
+    const res = safeJsonParseResult<unknown>(trimmed);
+    return res.ok ? res.value : undefined;
   });
   const displayText = $derived.by(() => {
     if (parsedJson !== undefined) {

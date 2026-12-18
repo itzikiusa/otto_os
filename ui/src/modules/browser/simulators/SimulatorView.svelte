@@ -47,7 +47,7 @@
     onclose,
   }: Props = $props();
 
-  let liveDevice = $state<SimDevice | null>(null);
+  let liveDevice = $state.raw<SimDevice | null>(null);
   const dev = $derived(liveDevice ?? device);
   const activeDeviceId = $derived(dev.id);
   const booted = $derived(dev.state === 'booted');

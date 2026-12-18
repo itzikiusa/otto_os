@@ -24,6 +24,7 @@ import { reconcileReviewDrafts, type ReviewTargetInfo } from './review-reconcile
 import { resolveDeleteTargets } from './delete-guard';
 import { blobBase64, blobDraftError, blobForViewer, restoreBlobDraft, textBlobColumn } from '../../lib/database/blob-text';
 import { plural } from '../../lib/plural';
+import { safeJsonParseResult } from '../../lib/safeJson.ts';
 
 export type { TypedKind, TypedValue, RowPatch, DiffLine } from './edit-types';
 export { SET_NULL, SET_EMPTY } from './results-format';
@@ -506,11 +507,8 @@ export class EditFlow {
   private sqlColumnBase(rowIdx: number, colIdx: number): unknown {
     const draft = this.pendingValue(rowIdx, colIdx);
     if (draft !== undefined && draft !== SET_NULL && draft !== SET_EMPTY) {
-      try {
-        return JSON.parse(draft);
-      } catch {
-        /* a scalar draft — fall through to the live value */
-      }
+      const parsed = safeJsonParseResult<unknown>(draft);
+      if (parsed.ok) return parsed.value;
     }
     // applyPatchAtPath structuredClones this base, which throws on a `$state`
     // proxy — snapshot first so a reactive row value can never reach it.
@@ -1082,14 +1080,14 @@ export class EditFlow {
       return;
     }
     if (isComplex(prev) && this.viewerDraft.trim() !== '') {
-      try {
-        // Canonicalize to compact JSON so the no-change check and the
-        // generated statement both work off the same form.
-        value = compactJson(JSON.parse(this.viewerDraft));
-      } catch (e) {
-        this.viewerErr = `Invalid JSON: ${loadErrorText(e)}`;
+      const parsed = safeJsonParseResult<unknown>(this.viewerDraft);
+      if (!parsed.ok) {
+        this.viewerErr = `Invalid JSON: ${loadErrorText(parsed.error)}`;
         return;
       }
+      // Canonicalize to compact JSON so the no-change check and the
+      // generated statement both work off the same form.
+      value = compactJson(parsed.value);
     }
     this.viewer = null;
     this.viewerEditing = false;
@@ -1139,18 +1137,17 @@ export class EditFlow {
     if (this.docEditor.stale) return void (this.docEditor.err = 'The result changed. Copy your changes and reopen the document.');
     const { rowIdx } = this.docEditor;
     const ins = this.insert.target;
-    let doc: Record<string, unknown>;
-    try {
-      const parsed: unknown = JSON.parse(this.docEditor.draft);
-      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        this.docEditor.err = 'Document must be a JSON object';
-        return;
-      }
-      doc = parsed as Record<string, unknown>;
-    } catch (e) {
-      this.docEditor.err = `Invalid JSON: ${loadErrorText(e)}`;
+    const res = safeJsonParseResult<unknown>(this.docEditor.draft);
+    if (!res.ok) {
+      this.docEditor.err = `Invalid JSON: ${loadErrorText(res.error)}`;
       return;
     }
+    const parsed = res.value;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      this.docEditor.err = 'Document must be a JSON object';
+      return;
+    }
+    const doc = parsed as Record<string, unknown>;
     const ctx = rowIdx < 0 ? ins && this.ctx({ ...ins, pkCols: [] }) : this.editCtx();
     if (!ctx) return;
     if (rowIdx < 0) {

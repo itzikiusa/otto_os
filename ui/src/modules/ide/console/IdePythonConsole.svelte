@@ -36,7 +36,10 @@
   $effect(() => {
     void pc.entries;
     const el = logEl;
-    if (el && stick) requestAnimationFrame(() => el.scrollTo({ top: el.scrollHeight }));
+    if (el && stick) {
+      const raf = requestAnimationFrame(() => el.scrollTo({ top: el.scrollHeight }));
+      return () => cancelAnimationFrame(raf);
+    }
   });
 
   async function submit(): Promise<void> {

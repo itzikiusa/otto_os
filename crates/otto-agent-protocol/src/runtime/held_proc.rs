@@ -459,7 +459,9 @@ async fn pump_held_inner(
                 if st.proc.as_ref().map(|p| p.epoch) != Some(epoch) {
                     return;
                 }
-                let proc = st.proc.take().expect("checked above");
+                let Some(proc) = st.proc.take() else {
+                    return;
+                };
                 if let ProcTransport::Held { client, .. } = &proc.transport {
                     client.shutdown_fire_and_forget(Duration::ZERO);
                 }
@@ -478,7 +480,9 @@ fn handle_unexpected_holder_disconnect(inner: &Arc<Inner>, live: &Arc<Live>, epo
     if st.proc.as_ref().map(|p| p.epoch) != Some(epoch) {
         return;
     }
-    let mut proc = st.proc.take().expect("checked above");
+    let Some(mut proc) = st.proc.take() else {
+        return;
+    };
     if let ProcTransport::Held { client, .. } = &proc.transport {
         client.shutdown_fire_and_forget(Duration::from_millis(250));
     }

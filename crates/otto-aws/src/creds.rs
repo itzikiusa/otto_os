@@ -227,6 +227,7 @@ fn sso_dir_fingerprint(dir: &Path) -> SsoDirFingerprint {
 struct CachedSsoDir {
     fp: SsoDirFingerprint,
     tokens: HashMap<String, (DateTime<Utc>, bool)>,
+    last_used: Instant,
 }
 
 /// Debounce filesystem stat/readdir checks for `SsoIndex::load` so bursts of
@@ -359,9 +360,10 @@ pub fn sso_tokens_in(dir: &Path) -> HashMap<String, (DateTime<Utc>, bool)> {
     let fp = sso_dir_fingerprint(dir);
     let cache = DIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = guard.get(dir) {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.get_mut(dir) {
             if hit.fp == fp {
+                hit.last_used = Instant::now();
                 return hit.tokens.clone();
             }
         }
@@ -386,7 +388,11 @@ pub fn sso_tokens_in(dir: &Path) -> HashMap<String, (DateTime<Utc>, bool)> {
     {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= 16 && !guard.contains_key(dir) {
-            if let Some(victim) = guard.keys().next().cloned() {
+            if let Some(victim) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
                 guard.remove(&victim);
             }
         }
@@ -395,6 +401,7 @@ pub fn sso_tokens_in(dir: &Path) -> HashMap<String, (DateTime<Utc>, bool)> {
             CachedSsoDir {
                 fp,
                 tokens: best.clone(),
+                last_used: Instant::now(),
             },
         );
     }

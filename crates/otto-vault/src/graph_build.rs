@@ -23,14 +23,15 @@ pub(crate) fn assemble_graph(
         let include_reserved = o.reserved;
         let orphans_ok = o.orphans.unwrap_or(true);
 
-        let mut note_tags: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut note_tags: HashMap<&str, Vec<String>> =
+            HashMap::with_capacity(notes.len().min(tag_rows.len()));
         for (p, tag) in tag_rows {
             note_tags.entry(p.as_str()).or_default().push(tag.clone());
         }
 
-        // Node table: notes first.
-        let mut index: HashMap<String, u32> = HashMap::new();
-        let mut nodes = NodeTable::default();
+        // Node table: notes first (borrowed `&str` keys avoid N path String clones).
+        let mut index: HashMap<&str, u32> = HashMap::with_capacity(notes.len());
+        let mut nodes = NodeTable::with_capacity(notes.len());
         for (p, t, ty, reserved) in notes {
             if *reserved && !include_reserved {
                 continue;
@@ -47,12 +48,12 @@ pub(crate) fn assemble_graph(
                 service,
                 note_tags.remove(p.as_str()).unwrap_or_default(),
             );
-            index.insert(p.clone(), i);
+            index.insert(p.as_str(), i);
         }
 
         let mut edge_list: Vec<(u32, u32)> = Vec::with_capacity(edges_raw.len());
         for (s, d) in edges_raw {
-            let (Some(&si), Some(&di)) = (index.get(s), index.get(d)) else {
+            let (Some(&si), Some(&di)) = (index.get(s.as_str()), index.get(d.as_str())) else {
                 continue;
             };
             if si == di {
@@ -65,7 +66,9 @@ pub(crate) fn assemble_graph(
         if o.ghosts {
             let mut ghost_ix: HashMap<String, u32> = HashMap::new();
             for (src, raw) in ghost_rows {
-                let Some(&si) = index.get(&src) else { continue };
+                let Some(&si) = index.get(src.as_str()) else {
+                    continue;
+                };
                 let trimmed = raw.trim();
                 let key: std::borrow::Cow<'_, str> = if trimmed
                     .bytes()
@@ -78,26 +81,30 @@ pub(crate) fn assemble_graph(
                 let gi = if let Some(&existing) = ghost_ix.get(key.as_ref()) {
                     existing
                 } else {
+                    let key_owned = key.into_owned();
+                    let ghost_path = format!("ghost:{raw}");
                     let gi = nodes.push(
-                        format!("ghost:{raw}"),
-                        raw.clone(),
+                        ghost_path,
+                        raw,
                         NODE_GHOST,
                         TYPE_GHOST.into(),
                         SERVICE_GHOST.into(),
                         Vec::new(),
                     );
-                    ghost_ix.insert(key.into_owned(), gi);
+                    ghost_ix.insert(key_owned, gi);
                     gi
                 };
                 edge_list.push((si, gi));
             }
         }
 
-        // Tag nodes.
+        // Tag nodes (borrowed `&str` keys avoid T String clones).
         if o.tags {
-            let mut tag_ix: HashMap<String, u32> = HashMap::new();
+            let mut tag_ix: HashMap<&str, u32> = HashMap::new();
             for (p, tag) in tag_rows {
-                let Some(&si) = index.get(p) else { continue };
+                let Some(&si) = index.get(p.as_str()) else {
+                    continue;
+                };
                 let ti = if let Some(&existing) = tag_ix.get(tag.as_str()) {
                     existing
                 } else {
@@ -109,7 +116,7 @@ pub(crate) fn assemble_graph(
                         SERVICE_TAGS.into(),
                         Vec::new(),
                     );
-                    tag_ix.insert(tag.clone(), ti);
+                    tag_ix.insert(tag.as_str(), ti);
                     ti
                 };
                 edge_list.push((si, ti));
@@ -123,7 +130,7 @@ pub(crate) fn assemble_graph(
                 .as_deref()
                 .ok_or_else(|| Error::Invalid("local graph requires `path`".into()))?;
             let focus_rel = VaultEngine::check_rel(focus)?;
-            let Some(&fi) = index.get(&focus_rel) else {
+            let Some(&fi) = index.get(focus_rel.as_str()) else {
                 return Err(Error::NotFound(format!("note {focus_rel}")));
             };
             let depth = o.depth.clamp(1, 3);
@@ -231,6 +238,17 @@ pub(crate) struct NodeTable {
 }
 
 impl NodeTable {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            paths: Vec::with_capacity(cap),
+            titles: Vec::with_capacity(cap),
+            flags: Vec::with_capacity(cap),
+            type_raw: Vec::with_capacity(cap),
+            service: Vec::with_capacity(cap),
+            tags: Vec::with_capacity(cap),
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.paths.len()
     }
@@ -254,25 +272,28 @@ impl NodeTable {
         i
     }
 
-    /// Keep only `keep` (order-preserving); returns the old → new index map.
+    /// Keep only `keep` (order-preserving, in-place across all 6 parallel arrays
+    /// using a dense mask instead of 5× HashMap-probing allocations); returns
+    /// the old → new index map.
     pub(crate) fn retain(&mut self, keep: &HashSet<u32>) -> HashMap<u32, u32> {
+        let len = self.paths.len();
+        let mut mask = vec![false; len];
         let mut remap = HashMap::with_capacity(keep.len());
         let mut next = 0u32;
-        let mut i = 0u32;
-        self.paths.retain(|_| {
-            let k = keep.contains(&i);
-            if k {
-                remap.insert(i, next);
+        for (i, slot) in mask.iter_mut().enumerate() {
+            let id = i as u32;
+            if keep.contains(&id) {
+                *slot = true;
+                remap.insert(id, next);
                 next += 1;
             }
-            i += 1;
-            k
-        });
-        self.titles = take_kept(std::mem::take(&mut self.titles), &remap);
-        self.flags = take_kept(std::mem::take(&mut self.flags), &remap);
-        self.type_raw = take_kept(std::mem::take(&mut self.type_raw), &remap);
-        self.service = take_kept(std::mem::take(&mut self.service), &remap);
-        self.tags = take_kept(std::mem::take(&mut self.tags), &remap);
+        }
+        retain_by_mask(&mut self.paths, &mask);
+        retain_by_mask(&mut self.titles, &mask);
+        retain_by_mask(&mut self.flags, &mask);
+        retain_by_mask(&mut self.type_raw, &mask);
+        retain_by_mask(&mut self.service, &mask);
+        retain_by_mask(&mut self.tags, &mask);
         remap
     }
 }
@@ -315,13 +336,14 @@ pub(crate) fn tags_links_sig(note: &crate::prepare::PreparedNote) -> u64 {
     h.finish()
 }
 
-/// Keep the entries whose original index survived into `remap`.
-fn take_kept<T>(v: Vec<T>, remap: &HashMap<u32, u32>) -> Vec<T> {
-    v.into_iter()
-        .enumerate()
-        .filter(|(i, _)| remap.contains_key(&(*i as u32)))
-        .map(|(_, x)| x)
-        .collect()
+/// Retain entries in place using a precomputed O(1) dense mask.
+fn retain_by_mask<T>(v: &mut Vec<T>, mask: &[bool]) {
+    let mut i = 0usize;
+    v.retain(|_| {
+        let keep = mask.get(i).copied().unwrap_or(false);
+        i += 1;
+        keep
+    });
 }
 
 /// Intern a per-node string attribute into ids + a label table.

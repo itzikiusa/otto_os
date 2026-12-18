@@ -23,6 +23,7 @@
   import { onDestroy, untrack } from 'svelte';
   import CodeEditor from '../../lib/components/CodeEditor.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import { safeJsonParseObject } from '../../lib/safeJson';
   import type { DesignArtifact } from '../../lib/api/types';
   import DeviceFrame, { type DeviceKind } from '../../lib/design/DeviceFrame.svelte';
   import DesignBoard from '../../lib/design/DesignBoard.svelte';
@@ -96,12 +97,7 @@
   }
   const canvasDoc = $derived.by<CanvasDoc | null>(() => {
     if (kind !== 'canvas' || !source) return null;
-    try {
-      const d = JSON.parse(source);
-      return d && typeof d === 'object' ? (d as CanvasDoc) : null;
-    } catch {
-      return null;
-    }
+    return safeJsonParseObject<CanvasDoc | null>(source, null);
   });
   type Inner = { kind: 'mermaid' | 'd2' | 'excalidraw' | 'html' | 'svg' | null; src: string };
   function innerOf(doc: CanvasDoc | null, src: string | null): Inner {
@@ -139,12 +135,7 @@
   const previewDoc = $derived.by<CanvasDoc | null>(() => {
     if (kind !== 'canvas') return null;
     if (preview === source) return canvasDoc;
-    try {
-      const d = preview ? JSON.parse(preview) : null;
-      return d && typeof d === 'object' ? (d as CanvasDoc) : null;
-    } catch {
-      return null;
-    }
+    return preview ? safeJsonParseObject<CanvasDoc | null>(preview, null) : null;
   });
   /** What the (non-interactive) previews render: iframe, SVG, diagrams. */
   const shown = $derived<Inner>(preview === source ? inner : innerOf(previewDoc, preview));
@@ -228,11 +219,7 @@
   // ── Brand kit ─────────────────────────────────────────────────────────────
   const brandDoc = $derived.by<Record<string, unknown> | null>(() => {
     if (kind !== 'brand' || !preview) return null;
-    try {
-      return JSON.parse(preview) as Record<string, unknown>;
-    } catch {
-      return null;
-    }
+    return safeJsonParseObject<Record<string, unknown> | null>(preview, null);
   });
   const swatches = $derived(brandColors(brandDoc));
 

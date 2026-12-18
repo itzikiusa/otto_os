@@ -130,7 +130,7 @@
   let pagesLoaded = 0;
   let objLoading = $state(false);
   let objError = $state('');
-  let moreError = $state<{ message: string; append: boolean } | null>(null);
+  let moreError = $state.raw<{ message: string; append: boolean } | null>(null);
   let objectRequest = 0;
   let objFilter = $state('');
   let search = $state<{
@@ -366,7 +366,7 @@
   // short-lived presigned link. Smaller objects use a capped Blob stream.
   const DL_DIR_KEY = 'otto_s3_download_dir';
   let dl = $state<{ key: string; received: number; total: number | null; ctrl: AbortController; daemon?: boolean } | null>(null);
-  let pickDirFor = $state<S3Object | null>(null);
+  let pickDirFor = $state.raw<S3Object | null>(null);
   function lastDir(): string {
     try {
       return localStorage.getItem(DL_DIR_KEY) || '~/Downloads';
@@ -538,7 +538,7 @@
 
   let fileInput = $state<HTMLInputElement | null>(null);
   let dragOver = $state(false);
-  let uploading = $state<{ done: number; total: number; name: string } | null>(null);
+  let uploading = $state.raw<{ done: number; total: number; name: string } | null>(null);
   const uploadBlocked = $derived(
     !canWrite ? 'You don’t have upload access to this bucket' : writeDenied || (uploading ? 'An upload is running' : ''),
   );

@@ -262,7 +262,10 @@ async fn fetch_focus_prs_uncached(
             errors += group.len();
             continue;
         };
-        let ws_name = group[0].remote.owner.clone();
+        let Some(first) = group.first() else {
+            continue;
+        };
+        let ws_name = first.remote.owner.clone();
         let bb = make_bitbucket(acc, tok.clone(), bitbucket_base_override);
         match bb.list_workspace_open_prs(&ws_name).await {
             Ok(prs) => {

@@ -31,9 +31,9 @@
   }
   let { title = 'Choose Folder', start = '', gitOnly = false, files = false, onpick, onclose }: Props = $props();
 
-  let view: FsBrowse | null = $state(null);
+  let view: FsBrowse | null = $state.raw(null);
   let loading = $state(true);
-  let error: BrowseErrorMessage | null = $state(null);
+  let error: BrowseErrorMessage | null = $state.raw(null);
   // Type-to-filter the current listing; "Show hidden" reveals dotfiles
   // (default off — dotfiles are hidden so the listing isn't cluttered).
   let filter = $state('');

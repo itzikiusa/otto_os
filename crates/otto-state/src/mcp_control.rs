@@ -339,6 +339,38 @@ pub struct NewApproval {
 // Registry repo
 // ===========================================================================
 
+macro_rules! mcp_tool_cols {
+    () => {
+        "id, server_id, name, title, description, input_schema_json, \
+         annotations_json, risk_label, injection_risk, mutating, supports_dry_run, enabled, \
+         require_approval, risk_overridden, reviewed_hash, created_at, updated_at"
+    };
+}
+macro_rules! mcp_allowlist_cols {
+    () => {
+        "id, workspace_id, server_id, tool_name, mode, created_by, created_at"
+    };
+}
+macro_rules! mcp_policy_cols {
+    () => {
+        "id, workspace_id, name, enabled, priority, match_json, effect, \
+         reason, created_by, created_at, updated_at"
+    };
+}
+const MCP_CALL_LOG_COLS: &str = "id, workspace_id, server_id, server_name, tool, direction, \
+    caller_user_id, caller_kind, args_redacted_json, decision, decision_reason, risk_label, \
+    injection_risk, dry_run, ok, error, latency_ms, bytes, rows, approval_id, caller_session_id, \
+    created_at";
+macro_rules! mcp_approval_cols {
+    () => {
+        "id, workspace_id, kind, server_id, server_name, tool, title, \
+         detail, args_redacted_json, risk_label, status, requested_by, requested_by_kind, \
+         requested_by_session_id, decided_by, decision_note, created_at, decided_at, consumed_at, \
+         expires_at"
+    };
+}
+const MCP_APPROVAL_COLS: &str = mcp_approval_cols!();
+
 fn parse_vec(s: &str) -> Vec<String> {
     serde_json::from_str(s).unwrap_or_default()
 }
@@ -849,30 +881,42 @@ impl McpToolsRepo {
     }
 
     pub async fn list_for_server(&self, server_id: &Id) -> Result<Vec<McpTool>> {
-        let rows = sqlx::query("SELECT * FROM mcp_tools WHERE server_id = ? ORDER BY name")
-            .bind(server_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("mcp tools"))?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            mcp_tool_cols!(),
+            " FROM mcp_tools WHERE server_id = ? ORDER BY name"
+        ))
+        .bind(server_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("mcp tools"))?;
         rows.iter().map(row_to_tool).collect()
     }
 
     pub async fn get(&self, id: &Id) -> Result<McpTool> {
-        let r = sqlx::query("SELECT * FROM mcp_tools WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("mcp tool"))?;
+        let r = sqlx::query(concat!(
+            "SELECT ",
+            mcp_tool_cols!(),
+            " FROM mcp_tools WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("mcp tool"))?;
         row_to_tool(&r)
     }
 
     pub async fn get_by_name(&self, server_id: &Id, name: &str) -> Result<McpTool> {
-        let r = sqlx::query("SELECT * FROM mcp_tools WHERE server_id = ? AND name = ?")
-            .bind(server_id)
-            .bind(name)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("mcp tool"))?;
+        let r = sqlx::query(concat!(
+            "SELECT ",
+            mcp_tool_cols!(),
+            " FROM mcp_tools WHERE server_id = ? AND name = ?"
+        ))
+        .bind(server_id)
+        .bind(name)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("mcp tool"))?;
         row_to_tool(&r)
     }
 
@@ -934,11 +978,15 @@ impl McpAllowlistRepo {
     }
 
     pub async fn list_for_ws(&self, ws: &Id) -> Result<Vec<McpAllowlistEntry>> {
-        let rows = sqlx::query("SELECT * FROM mcp_allowlist WHERE workspace_id = ?")
-            .bind(ws)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("mcp allowlist"))?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            mcp_allowlist_cols!(),
+            " FROM mcp_allowlist WHERE workspace_id = ?"
+        ))
+        .bind(ws)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("mcp allowlist"))?;
         Ok(rows
             .iter()
             .map(|r| McpAllowlistEntry {
@@ -1067,11 +1115,15 @@ impl McpPolicyRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<McpPolicy> {
-        let r = sqlx::query("SELECT * FROM mcp_policies WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("policy"))?;
+        let r = sqlx::query(concat!(
+            "SELECT ",
+            mcp_policy_cols!(),
+            " FROM mcp_policies WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("policy"))?;
         row_to_policy(&r)
     }
 
@@ -1079,15 +1131,21 @@ impl McpPolicyRepo {
     /// workspace's rules. Ordered by priority for display.
     pub async fn list(&self, ws: Option<&Id>) -> Result<Vec<McpPolicy>> {
         let rows = match ws {
-            Some(w) => sqlx::query(
-                "SELECT * FROM mcp_policies WHERE workspace_id IS NULL OR workspace_id = ? ORDER BY priority, created_at",
-            )
+            Some(w) => sqlx::query(concat!(
+                "SELECT ",
+                mcp_policy_cols!(),
+                " FROM mcp_policies WHERE workspace_id IS NULL OR workspace_id = ? ORDER BY priority, created_at"
+            ))
             .bind(w)
             .fetch_all(&self.pool)
             .await,
-            None => sqlx::query("SELECT * FROM mcp_policies ORDER BY priority, created_at")
-                .fetch_all(&self.pool)
-                .await,
+            None => sqlx::query(concat!(
+                "SELECT ",
+                mcp_policy_cols!(),
+                " FROM mcp_policies ORDER BY priority, created_at"
+            ))
+            .fetch_all(&self.pool)
+            .await,
         }
         .map_err(dberr("policies"))?;
         rows.iter().map(row_to_policy).collect()
@@ -1095,9 +1153,11 @@ impl McpPolicyRepo {
 
     /// Rules that apply to a workspace's evaluation: global + that ws.
     pub async fn list_applicable(&self, ws: &str) -> Result<Vec<McpPolicy>> {
-        let rows = sqlx::query(
-            "SELECT * FROM mcp_policies WHERE enabled = 1 AND (workspace_id IS NULL OR workspace_id = ?) ORDER BY priority, created_at",
-        )
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            mcp_policy_cols!(),
+            " FROM mcp_policies WHERE enabled = 1 AND (workspace_id IS NULL OR workspace_id = ?) ORDER BY priority, created_at"
+        ))
         .bind(ws)
         .fetch_all(&self.pool)
         .await
@@ -1313,7 +1373,7 @@ impl McpCallLogRepo {
     pub async fn list(&self, q: &CallLogQuery) -> Result<Vec<McpCallLogRow>> {
         // Build a parameterized query honoring the workspace restriction (so a
         // non-root caller only sees logs for workspaces they can access).
-        let mut sql = String::from("SELECT * FROM mcp_call_log WHERE 1=1");
+        let mut sql = format!("SELECT {MCP_CALL_LOG_COLS} FROM mcp_call_log WHERE 1=1");
         if let Some(ids) = &q.workspace_ids {
             if ids.is_empty() {
                 return Ok(vec![]); // no accessible workspaces => nothing
@@ -1563,16 +1623,18 @@ impl McpApprovalRepo {
             .begin()
             .await
             .map_err(dberr("create or reuse approval tx"))?;
-        if let Some(existing) = sqlx::query(
-            "SELECT * FROM mcp_approvals
+        if let Some(existing) = sqlx::query(concat!(
+            "SELECT ",
+            mcp_approval_cols!(),
+            " FROM mcp_approvals
              WHERE status = 'pending'
                AND tool IS ? AND args_hash IS ? AND requested_by IS ?
                AND requested_by_session_id IS ?
                AND server_id IS ?
                AND workspace_id IS ?
                AND (expires_at IS NULL OR expires_at > ?)
-             ORDER BY created_at DESC LIMIT 1",
-        )
+             ORDER BY created_at DESC LIMIT 1"
+        ))
         .bind(&n.tool)
         .bind(&n.args_hash)
         .bind(&n.requested_by)
@@ -1599,11 +1661,15 @@ impl McpApprovalRepo {
         .bind(&n.requested_by_session_id).bind(&now)
         .bind(&n.expires_at)
         .execute(&mut *tx).await.map_err(dberr("create approval"))?;
-        let r = sqlx::query("SELECT * FROM mcp_approvals WHERE id = ?")
-            .bind(&id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(dberr("approval"))?;
+        let r = sqlx::query(concat!(
+            "SELECT ",
+            mcp_approval_cols!(),
+            " FROM mcp_approvals WHERE id = ?"
+        ))
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(dberr("approval"))?;
         let row = row_to_approval(&r);
         tx.commit().await.map_err(dberr("commit create approval"))?;
         approval_changed(Some(&row.id), row.workspace_id.as_deref(), &row.status);
@@ -1611,11 +1677,15 @@ impl McpApprovalRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<McpApproval> {
-        let r = sqlx::query("SELECT * FROM mcp_approvals WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("approval"))?;
+        let r = sqlx::query(concat!(
+            "SELECT ",
+            mcp_approval_cols!(),
+            " FROM mcp_approvals WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("approval"))?;
         Ok(row_to_approval(&r))
     }
 
@@ -1623,11 +1693,13 @@ impl McpApprovalRepo {
     /// step's thread shows "Needs you" for them), oldest first.
     pub async fn pending_for_session(&self, session_id: &str) -> Result<Vec<McpApproval>> {
         let now = fmt(Utc::now());
-        let rows = sqlx::query(
-            "SELECT * FROM mcp_approvals WHERE requested_by_session_id = ? \
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            mcp_approval_cols!(),
+            " FROM mcp_approvals WHERE requested_by_session_id = ? \
              AND status = 'pending' AND (expires_at IS NULL OR expires_at > ?) \
-             ORDER BY created_at",
-        )
+             ORDER BY created_at"
+        ))
         .bind(session_id)
         .bind(&now)
         .fetch_all(&self.pool)
@@ -1645,9 +1717,11 @@ impl McpApprovalRepo {
         let now = fmt(Utc::now());
         let mut out = Vec::new();
         for chunk in session_ids.chunks(400) {
-            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "SELECT * FROM mcp_approvals WHERE status = 'pending' AND requested_by_session_id IN (",
-            );
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(concat!(
+                "SELECT ",
+                mcp_approval_cols!(),
+                " FROM mcp_approvals WHERE status = 'pending' AND requested_by_session_id IN ("
+            ));
             let mut sep = qb.separated(", ");
             for id in chunk {
                 sep.push_bind(id.as_str());
@@ -1703,26 +1777,34 @@ impl McpApprovalRepo {
         Ok(rows.iter().map(row_to_approval).collect())
     }
 
-    /// Several approvals in ONE statement (perf W4: the personal-agent
-    /// activity feed did one `get` per waiting item). Missing ids are simply
+    /// Several approvals in chunked statements (perf W4: the personal-agent
+    /// activity feed did one `get` per waiting item; chunked at 500 so large
+    /// lists never exceed SQLite's bind-variable limit). Missing ids are simply
     /// absent; order is unspecified.
     pub async fn get_many(&self, ids: &[String]) -> Result<Vec<McpApproval>> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
-        let q = format!(
-            "SELECT * FROM mcp_approvals WHERE id IN ({})",
-            vec!["?"; ids.len()].join(",")
-        );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(q.as_str()));
-        for id in ids {
-            query = query.bind(id);
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(concat!(
+                "SELECT ",
+                mcp_approval_cols!(),
+                " FROM mcp_approvals WHERE id IN ("
+            ));
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id.as_str());
+            }
+            qb.push(")");
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("approvals"))?;
+            out.extend(rows.iter().map(row_to_approval));
         }
-        let rows = query
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("approvals"))?;
-        Ok(rows.iter().map(row_to_approval).collect())
+        Ok(out)
     }
 
     pub async fn list(
@@ -1746,7 +1828,7 @@ impl McpApprovalRepo {
             let _ = self.expire_stale().await;
         }
         let now = fmt(Utc::now());
-        let mut sql = String::from("SELECT * FROM mcp_approvals WHERE 1=1");
+        let mut sql = format!("SELECT {MCP_APPROVAL_COLS} FROM mcp_approvals WHERE 1=1");
         if let Some(ids) = workspace_ids {
             if ids.is_empty() {
                 return Ok(vec![]);

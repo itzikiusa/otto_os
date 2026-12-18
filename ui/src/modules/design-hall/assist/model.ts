@@ -156,7 +156,7 @@ export function mergeTurns(local: DesignAssistTurn[], fetched: DesignAssistTurn[
   for (const l of byId.values()) {
     out.push(known?.has(l.turn_id) && !isTerminal(l.status) ? { ...l, status: 'failed', error: LOST_TURN_ERROR } : l);
   }
-  return out.sort((a, b) => b.started_at.localeCompare(a.started_at));
+  return out.sort((a, b) => (a.started_at < b.started_at ? 1 : a.started_at > b.started_at ? -1 : 0));
 }
 
 /** What a Studio3D agent poll found for its turn: keep waiting, or the toast
@@ -570,7 +570,7 @@ export function buildThread(turns: DesignAssistTurn[], runs: DesignVariantRun[])
     const starts = (r.turns.length ? r.turns.map((t) => t.started_at) : r.versions.map((v) => v.created_at)).sort();
     items.push({ kind: 'run', at: starts[0] ?? '', run: r });
   }
-  return items.sort((a, b) => a.at.localeCompare(b.at));
+  return items.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
 }
 
 // ── Learning ────────────────────────────────────────────────────────────────

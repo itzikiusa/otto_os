@@ -89,10 +89,22 @@ fn row_to_task(r: &sqlx::sqlite::SqliteRow) -> Result<AgentTask> {
 /// A user-added "Fix the  Login bug" and the agent's later "fix the login bug"
 /// are the same task and must keep one row.
 pub fn normalize_title(t: &str) -> String {
-    t.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    let mut out = String::with_capacity(t.len());
+    for word in t.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if word.is_ascii() {
+            for b in word.bytes() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            for ch in word.chars() {
+                out.extend(ch.to_lowercase());
+            }
+        }
+    }
+    out
 }
 
 /// A task row still waiting for its nudge prompt (design §4.5).
@@ -158,11 +170,14 @@ impl ActivityRepo {
     }
 
     pub async fn get_trail(&self, id: &Id) -> Result<TrailEvent> {
-        let r = sqlx::query("SELECT * FROM agent_trail WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("trail entry"))?;
+        let r = sqlx::query(
+            "SELECT id, session_id, workspace_id, ts, source, kind, level, summary, detail_json \
+             FROM agent_trail WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("trail entry"))?;
         row_to_trail(&r)
     }
 
@@ -385,7 +400,8 @@ impl ActivityRepo {
     /// UI can append. (Query newest-first with LIMIT, then reverse.)
     pub async fn list_trail(&self, session_id: &Id, limit: i64) -> Result<Vec<TrailEvent>> {
         let rows = sqlx::query(
-            "SELECT * FROM agent_trail WHERE session_id = ?
+            "SELECT id, session_id, workspace_id, ts, source, kind, level, summary, detail_json \
+             FROM agent_trail WHERE session_id = ?
              ORDER BY ts DESC, id DESC LIMIT ?",
         )
         .bind(session_id)
@@ -403,7 +419,9 @@ impl ActivityRepo {
     /// Tasks for a session in display order (position ASC).
     pub async fn list_tasks(&self, session_id: &Id) -> Result<Vec<AgentTask>> {
         let rows = sqlx::query(
-            "SELECT * FROM agent_tasks WHERE session_id = ? ORDER BY position ASC, id ASC",
+            "SELECT id, session_id, workspace_id, ext_id, title, status, position, created_at, \
+                    updated_at, source, description, nudge_pending, nudged_at \
+             FROM agent_tasks WHERE session_id = ? ORDER BY position ASC, id ASC",
         )
         .bind(session_id)
         .fetch_all(&self.pool)
@@ -680,11 +698,15 @@ impl ActivityRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("insert user task"))?;
-        let r = sqlx::query("SELECT * FROM agent_tasks WHERE id = ?")
-            .bind(&id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("task"))?;
+        let r = sqlx::query(
+            "SELECT id, session_id, workspace_id, ext_id, title, status, position, created_at, \
+                    updated_at, source, description, nudge_pending, nudged_at \
+             FROM agent_tasks WHERE id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("task"))?;
         row_to_task(&r)
     }
 

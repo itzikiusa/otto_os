@@ -97,11 +97,15 @@ impl VaultDocsRunsRepo {
     }
 
     pub async fn get(&self, id: &str) -> Result<Option<VaultDocsRunRow>> {
-        let row = sqlx::query("SELECT * FROM vault_docs_runs WHERE id = ?1")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("get vault docs run"))?;
+        let row = sqlx::query(
+            "SELECT id, vault_id, ws_id, kind, state, prompt, target_dir, note_path, \
+                    payload, started_at, finished_at, updated_at \
+             FROM vault_docs_runs WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("get vault docs run"))?;
         Ok(row.as_ref().map(row_to_run))
     }
 
@@ -116,7 +120,9 @@ impl VaultDocsRunsRepo {
         limit: i64,
     ) -> Result<Vec<VaultDocsRunRow>> {
         let rows = sqlx::query(
-            "SELECT * FROM vault_docs_runs WHERE vault_id = ?1 AND ws_id = ?3
+            "SELECT id, vault_id, ws_id, kind, state, prompt, target_dir, note_path, \
+                    payload, started_at, finished_at, updated_at \
+             FROM vault_docs_runs WHERE vault_id = ?1 AND ws_id = ?3
              ORDER BY started_at DESC, id DESC LIMIT ?2",
         )
         .bind(vault_id)
@@ -136,7 +142,9 @@ impl VaultDocsRunsRepo {
         note_path: &str,
     ) -> Result<Option<VaultDocsRunRow>> {
         let row = sqlx::query(
-            "SELECT * FROM vault_docs_runs
+            "SELECT id, vault_id, ws_id, kind, state, prompt, target_dir, note_path, \
+                    payload, started_at, finished_at, updated_at \
+             FROM vault_docs_runs
              WHERE vault_id = ?1 AND kind = 'refine' AND note_path = ?2
              ORDER BY started_at DESC, id DESC LIMIT 1",
         )
@@ -158,7 +166,9 @@ impl VaultDocsRunsRepo {
         creator: &str,
     ) -> Result<Option<VaultDocsRunRow>> {
         let row = sqlx::query(
-            "SELECT r.* FROM vault_docs_runs r JOIN sessions s
+            "SELECT r.id, r.vault_id, r.ws_id, r.kind, r.state, r.prompt, r.target_dir, \
+                    r.note_path, r.payload, r.started_at, r.finished_at, r.updated_at \
+             FROM vault_docs_runs r JOIN sessions s
              ON s.id = CASE WHEN json_valid(r.payload) THEN json_extract(r.payload, '$.agents[0].session_id') END
              WHERE r.vault_id=?1 AND r.kind='refine' AND r.note_path=?2
              AND r.ws_id=?3 AND s.workspace_id=?3 AND s.created_by=?4
@@ -181,7 +191,9 @@ impl VaultDocsRunsRepo {
     /// Every non-terminal row — the startup interrupted-sweep input.
     pub async fn list_unfinished(&self) -> Result<Vec<VaultDocsRunRow>> {
         let rows = sqlx::query(
-            "SELECT * FROM vault_docs_runs
+            "SELECT id, vault_id, ws_id, kind, state, prompt, target_dir, note_path, \
+                    payload, started_at, finished_at, updated_at \
+             FROM vault_docs_runs
              WHERE state IN ('running', 'summarizing', 'reviewing', 'revising')",
         )
         .fetch_all(&self.pool)

@@ -5,6 +5,7 @@
 // same keys a chat message with the same values gives the run. JSON is the
 // escape hatch: keys without a field live there only.
 import { findPlaceholder } from '../runInput.ts';
+import { safeJsonParse, safeJsonParseResult } from '../../../lib/safeJson.ts';
 
 type Input = Record<string, unknown>;
 
@@ -139,7 +140,7 @@ function split(fields: readonly StartField[], input: Input, drop: (k: string) =>
       const text = typeof v === 'object' ? JSON.stringify(v) : String(v);
       values[k] = text;
       // A JSON copy, not structuredClone: `v` can be a Svelte state proxy.
-      typed[k] = { raw: typeof v === 'object' ? JSON.parse(text) : v, text };
+      typed[k] = { raw: typeof v === 'object' ? safeJsonParse<unknown>(text, v) : v, text };
     }
   }
   // The message doubles as the prompt: the prompt is not a key of its own.
@@ -163,12 +164,11 @@ export function prefill(fields: readonly StartField[], input: unknown): FormStat
 export function fromJson(fields: readonly StartField[], text: string): FormState | { error: string } {
   const t = text.trim();
   if (!t) return { values: {}, extra: {} };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(t);
-  } catch (e) {
-    return { error: `The input isn’t valid JSON (${e instanceof Error ? e.message : 'parse error'}).` };
+  const res = safeJsonParseResult<unknown>(t);
+  if (!res.ok) {
+    return { error: `The input isn’t valid JSON (${res.error instanceof Error ? res.error.message : 'parse error'}).` };
   }
+  const parsed = res.value;
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { error: 'The input must be a JSON object: { "key": value, … }.' };
   return split(fields, parsed as Input, () => false);
 }
@@ -176,7 +176,7 @@ export function fromJson(fields: readonly StartField[], text: string): FormState
 function resolveTypedValue(raw: string, entry: TypedFieldEntry): unknown {
   // Parse the text, not structuredClone(raw): the form is deep $state, so
   // `raw` is a proxy the browser refuses to clone.
-  if (raw === entry.text.trim()) return typeof entry.raw === 'object' ? JSON.parse(entry.text) : entry.raw;
+  if (raw === entry.text.trim()) return typeof entry.raw === 'object' ? safeJsonParse<unknown>(entry.text, entry.raw) : entry.raw;
   if (typeof entry.raw === 'boolean') {
     if (raw === 'true') return true;
     if (raw === 'false') return false;
@@ -186,12 +186,10 @@ function resolveTypedValue(raw: string, entry: TypedFieldEntry): unknown {
       if (Number.isFinite(n)) return n;
     }
   } else if (typeof entry.raw === 'object' && entry.raw !== null) {
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (Array.isArray(entry.raw) === Array.isArray(parsed) && typeof parsed === 'object' && parsed !== null) {
-        return parsed;
-      }
-    } catch { /* fall back to text if no longer JSON */ }
+    const res = safeJsonParseResult<unknown>(raw);
+    if (res.ok && Array.isArray(entry.raw) === Array.isArray(res.value) && typeof res.value === 'object' && res.value !== null) {
+      return res.value;
+    }
   }
   return raw;
 }

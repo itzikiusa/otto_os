@@ -444,14 +444,17 @@ async fn post_target(
     }
     tally.overflow += more.len();
     let general = |title: &str, items: &[&ReviewComment]| {
-        let mut body = format!("**{title}**\n\n");
+        use std::fmt::Write as _;
+        let mut body = String::with_capacity(title.len() + 8 + items.len() * 96);
+        let _ = writeln!(body, "**{title}**\n");
         for c in items {
-            body.push_str(&format!(
-                "- [{}] {} {}\n",
+            let _ = writeln!(
+                body,
+                "- [{}] {} {}",
                 sev(c.severity),
                 cite(c),
                 c.body.trim()
-            ));
+            );
         }
         body
     };
@@ -609,29 +612,36 @@ fn summary_body(
         .unwrap_or_else(|| out.get("score").map_or("—".into(), |s| s.to_string()));
     let score = score.strip_suffix("/100").unwrap_or(&score);
     let threshold = out.get("threshold").and_then(Value::as_u64).unwrap_or(80);
-    md.push_str(&format!(
-        "**Review {verdict}** — score {score}/100 (pass ≥ {threshold})\n\n"
-    ));
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        md,
+        "**Review {verdict}** — score {score}/100 (pass ≥ {threshold})\n"
+    );
     let count = |s: CommentSeverity| {
         out["severity"][sev(s)]
             .as_u64()
             .unwrap_or_else(|| review.comments.iter().filter(|c| c.severity == s).count() as u64)
     };
-    md.push_str(&format!(
-        "Findings: {} bug · {} warn · {} info\n",
+    let _ = writeln!(
+        md,
+        "Findings: {} bug · {} warn · {} info",
         count(CommentSeverity::Bug),
         count(CommentSeverity::Warn),
         count(CommentSeverity::Info)
-    ));
+    );
     if let Some(h) = head {
-        md.push_str(&format!("Reviewed HEAD: `{h}`\n"));
+        let _ = writeln!(md, "Reviewed HEAD: `{h}`");
     }
     match url {
-        Some(u) => md.push_str(&format!("PR: [#{number}]({u})\n")),
-        None => md.push_str(&format!("PR: #{number}\n")),
+        Some(u) => {
+            let _ = writeln!(md, "PR: [#{number}]({u})");
+        }
+        None => {
+            let _ = writeln!(md, "PR: #{number}");
+        }
     }
     for (name, text) in &opts.files {
-        md.push_str(&format!("\n---\n\n**{name}**\n\n{}\n", text.trim()));
+        let _ = writeln!(md, "\n---\n\n**{name}**\n\n{}", text.trim());
     }
     md
 }

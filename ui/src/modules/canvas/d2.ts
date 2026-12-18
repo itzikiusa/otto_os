@@ -13,6 +13,7 @@
 import { createRenderQueue, isStaleResult, type Stale } from '../../lib/render/renderQueue';
 import { loadErrorText } from '../../lib/loadError';
 import { sanitizeD2Svg } from './svgSanitize';
+import { safeJsonParseArray } from '../../lib/safeJson.ts';
 
 type D2CompileOptions = { sketch?: boolean; themeID?: number };
 export type D2Api = {
@@ -119,14 +120,10 @@ function invalidateTransport(api: D2Api, error: unknown): void {
 /** A compile error's `.message` is a JSON array of `{errmsg}` — flatten it into
  *  one readable line; fall back to the raw message for anything else. */
 function friendlyError(raw: string): string {
-  try {
-    const parsed = JSON.parse(raw) as Array<{ errmsg?: string }>;
-    if (Array.isArray(parsed) && parsed.length) {
-      const msgs = parsed.map((e) => e.errmsg).filter((m): m is string => !!m);
-      if (msgs.length) return msgs.join('; ');
-    }
-  } catch {
-    /* not JSON — fall through */
+  const parsed = safeJsonParseArray<{ errmsg?: string }>(raw, []);
+  if (parsed.length) {
+    const msgs = parsed.map((e) => e.errmsg).filter((m): m is string => !!m);
+    if (msgs.length) return msgs.join('; ');
   }
   return raw.replace(/^Error:\s*/, '').trim() || 'Diagram error';
 }

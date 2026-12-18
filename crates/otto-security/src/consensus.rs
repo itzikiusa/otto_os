@@ -100,14 +100,16 @@ pub fn canonical_cwe(raw: &str) -> String {
         "CWE-345" | "CWE-347" => "CWE-347",
         // Prototype pollution / mass assignment family
         "CWE-1321" | "CWE-915" => "CWE-1321",
-        // ReDoS / uncontrolled resource consumption family
-        "CWE-1333" | "CWE-400" => "CWE-1333",
+        // ReDoS / uncontrolled resource consumption / missing resource limits family
+        "CWE-1333" | "CWE-400" | "CWE-770" => "CWE-1333",
         // Unsafe deserialization family
         "CWE-502" => "CWE-502",
         // CI/CD supply-chain / untrusted functionality inclusion family
         "CWE-829" | "CWE-494" => "CWE-829",
-        // Excessive privileges / permissions family
-        "CWE-250" | "CWE-732" => "CWE-732",
+        // Excessive privileges / improper access control / permissions family (IaC + GHA)
+        "CWE-250" | "CWE-284" | "CWE-732" => "CWE-732",
+        // Missing encryption / cleartext storage or transmission family (IaC)
+        "CWE-311" | "CWE-312" | "CWE-319" => "CWE-311",
         // Memory corruption / buffer / unsafe transmute family
         "CWE-119" | "CWE-120" | "CWE-125" | "CWE-787" => "CWE-119",
         other => other,
@@ -235,6 +237,19 @@ fn classify_secret_family(finding: &Finding) -> SecretFamily {
     }
 }
 
+fn normalize_version(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .filter(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        .unwrap_or(trimmed);
+    Some(stripped.to_ascii_lowercase())
+}
+
 #[derive(Debug, Clone)]
 struct Signature {
     engine: String,
@@ -243,6 +258,7 @@ struct Signature {
     cwes: BTreeSet<String>,
     advisories: BTreeSet<String>,
     package: Option<String>,
+    installed_version: Option<String>,
     rule_norm: String,
     is_secret: bool,
     secret_family: SecretFamily,
@@ -294,6 +310,7 @@ impl Signature {
             .as_deref()
             .map(|p| p.trim().to_ascii_lowercase())
             .filter(|p| !p.is_empty());
+        let installed_version = normalize_version(f.installed_version.as_deref());
 
         let rule_norm = f.rule.trim().to_ascii_lowercase();
         let is_secret = f.check == Check::Secret || cwes.contains("CWE-798");
@@ -310,6 +327,7 @@ impl Signature {
             cwes,
             advisories,
             package,
+            installed_version,
             rule_norm,
             is_secret,
             secret_family,
@@ -378,8 +396,47 @@ fn infer_cwe_from_rule(rule: &str, title: &str, check: Check) -> Option<&'static
         Some("CWE-347")
     } else if hay.contains("ssti") || hay.contains("template-injection") {
         Some("CWE-94")
-    } else if hay.contains("unpinned-action") || hay.contains("pwn-request") {
+    } else if hay.contains("unpinned-action")
+        || hay.contains("pwn-request")
+        || hay.contains("unpinned-image")
+        || hay.contains("ds001")
+        || hay.contains("ds005")
+        || hay.contains("ksv013")
+        || hay.contains("latest tag")
+    {
         Some("CWE-829")
+    } else if hay.contains("ds002")
+        || hay.contains("ksv001")
+        || hay.contains("ksv003")
+        || hay.contains("ksv009")
+        || hay.contains("ksv010")
+        || hay.contains("ksv012")
+        || hay.contains("ksv014")
+        || hay.contains("ksv017")
+        || hay.contains("ksv022")
+        || hay.contains("privileged")
+        || hay.contains("root-user")
+        || hay.contains("run-as-root")
+        || hay.contains("public-s3")
+        || hay.contains("publicly-accessible")
+        || hay.contains("publicly_accessible")
+        || hay.contains("wildcard-iam")
+        || hay.contains("unrestricted-ingress")
+        || hay.contains("expose-ssh")
+    {
+        Some("CWE-732")
+    } else if hay.contains("unencrypted")
+        || hay.contains("storage_encrypted")
+        || hay.contains("encryption at rest")
+    {
+        Some("CWE-311")
+    } else if hay.contains("resource-limit")
+        || hay.contains("ksv011")
+        || hay.contains("ksv018")
+        || hay.contains("cpu limit")
+        || hay.contains("memory limit")
+    {
+        Some("CWE-1333")
     } else if hay.contains("transmute") {
         Some("CWE-119")
     } else {
@@ -398,6 +455,13 @@ fn packages_compatible(a: &Option<String>, b: &Option<String>) -> bool {
     }
 }
 
+fn versions_compatible(a: &Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (Some(va), Some(vb)) => va == vb,
+        _ => true,
+    }
+}
+
 fn sets_intersect(a: &BTreeSet<String>, b: &BTreeSet<String>) -> bool {
     if a.len() <= b.len() {
         a.iter().any(|x| b.contains(x))
@@ -411,6 +475,7 @@ struct Cluster {
     cwes: BTreeSet<String>,
     advisories: BTreeSet<String>,
     package: Option<String>,
+    installed_version: Option<String>,
     is_secret: bool,
     secret_family: SecretFamily,
     member_indices: Vec<usize>,
@@ -423,6 +488,7 @@ impl Cluster {
             cwes: sig.cwes.clone(),
             advisories: sig.advisories.clone(),
             package: sig.package.clone(),
+            installed_version: sig.installed_version.clone(),
             is_secret: sig.is_secret,
             secret_family: sig.secret_family,
             member_indices: vec![idx],
@@ -453,6 +519,7 @@ impl Cluster {
             && !cand_sig.advisories.is_empty()
             && sets_intersect(&self.advisories, &cand_sig.advisories)
             && packages_compatible(&self.package, &cand_sig.package)
+            && versions_compatible(&self.installed_version, &cand_sig.installed_version)
         {
             let lines_ok = match (self.anchor_span, cand_sig.span) {
                 (Some(a), Some(b)) => spans_within(a, b, LINE_TOLERANCE),
@@ -549,6 +616,9 @@ impl Cluster {
         if self.package.is_none() {
             self.package = sig.package.clone();
         }
+        if self.installed_version.is_none() {
+            self.installed_version = sig.installed_version.clone();
+        }
         if !self.secret_family.is_specific() && sig.secret_family.is_specific() {
             self.secret_family = sig.secret_family;
         }
@@ -621,14 +691,15 @@ fn engine_priority(engine: &str) -> u8 {
         "gitleaks" => 3,
         "otto-secrets" => 4,
         "otto-gha" => 5,
-        "gosec" => 6,
-        "osv" | "osv-scanner" => 7,
-        "cargo-audit" => 8,
-        "grype" => 9,
-        "govulncheck" => 10,
-        "nuclei" => 11,
-        "owasp-zap" => 12,
-        _ => 13,
+        "otto-iac" => 6,
+        "gosec" => 7,
+        "osv" | "osv-scanner" => 8,
+        "cargo-audit" => 9,
+        "grype" => 10,
+        "govulncheck" => 11,
+        "nuclei" => 12,
+        "owasp-zap" => 13,
+        _ => 14,
     }
 }
 
@@ -663,19 +734,23 @@ fn manifest_dir_key(norm_path: &str) -> String {
 }
 
 /// Deterministic Union-Find for transitive SCA advisory alias closure
-/// (`CVE <-> GHSA <-> RUSTSEC <-> PYSEC <-> GO`), guarded by package compatibility
-/// so multi-package CVEs never collapse distinct dependencies.
+/// (`CVE <-> GHSA <-> RUSTSEC <-> PYSEC <-> GO`), guarded by BOTH package and
+/// installed-version compatibility so multi-package CVEs and multi-version
+/// installs (`lodash@4.17.15` vs `lodash@4.17.20`) never collapse.
 struct AdvisoryDsu {
     parent: Vec<usize>,
     pkg: Vec<Option<String>>,
+    ver: Vec<Option<String>>,
 }
 
 impl AdvisoryDsu {
-    fn new(pkgs: Vec<Option<String>>) -> Self {
+    fn new(pkgs: Vec<Option<String>>, vers: Vec<Option<String>>) -> Self {
         let n = pkgs.len();
+        debug_assert_eq!(n, vers.len());
         Self {
             parent: (0..n).collect(),
             pkg: pkgs,
+            ver: vers,
         }
     }
 
@@ -694,6 +769,7 @@ impl AdvisoryDsu {
             return true;
         }
         packages_compatible(&self.pkg[ra], &self.pkg[rb])
+            && versions_compatible(&self.ver[ra], &self.ver[rb])
     }
 
     fn union(&mut self, a: usize, b: usize) {
@@ -707,6 +783,9 @@ impl AdvisoryDsu {
         self.parent[drop] = keep;
         if self.pkg[keep].is_none() {
             self.pkg[keep] = self.pkg[drop].clone();
+        }
+        if self.ver[keep].is_none() {
+            self.ver[keep] = self.ver[drop].clone();
         }
     }
 }
@@ -1014,6 +1093,7 @@ pub fn cluster_and_deduplicate(findings: &mut Vec<Finding>) -> ConsensusStats {
             sigs[a]
                 .package
                 .cmp(&sigs[b].package)
+                .then_with(|| sigs[a].installed_version.cmp(&sigs[b].installed_version))
                 .then_with(|| sigs[a].advisories.cmp(&sigs[b].advisories))
                 .then_with(|| findings[a].severity.cmp(&findings[b].severity))
                 .then_with(|| {
@@ -1023,7 +1103,11 @@ pub fn cluster_and_deduplicate(findings: &mut Vec<Finding>) -> ConsensusStats {
         });
 
         let pkgs: Vec<Option<String>> = indices.iter().map(|&i| sigs[i].package.clone()).collect();
-        let mut dsu = AdvisoryDsu::new(pkgs);
+        let vers: Vec<Option<String>> = indices
+            .iter()
+            .map(|&i| sigs[i].installed_version.clone())
+            .collect();
+        let mut dsu = AdvisoryDsu::new(pkgs, vers);
 
         let mut fp_index: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         let mut adv_index: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -1042,16 +1126,106 @@ pub fn cluster_and_deduplicate(findings: &mut Vec<Finding>) -> ConsensusStats {
                 dsu.union(w[0], w[1]);
             }
         }
+        // O(K) grouping by `(pkg_lower, installed_version)` per advisory bucket instead
+        // of O(K^2) pairwise checks, while handling version-less or package-less entries
+        // cleanly without ever bridging two distinct versions or distinct packages.
         for positions in adv_index.values() {
             if positions.len() < 2 {
                 continue;
             }
-            for i in 0..positions.len() {
-                for j in (i + 1)..positions.len() {
-                    let a = positions[i];
-                    let b = positions[j];
-                    if dsu.find(a) != dsu.find(b) && dsu.can_union(a, b) {
-                        dsu.union(a, b);
+            let mut exact_groups: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+            let mut exact_by_pkg: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+            let mut pkg_only: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+            let mut ver_only: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+            let mut wildcards: Vec<usize> = Vec::new();
+
+            for &pos in positions {
+                let sig = &sigs[indices[pos]];
+                match (sig.package.as_deref(), sig.installed_version.as_deref()) {
+                    (Some(p), Some(v)) => {
+                        exact_groups.entry((p, v)).or_default().push(pos);
+                    }
+                    (Some(p), None) => {
+                        pkg_only.entry(p).or_default().push(pos);
+                    }
+                    (None, Some(v)) => {
+                        ver_only.entry(v).or_default().push(pos);
+                    }
+                    (None, None) => {
+                        wildcards.push(pos);
+                    }
+                }
+            }
+
+            // 1. Linear union inside every exact `(pkg, version)` group.
+            for ((pkg, _ver), group) in &exact_groups {
+                for w in group.windows(2) {
+                    if dsu.can_union(w[0], w[1]) {
+                        dsu.union(w[0], w[1]);
+                    }
+                }
+                exact_by_pkg.entry(*pkg).or_default().push(group[0]);
+            }
+
+            // 2. Linear union for `(Some(pkg), None)` entries; attach to the exact
+            //    version group only when that package has a single unambiguous version.
+            for (pkg, group) in &pkg_only {
+                for w in group.windows(2) {
+                    if dsu.can_union(w[0], w[1]) {
+                        dsu.union(w[0], w[1]);
+                    }
+                }
+                if let Some(exact_reps) = exact_by_pkg.get(pkg) {
+                    if exact_reps.len() == 1 && dsu.can_union(exact_reps[0], group[0]) {
+                        dsu.union(exact_reps[0], group[0]);
+                    }
+                }
+            }
+
+            // 3. Linear union for `(None, Some(ver))` entries; attach if there is a
+            //    single compatible `(pkg, ver)` representative for that version.
+            for (ver, group) in &ver_only {
+                for w in group.windows(2) {
+                    if dsu.can_union(w[0], w[1]) {
+                        dsu.union(w[0], w[1]);
+                    }
+                }
+                let mut matching_reps = exact_groups
+                    .iter()
+                    .filter(|((_, v), _)| v == ver)
+                    .map(|(_, g)| g[0]);
+                if let (Some(first), None) = (matching_reps.next(), matching_reps.next()) {
+                    if dsu.can_union(first, group[0]) {
+                        dsu.union(first, group[0]);
+                    }
+                }
+            }
+
+            // 4. Linear union for `(None, None)` wildcard entries; attach if there is a
+            //    single unambiguous group in this advisory bucket.
+            if !wildcards.is_empty() {
+                for w in wildcards.windows(2) {
+                    if dsu.can_union(w[0], w[1]) {
+                        dsu.union(w[0], w[1]);
+                    }
+                }
+                let total_named = exact_groups.len()
+                    + pkg_only
+                        .keys()
+                        .filter(|p| !exact_by_pkg.contains_key(*p))
+                        .count()
+                    + ver_only.len();
+                if total_named == 1 {
+                    let rep = exact_groups
+                        .values()
+                        .next()
+                        .or_else(|| pkg_only.values().next())
+                        .or_else(|| ver_only.values().next())
+                        .map(|g| g[0]);
+                    if let Some(r) = rep {
+                        if dsu.can_union(r, wildcards[0]) {
+                            dsu.union(r, wildcards[0]);
+                        }
                     }
                 }
             }
@@ -1791,5 +1965,119 @@ mod tests {
         assert!(x_net.cve_ids.contains(&"CVE-2025-5678".to_string()));
         assert!(x_net.cve_ids.contains(&"GO-2025-0001".to_string()));
         assert!(x_net.cve_ids.contains(&"GHSA-1111-2222-3333".to_string()));
+    }
+
+    #[test]
+    fn advisory_dsu_keeps_multi_version_installs_distinct_while_corroborating_same_version() {
+        // Two different installed versions of `lodash` sharing the same CVE in `package-lock.json`
+        // must stay distinct, while Trivy + OSV-Scanner on the SAME `(lodash, 4.17.15)` merge!
+        let mut trivy_15 = make_finding(
+            "trivy",
+            Check::Vulnerability,
+            Severity::High,
+            "package-lock.json",
+            Some(120),
+            "CVE-2021-23337",
+            &[],
+            &["CVE-2021-23337"],
+        );
+        trivy_15.package_name = Some("lodash".into());
+        trivy_15.installed_version = Some("4.17.15".into());
+
+        let mut osv_15 = make_finding(
+            "osv-scanner",
+            Check::Vulnerability,
+            Severity::High,
+            "package-lock.json",
+            None,
+            "GHSA-35jh-r3h4-6jhm",
+            &[],
+            &["GHSA-35jh-r3h4-6jhm", "CVE-2021-23337"],
+        );
+        osv_15.package_name = Some("lodash".into());
+        osv_15.installed_version = Some("4.17.15".into());
+
+        let mut trivy_20 = make_finding(
+            "trivy",
+            Check::Vulnerability,
+            Severity::High,
+            "package-lock.json",
+            Some(480),
+            "CVE-2021-23337",
+            &[],
+            &["CVE-2021-23337"],
+        );
+        trivy_20.package_name = Some("lodash".into());
+        trivy_20.installed_version = Some("4.17.20".into());
+
+        let mut grype_20 = make_finding(
+            "grype",
+            Check::Vulnerability,
+            Severity::High,
+            "package-lock.json",
+            Some(480),
+            "GHSA-35jh-r3h4-6jhm",
+            &[],
+            &["GHSA-35jh-r3h4-6jhm", "CVE-2021-23337"],
+        );
+        grype_20.package_name = Some("lodash".into());
+        grype_20.installed_version = Some("4.17.20".into());
+
+        let mut findings = vec![trivy_15, osv_15, trivy_20, grype_20];
+        let stats = cluster_and_deduplicate(&mut findings);
+
+        assert_eq!(
+            findings.len(),
+            2,
+            "lodash@4.17.15 and lodash@4.17.20 must stay distinct"
+        );
+        assert_eq!(stats.corroborated_findings, 2);
+
+        let v15 = findings
+            .iter()
+            .find(|f| f.installed_version.as_deref() == Some("4.17.15"))
+            .expect("lodash@4.17.15 present");
+        let v20 = findings
+            .iter()
+            .find(|f| f.installed_version.as_deref() == Some("4.17.20"))
+            .expect("lodash@4.17.20 present");
+        assert_eq!(corroborated_engines(v15), vec!["osv-scanner"]);
+        assert_eq!(corroborated_engines(v20), vec!["grype"]);
+    }
+
+    #[test]
+    fn iac_cwe_aliases_corroborate_otto_iac_with_trivy_misconfig() {
+        assert_eq!(canonical_cwe("CWE-284"), "CWE-732");
+        assert_eq!(canonical_cwe("CWE-250"), "CWE-732");
+        assert_eq!(canonical_cwe("CWE-732"), "CWE-732");
+        assert_eq!(canonical_cwe("CWE-311"), "CWE-311");
+        assert_eq!(canonical_cwe("CWE-312"), "CWE-311");
+        assert_eq!(canonical_cwe("CWE-770"), "CWE-1333");
+
+        let otto_tf = make_finding(
+            "otto-iac",
+            Check::Misconfiguration,
+            Severity::High,
+            "infra/main.tf",
+            Some(12),
+            "otto-iac-tf-public-db",
+            &["CWE-284"],
+            &[],
+        );
+        let trivy_tf = make_finding(
+            "trivy",
+            Check::Misconfiguration,
+            Severity::High,
+            "infra/main.tf",
+            Some(12),
+            "AVD-AWS-0180",
+            &["CWE-732"],
+            &[],
+        );
+        let mut findings = vec![otto_tf, trivy_tf];
+        let stats = cluster_and_deduplicate(&mut findings);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(stats.corroborated_findings, 1);
+        assert!(findings[0].description.contains("2 independent engines"));
     }
 }

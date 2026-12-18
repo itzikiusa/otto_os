@@ -312,6 +312,7 @@ pub(super) async fn enrich_crates_updates(items: &mut [IdeDepItem]) {
                     }
                     let lower = name.to_ascii_lowercase();
                     let prefix = match lower.len() {
+                        0 => return,
                         1 => "1".to_string(),
                         2 => "2".to_string(),
                         3 => format!("3/{}", &lower[..1]),

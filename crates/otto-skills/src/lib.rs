@@ -78,13 +78,12 @@ fn frontmatter_value(body: &str, key: &str) -> Option<String> {
     if lines.next().map(str::trim) != Some("---") {
         return None;
     }
-    let prefix = format!("{key}:");
     for line in lines {
         let t = line.trim();
         if t == "---" {
             return None; // end of frontmatter
         }
-        if let Some(rest) = t.strip_prefix(&prefix) {
+        if let Some(rest) = t.strip_prefix(key).and_then(|r| r.strip_prefix(':')) {
             return Some(rest.trim().trim_matches(['"', '\'']).to_string());
         }
     }

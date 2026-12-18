@@ -204,7 +204,7 @@
 
   // ── hover ──────────────────────────────────────────────────────────────────
   let svgEl = $state<SVGSVGElement | null>(null);
-  let hover = $state<{ t: number; px: number; values: (number | null)[] } | null>(null);
+  let hover = $state.raw<{ t: number; px: number; values: (number | null)[] } | null>(null);
 
   /** All distinct sample times (sorted) — hover snaps to these. */
   const times = $derived.by(() => {

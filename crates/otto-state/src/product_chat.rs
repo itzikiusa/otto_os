@@ -145,18 +145,24 @@ impl DiscoveryChatRepo {
     }
 
     pub async fn get_chat(&self, id: &Id) -> Result<Option<DiscoveryChat>> {
-        let row = sqlx::query("SELECT * FROM product_discovery_chats WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("get discovery chat"))?;
+        let row = sqlx::query(
+            "SELECT id, story_id, workspace_id, cwd, title, status, model, session_id, \
+                    created_by, created_at, updated_at \
+             FROM product_discovery_chats WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("get discovery chat"))?;
         row.as_ref().map(row_to_chat).transpose()
     }
 
     /// List chats for a story, newest first.
     pub async fn list_for_story(&self, story_id: &Id) -> Result<Vec<DiscoveryChat>> {
         let rows = sqlx::query(
-            "SELECT * FROM product_discovery_chats WHERE story_id = ? ORDER BY created_at DESC",
+            "SELECT id, story_id, workspace_id, cwd, title, status, model, session_id, \
+                    created_by, created_at, updated_at \
+             FROM product_discovery_chats WHERE story_id = ? ORDER BY created_at DESC",
         )
         .bind(story_id)
         .fetch_all(&self.pool)
@@ -167,7 +173,8 @@ impl DiscoveryChatRepo {
 
     pub async fn get_messages(&self, chat_id: &Id) -> Result<Vec<DiscoveryChatMessage>> {
         let rows = sqlx::query(
-            "SELECT * FROM product_discovery_chat_messages
+            "SELECT id, chat_id, role, body, actions_json, meta_json, created_at \
+             FROM product_discovery_chat_messages
              WHERE chat_id = ? ORDER BY created_at ASC",
         )
         .bind(chat_id)
@@ -205,11 +212,14 @@ impl DiscoveryChatRepo {
     }
 
     async fn get_message_required(&self, id: &Id) -> Result<DiscoveryChatMessage> {
-        let row = sqlx::query("SELECT * FROM product_discovery_chat_messages WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("get discovery chat message"))?;
+        let row = sqlx::query(
+            "SELECT id, chat_id, role, body, actions_json, meta_json, created_at \
+             FROM product_discovery_chat_messages WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("get discovery chat message"))?;
         row.as_ref()
             .map(row_to_message)
             .transpose()?

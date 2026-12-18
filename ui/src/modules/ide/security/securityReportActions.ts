@@ -1,4 +1,5 @@
 import { plural } from '../../../lib/plural.ts';
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 import { matchEvidence } from './reportEvidence.ts';
 import type { SarifImportResult, SecurityFinding, SecurityScanSummary } from '../../../lib/api/types';
 
@@ -8,8 +9,9 @@ export function readSarif(input: HTMLInputElement): Promise<unknown> | null {
   if (!file) return null;
   if (file.size > 16 * 1024 * 1024) return Promise.reject(new Error('Choose a SARIF file up to 16 MiB.'));
   return file.text().then(raw => {
-    try { return JSON.parse(raw); }
-    catch { throw new Error('Choose a SARIF 2.1.0 file containing valid JSON.'); }
+    const parsed = safeJsonParseResult<unknown>(raw);
+    if (!parsed.ok) throw new Error('Choose a SARIF 2.1.0 file containing valid JSON.');
+    return parsed.value;
   });
 }
 

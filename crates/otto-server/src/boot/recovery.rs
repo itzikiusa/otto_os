@@ -152,16 +152,22 @@ async fn settle_orphaned_reviews(
     .inspect_err(|e| tracing::warn!("review recovery: {e}"))
     .unwrap_or_default();
     // An adopted thread of a review that does not resume stops now (CR1-027).
-    let rt = &ctx.agent_runtime;
-    let resume_held: std::collections::HashSet<&str> =
-        settled.resume_held.iter().map(String::as_str).collect();
-    for id in &adopted.handled_ids {
-        let meta = rt.get(id).await.ok().and_then(|s| s.meta);
-        let review = meta.as_ref().and_then(|m| m.get("review_id")?.as_str());
-        if review.is_some_and(|r| !resume_held.contains(r)) {
-            let until = chrono::Utc::now() + chrono::Duration::hours(168);
-            let _ = rt.close_retained(id, until).await;
-        }
+    if !adopted.handled_ids.is_empty() {
+        let rt = &ctx.agent_runtime;
+        let resume_held: std::collections::HashSet<&str> =
+            settled.resume_held.iter().map(String::as_str).collect();
+        let until = chrono::Utc::now() + chrono::Duration::hours(168);
+        futures_util::future::join_all(adopted.handled_ids.iter().map(|id| {
+            let resume_held = &resume_held;
+            async move {
+                let meta = rt.get(id).await.ok().and_then(|s| s.meta);
+                let review = meta.as_ref().and_then(|m| m.get("review_id")?.as_str());
+                if review.is_some_and(|r| !resume_held.contains(r)) {
+                    let _ = rt.close_retained(id, until).await;
+                }
+            }
+        }))
+        .await;
     }
     settled
 }

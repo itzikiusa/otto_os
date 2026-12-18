@@ -211,17 +211,23 @@ impl<W: Write> ExportSink<W> {
         self.json_keys = if matches!(self.format, ExportFormat::Json | ExportFormat::Ndjson) {
             // Repeated names (`SELECT a.id, b.id`) get the grid's `id (2)` so no
             // key is lost to a parser that keeps the last duplicate (C-409).
-            let mut used = std::collections::HashSet::new();
+            let mut used = std::collections::HashSet::with_capacity(self.columns.len());
             self.columns
                 .iter()
                 .map(|name| {
-                    let mut key = name.clone();
-                    let mut n = 2;
-                    while !used.insert(key.clone()) {
-                        key = format!("{name} ({n})");
-                        n += 1;
-                    }
-                    let mut buf = serde_json::to_vec(&key).unwrap_or_default();
+                    let key_owned: std::borrow::Cow<'_, str> = if used.insert(name.clone()) {
+                        std::borrow::Cow::Borrowed(name.as_str())
+                    } else {
+                        let mut n = 2usize;
+                        loop {
+                            let candidate = format!("{name} ({n})");
+                            if used.insert(candidate.clone()) {
+                                break std::borrow::Cow::Owned(candidate);
+                            }
+                            n += 1;
+                        }
+                    };
+                    let mut buf = serde_json::to_vec(&*key_owned).unwrap_or_default();
                     buf.push(b':');
                     buf
                 })
@@ -252,8 +258,14 @@ impl<W: Write> ExportSink<W> {
     pub fn write_row(&mut self, row: &[Value]) -> std::io::Result<()> {
         let row: &[Value] = if self.masked {
             self.masked_row.clear();
-            self.masked_row
-                .extend(row.iter().map(|v| otto_core::redact::redact_json(v).value));
+            self.masked_row.reserve(row.len());
+            for v in row {
+                let masked_val = match v {
+                    Value::Null | Value::Bool(_) | Value::Number(_) => v.clone(),
+                    _ => otto_core::redact::redact_json(v).value,
+                };
+                self.masked_row.push(masked_val);
+            }
             &self.masked_row
         } else {
             row

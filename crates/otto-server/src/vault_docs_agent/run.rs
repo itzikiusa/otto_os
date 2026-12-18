@@ -180,26 +180,31 @@ pub(super) async fn run_docs(
         let written = resolve_written(&results_path, &before, &after, &target_dir);
         with_run(&reg, &run_id, |r| r.written = written);
         if any_ok {
-            let author_sid = super::lock_ok(&reg)
-                .get(&run_id)
-                .and_then(|entry| entry.run.agents.first()?.session_id.clone());
-            complete_review_or_finish(
-                &ctx,
-                &ws,
-                &user,
-                &vault,
-                &reg,
-                &repo,
-                &run_id,
-                &prompt,
-                &target_dir,
-                &writers[0],
-                author_sid,
-                skill_bundle.clone(),
-                Arc::clone(&cancel),
-                Arc::clone(&retries),
-            )
-            .await;
+            if let Some(primary_writer) = writers.first() {
+                let author_sid = super::lock_ok(&reg)
+                    .get(&run_id)
+                    .and_then(|entry| entry.run.agents.first()?.session_id.clone());
+                complete_review_or_finish(
+                    &ctx,
+                    &ws,
+                    &user,
+                    &vault,
+                    &reg,
+                    &repo,
+                    &run_id,
+                    &prompt,
+                    &target_dir,
+                    primary_writer,
+                    author_sid,
+                    skill_bundle.clone(),
+                    Arc::clone(&cancel),
+                    Arc::clone(&retries),
+                )
+                .await;
+            } else {
+                finish_run(&reg, &run_id, "error", Some("no writer configured".into()));
+                finalize_run(&reg, &repo, &run_id).await;
+            }
         } else {
             finish_run(&reg, &run_id, "error", Some("writer agent failed".into()));
             finalize_run(&reg, &repo, &run_id).await;

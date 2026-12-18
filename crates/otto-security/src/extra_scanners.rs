@@ -1,4 +1,8 @@
-use crate::reachability::go::{apply_govulncheck_reachability, parse_govulncheck_stream};
+#[cfg(test)]
+use crate::reachability::go::apply_govulncheck_reachability;
+use crate::reachability::go::{
+    apply_govulncheck_reachability_for_module, parse_govulncheck_stream,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -440,10 +444,6 @@ async fn resolve_govulncheck(
 
 fn root_has_go_mod(root: &Path) -> bool {
     root.join("go.mod").is_file()
-}
-
-fn select_govulncheck_roots(roots: &[PathBuf]) -> Vec<&PathBuf> {
-    roots.iter().filter(|r| root_has_go_mod(r)).collect()
 }
 
 /// Discovers Go module directories under `roots` (top-level `go.mod` plus nested
@@ -1605,12 +1605,11 @@ pub(crate) async fn run_extra_scanners(
     let timeout = Duration::from_secs(u64::from(settings.timeout_secs).min(MAX_TOOL_TIMEOUT_SECS));
     let discovered_go_modules = discover_go_module_roots(roots, settings);
     let go_mod_dirs: Vec<&PathBuf> = discovered_go_modules.iter().map(|(_, m)| m).collect();
-    // govulncheck reachability applies only to top-level `go.mod`/`go.sum` roots (see
-    // `reachability::go`: never infer absence from a nested module). `gosec` still scans
-    // every discovered Go module including nested monorepo modules.
-    let govulncheck_roots = select_govulncheck_roots(roots);
+    // Both `govulncheck` and `gosec` operate across top-level AND nested monorepo
+    // `**/go.mod` modules (each `govulncheck` run is strictly scoped to its own
+    // module directory so unrelated modules cannot interfere).
     let want_govulncheck =
-        settings.checks.contains(&Check::Vulnerability) && !govulncheck_roots.is_empty();
+        settings.checks.contains(&Check::Vulnerability) && !go_mod_dirs.is_empty();
     let want_gosec = settings.checks.contains(&Check::Sast) && !go_mod_dirs.is_empty();
     let want_gitleaks = settings.checks.contains(&Check::Secret) && !roots.is_empty();
     let cargo_audit_roots: Vec<&PathBuf> = if settings.checks.contains(&Check::Vulnerability) {
@@ -1640,7 +1639,7 @@ pub(crate) async fn run_extra_scanners(
     let govulncheck_tool = if want_govulncheck {
         match resolve_govulncheck(
             engines.toolchains,
-            &govulncheck_roots,
+            &go_mod_dirs,
             hints,
             timeout,
             progress,
@@ -1698,7 +1697,7 @@ pub(crate) async fn run_extra_scanners(
     };
 
     let extra_steps = (if govulncheck_tool.is_some() {
-        govulncheck_roots.len()
+        discovered_go_modules.len()
     } else {
         0
     }) + (if gosec_tool.is_some() {
@@ -1726,85 +1725,8 @@ pub(crate) async fn run_extra_scanners(
 
     let mut truncated = false;
 
-    // 1. govulncheck reachability enrichment (root Go modules only)
-    if let Some(tool) = govulncheck_tool {
-        let bin = tool.binary;
-        let version = tool.version;
-        let mut total_wall_ms = 0u64;
-        let mut any_ok = false;
-        let mut args = vec!["-json".to_owned()];
-        if settings.include_tests {
-            args.push("-test".to_owned());
-        }
-        args.push("./...".to_owned());
-
-        for root in &govulncheck_roots {
-            if cancel.is_cancelled() {
-                return Err(cancelled());
-            }
-            let root_str = root.to_string_lossy().into_owned();
-            let label = repo_label(root);
-            if let Some(tracker) = progress {
-                tracker.set_stage(
-                    ScanStage::Scanning,
-                    format!("Checking Go reachability in {label} with govulncheck"),
-                    Some("govulncheck"),
-                    Some(&root_str),
-                );
-            }
-            let path_env = build_tool_path_env(root, hints);
-            match run_command_bounded(&bin, &args, root, path_env.as_deref(), timeout, cancel)
-                .await?
-            {
-                Ok(out) => {
-                    total_wall_ms += out.wall_ms;
-                    let report = parse_govulncheck_stream(&out.stdout);
-                    if out.status_code == Some(0) && report.complete {
-                        any_ok = true;
-                        let downgraded = apply_govulncheck_reachability(findings, root, &report);
-                        tracing::debug!(
-                            root = %root_str,
-                            downgraded,
-                            "govulncheck reachability enrichment finished"
-                        );
-                    } else {
-                        let stderr_msg = text(String::from_utf8_lossy(&out.stderr).trim(), 200);
-                        skipped.push(EngineNote {
-                            engine: "govulncheck".into(),
-                            reason: if stderr_msg.is_empty() {
-                                format!(
-                                    "govulncheck failed on {label} (exit {:?}).",
-                                    out.status_code
-                                )
-                            } else {
-                                format!("govulncheck failed on {label}: {stderr_msg}")
-                            },
-                            failed: true,
-                        });
-                    }
-                }
-                Err(reason) => {
-                    skipped.push(EngineNote {
-                        engine: "govulncheck".into(),
-                        reason: format!("govulncheck on {label}: {reason}"),
-                        failed: true,
-                    });
-                }
-            }
-            if let Some(tracker) = progress {
-                tracker.record_extra_step_complete(findings);
-            }
-        }
-        if any_ok {
-            runs.push(engine_run_with_version(
-                "govulncheck",
-                version,
-                total_wall_ms,
-            ));
-        }
-    }
-
-    // 2. gosec Go AST security scanner
+    // 1. gosec Go AST security scanner (govulncheck runs AFTER osv-scanner & grype so
+    //    it enriches Go findings from Trivy, OSV-Scanner, Grype, and govulncheck alike)
     if let Some(tool) = gosec_tool {
         let bin = tool.binary;
         let version = tool.version;
@@ -2242,6 +2164,88 @@ pub(crate) async fn run_extra_scanners(
         }
     }
 
+    // 7. govulncheck reachability enrichment (top-level + nested monorepo `**/go.mod`,
+    //    enriching findings from Trivy, OSV-Scanner, Grype, and govulncheck alike)
+    if let Some(tool) = govulncheck_tool {
+        let bin = tool.binary;
+        let version = tool.version;
+        let mut total_wall_ms = 0u64;
+        let mut any_ok = false;
+        let mut args = vec!["-json".to_owned()];
+        if settings.include_tests {
+            args.push("-test".to_owned());
+        }
+        args.push("./...".to_owned());
+
+        for (scan_root, mod_dir) in &discovered_go_modules {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            let root_str = scan_root.to_string_lossy().into_owned();
+            let label = repo_label(mod_dir);
+            if let Some(tracker) = progress {
+                tracker.set_stage(
+                    ScanStage::Scanning,
+                    format!("Checking Go reachability in {label} with govulncheck"),
+                    Some("govulncheck"),
+                    Some(&root_str),
+                );
+            }
+            let path_env = build_tool_path_env(mod_dir, hints);
+            match run_command_bounded(&bin, &args, mod_dir, path_env.as_deref(), timeout, cancel)
+                .await?
+            {
+                Ok(out) => {
+                    total_wall_ms += out.wall_ms;
+                    let report = parse_govulncheck_stream(&out.stdout);
+                    if out.status_code == Some(0) && report.complete {
+                        any_ok = true;
+                        let downgraded = apply_govulncheck_reachability_for_module(
+                            findings, scan_root, mod_dir, &report,
+                        );
+                        tracing::debug!(
+                            root = %root_str,
+                            module = %mod_dir.display(),
+                            downgraded,
+                            "govulncheck reachability enrichment finished"
+                        );
+                    } else {
+                        let stderr_msg = text(String::from_utf8_lossy(&out.stderr).trim(), 200);
+                        skipped.push(EngineNote {
+                            engine: "govulncheck".into(),
+                            reason: if stderr_msg.is_empty() {
+                                format!(
+                                    "govulncheck failed on {label} (exit {:?}).",
+                                    out.status_code
+                                )
+                            } else {
+                                format!("govulncheck failed on {label}: {stderr_msg}")
+                            },
+                            failed: true,
+                        });
+                    }
+                }
+                Err(reason) => {
+                    skipped.push(EngineNote {
+                        engine: "govulncheck".into(),
+                        reason: format!("govulncheck on {label}: {reason}"),
+                        failed: true,
+                    });
+                }
+            }
+            if let Some(tracker) = progress {
+                tracker.record_extra_step_complete(findings);
+            }
+        }
+        if any_ok {
+            runs.push(engine_run_with_version(
+                "govulncheck",
+                version,
+                total_wall_ms,
+            ));
+        }
+    }
+
     Ok(truncated)
 }
 
@@ -2609,7 +2613,7 @@ mod tests {
     }
 
     #[test]
-    fn select_govulncheck_roots_includes_only_top_level_go_mod_roots() {
+    fn discover_go_module_roots_includes_top_level_and_nested_monorepo_modules() {
         let dir = tempfile::tempdir().unwrap();
         let top = dir.path().join("top");
         let nested_only = dir.path().join("monorepo");
@@ -2623,11 +2627,9 @@ mod tests {
         .unwrap();
 
         let roots = vec![top.clone(), nested_only.clone()];
-        let selected = select_govulncheck_roots(&roots);
-        assert_eq!(selected, vec![&top]);
-
-        // Meanwhile `discover_go_module_roots` (for gosec) still finds nested modules.
+        // Both govulncheck and gosec discover top-level AND nested monorepo `**/go.mod` modules.
         let discovered = discover_go_module_roots(&roots, &ScanSettings::default());
+        assert!(discovered.iter().any(|(r, m)| r == &top && m == &top));
         assert!(discovered
             .iter()
             .any(|(r, m)| r == &nested_only && m == &nested_only.join("services/api")));

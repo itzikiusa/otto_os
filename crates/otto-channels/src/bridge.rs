@@ -388,11 +388,13 @@ fn session_title(text: &str, channel_label: &str) -> String {
     if first.is_empty() {
         return format!("{channel_label} chat");
     }
-    let truncated: String = first.chars().take(MAX).collect();
-    if first.chars().count() > MAX {
-        format!("{truncated}…")
+    if let Some((cut, _)) = first.char_indices().nth(MAX) {
+        let mut out = String::with_capacity(cut + '…'.len_utf8());
+        out.push_str(&first[..cut]);
+        out.push('…');
+        out
     } else {
-        truncated
+        first.to_string()
     }
 }
 

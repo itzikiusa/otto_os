@@ -19,7 +19,7 @@
     defaultOpen?: boolean;
     onchange?: (id: string) => Promise<void>;
   } = $props();
-  let network = $state<SessionNetwork | null>(null);
+  let network = $state.raw<SessionNetwork | null>(null);
   let error = $state('');
   let lastGood = $state('');
   let source = '';

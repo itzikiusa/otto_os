@@ -24,9 +24,16 @@ fn raw_for(bytes: &[u8]) -> Option<String> {
 
 /// True for text with no control characters other than tab/newline/return.
 fn is_texty(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+    if s.is_empty() {
+        return false;
+    }
+    if s.is_ascii() {
+        return s
+            .bytes()
+            .all(|b| (0x20..0x7f).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'));
+    }
+    s.chars()
+        .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
 }
 
 fn pretty(v: &Value) -> String {
@@ -186,10 +193,12 @@ pub fn undecoded_schema_payload(
     body: &[u8],
     raw: &[u8],
 ) -> DecodedPayload {
-    let label = match schema_type.to_ascii_uppercase().as_str() {
-        "JSON" => "JSON Schema".to_string(),
-        "PROTOBUF" => "Protobuf".to_string(),
-        other => other.to_string(),
+    let label = if schema_type.eq_ignore_ascii_case("JSON") {
+        "JSON Schema"
+    } else if schema_type.eq_ignore_ascii_case("PROTOBUF") {
+        "Protobuf"
+    } else {
+        schema_type
     };
     let mut p = decode_payload(Some(body), ValueFormat::Auto);
     p.schema_id = Some(schema_id);
@@ -264,20 +273,22 @@ fn decode_proto(buf: &[u8], depth: usize) -> Option<Value> {
                 json!(v)
             }
             1 => {
-                if pos + 8 > buf.len() {
+                let end = pos.checked_add(8)?;
+                if end > buf.len() {
                     return None;
                 }
-                let arr: [u8; 8] = buf[pos..pos + 8].try_into().ok()?;
-                pos += 8;
+                let arr: [u8; 8] = buf[pos..end].try_into().ok()?;
+                pos = end;
                 json!(u64::from_le_bytes(arr))
             }
             2 => {
-                let len = read_varint(buf, &mut pos)? as usize;
-                if pos + len > buf.len() {
+                let len = usize::try_from(read_varint(buf, &mut pos)?).ok()?;
+                let end = pos.checked_add(len)?;
+                if end > buf.len() {
                     return None;
                 }
-                let sub = &buf[pos..pos + len];
-                pos += len;
+                let sub = &buf[pos..end];
+                pos = end;
                 // Prefer readable text: real nested messages begin with a
                 // low/control tag byte and fail `is_texty`, so this only catches
                 // genuine string fields (and keeps short strings like "hi" from
@@ -291,11 +302,12 @@ fn decode_proto(buf: &[u8], depth: usize) -> Option<Value> {
                 }
             }
             5 => {
-                if pos + 4 > buf.len() {
+                let end = pos.checked_add(4)?;
+                if end > buf.len() {
                     return None;
                 }
-                let arr: [u8; 4] = buf[pos..pos + 4].try_into().ok()?;
-                pos += 4;
+                let arr: [u8; 4] = buf[pos..end].try_into().ok()?;
+                pos = end;
                 json!(u32::from_le_bytes(arr))
             }
             // 3/4 (start/end group) are deprecated and unsupported here.
@@ -659,5 +671,19 @@ mod tests {
         assert!(p.truncated);
         assert!(p.text.len() <= PREVIEW_BYTES);
         assert!(p.raw_base64.is_none());
+    }
+
+    #[test]
+    fn protobuf_wire_decoder_rejects_overflowing_length_varint_without_panic() {
+        // Field 1, wire type 2 (length-delimited), followed by varint u64::MAX (0xff * 9, 0x01).
+        let mut payload = vec![(1 << 3) | 2];
+        payload.extend_from_slice(&[0xff; 9]);
+        payload.push(0x01);
+        assert!(
+            protobuf_wire_to_json(&payload).is_none(),
+            "overflowing length varint must return None instead of wrapping or panicking"
+        );
+        let decoded = decode_payload(Some(&payload), ValueFormat::Protobuf);
+        assert_eq!(decoded.format, "hex");
     }
 }

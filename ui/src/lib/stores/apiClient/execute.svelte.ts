@@ -15,6 +15,7 @@ import { parseGraphqlVariables } from '../../api/graphqlVars';
 import type { ApiResponse, ExecuteApiReq, GrpcInvokeReq, Id } from '../../api/types';
 import type { ApiClientStore } from '../apiClient.svelte';
 import { confirmNewHost, draftSecrets, liveKv, type ApiDraft } from './model';
+import { safeJsonParseArray, safeJsonParseResult } from '../../safeJson.ts';
 
 /** The store members this part reads and calls (its whole contract with the façade). */
 export type ExecuteHost = Pick<
@@ -76,12 +77,10 @@ export class ApiExecute {
     if (replay && (replay.body === undefined || replay.body === draft.body)) {
       issue = replay.reason;
     } else if (draft.body_mode === 'multipart') {
-      try {
-        const rows = JSON.parse(draft.body);
-        if (Array.isArray(rows) && rows.some(r => r.type === 'file' && (r.missing_content || (r.size !== undefined && !r.value)))) {
-          issue = 'History entries and cURL imports omit file contents. Select each missing file before sending or saving.';
-        }
-      } catch { /* Request validation reports malformed input. */ }
+      const rows = safeJsonParseArray<{ type?: string; missing_content?: boolean; size?: unknown; value?: unknown }>(draft.body, []);
+      if (rows.some((r) => r.type === 'file' && (r.missing_content || (r.size !== undefined && !r.value)))) {
+        issue = 'History entries and cURL imports omit file contents. Select each missing file before sending or saving.';
+      }
     }
     if (draft && typeof draft === 'object') this.replayIssueCache.set(draft, issue);
     return issue;
@@ -338,13 +337,11 @@ export class ApiExecute {
         ssh_connection_id: draft.ssh_connection_id ?? null,
       });
       if (!current()) return;
-      let data: {
+      const parsedResp = safeJsonParseResult<{
         data?: { __schema?: { types?: { name: string; kind: string; fields?: { name: string }[] }[] } | null } | null;
         errors?: { message?: string }[];
-      };
-      try {
-        data = JSON.parse(resp.body);
-      } catch {
+      }>(resp.body);
+      if (!parsedResp.ok) {
         toasts.error(
           'Couldn’t introspect the schema',
           resp.status >= 400
@@ -353,6 +350,7 @@ export class ApiExecute {
         );
         return;
       }
+      const data = parsedResp.value;
       const gqlErrors = Array.isArray(data?.errors) ? data.errors : [];
       if (gqlErrors.length > 0) {
         const msg = gqlErrors.map((err) => err?.message).filter(Boolean).join('; ') || 'GraphQL returned an error.';

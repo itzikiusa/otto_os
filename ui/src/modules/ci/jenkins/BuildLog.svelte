@@ -198,7 +198,7 @@
   }
 
   // ── where the view goes ─────────────────────────────────────────────
-  let target = $state<ScrollTarget | null>(null);
+  let target = $state.raw<ScrollTarget | null>(null);
   let tv = 0;
   /** A line to reach once the rows that show it are loaded. */
   let pending: { line: number; offset: number; center: boolean } | null = null;

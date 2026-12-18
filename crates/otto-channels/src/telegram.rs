@@ -44,7 +44,10 @@ fn build_http_client() -> reqwest::Client {
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(REQUEST_TIMEOUT)
                 .build()
-                .expect("build Telegram HTTP client")
+                .unwrap_or_else(|e| {
+                    tracing::warn!("build Telegram HTTP client failed, using default: {e}");
+                    reqwest::Client::new()
+                })
         })
         .clone()
 }
@@ -60,7 +63,10 @@ fn build_long_poll_client() -> reqwest::Client {
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(LONG_POLL_REQUEST_TIMEOUT)
                 .build()
-                .expect("build Telegram long-poll client")
+                .unwrap_or_else(|e| {
+                    tracing::warn!("build Telegram long-poll client failed, using default: {e}");
+                    reqwest::Client::new()
+                })
         })
         .clone()
 }
@@ -75,7 +81,10 @@ fn build_upload_client() -> reqwest::Client {
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(UPLOAD_TIMEOUT)
                 .build()
-                .expect("build Telegram upload client")
+                .unwrap_or_else(|e| {
+                    tracing::warn!("build Telegram upload client failed, using default: {e}");
+                    reqwest::Client::new()
+                })
         })
         .clone()
 }

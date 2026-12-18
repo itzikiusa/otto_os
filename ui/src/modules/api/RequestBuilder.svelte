@@ -23,6 +23,7 @@
   import { announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { runOAuthTokenFlow } from './oauthFlow';
   import Tabs from '../../lib/components/Tabs.svelte';
   import Switch from '../../lib/components/Switch.svelte';
@@ -126,7 +127,7 @@
     if (!body.trim()) return;
     try {
       let out: string;
-      if (rawType === 'JSON' || draft.kind === 'grpc') { JSON.parse(body); out = reindentJson(body); }
+      if (rawType === 'JSON' || draft.kind === 'grpc') { const parsed = safeJsonParseResult(body); if (!parsed.ok) throw parsed.error; out = reindentJson(body); }
       else if (rawType === 'XML' || rawType === 'HTML') out = beautifyXml(body);
       else { toasts.info('Nothing to format', 'Formatting works for JSON, XML and HTML bodies.'); return; }
       setField('body', out);
@@ -137,11 +138,9 @@
   function minifyJson(): void {
     const body = draft.body;
     if (!body.trim()) return;
-    try {
-      setField('body', JSON.stringify(JSON.parse(body)));
-    } catch {
-      toasts.error('Couldn’t minify JSON', 'The body isn’t valid JSON.');
-    }
+    const parsed = safeJsonParseResult(body);
+    if (!parsed.ok) return void toasts.error('Couldn’t minify JSON', 'The body isn’t valid JSON.');
+    setField('body', JSON.stringify(parsed.value));
   }
   const JSON_LINT_MAX = 256 * 1024;
   const jsonSyntaxError = $derived.by((): string => {
@@ -149,12 +148,9 @@
     if (!isJsonBody) return '';
     const b = draft.body;
     if (!b.trim() || b.length > JSON_LINT_MAX || b.includes('{{')) return '';
-    try {
-      JSON.parse(b);
-      return '';
-    } catch (e) {
-      return e instanceof Error ? e.message : 'Invalid JSON';
-    }
+    const parsed = safeJsonParseResult(b);
+    if (parsed.ok) return '';
+    return parsed.error instanceof Error ? parsed.error.message : 'Invalid JSON';
   });
 
   // ── Bidirectional URL <-> Params + {{variables}} ───────────────────────────

@@ -10,6 +10,7 @@ mod engine;
 mod extra_scanners;
 pub mod gha_scanner;
 mod governor;
+pub mod iac_scanner;
 mod incremental;
 pub mod passive;
 pub mod preferences;

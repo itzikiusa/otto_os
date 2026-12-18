@@ -4,6 +4,7 @@
 // carries (rigRead.ts reads only the start of the file). The moves are listed in one plain order
 // (Stand, Walk, Run, then the rest). Unit-tested in unit/createProgress.test.ts.
 import { moveLabel } from './plan.ts';
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 
 export interface GlbRig {
   skeleton: boolean;
@@ -25,7 +26,8 @@ export function glbJson(bytes: Uint8Array): unknown | null {
   if (len === 0 || len > bytes.length - 20) return null;
   try {
     const text = new TextDecoder().decode(bytes.subarray(20, 20 + len)).replace(/\0+$/, '');
-    return JSON.parse(text);
+    const res = safeJsonParseResult<unknown>(text);
+    return res.ok ? res.value : null;
   } catch {
     return null;
   }

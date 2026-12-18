@@ -46,7 +46,8 @@
         hits = orderSwitcherWithRecents([], vault.recentPaths, '');
       }
       scheduleRefresh('', 0);
-      requestAnimationFrame(() => input?.focus());
+      const raf = requestAnimationFrame(() => input?.focus());
+      return () => cancelAnimationFrame(raf);
     } else {
       cancelPending();
     }

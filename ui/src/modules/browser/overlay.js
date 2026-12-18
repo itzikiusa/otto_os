@@ -284,7 +284,8 @@
     tick: function (highlightJson) {
       var marks = [];
       try {
-        marks = JSON.parse(highlightJson || '[]');
+        var parsed = JSON.parse(highlightJson || '[]');
+        marks = Array.isArray(parsed) ? parsed : [];
       } catch (err) {
         marks = [];
       }

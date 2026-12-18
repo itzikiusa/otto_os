@@ -16,6 +16,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { toastError } from '../../lib/toastError';
   import { toasts } from '../../lib/toast.svelte';
+  import { safeJsonParseResult } from '../../lib/safeJson';
 
   interface Props {
     flow: EditFlow;
@@ -35,28 +36,27 @@
   const jsonCheck = $derived.by<{ ok: boolean; err?: string }>(() => {
     const raw = flow.docEditor?.draft ?? '';
     if (!raw.trim()) return { ok: false, err: 'Empty JSON' };
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return { ok: false, err: 'Document must be a JSON object' };
-      }
-      return { ok: true };
-    } catch (e) {
-      return { ok: false, err: loadErrorText(e) };
+    const res = safeJsonParseResult<unknown>(raw);
+    if (!res.ok) return { ok: false, err: loadErrorText(res.error) };
+    const parsed = res.value;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, err: 'Document must be a JSON object' };
     }
+    return { ok: true };
   });
 
   function formatJson(): void {
     const doc = flow.docEditor;
     if (!doc) return;
-    try {
-      const formatted = JSON.stringify(JSON.parse(doc.draft), null, 2);
-      doc.draft = formatted;
-      editorContent = formatted;
-      formatSeq++;
-    } catch (e) {
-      toastError('Invalid JSON', e);
+    const res = safeJsonParseResult<unknown>(doc.draft);
+    if (!res.ok) {
+      toastError('Invalid JSON', res.error);
+      return;
     }
+    const formatted = JSON.stringify(res.value, null, 2);
+    doc.draft = formatted;
+    editorContent = formatted;
+    formatSeq++;
   }
 
   function onDocKeydown(e: KeyboardEvent): void {

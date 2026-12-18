@@ -393,20 +393,12 @@ async fn run(cfg: Config) -> Result<(), String> {
     // breakdown, read by scripts/perf/daemon-budget.mjs.
     let mut boot = BootPhases::start();
 
-    // Unclean-shutdown detection: the marker is removed only at the end of a
-    // clean stop, so finding one means the last run crashed, was SIGKILLed
-    // (launchd ExitTimeOut, OOM) or the machine lost power.
-    if let Some(prev) = housekeeping::mark_running(
-        &cfg.data_dir,
-        std::process::id(),
-        std::time::SystemTime::now(),
-    ) {
-        tracing::warn!("previous run did not shut down cleanly ({prev})");
-    }
-
     // Composition root (otto_server::boot): state DB → modules + ServerCtx →
     // crash recovery → background tasks. Every step is awaited in order, so
     // all reaps finish before the router serves.
+    // Overlap the blocking `.running` marker write (`sync_all`/F_FULLFSYNC) on
+    // the blocking pool with `boot::open_state` so it neither blocks a Tokio
+    // worker nor adds an extra fsync to the critical boot path.
     let boot_cfg = BootConfig {
         data_dir: cfg.data_dir.clone(),
         db_path: cfg.db_path(),
@@ -414,7 +406,17 @@ async fn run(cfg: Config) -> Result<(), String> {
         version: env!("CARGO_PKG_VERSION").to_string(),
         pty_holders: pty_holder_config(&cfg.data_dir),
     };
-    let pool = boot::open_state(&boot_cfg, &mut boot).await?;
+    let marker_dir = cfg.data_dir.clone();
+    let pid = std::process::id();
+    let now = std::time::SystemTime::now();
+    let (prev_marker, open_res) = tokio::join!(
+        tokio::task::spawn_blocking(move || housekeeping::mark_running(&marker_dir, pid, now)),
+        boot::open_state(&boot_cfg, &mut boot),
+    );
+    if let Ok(Some(prev)) = prev_marker {
+        tracing::warn!("previous run did not shut down cleanly ({prev})");
+    }
+    let pool = open_res?;
     if stop_requested("open_state").is_some() {
         // Nothing but the pool exists yet (no ClickHouse, no sessions, no
         // task): a clean stop is closing it and clearing the marker.
@@ -568,14 +570,16 @@ async fn run(cfg: Config) -> Result<(), String> {
     let _ = background_stop.await;
 
     // The other listeners got the same signal; drain them concurrently so two
-    // listeners never stack two 500 ms waits in series.
+    // listeners never stack two 500 ms waits in series. Abort on timeout so
+    // a stuck secondary listener does not remain detached during teardown.
     let drain_one = |task: Option<tokio::task::JoinHandle<()>>| async move {
-        if let Some(task) = task {
-            if tokio::time::timeout(std::time::Duration::from_millis(500), task)
+        if let Some(mut task) = task {
+            if tokio::time::timeout(std::time::Duration::from_millis(500), &mut task)
                 .await
                 .is_err()
             {
-                tracing::warn!("secondary listener did not drain in time — abandoned");
+                task.abort();
+                tracing::warn!("secondary listener did not drain in time — aborted");
             }
         }
     };
@@ -663,6 +667,9 @@ fn spawn_malloc_pressure_relief() {
         tick.tick().await; // skip immediate tick at boot
         loop {
             tick.tick().await;
+            if otto_server::shutdown::is_shutting_down() {
+                break;
+            }
             let _ = tokio::task::spawn_blocking(|| {
                 // SAFETY: NULL zone tells libmalloc to relieve pressure across all
                 // zones; goal = 0 purges free pages opportunistically.

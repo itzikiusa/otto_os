@@ -16,7 +16,6 @@
   import { formatHtml } from '../../lib/formatHtml';
   import { ensureHljs, highlightLine, langFromPath, onHljsLanguageLoaded } from '../../lib/hl';
   import { ui } from '../../lib/stores/ui.svelte';
-  import { parse as parseYaml } from 'yaml';
   import { renderD2 } from '../canvas/d2';
   import OpenApiView from './OpenApiView.svelte';
   import { RICH_TEXT_MAX, vault } from './vault.svelte';
@@ -73,6 +72,14 @@
   onMount(() => void ensureHljs().then(() => (hlReady = true)).catch(() => {}));
   $effect(() => onHljsLanguageLoaded(() => (hlGen += 1)));
 
+  let yamlParseFn = $state.raw<((src: string) => unknown) | null>(null);
+  $effect(() => {
+    if ((ext !== 'yaml' && ext !== 'yml') || isLarge || yamlParseFn) return;
+    let aborted = false;
+    void import('yaml').then((m) => { if (!aborted) yamlParseFn = m.parse; }).catch(() => {});
+    return () => { aborted = true; };
+  });
+
   /** json/yaml parsed (null = not parseable / not structured). */
   const parsed = $derived.by(() => {
     if (isLarge) return null;
@@ -80,7 +87,7 @@
     if (text == null) return null;
     try {
       if (ext === 'json') { const r = safeJsonParseResult(text); return r.ok ? r.value : undefined; }
-      if (ext === 'yaml' || ext === 'yml') return parseYaml(text) as unknown;
+      if ((ext === 'yaml' || ext === 'yml') && yamlParseFn) return yamlParseFn(text);
     } catch {
       /* malformed — fall through to the code view */
     }

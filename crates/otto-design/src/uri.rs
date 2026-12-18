@@ -46,12 +46,17 @@ impl DesignUri {
 
     /// The canonical string form.
     pub fn to_uri_string(&self) -> String {
-        let mut out = format!("{PREFIX}{}", self.artifact_id);
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(PREFIX.len() + self.artifact_id.len() + 16);
+        out.push_str(PREFIX);
+        out.push_str(&self.artifact_id);
         match &self.version {
             VersionSel::Default => {}
             VersionSel::Approved => out.push_str("@approved"),
             VersionSel::Latest => out.push_str("@latest"),
-            VersionSel::Seq(n) => out.push_str(&format!("@v{n}")),
+            VersionSel::Seq(n) => {
+                let _ = write!(out, "@v{n}");
+            }
         }
         if let Some(n) = &self.node {
             out.push('#');

@@ -309,7 +309,7 @@ pub async fn run_deps_action_scoped(
             )
             .await;
             let mut text = fs::read_to_string(manifest_path)
-                .map_err(|e| Error::Internal(format!("read {}: {e}", manifest_path.display())))?;
+                .map_err(|e| crate::target::map_io_err("read manifest", manifest_path, e))?;
             let mut count = 0usize;
             for item in &inspect.items {
                 if direct_only && item.indirect {
@@ -336,9 +336,8 @@ pub async fn run_deps_action_scoped(
                 }
             }
             if count > 0 {
-                crate::atomic_fs::atomic_write_bytes(manifest_path, text.as_bytes()).map_err(
-                    |e| Error::Internal(format!("write {}: {e}", manifest_path.display())),
-                )?;
+                crate::atomic_fs::atomic_write_bytes(manifest_path, text.as_bytes())
+                    .map_err(|e| crate::target::map_io_err("write manifest", manifest_path, e))?;
             }
             (true, format!("Updated {count} dependencies"))
         }
@@ -346,7 +345,7 @@ pub async fn run_deps_action_scoped(
             let m = validate_dep_spec("module", req.module.as_deref().unwrap_or(""))?;
             let v = validate_dep_spec("version", req.version.as_deref().unwrap_or(""))?;
             let raw = fs::read_to_string(manifest_path)
-                .map_err(|e| Error::Internal(format!("read {}: {e}", manifest_path.display())))?;
+                .map_err(|e| crate::target::map_io_err("read manifest", manifest_path, e))?;
             let updated = bump_manifest_version_in_place_scoped(
                 manifest_path,
                 fname,
@@ -366,7 +365,7 @@ pub async fn run_deps_action_scoped(
                 }
             })?;
             crate::atomic_fs::atomic_write_bytes(manifest_path, updated.as_bytes())
-                .map_err(|e| Error::Internal(format!("write {}: {e}", manifest_path.display())))?;
+                .map_err(|e| crate::target::map_io_err("write manifest", manifest_path, e))?;
             (true, format!("Updated {m} to {v}"))
         }
         _ => {
@@ -422,10 +421,10 @@ async fn run_go_mod_deps_action(
         }
         "merge_directives" => {
             let raw = fs::read_to_string(manifest_path)
-                .map_err(|e| Error::Internal(format!("read go.mod: {e}")))?;
+                .map_err(|e| crate::target::map_io_err("read go.mod", manifest_path, e))?;
             let merged = merge_go_mod_requires(&raw);
             crate::atomic_fs::atomic_write_bytes(manifest_path, merged.as_bytes())
-                .map_err(|e| Error::Internal(format!("write go.mod: {e}")))?;
+                .map_err(|e| crate::target::map_io_err("write go.mod", manifest_path, e))?;
             Ok((true, "Merged require directives".into()))
         }
         "update_one" => {
@@ -436,10 +435,10 @@ async fn run_go_mod_deps_action(
             };
             if v != "latest" && v != "patch" {
                 let raw = fs::read_to_string(manifest_path)
-                    .map_err(|e| Error::Internal(format!("read go.mod: {e}")))?;
+                    .map_err(|e| crate::target::map_io_err("read go.mod", manifest_path, e))?;
                 if let Some(updated) = bump_go_mod_in_place(&raw, m, v) {
                     crate::atomic_fs::atomic_write_bytes(manifest_path, updated.as_bytes())
-                        .map_err(|e| Error::Internal(format!("write go.mod: {e}")))?;
+                        .map_err(|e| crate::target::map_io_err("write go.mod", manifest_path, e))?;
                 }
             }
             if !otto_core::e2e::isolated() {

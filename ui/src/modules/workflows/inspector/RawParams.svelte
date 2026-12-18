@@ -2,6 +2,7 @@
   // Fallback raw-JSON params editor for unrecognised or future node kinds.
   import { announceShown } from '../../../lib/announce.svelte';
   import type { WorkflowNode } from '../../../lib/api/types';
+  import { safeJsonParseResult } from '../../../lib/safeJson';
 
   export interface RawParamsDraft {
     text: string;
@@ -49,14 +50,14 @@
       setParams(null);
       return;
     }
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
+    const res = safeJsonParseResult<unknown>(trimmed);
+    if (res.ok) {
       parseError = null;
-      lastSyncedKey = `${node.id}:${JSON.stringify(parsed, null, 2)}`;
+      lastSyncedKey = `${node.id}:${JSON.stringify(res.value, null, 2)}`;
       onrawchange?.(null);
-      setParams(parsed);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Invalid JSON';
+      setParams(res.value);
+    } else {
+      const msg = res.error instanceof Error ? res.error.message : 'Invalid JSON';
       parseError = msg;
       onrawchange?.({ text: next, error: msg });
     }

@@ -44,7 +44,7 @@
     try {
       const list = await listArtifacts({ story_id: storyId, include_children: isEpic, limit: 60 });
       if (my !== seq) return;
-      artifacts = list.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+      artifacts = list.sort((a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : 0));
       phase = 'ready';
       // Outgoing artifact links for the first dozen designs (the graph's third column).
       const results = await Promise.all(

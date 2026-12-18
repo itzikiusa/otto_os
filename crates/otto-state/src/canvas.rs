@@ -220,11 +220,15 @@ impl CanvasRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<Option<CanvasScene>> {
-        let row = sqlx::query("SELECT * FROM canvas_scenes WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("get canvas scene"))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, story_id, title, doc_json, thumbnail, provider, section, \
+                    session_id, created_by, created_at, updated_at \
+             FROM canvas_scenes WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("get canvas scene"))?;
         row.as_ref().map(row_to_scene).transpose()
     }
 
@@ -237,11 +241,15 @@ impl CanvasRepo {
             .begin()
             .await
             .map_err(dberr("portable canvas begin"))?;
-        let row = sqlx::query("SELECT * FROM canvas_scenes WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(dberr("portable canvas scene"))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, story_id, title, doc_json, thumbnail, provider, section, \
+                    session_id, created_by, created_at, updated_at \
+             FROM canvas_scenes WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(dberr("portable canvas scene"))?;
         let Some(row) = row else {
             return Ok(None);
         };

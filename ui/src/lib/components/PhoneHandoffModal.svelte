@@ -43,8 +43,8 @@
   /** 'continue' shows the deep-link QR; 'pair' runs the pairing flow. */
   let mode = $state<'continue' | 'pair'>('pair');
 
-  let pairing = $state<PairingCreated | null>(null);
-  let view = $state<PairingView | null>(null);
+  let pairing = $state.raw<PairingCreated | null>(null);
+  let view = $state.raw<PairingView | null>(null);
   let creating = $state(false);
   let createError = $state('');
   let deciding = $state(false);

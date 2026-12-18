@@ -30,12 +30,13 @@
     x = m.x;
     y = m.y;
     maxH = popoverMaxHeight(window.innerHeight, m.y);
-    requestAnimationFrame(() => {
+    const raf = requestAnimationFrame(() => {
       if (!el || pop.menu !== m) return;
       const at = clampPopover(m, { w: el.offsetWidth, h: el.offsetHeight }, { w: window.innerWidth, h: window.innerHeight });
       x = at.x;
       y = at.y;
     });
+    return () => cancelAnimationFrame(raf);
   });
 
   // A modal surface: the shell's global shortcuts stand down while it's open.

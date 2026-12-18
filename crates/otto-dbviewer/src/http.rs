@@ -791,7 +791,7 @@ async fn schema_root(
                         duration_ms: Some(started.elapsed().as_millis() as u64),
                         columns: Vec::new(),
                         rows_preview: Vec::new(),
-                        error: Some(e.to_string()),
+                        error: Some(e.public_message()),
                     },
                 )
                 .await;
@@ -888,7 +888,7 @@ async fn schema_children(
                         duration_ms: Some(started.elapsed().as_millis() as u64),
                         columns: Vec::new(),
                         rows_preview: Vec::new(),
-                        error: Some(e.to_string()),
+                        error: Some(e.public_message()),
                     },
                 )
                 .await;
@@ -1013,7 +1013,7 @@ async fn object_detail(
                         duration_ms: Some(started.elapsed().as_millis() as u64),
                         columns: Vec::new(),
                         rows_preview: Vec::new(),
-                        error: Some(e.to_string()),
+                        error: Some(e.public_message()),
                     },
                 )
                 .await;
@@ -1149,7 +1149,7 @@ async fn run_query(
                         duration_ms: Some(started.elapsed().as_millis() as u64),
                         columns: Vec::new(),
                         rows_preview: Vec::new(),
-                        error: Some(e.to_string()),
+                        error: Some(e.public_message()),
                     },
                 )
                 .await;
@@ -1214,16 +1214,14 @@ async fn result_response(result: crate::types::QueryResult) -> Response {
             axum::body::Bytes::from(body),
         )
             .into_response(),
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("encode result: {e}"),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("encode task failed: {e}"),
-        )
-            .into_response(),
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "failed to encode db query result");
+            ApiErr(Error::Internal(format!("encode result: {e}"))).into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "db query result encoding task failed");
+            ApiErr(Error::Internal(format!("encode task failed: {e}"))).into_response()
+        }
     }
 }
 
@@ -1405,7 +1403,7 @@ async fn mcp_query(
                     duration_ms: Some(started.elapsed().as_millis() as u64),
                     columns: Vec::new(),
                     rows_preview: Vec::new(),
-                    error: Some(e.to_string()),
+                    error: Some(e.public_message()),
                 },
             )
             .await;
@@ -1491,16 +1489,17 @@ async fn query_status_response(status: crate::service::SharedQueryStatus) -> Res
             axum::body::Bytes::from(body),
         )
             .into_response(),
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("encode query status: {e}"),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("encode query status task failed: {e}"),
-        )
-            .into_response(),
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "failed to encode db query status");
+            ApiErr(Error::Internal(format!("encode query status: {e}"))).into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "db query status encoding task failed");
+            ApiErr(Error::Internal(format!(
+                "encode query status task failed: {e}"
+            )))
+            .into_response()
+        }
     }
 }
 
@@ -1598,7 +1597,10 @@ async fn export_query(
             // Surface a mid-stream failure as a stream error so the download
             // aborts (incomplete) rather than looking complete; bytes already
             // sent stay, the client sees a truncated body + connection reset.
-            let _ = err_tx.send(e.to_string());
+            if matches!(e, Error::Internal(_)) {
+                tracing::error!(error = %e, "streaming db export internal error");
+            }
+            let _ = err_tx.send(e.public_message());
         }
     }));
 
@@ -1794,7 +1796,14 @@ async fn export_to_path(
                             Err(Error::Conflict(msg)) if msg.starts_with("file_exists:") => {
                                 ExportLine::Err { error: msg }
                             }
-                            Err(e) => ExportLine::Err { error: e.to_string() },
+                            Err(e) => {
+                                if matches!(e, Error::Internal(_)) {
+                                    tracing::error!(error = %e, "db export-to-path internal error");
+                                }
+                                ExportLine::Err {
+                                    error: e.public_message(),
+                                }
+                            }
                         };
                         if tx.send(Ok(ndjson_line(&line))).await.is_err() {
                             tracing::debug!("db export client disconnected before final summary");
@@ -1981,9 +1990,14 @@ fn import_progress(tx: ImportTx) -> impl Fn(&crate::service::ImportCounts) + Sen
 fn import_line(result: otto_core::Result<crate::service::ImportCounts>) -> ImportResultLine {
     match result {
         Ok(counts) => ImportResultLine::Done { done: true, counts },
-        Err(e) => ImportResultLine::Err {
-            error: e.to_string(),
-        },
+        Err(e) => {
+            if matches!(e, Error::Internal(_)) {
+                tracing::error!(error = %e, "db import internal error");
+            }
+            ImportResultLine::Err {
+                error: e.public_message(),
+            }
+        }
     }
 }
 

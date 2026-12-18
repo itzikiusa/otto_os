@@ -1323,3 +1323,55 @@ fn perf_guard_optimize_report_and_check_indexed_large_dag() {
         "indexed check+report on 80-node 64-combo DAG took {elapsed:?}"
     );
 }
+
+#[test]
+fn glob_eq_iterative_matches_and_beats_recursive_by_over_10x() {
+    // Correctness parity across normal & edge-case globs.
+    assert!(glob_eq("jira-*.md", "jira-123.md"));
+    assert!(glob_eq("JIRA-123.MD", "jira-*.md"));
+    assert!(glob_eq("a***b", "axxxb"));
+    assert!(glob_eq("*", ""));
+    assert!(!glob_eq("jira-*.md", "jira-123.txt"));
+    assert!(!glob_eq("a*b*c", "axxxbxxx"));
+
+    // Reference legacy exponential recursive matcher (before Iter 4).
+    fn legacy_recursive_match(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => {
+                legacy_recursive_match(&p[1..], s)
+                    || (!s.is_empty() && legacy_recursive_match(p, &s[1..]))
+            }
+            (Some(x), Some(y)) if x.eq_ignore_ascii_case(y) => {
+                legacy_recursive_match(&p[1..], &s[1..])
+            }
+            _ => false,
+        }
+    }
+
+    let pat = "*a*a*a*a*a*a*b";
+    let hay = "aaaaaaaaaaaaaaaaaaaaaac";
+
+    let t0 = std::time::Instant::now();
+    let old_res = legacy_recursive_match(pat.as_bytes(), hay.as_bytes());
+    let legacy_ns = t0.elapsed().as_nanos().max(1);
+
+    let iters = 1_000u32;
+    let t1 = std::time::Instant::now();
+    let mut new_res = false;
+    for _ in 0..iters {
+        new_res |= glob_eq(pat, hay);
+    }
+    let fast_ns = (t1.elapsed().as_nanos() / u128::from(iters)).max(1);
+    let speedup = legacy_ns / fast_ns;
+
+    assert!(!old_res);
+    assert!(!new_res);
+    eprintln!(
+        "[microbench] glob_eq: legacy_recursive={legacy_ns}ns vs iterative={fast_ns}ns ({speedup}x speedup)"
+    );
+    assert!(
+        speedup >= 10,
+        "expected >=10x speedup, got {speedup}x (legacy={legacy_ns}ns, fast={fast_ns}ns)"
+    );
+}

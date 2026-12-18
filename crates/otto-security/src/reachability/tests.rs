@@ -225,3 +225,61 @@ fn no_cross_root_trace_with_invented_root_ids_or_invalid_lines() {
         assert!(sarif(&item, &roots, 0).is_none());
     }
 }
+
+#[test]
+fn govulncheck_enriches_nested_monorepo_module_across_all_sca_engines() {
+    use super::go::apply_govulncheck_reachability_for_module as apply_mod;
+
+    let report = parse(format!("{CFG}{OSV}{CALLED}").as_bytes());
+    let no_call_report = parse(format!("{CFG}{OSV}{MODULE}").as_bytes());
+    let mod_dir = Path::new("/project/services/api");
+
+    let mut osv = dependency();
+    osv.engine = "osv-scanner".into();
+    osv.path = "services/api/go.mod".into();
+
+    let mut grype = dependency();
+    grype.engine = "grype".into();
+    grype.path = "services/api/go.sum".into();
+
+    let mut root_mod = dependency();
+    root_mod.engine = "trivy".into();
+    root_mod.path = "go.mod".into();
+
+    let mut rows = vec![osv, grype, root_mod];
+    assert_eq!(apply_mod(&mut rows, Path::new(ROOT), mod_dir, &report), 0);
+    assert_eq!(
+        rows[0].reachability.as_ref().unwrap().state,
+        ReachState::Called
+    );
+    assert_eq!(
+        rows[1].reachability.as_ref().unwrap().state,
+        ReachState::Called
+    );
+    // Root `go.mod` must remain untouched by a nested `services/api` govulncheck run.
+    assert_eq!(
+        rows[2].reachability.as_ref().unwrap().state,
+        ReachState::DependencyOnly
+    );
+
+    // NoCallFound also applies to `osv-scanner` / `grype` in nested modules.
+    let mut osv_nc = dependency();
+    osv_nc.engine = "osv-scanner".into();
+    osv_nc.path = "services/api/go.mod".into();
+    let mut grype_nc = dependency();
+    grype_nc.engine = "grype".into();
+    grype_nc.path = "services/api/go.sum".into();
+    let mut nc_rows = vec![osv_nc, grype_nc];
+    assert_eq!(
+        apply_mod(&mut nc_rows, Path::new(ROOT), mod_dir, &no_call_report),
+        2
+    );
+    assert_eq!(
+        nc_rows[0].reachability.as_ref().unwrap().state,
+        ReachState::NoCallFound
+    );
+    assert_eq!(
+        nc_rows[1].reachability.as_ref().unwrap().state,
+        ReachState::NoCallFound
+    );
+}

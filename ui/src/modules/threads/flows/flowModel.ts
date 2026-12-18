@@ -27,7 +27,7 @@ import type {
 } from '../../../lib/api/types';
 import type { IconName } from '../../../lib/components/Icon.svelte'; import { getCollator } from '../../../lib/intlCache.ts';
 import type { ComposerSlashCommand } from '../../../lib/slashActions';
-import { plural } from '../../../lib/plural';
+import { plural } from '../../../lib/plural'; import { safeJsonClone } from '../../../lib/safeJson.ts';
 
 /** A badge tone; each maps to one token pair in FlowBadge.svelte. */
 export type Tone = 'neutral' | 'info' | 'warning' | 'accent' | 'danger' | 'success' | 'muted';
@@ -504,7 +504,7 @@ export function clonePreset(p: FlowPreset, name = `${p.name} (copy)`): FlowPrese
     name,
     shortcut: null,
     category: p.category,
-    config: JSON.parse(JSON.stringify(p.config)) as FlowPresetConfig,
+    config: safeJsonClone(p.config),
   };
 }
 

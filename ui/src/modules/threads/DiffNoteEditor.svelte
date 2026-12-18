@@ -24,14 +24,28 @@
   // The on-screen keyboard came up while typing: Save (the bottom of the box)
   // stays in sight — inline in a tablet's details panel the keyboard would
   // cover it, and a box taller than the panel would only show its top.
+  let viewRaf1 = 0;
+  let viewRaf2 = 0;
+  const cancelKeepInView = (): void => {
+    if (viewRaf1) { cancelAnimationFrame(viewRaf1); viewRaf1 = 0; }
+    if (viewRaf2) { cancelAnimationFrame(viewRaf2); viewRaf2 = 0; }
+  };
   const keepInView = (): void => {
     if (!keyboard.open || !root?.contains(document.activeElement)) return;
+    cancelKeepInView();
     // After the shrunken layout settles (two frames), not before it.
-    requestAnimationFrame(() => requestAnimationFrame(() => root?.querySelector('.dne-actions')?.scrollIntoView({ block: 'nearest' })));
+    viewRaf1 = requestAnimationFrame(() => {
+      viewRaf1 = 0;
+      viewRaf2 = requestAnimationFrame(() => {
+        viewRaf2 = 0;
+        root?.querySelector('.dne-actions')?.scrollIntoView({ block: 'nearest' });
+      });
+    });
   };
   $effect(() => {
     void keyboard.visibleHeight; // again whenever the visible area changes
     keepInView();
+    return cancelKeepInView;
   });
   const save = (): void => {
     if (text.trim()) onsave(text.trim());

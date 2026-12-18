@@ -21,6 +21,12 @@ const SIZES_SQL: &str = "SELECT concat(database, '.', table) AS t, sum(bytes_on_
 /// opening Settings → Storage never pays a ~4 s cold ClickHouse spawn; passing
 /// `wake = true` (explicit `?refresh=true`) wakes it once without resetting the
 /// idle clock.
+/// Parse a ClickHouse `UInt64` JSON field whether emitted as a JSON integer or
+/// as a quoted decimal string (`output_format_json_quote_64bit_integers=1`).
+fn json_u64(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok())
+}
+
 pub async fn table_bytes(ctx: &dyn StorageCtx, wake: bool) -> (Vec<(String, u64)>, Option<String>) {
     let Some(ch) = ctx.clickhouse() else {
         return (Vec::new(), Some("The usage store is not running.".into()));
@@ -28,7 +34,7 @@ pub async fn table_bytes(ctx: &dyn StorageCtx, wake: bool) -> (Vec<(String, u64)
     match ch.query_rows_background(SIZES_SQL, wake).await {
         Ok(Some(rows)) => (
             rows.iter()
-                .filter_map(|r| Some((r.get("t")?.as_str()?.to_string(), r.get("b")?.as_u64()?)))
+                .filter_map(|r| Some((r.get("t")?.as_str()?.to_string(), json_u64(r.get("b")?)?)))
                 .collect(),
             None,
         ),
@@ -95,8 +101,8 @@ pub fn select(rows: &[Value], prefixes: &[&str]) -> Vec<OldPartition> {
         out.push(OldPartition {
             id: id.to_string(),
             label: s("partition").unwrap_or_default().to_string(),
-            rows: r.get("rows").and_then(Value::as_u64).unwrap_or(0),
-            bytes: r.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+            rows: r.get("rows").and_then(json_u64).unwrap_or(0),
+            bytes: r.get("bytes").and_then(json_u64).unwrap_or(0),
             table,
         });
     }

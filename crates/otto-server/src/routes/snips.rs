@@ -247,13 +247,8 @@ pub(crate) async fn store_snip(ctx: &ServerCtx, bytes: &[u8], source: &str) -> R
     let (width, height) =
         png_dims(bytes).ok_or_else(|| Error::Invalid("payload is not a PNG image".into()))?;
     let id = otto_core::new_id();
-    let dir = snips_dir(ctx);
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|e| Error::Internal(format!("create snips dir: {e}")))?;
-    otto_core::fs_atomic::write_atomic_async(&png_path(ctx, &id)?, bytes)
-        .await
-        .map_err(|e| Error::Internal(format!("write snip: {e}")))?;
+    let png = png_path(ctx, &id)?;
+    let sidecar = sidecar_path(ctx, &id)?;
     let snip = Snip {
         id: id.clone(),
         created_at: Utc::now().to_rfc3339(),
@@ -261,13 +256,19 @@ pub(crate) async fn store_snip(ctx: &ServerCtx, bytes: &[u8], source: &str) -> R
         height,
         source: source.into(),
         has_annotated: false,
-        path: png_path(ctx, &id)?.to_string_lossy().into_owned(),
+        path: png.to_string_lossy().into_owned(),
     };
-    let sidecar = serde_json::to_vec(&snip)
-        .map_err(|e| Error::Internal(format!("encode snip sidecar: {e}")))?;
-    otto_core::fs_atomic::write_atomic_async(&sidecar_path(ctx, &id)?, &sidecar)
-        .await
-        .map_err(|e| Error::Internal(format!("write snip sidecar: {e}")))?;
+    let png_bytes = bytes.to_vec();
+    let snip_for_write = snip.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), Error> {
+        otto_core::fs_atomic::write_atomic(&png, &png_bytes)
+            .map_err(|e| Error::Internal(format!("write snip: {e}")))?;
+        otto_core::fs_atomic::write_atomic_json(&sidecar, &snip_for_write, None)
+            .map_err(|e| Error::Internal(format!("write snip sidecar: {e}")))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("write snip join: {e}")))??;
     prune_old(ctx).await;
     Ok(snip)
 }

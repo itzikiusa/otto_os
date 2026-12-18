@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use otto_core::{Error, Result};
+use otto_core::Result;
 use serde_json::json;
 use tokio::io::AsyncWrite;
 
@@ -96,8 +96,11 @@ impl HotSwapState {
             else {
                 continue;
             };
-            let bytes = std::fs::read(path)
-                .map_err(|e| Error::Internal(format!("read {}: {e}", path.display())))?;
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(crate::target::map_io_err("read class file", path, e)),
+            };
             changed.push(ChangedClass {
                 internal_name: internal_name.to_string(),
                 bytes,

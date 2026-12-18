@@ -70,25 +70,10 @@ pub fn load(path: &Path) -> Registry {
         .unwrap_or_default()
 }
 
-/// Atomic save: write a unique sibling temp file, then rename over the target.
+/// Atomic save: stream pretty JSON into a `create_new` sibling temp file,
+/// `sync_all`, then rename over the target.
 pub fn save(path: &Path, reg: &Registry) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(reg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-    if let Err(e) = fs::write(&tmp, &bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    crate::fs_atomic::write_atomic_json_pretty(path, reg, None)
 }
 
 /// Clamp a frame onto the available monitors (each `(x, y, w, h)` in physical

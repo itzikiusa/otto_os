@@ -771,7 +771,7 @@ impl HistoryFilter {
         .iter()
         .any(|f| field_has(f))
             || q.strip_prefix('#').map_or_else(
-                || r.run_number.to_string().contains(&q),
+                || q.bytes().all(|b| b.is_ascii_digit()) && r.run_number.to_string().contains(&q),
                 |number| {
                     (number == "0" || !number.starts_with('0'))
                         && number.parse::<i64>().ok() == Some(r.run_number)

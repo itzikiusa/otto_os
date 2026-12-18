@@ -1,72 +1,28 @@
 //! Crash-safe atomic file persistence helpers for `otto-ide`.
 //!
-//! Writes go to a uniquely named temporary file in the target's own directory,
-//! flush through `BufWriter`, `sync_all()` to disk, optionally apply Unix file
-//! permissions, and atomically `rename()` over the destination. Failed writes
-//! always unlink the temp file so no partial state or orphaned temp files remain.
+//! Thin wrapper delegating all writes to the unified [`otto_core::fs_atomic`]
+//! implementation (`create_new(true)` symlink-safe sibling temp file, initial
+//! POSIX mode bits eliminating `0o666` race windows, lazy parent directory
+//! creation on `NotFound`, streaming buffered JSON serialization, `sync_all`,
+//! and atomic `rename` with error cleanup).
 
-#![allow(clippy::disallowed_methods)] // atomic file I/O helpers; async callers use the `_async` wrappers
-
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn unique_tmp_path(target: &Path) -> PathBuf {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let base = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    target.with_file_name(format!(".{base}.{}.{seq}.otto-tmp", std::process::id()))
-}
-
-fn ensure_parent_dir(target: &Path) -> io::Result<()> {
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    Ok(())
-}
-
-/// Atomically write `bytes` to `target` via a same-directory temp file,
-/// `sync_all`, and `rename`.
+/// Atomically write `bytes` to `target` via a same-directory `create_new` temp
+/// file, `sync_all`, and `rename`.
 pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_write_bytes_mode(target, bytes, None)
+    otto_core::fs_atomic::write_atomic(target, bytes)
 }
 
-/// Atomically write `bytes` to `target`, optionally setting Unix mode bits
-/// (e.g. `Some(0o600)`) on the temp file before renaming it into place.
+/// Atomically write `bytes` to `target`, setting initial Unix mode bits (e.g.
+/// `Some(0o600)`) on temp-file creation before renaming it into place.
 pub(crate) fn atomic_write_bytes_mode(
     target: &Path,
     bytes: &[u8],
-    #[cfg_attr(not(unix), allow(unused_variables))] mode: Option<u32>,
+    mode: Option<u32>,
 ) -> io::Result<()> {
-    ensure_parent_dir(target)?;
-    let tmp = unique_tmp_path(target);
-    let write_res = (|| -> io::Result<()> {
-        let mut f = File::create(&tmp)?;
-        #[cfg(unix)]
-        if let Some(m) = mode {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(m))?;
-        }
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    otto_core::fs_atomic::write_atomic_mode(target, bytes, mode)
 }
 
 /// Stream-serialize `value` as JSON directly into a buffered temp file in
@@ -76,43 +32,23 @@ pub(crate) fn atomic_write_json<T: serde::Serialize>(
     value: &T,
     pretty: bool,
 ) -> io::Result<()> {
-    ensure_parent_dir(target)?;
-    let tmp = unique_tmp_path(target);
-    let write_res = (|| -> io::Result<()> {
-        let file = File::create(&tmp)?;
-        let mut writer = BufWriter::new(file);
-        let ser = if pretty {
-            serde_json::to_writer_pretty(&mut writer, value)
-        } else {
-            serde_json::to_writer(&mut writer, value)
-        };
-        ser.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        writer.flush()?;
-        writer
-            .into_inner()
-            .map_err(|e| e.into_error())?
-            .sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+    if pretty {
+        otto_core::fs_atomic::write_atomic_json_pretty(target, value, None)
+    } else {
+        otto_core::fs_atomic::write_atomic_json(target, value, None)
     }
-    if let Err(e) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
 }
 
-/// Async wrapper around [`atomic_write_bytes`] offloaded to the blocking pool.
+/// Async wrapper around [`atomic_write_bytes`] executed in a single
+/// `spawn_blocking` hop (moving the owned buffer with zero extra copy).
 pub(crate) async fn atomic_write_bytes_async(target: PathBuf, bytes: Vec<u8>) -> io::Result<()> {
-    tokio::task::spawn_blocking(move || atomic_write_bytes(&target, &bytes))
+    tokio::task::spawn_blocking(move || otto_core::fs_atomic::write_atomic(&target, &bytes))
         .await
         .map_err(io::Error::other)?
 }
 
-/// Async wrapper around [`atomic_write_json`] offloaded to the blocking pool.
+/// Async wrapper around [`atomic_write_json`] executed in a single
+/// `spawn_blocking` hop.
 pub(crate) async fn atomic_write_json_async<T: serde::Serialize + Send + 'static>(
     target: PathBuf,
     value: T,
@@ -124,7 +60,10 @@ pub(crate) async fn atomic_write_json_async<T: serde::Serialize + Send + 'static
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
+    use std::fs::{self, File};
+
     use super::*;
 
     #[test]
@@ -182,5 +121,26 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".otto-tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_mode_applies_0600_and_does_not_follow_target_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        let link = dir.path().join("secret.json");
+        symlink(&victim, &link).unwrap();
+
+        atomic_write_bytes_mode(&link, b"secret-payload", Some(0o600)).unwrap();
+
+        // Atomic rename replaces the symlink itself rather than overwriting `victim`.
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(fs::read(&link).unwrap(), b"secret-payload");
+        let meta = fs::symlink_metadata(&link).unwrap();
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 }

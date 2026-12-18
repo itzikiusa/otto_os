@@ -95,11 +95,20 @@ impl DnsSingleFlight {
 
     fn cache_put(&self, key: String, ips: Vec<IpAddr>) {
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= self.cap {
+        if guard.len() >= self.cap && !guard.contains_key(&key) {
             let ttl = self.ttl;
             guard.retain(|_, (at, _)| at.elapsed() < ttl);
             if guard.len() >= self.cap {
-                guard.clear();
+                let evict_n = (self.cap / 8).max(1).min(guard.len());
+                let mut by_age: Vec<(String, Instant)> =
+                    guard.iter().map(|(k, (at, _))| (k.clone(), *at)).collect();
+                if by_age.len() > evict_n {
+                    by_age.select_nth_unstable_by_key(evict_n, |(_, at)| *at);
+                    by_age.truncate(evict_n);
+                }
+                for (k, _) in by_age {
+                    guard.remove(&k);
+                }
             }
         }
         guard.insert(key, (Instant::now(), ips));
@@ -1726,5 +1735,23 @@ mod tests {
             .await
             .unwrap_err()
             .contains("exceeds 5-byte limit"));
+    }
+
+    #[test]
+    fn dns_cache_partial_eviction_preserves_warm_entries() {
+        let sf = DnsSingleFlight::new(Duration::from_secs(60), 16);
+        let ip: IpAddr = "93.184.216.34".parse().unwrap();
+        for i in 0..16 {
+            sf.cache_put(format!("host-{i:02}.example"), vec![ip]);
+        }
+        // Overflow by one entry: partial oldest-batch eviction keeps most warm entries.
+        sf.cache_put("host-new.example".into(), vec![ip]);
+        let guard = sf.cache.read().unwrap();
+        assert!(guard.contains_key("host-new.example"));
+        assert!(
+            guard.len() >= 14 && guard.len() <= 16,
+            "expected partial batch eviction, retained {} entries",
+            guard.len()
+        );
     }
 }

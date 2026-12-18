@@ -48,23 +48,36 @@ pub fn rerank_score(base: f32, s: &RerankSignals, half_life_days: f32) -> f32 {
 /// `## Relevant Workspace Memory` markdown section capped at `max_bytes`.
 /// Returns an empty string when `hits` is empty or nothing fits (strict no-op).
 pub fn format_hits_brief(hits: &[MemoryHit], max_bytes: usize) -> String {
-    let memories: Vec<&Memory> = hits.iter().map(|h| &h.memory).collect();
-    format_memories_brief(&memories, max_bytes)
+    format_brief_iter(hits.iter().map(|h| &h.memory), max_bytes)
 }
 
 /// Render an ordered slice of [`Memory`] references into a byte-budgeted
 /// `## Relevant Workspace Memory` section with provenance citations.
 pub fn format_memories_brief(memories: &[&Memory], max_bytes: usize) -> String {
-    if memories.is_empty() || max_bytes <= BRIEF_HEADING.len() + 4 {
+    format_brief_iter(memories.iter().copied(), max_bytes)
+}
+
+fn format_brief_iter<'a>(
+    memories: impl IntoIterator<Item = &'a Memory>,
+    max_bytes: usize,
+) -> String {
+    if max_bytes <= BRIEF_HEADING.len() + 4 {
+        return String::new();
+    }
+    let mut iter = memories.into_iter().peekable();
+    if iter.peek().is_none() {
         return String::new();
     }
 
     let mut out = String::with_capacity(max_bytes.min(MAX_CONTEXT_BRIEF_BYTES));
     out.push_str(BRIEF_HEADING);
+    let mut bullet = String::with_capacity(320);
+    let mut scratch = String::with_capacity(MAX_EXCERPT_BYTES + 16);
     let mut count = 0usize;
 
-    for m in memories {
-        let bullet = format_memory_bullet(m);
+    for m in iter {
+        bullet.clear();
+        format_memory_bullet_into(m, &mut bullet, &mut scratch);
         if bullet.is_empty() {
             continue;
         }
@@ -94,47 +107,68 @@ pub fn format_memories_brief(memories: &[&Memory], max_bytes: usize) -> String {
     }
 }
 
-fn format_memory_bullet(m: &Memory) -> String {
+fn format_memory_bullet_into(m: &Memory, out: &mut String, scratch: &mut String) {
+    scratch.clear();
+    defang_inline_into(&m.title, scratch);
+    let has_title = !scratch.is_empty();
+    let title_end = scratch.len();
+
+    let body_start = title_end;
+    defang_inline_into(&m.body, scratch);
+    let has_body = scratch.len() > body_start;
+    if !has_title && !has_body {
+        return;
+    }
+
     let date = short_date(&m.updated_at)
         .or_else(|| short_date(&m.created_at))
         .unwrap_or("unknown");
-    let title = defang_inline(&m.title);
-    let body = truncate_utf8_ellipsis(&defang_inline(&m.body), MAX_EXCERPT_BYTES);
-    let content = match (title.is_empty(), body.is_empty()) {
-        (false, false) => format!("**{title}** — {body}"),
-        (false, true) => format!("**{title}**"),
-        (true, false) => body,
-        (true, true) => return String::new(),
-    };
-    let source = provenance_label(m);
-    let suffix = source
-        .map(|s| format!(" (source: {s})"))
-        .unwrap_or_default();
-    format!(
-        "- [{} · {} · {date}] {content}{suffix}",
-        defang_inline(&m.kind),
-        m.scope.as_str(),
-    )
+
+    out.push_str("- [");
+    defang_inline_into(&m.kind, out);
+    out.push_str(" · ");
+    out.push_str(m.scope.as_str());
+    out.push_str(" · ");
+    out.push_str(date);
+    out.push_str("] ");
+
+    if has_title {
+        out.push_str("**");
+        out.push_str(&scratch[..title_end]);
+        out.push_str("**");
+        if has_body {
+            out.push_str(" — ");
+        }
+    }
+    if has_body {
+        push_truncated_utf8_ellipsis(out, &scratch[body_start..], MAX_EXCERPT_BYTES);
+    }
+
+    if let Some(raw_src) = provenance_raw(m) {
+        out.push_str(" (source: ");
+        defang_inline_into(raw_src, out);
+        out.push(')');
+    }
 }
 
-fn provenance_label(m: &Memory) -> Option<String> {
+fn provenance_raw(m: &Memory) -> Option<&str> {
     if let Some(sr) = m
         .source_ref
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Some(defang_inline(sr));
+        return Some(sr);
     }
     if let Some(r) = m.refs.first() {
         let rf = r.reference.trim();
         if !rf.is_empty() {
-            return Some(defang_inline(rf));
+            return Some(rf);
         }
     }
     let sk = m.source_kind.trim();
     if !sk.is_empty() {
-        return Some(defang_inline(sk));
+        return Some(sk);
     }
     None
 }
@@ -155,12 +189,12 @@ fn short_date(ts: &str) -> Option<&str> {
     }
 }
 
-/// Defang inline text so code fences, newlines, and control characters cannot
-/// break markdown structure or inject instructions.
-fn defang_inline(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// Defang inline text directly into `out` so code fences, newlines, and control
+/// characters cannot break markdown structure or inject instructions.
+fn defang_inline_into(s: &str, out: &mut String) {
+    let start_len = out.len();
     for word in s.split_whitespace() {
-        if !out.is_empty() {
+        if out.len() > start_len {
             out.push(' ');
         }
         if word.contains('`') {
@@ -175,25 +209,36 @@ fn defang_inline(s: &str) -> String {
             out.push_str(word);
         }
     }
+}
+
+#[cfg(test)]
+fn defang_inline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    defang_inline_into(s, &mut out);
     out
+}
+
+fn push_truncated_utf8_ellipsis(out: &mut String, s: &str, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        out.push_str(s);
+        return;
+    }
+    const ELLIPSIS: &str = "…";
+    if max_bytes <= ELLIPSIS.len() {
+        let end = s.floor_char_boundary(max_bytes.min(s.len()));
+        out.push_str(&s[..end]);
+        return;
+    }
+    let end = s.floor_char_boundary(max_bytes - ELLIPSIS.len());
+    out.push_str(s[..end].trim_end());
+    out.push_str(ELLIPSIS);
 }
 
 /// Truncate `s` to at most `max_bytes` on a UTF-8 char boundary, appending `…`
 /// when truncation occurs. Guaranteed `out.len() <= max_bytes`.
 fn truncate_utf8_ellipsis(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    const ELLIPSIS: &str = "…";
-    if max_bytes <= ELLIPSIS.len() {
-        let end = s.floor_char_boundary(max_bytes.min(s.len()));
-        return s[..end].to_string();
-    }
-    let end = s.floor_char_boundary(max_bytes - ELLIPSIS.len());
-    let trimmed = s[..end].trim_end();
-    let mut out = String::with_capacity(trimmed.len() + ELLIPSIS.len());
-    out.push_str(trimmed);
-    out.push_str(ELLIPSIS);
+    let mut out = String::with_capacity(s.len().min(max_bytes));
+    push_truncated_utf8_ellipsis(&mut out, s, max_bytes);
     out
 }
 

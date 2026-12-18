@@ -6,6 +6,7 @@
   import { plural } from '../../lib/plural';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { toastError } from '../../lib/toastError';
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { sectionLabel } from './sections';
   import PageBody from '../../lib/components/PageBody.svelte';
   // Settings export/import and state backup/restore (C3).
@@ -120,13 +121,12 @@
     readingSettings = true;
     const failure = restore ? 'Couldn’t restore settings' : 'Couldn’t import settings';
     try {
-      let data: Partial<StateBackupResp>;
-      try {
-        data = JSON.parse(await file.text());
-      } catch {
+      const parsedFile = safeJsonParseResult<Partial<StateBackupResp>>(await file.text());
+      if (!parsedFile.ok) {
         if (alive) toasts.error(failure, `“${file.name}” isn’t valid JSON.`);
         return;
       }
+      const data = parsedFile.value;
       if (!alive) return;
       const manifest = data?.manifest;
       if (!data?.settings || typeof data.settings !== 'object' || Array.isArray(data.settings) ||

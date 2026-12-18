@@ -247,7 +247,10 @@ impl DbExplorerRepo {
     }
 
     pub async fn get_saved(&self, id: &Id) -> Result<SavedQuery> {
-        let row = sqlx::query("SELECT * FROM db_saved_queries WHERE id = ?")
+        let row = sqlx::query(
+            "SELECT id, workspace_id, connection_id, name, statement, created_by, created_at, builder_json \
+             FROM db_saved_queries WHERE id = ?",
+        )
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -385,7 +388,10 @@ impl DbExplorerRepo {
 
     /// One history row with its FULL statement (the list returns previews).
     pub async fn get_history(&self, id: &Id) -> Result<HistoryEntry> {
-        let row = sqlx::query("SELECT * FROM db_query_history WHERE id = ?")
+        let row = sqlx::query(
+            "SELECT id, connection_id, statement, ok, duration_ms, row_count, error, user_id, origin, created_at \
+             FROM db_query_history WHERE id = ?",
+        )
             .bind(id)
             .fetch_optional(&self.pool)
             .await
@@ -397,7 +403,8 @@ impl DbExplorerRepo {
     /// Return all saved queries for a workspace, unfiltered. For root / workspace-Admin use.
     pub async fn list_saved(&self, ws: &Id) -> Result<Vec<SavedQuery>> {
         let rows = sqlx::query(
-            "SELECT * FROM db_saved_queries WHERE workspace_id = ? ORDER BY created_at DESC",
+            "SELECT id, workspace_id, connection_id, name, statement, created_by, created_at, builder_json \
+             FROM db_saved_queries WHERE workspace_id = ? ORDER BY created_at DESC",
         )
         .bind(ws)
         .fetch_all(&self.pool)
@@ -410,7 +417,8 @@ impl DbExplorerRepo {
     /// non-root callers: only shows rows where `created_by = caller_id`.
     pub async fn list_saved_for_user(&self, ws: &Id, user_id: &Id) -> Result<Vec<SavedQuery>> {
         let rows = sqlx::query(
-            "SELECT * FROM db_saved_queries WHERE workspace_id = ? AND created_by = ?
+            "SELECT id, workspace_id, connection_id, name, statement, created_by, created_at, builder_json \
+             FROM db_saved_queries WHERE workspace_id = ? AND created_by = ?
              ORDER BY created_at DESC",
         )
         .bind(ws)
@@ -425,7 +433,10 @@ impl DbExplorerRepo {
 
     /// All dashboards for a workspace — root / ws-Admin view.
     pub async fn list_dashboards(&self, ws: &Id) -> Result<Vec<Dashboard>> {
-        let rows = sqlx::query("SELECT * FROM db_dashboards WHERE workspace_id = ? ORDER BY name")
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, name, layout_json, refresh_secs, created_by, created_at, updated_at \
+             FROM db_dashboards WHERE workspace_id = ? ORDER BY name",
+        )
             .bind(ws)
             .fetch_all(&self.pool)
             .await
@@ -436,7 +447,8 @@ impl DbExplorerRepo {
     /// Dashboards for a workspace scoped to a single user — non-admin view (#L13).
     pub async fn list_dashboards_for_user(&self, ws: &Id, user_id: &Id) -> Result<Vec<Dashboard>> {
         let rows = sqlx::query(
-            "SELECT * FROM db_dashboards WHERE workspace_id = ? AND created_by = ? ORDER BY name",
+            "SELECT id, workspace_id, name, layout_json, refresh_secs, created_by, created_at, updated_at \
+             FROM db_dashboards WHERE workspace_id = ? AND created_by = ? ORDER BY name",
         )
         .bind(ws)
         .bind(user_id)
@@ -447,7 +459,10 @@ impl DbExplorerRepo {
     }
 
     pub async fn get_dashboard(&self, id: &Id) -> Result<Dashboard> {
-        let row = sqlx::query("SELECT * FROM db_dashboards WHERE id = ?")
+        let row = sqlx::query(
+            "SELECT id, workspace_id, name, layout_json, refresh_secs, created_by, created_at, updated_at \
+             FROM db_dashboards WHERE id = ?",
+        )
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -552,19 +567,24 @@ impl DbExplorerRepo {
 
     /// All widgets for a workspace — root / ws-Admin view.
     pub async fn list_widgets(&self, ws: &Id) -> Result<Vec<Widget>> {
-        let rows =
-            sqlx::query("SELECT * FROM db_widgets WHERE workspace_id = ? ORDER BY created_at")
-                .bind(ws)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("list widgets"))?;
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, dashboard_id, connection_id, title, statement, viz, \
+                    mapping_json, options_json, created_by, created_at, updated_at \
+             FROM db_widgets WHERE workspace_id = ? ORDER BY created_at",
+        )
+        .bind(ws)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list widgets"))?;
         rows.iter().map(row_to_widget).collect()
     }
 
     /// Widgets for a workspace scoped to a single user — non-admin view (#L13).
     pub async fn list_widgets_for_user(&self, ws: &Id, user_id: &Id) -> Result<Vec<Widget>> {
         let rows = sqlx::query(
-            "SELECT * FROM db_widgets WHERE workspace_id = ? AND created_by = ? ORDER BY created_at",
+            "SELECT id, workspace_id, dashboard_id, connection_id, title, statement, viz, \
+                    mapping_json, options_json, created_by, created_at, updated_at \
+             FROM db_widgets WHERE workspace_id = ? AND created_by = ? ORDER BY created_at",
         )
         .bind(ws)
         .bind(user_id)
@@ -575,11 +595,15 @@ impl DbExplorerRepo {
     }
 
     pub async fn get_widget(&self, id: &Id) -> Result<Widget> {
-        let row = sqlx::query("SELECT * FROM db_widgets WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("get widget"))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, dashboard_id, connection_id, title, statement, viz, \
+                    mapping_json, options_json, created_by, created_at, updated_at \
+             FROM db_widgets WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("get widget"))?;
         row_to_widget(&row)
     }
 

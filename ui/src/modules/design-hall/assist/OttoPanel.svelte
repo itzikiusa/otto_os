@@ -450,7 +450,7 @@
     void thread.length;
     void running?.status;
     const el = threadEl;
-    if (el) requestAnimationFrame(() => (el.scrollTop = el.scrollHeight));
+    if (el) { const raf = requestAnimationFrame(() => { el.scrollTop = el.scrollHeight; }); return () => cancelAnimationFrame(raf); }
   });
 
   const placeholder = $derived(sel ? 'Ask Otto to change the selected section…' : 'Ask Otto to change this design…');

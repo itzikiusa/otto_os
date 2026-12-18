@@ -353,13 +353,17 @@
   $effect(() => { ide.registerEditorHandle('primary', primaryEditorRef ? toIdeEditorHandle(primaryEditorRef) : null); return () => ide.registerEditorHandle('primary', null); });
   $effect(() => { ide.registerEditorHandle('split', splitEditorRef ? toIdeEditorHandle(splitEditorRef) : null); return () => ide.registerEditorHandle('split', null); });
 
+  let focusAgentRaf = 0;
+  $effect(() => () => { if (focusAgentRaf) { cancelAnimationFrame(focusAgentRaf); focusAgentRaf = 0; } });
   function focusAgentComposer(): void {
+    if (focusAgentRaf) cancelAnimationFrame(focusAgentRaf);
     let tries = 0;
     const step = (): void => {
+      focusAgentRaf = 0;
       const el = document.querySelector<HTMLElement>('[data-testid="ide-agent-composer"]');
-      if (el) el.focus(); else if (++tries < 12) requestAnimationFrame(step);
+      if (el) el.focus(); else if (++tries < 12) focusAgentRaf = requestAnimationFrame(step);
     };
-    requestAnimationFrame(step);
+    focusAgentRaf = requestAnimationFrame(step);
   }
 
   async function saveWithOptionalFormat(targetPath: string): Promise<void> {

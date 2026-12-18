@@ -42,6 +42,7 @@ const PERF_FILES = new Set([
   'unit/perfIter1Bench.test.ts',
   'unit/perfIter2Bench.test.ts',
   'unit/perfIter3Bench.test.ts',
+  'unit/perfIter4Bench.test.ts',
 ]);
 
 const AUTO_ISOLATE_RE = /\bglobalThis\b|\bDate\.now\s*=|\bprocess\.env\b/;

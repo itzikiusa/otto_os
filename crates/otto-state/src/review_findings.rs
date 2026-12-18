@@ -683,31 +683,26 @@ impl ReviewFindingsRepo {
         linked: &[&str],
         mark: &str,
     ) -> Result<u64> {
-        let marks = |n: usize| vec!["?"; n].join(", ");
-        let mut sql = String::from(
+        let seen_json = serde_json::to_string(seen_fingerprints)
+            .map_err(|e| Error::Internal(format!("encode seen fingerprints: {e}")))?;
+        let linked_json = serde_json::to_string(linked)
+            .map_err(|e| Error::Internal(format!("encode linked finding ids: {e}")))?;
+        let res = sqlx::query(
             "UPDATE review_findings SET state = 'declined', updated_at = ? \
              WHERE review_id = ? AND state IN ('open', 'fixing', 'regressed') \
-               AND substr(body, 1, length(?)) = ?",
-        );
-        if !seen_fingerprints.is_empty() {
-            let n = marks(seen_fingerprints.len());
-            sql.push_str(&format!(" AND fingerprint NOT IN ({n})"));
-        }
-        if !linked.is_empty() {
-            sql.push_str(&format!(" AND id NOT IN ({})", marks(linked.len())));
-        }
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(fmt(Utc::now()))
-            .bind(review_id)
-            .bind(mark)
-            .bind(mark);
-        for v in seen_fingerprints.iter().chain(linked) {
-            q = q.bind(*v);
-        }
-        let res = q
-            .execute(&self.pool)
-            .await
-            .map_err(dberr("close superseded findings"))?;
+               AND substr(body, 1, length(?)) = ? \
+               AND fingerprint NOT IN (SELECT value FROM json_each(?)) \
+               AND id NOT IN (SELECT value FROM json_each(?))",
+        )
+        .bind(fmt(Utc::now()))
+        .bind(review_id)
+        .bind(mark)
+        .bind(mark)
+        .bind(seen_json)
+        .bind(linked_json)
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("close superseded findings"))?;
         Ok(res.rows_affected())
     }
 

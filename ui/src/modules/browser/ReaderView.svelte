@@ -99,7 +99,7 @@
   let markMode = $state(false);
   let articleEl: HTMLElement | null = $state(null);
   let composerEl: HTMLTextAreaElement | null = $state(null);
-  let pending: { selector: string; excerpt: string; text: string } | null = $state(null);
+  let pending: { selector: string; excerpt: string; text: string } | null = $state.raw(null);
   let noteText = $state('');
   let saving = $state(false);
   let pendingTarget: HTMLElement | null = null;

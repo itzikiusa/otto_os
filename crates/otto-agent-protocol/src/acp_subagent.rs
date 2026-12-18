@@ -408,11 +408,9 @@ impl AcpDriver {
                 },
             );
         }
-        let entry = self
-            .state
-            .child_tools
-            .get_mut(child_call_id)
-            .expect("known child tool");
+        let Some(entry) = self.state.child_tools.get_mut(child_call_id) else {
+            return;
+        };
         entry.tool.clone_from(t);
         entry.tool.read_exit_code(raw_output);
         let mut child_item = build_tool_turn_item(&entry.item_id, &entry.tool);

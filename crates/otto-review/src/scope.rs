@@ -29,13 +29,29 @@ pub fn selected_agents(
         let template = agents_by_lower
             .get(&lens.name.to_ascii_lowercase())
             .copied();
-        let providers = if plan.all_providers {
+        let mut providers = if plan.all_providers {
             // LARGE PR: every lens on every configured provider.
             pool.clone()
         } else if cfg.cross_provider_check {
-            template.map(crate::engine::effective_providers).unwrap_or_else(|| pool.clone())
-        } else { vec![pool[i % pool.len()].clone()] };
-        let own = template.filter(|a| a.provider == providers[0]);
+            template
+                .map(crate::engine::effective_providers)
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| pool.clone())
+        } else if !pool.is_empty() {
+            vec![pool[i % pool.len()].clone()]
+        } else {
+            Vec::new()
+        };
+        if providers.is_empty() {
+            let fallback = if !cfg.summarizer.provider.trim().is_empty() {
+                cfg.summarizer.provider.clone()
+            } else {
+                "claude".to_string()
+            };
+            providers.push(fallback);
+        }
+        let lead_provider = providers.first().cloned().unwrap_or_default();
+        let own = template.filter(|a| a.provider == lead_provider);
         let model = own.map(|a| a.model.clone()).unwrap_or_default();
         // The template's own pick stays with its provider when another one leads.
         let mut picks = template.map(|a| a.picks.clone()).unwrap_or_default();
@@ -44,7 +60,7 @@ pub fn selected_agents(
             picks.entry(a.provider.clone()).or_insert(pick);
         }
         otto_core::domain::ReviewAgentCfg {
-            name: lens.name.clone(), provider: providers[0].clone(), providers,
+            name: lens.name.clone(), provider: lead_provider, providers,
             model,
             prompt: format!("Selected because: {}\n{}\n{}\nOutput JSON findings with path, line, severity ({}), body. Include code-traced evidence and a concrete causal trigger in body.", lens.reason, lens.instructions, template.map(|a| a.prompt.as_str()).unwrap_or_default(), crate::contract::severity_legend()),
             // The method is the selected instructions. A skill is never required.
@@ -1096,5 +1112,22 @@ mod tests {
         .await
         .expect("stagger wait must abort on cancel");
         assert!(!proceeded);
+    }
+
+    #[test]
+    fn selected_agents_does_not_panic_on_empty_provider_pool() {
+        let mut cfg = crate::engine::default_review_config("claude");
+        cfg.agents.clear();
+        cfg.summarizer.provider = "claude".into();
+        let mut plan = all_lenses_plan(&cfg, &[], "test".into(), "reason", "prior");
+        plan.lenses = vec![ReviewScopeLens {
+            name: "correctness".into(),
+            reason: "check".into(),
+            instructions: "verify".into(),
+        }];
+        let agents = selected_agents(&plan, &cfg);
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].provider, "claude");
+        assert_eq!(agents[0].providers, vec!["claude".to_string()]);
     }
 }

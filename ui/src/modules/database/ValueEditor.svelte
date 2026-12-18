@@ -8,6 +8,7 @@
   import { tick, untrack } from 'svelte';
   import type { DbEngine } from '../../lib/api/types';
   import type { TypedKind, TypedValue } from './edit-types';
+  import { safeJsonParseResult } from '../../lib/safeJson';
 
   interface Props {
     kind: TypedKind;
@@ -75,13 +76,11 @@
         if (!/^-?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(t)) return fail('a decimal number');
         return { kind, raw: t };
       case 'json': {
-        try {
-          const v: unknown = JSON.parse(t);
-          if (v === null || typeof v !== 'object') return fail('a JSON object or array');
-          return { kind, raw: JSON.stringify(v) };
-        } catch {
-          return fail('valid JSON');
-        }
+        const res = safeJsonParseResult<unknown>(t);
+        if (!res.ok) return fail('valid JSON');
+        const v = res.value;
+        if (v === null || typeof v !== 'object') return fail('a JSON object or array');
+        return { kind, raw: JSON.stringify(v) };
       }
       default:
         return { kind: 'string', raw };

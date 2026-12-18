@@ -1446,12 +1446,11 @@ pub(super) fn detect_fsharp(path: &str, dir: &str, content: &str, out: &mut Vec<
             }
         } else if pending_test {
             if let Some(cap) = re_let.captures(line) {
-                let name = cap
-                    .get(1)
-                    .or_else(|| cap.get(2))
-                    .unwrap()
-                    .as_str()
-                    .to_string();
+                let Some(m) = cap.get(1).or_else(|| cap.get(2)) else {
+                    pending_test = false;
+                    continue;
+                };
+                let name = m.as_str().to_string();
                 out.push(IdeGutterItem {
                     line: line_no,
                     kind: IdeGutterKind::Test,

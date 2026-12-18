@@ -249,7 +249,7 @@ fn commit_graph_enabled() -> bool {
 pub(crate) use otto_git_cmd::HARDENED_GIT_CONFIG;
 /// [`HARDENED_GIT_CONFIG`] for a [`HOOK_VERBS`] spawn: the repo's hooks run.
 pub(crate) const HOOKED_GIT_CONFIG: &str =
-    "'core.fsmonitor=false' 'protocol.ext.allow=never' 'gc.auto=0' 'maintenance.auto=false'";
+    "'core.fsmonitor=false' 'protocol.ext.allow=never' 'gc.auto=0' 'maintenance.auto=false' 'core.precomposeUnicode=true'";
 
 /// Verbs a person runs deliberately (commit / merge / push / branch switch…)
 /// whose hooks (pre-commit, commit-msg, pre-push, LFS post-checkout) they
@@ -1350,13 +1350,31 @@ impl LocalGit {
             // under the time budget: written up front, a large patch could block
             // forever on a full pipe (git waiting on its own full stdout), and an
             // early git exit surfaced as "Broken pipe" instead of git's stderr.
-            let stdin_pipe = stdin.map(|bytes| (child.stdin.take().expect("piped stdin"), bytes));
-            let pid = child.id().expect("spawned") as libc::pid_t;
+            let stdin_pipe = match stdin {
+                Some(bytes) => {
+                    let si = child
+                        .stdin
+                        .take()
+                        .ok_or_else(|| SpawnErr::Spawn("piped git stdin unavailable".into()))?;
+                    Some((si, bytes))
+                }
+                None => None,
+            };
+            let pid = child
+                .id()
+                .ok_or_else(|| SpawnErr::Spawn("spawned git child has no pid".into()))?
+                as libc::pid_t;
             pid_cell.store(pid, std::sync::atomic::Ordering::SeqCst);
             let tracked = (class == SpawnClass::Remote).then(|| cancel::Tracked::new(&repo, pid));
             let kill_pid = (class == SpawnClass::LocalRead).then_some(pid);
-            let stdout = child.stdout.take().expect("piped stdout");
-            let stderr = child.stderr.take().expect("piped stderr");
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| SpawnErr::Spawn("piped git stdout unavailable".into()))?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| SpawnErr::Spawn("piped git stderr unavailable".into()))?;
             let feed = async move {
                 use tokio::io::AsyncWriteExt;
                 let Some((mut si, bytes)) = stdin_pipe else {

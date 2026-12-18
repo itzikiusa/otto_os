@@ -500,15 +500,18 @@ fn build_turn_prompt(context: &str, history: &[RefinementMessage], new_message: 
     // 3. Replayed history (chronological).
     if !history.is_empty() {
         s.push_str("## Conversation so far\n");
+        use std::fmt::Write as _;
         for m in history {
             let who = if m.role == "agent" { "Agent" } else { "PO" };
-            s.push_str(&format!("{who}: {}\n", m.body));
+            let _ = writeln!(s, "{who}: {}", m.body);
         }
         s.push('\n');
     }
 
     // 4. The new PO message, last.
-    s.push_str(&format!("## New message from the PO\nPO: {new_message}\n"));
+    s.push_str("## New message from the PO\nPO: ");
+    s.push_str(new_message);
+    s.push('\n');
 
     s
 }

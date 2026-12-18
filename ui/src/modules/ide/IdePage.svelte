@@ -285,14 +285,17 @@
     };
   });
 
+  let agentFocusRaf = 0;
+  $effect(() => () => { if (agentFocusRaf) { cancelAnimationFrame(agentFocusRaf); agentFocusRaf = 0; } });
   function focusAgentComposer(tries = 15, opener = document.activeElement): void {
     IdeAgentPanelLazy.prefetch();
-    requestAnimationFrame(() => {
+    if (agentFocusRaf) cancelAnimationFrame(agentFocusRaf);
+    agentFocusRaf = requestAnimationFrame(() => {
+      agentFocusRaf = 0;
       // Preserve focus if the user moved to the divider or another control while mounting.
       const active = document.activeElement;
       if (!ideAgent.panelOpen || (active && active !== opener && active !== document.body)) return;
       const el = document.querySelector<HTMLElement>('[data-testid="ide-agent-composer"]');
-      // An already open composer stays mounted behind the report until the route changes.
       if (el && !showingSecurity) el.focus({ preventScroll: true });
       else if (tries > 0) focusAgentComposer(tries - 1, opener);
     });

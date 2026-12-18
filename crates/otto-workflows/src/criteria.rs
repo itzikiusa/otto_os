@@ -186,11 +186,14 @@ pub fn evaluator_prompt(
     instructions: Option<&str>,
     handoff: &str,
 ) -> String {
-    let mut p = format!("{EVALUATOR_PROMPT}\n\nCriteria to judge:\n");
+    use std::fmt::Write as _;
+    let mut p = String::with_capacity(EVALUATOR_PROMPT.len() + criteria.len() * 96 + 256);
+    p.push_str(EVALUATOR_PROMPT);
+    p.push_str("\n\nCriteria to judge:\n");
     for c in criteria.iter().filter(|c| c.verify == VerifyKind::Agent) {
-        p.push_str(&format!("- {}: {}", c.id, c.text));
+        let _ = write!(p, "- {}: {}", c.id, c.text);
         if !c.how.trim().is_empty() {
-            p.push_str(&format!(" (inspect: {})", c.how.trim()));
+            let _ = write!(p, " (inspect: {})", c.how.trim());
         }
         p.push('\n');
     }
@@ -200,19 +203,16 @@ pub fn evaluator_prompt(
         );
         for d in decided {
             let word = if d.met { "met" } else { "not met" };
-            p.push_str(&format!(
-                "- {}: {word} — {}\n",
-                d.id,
-                evidence_headline(&d.evidence)
-            ));
+            let _ = writeln!(p, "- {}: {word} — {}", d.id, evidence_headline(&d.evidence));
         }
     }
     if let Some(i) = instructions.map(str::trim).filter(|i| !i.is_empty()) {
-        p.push_str(&format!("\n{i}\n"));
+        let _ = writeln!(p, "\n{i}");
     }
-    p.push_str(&format!(
+    let _ = write!(
+        p,
         "\nWrite JSON to {handoff}: {{\"criteria\":[{{\"id\",\"met\",\"evidence\"}}],\"verdict\":\"continue|achieved|blocked\",\"feedback\",\"rationale\"}}"
-    ));
+    );
     p
 }
 
@@ -516,16 +516,18 @@ impl CheckOutput {
             })
             .collect();
         let (met, total) = (rows.iter().filter(|r| r.met).count(), rows.len());
-        let mut md = String::new();
+        use std::fmt::Write as _;
+        let mut md = String::with_capacity(256);
         for r in rows.iter().filter(|r| !r.met) {
-            md.push_str(&format!(
-                "- Not met: {} — {}\n",
+            let _ = writeln!(
+                md,
+                "- Not met: {} — {}",
                 r.text,
                 evidence_headline(&r.evidence)
-            ));
+            );
         }
         if !eval.feedback.trim().is_empty() {
-            md.push_str(&format!("\n{}\n", eval.feedback.trim()));
+            let _ = writeln!(md, "\n{}", eval.feedback.trim());
         }
         Self {
             all_met: total > 0 && met == total,

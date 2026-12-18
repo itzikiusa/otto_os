@@ -180,10 +180,22 @@ pub fn parse_daily(v: &Value) -> Vec<TheirCell> {
 
 /// Provider for a model ccusage reports that Otto has no rows for.
 fn infer_provider(model: &str) -> String {
-    let m = model.to_lowercase();
-    if ["claude", "opus", "sonnet", "haiku", "fable", "mythos"]
-        .iter()
-        .any(|k| m.contains(k))
+    let contains_ci = |needle: &[u8]| {
+        model
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    };
+    if [
+        b"claude".as_slice(),
+        b"opus",
+        b"sonnet",
+        b"haiku",
+        b"fable",
+        b"mythos",
+    ]
+    .iter()
+    .any(|k| contains_ci(k))
     {
         "claude".into()
     } else {

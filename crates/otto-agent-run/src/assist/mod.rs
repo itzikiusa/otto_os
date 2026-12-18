@@ -307,7 +307,11 @@ pub async fn run_assist_job<R: TurnRunner, T: AssistTarget>(
         target.report(AssistState::Stopped);
         return AssistOutcome::Stopped { session: known };
     }
-    let result = match result.expect("non-stopped path always has a turn result") {
+    let Some(result) = result else {
+        target.report(AssistState::Stopped);
+        return AssistOutcome::Stopped { session: known };
+    };
+    let result = match result {
         Ok(turn) => turn.map_err(|e| (Stage::Turn, e)),
         Err(cap) => {
             if let Some(sid) = &known {

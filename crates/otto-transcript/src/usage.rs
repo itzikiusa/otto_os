@@ -1153,16 +1153,12 @@ impl CursorStore {
     }
 
     fn save_floored(&mut self, floor: impl Fn(&str, u64) -> u64) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let floored: HashMap<&str, u64> = self
             .offsets
             .iter()
             .map(|(k, v)| (k.as_str(), floor(k, *v)))
             .collect();
-        let json = serde_json::to_string(&floored).map_err(std::io::Error::other)?;
-        otto_core::fs_atomic::write_atomic(&self.path, json.as_bytes())?;
+        otto_core::fs_atomic::write_atomic_json(&self.path, &floored, None)?;
         match std::fs::remove_file(self.log_path()) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1607,15 +1603,14 @@ impl CodexCounterStore {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string(&CodexCounterStateRef {
-            counters: &self.counters,
-            order: self.lru.ordered_keys(),
-        })
-        .map_err(std::io::Error::other)?;
-        otto_core::fs_atomic::write_atomic(&self.path, json.as_bytes())?;
+        otto_core::fs_atomic::write_atomic_json(
+            &self.path,
+            &CodexCounterStateRef {
+                counters: &self.counters,
+                order: self.lru.ordered_keys(),
+            },
+            None,
+        )?;
         Ok(())
     }
 }
@@ -1940,20 +1935,19 @@ impl SeenKeys {
     /// now in the array). Clears the pending list. Entries are written as
     /// 32-hex hashes (same JSON-array-of-strings shape as before).
     pub fn save(&mut self) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut json = String::with_capacity(self.set.len() * 35 + 2);
-        json.push('[');
-        for (i, h) in self.set.iter().enumerate() {
-            use std::fmt::Write as _;
-            if i > 0 {
-                json.push(',');
+        otto_core::fs_atomic::write_atomic_with(&self.path, None, |file| {
+            use std::io::{BufWriter, Write as _};
+            let mut w = BufWriter::new(&*file);
+            w.write_all(b"[")?;
+            for (i, h) in self.set.iter().enumerate() {
+                if i > 0 {
+                    w.write_all(b",")?;
+                }
+                write!(w, "\"{h:032x}\"")?;
             }
-            let _ = write!(json, "\"{h:032x}\"");
-        }
-        json.push(']');
-        otto_core::fs_atomic::write_atomic(&self.path, json.as_bytes())?;
+            w.write_all(b"]")?;
+            w.flush()
+        })?;
         match std::fs::remove_file(self.log_path()) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

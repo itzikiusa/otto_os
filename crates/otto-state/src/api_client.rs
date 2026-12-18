@@ -115,6 +115,34 @@ pub struct ApiHistoryQuery {
 
 // --- row mappers ------------------------------------------------------------
 
+macro_rules! api_collection_cols {
+    () => {
+        "id, workspace_id, name, parent_id, position, created_at"
+    };
+}
+macro_rules! api_request_cols {
+    () => {
+        "id, workspace_id, collection_id, name, method, url, headers_json, \
+         query_json, body_mode, body, auth_json, ssh_connection_id, extras_json, position, created_at, updated_at"
+    };
+}
+macro_rules! api_env_cols {
+    () => {
+        "id, workspace_id, name, variables_json, secret_keys_json, is_active, created_at"
+    };
+}
+macro_rules! api_history_cols {
+    () => {
+        "id, workspace_id, method, url, status, duration_ms, request_json, \
+         response_json, executed_at"
+    };
+}
+macro_rules! api_automation_cols {
+    () => {
+        "id, workspace_id, name, steps_json, created_at"
+    };
+}
+
 fn row_to_collection(r: &sqlx::sqlite::SqliteRow) -> Result<ApiCollection> {
     Ok(ApiCollection {
         id: r.get("id"),
@@ -236,7 +264,10 @@ impl ApiClientRepo {
     // --- collections --------------------------------------------------------
 
     pub async fn list_collections(&self, ws: &Id) -> Result<Vec<ApiCollection>> {
-        let mut qb = self.scoped_query("SELECT * FROM api_collections WHERE ", ws);
+        let mut qb = self.scoped_query(
+            "SELECT id, workspace_id, name, parent_id, position, created_at FROM api_collections WHERE ",
+            ws,
+        );
         let rows = qb
             .push(" ORDER BY position, name")
             .build()
@@ -257,11 +288,15 @@ impl ApiClientRepo {
     }
 
     pub async fn get_collection(&self, id: &Id) -> Result<ApiCollection> {
-        let r = sqlx::query("SELECT * FROM api_collections WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("api collection"))?;
+        let r = sqlx::query(concat!(
+            "SELECT ",
+            api_collection_cols!(),
+            " FROM api_collections WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("api collection"))?;
         row_to_collection(&r)
     }
 
@@ -415,7 +450,12 @@ impl ApiClientRepo {
         collection_id: Option<&Id>,
     ) -> Result<Vec<ApiRequest>> {
         LIST_REQUESTS_CALLS.with(|c| c.set(c.get() + 1));
-        let mut qb = self.scoped_query("SELECT * FROM api_requests WHERE ", ws);
+        let mut qb = self.scoped_query(
+            "SELECT id, workspace_id, collection_id, name, method, url, headers_json, \
+                    query_json, body_mode, body, auth_json, ssh_connection_id, extras_json, \
+                    position, created_at, updated_at FROM api_requests WHERE ",
+            ws,
+        );
         if let Some(cid) = collection_id {
             qb.push(" AND collection_id = ").push_bind(cid);
         }
@@ -480,11 +520,15 @@ impl ApiClientRepo {
     }
 
     pub async fn get_request(&self, id: &Id) -> Result<ApiRequest> {
-        let r = sqlx::query("SELECT * FROM api_requests WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("api request"))?;
+        let r = sqlx::query(concat!(
+            "SELECT ",
+            api_request_cols!(),
+            " FROM api_requests WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("api request"))?;
         row_to_request(&r)
     }
 
@@ -583,7 +627,11 @@ impl ApiClientRepo {
     // --- environments -------------------------------------------------------
 
     pub async fn list_environments(&self, ws: &Id) -> Result<Vec<ApiEnvironment>> {
-        let mut qb = self.scoped_query("SELECT * FROM api_environments WHERE ", ws);
+        let mut qb = self.scoped_query(
+            "SELECT id, workspace_id, name, variables_json, secret_keys_json, is_active, created_at \
+             FROM api_environments WHERE ",
+            ws,
+        );
         let rows = qb
             .push(" ORDER BY name, id")
             .build()
@@ -605,17 +653,25 @@ impl ApiClientRepo {
     }
 
     pub async fn get_environment(&self, id: &Id) -> Result<ApiEnvironment> {
-        let r = sqlx::query("SELECT * FROM api_environments WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("api environment"))?;
+        let r = sqlx::query(concat!(
+            "SELECT ",
+            api_env_cols!(),
+            " FROM api_environments WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("api environment"))?;
         row_to_environment(&r)
     }
 
     /// The active environment, if any (the first by name across a reach).
     pub async fn active_environment(&self, ws: &Id) -> Result<Option<ApiEnvironment>> {
-        let mut qb = self.scoped_query("SELECT * FROM api_environments WHERE ", ws);
+        let mut qb = self.scoped_query(
+            "SELECT id, workspace_id, name, variables_json, secret_keys_json, is_active, created_at \
+             FROM api_environments WHERE ",
+            ws,
+        );
         let row = qb
             .push(" AND is_active = 1 ORDER BY name, id LIMIT 1")
             .build()
@@ -720,7 +776,10 @@ impl ApiClientRepo {
     // --- automations --------------------------------------------------------
 
     pub async fn list_automations(&self, ws: &Id) -> Result<Vec<ApiAutomation>> {
-        let mut qb = self.scoped_query("SELECT * FROM api_automations WHERE ", ws);
+        let mut qb = self.scoped_query(
+            "SELECT id, workspace_id, name, steps_json, created_at FROM api_automations WHERE ",
+            ws,
+        );
         let rows = qb
             .push(" ORDER BY created_at, name")
             .build()
@@ -731,11 +790,15 @@ impl ApiClientRepo {
     }
 
     pub async fn get_automation(&self, id: &Id) -> Result<ApiAutomation> {
-        let r = sqlx::query("SELECT * FROM api_automations WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("api automation"))?;
+        let r = sqlx::query(concat!(
+            "SELECT ",
+            api_automation_cols!(),
+            " FROM api_automations WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("api automation"))?;
         row_to_automation(&r)
     }
 
@@ -825,7 +888,11 @@ impl ApiClientRepo {
         ws: &Id,
         f: &ApiHistoryQuery,
     ) -> Result<Vec<ApiHistoryEntry>> {
-        let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM api_history WHERE ");
+        let mut qb = QueryBuilder::<Sqlite>::new(concat!(
+            "SELECT ",
+            api_history_cols!(),
+            " FROM api_history WHERE "
+        ));
         self.push_ws_in(&mut qb, ws);
         if let Some(q) = &f.q {
             // Escape the LIKE metacharacters so `a_b` matches `a_b`, not `a-b`.
@@ -947,11 +1014,15 @@ impl ApiClientRepo {
 
     /// Fetch one history entry by id.
     pub async fn get_history(&self, id: &Id) -> Result<ApiHistoryEntry> {
-        let r = sqlx::query("SELECT * FROM api_history WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("api history"))?;
+        let r = sqlx::query(concat!(
+            "SELECT ",
+            api_history_cols!(),
+            " FROM api_history WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("api history"))?;
         row_to_history(&r)
     }
 

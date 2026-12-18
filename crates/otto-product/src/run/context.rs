@@ -71,12 +71,13 @@ pub(super) async fn append_answers_and_summary(
         .filter(|q| q.status == "answered")
         .collect();
     if !answered.is_empty() {
+        use std::fmt::Write as _;
         context_md.push_str("\n## Answered Questions\n\n");
         for q in &answered {
-            context_md.push_str(&format!("**Q:** {}\n", q.text));
+            let _ = writeln!(context_md, "**Q:** {}", q.text);
             if let Some(ref ans) = q.answer {
                 if !ans.trim().is_empty() {
-                    context_md.push_str(&format!("**A:** {}\n", ans));
+                    let _ = writeln!(context_md, "**A:** {ans}");
                 }
             }
             context_md.push('\n');

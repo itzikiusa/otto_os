@@ -17,6 +17,7 @@
   import { fmtBytes } from './util';
   import { awsLoadText } from './loadText';
   import { TableWindow } from '../../lib/tableWindow.svelte';
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import type { S3Object, S3PreviewResp } from '../../lib/api/types';
 
   interface Props {
@@ -59,19 +60,19 @@
 
   const json = $derived.by<{ value: unknown; ndjson: boolean } | undefined>(() => {
     if (kind !== 'json' || !data?.text) return undefined;
-    try {
-      return { value: JSON.parse(data.text), ndjson: false };
-    } catch {
-      // Fallback: try NDJSON / JSONL (one JSON document per non-empty line).
-      const lines = data.text.split(/\r?\n/).filter((l) => l.trim().length > 0);
-      if (lines.length < 2) return undefined;
-      try {
-        const parsed = lines.slice(0, 500).map((l) => JSON.parse(l));
-        return { value: parsed, ndjson: true };
-      } catch {
-        return undefined;
-      }
+    const single = safeJsonParseResult(data.text);
+    if (single.ok) return { value: single.value, ndjson: false };
+    // Fallback: try NDJSON / JSONL (one JSON document per non-empty line).
+    const lines = data.text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    if (lines.length < 2) return undefined;
+    const limit = Math.min(lines.length, 500);
+    const parsed: unknown[] = [];
+    for (let i = 0; i < limit; i++) {
+      const r = safeJsonParseResult(lines[i]);
+      if (!r.ok) return undefined;
+      parsed.push(r.value);
     }
+    return { value: parsed, ndjson: true };
   });
   let csvRaw = $state(false);
   let csvWrapEl = $state<HTMLDivElement | null>(null);

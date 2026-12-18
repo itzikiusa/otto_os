@@ -150,18 +150,19 @@ pub(crate) async fn resolve_local_prospective_in_roots(
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|e| map_io_err("create parent directories", parent, e))?;
-            if let Ok(canon_parent) = parent.canonicalize() {
-                if !canon_parent.starts_with(&matched_root) {
-                    return Err(Error::Forbidden(
-                        "parent directory escapes workspace root".into(),
-                    ));
-                }
-                if !is_root_user {
-                    enforce_non_root_path(&canon_parent)?;
-                }
-                if let Some(name) = prospective.file_name() {
-                    prospective = canon_parent.join(name);
-                }
+            let canon_parent = tokio::fs::canonicalize(parent)
+                .await
+                .map_err(|e| map_io_err("resolve parent directory", parent, e))?;
+            if !canon_parent.starts_with(&matched_root) {
+                return Err(Error::Forbidden(
+                    "parent directory escapes workspace root".into(),
+                ));
+            }
+            if !is_root_user {
+                enforce_non_root_path(&canon_parent)?;
+            }
+            if let Some(name) = prospective.file_name() {
+                prospective = canon_parent.join(name);
             }
         }
     }

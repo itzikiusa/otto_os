@@ -467,28 +467,35 @@ fn pprof_url(raw: &str, kind: GoProfileKind) -> Result<String> {
 /// `.tmp-<id>` directory on drop/finish so concurrent captures never clobber
 /// each other.
 struct CaptureTmpGuard {
-    dir: Option<PathBuf>,
+    dir: PathBuf,
+    cleaned: bool,
 }
 
 impl CaptureTmpGuard {
     fn new(dir: PathBuf) -> Self {
-        Self { dir: Some(dir) }
+        Self {
+            dir,
+            cleaned: false,
+        }
     }
 
     fn path(&self) -> &Path {
-        self.dir.as_deref().expect("CaptureTmpGuard active")
+        &self.dir
     }
 
     async fn cleanup(mut self) {
-        if let Some(p) = self.dir.take() {
-            let _ = tokio::fs::remove_dir_all(p).await;
+        if !self.cleaned {
+            self.cleaned = true;
+            let _ = tokio::fs::remove_dir_all(&self.dir).await;
         }
     }
 }
 
 impl Drop for CaptureTmpGuard {
     fn drop(&mut self) {
-        if let Some(p) = self.dir.take() {
+        if !self.cleaned {
+            self.cleaned = true;
+            let p = std::mem::take(&mut self.dir);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     let _ = tokio::fs::remove_dir_all(p).await;

@@ -88,7 +88,7 @@
   const freshJob = (id: string, full: string) => (p: Promise<JenkinsJobViewExt>) => treeStore.follow(p, (v) => { if (mounted && ctrl.id === id && selected === full) { jobView = v; keepJob(mem, full, v); } }); // a saved copy's Jenkins answer, in place
   let canBuildRetrying = $state(false);
   let buildTab = $state<JenkinsBuildTab>('log');
-  let queued = $state<ScopedQueue | null>(null);
+  let queued = $state.raw<ScopedQueue | null>(null);
   let queuePoller: Poller | null = null;
   let correlatePoller: Poller | null = null;
 
@@ -99,7 +99,7 @@
   let popAnchor = $state<HTMLElement | null>(null);
   let replayOpen = $state(false);
   let linkOpen = $state(false);
-  let diagnoseFor = $state<{ job: string; number: number } | null>(null);
+  let diagnoseFor = $state.raw<{ job: string; number: number } | null>(null);
   let handedOff = false, requestSeq = 0;
 
   $effect(() => jenkinsOpen.registerBuild(() => ({ ctrl, job: selected, number: jobView && buildStore.view?.detail.number })));

@@ -39,20 +39,24 @@ pub async fn build_ctx(
     let (events, _) = broadcast::channel::<Event>(256);
     wire_approval_change_hook(&events);
 
-    // The WAL read pool opens lazily. Each cold connection must read and
-    // parse the entire SQLite schema. Reuse the first reader for these tiny
-    // lookups instead of opening all eight connections in the same tick.
-    let settings = SettingsRepo::new(pool.clone());
+    // Batch all 6 boot settings reads into ONE query on the single cold reader
+    // connection (avoids opening 8 WAL connections in the same tick while
+    // cutting 6 SQLite round-trips down to 1).
+    let mut boot_settings = load_boot_settings(&pool).await?;
     let workspaces = WorkspacesRepo::new(pool.clone());
-    let providers = provider_registry(&settings).await?;
-    let extra_val = boot_setting(
-        &settings,
-        otto_core::kubeconfig_policy::EXTRA_PLUGINS_SETTING,
-    )
-    .await?;
-    let root_user_id = root_user_id(&pool).await;
-    ensure_scratch_workspace(cfg, &workspaces).await?;
-    let (usage, telemetry) = start_usage_and_telemetry(cfg, &settings).await?;
+    let providers = provider_registry(&mut boot_settings);
+    let extra_val = boot_settings.remove(otto_core::kubeconfig_policy::EXTRA_PLUGINS_SETTING);
+    let usage_val = boot_settings.remove("usage");
+    let telemetry_val = boot_settings.remove("application_telemetry");
+    // Overlap ClickHouse/telemetry startup (filesystem/process, no SQLite) with
+    // the root-user lookup and scratch-workspace upsert.
+    let (root_user_id, scratch_res, usage_res) = tokio::join!(
+        root_user_id(&pool),
+        ensure_scratch_workspace(cfg, &workspaces),
+        start_usage_and_telemetry(cfg, usage_val, telemetry_val),
+    );
+    scratch_res?;
+    let (usage, telemetry) = usage_res?;
     let extra_plugins: Vec<String> = extra_val
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
@@ -131,22 +135,39 @@ fn wire_approval_change_hook(events: &broadcast::Sender<Event>) {
     });
 }
 
-async fn boot_setting(
-    settings: &SettingsRepo,
-    key: &str,
-) -> Result<Option<serde_json::Value>, String> {
-    settings
-        .get(key)
-        .await
-        .map_err(|e| format!("read {key} setting: {e}"))
+/// Load every setting `build_ctx` reads in ONE round-trip on the single reader
+/// connection so cold WAL boot parses the schema once and avoids 5 extra queries.
+async fn load_boot_settings(
+    pool: &DbPool,
+) -> Result<std::collections::HashMap<String, serde_json::Value>, String> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value_json FROM settings WHERE key IN (?, ?, ?, ?, ?, ?)")
+            .bind("providers")
+            .bind("agent_skip_permissions")
+            .bind("disabled_providers")
+            .bind(otto_core::kubeconfig_policy::EXTRA_PLUGINS_SETTING)
+            .bind("usage")
+            .bind("application_telemetry")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| format!("read boot settings: {e}"))?;
+    let mut map = std::collections::HashMap::with_capacity(rows.len());
+    for (key, raw) in rows {
+        let val: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("parse {key} setting: {e}"))?;
+        map.insert(key, val);
+    }
+    Ok(map)
 }
 
 /// The provider registry with the admin's settings applied: per-provider
 /// overrides, the permission-bypass opt-out and the excluded providers.
-async fn provider_registry(settings: &SettingsRepo) -> Result<ProviderRegistry, String> {
-    let provider_overrides = boot_setting(settings, "providers").await?;
-    let skip_val = boot_setting(settings, "agent_skip_permissions").await?;
-    let disabled_val = boot_setting(settings, "disabled_providers").await?;
+fn provider_registry(
+    settings: &mut std::collections::HashMap<String, serde_json::Value>,
+) -> ProviderRegistry {
+    let provider_overrides = settings.remove("providers");
+    let skip_val = settings.remove("agent_skip_permissions");
+    let disabled_val = settings.remove("disabled_providers");
     let providers = ProviderRegistry::new(provider_overrides.as_ref());
     providers.set_skip_permissions(
         skip_val.and_then(|v| v.as_bool()).unwrap_or(true),
@@ -156,7 +177,7 @@ async fn provider_registry(settings: &SettingsRepo) -> Result<ProviderRegistry, 
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
     providers.set_disabled(&disabled_providers);
-    Ok(providers)
+    providers
 }
 
 /// Embedded ClickHouse usage + metrics store (config in the `usage` setting;
@@ -164,7 +185,8 @@ async fn provider_registry(settings: &SettingsRepo) -> Result<ProviderRegistry, 
 /// application telemetry riding on it.
 async fn start_usage_and_telemetry(
     cfg: &BootConfig,
-    settings: &SettingsRepo,
+    usage_val: Option<serde_json::Value>,
+    telemetry_val: Option<serde_json::Value>,
 ) -> Result<
     (
         Arc<otto_usage::UsageEngine>,
@@ -172,8 +194,6 @@ async fn start_usage_and_telemetry(
     ),
     String,
 > {
-    let usage_val = boot_setting(settings, "usage").await?;
-    let telemetry_val = boot_setting(settings, "application_telemetry").await?;
     let usage = otto_usage::UsageEngine::start_for_boot(
         otto_usage::UsageConfig::from_json(usage_val.as_ref()),
         cfg.data_dir.clone(),

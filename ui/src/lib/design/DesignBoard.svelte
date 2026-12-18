@@ -16,6 +16,7 @@
   import LoadState from '../components/LoadState.svelte';
   import { loadErrorText } from '../loadError';
   import { ui } from '../stores/ui.svelte';
+  import { safeJsonParse } from '../safeJson';
   import {
     buildExcalidrawElements,
     isSimplified,
@@ -62,11 +63,7 @@
   }
 
   function parse(src: string): ExcalidrawSceneRaw | ExcalidrawElementLike[] | null {
-    try {
-      return src.trim() ? (JSON.parse(src) as ExcalidrawSceneRaw | ExcalidrawElementLike[]) : null;
-    } catch {
-      return null;
-    }
+    return src.trim() ? safeJsonParse<ExcalidrawSceneRaw | ExcalidrawElementLike[] | null>(src, null) : null;
   }
 
   /** Image bytes already inlined by a Design import (`data:` URLs). A historical

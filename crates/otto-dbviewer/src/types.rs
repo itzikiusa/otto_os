@@ -1848,10 +1848,23 @@ pub fn cap_str_limited(s: &str, limit: usize, truncated: &mut bool) -> serde_jso
     if s.len() <= limit {
         return serde_json::Value::String(s.to_owned());
     }
+    if s.is_ascii() {
+        *truncated = true;
+        let rest_chars = s.len() - limit;
+        let mut out = String::with_capacity(limit + 32);
+        out.push_str(&s[..limit]);
+        let _ =
+            std::fmt::Write::write_fmt(&mut out, format_args!("…[truncated {rest_chars} chars]"));
+        return serde_json::Value::String(out);
+    }
     if let Some((at, _)) = s.char_indices().nth(limit) {
         *truncated = true;
         let rest_chars = s[at..].chars().count();
-        serde_json::Value::String(format!("{}…[truncated {} chars]", &s[..at], rest_chars))
+        let mut out = String::with_capacity(at + 32);
+        out.push_str(&s[..at]);
+        let _ =
+            std::fmt::Write::write_fmt(&mut out, format_args!("…[truncated {rest_chars} chars]"));
+        serde_json::Value::String(out)
     } else {
         serde_json::Value::String(s.to_owned())
     }
@@ -1892,10 +1905,23 @@ pub fn cap_cell_tracked(v: serde_json::Value, truncated: &mut bool) -> serde_jso
             if s.len() <= MAX_CELL_CHARS {
                 return Value::String(s);
             }
+            if s.is_ascii() {
+                *truncated = true;
+                let rest = s.len() - MAX_CELL_CHARS;
+                let mut out = String::with_capacity(MAX_CELL_CHARS + 32);
+                out.push_str(&s[..MAX_CELL_CHARS]);
+                let _ =
+                    std::fmt::Write::write_fmt(&mut out, format_args!("…[truncated {rest} chars]"));
+                return Value::String(out);
+            }
             if let Some((at, _)) = s.char_indices().nth(MAX_CELL_CHARS) {
                 *truncated = true;
                 let rest = s[at..].chars().count();
-                Value::String(format!("{}…[truncated {rest} chars]", &s[..at]))
+                let mut out = String::with_capacity(at + 32);
+                out.push_str(&s[..at]);
+                let _ =
+                    std::fmt::Write::write_fmt(&mut out, format_args!("…[truncated {rest} chars]"));
+                Value::String(out)
             } else {
                 Value::String(s)
             }

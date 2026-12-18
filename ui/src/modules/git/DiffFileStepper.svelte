@@ -35,11 +35,14 @@
     const q = filter.trim().toLowerCase();
     return q ? new Set(order.filter((p) => p.toLowerCase().includes(q))) : null;
   });
+  let jumpRaf = 0;
+  $effect(() => () => { if (jumpRaf) { cancelAnimationFrame(jumpRaf); jumpRaf = 0; } });
   function pick(path: string): void {
     picking = false;
     filter = '';
     // After the sheet is gone, so the jump measures the diff, not the sheet.
-    requestAnimationFrame(() => void feed?.jump(path));
+    if (jumpRaf) cancelAnimationFrame(jumpRaf);
+    jumpRaf = requestAnimationFrame(() => { jumpRaf = 0; void feed?.jump(path); });
   }
 </script>
 

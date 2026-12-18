@@ -95,18 +95,21 @@ impl MetricsSampler {
             .map(|p| (p.memory() as f64 / mb, p.cpu_usage() as f64))
             .unwrap_or((0.0, 0.0));
 
+        let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let mem_pct = if total > 0.0 {
+            finite(used / total * 100.0)
+        } else {
+            0.0
+        };
+
         Metric {
-            cpu_pct: sys.global_cpu_usage() as f64,
-            mem_used_mb: used / mb,
-            mem_total_mb: total / mb,
-            mem_pct: if total > 0.0 {
-                used / total * 100.0
-            } else {
-                0.0
-            },
-            load_avg_1: System::load_average().map_or(0.0, |l| l.one),
-            process_rss_mb: rss,
-            process_cpu_pct: pcpu,
+            cpu_pct: finite(sys.global_cpu_usage() as f64),
+            mem_used_mb: finite(used / mb),
+            mem_total_mb: finite(total / mb),
+            mem_pct,
+            load_avg_1: finite(System::load_average().map_or(0.0, |l| l.one)),
+            process_rss_mb: finite(rss),
+            process_cpu_pct: finite(pcpu),
             active_sessions,
         }
     }

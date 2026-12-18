@@ -97,6 +97,17 @@
     cmdDismissed = false;
   });
 
+  let composerFocusRaf = 0;
+  function scheduleComposerFocus(caret?: number): void {
+    if (composerFocusRaf) cancelAnimationFrame(composerFocusRaf);
+    composerFocusRaf = requestAnimationFrame(() => {
+      composerFocusRaf = 0;
+      composerEl?.focus();
+      if (caret !== undefined) composerEl?.setSelectionRange(caret, caret);
+    });
+  }
+  $effect(() => () => { if (composerFocusRaf) { cancelAnimationFrame(composerFocusRaf); composerFocusRaf = 0; } });
+
   const contextSig = $derived(ideAgent.contexts.map((c) => `${c.id}:${c.snippet.length}`).join('|'));
   let prevContextSig: string | null = null;
   let prevContextCount = 0;
@@ -104,7 +115,7 @@
     const sig = contextSig;
     const count = ideAgent.contexts.length;
     if (sig && (prevContextSig === null || (sig !== prevContextSig && count >= prevContextCount))) {
-      requestAnimationFrame(() => composerEl?.focus());
+      scheduleComposerFocus();
     }
     prevContextSig = sig;
     prevContextCount = count;
@@ -255,10 +266,7 @@
         onpickfile={(picked) => {
           ideAgent.composerText = picked.nextText;
           ideAgent.attachMentionedPath({ path: picked.path, display: picked.display, isDir: picked.isDir });
-          requestAnimationFrame(() => {
-            composerEl?.focus();
-            composerEl?.setSelectionRange(picked.nextCaret, picked.nextCaret);
-          });
+          scheduleComposerFocus(picked.nextCaret);
         }}
         onpickagent={(picked) => {
           ideAgent.composerText = picked.nextText;
@@ -272,17 +280,11 @@
             ideAgent.setProvider(picked.option.provider);
             ideAgent.model = picked.option.model ?? null;
           }
-          requestAnimationFrame(() => {
-            composerEl?.focus();
-            composerEl?.setSelectionRange(picked.nextCaret, picked.nextCaret);
-          });
+          scheduleComposerFocus(picked.nextCaret);
         }}
         ondrilldir={(nextText, nextCaret) => {
           ideAgent.composerText = nextText;
-          requestAnimationFrame(() => {
-            composerEl?.focus();
-            composerEl?.setSelectionRange(nextCaret, nextCaret);
-          });
+          scheduleComposerFocus(nextCaret);
         }}
       />
 

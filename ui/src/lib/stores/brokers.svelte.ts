@@ -26,14 +26,23 @@ class BrokersStore {
   /** Cause of the last failed cluster-list load (null = ok); rendered inline with Retry. */
   loadError: string | null = $state(null);
 
+  private clusterById: Map<Id, BrokerCluster> = $derived(
+    new Map(this.clusters.map((c) => [c.id, c])),
+  );
+
   selected: BrokerCluster | null = $derived(
-    this.clusters.find((c) => c.id === this.selectedId) ?? null,
+    this.selectedId ? (this.clusterById.get(this.selectedId) ?? null) : null,
   );
 
   /** The open clusters resolved to objects, in tab order. */
-  openClusters: BrokerCluster[] = $derived(
-    this.openIds.map((id) => this.clusters.find((c) => c.id === id)).filter(Boolean) as BrokerCluster[],
-  );
+  openClusters: BrokerCluster[] = $derived.by(() => {
+    const out: BrokerCluster[] = [];
+    for (const id of this.openIds) {
+      const c = this.clusterById.get(id);
+      if (c) out.push(c);
+    }
+    return out;
+  });
 
   /** The workspace the lists above belong to, and the latest-load guard: a
    *  switch A→B must never let A's slower response land under B — Test,

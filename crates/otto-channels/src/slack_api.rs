@@ -1050,13 +1050,15 @@ pub fn search_after(since_ts: &str) -> String {
     format!("after:{}", day.format("%Y-%m-%d"))
 }
 
-fn cap_text(s: String) -> String {
-    if s.chars().count() <= MAX_TEXT_CHARS {
+fn cap_text(mut s: String) -> String {
+    if s.len() <= MAX_TEXT_CHARS {
         return s;
     }
-    let mut cut: String = s.chars().take(MAX_TEXT_CHARS).collect();
-    cut.push('…');
-    cut
+    if let Some((cut, _)) = s.char_indices().nth(MAX_TEXT_CHARS) {
+        s.truncate(cut);
+        s.push('…');
+    }
+    s
 }
 
 /// Slack wire text → plain text: `<@U…>` mentions resolved to names first,

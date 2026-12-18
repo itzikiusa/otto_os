@@ -169,11 +169,9 @@ pub fn read_config(dir: &Path) -> InsightsConfig {
 
 /// Persist the config to `<insights>/config.json`, creating the dir as needed.
 pub fn write_config(dir: &Path, cfg: &InsightsConfig) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let json = serde_json::to_string_pretty(cfg).unwrap_or_else(|_| "{}".to_string());
     // Temp + rename (as `mark_stopped` does): a crash mid-write leaves the
     // old config, never a torn file that reads back as all-off.
-    write_atomic(&config_path(dir), json.as_bytes())
+    otto_core::fs_atomic::write_atomic_json_pretty(&config_path(dir), cfg, None)
 }
 
 /// `<path>.<pid>-<seq>.tmp`: a temp name no other writer in this (or another)
@@ -187,11 +185,6 @@ fn unique_temp(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}-{seq}.tmp", std::process::id()));
     path.with_file_name(name)
-}
-
-/// Write `bytes` to `path` atomically (`temp + sync_all + rename`).
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    otto_core::fs_atomic::write_atomic(path, bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -255,9 +248,8 @@ fn write_schedule_status(dir: &Path, word: &str, attempt: Option<ScheduleAttempt
     if !changed {
         return;
     }
-    let json = serde_json::to_string_pretty(&all).unwrap_or_else(|_| "{}".into());
-    if let Err(e) = std::fs::create_dir_all(dir)
-        .and_then(|()| write_atomic(&schedule_state_path(dir), json.as_bytes()))
+    if let Err(e) =
+        otto_core::fs_atomic::write_atomic_json_pretty(&schedule_state_path(dir), &all, None)
     {
         warn!("insights: couldn't record the scheduled-run status: {e}");
     }
@@ -417,7 +409,7 @@ fn write_pending_manifest(
     if let Some(reset) = reset {
         manifest["reset_at"] = serde_json::json!(reset);
     }
-    write_atomic(path, manifest.to_string().as_bytes())
+    otto_core::fs_atomic::write_atomic_json(path, &manifest, None)
 }
 
 /// Whether the hourly catch-up may (re)run a period, from its durable pending
@@ -480,7 +472,7 @@ fn mark_stopped(path: &Path, run_id: &str) -> std::io::Result<()> {
         return Ok(());
     }
     m["stopped"] = serde_json::Value::Bool(true);
-    write_atomic(path, m.to_string().as_bytes())
+    otto_core::fs_atomic::write_atomic_json(path, &m, None)
 }
 
 fn completion_manifest(path: &Path) -> Option<serde_json::Value> {
@@ -786,10 +778,11 @@ fn report_page_at(dir: &Path, q: &ReportsQuery, now: std::time::Instant) -> Vec<
         if let Some(pos) = guard.iter().position(|(k, _, loaded)| {
             k == &key && now.saturating_duration_since(*loaded) < MAX_AGE
         }) {
-            let entry = guard.remove(pos).unwrap();
-            let out = entry.1.clone();
-            guard.push_back(entry);
-            return out;
+            if let Some(entry) = guard.remove(pos) {
+                let out = entry.1.clone();
+                guard.push_back(entry);
+                return out;
+            }
         }
     }
 
@@ -955,10 +948,11 @@ fn summary_preview(path: &Path, revision: Option<DirSig>) -> String {
             .iter()
             .position(|(p, r, _)| p == path && r == &revision)
         {
-            let entry = guard.remove(i).unwrap();
-            let text = entry.2.clone();
-            guard.push_back(entry);
-            return text;
+            if let Some(entry) = guard.remove(i) {
+                let text = entry.2.clone();
+                guard.push_back(entry);
+                return text;
+            }
         }
     }
     let mut bytes = Vec::new();
@@ -1515,7 +1509,6 @@ pub async fn run_insights(
     let budget_key = report_key.clone();
     let budget_dir = dir.clone();
     let prepared = ctx::blocking(move || -> std::io::Result<()> {
-        std::fs::create_dir_all(path.parent().expect("manifest parent"))?;
         write_pending_manifest(&budget_dir, &budget_key, &path, &id, manual)
     })
     .await;

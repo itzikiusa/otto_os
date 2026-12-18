@@ -107,16 +107,20 @@ impl ResourceAccessRepo {
     }
 
     pub async fn get_group(&self, id: &Id) -> Result<AccessGroup> {
-        let row = sqlx::query("SELECT * FROM access_groups WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("access group"))?;
+        let row = sqlx::query(
+            "SELECT id, name, description, created_at, updated_at FROM access_groups WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("access group"))?;
         group_from_row(&row)
     }
 
     pub async fn list_groups(&self) -> Result<Vec<AccessGroup>> {
-        let rows = sqlx::query("SELECT * FROM access_groups ORDER BY name, id")
+        let rows = sqlx::query(
+            "SELECT id, name, description, created_at, updated_at FROM access_groups ORDER BY name, id",
+        )
             .fetch_all(&self.pool)
             .await
             .map_err(dberr("list access groups"))?;
@@ -338,19 +342,27 @@ impl ResourceAccessRepo {
     }
 
     pub async fn get_role(&self, id: &Id) -> Result<AccessRole> {
-        let row = sqlx::query("SELECT * FROM access_roles WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("access role"))?;
+        let row = sqlx::query(
+            "SELECT id, name, description, resource_kind, operations_json, \
+                    grantable_operations_json, created_at, updated_at \
+             FROM access_roles WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("access role"))?;
         role_from_row(&row)
     }
 
     pub async fn list_roles(&self) -> Result<Vec<AccessRole>> {
-        let rows = sqlx::query("SELECT * FROM access_roles ORDER BY resource_kind, name, id")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("list access roles"))?;
+        let rows = sqlx::query(
+            "SELECT id, name, description, resource_kind, operations_json, \
+                    grantable_operations_json, created_at, updated_at \
+             FROM access_roles ORDER BY resource_kind, name, id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list access roles"))?;
         rows.iter().map(role_from_row).collect()
     }
 

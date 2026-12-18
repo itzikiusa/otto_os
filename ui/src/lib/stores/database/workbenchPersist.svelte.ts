@@ -489,7 +489,8 @@ export class DbWorkbenchPersistStore {
       const active = this.db.conn.openConnection(priorityId);
       if (this.db.conn.warmRestored === 'background' && others.length > 0) {
         void active.finally(() => {
-          const live = others.filter((id) => this.db.openConnIds.includes(id));
+          const openSet = new Set(this.db.openConnIds);
+          const live = others.filter((id) => openSet.has(id));
           if (live.length > 0) void this.db.conn.warmMany(live);
         });
       }
@@ -518,7 +519,8 @@ export class DbWorkbenchPersistStore {
       // the deep-link opens immediately without waiting on an unrelated DB.
       if (this.db.conn.warmRestored === 'background' && open.length > 0) {
         setTimeout(() => {
-          const live = open.filter((id) => this.db.openConnIds.includes(id));
+          const openSet = new Set(this.db.openConnIds);
+          const live = open.filter((id) => openSet.has(id));
           if (live.length > 0) void this.db.conn.warmMany(live);
         }, 0);
       }

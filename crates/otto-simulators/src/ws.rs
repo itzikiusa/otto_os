@@ -213,7 +213,7 @@ impl LogsQuery {
             })?),
         };
         if let Some(ref f) = self.filter {
-            if f.chars().count() > MAX_LOG_FILTER_CHARS {
+            if f.len() > MAX_LOG_FILTER_CHARS && f.chars().nth(MAX_LOG_FILTER_CHARS).is_some() {
                 return Err(otto_core::Error::Invalid(format!(
                     "log filter exceeds {MAX_LOG_FILTER_CHARS} characters"
                 )));
@@ -757,8 +757,11 @@ fn spawn_shared_producer(
                 }
                 Err(e) => {
                     unchanged_streak = unchanged_streak.saturating_add(1);
+                    if matches!(e, otto_core::Error::Internal(_)) {
+                        tracing::error!(error = %e, "simulator screencast capture internal error");
+                    }
                     if let Some(prod) = weak_prod.upgrade() {
-                        let _ = prod.error_tx.send(e.to_string());
+                        let _ = prod.error_tx.send(e.public_message());
                     }
                 }
             }

@@ -103,7 +103,7 @@ impl LocalGit {
             return Prepared::default();
         };
         let (copy, clone) = parse_include(&text);
-        let (copy, clone) = (self.included(&copy).await, self.included(&clone).await);
+        let (copy, clone) = tokio::join!(self.included(&copy), self.included(&clone));
         let (src, dest) = (self.path().to_path_buf(), dest.to_path_buf());
         tokio::task::spawn_blocking(move || place(&src, &dest, &copy, &clone))
             .await
@@ -147,7 +147,9 @@ fn place(src: &Path, dest: &Path, copy: &[String], clone: &[String]) -> Prepared
         if cloned {
             out.cloned.push(key.to_string());
         } else {
-            let _ = std::fs::remove_dir_all(&to);
+            if std::fs::remove_dir_all(&to).is_err() {
+                let _ = std::fs::remove_file(&to);
+            }
             match std::os::unix::fs::symlink(&from, &to) {
                 Ok(()) => out.linked.push(key.to_string()),
                 Err(e) => out.skipped.push(format!("{key}: {e}")),
@@ -239,22 +241,50 @@ async fn run_setup_within(
         .process_group(0)
         .spawn()
         .map_err(|e| Error::Internal(format!("couldn't start the setup: {e}")))?;
+    // Ensure dropping/aborting this future (e.g. HTTP client disconnect) kills
+    // the whole process group, not just the shell pid (`kill_on_drop` alone
+    // leaves shell grandchildren like `npm ci` running).
+    struct ProcessGroupGuard(Option<u32>);
+    impl ProcessGroupGuard {
+        fn kill_now(&mut self) {
+            if let Some(pid) = self.0.take() {
+                // SAFETY: plain syscall on the dedicated process group created by `.process_group(0)`.
+                unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+            }
+        }
+        fn disarm(&mut self) {
+            self.0 = None;
+        }
+    }
+    impl Drop for ProcessGroupGuard {
+        fn drop(&mut self) {
+            self.kill_now();
+        }
+    }
+    let mut pg_guard = ProcessGroupGuard(child.id());
     // Both pipes, line by line, into one bounded channel (backpressure on chatty scripts; closed when both end).
     let (tx, mut lines) = tokio::sync::mpsc::channel::<String>(256);
     fn pump(
         r: impl tokio::io::AsyncRead + Unpin + Send + 'static,
         tx: tokio::sync::mpsc::Sender<String>,
     ) {
+        const MAX_LINE_BYTES: usize = 64 * 1024;
         tokio::spawn(async move {
             let mut reader = BufReader::new(r);
-            let mut line = String::with_capacity(256);
+            let mut buf = Vec::with_capacity(256);
             loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                        if tx.send(trimmed.to_owned()).await.is_err() {
+                        if buf.len() > MAX_LINE_BYTES {
+                            buf.truncate(MAX_LINE_BYTES);
+                        }
+                        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                            buf.pop();
+                        }
+                        let text = String::from_utf8_lossy(&buf).into_owned();
+                        if tx.send(text).await.is_err() {
                             break;
                         }
                     }
@@ -266,8 +296,9 @@ async fn run_setup_within(
         pump(out, tx.clone());
     }
     if let Some(err) = child.stderr.take() {
-        pump(err, tx);
+        pump(err, tx.clone());
     }
+    drop(tx);
     let mut tail = String::new();
     let (mut pending, mut sent_at) = (None::<String>, None::<std::time::Instant>);
     let mut tick = tokio::time::interval(PROGRESS_EVERY);
@@ -302,10 +333,7 @@ async fn run_setup_within(
             }
             _ = &mut deadline => {
                 timed_out = true;
-                if let Some(pid) = child.id() {
-                    // SAFETY: plain syscall on the group this spawn created.
-                    unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
-                }
+                pg_guard.kill_now();
                 let _ = child.kill().await;
                 break;
             }
@@ -314,7 +342,9 @@ async fn run_setup_within(
     let status = if timed_out {
         None
     } else {
-        child.wait().await.ok()
+        let s = child.wait().await.ok();
+        pg_guard.disarm();
+        s
     };
     if timed_out {
         use std::fmt::Write as _;
@@ -457,5 +487,44 @@ mod tests {
         assert!(!bad.ok);
         assert_eq!(bad.exit_code, Some(3));
         assert!(bad.output.contains("nope"));
+    }
+
+    #[tokio::test]
+    async fn aborted_setup_kills_entire_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let handle = tokio::spawn(async move {
+            let _ = run_setup_within(
+                "cancel",
+                "sh -c 'sleep 0.4; touch orphaned-marker'; true",
+                &path,
+                None,
+                Duration::from_secs(10),
+            )
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        handle.abort();
+        let _ = handle.await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !dir.path().join("orphaned-marker").exists(),
+            "dropping/aborting setup must kill the whole process group"
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_survives_non_utf8_output_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = run_setup(
+            "bin",
+            "printf '\\xff\\xfe bad\\nafter-binary\\n'",
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(r.ok);
+        assert!(r.output.contains("after-binary"), "output={:?}", r.output);
     }
 }

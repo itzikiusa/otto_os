@@ -672,18 +672,7 @@ fn identity_cache_key(a: &std::path::Path, b: &std::path::Path, stamp: &str) -> 
 }
 
 fn write_atomic_sync(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, data) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    crate::fs_atomic::write_atomic(path, data)
 }
 
 fn write_install_stamp(src: &std::path::Path, dst: &std::path::Path) {

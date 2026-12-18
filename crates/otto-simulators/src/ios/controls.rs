@@ -336,7 +336,7 @@ pub async fn set_clipboard(
     text: &str,
 ) -> otto_core::Result<ActionOkResp> {
     require_safe_udid(udid)?;
-    if text.chars().count() > MAX_INPUT_TEXT_CHARS {
+    if text.len() > MAX_INPUT_TEXT_CHARS && text.chars().nth(MAX_INPUT_TEXT_CHARS).is_some() {
         return Err(otto_core::Error::Invalid("clipboard text too long".into()));
     }
     let xcrun = require_xcrun(tools)?;
@@ -414,7 +414,8 @@ pub async fn send_input(
         }
         InputAction::Text { text } => {
             if text.is_empty()
-                || text.chars().count() > MAX_INPUT_TEXT_CHARS
+                || (text.len() > MAX_INPUT_TEXT_CHARS
+                    && text.chars().nth(MAX_INPUT_TEXT_CHARS).is_some())
                 || text.chars().any(|c| c.is_control())
             {
                 return Err(otto_core::Error::Invalid(

@@ -8,6 +8,7 @@ import { parseSimpleSelect } from './edit-sql';
 import { getAtPath } from '../../lib/jsonTree/expansion-plan';
 import type { DiffLine, EditAdapter, RowPatch, TypedValue } from './edit-types';
 import { plural } from '../../lib/plural';
+import { safeJsonParseObject, safeJsonParseResult } from '../../lib/safeJson.ts';
 
 /** Read one balanced method call without confusing commas/parens in literals
  * for method boundaries. Unknown JavaScript syntax is deliberately read-only. */
@@ -104,13 +105,8 @@ export function mongoLiteral(raw: string, prev: unknown): string {
     const inner = raw.trim().match(/^(?:ISODate|NumberLong|NumberDecimal)\(\s*["']?(.*?)["']?\s*\)$/)?.[1] ?? raw.trim();
     return `{"${sentinel[0]}": ${JSON.stringify(inner)}}`;
   }
-  if (isComplex(prev)) {
-    try {
-      JSON.parse(raw);
-      return raw;
-    } catch {
-      /* not valid JSON — fall through to a string */
-    }
+  if (isComplex(prev) && safeJsonParseResult(raw).ok) {
+    return raw;
   }
   return JSON.stringify(raw);
 }
@@ -149,11 +145,7 @@ export function mongoRenameId(coll: string, oldId: unknown, newIdLit: string): s
 export function mongoStatementId(stmt: string): unknown {
   const m = stmt.trim().match(/^db\.[A-Za-z0-9_$-]+\.\w+\s*(\()/);
   const first = m && mongoCall(stmt.trim().slice(m[0].length - 1))?.args[0];
-  try {
-    return first ? (JSON.parse(first) as { _id?: unknown })._id : undefined;
-  } catch {
-    return undefined;
-  }
+  return first ? safeJsonParseObject<{ _id?: unknown } | null>(first, null)?._id : undefined;
 }
 
 /** JSON for a stored Mongo value inside a generated document. Typed values

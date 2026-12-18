@@ -98,25 +98,34 @@ pub async fn resolve_jira_accounts(
 /// Render a fetched issue (+ its comments/links/attachments) to markdown —
 /// the body written to `jira-<KEY>.md`.
 pub fn render_issue_md(issue: &otto_issues::IssueFull) -> String {
-    let mut md = String::new();
-    md.push_str(&format!("# {}: {}\n\n", issue.key, issue.summary));
-    md.push_str(&format!("- URL: {}\n", issue.url));
-    md.push_str(&format!("- Status: {}\n", issue.status));
-    md.push_str(&format!("- Type: {}\n", issue.issue_type));
+    use std::fmt::Write as _;
+    let mut md =
+        String::with_capacity(512 + issue.description_md.len() + issue.comments.len() * 128);
+    let _ = writeln!(md, "# {}: {}\n", issue.key, issue.summary);
+    let _ = writeln!(md, "- URL: {}", issue.url);
+    let _ = writeln!(md, "- Status: {}", issue.status);
+    let _ = writeln!(md, "- Type: {}", issue.issue_type);
     if let Some(a) = &issue.assignee {
-        md.push_str(&format!("- Assignee: {}\n", a.display_name));
+        let _ = writeln!(md, "- Assignee: {}", a.display_name);
     }
     if let Some(r) = &issue.reporter {
-        md.push_str(&format!("- Reporter: {}\n", r.display_name));
+        let _ = writeln!(md, "- Reporter: {}", r.display_name);
     }
     if let Some(p) = &issue.priority {
-        md.push_str(&format!("- Priority: {p}\n"));
+        let _ = writeln!(md, "- Priority: {p}");
     }
     if !issue.labels.is_empty() {
-        md.push_str(&format!("- Labels: {}\n", issue.labels.join(", ")));
+        md.push_str("- Labels: ");
+        for (i, label) in issue.labels.iter().enumerate() {
+            if i > 0 {
+                md.push_str(", ");
+            }
+            md.push_str(label);
+        }
+        md.push('\n');
     }
     if let Some(e) = &issue.estimate {
-        md.push_str(&format!("- Estimate: {e}\n"));
+        let _ = writeln!(md, "- Estimate: {e}");
     }
     md.push('\n');
 
@@ -128,36 +137,33 @@ pub fn render_issue_md(issue: &otto_issues::IssueFull) -> String {
         md.push_str("\n\n");
     }
 
-    let custom_fields: Vec<&otto_issues::JiraField> = issue
-        .fields
-        .iter()
-        .filter(|f| !f.value.trim().is_empty())
-        .collect();
-    if !custom_fields.is_empty() {
-        md.push_str("## Fields\n\n");
-        for f in custom_fields {
-            md.push_str(&format!("- **{}**: {}\n", f.name, f.value));
+    let mut wrote_fields_hdr = false;
+    for f in issue.fields.iter().filter(|f| !f.value.trim().is_empty()) {
+        if !wrote_fields_hdr {
+            md.push_str("## Fields\n\n");
+            wrote_fields_hdr = true;
         }
+        let _ = writeln!(md, "- **{}**: {}", f.name, f.value);
+    }
+    if wrote_fields_hdr {
         md.push('\n');
     }
 
     if !issue.comments.is_empty() {
         md.push_str("## Comments\n\n");
         for c in &issue.comments {
-            md.push_str(&format!(
-                "**{}** ({}):\n{}\n\n",
-                c.author, c.created, c.body_md
-            ));
+            let _ = writeln!(md, "**{}** ({}):\n{}\n", c.author, c.created, c.body_md);
         }
     }
 
     if !issue.links.is_empty() {
         md.push_str("## Links\n\n");
         for l in &issue.links {
-            md.push_str(&format!(
-                "- {} {} — {} ({}, {})\n",
+            let _ = writeln!(
+                md,
+                "- {} {} — {} ({}, {})",
                 l.rel, l.key, l.summary, l.issue_type, l.status
-            ));
+            );
         }
         md.push('\n');
     }
@@ -165,10 +171,11 @@ pub fn render_issue_md(issue: &otto_issues::IssueFull) -> String {
     if !issue.attachments.is_empty() {
         md.push_str("## Attachments\n\n");
         for a in &issue.attachments {
-            md.push_str(&format!(
-                "- {} ({}, {} bytes) — {}\n",
+            let _ = writeln!(
+                md,
+                "- {} ({}, {} bytes) — {}",
                 a.filename, a.mime, a.size, a.author
-            ));
+            );
         }
         md.push('\n');
     }

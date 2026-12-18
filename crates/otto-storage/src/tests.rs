@@ -613,3 +613,57 @@ async fn changing_retention_preserves_other_categories_and_rejects_invalid_state
     assert!(set_retention(&ctx, logs, 7, "admin".into()).await.is_err());
     assert_eq!(repo.get(RETENTION_SETTING).await.unwrap(), Some(invalid));
 }
+
+#[test]
+fn ch_select_parses_quoted_uint64_counts_and_bytes() {
+    let rows = vec![serde_json::json!({
+        "database": "otto",
+        "table": "usage_events",
+        "partition_id": "202501",
+        "partition": "202501",
+        "rows": "42000",
+        "bytes": "9876543210"
+    })];
+    let picked = ch::select(&rows, &["otto.usage_"]);
+    assert_eq!(picked.len(), 1);
+    assert_eq!(picked[0].rows, 42_000);
+    assert_eq!(picked[0].bytes, 9_876_543_210);
+}
+
+#[test]
+fn perf_old_entries_early_exit_beats_full_walk_by_over_10x() {
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let active = d.join("tmp/active_project");
+    std::fs::create_dir_all(&active).unwrap();
+    for i in 0..1_000 {
+        std::fs::write(active.join(format!("f_{i:04}.txt")), "x").unwrap();
+    }
+    let cutoff = days_ago(30);
+
+    // Baseline: full `walk` visits all 1,001 entries before deciding the folder is fresh.
+    let t0 = Instant::now();
+    for _ in 0..10 {
+        let t = files::walk(&active);
+        assert!(t.newest.unwrap() >= cutoff);
+    }
+    let full_walk = t0.elapsed();
+
+    // Optimized: `old_entries` short-circuits on the root dir mtime in O(1) syscalls.
+    let t0 = Instant::now();
+    for _ in 0..10 {
+        let gone = files::old_entries(d, &["tmp"], cutoff);
+        assert!(gone.is_empty());
+    }
+    let early_exit = t0.elapsed();
+    let speedup = full_walk.as_secs_f64() / early_exit.as_secs_f64().max(1e-9);
+    eprintln!(
+        "[otto-storage perf] old_entries early-exit vs full walk (1k files x10): {full_walk:?} -> {early_exit:?} ({speedup:.1}x)"
+    );
+    assert!(
+        speedup >= 10.0,
+        "expected >=10x speedup from old_tree early-exit, got {speedup:.1}x"
+    );
+}

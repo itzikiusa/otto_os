@@ -18,6 +18,7 @@ import { listVaults, vaultNote, writeVaultNote } from '../../../../lib/api/vault
 import type { Session } from '../../../../lib/api/types';
 import { dbHandoff } from '../../../database/handoff.svelte';
 import { loadErrorText } from '../../../../lib/loadError';
+import { safeJsonParseResult } from '../../../../lib/safeJson.ts';
 import { multiLineRefusal, pasteConfirmText, planPaste } from '../../../../lib/pasteSafety';
 
 export interface SendCtx {
@@ -104,12 +105,7 @@ export function looksLikeCurl(text: string): boolean {
 function looksLikeJson(text: string): boolean {
   const t = text.trim();
   if (!/^[[{]/.test(t)) return false;
-  try {
-    JSON.parse(t);
-    return true;
-  } catch {
-    return false;
-  }
+  return safeJsonParseResult(t).ok;
 }
 
 export async function sendToApiClient(ctx: SendCtx): Promise<void> {

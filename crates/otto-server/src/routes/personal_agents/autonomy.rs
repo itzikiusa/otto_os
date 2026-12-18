@@ -288,25 +288,37 @@ async fn activity(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Value>> {
     let agent = load(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
-    let (current, runs) = if q.runs.unwrap_or(true) {
-        let mut runs = agents(&ctx)
-            .list_runs_for_feed(&id, 20)
-            .await
-            .map_err(ApiError)?;
-        for r in &mut runs {
-            clip_in_place(&mut r.summary, ACTIVITY_SUMMARY_CLIP);
-        }
-        (
-            runs.iter().find(|r| r.status == "running").cloned(),
-            Some(runs),
-        )
-    } else {
-        let mut cur = agents(&ctx).running_run(&id).await.map_err(ApiError)?;
-        if let Some(r) = cur.as_mut() {
-            clip_in_place(&mut r.summary, ACTIVITY_SUMMARY_CLIP);
-        }
-        (cur, None)
-    };
+    let waiting = crate::personal_agent_activity::waiting_approval_ids(&id);
+    let ((current, runs), raw_approvals) = tokio::try_join!(
+        async {
+            if q.runs.unwrap_or(true) {
+                let mut runs = agents(&ctx)
+                    .list_runs_for_feed(&id, 20)
+                    .await
+                    .map_err(ApiError)?;
+                for r in &mut runs {
+                    clip_in_place(&mut r.summary, ACTIVITY_SUMMARY_CLIP);
+                }
+                Ok::<_, ApiError>((
+                    runs.iter().find(|r| r.status == "running").cloned(),
+                    Some(runs),
+                ))
+            } else {
+                let mut cur = agents(&ctx).running_run(&id).await.map_err(ApiError)?;
+                if let Some(r) = cur.as_mut() {
+                    clip_in_place(&mut r.summary, ACTIVITY_SUMMARY_CLIP);
+                }
+                Ok((cur, None))
+            }
+        },
+        async {
+            ctx.mcp
+                .approvals()
+                .personal_agent_activity_approvals(&agent.workspace_id, &id, &waiting)
+                .await
+                .map_err(ApiError)
+        },
+    )?;
     let session_status = match current.as_ref().and_then(|r| r.session_id.as_ref()) {
         Some(sid) => match ctx.agent_runtime.get(sid).await {
             Ok(s) => Some(json!(s.status)),
@@ -326,12 +338,7 @@ async fn activity(
         Some(after) => crate::personal_agent_activity::recent_after(&id, after, 200),
         None => crate::personal_agent_activity::recent(&id, 100),
     };
-    let waiting = crate::personal_agent_activity::waiting_approval_ids(&id);
-    let approvals: Vec<_> = ctx
-        .mcp
-        .approvals()
-        .personal_agent_activity_approvals(&agent.workspace_id, &id, &waiting)
-        .await?
+    let approvals: Vec<_> = raw_approvals
         .into_iter()
         .map(|a| {
             json!({

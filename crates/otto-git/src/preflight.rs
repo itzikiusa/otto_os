@@ -564,17 +564,19 @@ fn parse_raw_diff_tree_z(raw: &str) -> Vec<(String, String, String, String)> {
     let mut parts = raw.split('\0').peekable();
     while let Some(meta) = parts.next() {
         let meta = meta.trim_start_matches('\n');
-        if !meta.starts_with(':') {
+        let Some(rest) = meta.strip_prefix(':') else {
             commit = meta.to_string();
             continue;
-        }
+        };
         // Format: `:oldmode newmode oldoid newoid status`
-        let fields: Vec<&str> = meta[1..].split_whitespace().collect();
-        if fields.len() < 5 {
+        let mut fields = rest.split_whitespace();
+        let Some(dst_oid) = fields.nth(3) else {
             continue;
-        }
-        let dst_oid = fields[3].to_string();
-        let status = fields[4];
+        };
+        let Some(status) = fields.next() else {
+            continue;
+        };
+        let dst_oid = dst_oid.to_string();
         let code = status.chars().next().unwrap_or('M').to_string();
         let path = if code == "R" || code == "C" {
             let _old = parts.next();

@@ -84,22 +84,9 @@ impl ServerLog {
         let mut tail = Vec::with_capacity(LOG_CAP as usize);
         f.seek(SeekFrom::Start(len.saturating_sub(LOG_CAP)))?;
         (&mut f).take(LOG_CAP).read_to_end(&mut tail)?;
-        // Atomic write via same-directory temp file + sync + rename so a crash
-        // mid-rotation never leaves a truncated `.1` log file.
-        let tmp = old.with_extension(format!("1.{}.tmp", std::process::id()));
-        {
-            use std::io::Write;
-            let mut out = std::fs::File::create(&tmp)?;
-            if let Err(e) = out.write_all(&tail).and_then(|()| out.sync_all()) {
-                drop(out);
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
-        }
-        if let Err(e) = std::fs::rename(&tmp, &old) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
+        // Atomic write via unified `otto_core::fs_atomic` (`create_new` + sync + rename)
+        // so a crash mid-rotation never leaves a truncated `.1` log file.
+        otto_core::fs_atomic::write_atomic(&old, &tail)?;
         f.set_len(0)
     }
 

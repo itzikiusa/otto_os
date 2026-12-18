@@ -98,7 +98,7 @@
 
   // Track requested scene switch so a slow GET shows an "Opening..." state
   // instead of leaving the previous board looking current.
-  let openingScene = $state<{ id: string; title: string } | null>(null);
+  let openingScene = $state.raw<{ id: string; title: string } | null>(null);
   const openingTitle = $derived(
     openingScene && openingScene.id !== canvas.currentId && canvas.loadErrorId !== openingScene.id
       ? openingScene.title

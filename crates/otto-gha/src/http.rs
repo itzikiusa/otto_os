@@ -322,17 +322,35 @@ async fn status(
         .map(|(r, v)| match v {
             Ok(v) => {
                 let rows = runs::run_rows(r, &v);
-                let pick = |f: &dyn Fn(&RunSummary) -> bool, n: usize| -> Vec<&RunSummary> {
-                    rows.iter().filter(|x| f(x)).take(n).collect()
-                };
+                let mut waiting = Vec::new();
+                let mut running = Vec::new();
+                let mut recent = Vec::new();
+                for row in &rows {
+                    if row.status == "waiting" {
+                        if waiting.len() < 30 {
+                            waiting.push(row);
+                        }
+                    } else if row.status == "completed" {
+                        if recent.len() < 10 {
+                            recent.push(row);
+                        }
+                    } else if running.len() < 30 {
+                        running.push(row);
+                    }
+                }
                 json!({
                     "repo": r,
-                    "waiting": pick(&|x| x.status == "waiting", 30),
-                    "running": pick(&|x| x.status != "completed" && x.status != "waiting", 30),
-                    "recent": pick(&|x| x.status == "completed", 10),
+                    "waiting": waiting,
+                    "running": running,
+                    "recent": recent,
                 })
             }
-            Err(e) => json!({ "repo": r, "waiting": [], "running": [], "recent": [], "error": e.to_string() }),
+            Err(e) => {
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(repo = %r, error = %e, "gha status internal error");
+                }
+                json!({ "repo": r, "waiting": [], "running": [], "recent": [], "error": e.public_message() })
+            }
         })
         .collect();
     Ok(Json(json!({ "repos": repos, "rate": gh.rate() })))
@@ -463,8 +481,12 @@ async fn file_at_commit(
     }
     let f = file_at(gh, repo, path, sha).await?;
     let mut m = files();
-    if m.len() >= FILES_MAX {
-        m.clear();
+    if m.len() >= FILES_MAX && !m.contains_key(&key) {
+        let evict_n = (FILES_MAX / 8).max(1);
+        let doomed: Vec<_> = m.keys().take(evict_n).cloned().collect();
+        for k in doomed {
+            m.remove(&k);
+        }
     }
     m.insert(key, f.clone());
     Ok(f)

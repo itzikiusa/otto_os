@@ -55,10 +55,11 @@
   $effect(() => {
     void vault.searchFocusSeq;
     if (vault.leftMode === 'search') {
-      requestAnimationFrame(() => {
+      const raf = requestAnimationFrame(() => {
         input?.focus();
         input?.select();
       });
+      return () => cancelAnimationFrame(raf);
     }
   });
 

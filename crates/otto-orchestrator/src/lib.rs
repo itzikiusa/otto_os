@@ -338,31 +338,82 @@ pub async fn run_cli_exec_with(
     cwd: &str,
     timeout: Duration,
 ) -> otto_core::Result<String> {
+    use tokio::io::AsyncReadExt as _;
     use tokio::process::Command;
+
+    const MAX_STDOUT_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_STDERR_BYTES: u64 = 256 * 1024;
+
+    struct KillGroupOnDrop(Option<u32>);
+    impl Drop for KillGroupOnDrop {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            if let Some(pid) = self.0.take() {
+                if let Ok(pgid) = i32::try_from(pid) {
+                    if pgid > 1 {
+                        // SAFETY: dedicated process group created by `.process_group(0)`.
+                        unsafe {
+                            libc::killpg(pgid, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let tail: Vec<String> = match prompt_arg {
         PromptArg::Positional => vec!["--".into(), prompt.into()],
         PromptArg::Flag(flag) => vec![format!("{flag}={prompt}")],
     };
     let child_fut = async {
-        let output = Command::new(program)
-            .args(exec_args)
+        let mut cmd = Command::new(program);
+        cmd.args(exec_args)
             .args(&tail)
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
+            .spawn()
             .map_err(|e| otto_core::Error::Upstream(format!("failed to spawn '{program}': {e}")))?;
+        let mut guard = KillGroupOnDrop(child.id());
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let read_bounded = |pipe: Option<tokio::process::ChildStdout>, cap: u64| async move {
+            let mut buf = Vec::new();
+            if let Some(p) = pipe {
+                let _ = p.take(cap).read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let read_bounded_err = |pipe: Option<tokio::process::ChildStderr>, cap: u64| async move {
+            let mut buf = Vec::new();
+            if let Some(p) = pipe {
+                let _ = p.take(cap).read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let (stdout_bytes, stderr_bytes, status_res) = tokio::join!(
+            read_bounded(stdout_pipe, MAX_STDOUT_BYTES),
+            read_bounded_err(stderr_pipe, MAX_STDERR_BYTES),
+            child.wait(),
+        );
+        let status =
+            status_res.map_err(|e| otto_core::Error::Upstream(format!("wait '{program}': {e}")))?;
+        // Disarm after reap so Drop never signals a recycled pgid.
+        guard.0 = None;
 
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        if status.success() {
+            let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
             Ok(stdout)
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             Err(otto_core::Error::Upstream(format!(
                 "'{program}' exited with {}: {}",
-                output.status,
+                status,
                 stderr.chars().take(200).collect::<String>()
             )))
         }
@@ -715,6 +766,29 @@ mod untrusted_tests {
         assert_ne!(
             &f[open..open + 30],
             &g[g.find("<UNTRUSTED-").unwrap()..][..30]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cli_exec_timeout_kills_entire_process_group() {
+        let dir = UntrustedScratch::create().unwrap();
+        let marker = dir.path().join("leaked-child");
+        let cmd = format!("sleep 0.4; touch '{}'", marker.display());
+        let res = run_cli_exec_with(
+            "sh",
+            &["-c", &cmd],
+            PromptArg::Positional,
+            "ignored",
+            dir.path().to_str().unwrap(),
+            Duration::from_millis(120),
+        )
+        .await;
+        assert!(res.is_err(), "expected timeout error");
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(
+            !marker.exists(),
+            "timed-out CLI must kill its whole process group"
         );
     }
 }

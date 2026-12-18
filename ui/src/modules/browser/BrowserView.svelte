@@ -93,7 +93,7 @@
   function openSimulators(): void { showSimulators = true; }
   let emulation = $state<DeviceEmulationState>({ ...DEFAULT_EMULATION_STATE });
   let inspectorOpen = $state(false);
-  let mirroredSim = $state<SimDevice | null>(null);
+  let mirroredSim = $state.raw<SimDevice | null>(null);
   let simSplit = $state(true);
 
   $effect(() => {

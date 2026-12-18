@@ -435,7 +435,8 @@ pub async fn read(root: PathBuf, rel: String) -> Result<ScratchFileFull> {
         if meta.len() > MAX_FILE_BYTES as u64 {
             return Err(Error::Invalid("the file is larger than 5 MB".into()));
         }
-        let bytes = std::fs::read(&full).map_err(|e| Error::Internal(format!("read: {e}")))?;
+        let bytes = std::fs::read(&full)
+            .map_err(|e| crate::target::map_io_err("read scratch file", &full, e))?;
         let content = String::from_utf8(bytes)
             .map_err(|_| Error::Invalid("not a text file (it is not valid UTF-8)".into()))?;
         Ok(ScratchFileFull {
@@ -468,20 +469,28 @@ pub async fn write(
     }
     let full = resolve(&root, &rel)?;
     tokio::task::spawn_blocking(move || -> Result<WriteResp> {
-        if full.is_dir() {
+        if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()) {
             return Err(Error::Invalid(format!("`{rel}` is a folder")));
         }
         let previous = std::fs::read(&full).ok();
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| Error::Internal(format!("create folder: {e}")))?;
+                .map_err(|e| crate::target::map_io_err("create scratch folder", parent, e))?;
+            let canon_parent = parent
+                .canonicalize()
+                .map_err(|e| crate::target::map_io_err("resolve scratch folder", parent, e))?;
+            if !canon_parent.starts_with(&root) {
+                return Err(Error::Forbidden(
+                    "scratch parent folder escaped the Scratches root".into(),
+                ));
+            }
         }
         if let Some(old) = &previous {
             let _ =
                 history.record_bytes_sync(&root, &full, old, "saved", "Before agent write", true);
         }
         crate::atomic_fs::atomic_write_bytes(&full, content.as_bytes())
-            .map_err(|e| Error::Internal(format!("write: {e}")))?;
+            .map_err(|e| crate::target::map_io_err("write scratch file", &full, e))?;
         let _ = history.record_bytes_sync(
             &root,
             &full,
@@ -490,7 +499,8 @@ pub async fn write(
             "Agent write",
             true,
         );
-        let meta = std::fs::metadata(&full).map_err(|e| Error::Internal(format!("stat: {e}")))?;
+        let meta = std::fs::metadata(&full)
+            .map_err(|e| crate::target::map_io_err("stat scratch file", &full, e))?;
         Ok(WriteResp {
             meta: file_meta(&root, &full, &meta),
             created: previous.is_none(),
