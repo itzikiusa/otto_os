@@ -7,9 +7,10 @@ pub fn selected_agents(
     cfg: &otto_core::api::ReviewConfig,
 ) -> Vec<otto_core::domain::ReviewAgentCfg> {
     let mut pool = Vec::new();
+    let mut pool_seen = std::collections::HashSet::new();
     for agent in &cfg.agents {
         for provider in crate::engine::effective_providers(agent) {
-            if !pool.contains(&provider) {
+            if pool_seen.insert(provider.clone()) {
                 pool.push(provider);
             }
         }
@@ -17,8 +18,17 @@ pub fn selected_agents(
     if pool.is_empty() {
         pool.push(cfg.summarizer.provider.clone());
     }
+    let mut agents_by_lower: std::collections::HashMap<String, &otto_core::domain::ReviewAgentCfg> =
+        std::collections::HashMap::with_capacity(cfg.agents.len());
+    for a in &cfg.agents {
+        agents_by_lower
+            .entry(a.name.to_ascii_lowercase())
+            .or_insert(a);
+    }
     plan.lenses.iter().enumerate().map(|(i, lens)| {
-        let template = cfg.agents.iter().find(|a| a.name.eq_ignore_ascii_case(&lens.name));
+        let template = agents_by_lower
+            .get(&lens.name.to_ascii_lowercase())
+            .copied();
         let providers = if plan.all_providers {
             // LARGE PR: every lens on every configured provider.
             pool.clone()

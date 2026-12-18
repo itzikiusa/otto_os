@@ -198,8 +198,10 @@ impl Threads {
             tokio::select! {
                 r = &mut run => break r,
                 Some(ev) = rx.recv() => {
-                    if let (StepEvent::Started { thread_id, .. }, true) = (ev, ready.is_some()) {
-                        let _ = ready.take().expect("checked").send(thread_id.to_string());
+                    if let StepEvent::Started { thread_id, .. } = ev {
+                        if let Some(tx) = ready.take() {
+                            let _ = tx.send(thread_id.to_string());
+                        }
                     }
                 }
             }
@@ -207,7 +209,9 @@ impl Threads {
         // A turn that settles in the same poll as its start still publishes.
         while let (Ok(ev), true) = (rx.try_recv(), ready.is_some()) {
             if let StepEvent::Started { thread_id, .. } = ev {
-                let _ = ready.take().expect("checked").send(thread_id.to_string());
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(thread_id.to_string());
+                }
             }
         }
         let o = result.map_err(|e| e.to_string())?;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParse } from '../../lib/safeJson';
   // The Vault's Search view — a ListPane (design.md §3): the query is its
   // search row, the predicate chips its filter row, hits its rows. FTS5 with
   // `tag:` / `path:` / `type:` operators; snippets come highlighted with ‹›
@@ -73,7 +74,7 @@
   const RECENT_KEY = 'otto.vault.recentSearches';
   function loadRecentSearches(): string[] {
     try {
-      const parsed = JSON.parse(lsGet(RECENT_KEY) ?? '[]');
+      const parsed = safeJsonParse<unknown>(lsGet(RECENT_KEY), []);
       return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string').slice(0, 8) : [];
     } catch { return []; }
   }

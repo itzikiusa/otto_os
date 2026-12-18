@@ -112,19 +112,22 @@ impl LocalGit {
             return Ok(());
         }
         let now = chrono::Utc::now().timestamp();
-        let mut stdin = String::new();
+        let mut stdin = String::with_capacity(tips.len() * 96);
         for (name, oid) in tips {
-            let short = &oid[..oid.len().min(12)];
-            stdin.push_str(&format!(
-                "update {KEPT_PREFIX}{kind}/{now}.{short}-{name} {oid}\n"
-            ));
+            use std::fmt::Write as _;
+            let short = &oid[..oid.floor_char_boundary(12)];
+            let _ = writeln!(
+                stdin,
+                "update {KEPT_PREFIX}{kind}/{now}.{short}-{name} {oid}"
+            );
         }
         let old = self
             .run_read(&["for-each-ref", "--format=%(refname)", KEPT_PREFIX])
             .await?;
         for r in old.lines() {
             if kept_parts(r).is_some_and(|(_, t, _)| now - t > KEPT_SECS) {
-                stdin.push_str(&format!("delete {r}\n"));
+                use std::fmt::Write as _;
+                let _ = writeln!(stdin, "delete {r}");
             }
         }
         let (ok, out, err, code) = self

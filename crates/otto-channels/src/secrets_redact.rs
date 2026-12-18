@@ -193,14 +193,15 @@ fn token_like(w: &str) -> bool {
 /// occurs earlier in the word (`-u abc:abc`) is replaced at the right spot.
 fn replace_inner(word: &str, inner: &str) -> String {
     let start = (inner.as_ptr() as usize).wrapping_sub(word.as_ptr() as usize);
-    if inner.is_empty() || start > word.len() || word.len() - start < inner.len() {
+    let end = start.saturating_add(inner.len());
+    if inner.is_empty()
+        || end > word.len()
+        || !word.is_char_boundary(start)
+        || !word.is_char_boundary(end)
+    {
         return PLACEHOLDER.to_string();
     }
-    format!(
-        "{}{PLACEHOLDER}{}",
-        &word[..start],
-        &word[start + inner.len()..]
-    )
+    format!("{}{PLACEHOLDER}{}", &word[..start], &word[end..])
 }
 
 fn flush_word(w: &str, out: &mut String, st: &mut ScanState, keep_emails: bool) {
@@ -711,5 +712,26 @@ mod tests {
             out,
             "https://bob:[redacted]@api.x.io/v1?x=1&access_token=[redacted]&password=[redacted]"
         );
+    }
+
+    #[test]
+    fn redaction_survives_multibyte_utf8_boundaries() {
+        // Emoji, CJK, Hebrew, and Arabic surrounding and inside secrets/URLs/kv pairs.
+        let samples = [
+            "🔥 password=שלום_סוד_123 中文",
+            "curl -H 'Authorization: Bearer secretToken99' https://api.x.io/中文🔥",
+            "https://משתמש:סיסמה🔥@api.x.io/v1?token=סוד_99&note=مرحبا#access_token=🔥abc123",
+            "{\"password\":\"中文🔥סוד\",\"other\":\"مرحبا\"}",
+            "mysql -p🔥שלום123 -uמשתמש:סיסמה",
+            "-----BEGIN PRIVATE KEY-----\n🔥中文שלום\n-----END PRIVATE KEY-----\nمرحبا",
+        ];
+        for s in samples {
+            let out = cmd(s);
+            assert!(out.contains(PLACEHOLDER), "expected redaction in {out}");
+        }
+        // Non-ASCII token after weak trigger does not panic even when skipped.
+        let _ = cmd("curl -H 'Authorization: Bearer 🔥secretToken99' https://api.x.io/中文");
+        // Defensive guard on replace_inner when `inner` is not a subslice of `word`.
+        assert_eq!(replace_inner("🔥abc", "not-a-subslice"), PLACEHOLDER);
     }
 }

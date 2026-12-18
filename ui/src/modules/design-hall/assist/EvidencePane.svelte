@@ -1,7 +1,8 @@
 <script module lang="ts">
-  const EV_COLLATOR = new Intl.Collator();
-  const EV_DAY_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
-  const EV_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  import { getCollator, getDateTimeFormat } from '../../../lib/intlCache';
+  const EV_COLLATOR = getCollator();
+  const EV_DAY_FMT = getDateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+  const EV_FULL_FMT = getDateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
   function fmtEvDay(iso: string): string {
     const d = new Date(iso);
     return Number.isNaN(d.getTime()) ? '' : EV_DAY_FMT.format(d);

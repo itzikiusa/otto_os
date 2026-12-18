@@ -3,7 +3,7 @@
 // and the session actions. An open thread's conversation is runtimeView.svelte.ts,
 // loaded with the view.
 
-import { loadErrorText } from '../../../lib/loadError';
+import { loadErrorText } from '../../../lib/loadError'; import { getCollator } from '../../../lib/intlCache.ts';
 import { installRuntimeDraftRecovery } from '../../../lib/stores/runtimeDraftRecovery.svelte';
 import { runtimeDrafts, type ComposerFile, type RuntimeComposerDraft } from '../../../lib/stores/runtimeDrafts.svelte';
 import { api } from '../../../lib/api/client';
@@ -26,7 +26,7 @@ import { rememberQueuedDraft, releaseQueuedDrafts, restoreQueuedDraft, type Queu
 export type { QueuedExecutionSettings } from './queuedDrafts';
 export { isEngineThread, isRuntimeProvider, RUNTIME_PROVIDERS, asThreadSession, keepOutcome, turnOutcomeOf };
 
-const THREAD_COLLATOR = new Intl.Collator();
+const THREAD_COLLATOR = getCollator();
 const SESSION_STATUS: Record<ProviderSessionStatus, RuntimeSessionStatus> = {
   starting: 'starting', ready: 'idle', running: 'working', waiting: 'awaiting_permission', stopped: 'dormant', error: 'dormant',
 };

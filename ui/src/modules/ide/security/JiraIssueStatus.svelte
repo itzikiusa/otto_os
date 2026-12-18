@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../../lib/intlCache';
   import { onDestroy } from 'svelte';
   import { getIssue } from '../../../lib/api/issues';
   import { ApiError } from '../../../lib/api/client';
@@ -26,7 +27,7 @@
         error = 'Jira did not provide an issue status.';
       } else {
         status = issue.status;
-        checked = new Date().toLocaleString();
+        checked = formatDateTime(Date.now());
       }
     } catch (e) {
       if (cancel.signal.aborted) return;

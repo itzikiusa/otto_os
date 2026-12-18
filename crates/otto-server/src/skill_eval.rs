@@ -438,7 +438,7 @@ async fn resolve_base_repo(ws_root: &str) -> Result<(String, bool)> {
 /// Create a detached worktree at `dest` checked out at `base_ref`.
 async fn add_worktree(repo_path: &str, base_ref: &str, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = tokio::fs::create_dir_all(parent).await;
     }
     let out = otto_git::hardened_command()
         .arg("-C")
@@ -949,7 +949,7 @@ async fn run_agent_capture(
     cancel: &Arc<AtomicBool>,
     mut slot: LiveSlot<'_>,
 ) -> AgentOutcome {
-    let _ = std::fs::remove_file(output_path);
+    let _ = tokio::fs::remove_file(output_path).await;
     if is_cancelled(cancel) {
         return AgentOutcome {
             session_id: None,

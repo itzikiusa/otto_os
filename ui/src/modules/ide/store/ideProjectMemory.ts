@@ -1,3 +1,5 @@
+import { getCollator } from '../../../lib/intlCache.ts';
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // What follows you back to a project (review I3-08 / I3-17): the tree's expanded
 // folders, the agent thread and draft, the applied-proposal guards. One entry per
 // project, keyed by `ideTargetKey`, least-recently-used out after MAX_PROJECTS.
@@ -40,7 +42,7 @@ type DurableMap = Record<string, IdeProjectDurableMemory>;
 
 function readDurable(): DurableMap {
   try {
-    const parsed = JSON.parse(lsGet(IDE_PROJECT_MEMORY_KEY) ?? 'null') as unknown;
+    const parsed: unknown = safeJsonParse<unknown>(lsGet(IDE_PROJECT_MEMORY_KEY), null);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as DurableMap) : {};
   } catch {
     return {};
@@ -147,7 +149,7 @@ export function resetProjectMemoryForTests(): void {
 
 // ── tree expansion (pure helpers; the slice wires them) ─────────────────────
 
-const MEM_COLLATOR = new Intl.Collator();
+const MEM_COLLATOR = getCollator();
 
 function countSlashes(s: string): number {
   let n = 0;

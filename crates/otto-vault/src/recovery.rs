@@ -663,7 +663,8 @@ impl VaultEngine {
         };
         pending.revision.committed = true;
         let id = pending.revision.id.clone();
-        let meta = serde_json::to_vec(&pending.revision).unwrap();
+        let meta = serde_json::to_vec(&pending.revision)
+            .map_err(|e| Error::Internal(format!("serialize revision metadata: {e}")))?;
         let superseded = pending
             .superseded
             .take()
@@ -889,7 +890,7 @@ impl VaultEngine {
             _ => return Err(Error::Invalid("version must be before or after".into())),
         };
         // Restores go through normal guarded writes and create another revision.
-        if detail.revision.path.to_ascii_lowercase().ends_with(".md") {
+        if crate::engine::ends_with_md_ci(&detail.revision.path) {
             self.write_note(ws, id, &detail.revision.path, content, Some(if_hash))
                 .await?;
         } else {
@@ -901,10 +902,12 @@ impl VaultEngine {
 
     pub(crate) async fn record_trash(root: &str, entry: &VaultTrashEntry) -> Result<()> {
         Self::ignore_recovery_dir_async(root, ".trash").await;
+        let encoded = serde_json::to_vec(entry)
+            .map_err(|e| Error::Internal(format!("serialize trash entry: {e}")))?;
         Self::recovery_write(
             root,
             &format!(".trash/.otto-index/{}.json", entry.id),
-            &serde_json::to_vec(entry).unwrap(),
+            &encoded,
         )
         .await
     }

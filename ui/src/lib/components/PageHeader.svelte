@@ -120,7 +120,7 @@
   // toolbar returns the keyboard to the same action rather than the page body.
   let overflowFocus: HTMLElement | null = null;
   /** The controls currently collapsed into the "⋯" menu (DOM order). */
-  let collapsed: HTMLElement[] = $state([]);
+  let collapsed: HTMLElement[] = $state.raw([]);
 
   const isPageActive = usePageActive();
   // Inside the side-by-side pane the page's top row also carries the pane's

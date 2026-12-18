@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // A review rule is a named combination of report filters. Persist only the
 // label and explicit conditions, never findings or a free-text search.
 import type { SecurityCheck, SecurityFinding, SecuritySeverity } from '../../../lib/api/types';
@@ -126,7 +127,7 @@ function key(project: string) { return 'otto.security.reviewRules.v1.' + project
 export function readRules(project: string): ReviewRule[] {
   const rules: ReviewRule[] = [];
   try {
-    const raw: unknown = JSON.parse(lsGet(key(project)) ?? '[]');
+    const raw: unknown = safeJsonParse<unknown>(lsGet(key(project)), []);
     if (!Array.isArray(raw)) return [];
     const names = new Set<string>();
     for (const entry of raw) {

@@ -698,10 +698,11 @@ pub(crate) fn is_safe_link_href(href: &str) -> bool {
     if s[..colon].contains(['/', '?', '#']) {
         return true;
     }
-    matches!(
-        s[..colon].to_ascii_lowercase().as_str(),
-        "http" | "https" | "mailto" | "tel"
-    )
+    let scheme = &s[..colon];
+    scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("mailto")
+        || scheme.eq_ignore_ascii_case("tel")
 }
 
 /// `[text](dest "title")` starting at `i` (the `[`): (text, dest, end index).
@@ -732,8 +733,10 @@ fn link_at(c: &[char], i: usize, memo: &mut Memo) -> Option<(Vec<char>, String, 
 }
 
 fn bare_url_len(c: &[char], i: usize) -> Option<usize> {
-    let rest: String = c[i..c.len().min(i + 8)].iter().collect();
-    if !(rest.starts_with("http://") || rest.starts_with("https://")) {
+    const HTTP: [char; 7] = ['h', 't', 't', 'p', ':', '/', '/'];
+    const HTTPS: [char; 8] = ['h', 't', 't', 'p', 's', ':', '/', '/'];
+    let tail = &c[i..];
+    if !(tail.starts_with(&HTTP) || tail.starts_with(&HTTPS)) {
         return None;
     }
     if i > 0 && (c[i - 1].is_alphanumeric() || c[i - 1] == '/') {
@@ -812,17 +815,25 @@ fn parse_inline(c: &[char], marks: &[Mark], out: &mut Vec<Inl>, depth: usize) {
         if ch == '<' {
             if let Some(end) = c[i..].iter().position(|&x| x == '>') {
                 let tag: String = c[i + 1..i + end].iter().collect();
-                let t = tag.trim().trim_end_matches('/').trim().to_ascii_lowercase();
-                if t == "br" {
+                if tag
+                    .trim()
+                    .trim_end_matches('/')
+                    .trim()
+                    .eq_ignore_ascii_case("br")
+                {
                     flush(&mut buf, out);
                     out.push(Inl::Break);
                     i += end + 1;
                     continue;
                 }
-                let lower = tag.to_ascii_lowercase();
-                let is_url = ["http://", "https://", "mailto:", "tel:"]
+                let tag_bytes = tag.as_bytes();
+                let is_url = [b"http://" as &[u8], b"https://", b"mailto:", b"tel:"]
                     .iter()
-                    .any(|p| lower.starts_with(p));
+                    .any(|p| {
+                        tag_bytes
+                            .get(..p.len())
+                            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+                    });
                 if is_url && !tag.contains(char::is_whitespace) && is_safe_link_href(&tag) {
                     flush(&mut buf, out);
                     out.push(Inl::Text(tag.clone(), with(marks, &[Mark::Link(tag)])));

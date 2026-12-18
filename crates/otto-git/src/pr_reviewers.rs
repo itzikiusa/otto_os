@@ -39,11 +39,13 @@ pub fn router() -> Router<Arc<dyn GitCtx>> {
 /// edit, a name on both sides, or more than [`MAX_NAMES`].
 pub(crate) fn normalize(req: EditPrReviewersReq) -> Result<(Vec<String>, Vec<String>), Error> {
     let clean = |names: Vec<String>| {
-        let mut out: Vec<String> = Vec::new();
+        let mut out: Vec<String> = Vec::with_capacity(names.len());
+        let mut seen: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(names.len());
         for n in names {
-            let n = n.trim().trim_start_matches('@').to_string();
-            if !n.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(&n)) {
-                out.push(n);
+            let trimmed = n.trim().trim_start_matches('@');
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                out.push(trimmed.to_string());
             }
         }
         out

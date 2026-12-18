@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../lib/intlCache';
   // Drafted AI page summary panel: renders markdown safely via `renderNote`
   // (same sanitizer ReaderView uses) with Copy, Stop, and Close controls.
   import { announceShown, focusAppContent } from '../../lib/announce.svelte';
@@ -52,7 +53,7 @@
       </div>
     </div>
     <p class="dim-line">
-      {#if browser.summaryAt}<time datetime={browser.summaryAt} title={new Date(browser.summaryAt).toLocaleString()}>{rel(browser.summaryAt)}</time> · {/if}
+      {#if browser.summaryAt}<time datetime={browser.summaryAt} title={formatDateTime(browser.summaryAt)}>{rel(browser.summaryAt)}</time> · {/if}
       Fetched with {browser.summaryEngine || 'the browser'}
       {#if browser.summaryDegraded} · No JavaScript ran; dynamic content may be missing.{/if}
     </p>

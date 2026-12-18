@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { formatNumber } from '../../lib/intlCache';
   import { plural } from '../../lib/plural';
   // The commit-detail diff pane of the Git graph (the right-hand panel a branch
   // or commit click opens). Built to stay flat no matter how big the commit is:
@@ -461,9 +462,9 @@
           </div>
           {#if body.rows > limit}
             <div class="df-note df-more">
-              <span class="dim">{(body.rows - limit).toLocaleString()} more lines hidden</span>
+              <span class="dim">{formatNumber(body.rows - limit)} more lines hidden</span>
               <button class="btn small" onclick={() => rowLimit.set(file.path, limit + ROW_STEP)}>
-                Show {Math.min(ROW_STEP, body.rows - limit).toLocaleString()} more
+                Show {formatNumber(Math.min(ROW_STEP, body.rows - limit))} more
               </button>
             </div>
           {/if}
@@ -471,9 +472,9 @@
       {:else if body?.kind === 'too_large'}
         <div class="df-note df-more">
           {#if body.hard}
-            <span class="dim">Too large to show here — {body.lines.toLocaleString()} changed lines.</span>
+            <span class="dim">Too large to show here — {formatNumber(body.lines)} changed lines.</span>
           {:else}
-            <span class="dim">Large file — {body.lines.toLocaleString()} changed lines.</span>
+            <span class="dim">Large file — {formatNumber(body.lines)} changed lines.</span>
             <button class="btn small" onclick={() => enqueue(file, true)}>Load anyway</button>
           {/if}
         </div>
@@ -518,7 +519,7 @@
         </div>
         {#if showAll && summary.files.length > filePage}
           <div class="df-note df-more dd-files-more">
-            <span class="dim">{(summary.files.length - filePage).toLocaleString()} more files</span>
+            <span class="dim">{formatNumber(summary.files.length - filePage)} more files</span>
             <button class="btn small" onclick={() => (filePage += FILE_PAGE)}>Show {Math.min(FILE_PAGE, summary.files.length - filePage)} more files</button>
           </div>
         {/if}

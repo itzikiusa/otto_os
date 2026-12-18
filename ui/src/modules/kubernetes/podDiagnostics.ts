@@ -1,3 +1,4 @@
+import { getCollator, getDateTimeFormat } from '../../lib/intlCache.ts';
 // Pure client-side Pod crash diagnostics, event sorting/formatting, and friendly
 // log-error helpers. Zero Svelte imports so `node --test` can exercise directly.
 import type { K8sEvent } from '../../lib/api/types';
@@ -221,9 +222,9 @@ function parseTimestampMs(iso: string | null | undefined): number {
   return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
 }
 
-const EVENT_COLLATOR = new Intl.Collator();
+const EVENT_COLLATOR = getCollator();
 
-const EVENT_FULL_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+const EVENT_FULL_TIME_FMT = getDateTimeFormat(undefined, {
   year: 'numeric',
   month: 'numeric',
   day: 'numeric',

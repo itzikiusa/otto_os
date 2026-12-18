@@ -1,9 +1,10 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // PR-mode helpers for DiffViewer (the T3-style Code tab): persisted view
 // preferences and the file-header status glyph. Kept out of DiffViewer.svelte
 // so the renderer stays focused on the windowed row model.
 import type { FileDiff } from '../../lib/api/types';
 
-const DIFF_PATH_COLLATOR = new Intl.Collator();
+const DIFF_PATH_COLLATOR = getCollator();
 
 /** Persisted PR diff preference keys. */
 export const PREF_TREE = 'otto_pr_tree';

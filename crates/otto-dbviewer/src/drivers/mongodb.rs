@@ -1273,8 +1273,11 @@ impl MongoDriver {
                     return Err(types::invalid("insert requires at least one document"));
                 }
                 let n = if matches!(parsed.op, MongoOp::InsertOne) {
+                    let Some(first) = docs.into_iter().next() else {
+                        return Err(types::invalid("insert requires at least one document"));
+                    };
                     write_with_timeout(max_time_ms, async {
-                        coll.insert_one(docs.into_iter().next().unwrap())
+                        coll.insert_one(first)
                             .optional(comment_bson.clone(), |a, c| a.comment(c))
                             .await
                     })

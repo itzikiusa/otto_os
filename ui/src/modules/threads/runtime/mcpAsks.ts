@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // An approval-gated MCP call from a thread's own agent — an `otto.*` tool
 // or a governed server's tool waiting on an `mcp_approvals` card — as a
 // request of the thread's attention dock: answered there, and the waiting
@@ -13,7 +14,7 @@ export const MCP_ASK = 'mcp:';
 
 export const isMcpAsk = (id: string): boolean => id.startsWith(MCP_ASK);
 
-const MCP_ASK_COLLATOR = new Intl.Collator();
+const MCP_ASK_COLLATOR = getCollator();
 
 /** This thread's pending cards, oldest first. */
 export function threadAsks(all: readonly McpApproval[], sessionId: string): McpApproval[] {

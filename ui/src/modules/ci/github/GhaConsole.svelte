@@ -1,6 +1,7 @@
 <script module lang="ts">
   import type { GhaPin, GhaRunPage as GhaRunList, GhaRunView, GhaStatusResp } from '../../../lib/api/types';
   import type { WorkflowsState } from './ghaModel';
+  import { safeJsonParse } from '../../../lib/safeJson';
   // Page memory per connection (DESIGN §11 "Return to the CI page"): the
   // pane's data, the open workflow's runs and the last run read, so a return
   // paints at once and refreshes after.
@@ -266,7 +267,9 @@
     void runSig;
     void runNonce;
     if (!k) return;
-    const [id, repo, rid, attempt] = JSON.parse(k) as [string, string, number, number | null];
+    const parsed = safeJsonParse<[string, string, number, number | null] | null>(k, null);
+    if (!Array.isArray(parsed) || parsed.length < 4) return;
+    const [id, repo, rid, attempt] = parsed;
     untrack(() => {
       const m = memFor(id).view;
       if (view?.run.id !== rid) view = m?.key === k ? m.view : null;

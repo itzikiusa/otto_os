@@ -500,6 +500,10 @@ function loadReactiveClassStore(
       if (name === './ideDevServerDetect') {
         return loadSource(new URL('../src/modules/ide/devices/ideDevServerDetect.ts', import.meta.url), {}, globals, { relative: true });
       }
+      if (/(?:^|\/)(intlCache|safeJson|regexCache)(?:\.ts)?$/.test(name)) {
+        const mod = /(intlCache|safeJson|regexCache)/.exec(name)![1];
+        return loadSource(new URL(`../src/lib/${mod}.ts`, import.meta.url), {}, globals);
+      }
       throw new Error(`Missing reactive store import: ${name}`);
     },
     $state: state,

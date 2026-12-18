@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   import { latestOnly } from '../../lib/latest';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { sectionLabel } from './sections';
@@ -41,7 +42,7 @@
     { value: 'db.write_confirmed', label: 'DB write confirmed' },
   ];
   const KNOWN_ACTION_LABELS = new Map(KNOWN_ACTIONS.map((k) => [k.value, k.label]));
-  const AUDIT_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  const AUDIT_TIME_FMT = getDateTimeFormat(undefined, {
     year: 'numeric',
     month: 'numeric',
     day: 'numeric',

@@ -649,7 +649,9 @@ pub fn validate_container_name(name: &str) -> Result<()> {
         return Err(Error::Invalid("container name is empty or too long".into()));
     }
     let mut chars = name.chars();
-    let first = chars.next().unwrap();
+    let Some(first) = chars.next() else {
+        return Err(Error::Invalid("container name is empty or too long".into()));
+    };
     if !first.is_ascii_alphanumeric() {
         return Err(Error::Invalid(
             "container name must start with an alphanumeric character".into(),

@@ -1,3 +1,4 @@
+import { getDateTimeFormat, getNumberFormat } from '../../lib/intlCache.ts';
 import type { UnattendedBudget, UnattendedWindow } from '../../lib/api/types/usage';
 
 export function initialBudget(now = new Date()): UnattendedBudget {
@@ -19,14 +20,14 @@ export function selectedWindow(c: UnattendedBudget, rows: UnattendedWindow[]) {
 
 const BUDGET_TZ_FMT_CACHE = new Map<string, Intl.DateTimeFormat | null>();
 const BUDGET_TZ_CACHE_CAP = 32;
-const BUDGET_PCT_FMT = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
+const BUDGET_PCT_FMT = getNumberFormat(undefined, { maximumFractionDigits: 3 });
 
 function cachedBudgetTzFmt(timezone: string | undefined): Intl.DateTimeFormat | null {
   const key = timezone === undefined ? '\0default' : timezone;
   if (BUDGET_TZ_FMT_CACHE.has(key)) return BUDGET_TZ_FMT_CACHE.get(key) ?? null;
   let fmt: Intl.DateTimeFormat | null = null;
   try {
-    fmt = new Intl.DateTimeFormat(undefined, {
+    fmt = getDateTimeFormat(undefined, {
       year: 'numeric',
       month: 'numeric',
       day: 'numeric',

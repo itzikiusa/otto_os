@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte'; import { formatDateTime } from '../../lib/intlCache';
   import { toastError } from '../../lib/toastError';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -314,9 +314,9 @@
     if (Number.isNaN(d.getTime())) return iso;
     const zone = tz.trim() || 'UTC';
     try {
-      return d.toLocaleString(undefined, { timeZone: zone });
+      return formatDateTime(d, { timeZone: zone });
     } catch {
-      return d.toLocaleString();
+      return formatDateTime(d);
     }
   }
 

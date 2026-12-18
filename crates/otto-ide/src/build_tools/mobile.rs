@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -440,8 +440,9 @@ fn detect_xcode_or_swiftpm(dir: &Path, home: Option<&Path>) -> Option<IdeMobileP
     let pkg_swift = dir.join("Package.swift");
     if pkg_swift.is_file() {
         let raw = read_head(&pkg_swift).unwrap_or_default();
-        static RE_PKG_NAME: OnceLock<Regex> = OnceLock::new();
-        let re = RE_PKG_NAME.get_or_init(|| Regex::new(r#"name\s*:\s*"([^"]+)""#).unwrap());
+        static RE_PKG_NAME: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"name\s*:\s*"([^"]+)""#).expect("valid static regex"));
+        let re = &*RE_PKG_NAME;
         let name = re
             .captures(&raw)
             .map(|c| c[1].to_string())
@@ -515,10 +516,11 @@ fn detect_android_gradle(dir: &Path, home: Option<&Path>) -> Option<IdeMobilePro
     let manifest = stack.manifest;
     let matched_raw = stack.raw_gradle;
 
-    static RE_APP_ID: OnceLock<Regex> = OnceLock::new();
-    let app_id_re = RE_APP_ID.get_or_init(|| {
-        Regex::new(r#"(?:applicationId|namespace)\s*=?\s*['"]([^'"]+)['"]"#).unwrap()
+    static RE_APP_ID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:applicationId|namespace)\s*=?\s*['"]([^'"]+)['"]"#)
+            .expect("valid static regex")
     });
+    let app_id_re = &*RE_APP_ID;
     let app_id = app_id_re
         .captures(&matched_raw)
         .map(|c| c[1].trim().to_string())

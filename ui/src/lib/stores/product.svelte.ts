@@ -3,7 +3,7 @@
 // Reads `ws.currentId` only (never mutates it), following the same
 // singleton-class + Svelte-5-runes pattern as database.svelte.ts.
 
-import { untrack } from 'svelte';
+import { untrack } from 'svelte'; import { getCollator } from '../intlCache.ts';
 import { api, authedBlobUrl, authedText, ApiError } from '../api/client';
 import { NO_WORKSPACE } from '../labels';
 import { loadErrorText } from '../loadError';
@@ -134,7 +134,7 @@ export function storyWorkspaceId(
  *  `parent_id` → `folder`. Top-level rows keep list order; a child whose parent
  *  is missing from `stories` (tag-filtered out / not loaded) is shown at top
  *  level rather than vanishing. Pure, so the page can run it over a filtered list. */
-const PRODUCT_FOLDER_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' });
+const PRODUCT_FOLDER_COLLATOR = getCollator(undefined, { sensitivity: 'base' });
 
 export function buildTree(stories: ProductStory[]): TreeNode[] {
   const byParent = new Map<string, ProductStory[]>();

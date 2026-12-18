@@ -1,3 +1,4 @@
+import { getNumberFormat } from '../../lib/intlCache.ts';
 // Self-contained HTML export of the usage report (GET /usage/report), in the
 // spirit of ccusage's daily/monthly/session tables: tokens first, cost as a
 // secondary column. Pure (no Svelte, no DOM) so it is unit-testable under
@@ -11,7 +12,7 @@ export function esc(v: unknown): string {
   return escapeHtml(String(v ?? ''));
 }
 
-const US_INT_FMT = new Intl.NumberFormat('en-US');
+const US_INT_FMT = getNumberFormat('en-US');
 
 /** Full integer with thousands separators (report tables want exact counts). */
 export function fmtInt(n: number): string {

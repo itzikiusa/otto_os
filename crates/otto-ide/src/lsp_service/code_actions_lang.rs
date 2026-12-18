@@ -216,7 +216,7 @@ pub(super) fn add_language_specific_actions(
             .map(|(n, _, _, _)| n)
     };
     if let Some(name) =
-        fn_name.filter(|n| !n.to_ascii_lowercase().starts_with("test") && n != "main")
+        fn_name.filter(|n| !crate::scratches::starts_with_ascii_ci(n, "test") && n != "main")
     {
         let mut chars = name.chars();
         let cap_name = chars

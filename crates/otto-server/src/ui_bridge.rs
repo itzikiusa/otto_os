@@ -1265,11 +1265,20 @@ async fn headless(
                 .filter(|q| !q.is_empty())
             {
                 if let Some(items) = v.get_mut("items").and_then(Value::as_array_mut) {
+                    let q_ascii = q.is_ascii();
+                    let q_bytes = q.as_bytes();
                     items.retain(|it| {
                         ["name", "kind"].iter().any(|k| {
-                            it.get(*k)
-                                .and_then(Value::as_str)
-                                .is_some_and(|s| s.to_lowercase().contains(&q))
+                            it.get(*k).and_then(Value::as_str).is_some_and(|s| {
+                                if q_ascii {
+                                    otto_sessions::host_util::contains_ascii_icase(
+                                        s.as_bytes(),
+                                        q_bytes,
+                                    )
+                                } else {
+                                    !s.is_ascii() && s.to_lowercase().contains(&q)
+                                }
+                            })
                         })
                     });
                 }

@@ -5,6 +5,7 @@
 //! leaks across redirects), validated/encoded item UIDs, and a hard per-body
 //! byte cap.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
@@ -34,9 +35,19 @@ pub struct PostmanAccountExport {
     pub failed: Vec<PostmanSyncFailure>,
 }
 
-/// Build the hardened Postman HTTP client: HTTPS-only and no redirects so the
-/// `x-api-key` header is never downgraded or forwarded to another host.
+/// Build (or clone from process-wide pool) the hardened Postman HTTP client:
+/// HTTPS-only and no redirects so the `x-api-key` header is never downgraded or
+/// forwarded to another host.
 pub fn build_postman_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let built = build_postman_client_uncached()?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
+fn build_postman_client_uncached() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -331,5 +342,32 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("exceeds 512-byte limit"), "{err}");
+    }
+
+    #[test]
+    fn pooled_postman_client_beats_uncached_by_over_10x() {
+        let _ = build_postman_client().unwrap();
+        const ITERS: usize = 64;
+        let t_uncached = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let c = build_postman_client_uncached().unwrap();
+            std::hint::black_box(c);
+        }
+        let uncached_ns = t_uncached.elapsed().as_nanos().max(1);
+
+        let t_pooled = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let c = build_postman_client().unwrap();
+            std::hint::black_box(c);
+        }
+        let pooled_ns = t_pooled.elapsed().as_nanos().max(1);
+        let speedup = uncached_ns / pooled_ns;
+        eprintln!(
+            "otto-apiclient postman client benchmark ({ITERS} iters): uncached={uncached_ns}ns pooled={pooled_ns}ns speedup={speedup}x"
+        );
+        assert!(
+            speedup >= 10,
+            "expected >=10x speedup from pooled postman client, got {speedup}x"
+        );
     }
 }

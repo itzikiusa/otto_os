@@ -1,5 +1,6 @@
 <script module lang="ts">
-  const BROKER_TREE_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../lib/intlCache';
+  const BROKER_TREE_COLLATOR = getCollator();
 </script>
 
 <script lang="ts">

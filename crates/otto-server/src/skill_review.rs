@@ -921,7 +921,7 @@ async fn run_skill_review_agent(
     cancel: &Arc<AtomicBool>,
 ) -> Vec<SkillFinding> {
     let out = findings_path(review_id, index);
-    let _ = std::fs::remove_file(&out);
+    let _ = tokio::fs::remove_file(&out).await;
     let repo = &ctx.skill_reviews_store;
     let cwd = dir.to_string_lossy().into_owned();
 
@@ -1100,7 +1100,7 @@ async fn run_fix_agent(
         return;
     }
     let out = fix_result_path(review_id);
-    let _ = std::fs::remove_file(&out);
+    let _ = tokio::fs::remove_file(&out).await;
     let repo = &ctx.skill_reviews_store;
     let cwd = dir.to_string_lossy().into_owned();
 

@@ -225,7 +225,7 @@
   }
   // ── form-body rows ─────────────────────────────────────────────────────────
   const { parseForm, encodeForm, nextId } = formCodec();
-  let formRows = $state<FormRow[]>([]);
+  let formRows = $state.raw<FormRow[]>([]);
   let lastFormEncoded = $state('');
   let lastFormScope = '';
   // Re-seed when the tab, body_mode, or body changes EXTERNALLY (import curl /

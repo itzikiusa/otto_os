@@ -779,7 +779,12 @@ pub(crate) fn api_base_url_shape(url: &str, allow_http: bool) -> Result<reqwest:
         .filter(|h| !h.is_empty())
         .ok_or_else(|| bad("has no host"))?;
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+    if host.eq_ignore_ascii_case("localhost")
+        || host
+            .len()
+            .checked_sub(".localhost".len())
+            .is_some_and(|start| host.as_bytes()[start..].eq_ignore_ascii_case(b".localhost"))
+    {
         return Err(bad("must not point at this machine"));
     }
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {

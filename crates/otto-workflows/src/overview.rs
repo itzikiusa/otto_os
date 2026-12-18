@@ -240,7 +240,9 @@ fn headline(run: &WorkflowRun, graph: &WorkflowGraph, o: &RunOverview) -> String
             Some(a) => format!("Needs you — {}", a.attention.text),
             None => match run.approval_node_id.as_deref().map(name) {
                 // A gate named for its own verb ("Approve comments") says it once.
-                Some(gate) if gate.to_lowercase().starts_with("approve") => {
+                Some(gate)
+                    if gate.len() >= 7 && gate.as_bytes()[..7].eq_ignore_ascii_case(b"approve") =>
+                {
                     format!("Needs you — {gate} to continue")
                 }
                 Some(gate) => format!("Needs you — approve {gate} to continue"),

@@ -263,9 +263,14 @@ pub fn harvest_session_ids(output: &Value, into: &mut Vec<String>) {
         }
     }
     if let Some(arr) = output.get("sessions").and_then(Value::as_array) {
+        if arr.is_empty() {
+            return;
+        }
+        let mut seen: std::collections::HashSet<String> = into.iter().cloned().collect();
+        into.reserve(arr.len());
         for v in arr {
             if let Some(s) = v.as_str() {
-                if !s.is_empty() && !into.iter().any(|x| x == s) {
+                if !s.is_empty() && seen.insert(s.to_string()) {
                     into.push(s.to_string());
                 }
             }

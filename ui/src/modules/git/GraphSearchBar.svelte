@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDate } from '../../lib/intlCache';
   // Commit search above the graph. ⌘/Ctrl+F focuses the box; typing runs
   // `log --all --grep=<q>` (or `--author`, a path, `-S`) on the daemon after a 250 ms
   // debounce, and clicking a hit asks the graph to select that commit through
@@ -284,7 +285,7 @@
 
   function short(date: string): string {
     const d = new Date(date);
-    return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString();
+    return Number.isNaN(d.getTime()) ? '' : formatDate(d);
   }
 </script>
 

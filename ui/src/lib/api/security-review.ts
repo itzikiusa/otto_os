@@ -2,6 +2,7 @@
 // targets") and a run's request evidence and report. Every write is
 // person-only on the daemon; secrets go up, never come back.
 import { api, rawRequest } from './client';
+import { downloadBlob } from '../downloadBlob';
 import type {
   ConfirmSecurityTarget,
   LoginTestResult,
@@ -63,10 +64,5 @@ const REPORT = {
 export async function downloadSecurityReport(runId: string, format: SecurityReportFormat): Promise<void> {
   const { mime, ext } = REPORT[format];
   const resp = await rawRequest('int', `/thread-flows/runs/${enc(runId)}/security/report?format=${format}`, { accept: mime });
-  const url = URL.createObjectURL(new Blob([await resp.text()], { type: mime }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `otto-security-review-${runId}.${ext}`;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadBlob(new Blob([await resp.text()], { type: mime }), `otto-security-review-${runId}.${ext}`);
 }

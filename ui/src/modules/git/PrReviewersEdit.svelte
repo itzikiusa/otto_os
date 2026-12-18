@@ -29,9 +29,9 @@
   }
   let { repoId, number, current, where, providerName, onsaved, onclose }: Props = $props();
 
-  let removed = $state<string[]>([]);
+  let removed = $state.raw<string[]>([]);
   const removedSet = $derived(new Set(removed));
-  let added = $state<string[]>([]);
+  let added = $state.raw<string[]>([]);
   let query = $state('');
   let suggestions = $state.raw<Collaborator[]>([]);
   let busy = $state(false);

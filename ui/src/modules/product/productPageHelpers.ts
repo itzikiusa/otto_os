@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // Pure workflow-group definitions, story filtering/tagging, tree traversal, and menu builders for ProductPage.
 import type { IconName } from '../../lib/components/Icon.svelte';
 import type { MenuItem } from '../../lib/contextmenu.svelte';
@@ -84,7 +85,7 @@ export function collectAllTags(tagsMap: Map<string, string[]>): string[] {
   return [...set].sort();
 }
 
-const STORY_COLLATOR = new Intl.Collator();
+const STORY_COLLATOR = getCollator();
 const storyHaystackCache = new WeakMap<ProductStory, { tags: string[]; hay: string }>();
 
 function storyHaystack(s: ProductStory, tags: string[]): string {

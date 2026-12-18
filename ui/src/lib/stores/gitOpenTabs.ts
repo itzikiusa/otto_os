@@ -1,3 +1,5 @@
+import { safeJsonParse } from '../safeJson.ts';
+
 // The Git page's open repo tabs, persisted per device (moved out of git.svelte.ts).
 
 export interface GitOpenTabsState { openRepoIds: string[]; activeRepoId: string | null; sub: Record<string, string>; }
@@ -18,14 +20,11 @@ export function readOpenTabs(): GitOpenTabsState | null {
   let raw: string | null;
   try { raw = localStorage.getItem(OPEN_TABS_KEY); } catch { return null; }
   if (!raw) return null;
-  try {
-    const p = JSON.parse(raw) as Partial<GitOpenTabsState>;
-    return {
-      openRepoIds: Array.isArray(p.openRepoIds) ? p.openRepoIds : [],
-      activeRepoId: typeof p.activeRepoId === 'string' ? p.activeRepoId : null,
-      sub: p.sub && typeof p.sub === 'object' ? p.sub : {},
-    };
-  } catch {
-    return null;
-  }
+  const p = safeJsonParse<Partial<GitOpenTabsState> | null>(raw, null);
+  if (!p || typeof p !== 'object') return null;
+  return {
+    openRepoIds: Array.isArray(p.openRepoIds) ? p.openRepoIds : [],
+    activeRepoId: typeof p.activeRepoId === 'string' ? p.activeRepoId : null,
+    sub: p.sub && typeof p.sub === 'object' ? p.sub : {},
+  };
 }

@@ -521,8 +521,9 @@ impl VaultEngine {
             if state.cache.read_ok().is_none() {
                 return Ok(true);
             }
-            self.index_prepared(id, state, notes.pop().unwrap(), false)
-                .await?;
+            if let Some(note) = notes.pop() {
+                self.index_prepared(id, state, note, false).await?;
+            }
             return Ok(false);
         }
         let mut records = Vec::with_capacity(notes.len());
@@ -1945,7 +1946,7 @@ impl VaultEngine {
     ) -> Result<NoteMeta> {
         let v = self.get_scoped(ws, id).await?;
         let rel = Self::check_rel(path)?;
-        if !rel.to_ascii_lowercase().ends_with(".md") {
+        if !ends_with_md_ci(&rel) {
             return Err(Error::Invalid("notes must end in .md".into()));
         }
         // Protected-path rule shared with read/rename/delete/restore.
@@ -2325,7 +2326,11 @@ impl VaultEngine {
         let root = v.root_path.clone();
         let from_abs = Self::abs_guarded(&root, &from_rel)?;
         let to_abs = Self::abs_guarded(&root, &to_rel)?;
-        let case_only = from_rel.to_lowercase() == to_rel.to_lowercase();
+        let case_only = if from_rel.is_ascii() && to_rel.is_ascii() {
+            from_rel.eq_ignore_ascii_case(&to_rel)
+        } else {
+            from_rel.to_lowercase() == to_rel.to_lowercase()
+        };
         let is_dir = {
             let from_abs = from_abs.clone();
             let to_abs = to_abs.clone();
@@ -2394,7 +2399,7 @@ impl VaultEngine {
             .into_iter()
             .collect();
         for (old, new) in &moved {
-            if old.to_ascii_lowercase().ends_with(".md") {
+            if ends_with_md_ci(old) {
                 affected.remove(old); // it moved — rewrite at its NEW path
                 affected.insert(new.clone());
             }
@@ -3549,7 +3554,7 @@ fn new_raw_for(old_raw: &str, kind: &str, src_dir_now: &str, new_dst: &str) -> S
             }
         }
         _ => {
-            let had_ext = old_raw.to_ascii_lowercase().ends_with(".md");
+            let had_ext = ends_with_md_ci(old_raw);
             let stripped = if had_ext {
                 new_dst.to_string()
             } else {
@@ -3576,7 +3581,7 @@ fn resolving_raw(ix: &ResolveIndex, src: &str, kind: &str, styled: String, dst: 
     if lands(&styled) {
         return styled;
     }
-    let full = if kind == "md" || styled.to_ascii_lowercase().ends_with(".md") {
+    let full = if kind == "md" || ends_with_md_ci(&styled) {
         dst.to_string()
     } else {
         dst.strip_suffix(".md").unwrap_or(dst).to_string()
@@ -3589,6 +3594,12 @@ fn resolving_raw(ix: &ResolveIndex, src: &str, kind: &str, styled: String, dst: 
     } else {
         styled
     }
+}
+
+#[inline]
+pub(crate) fn ends_with_md_ci(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[b.len() - 3..].eq_ignore_ascii_case(b".md")
 }
 
 /// Relative path from `from_dir` (vault-relative dir, "" = root) to `to`.

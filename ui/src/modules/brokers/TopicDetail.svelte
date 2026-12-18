@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { announce } from '../../lib/announce.svelte';
+  import { announce } from '../../lib/announce.svelte'; import { formatNumber } from '../../lib/intlCache';
   import Badge from '../../lib/components/Badge.svelte';
   import { plural } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
@@ -1165,7 +1165,7 @@
       >
         <Icon name="copy" size={12} />
       </button>
-      {#if detail}<span class="muted">· {detail.partitions.length}p · {detail.message_count.toLocaleString()} msgs</span>{/if}
+      {#if detail}<span class="muted">· {detail.partitions.length}p · {formatNumber(detail.message_count)} msgs</span>{/if}
     </div>
     <div class="head-actions">
       <button

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../lib/intlCache';
   import { onDestroy } from 'svelte';
   import { announce } from '../../lib/announce.svelte';
   import { plural, pluralNoun } from '../../lib/plural';
@@ -296,7 +297,7 @@
         const skipped = res.skipped_columns?.length ? `; left out generated ${res.skipped_columns.join(', ')}` : '';
         toasts.success(
           'Imported',
-          `${rows.toLocaleString()} ${pluralNoun(rows, 'row')} in ${plural(batches, 'batch', 'batches')} → ${tbl}${skipped}`,
+          `${formatNumber(rows)} ${pluralNoun(rows, 'row')} in ${plural(batches, 'batch', 'batches')} → ${tbl}${skipped}`,
         );
         if (current()) database.importDialogOpen = false;
         // Import never authorizes executing the editor's unsubmitted draft.
@@ -495,13 +496,13 @@
         {#if importing && !progress?.error && !progress?.done}
           <div class="indeterminate" role="progressbar" aria-label="Importing"></div>
           <div class="imp-prog-text mono">
-            {progress?.rows != null ? `${progress.rows.toLocaleString()} ${pluralNoun(progress.rows, 'row')} written…` : 'Importing…'}
+            {progress?.rows != null ? `${formatNumber(progress.rows)} ${pluralNoun(progress.rows, 'row')} written…` : 'Importing…'}
           </div>
         {:else if progress?.error}
           <div class="imp-prog-text err mono">{progress.error}</div>
         {:else if progress?.done}
           <div class="imp-prog-text ok mono">
-            Imported {(progress.rows ?? 0).toLocaleString()} {pluralNoun(progress.rows ?? 0, 'row')} in {plural(progress.batches ?? 0, 'batch', 'batches')}
+            Imported {formatNumber(progress.rows ?? 0)} {pluralNoun(progress.rows ?? 0, 'row')} in {plural(progress.batches ?? 0, 'batch', 'batches')}
           </div>
         {/if}
       </div>

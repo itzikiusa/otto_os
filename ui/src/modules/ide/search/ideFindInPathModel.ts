@@ -1,3 +1,4 @@
+import { compileSafeRegExp } from '../../../lib/regexCache.ts';
 // Pure helpers for Find in Path: seeding the query from a single-line editor
 // selection and splitting preview text into highlighted match segments.
 // Kept rune-free so `node --test` can import it directly.
@@ -37,11 +38,7 @@ export function compileHighlightRegex(
   if (!query) return null;
   let pattern = opts.regex ? query : escapeRegExp(query);
   if (opts.wholeWord) pattern = `\\b(?:${pattern})\\b`;
-  try {
-    return new RegExp(pattern, opts.caseSensitive ? 'g' : 'gi');
-  } catch {
-    return null;
-  }
+  return compileSafeRegExp(pattern, opts.caseSensitive ? 'g' : 'gi');
 }
 
 /** Split `text` using a precompiled global RegExp (avoids per-row RegExp compilation). */

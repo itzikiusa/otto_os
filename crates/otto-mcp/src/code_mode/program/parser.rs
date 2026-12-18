@@ -218,9 +218,9 @@ impl<'a> Parser<'a> {
         } else {
             let id = self.ident()?;
             match id {
-                "true" | "false" | "null" => {
-                    self.ops.push(Op::Const(serde_json::from_str(id).unwrap()))
-                }
+                "true" => self.ops.push(Op::Const(Value::Bool(true))),
+                "false" => self.ops.push(Op::Const(Value::Bool(false))),
+                "null" => self.ops.push(Op::Const(Value::Null)),
                 "call" => {
                     self.expect("(")?;
                     let name = self.string()?;

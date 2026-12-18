@@ -3,7 +3,7 @@
 
 use regex::{Captures, Regex};
 use serde_json::{json, Value};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use super::ArchiveRow;
 use super::{scrub_json, scrub_shell_text, scrub_string, secret_key};
@@ -241,30 +241,30 @@ fn scrub_cli_token(arg: &mut String) -> bool {
         }
     }
     let mut changed = scrub_string_preserving_otto_json(arg);
-    static RE_PROP_EQ: OnceLock<Regex> = OnceLock::new();
-    let re_prop = RE_PROP_EQ.get_or_init(|| {
+    if !arg.contains('=') {
+        return changed;
+    }
+    static RE_PROP_EQ: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(^|[\s'"=])(-D|--?X\s*|--?|)([A-Za-z_][A-Za-z0-9_.-]*)=([^\s'"]+)"#)
             .expect("regex")
     });
-    let before = arg.clone();
-    let replaced = re_prop
-        .replace_all(&before, |caps: &Captures<'_>| {
-            let full_key = &caps[3];
-            let leaf_key = full_key.rsplit('.').next().unwrap_or(full_key);
-            if !is_otto_internal_key(full_key)
-                && !is_otto_internal_key(leaf_key)
-                && (secret_key(full_key) || secret_key(leaf_key))
-                && &caps[4] != "[REDACTED]"
-            {
-                format!("{}{}{}=[REDACTED]", &caps[1], &caps[2], full_key)
-            } else {
-                caps[0].to_owned()
-            }
-        })
-        .into_owned();
-    if replaced != *arg {
-        *arg = replaced;
-        changed = true;
+    if let std::borrow::Cow::Owned(replaced) = RE_PROP_EQ.replace_all(arg, |caps: &Captures<'_>| {
+        let full_key = &caps[3];
+        let leaf_key = full_key.rsplit('.').next().unwrap_or(full_key);
+        if !is_otto_internal_key(full_key)
+            && !is_otto_internal_key(leaf_key)
+            && (secret_key(full_key) || secret_key(leaf_key))
+            && &caps[4] != "[REDACTED]"
+        {
+            format!("{}{}{}=[REDACTED]", &caps[1], &caps[2], full_key)
+        } else {
+            caps[0].to_owned()
+        }
+    }) {
+        if replaced != *arg {
+            *arg = replaced;
+            changed = true;
+        }
     }
     changed
 }

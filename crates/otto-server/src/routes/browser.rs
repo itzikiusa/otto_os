@@ -1498,7 +1498,7 @@ fn vault_note_path(url: &str) -> String {
     }
     let trimmed = collapsed.trim_matches('-');
     let trimmed = if trimmed.len() > 80 {
-        &trimmed[..80]
+        &trimmed[..trimmed.floor_char_boundary(80)]
     } else {
         trimmed
     };

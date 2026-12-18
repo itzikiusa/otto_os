@@ -1,3 +1,4 @@
+import { getCollator } from '../intlCache.ts';
 // Per-session agent activity: live trail + normalized task tracker, plus a
 // workspace-wide per-session roll-up for the multi-agent overview.
 //
@@ -22,7 +23,7 @@ import type {
 /** Keep each session's trail bounded in memory (LRU 12 sessions × 200 events). */
 const TRAIL_CAP = 200;
 const MAX_TRAIL_SESSIONS = 12;
-const ACTIVITY_COLLATOR = new Intl.Collator();
+const ACTIVITY_COLLATOR = getCollator();
 
 /** Snapshot requests own their deltas and may commit only while still current. */
 interface ActivityRead {

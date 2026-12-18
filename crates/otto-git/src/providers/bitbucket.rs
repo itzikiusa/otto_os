@@ -940,7 +940,7 @@ pub(crate) fn thread_comments(values: &[Value], me: Option<&Me>) -> Vec<PrCommen
             .1
             .push(c);
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(order.len());
     for root in order {
         let Some((real, members)) = groups.remove(&root) else {
             continue;
@@ -1236,11 +1236,11 @@ impl super::GitProvider for Bitbucket {
         if let Some(reviewers) = req.reviewers.as_ref().filter(|l| !l.is_empty()) {
             match self.workspace_members(&r.owner).await {
                 Ok(members) => {
+                    uuids.reserve(reviewers.len());
                     for name in reviewers {
-                        let needle = name.to_ascii_lowercase();
                         match members.iter().find(|m| {
-                            m.nickname.to_ascii_lowercase() == needle
-                                || m.display_name.to_ascii_lowercase() == needle
+                            m.nickname.eq_ignore_ascii_case(name)
+                                || m.display_name.eq_ignore_ascii_case(name)
                                 || m.uuid == *name
                         }) {
                             Some(m) => uuids.push(m.uuid.clone()),

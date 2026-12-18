@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -175,14 +175,14 @@ pub fn compute_inline_values(
 
     // Up to 25 lines back, but never above the paused function's own header: a function
     // above with the same local names must not show this frame's values.
-    static FN_HEADER: OnceLock<Regex> = OnceLock::new();
-    let fn_header = FN_HEADER.get_or_init(|| {
+    static FN_HEADER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"^\s*(?:(?:pub(?:\([^)]*\))?|async|unsafe|export|static|const)\s+)*(?:func|def|fn|function)\b",
             r"|^\s*(?:(?:public|private|protected|static|final|synchronized|abstract)\s+)+[\w<>\[\],.? ]+\s+\w+\s*\(",
         ))
-        .unwrap()
+        .expect("valid static regex")
     });
+    let fn_header = &*FN_HEADER;
     let end_line = paused_line as usize;
     let window_start = paused_line.saturating_sub(25).max(1) as usize;
     let start_line = source_text

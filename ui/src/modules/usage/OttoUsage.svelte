@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   import { onMount, tick } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
@@ -25,7 +26,7 @@
   const SystemLoad = lazyComponent(() => import('./SystemLoad.svelte'));
   const RecentPerformance = lazyComponent(() => import('./RecentPerformance.svelte'));
   const table = $derived(operationTable(t.overview?.operations ?? [], t.operationModule, t.slowOnly ? t.slowThresholdMs : null, t.operationPage));
-  const OTTO_DATE_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const OTTO_DATE_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const date = (n: number | null | undefined) => {
     if (!n || !Number.isFinite(n)) return 'Not yet';
     const d = new Date(n * 1000);

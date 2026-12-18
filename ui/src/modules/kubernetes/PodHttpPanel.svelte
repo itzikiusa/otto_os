@@ -1,5 +1,6 @@
 <script lang="ts">
-  const POD_HTTP_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../lib/intlCache';
+  const POD_HTTP_COLLATOR = getCollator();
   import SideSection from '../../lib/components/side/SideSection.svelte';
   import { listNav } from '../../lib/components/side/listNav';
   import { announce, announceShown } from '../../lib/announce.svelte';

@@ -50,7 +50,7 @@ pub(super) async fn resolve_python_adapter(
     }
     let raw_program = normalize_target_path(&req.target, &req.launch.program);
     let (program, launch_user_args) = if req.target.kind == IdeTargetKind::Local
-        && raw_program.to_ascii_lowercase().ends_with(".ipynb")
+        && crate::scratches::ends_with_ascii_ci(&raw_program, ".ipynb")
     {
         let mut cell_idx: Option<usize> = None;
         let mut rest_args: Vec<String> = Vec::with_capacity(req.launch.args.len());

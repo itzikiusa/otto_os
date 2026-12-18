@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // Security Review set-up (the `security-audit` preset with live targets): the
 // wizard's drafts and what they send, the start gate (every picked target
 // confirmed, every picked account able to log in), the outward summary the
@@ -342,7 +343,7 @@ export function keptSetup(workspaceId: string): KeptSetup | null {
   const live = keptInMemory.get(workspaceId);
   if (live) return structuredClone(live);
   try {
-    const s = JSON.parse(lsGet(keptKey(workspaceId)) ?? 'null') as Partial<KeptSetup> | null;
+    const s = safeJsonParse<Partial<KeptSetup> | null>(lsGet(keptKey(workspaceId)), null);
     if (!s) return null;
     return { step: s.step ?? 0, cfg: { ...defaultRunConfig(), ...s.cfg }, reposFromTargets: !!s.reposFromTargets, targetForm: s.targetForm ?? null, profileForm: s.profileForm ?? null };
   } catch {

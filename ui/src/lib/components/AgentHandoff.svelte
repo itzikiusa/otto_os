@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../intlCache';
   import { onDestroy, untrack } from 'svelte';
   import { api } from '../api/client';
   import type { Session } from '../api/types';
@@ -111,7 +112,7 @@
       <label>Context to paste
         <textarea dir="ltr" spellcheck="false" bind:value={draft} readonly={checking}></textarea>
       </label>
-      <div class="muted">{size.toLocaleString()} bytes · Cost unavailable before submission</div>
+      <div class="muted">{formatNumber(size)} bytes · Cost unavailable before submission</div>
       {#if recipient?.provider === 'shell'}
         <div class="warning">A program running inside this shell may execute pasted lines immediately.</div>
       {:else}

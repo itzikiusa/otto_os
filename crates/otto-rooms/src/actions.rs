@@ -13,16 +13,14 @@ impl Room {
     pub fn apply(&mut self, actor: &str, action: RoomAction) -> Result<Effect> {
         self.member(actor)?;
         if matches!(action, RoomAction::Heartbeat) {
-            self.members.get_mut(actor).unwrap().heartbeat = Instant::now();
+            self.member_mut(actor)?.heartbeat = Instant::now();
             return Ok(Effect::None);
         }
         if matches!(action, RoomAction::Leave) {
             return self.remove_member(actor, actor);
         }
         self.admitted(actor)?;
-        self.members
-            .get_mut(actor)
-            .unwrap()
+        self.member_mut(actor)?
             .action_rate
             .take(48.0, 80.0, RATE_LIMITED)?;
         match action {
@@ -52,7 +50,7 @@ impl Room {
                 if member_id == self.host || role == RoomRole::Host {
                     return Err(forbidden("Host ownership cannot be transferred"));
                 }
-                let m = self.members.get_mut(&member_id).unwrap();
+                let m = self.member_mut(&member_id)?;
                 m.view.role = role;
                 m.view.control_requested = false;
                 if self.driver == member_id && role == RoomRole::Viewer {
@@ -64,7 +62,7 @@ impl Room {
                 if self.member(actor)?.view.role != RoomRole::Editor {
                     return Err(forbidden("View-only members cannot control the terminal"));
                 }
-                self.members.get_mut(actor).unwrap().view.control_requested = true;
+                self.member_mut(actor)?.view.control_requested = true;
             }
             RoomAction::GrantControl { member_id } => {
                 self.host(actor)?;
@@ -73,11 +71,7 @@ impl Room {
                     return Err(forbidden("Driver must be a connected editor"));
                 }
                 self.driver = member_id.clone();
-                self.members
-                    .get_mut(&member_id)
-                    .unwrap()
-                    .view
-                    .control_requested = false;
+                self.member_mut(&member_id)?.view.control_requested = false;
                 return Ok(Effect::Driver(if member_id == self.host {
                     None
                 } else {
@@ -108,20 +102,20 @@ impl Room {
                 {
                     return Ok(Effect::None);
                 }
-                let m = self.members.get_mut(actor).unwrap();
+                let m = self.member_mut(actor)?;
                 m.chat_rate.take(5.0, 10.0, RATE_LIMITED)?;
+                let sender_name = m.view.name.clone();
                 self.next_message += 1;
-                self.messages.push_back(RoomMessage {
+                let message = RoomMessage {
                     seq: self.next_message,
                     member_id: actor.into(),
-                    name: m.view.name.clone(),
+                    name: sender_name,
                     text,
                     nonce,
                     created_at: chrono::Utc::now().to_rfc3339(),
-                });
-                self.record(RecapEventData::Chat {
-                    message: self.messages.back().unwrap().clone(),
-                });
+                };
+                self.messages.push_back(message.clone());
+                self.record(RecapEventData::Chat { message });
                 if self.messages.len() > 200 {
                     self.messages.pop_front();
                 }
@@ -147,7 +141,7 @@ impl Room {
                 {
                     return Err(forbidden("The host must join audio first"));
                 }
-                let m = self.members.get_mut(actor).unwrap();
+                let m = self.member_mut(actor)?;
                 m.view.audio_joined = joined;
                 m.view.muted = muted || !joined || m.view.room_muted;
                 if actor == self.host && !joined {
@@ -162,7 +156,7 @@ impl Room {
             RoomAction::Mute { member_id, muted } => {
                 self.host(actor)?;
                 self.admitted(&member_id)?;
-                let m = self.members.get_mut(&member_id).unwrap();
+                let m = self.member_mut(&member_id)?;
                 m.view.room_muted = muted;
                 m.view.muted = true;
                 self.audio_changed();
@@ -216,11 +210,9 @@ impl Room {
             | RoomAction::UndoAnnotation { .. }
             | RoomAction::AnnotationsEnabled { .. } => self.annotation_action(actor, action)?,
             RoomAction::RequestIce => {
-                self.members.get_mut(actor).unwrap().ice_rate.take(
-                    1.0 / 30.0,
-                    2.0,
-                    RATE_LIMITED,
-                )?;
+                self.member_mut(actor)?
+                    .ice_rate
+                    .take(1.0 / 30.0, 2.0, RATE_LIMITED)?;
             }
             RoomAction::Heartbeat | RoomAction::Leave => unreachable!(),
         }

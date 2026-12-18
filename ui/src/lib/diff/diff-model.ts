@@ -1,9 +1,10 @@
+import { getNumberFormat } from '../intlCache.ts';
 // Pure diff model for DiffViewer: per-file stats, collapse defaults, search,
 // split-row pairing, the PR-comment index, and the flattened ROW model the
 // windowed renderer draws.
 import type { DiffLine, FileDiff, Hunk, PrComment } from '../api/types';
 
-const DIFF_MODEL_INT_FMT = new Intl.NumberFormat();
+const DIFF_MODEL_INT_FMT = getNumberFormat();
 
 export const COLLAPSE_ALL_FILES = 40;
 export const COLLAPSE_ALL_LINES = 4000;

@@ -1,5 +1,6 @@
 <script lang="ts" module>
-  const MONITOR_TS_FMT = new Intl.DateTimeFormat(undefined, {
+  import { getDateTimeFormat } from '../../../lib/intlCache';
+  const MONITOR_TS_FMT = getDateTimeFormat(undefined, {
     year: 'numeric',
     month: 'numeric',
     day: 'numeric',

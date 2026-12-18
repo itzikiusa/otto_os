@@ -220,12 +220,16 @@ impl<'a> JdwpCursor<'a> {
 
     pub fn i64(&mut self) -> io::Result<i64> {
         let b = self.take(8)?;
-        Ok(i64::from_be_bytes(b.try_into().unwrap()))
+        Ok(i64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
 
     pub fn u64(&mut self) -> io::Result<u64> {
         let b = self.take(8)?;
-        Ok(u64::from_be_bytes(b.try_into().unwrap()))
+        Ok(u64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
 
     pub fn id(&mut self, width: usize) -> io::Result<u64> {

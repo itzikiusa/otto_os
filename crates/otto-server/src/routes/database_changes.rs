@@ -86,11 +86,11 @@ async fn list(
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<Vec<DatabaseChange>>> {
     service::token_gate(&auth)?;
-    let mut out = Vec::new();
-    for change in DatabaseChangesRepo::new(ctx.pool.clone())
+    let changes = DatabaseChangesRepo::new(ctx.pool.clone())
         .list(q.before.as_deref())
-        .await?
-    {
+        .await?;
+    let mut out = Vec::with_capacity(changes.len());
+    for change in changes {
         if q.connection_id
             .as_ref()
             .is_none_or(|id| change.targets.iter().any(|t| &t.connection_id == id))
@@ -108,8 +108,9 @@ async fn detail(
 ) -> ApiResult<Json<Detail>> {
     let change = service::load_visible(&ctx, &auth, &id).await?;
     let repo = DatabaseChangesRepo::new(ctx.pool.clone());
-    let mut history = Vec::new();
-    for item in repo.history(&id).await? {
+    let items = repo.history(&id).await?;
+    let mut history = Vec::with_capacity(items.len());
+    for item in items {
         // Revision snapshots can contain targets that are no longer in the
         // current revision. Authorize their original scope before returning SQL.
         if let Some(targets) = item.data.get("targets") {

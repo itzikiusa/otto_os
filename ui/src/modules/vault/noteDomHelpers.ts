@@ -1,3 +1,4 @@
+import { formatNumber } from '../../lib/intlCache.ts';
 // DOM & markdown helpers for NoteView: scroll-ratio capture/restore, split scroll
 // sync, search-hit highlight, interactive task checkboxes, reading stats,
 // heading-anchor & code-block copy affordances, diagram hover actions, and
@@ -157,7 +158,7 @@ export function readingStats(raw: string): { words: number; minutes: number; lab
   if (!body) return { words: 0, minutes: 0, label: '0w' };
   const words = body.split(/\s+/).filter(Boolean).length;
   const minutes = Math.max(1, Math.round(words / 220));
-  return { words, minutes, label: `~${minutes} min · ${words.toLocaleString()}w` };
+  return { words, minutes, label: `~${minutes} min · ${formatNumber(words)}w` };
 }
 
 // -- Toggle the Nth GFM task checkbox (`- [ ]` / `- [x]`) in markdown source --

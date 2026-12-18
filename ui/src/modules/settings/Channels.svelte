@@ -1,6 +1,6 @@
 <script lang="ts">
-  const CH_COLLATOR = new Intl.Collator();
-  import { rowMenu } from '../../lib/rowMenu';
+  const CH_COLLATOR = getCollator();
+  import { rowMenu } from '../../lib/rowMenu'; import { getCollator } from '../../lib/intlCache';
   import { announceShown } from '../../lib/announce.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { NO_WORKSPACE } from '../../lib/labels';

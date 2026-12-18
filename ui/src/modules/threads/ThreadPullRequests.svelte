@@ -1,5 +1,6 @@
 <script lang="ts">
-  const PR_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../lib/intlCache';
+  const PR_COLLATOR = getCollator();
   // The stage's "Pull requests" view (T3's footer git icon): the project's PRs
   // from Otto's PR list API with search ("label:bug" too), Sort, Filters,
   // All / Mine and refresh. A row opens the PR in Git; ↗ opens it on the forge.

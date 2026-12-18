@@ -104,6 +104,7 @@
     mediaUrl = null;
     awsDownloadBlob(awsApi.s3DownloadPath(accountId, bucket, key, true), undefined, ctrl.signal)
       .then(({ blob }) => {
+        if (ctrl.signal.aborted) return;
         // Never trust the object's stored Content-Type for what we render: a
         // blob URL is same-origin with the app, so an "image" or "pdf" served
         // as text/html would run as a page. Re-type from the DETECTED kind —

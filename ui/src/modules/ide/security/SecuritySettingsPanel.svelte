@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getNumberFormat } from '../../../lib/intlCache';
   import ReportControlsGuide from './ReportControlsGuide.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
@@ -20,7 +21,7 @@
     name: string;
   }
 
-  const CATALOG_NUM_FMT = new Intl.NumberFormat();
+  const CATALOG_NUM_FMT = getNumberFormat();
 
   const checkLabels: [SecurityCheck, string][] = [
     ['vulnerability', 'Dependencies'], ['secret', 'Secrets'], ['misconfiguration', 'Misconfiguration'],

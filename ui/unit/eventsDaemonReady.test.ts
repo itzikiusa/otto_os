@@ -5,6 +5,7 @@
 //    wake immediately without recursion) and prioritizes active interactive
 //    state first, staggering non-critical background refreshes by 350 ms.
 // 3. Initial reconnect backoff starts at 250 ms (instead of 1000 ms).
+import * as safeJson from '../src/lib/safeJson.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -59,6 +60,7 @@ function setup() {
     },
   };
   const require = (p: string): unknown => {
+    if (p === './safeJson' || p === './safeJson.ts') return safeJson;
     if (p === './api/client') {
       return {
         getToken: () => 'tok',

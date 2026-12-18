@@ -389,7 +389,7 @@ where
                 };
                 outcome.map_err(|refusal| {
                     let message = refusal.1.message();
-                    *refused.lock().expect("refusal slot") = Some(refusal);
+                    *refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(refusal);
                     Error::Conflict(message)
                 })
             }
@@ -398,18 +398,17 @@ where
     let result = runner
         .run_dast(&target, &root, settings, true, cancel, verify)
         .await;
-    let refusal = refused.lock().expect("refusal slot").take();
+    let refusal = refused.lock().unwrap_or_else(|e| e.into_inner()).take();
     match result {
         Err(error) if cancel.is_cancelled() => Err(error),
-        Err(_) if refusal.is_some() => {
-            let (grant, refusal) = refusal.expect("checked above");
-            Ok((
-                None,
-                Vec::new(),
-                Some(refuse(ctx, project, grant, refusal).await?),
-            ))
-        }
         Err(error) => {
+            if let Some((grant, refusal)) = refusal {
+                return Ok((
+                    None,
+                    Vec::new(),
+                    Some(refuse(ctx, project, grant, refusal).await?),
+                ));
+            }
             let reason = format!("Active checks failed: {}", error.public_message());
             audit(
                 ctx,
@@ -722,7 +721,7 @@ mod tests {
             first.scan.error
         );
         assert_eq!(first.scan.trigger, ScanTrigger::Scheduled);
-        assert_eq!(engines(&first), ["trivy", "otto-passive-http", "nuclei"]);
+        assert_eq!(engines(&first), ["trivy", "otto-secrets", "otto-passive-http", "nuclei"]);
         assert!(first
             .findings
             .iter()
@@ -741,7 +740,7 @@ mod tests {
             "{:?}",
             second.scan.error
         );
-        assert_eq!(engines(&second), ["trivy", "otto-passive-http"]);
+        assert_eq!(engines(&second), ["trivy", "otto-secrets", "otto-passive-http"]);
         assert_eq!(
             skipped(&second),
             [(
@@ -796,7 +795,7 @@ mod tests {
             "{:?}",
             detail.scan.error
         );
-        assert_eq!(engines(&detail), ["trivy", "otto-passive-http"]);
+        assert_eq!(engines(&detail), ["trivy", "otto-secrets", "otto-passive-http"]);
         assert_eq!(
             skipped(&detail),
             [(
@@ -854,7 +853,7 @@ mod tests {
             "{:?}",
             detail.scan.error
         );
-        assert_eq!(engines(&detail), ["trivy", "otto-passive-http"]);
+        assert_eq!(engines(&detail), ["trivy", "otto-secrets", "otto-passive-http"]);
         assert_eq!(
             skipped(&detail),
             [("Scheduled active checks were turned off.", false)]
@@ -888,7 +887,7 @@ mod tests {
             "{:?}",
             detail.scan.error
         );
-        assert_eq!(engines(&detail), ["trivy", "otto-passive-http"]);
+        assert_eq!(engines(&detail), ["trivy", "otto-secrets", "otto-passive-http"]);
         let notes = skipped(&detail);
         assert_eq!(notes.len(), 1);
         assert!(

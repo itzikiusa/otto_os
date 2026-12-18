@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDate } from '../../../lib/intlCache';
   // My creations: everything made in this workspace, newest first — scenes,
   // characters and things, and voice lines — each opening its result. Things
   // still being made come first, with where they are ("Making 3 of 15"),
@@ -118,7 +119,7 @@
   const when = (iso: string): string => {
     const d = new Date(iso);
     const days = Math.floor((Date.now() - d.getTime()) / 86_400_000);
-    return days <= 0 ? 'Today' : days === 1 ? 'Yesterday' : d.toLocaleDateString();
+    return days <= 0 ? 'Today' : days === 1 ? 'Yesterday' : formatDate(d);
   };
   const kindWord = (a: DesignArtifact): string =>
     (a.meta as { create?: CreationMeta } | undefined)?.create?.kind === 'character' ? 'Person' : (a.meta as { create?: CreationMeta } | undefined)?.create?.kind === 'object' ? 'Thing' : 'Model';

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use regex::Regex;
 use serde::Deserialize;
@@ -194,19 +194,20 @@ pub fn extract_config_key_at_line(path: &str, content: &str, line_1based: u32) -
 /// Extract a Spring Boot property key from Java/Kotlin `@Value("${foo.bar:default}")`
 /// or `@ConfigurationProperties(prefix = "foo.bar")` on `line_1based`.
 pub fn extract_spring_key_from_code_line(line_text: &str) -> Option<String> {
-    static RE_VAL: OnceLock<Regex> = OnceLock::new();
-    static RE_CFG: OnceLock<Regex> = OnceLock::new();
-    let re_val =
-        RE_VAL.get_or_init(|| Regex::new(r#"\$\{\s*([A-Za-z0-9_.-]+)(?::[^}]*)?\}"#).unwrap());
-    if let Some(cap) = re_val.captures(line_text) {
-        return Some(cap[1].to_string());
-    }
-    let re_cfg = RE_CFG.get_or_init(|| {
+    static RE_VAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\$\{\s*([A-Za-z0-9_.-]+)(?::[^}]*)?\}"#).expect("valid static regex")
+    });
+    static RE_CFG: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"@ConfigurationProperties\s*\(\s*(?:(?:prefix|value)\s*=\s*)?"([A-Za-z0-9_.-]+)""#,
         )
-        .unwrap()
+        .expect("valid static regex")
     });
+    let re_val = &*RE_VAL;
+    if let Some(cap) = re_val.captures(line_text) {
+        return Some(cap[1].to_string());
+    }
+    let re_cfg = &*RE_CFG;
     re_cfg.captures(line_text).map(|cap| cap[1].to_string())
 }
 
@@ -496,7 +497,7 @@ pub fn analyze_spring_config_diagnostics(path: &str, content: &str) -> Vec<IdeDi
         return Vec::new();
     }
     let lines: Vec<&str> = content.lines().collect();
-    let is_props = path.to_ascii_lowercase().ends_with(".properties");
+    let is_props = crate::scratches::ends_with_ascii_ci(path, ".properties");
     let mut diags = Vec::new();
     let mut seen_props: HashMap<String, u32> = HashMap::new();
 

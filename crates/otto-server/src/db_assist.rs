@@ -249,7 +249,7 @@ pub async fn assist(
         Some(_) => req
             .assist_id
             .clone()
-            .expect("resumed implies assist_id present"),
+            .ok_or_else(|| ApiError(Error::Invalid("resumed assist missing assist_id".into())))?,
         None => otto_core::new_id(),
     };
     // A resumed dir comes from the registry (daemon-built); a fresh one embeds

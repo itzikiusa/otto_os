@@ -238,7 +238,8 @@ pub async fn run_go(
         .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     crate::target::ssh_exec::run_command_bounded_with_caps(
         cmd,
         None,
@@ -262,10 +263,7 @@ pub fn tail(text: &str, max: usize) -> String {
     if t.len() <= max {
         return t.to_string();
     }
-    let mut cut = t.len() - max;
-    while !t.is_char_boundary(cut) {
-        cut += 1;
-    }
+    let cut = t.ceil_char_boundary(t.len() - max);
     format!("…{}", &t[cut..])
 }
 

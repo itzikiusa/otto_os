@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // GitHub Actions on the CI/CD page: the pure parts (no runes; unit tests in
 // unit/ciGhaModel.test.ts) — status words, the jobs graph's columns, the
 // pane's groups (Waiting for approval, Pinned, Recent, All: repositories →
@@ -70,7 +71,7 @@ export function landingJob(jobs: readonly GhaJob[]): GhaJob | undefined {
   return jobs.find((j) => ghaStatus(j).key === 'failed') ?? jobs.find((j) => j.status === 'in_progress') ?? jobs[0];
 }
 
-const GHA_COLLATOR = new Intl.Collator();
+const GHA_COLLATOR = getCollator();
 
 /** Where the console opens: the kept selection; on a cold start the first
  *  run waiting for approval, then the first pinned workflow, then the newest run. */

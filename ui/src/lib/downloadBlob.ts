@@ -5,10 +5,13 @@ export function downloadBlobUrl(blobUrl: string, filename: string, revoke = true
   a.href = blobUrl;
   a.download = filename;
   document.body.appendChild(a);
-  a.click();
-  a.remove();
-  if (revoke) {
-    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+  try {
+    a.click();
+  } finally {
+    a.remove();
+    if (revoke) {
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    }
   }
 }
 

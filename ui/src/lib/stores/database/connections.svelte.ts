@@ -367,7 +367,7 @@ export class DbConnectionsStore {
     });
     // Drop this connection's persisted per-view entry (it's no longer open).
     if (typeof localStorage !== 'undefined') {
-      try { const vk = this.db.persist.viewKey(id); if (vk) localStorage.removeItem(vk); } catch {}
+      try { const vk = this.db.persist.viewKey(id); if (vk) localStorage.removeItem(vk); } catch { /* storage blocked — best-effort cleanup */ }
     }
     if (!wasActive) {
       this.db.persist.persistWorkbench(true);

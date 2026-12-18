@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../lib/safeJson.ts';
 // Which tool windows the IDE's bottom dock offers (I1-14). The everyday four — Terminal,
 // Problems, Git, Run — always show. Debug, Usages, DB Watch, Devices, the Python console, SQL
 // results and Rust macro expansions are "hidden until used": they appear while they hold
@@ -41,7 +42,7 @@ const LS_SHOWN = 'otto_ide_dock_shown';
 
 function readShown(): string[] {
   try {
-    const raw = JSON.parse(localStorage.getItem(LS_SHOWN) ?? '[]');
+    const raw: unknown = safeJsonParse<unknown>(localStorage.getItem(LS_SHOWN), []);
     return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === 'string') : [];
   } catch {
     return [];

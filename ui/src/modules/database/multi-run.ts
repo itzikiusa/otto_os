@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../lib/safeJson.ts';
 // Pure helpers for the "Run on…" multi-target dialog (MultiRunDialog.svelte):
 // value-list parsing, target building, the typed-confirmation phrase and the
 // summary line. No runtime imports — unit-tested in ui/unit/dbMultiRun.test.ts.
@@ -169,7 +170,7 @@ export const groupsKey = (workspaceId: string): string => `otto_db_multirun_grou
 /** The saved groups in `raw` (localStorage text); anything malformed reads as none. */
 export function readGroups(raw: string | null): TargetGroup[] {
   try {
-    const v: unknown = JSON.parse(raw ?? '[]');
+    const v: unknown = safeJsonParse<unknown>(raw, []);
     if (!Array.isArray(v)) return [];
     return v.filter((g) => typeof g?.name === 'string' && Array.isArray(g.order) && g.picks && typeof g.picks === 'object');
   } catch {

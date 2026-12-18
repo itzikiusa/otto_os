@@ -894,7 +894,8 @@ impl LocalGit {
             .env("GIT_HTTP_LOW_SPEED_TIME", stall_secs().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         if let Some(parent) = self.repo_path.parent().filter(|_| self.at_root) {
             cmd.env("GIT_CEILING_DIRECTORIES", parent);
         }
@@ -1850,20 +1851,22 @@ impl LocalGit {
         if !ok {
             return false;
         }
-        let want = std::fs::canonicalize(path).ok();
-        stdout
-            .lines()
-            .filter_map(|l| l.strip_prefix("worktree "))
-            .any(|registered| {
-                let registered = registered.trim();
-                if registered == path {
+        let want = tokio::fs::canonicalize(path).await.ok();
+        for line in stdout.lines() {
+            let Some(registered) = line.strip_prefix("worktree ") else {
+                continue;
+            };
+            let registered = registered.trim();
+            if registered == path {
+                return true;
+            }
+            if let Some(w) = want.as_ref() {
+                if tokio::fs::canonicalize(registered).await.ok().as_ref() == Some(w) {
                     return true;
                 }
-                match (std::fs::canonicalize(registered).ok(), want.as_ref()) {
-                    (Some(r), Some(w)) => &r == w,
-                    _ => false,
-                }
-            })
+            }
+        }
+        false
     }
 
     /// Non-destructive worktree provisioning for multi-turn agents.
@@ -3045,7 +3048,10 @@ impl LocalGit {
         // `glob` magic only `**/` crosses `/`, and it also matches the root.
         let excludes: Vec<String> = otto_core::paths::LAUNCHER_ARTIFACTS
             .iter()
-            .map(|p| format!(":(exclude,glob)[{}]{}", &p[..1], &p[1..]))
+            .filter_map(|p| {
+                let c = p.chars().next()?;
+                Some(format!(":(exclude,glob)[{c}]{}", &p[c.len_utf8()..]))
+            })
             .collect();
         let mut args = vec!["add", "-A", "--", "."];
         args.extend(excludes.iter().map(String::as_str));
@@ -3830,7 +3836,7 @@ impl LocalGit {
     /// restored so the message says where they are instead of implying they
     /// were lost.
     pub(crate) async fn restore_autostash(&self, err: Error, sha: &str, origin: &str) -> Error {
-        let short = &sha[..sha.len().min(12)];
+        let short = &sha[..sha.floor_char_boundary(12)];
         let here = self.head_label().await;
         let mut back = true;
         if here.as_deref() != Some(origin) {
@@ -3938,8 +3944,9 @@ impl LocalGit {
         }
         // Output: the tree OID record, then one record per conflicted file.
         let mut conflicted_files: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for name in nul_records(&stdout).skip(1) {
-            if !conflicted_files.iter().any(|n| n == name) {
+            if seen.insert(name) {
                 conflicted_files.push(name.to_string());
             }
         }
@@ -4178,7 +4185,7 @@ impl LocalGit {
             // We auto-stashed and the merge conflicted: do NOT pop onto a
             // conflicted tree. Leave the stash saved and tell the user.
             let note = stash.map(|sha| {
-                let short = &sha[..sha.len().min(12)];
+                let short = &sha[..sha.floor_char_boundary(12)];
                 format!(
                     "Your uncommitted changes were stashed before the merge, which then \
                      conflicted. Resolve the conflicts and commit, then restore your changes \

@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // Takes a draft staged for the Goal form (sessionStorage, E-22): Insights'
 // "Hand off as a goal…" (insights/actionHandoff.ts), the Automate guide's Goal
 // row (a blank draft) and an older loop's "Continue as a goal" (its id). The
@@ -15,7 +16,7 @@ export function takeStagedGoalDraft(): StagedGoalDraft | null {
   try {
     const raw = sessionStorage.getItem(KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as { target?: unknown; title?: unknown; prompt?: unknown; loop_id?: unknown };
+    const parsed = safeJsonParse<{ target?: unknown; title?: unknown; prompt?: unknown; loop_id?: unknown } | null>(raw, null); if (!parsed) return null;
     if (parsed.target !== 'goal') return null;
     sessionStorage.removeItem(KEY);
     const loopId = typeof parsed.loop_id === 'string' && parsed.loop_id ? parsed.loop_id : undefined;

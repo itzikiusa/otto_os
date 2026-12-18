@@ -400,7 +400,22 @@ impl CheckoutOutput {
 }
 
 fn short(sha: &str) -> &str {
-    &sha[..sha.len().min(12)]
+    &sha[..sha.floor_char_boundary(12)]
+}
+
+#[cfg(test)]
+mod utf8_short_tests {
+    use super::short;
+
+    #[test]
+    fn short_never_panics_on_multibyte_utf8() {
+        assert_eq!(short("abcdef1234567890"), "abcdef123456");
+        // 4-byte emoji straddling byte 12 floors cleanly to a UTF-8 char boundary.
+        assert_eq!(short("🚀🔥✨🎉extra"), "🚀🔥✨");
+        assert_eq!(short("a🚀🔥✨🎉"), "a🚀🔥✨");
+        assert_eq!(short("a🚀🔥🎉✨"), "a🚀🔥");
+        assert_eq!(short("שלוםעולםגדול"), "שלוםעו");
+    }
 }
 
 #[cfg(test)]

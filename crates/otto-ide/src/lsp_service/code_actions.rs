@@ -4,7 +4,7 @@
 //! (`1`-based `start_line`, `start_col`, `end_line`, `end_col`, `new_text`) so `⌥⏎` and
 //! Quick-Fix buttons apply directly in `< 5ms` without forcing agent chat.
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use otto_core::domain::User;
 use otto_core::Result;
@@ -374,11 +374,14 @@ fn add_manifest_version_actions(
     ) {
         return;
     }
-    static RE_SEMVER: OnceLock<Regex> = OnceLock::new();
-    let re = RE_SEMVER.get_or_init(|| Regex::new(r"(v?\d+)\.(\d+)\.(\d+)").unwrap());
+    static RE_SEMVER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(v?\d+)\.(\d+)\.(\d+)").expect("valid static regex"));
+    let re = &*RE_SEMVER;
     let cur = lines[idx];
     if let Some(cap) = re.captures(cur) {
-        let m = cap.get(0).unwrap();
+        let Some(m) = cap.get(0) else {
+            return;
+        };
         let Some(next_patch) = cap[3].parse::<u64>().ok().and_then(|p| p.checked_add(1)) else {
             return;
         };

@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // Zero-cache, <1ms lexical analyzer for all 8 first-class IDE languages/formats:
 // JS/TS, Go, Java, Rust, Python, Shell, JSON/JSONC/JSONL, and CSV/TSV.
 // Powers instant Cmd+F12 File Structure, Prev/Next Function, JSONPath breadcrumbs,
@@ -455,7 +456,7 @@ export function computeJsonPathAt(content: string, targetLine: number, targetCol
 
 // ── JSON / JSONL Pretty-Print, Minify & Recursive Key Sort ───────────────────
 
-const JSON_KEY_COLLATOR = new Intl.Collator();
+const JSON_KEY_COLLATOR = getCollator();
 const SH_FN_DEF_RE = /^\s*(?:function\s+([^\s(){}]+)(?:\s*\(\s*\))?|([^\s(){}]+)\s*\(\s*\))\s*\{?/;
 const SH_VAR_DEF_RE = /^\s*(?:(?:export|local|readonly)\s+)?([^\s=]+)=/;
 

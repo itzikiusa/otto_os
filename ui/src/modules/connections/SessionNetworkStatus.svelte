@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatTime } from '../../lib/intlCache';
   import { announce } from '../../lib/announce.svelte';
   import { untrack } from 'svelte';
   import { api } from '../../lib/api/client';
@@ -56,7 +57,7 @@
         const next = await api.bg.get<SessionNetwork>(`/sessions/${id}/network`, signal);
         if (signal.aborted) return;
         network = next;
-        lastGood = new Date().toLocaleTimeString();
+        lastGood = formatTime(Date.now());
         error = '';
       } catch (e) {
         if (signal.aborted) return;

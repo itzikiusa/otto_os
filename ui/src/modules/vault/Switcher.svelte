@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../lib/intlCache';
   // Quick switcher (⌘O / ⌘P inside the vault): server-side fuzzy over
   // title/aliases/path; Enter opens, ⌘Enter opens in a new tab, Shift+Enter creates.
   import { onDestroy } from 'svelte';
@@ -198,7 +199,7 @@
         {/if}
       </div>
       {#if hits.length > MAX_SHOWN}
-        <div class="vs-foot">Showing {MAX_SHOWN} of {hits.length.toLocaleString()} matches · keep typing to narrow</div>
+        <div class="vs-foot">Showing {MAX_SHOWN} of {formatNumber(hits.length)} matches · keep typing to narrow</div>
       {/if}
     </div>
   </Modal>

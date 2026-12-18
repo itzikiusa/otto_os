@@ -1,5 +1,6 @@
 <script lang="ts">
-  const HISTORY_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../lib/intlCache';
+  const HISTORY_COLLATOR = getCollator();
   import { plural } from '../../lib/plural';
   // History tab — sectioned event timeline with section filter for the selected story.
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';

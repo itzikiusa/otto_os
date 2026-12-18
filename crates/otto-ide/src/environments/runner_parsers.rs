@@ -2,6 +2,7 @@
 //! `pytest -v` / `unittest`, `node --test` / `vitest`, Bats TAP, Maven/Gradle).
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use crate::types::{IdeRunnerKind, IdeTestCaseResult, IdeTestCaseStatus};
 
@@ -777,14 +778,18 @@ pub(super) fn collect_junit_xml_results(
 /// `<testcase name classname time>` entries of one JUnit XML report, with the `<failure>`
 /// / `<error>` message or `<skipped>`.
 pub(super) fn parse_junit_xml(xml: &str) -> Vec<IdeTestCaseResult> {
-    static RE_CASE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static RE_ATTR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static RE_FAIL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re_case = RE_CASE.get_or_init(|| {
-        regex::Regex::new(r"(?s)<testcase\b([^>]*?)(?:/>|>(.*?)</testcase>)").unwrap()
+    static RE_CASE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?s)<testcase\b([^>]*?)(?:/>|>(.*?)</testcase>)")
+            .expect("valid static regex")
     });
-    let re_attr = RE_ATTR.get_or_init(|| regex::Regex::new(r#"\b([a-z]+)="([^"]*)""#).unwrap());
-    let re_fail = RE_FAIL.get_or_init(|| regex::Regex::new(r"<(failure|error)\b([^>]*)").unwrap());
+    static RE_ATTR: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"\b([a-z]+)="([^"]*)""#).expect("valid static regex"));
+    static RE_FAIL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"<(failure|error)\b([^>]*)").expect("valid static regex")
+    });
+    let re_case = &*RE_CASE;
+    let re_attr = &*RE_ATTR;
+    let re_fail = &*RE_FAIL;
     let attr = |attrs: &str, key: &str| {
         re_attr
             .captures_iter(attrs)

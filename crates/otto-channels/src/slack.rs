@@ -183,8 +183,12 @@ fn build_download_client() -> reqwest::Client {
 }
 
 fn is_slack_host(host: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    h == "slack.com" || h.ends_with(".slack.com")
+    const SUFFIX: &[u8] = b".slack.com";
+    host.eq_ignore_ascii_case("slack.com")
+        || host
+            .len()
+            .checked_sub(SUFFIX.len())
+            .is_some_and(|start| host.as_bytes()[start..].eq_ignore_ascii_case(SUFFIX))
 }
 
 async fn validate_slack_download_url(
@@ -1642,6 +1646,7 @@ pub(crate) async fn with_attachments(
     with_attachments_with(event, inbound, bot_token, build_download_client(), true).await
 }
 
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) async fn with_attachments_for_fixture(
     event: &serde_json::Value,
     inbound: Inbound,

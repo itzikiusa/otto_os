@@ -4,6 +4,7 @@
 // fetched (API history ~every 150 ms during an automation run, one GET per
 // `otto_run_updated`). These run the REAL dispatcher (events.svelte.ts,
 // transpiled into a vm) against stub stores and count what it loads.
+import * as safeJson from '../src/lib/safeJson.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
@@ -24,6 +25,7 @@ function cjs(file: string, context: Record<string, unknown>): Record<string, any
   const exports: Record<string, any> = {};
   const outer = context.require as ((p: string) => unknown) | undefined;
   const require = (p: string): unknown => {
+    if (p === './safeJson' || p === './safeJson.ts') return safeJson;
     if (!p.startsWith('.')) return outer?.(p);
     const lib = './' + new URL(p, url).pathname.slice(SRC.pathname.length);
     if (lib.startsWith('./events/')) {
@@ -92,6 +94,7 @@ function setup() {
   const lazy = cjs('lazyModule.ts', base);
   let sock: any = null;
   const require = (p: string): unknown => {
+    if (p === './safeJson' || p === './safeJson.ts') return safeJson;
     if (p === './lazyModule') return lazy;
     if (p === './api/client') return { api, getToken: () => 'tok', wsConnect: () => (sock = {}), resumeAltLoopback() {}, suspendAltLoopback() {} };
     if (p === './uiCommands') return { ...inert, handleUiFrame: () => false };

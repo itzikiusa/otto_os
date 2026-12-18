@@ -197,14 +197,14 @@ fn safe_name(name: &str) -> String {
     let (stem, ext) = split_ext(&s);
     if !ext.is_empty() && ext.len() < MAX_SAFE_NAME_BYTES {
         let keep = MAX_SAFE_NAME_BYTES - ext.len();
-        let truncated = &stem[..keep];
+        let truncated = &stem[..stem.floor_char_boundary(keep)];
         if truncated.chars().all(|c| c == '.') {
             format!("file{ext}")
         } else {
             format!("{truncated}{ext}")
         }
     } else {
-        let truncated = &s[..MAX_SAFE_NAME_BYTES];
+        let truncated = &s[..s.floor_char_boundary(MAX_SAFE_NAME_BYTES)];
         if truncated.chars().all(|c| c == '.') {
             "file".into()
         } else {

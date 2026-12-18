@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -382,8 +382,9 @@ pub(super) async fn analyze_shell_diagnostics(
     let diags = if ok {
         Vec::new()
     } else {
-        static RE_SH: OnceLock<Regex> = OnceLock::new();
-        let re = RE_SH.get_or_init(|| Regex::new(r"(?:line |:)(\d+):\s*(.+)$").unwrap());
+        static RE_SH: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?:line |:)(\d+):\s*(.+)$").expect("valid static regex"));
+        let re = &*RE_SH;
         let mut diags = Vec::new();
         for line in stderr.lines() {
             if let Some(cap) = re.captures(line) {
@@ -518,9 +519,11 @@ pub(super) async fn analyze_zig_diagnostics(
 }
 
 pub(crate) fn parse_zig_ast_check_stderr(stderr: &str) -> Vec<IdeDiagnostic> {
-    static RE_ZIG: OnceLock<Regex> = OnceLock::new();
-    let re = RE_ZIG
-        .get_or_init(|| Regex::new(r"^.+?:(\d+):(\d+):\s*(error|warning|note):\s*(.+)$").unwrap());
+    static RE_ZIG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^.+?:(\d+):(\d+):\s*(error|warning|note):\s*(.+)$")
+            .expect("valid static regex")
+    });
+    let re = &*RE_ZIG;
     let mut diags = Vec::new();
     for line in stderr.lines() {
         let trimmed = line.trim_end_matches('\r');
@@ -647,10 +650,11 @@ pub(super) async fn analyze_cpp_diagnostics(
 }
 
 pub(crate) fn parse_clang_stderr(stderr: &str) -> Vec<IdeDiagnostic> {
-    static RE_CLANG: OnceLock<Regex> = OnceLock::new();
-    let re = RE_CLANG.get_or_init(|| {
-        Regex::new(r"^.+?:(\d+):(\d+):\s*(fatal error|error|warning|note):\s*(.+)$").unwrap()
+    static RE_CLANG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^.+?:(\d+):(\d+):\s*(fatal error|error|warning|note):\s*(.+)$")
+            .expect("valid static regex")
     });
+    let re = &*RE_CLANG;
     let mut diags = Vec::new();
     let has_stdin = stderr.lines().any(|l| l.starts_with("<stdin>:"));
     for line in stderr.lines() {
@@ -694,9 +698,11 @@ pub(super) async fn analyze_kotlin_diagnostics(
 }
 
 pub fn parse_kotlinc_stderr(stderr: &str) -> Vec<IdeDiagnostic> {
-    static RE_KT: OnceLock<Regex> = OnceLock::new();
-    let re = RE_KT
-        .get_or_init(|| Regex::new(r"^.+?:(\d+):(\d+):\s*(error|warning|info):\s*(.+)$").unwrap());
+    static RE_KT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^.+?:(\d+):(\d+):\s*(error|warning|info):\s*(.+)$")
+            .expect("valid static regex")
+    });
+    let re = &*RE_KT;
     let mut diags = Vec::new();
     for line in stderr.lines() {
         let trimmed = line.trim_end_matches('\r');

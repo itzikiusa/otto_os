@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // Pure model of the CI/CD page's Argo CD provider (DESIGN §8): status tones,
 // the version an application runs, the applications list (filter chips,
 // groups by project, folded groups) and the resource tree as foldable rows.
@@ -73,7 +74,7 @@ export type AppRow =
   | { kind: 'group'; project: string; count: number; open: boolean }
   | { kind: 'app'; key: string; app: ArgoCdApp };
 
-const ARGO_COLLATOR = new Intl.Collator();
+const ARGO_COLLATOR = getCollator();
 
 /** The list's rows: one group per project (sorted), its matching apps by name
  *  unless the group is folded. Projects with no match are left out. */

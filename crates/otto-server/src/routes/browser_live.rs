@@ -452,8 +452,9 @@ async fn list_live(
     let Some(rt) = ctx.browser.live_if_started() else {
         return Json(Vec::<LiveSessionInfo>::new()).into_response();
     };
-    let mut out = Vec::new();
-    for s in rt.sessions_in(&wid) {
+    let sessions = rt.sessions_in(&wid);
+    let mut out = Vec::with_capacity(sessions.len());
+    for s in sessions {
         if can_see(&ctx, &user, &s.owner_id, &s.workspace_id).await {
             out.push(s.info());
         }

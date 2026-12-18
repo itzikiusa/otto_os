@@ -29,7 +29,7 @@
   }
   let { repoId, repoPath }: Props = $props();
 
-  let worktrees = $state<WorktreeInfo[]>([]);
+  let worktrees = $state.raw<WorktreeInfo[]>([]);
   let open = $state(true);
   let busyPath = $state('');
   let loadError = $state<string | null>(null);

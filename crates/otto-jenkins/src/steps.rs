@@ -30,11 +30,22 @@ pub struct Step {
     pub signatures: Vec<String>,
 }
 
-/// The quoted value after `key: '` on a GDSL line.
+/// The quoted value after `key: '` on a GDSL line (zero-allocation scan).
 fn quoted<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let start = line.find(&format!("{key}: '"))? + key.len() + 3;
-    let len = line[start..].find('\'')?;
-    Some(&line[start..start + len])
+    let mut offset = 0;
+    while let Some(pos) = line[offset..].find(key) {
+        let after_key = offset + pos + key.len();
+        if let Some(rest) = line[after_key..].strip_prefix(": '") {
+            let len = rest.find('\'')?;
+            return Some(&rest[..len]);
+        }
+        let step = line[offset + pos..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        offset = offset + pos + step;
+    }
+    None
 }
 
 /// `java.lang.String` → `String`, `'Closure'` → `Closure`.

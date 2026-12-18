@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // Workspace `@file` mention typeahead + chip helpers for Composer.svelte.
 import type { FsEntry } from '../../../lib/api/types';
 import { browseWorkspaceFiles } from './api';
@@ -155,7 +156,7 @@ export function removeMentionFromDraft(text: string, relPath: string): string {
   return out + text.slice(cursor);
 }
 
-const MENTION_COLLATOR = new Intl.Collator();
+const MENTION_COLLATOR = getCollator();
 
 /** Search workspace files/folders under `rootPath` for `@` typeahead. */
 export async function searchWorkspaceFiles(

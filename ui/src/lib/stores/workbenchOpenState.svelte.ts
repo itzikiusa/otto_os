@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../safeJson';
 // Lightweight reactive mirror of open workbench tabs (DB connections, SSH
 // tabs, and their liveness) shared between the lazy-loaded `DatabaseStore`
 // workbench chunk and the lightweight `ConnectionsPage` home screen. Keeping
@@ -58,13 +59,9 @@ export class WorkbenchOpenState {
       return;
     }
     if (!rawStr) return;
-    let open: Id[] = [];
-    try {
-      const parsed = JSON.parse(rawStr) as { open?: unknown };
-      if (Array.isArray(parsed.open)) open = parsed.open.filter((id): id is Id => typeof id === 'string');
-    } catch {
-      return;
-    }
+    const parsed = safeJsonParse<{ open?: unknown } | null>(rawStr, null);
+    if (!parsed || typeof parsed !== 'object') return;
+    const open: Id[] = Array.isArray(parsed.open) ? parsed.open.filter((id): id is Id => typeof id === 'string') : [];
     const valid = new Set(validIds);
     const ids = open.filter((id) => valid.has(id));
     if (ids.length === 0) return;
@@ -90,7 +87,7 @@ export class WorkbenchOpenState {
       const key = openKey();
       const legacy = legacyOpenKey();
       const rawStr = localStorage.getItem(key) ?? (legacy ? localStorage.getItem(legacy) : null);
-      const parsed = rawStr ? (JSON.parse(rawStr) as { open?: Id[]; selected?: Id | null }) : {};
+      const parsed = safeJsonParse<{ open?: Id[]; selected?: Id | null }>(rawStr, {});
       const open = (Array.isArray(parsed.open) ? parsed.open : this.openConnIds).filter((x) => x !== id);
       const selected = parsed.selected === id ? (open[0] ?? null) : (parsed.selected ?? null);
       localStorage.setItem(key, JSON.stringify({ open, selected }));

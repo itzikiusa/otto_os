@@ -1,3 +1,4 @@
+import { formatDate } from '../../../lib/intlCache.ts';
 // The Optimize review page's words and choices (addendum-chat-optimize.md
 // §2.4): changes grouped by what they may change, the first selection from
 // the server's `preselected`, the saving and estimate lines, and which steps
@@ -53,7 +54,7 @@ export function estimateLines(e: OptimizeDraft['estimate']): { typical?: string;
   if (e.typical_before_ms == null || e.typical_after_ms == null || e.typical_after_ms >= e.typical_before_ms) {
     return { none: `No clear time saving on the last ${e.runs} runs. The changes below are still checked.` };
   }
-  const since = e.since ? ` since ${new Date(e.since).toLocaleDateString([], { month: 'short', day: 'numeric' })}` : '';
+  const since = e.since ? ` since ${formatDate(e.since, { month: 'short', day: 'numeric' })}` : '';
   return {
     typical: `about ${elapsed(e.typical_before_ms)} → ${elapsed(e.typical_after_ms)} (typical)`,
     ...(e.slow_before_ms != null && e.slow_after_ms != null ? { slow: `slow runs ${elapsed(e.slow_before_ms)} → ${elapsed(e.slow_after_ms)}` } : {}),

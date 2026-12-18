@@ -252,7 +252,7 @@ fn sniff_ext(text: &str) -> &'static str {
             "xml"
         };
     }
-    if first.to_ascii_lowercase().starts_with("curl ") {
+    if starts_with_ascii_ci(first, "curl ") {
         return "http";
     }
     const SQL: &[&str] = &[
@@ -375,6 +375,23 @@ pub async fn list(root: &Path, query: Option<&str>) -> Result<Vec<ScratchFile>> 
             .then_with(|| a.path.cmp(&b.path))
     });
     Ok(files)
+}
+
+/// Zero-allocation ASCII case-insensitive prefix check.
+pub(crate) fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// Zero-allocation ASCII case-insensitive suffix check.
+pub(crate) fn ends_with_ascii_ci(haystack: &str, suffix: &str) -> bool {
+    haystack
+        .len()
+        .checked_sub(suffix.len())
+        .and_then(|start| haystack.as_bytes().get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
 }
 
 /// Zero-allocation ASCII case-insensitive substring check (`needle_lower` is

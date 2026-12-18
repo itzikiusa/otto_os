@@ -1459,12 +1459,15 @@ async fn run_webhook_trigger(
         other => {
             // A scalar/array body is kept as the run's `payload`.
             let payload = std::mem::take(other);
-            *other = json!({});
-            let m = other.as_object_mut().expect("just set");
+            let mut m = serde_json::Map::new();
             if !payload.is_null() {
                 m.insert("payload".into(), payload);
             }
-            m
+            *other = Value::Object(m);
+            match other {
+                Value::Object(m) => m,
+                _ => unreachable!("assigned Value::Object above"),
+            }
         }
     };
     // The trigger's default result destinations + run location, so a

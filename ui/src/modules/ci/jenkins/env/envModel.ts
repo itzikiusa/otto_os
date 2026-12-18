@@ -1,3 +1,4 @@
+import { getDateTimeFormat } from '../../../../lib/intlCache.ts';
 // Pure helpers of the Environments tab (DESIGN §9).
 import type { JenkinsAnsweredInput, JenkinsEnvRow, JenkinsEnvSourceRef } from '../../../../lib/api/types';
 import type { BadgeTone } from '../../../../lib/status';
@@ -10,7 +11,7 @@ export function runningIn(ref: JenkinsEnvSourceRef, rows: readonly JenkinsEnvRow
   return rows.filter((r) => r.source_commit && c.startsWith(r.source_commit)).map((r) => r.name);
 }
 
-const ENV_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+const ENV_FULL_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
 function fmtEnvTime(v: string | number): string {
   if (typeof v === 'number' && !Number.isFinite(v)) return '';
   const d = new Date(v);

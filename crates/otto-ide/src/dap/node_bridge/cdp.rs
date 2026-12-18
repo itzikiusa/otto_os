@@ -240,7 +240,7 @@ impl InspectorWs {
             if b.len() < 10 {
                 return Ok(None);
             }
-            let ext = u64::from_be_bytes(b[2..10].try_into().expect("8 bytes"));
+            let ext = u64::from_be_bytes([b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]]);
             (len, at) = (usize::try_from(ext).unwrap_or(usize::MAX), 10);
         }
         if len > wire::MAX_MESSAGE_BYTES {

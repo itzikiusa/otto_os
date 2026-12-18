@@ -77,10 +77,7 @@ pub fn cap(s: &str, max: usize) -> (&str, usize) {
     if s.len() <= max {
         return (s, 0);
     }
-    let mut c = max;
-    while !s.is_char_boundary(c) {
-        c -= 1;
-    }
+    let c = s.floor_char_boundary(max);
     (&s[..c], s.len() - c)
 }
 

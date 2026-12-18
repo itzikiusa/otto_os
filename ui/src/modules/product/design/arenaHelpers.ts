@@ -1,3 +1,4 @@
+import { getCollator, getNumberFormat } from '../../../lib/intlCache.ts';
 // Pure grouping, status formatting, preferences, and menu builders for DesignArena.
 import type { MenuItem } from '../../../lib/contextmenu.svelte';
 import { plural } from '../../../lib/plural';
@@ -38,8 +39,8 @@ export interface ArenaRow {
 }
 
 const GROUP_RANK = new Map<string, number>(GROUP_ORDER.map((g, i) => [g, i]));
-const ARENA_COLLATOR = new Intl.Collator();
-const ARENA_NUM_FMT = new Intl.NumberFormat();
+const ARENA_COLLATOR = getCollator();
+const ARENA_NUM_FMT = getNumberFormat();
 
 export function groupArenaRows(visibleRows: ArenaRow[]): { name: string; rows: ArenaRow[] }[] {
   const byName = new Map<string, ArenaRow[]>();

@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // Kept state of the CI/CD page's GitHub Actions console (DESIGN §6), per
 // connection and per window: the open workflow, run, attempt and job, the
 // run page's tab, the pane's filter, folded groups and opened repositories,
@@ -79,7 +80,7 @@ function loaded(): Map<string, GhaViewState> {
   if (byConnection) return byConnection;
   byConnection = new Map();
   try {
-    const raw = JSON.parse(lsGet(winKey(KEY)) ?? '{}') as Record<string, Partial<GhaViewState>>;
+    const raw = safeJsonParse<Record<string, Partial<GhaViewState>>>(lsGet(winKey(KEY)), {});
     const cutoff = Date.now() - MAX_AGE_MS;
     for (const [id, s] of Object.entries(raw)) {
       if (s && typeof s === 'object' && (s.at ?? 0) >= cutoff) byConnection.set(id, { ...fresh(), ...s });

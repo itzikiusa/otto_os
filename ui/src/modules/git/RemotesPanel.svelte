@@ -25,7 +25,7 @@
   }
   let { repoId, onclose }: Props = $props();
 
-  let remotes = $state<RemoteInfo[]>([]);
+  let remotes = $state.raw<RemoteInfo[]>([]);
   let loading = $state(true);
   let busy = $state('');
   let error = $state<string | null>(null);

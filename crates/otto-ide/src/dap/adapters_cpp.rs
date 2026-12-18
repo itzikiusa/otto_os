@@ -894,7 +894,7 @@ async fn compile_cpp_debug_artifact(
         ));
     };
 
-    let is_c = src_file.to_ascii_lowercase().ends_with(".c");
+    let is_c = crate::scratches::ends_with_ascii_ci(&src_file, ".c");
     let compiler = resolve_cpp_compiler(req, ctx, cwd, env, is_c).await?;
     // SSH: the SSH user's private cache, never the shared `/tmp` (SEC3-1).
     let remote_dir = if is_local {
@@ -1113,7 +1113,7 @@ fn infer_cmake_target_hint(project_dir: &Path, raw_prog: &str, want_test: bool) 
     if want_test {
         if let Some(t) = targets
             .iter()
-            .find(|t| t.to_ascii_lowercase().contains("test"))
+            .find(|t| crate::scratches::contains_ascii_ci_lower(t, b"test"))
         {
             return Some(t.clone());
         }
@@ -1147,7 +1147,7 @@ fn find_cmake_executable(
     if want_test {
         if let Some((_, _, p)) = found
             .iter()
-            .find(|(_, name, _)| name.to_ascii_lowercase().contains("test"))
+            .find(|(_, name, _)| crate::scratches::contains_ascii_ci_lower(name, b"test"))
         {
             return Some(p.to_string_lossy().into_owned());
         }

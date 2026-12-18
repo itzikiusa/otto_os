@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // Process-sandbox exemptions (Settings → Daemon). With the sandbox on, every
 // agent provider is confined unless a person lists it in `exempt_providers`.
 // Pure so the round-trip is unit-tested without the page.
@@ -13,7 +14,7 @@ export interface ProcessSandbox {
   providers?: string[];
 }
 
-const SANDBOX_COLLATOR = new Intl.Collator();
+const SANDBOX_COLLATOR = getCollator();
 
 /** Every provider the exemption list can name: the registered ones (`/meta`),
  *  the custom ones in the `providers` setting (a disabled one still resumes),

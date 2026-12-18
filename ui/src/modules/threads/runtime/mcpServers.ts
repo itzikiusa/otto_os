@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // What a thread's agent can use over MCP, as rows a person reads: every
 // server — Otto's own tools, the workspace's control-plane servers (handed to
 // the CLI, or reached through Otto's tools), the CLI's own config — with a
@@ -7,7 +8,7 @@
 // exported for the thread details card.
 import type { McpServerStatus } from '../../../lib/api/types.ts';
 
-const MCP_SERVER_COLLATOR = new Intl.Collator();
+const MCP_SERVER_COLLATOR = getCollator();
 
 export type McpTone = 'success' | 'warning' | 'danger' | 'dim';
 

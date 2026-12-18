@@ -55,7 +55,9 @@ fn is_safe_plain_yaml_scalar(s: &str) -> bool {
     if s.is_empty() || s.trim() != s || s == "---" || s == "..." {
         return false;
     }
-    let first = s.chars().next().unwrap();
+    let Some(first) = s.chars().next() else {
+        return false;
+    };
     if matches!(
         first,
         '-' | '?'

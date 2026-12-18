@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // Council (docs/features/threads-structured-runtime.md "Council"): one prompt
 // to 2–10 agents, each its own thread, then a judge. The pure parts — the seat
 // selection and which threads belong to a council. Unit-tested in
@@ -40,7 +41,7 @@ export function councilOf(s: RuntimeSession | null | undefined): CouncilMeta | n
 
 /** The council `id` belongs to: its seats (seat order) and its latest
  *  synthesis. Closed seats stay (their answers still count). */
-const COUNCIL_COLLATOR = new Intl.Collator();
+const COUNCIL_COLLATOR = getCollator();
 
 export function councilMembers(
   all: readonly RuntimeSession[],

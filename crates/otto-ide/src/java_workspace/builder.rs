@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use otto_core::{Error, Result};
@@ -661,10 +661,11 @@ pub(crate) fn gradle_wrapper_supports_no_configuration_cache(gradle_root: &Path)
     let Ok(raw) = fs::read_to_string(&props_path) else {
         return true;
     };
-    static RE_GRADLE_WRAPPER: OnceLock<Regex> = OnceLock::new();
-    let re = RE_GRADLE_WRAPPER.get_or_init(|| {
-        Regex::new(r"gradle-(\d+)\.(\d+)(?:\.\d+)?(?:-[A-Za-z0-9.]+)?\.zip").unwrap()
+    static RE_GRADLE_WRAPPER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"gradle-(\d+)\.(\d+)(?:\.\d+)?(?:-[A-Za-z0-9.]+)?\.zip")
+            .expect("valid static regex")
     });
+    let re = &*RE_GRADLE_WRAPPER;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') || trimmed.starts_with('!') {
@@ -788,12 +789,15 @@ fn normalize_gradle_project_path(raw: &str) -> String {
 /// Parse active (uncommented) `include(...)` / `include '...'` project paths from
 /// already comment-stripped Gradle settings text.
 fn parse_gradle_included_projects_stripped(stripped: &str) -> Vec<String> {
-    static RE_Q: OnceLock<Regex> = OnceLock::new();
-    static RE_PAREN: OnceLock<Regex> = OnceLock::new();
-    static RE_GROOVY: OnceLock<Regex> = OnceLock::new();
-    let q_re = RE_Q.get_or_init(|| Regex::new(r#"['"]([^'"]+)['"]"#).unwrap());
-    let paren_re = RE_PAREN.get_or_init(|| Regex::new(r#"(?s)\binclude\s*\(([^)]+)\)"#).unwrap());
-    let groovy_re = RE_GROOVY.get_or_init(|| Regex::new(r#"(?m)\binclude\s+([^(\n]+)"#).unwrap());
+    static RE_Q: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"['"]([^'"]+)['"]"#).expect("valid static regex"));
+    static RE_PAREN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?s)\binclude\s*\(([^)]+)\)"#).expect("valid static regex"));
+    static RE_GROOVY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?m)\binclude\s+([^(\n]+)"#).expect("valid static regex"));
+    let q_re = &*RE_Q;
+    let paren_re = &*RE_PAREN;
+    let groovy_re = &*RE_GROOVY;
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for cap in paren_re.captures_iter(stripped) {
@@ -825,13 +829,13 @@ pub(super) fn parse_gradle_included_projects(raw: &str) -> Vec<String> {
 /// Parse explicit, active (uncommented) `project(":api").projectDir = file("services/backend")`
 /// remappings AND included project list from a single comment-strip pass.
 fn parse_gradle_settings_projects(raw: &str) -> (Vec<String>, Vec<(String, String)>) {
-    static RE_PROJ_DIR: OnceLock<Regex> = OnceLock::new();
-    let re = RE_PROJ_DIR.get_or_init(|| {
+    static RE_PROJ_DIR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"project\s*\(\s*['"](:[^'"]+)['"]\s*\)\s*\.projectDir\s*=\s*(?:new\s+)?(?:file|File)\s*\(\s*(?:(?:rootDir|settingsDir)\s*,\s*)?['"]([^'"]+)['"]\s*\)"#,
         )
-        .unwrap()
+        .expect("valid static regex")
     });
+    let re = &*RE_PROJ_DIR;
     let stripped = strip_gradle_comments(raw);
     let included = parse_gradle_included_projects_stripped(&stripped);
     let included_set: HashSet<&str> = included.iter().map(String::as_str).collect();
@@ -1388,10 +1392,11 @@ pub fn infer_java_fqcn_from_file(java_file: &Path) -> Option<String> {
 }
 
 fn main_method_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?:\bpublic\s+static\s+void\s+main\s*\(|\bfun\s+main\s*\()").unwrap()
-    })
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:\bpublic\s+static\s+void\s+main\s*\(|\bfun\s+main\s*\()")
+            .expect("valid static regex")
+    });
+    &RE
 }
 
 fn resolve_main_class(

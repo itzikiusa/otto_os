@@ -254,7 +254,18 @@ fn scan_text_document_uri(text: &str) -> Option<&str> {
 
 #[inline]
 fn rewrite_json_span(text: &str, span: Range<usize>, replacement: &str) -> String {
-    let mut out = String::with_capacity(text.len() - (span.end - span.start) + replacement.len());
+    if span.start > span.end
+        || span.end > text.len()
+        || !text.is_char_boundary(span.start)
+        || !text.is_char_boundary(span.end)
+    {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(
+        text.len()
+            .saturating_sub(span.end - span.start)
+            .saturating_add(replacement.len()),
+    );
     out.push_str(&text[..span.start]);
     out.push_str(replacement);
     out.push_str(&text[span.end..]);
@@ -1710,5 +1721,21 @@ mod rust_settings_tests {
             doc.pointer(&super::dotted_section_json_pointer("java.a/b.c~d")),
             Some(&serde_json::json!(42))
         );
+    }
+
+    #[test]
+    fn rewrite_json_span_handles_invalid_and_non_utf8_boundaries_safely() {
+        let s = r#"{"uri":"file:///漢🎉/main.rs"}"#;
+        // Mid-codepoint byte indices must not panic.
+        let mid_cjk = s.find('漢').unwrap() + 1;
+        assert_eq!(super::rewrite_json_span(s, mid_cjk..mid_cjk + 2, "x"), s);
+        // Out-of-bounds and inverted spans must not panic.
+        assert_eq!(super::rewrite_json_span(s, 999..1005, "x"), s);
+        let (inv_start, inv_end) = (10usize, 2usize);
+        assert_eq!(super::rewrite_json_span(s, inv_start..inv_end, "x"), s);
+        // Valid span still rewrites accurately.
+        let start = s.find("main.rs").unwrap();
+        let rewritten = super::rewrite_json_span(s, start..start + 7, "lib.rs");
+        assert_eq!(rewritten, r#"{"uri":"file:///漢🎉/lib.rs"}"#);
     }
 }

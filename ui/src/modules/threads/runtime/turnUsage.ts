@@ -1,3 +1,4 @@
+import { formatNumber } from '../../../lib/intlCache.ts';
 // Token usage of runtime turns, in words ("12.4k tokens"). Tokens, not money:
 // most people run on a subscription, so a token count is the honest measure.
 // `turn_token_usage` arrives on `provider_turn.updated` (projection.ts).
@@ -48,7 +49,7 @@ export function turnUsageText(turn: Pick<ProviderTurn, 'status' | 'turn_token_us
 /** Included counts are parts of input/output. Missing optional counters
  *  must not be mistaken for a reported zero. */
 export function turnUsageBreakdown(u: TurnTokenUsage, provider?: string): { label: string; value: string }[] {
-  const count = (n?: number) => typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString() : 'Not reported';
+  const count = (n?: number) => typeof n === 'number' && Number.isFinite(n) ? formatNumber(n) : 'Not reported';
   const inputKnown = u.unreported !== 'input' && u.unreported !== 'both';
   const outputKnown = u.unreported !== 'output' && u.unreported !== 'both';
   return [

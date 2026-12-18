@@ -3,7 +3,7 @@
 //! Zero external subprocesses, zero retained caches, O(N) single-pass scanners
 //! capped so large data files parse in `<1ms` with negligible allocations.
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -18,22 +18,24 @@ const MAX_CSV_COLUMNS: usize = 256;
 
 /// Parse Shell (`.sh`, `.bash`, `.zsh`) functions & exported/readonly top-level constants.
 pub(super) fn parse_shell_symbols(lines: &[&str]) -> Vec<IdeSymbolNode> {
-    static RE_FN: OnceLock<Regex> = OnceLock::new();
-    static RE_FN_KW: OnceLock<Regex> = OnceLock::new();
-    static RE_EXPORT: OnceLock<Regex> = OnceLock::new();
-
-    let re_fn = RE_FN.get_or_init(|| {
-        Regex::new(r"^(?:function\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*\(\s*\)\s*\{?").unwrap()
+    static RE_FN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:function\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*\(\s*\)\s*\{?")
+            .expect("valid static regex")
     });
-    let re_fn_kw = RE_FN_KW.get_or_init(|| {
-        Regex::new(r"^function\s+([A-Za-z_][A-Za-z0-9_.-]*)(?:\s*\{|\s*$)").unwrap()
+    static RE_FN_KW: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^function\s+([A-Za-z_][A-Za-z0-9_.-]*)(?:\s*\{|\s*$)")
+            .expect("valid static regex")
     });
-    let re_export = RE_EXPORT.get_or_init(|| {
+    static RE_EXPORT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^(?:export|readonly|declare\s+-[A-Za-z]*r[A-Za-z]*)\s+([A-Za-z_][A-Za-z0-9_]*)=",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
+
+    let re_fn = &*RE_FN;
+    let re_fn_kw = &*RE_FN_KW;
+    let re_export = &*RE_EXPORT;
 
     let brace_ends = compute_brace_block_ends("shell", lines);
     let mut raw = Vec::new();

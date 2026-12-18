@@ -1,5 +1,6 @@
 <script lang="ts">
-  const PAT_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const PAT_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   import { onDestroy } from 'svelte';
   import { plural } from '../../lib/plural';
   import { announceShown } from '../../lib/announce.svelte';

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDate } from '../../../lib/intlCache';
   // Insights box: the newest report of each kind (daily / weekly / monthly /
   // ad-hoc) with its plain-text summary. Reports are generated on a schedule
   // (or on demand from the Insights page), so a 5-minute cadence is plenty.
@@ -80,7 +81,7 @@
   function period(r: InsightReport): string {
     const s = new Date(r.period_start);
     const e = new Date(r.period_end);
-    const f = (d: Date): string => d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
+    const f = (d: Date): string => formatDate(d, { month: 'short', day: 'numeric', timeZone: 'UTC' });
     return r.kind === 'daily' ? f(s) : `${f(s)} – ${f(e)}`;
   }
 </script>

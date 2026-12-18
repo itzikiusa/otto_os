@@ -341,9 +341,18 @@ fn extract_json_string_field(s: &str, key: &str) -> Option<String> {
 }
 
 fn split_once_ignore_ascii_case<'a>(s: &'a str, pat_lower: &str) -> Option<(&'a str, &'a str)> {
-    let lower = s.to_ascii_lowercase();
-    let idx = lower.find(pat_lower)?;
-    Some((&s[..idx], &s[idx + pat_lower.len()..]))
+    let pb = pat_lower.as_bytes();
+    if pb.is_empty() {
+        return Some(("", s));
+    }
+    let idx = s
+        .as_bytes()
+        .windows(pb.len())
+        .position(|w| w.eq_ignore_ascii_case(pb))?;
+    if !s.is_char_boundary(idx) || !s.is_char_boundary(idx + pb.len()) {
+        return None;
+    }
+    Some((&s[..idx], &s[idx + pb.len()..]))
 }
 
 pub(crate) fn take_id_token(s: &str) -> Option<String> {
@@ -373,4 +382,23 @@ pub(super) fn parse_command_log_exit_code(text: &str) -> Option<i32> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod utf8_regression_tests {
+    use super::split_once_ignore_ascii_case;
+
+    #[test]
+    fn split_once_ignore_ascii_case_handles_multibyte_utf8_without_panicking() {
+        // Turkish dotted I, Hebrew, Japanese, emoji before and after ASCII needle.
+        assert_eq!(
+            split_once_ignore_ascii_case("İstanbul café ID: שלום🚀", "id:"),
+            Some(("İstanbul café ", " שלום🚀"))
+        );
+        assert_eq!(
+            split_once_ignore_ascii_case("日本語テキスト", "agent"),
+            None
+        );
+        assert_eq!(split_once_ignore_ascii_case("שלום", ""), Some(("", "שלום")));
+    }
 }

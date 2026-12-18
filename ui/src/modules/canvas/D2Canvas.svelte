@@ -18,6 +18,7 @@
   import { toastAgentEdit } from './agentUndo';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
+  import { downloadBlob } from '../../lib/downloadBlob';
   import { announce } from '../../lib/announce.svelte';
   import { onMount, onDestroy, tick, untrack } from 'svelte';
   import { canvas } from '../../lib/stores/canvas.svelte';
@@ -206,13 +207,7 @@
   async function downloadSvg(): Promise<void> {
     const svg = await exportSvg();
     if (!svg) return;
-    const blob = new Blob([new XMLSerializer().serializeToString(svg)], { type: 'image/svg+xml' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${fileBase()}.svg`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadBlob(new Blob([new XMLSerializer().serializeToString(svg)], { type: 'image/svg+xml' }), `${fileBase()}.svg`);
   }
   function retryRender(): void {
     lastRendered = '';

@@ -3,6 +3,7 @@
 import { EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view';
 import type { Extension } from '@codemirror/state';
 import { setDiagnostics, type Diagnostic } from '@codemirror/lint';
+import { safeJsonParse } from '../safeJson';
 import type { IdeDiagnostic } from '../api/types';
 import { fileUriToPath } from '../fileUri.ts';
 import { clearLiveLspDiagnostics, markLiveLspDiagnostics } from './cm-ide-drafts.ts';
@@ -161,12 +162,11 @@ export function createDirectLspExtension(
       }, { signal });
       socket.addEventListener('message', (ev) => {
         if (closed || typeof ev.data !== 'string') return;
-        let msg: Record<string, unknown>;
-        try {
-          msg = JSON.parse(ev.data) as Record<string, unknown>;
-        } catch {
-          return;
-        }
+        const msg = safeJsonParse<Record<string, unknown> | null>(
+          typeof ev.data === 'string' ? ev.data : null,
+          null,
+        );
+        if (!msg || typeof msg !== 'object') return;
         if (typeof msg.id === 'number' && !msg.method) {
           const p = pending.get(msg.id);
           if (p) {

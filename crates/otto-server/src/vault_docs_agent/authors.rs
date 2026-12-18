@@ -91,7 +91,7 @@ impl AuthorTurn {
             on_ready,
         )
         .await;
-        let _ = std::fs::remove_file(&done_path);
+        let _ = tokio::fs::remove_file(&done_path).await;
         let (_reply, sid) = res
             .and_then(|value| {
                 if let Some(results) = &self.results {

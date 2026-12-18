@@ -122,10 +122,11 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
     while let Some(id) = queue.pop() {
         visited += 1;
         for &target in successors.get(id).into_iter().flatten() {
-            let degree = indegree.get_mut(target).expect("validated edge target");
-            *degree -= 1;
-            if *degree == 0 {
-                queue.push(target);
+            if let Some(degree) = indegree.get_mut(target) {
+                *degree -= 1;
+                if *degree == 0 {
+                    queue.push(target);
+                }
             }
         }
     }

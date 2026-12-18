@@ -25,7 +25,7 @@ import type {
   ThreadFlowRun,
   ThreadFlowStep,
 } from '../../../lib/api/types';
-import type { IconName } from '../../../lib/components/Icon.svelte';
+import type { IconName } from '../../../lib/components/Icon.svelte'; import { getCollator } from '../../../lib/intlCache.ts';
 import type { ComposerSlashCommand } from '../../../lib/slashActions';
 import { plural } from '../../../lib/plural';
 
@@ -609,7 +609,7 @@ export function writtenRepos(snap: { run: { context_digest: unknown }; tasks: re
   return runRepos(snap.run).filter((r) => done.has(r));
 }
 
-const FLOW_COLLATOR = new Intl.Collator();
+const FLOW_COLLATOR = getCollator();
 export const WHOLE_CHANGE = 'Whole change';
 
 /** Checks by the group of their linked tasks: one group when every linked

@@ -1,5 +1,6 @@
 <script module lang="ts">
-  const OUTLINE_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../../lib/intlCache';
+  const OUTLINE_COLLATOR = getCollator();
 </script>
 
 <script lang="ts">

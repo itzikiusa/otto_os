@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../../lib/intlCache';
   import { onDestroy, untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { announceShown } from '../../../lib/announce.svelte';
@@ -70,7 +71,7 @@
   const confirmedCarryovers = new SvelteMap<string, ConfirmedCarryover>();
 
   const when = (iso: string) => Number.isFinite(Date.parse(iso))
-    ? new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : 'Date unavailable';
+    ? formatDateTime(iso, { dateStyle: 'medium', timeStyle: 'short' }) : 'Date unavailable';
   const scopeLabel = { occurrence: 'Matching occurrence', report: 'This report only', project: 'Project suppression' } as const;
   const formatLoc = (f: { root: string; path: string; line?: number | null }) =>
     `${repoDisplayName(f.root)} · ${f.path}${f.line ? `:${f.line}` : ''}`;

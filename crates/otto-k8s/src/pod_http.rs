@@ -204,10 +204,13 @@ pub fn validate_headers(h: &BTreeMap<String, String>) -> Result<Vec<(String, Str
         if !token {
             return Err(Error::Invalid(format!("invalid header name '{k}'")));
         }
-        if matches!(
-            k.to_ascii_lowercase().as_str(),
-            "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade" | "te"
-        ) {
+        if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("transfer-encoding")
+            || k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("upgrade")
+            || k.eq_ignore_ascii_case("te")
+        {
             return Err(Error::Invalid(format!("header '{k}' cannot be set")));
         }
         if v.len() > 8192 || v.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
@@ -376,10 +379,11 @@ fn percent_decode_lossy(s: &str) -> String {
 
 /// Headers whose values never leave the daemon (responses + audit).
 pub fn is_secret_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key"
-    )
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("set-cookie")
+        || name.eq_ignore_ascii_case("x-api-key")
 }
 
 /// Copy of `h` with credential headers replaced by `[redacted]`.

@@ -1,8 +1,10 @@
 <script module lang="ts">
-  const COL_TREE_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../lib/intlCache';
+  const COL_TREE_COLLATOR = getCollator();
 </script>
 
 <script lang="ts">
+  import { safeJsonParse } from '../../lib/safeJson';
   import { tick, type Snippet } from 'svelte';
   import { rowMenu } from '../../lib/rowMenu';
   // Saved requests, grouped into collections and nested folders (parent_id).
@@ -88,7 +90,7 @@
     if (!wid) { collapsed = {}; return; }
     try {
       const raw = localStorage.getItem(collapsedStorageKey(wid));
-      const parsed = raw ? JSON.parse(raw) : null;
+      const parsed = safeJsonParse<unknown>(raw, null);
       collapsed = parsed && typeof parsed === 'object' ? (parsed as Record<string, boolean>) : {};
     } catch {
       collapsed = {};

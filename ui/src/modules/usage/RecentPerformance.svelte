@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatTime } from '../../lib/intlCache';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { formatBytes, formatMetric } from '../../lib/metric-format';
   import { recentPerformance as history, MAX_EVENTS } from './performanceHistory.svelte';
@@ -8,7 +9,7 @@
   let toggle = $state<HTMLButtonElement>();
   $effect(() => { if (!history.expires) stalls = false; });
   const rows = $derived(stalls ? history.samples.filter(row => row.kind === 'Frame stall') : history.samples);
-  const time = (at: number) => new Date(at).toLocaleTimeString();
+  const time = (at: number) => formatTime(at);
 </script>
 
 <details data-performance-panel bind:open={expanded}>

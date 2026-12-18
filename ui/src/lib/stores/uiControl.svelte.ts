@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../safeJson';
 // Agent UI control — this document's view of it (docs/features/agent-ui-control.md).
 //
 //   • The GRANT lives on the server (`session.meta.ui_control`, set only by
@@ -91,13 +92,7 @@ export interface UiDriving {
 const DENIED_KEY = 'otto_ui_control_denied';
 
 function readJson<T>(key: string, fallback: T): T {
-  const raw = lsGet(key);
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
+  return safeJsonParse<T>(lsGet(key), fallback);
 }
 
 /** The grant as the server stored it (anything malformed reads as "not granted"). */

@@ -8,7 +8,7 @@
 //   progress when showSaveFilePicker is unavailable (Safari, a phone, headless).
 import { api, authedResponse, isAbortError } from '../../../lib/api/client';
 import type { JenkinsSaved } from '../../../lib/api/types';
-import { downloadBlobUrl } from '../../../lib/downloadBlob';
+import { downloadBlob } from '../../../lib/downloadBlob';
 import { canRevealInFinder, revealInFinder } from '../../../lib/pathLinks/open';
 
 /** Maximum artifact size buffered in webview RAM when direct file streaming is unavailable. */
@@ -149,7 +149,7 @@ export async function streamArtifactDownload(
     const blob = await resp.blob();
     if (signal.aborted) return false;
     onProgress({ loaded: blob.size, total: total ?? blob.size });
-    downloadBlobUrl(URL.createObjectURL(blob), fileName);
+    downloadBlob(blob, fileName);
     return true;
   }
 
@@ -177,7 +177,7 @@ export async function streamArtifactDownload(
       }
     }
     const blob = new Blob(chunks, { type: resp.headers.get('content-type') ?? 'application/octet-stream' });
-    downloadBlobUrl(URL.createObjectURL(blob), fileName);
+    downloadBlob(blob, fileName);
     return true;
   } catch (e) {
     if (signal.aborted || isAbortError(e)) return false;

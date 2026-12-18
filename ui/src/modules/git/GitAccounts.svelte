@@ -8,6 +8,7 @@
 </script>
 
 <script lang="ts">
+  import { formatDate, formatDateTime } from '../../lib/intlCache';
   import { onDestroy } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { rowMenu } from '../../lib/rowMenu';
@@ -31,7 +32,7 @@
   let loadSeq = 0;
   let formTestSeq = 0;
   onDestroy(() => { disposed = true; ++loadSeq; ++formTestSeq; });
-  let accounts: GitAccount[] = $state([]);
+  let accounts: GitAccount[] = $state.raw([]);
   let loading = $state(true);
   let loadError = $state('');
   let addOpen = $state(false);
@@ -94,7 +95,7 @@
     }
     // Editing or deleting this account invalidates an in-flight verdict.
     if (disposed || !accounts.includes(a) || testResults[a.id] !== 'busy') return;
-    checkedAt[a.id] = new Date().toLocaleString();
+    checkedAt[a.id] = formatDateTime(Date.now());
     testResults[a.id] = result;
     previousChecks.set(a.id, { fingerprint: fingerprint(a), checkedAt: checkedAt[a.id], result });
   }
@@ -144,7 +145,7 @@
     if (days === 0) return 'expires today';
     if (days === 1) return 'expires in 1 day';
     if (days <= 30) return `expires in ${days} days`;
-    return `expires ${new Date(iso).toLocaleDateString()}`;
+    return `expires ${formatDate(iso)}`;
   }
 
   /** Same rule as Jira accounts: 'expired', 'soon' (within 14 days) or ''. */

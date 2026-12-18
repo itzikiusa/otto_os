@@ -27,7 +27,7 @@
   }
   let { canAdmin, onclose, onchanged }: Props = $props();
 
-  let providers = $state<Media3dProvider[]>([]);
+  let providers = $state.raw<Media3dProvider[]>([]);
   // Otto Forge (and any provider already set up) shows; the rest wait under Advanced.
   const split = $derived(split3dProviders(providers));
   let loading = $state(true);

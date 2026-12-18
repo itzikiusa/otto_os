@@ -524,10 +524,9 @@ impl Driver for RedisDriver {
 
         // Single-command fast path: preserves the exact top-level wire shape
         // (`statement: None`, `more_results: []`, and HTTP error on failure).
-        if commands.len() == 1 {
-            let (_, parts) = commands.into_iter().next().unwrap();
+        if let [(_, parts)] = commands.as_slice() {
             let started = Instant::now();
-            let reply = exec_command(&mut conn, &parts, timeout).await?;
+            let reply = exec_command(&mut conn, parts, timeout).await?;
             let duration_ms = started.elapsed().as_millis() as u64;
             let mut result = shape_reply(reply, max_rows).await?;
             result.stats.duration_ms = duration_ms;

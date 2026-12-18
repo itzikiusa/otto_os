@@ -1,9 +1,10 @@
+import { formatNumber } from '../../lib/intlCache.ts';
 // Full-text index completeness — shared wording for the header chip, the
 // search panel notice and the rebuild result. Pure: unit-tested in
 // ui/unit/vaultSearchIndex.test.ts.
 import type { VaultSearchIndexStatus } from '../../lib/api/types';
 
-const fmt = (n: number) => n.toLocaleString();
+const fmt = (n: number) => formatNumber(n);
 
 /** 0–100, never NaN (an empty vault is complete). */
 export function searchIndexPercent(ix: VaultSearchIndexStatus): number {

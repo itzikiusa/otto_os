@@ -86,6 +86,7 @@ pub(crate) async fn find_dotnet_10(
             .arg("--list-runtimes")
             .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
             .env("DOTNET_NOLOGO", "1")
+            .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output()
             .await

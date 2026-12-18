@@ -392,7 +392,7 @@ impl PluginManager {
         let port = free_port().ok_or("no free loopback port")?;
         otto_netguard::register_daemon_port(port); // allow-local API calls can't reach it
         let data_dir = self.data_dir.join("plugins").join(&p.slug);
-        let _ = std::fs::create_dir_all(&data_dir);
+        let _ = tokio::fs::create_dir_all(&data_dir).await;
 
         let runtime_token = mint_plugin_token();
         let mut cmd = Command::new(prog);
@@ -1124,7 +1124,7 @@ async fn install<const PREVIEW: bool>(
     crate::auth::require_human(&auth.0)?;
     let _guard = ctx.plugins.lifecycle.lock().await;
     let home = ctx.plugins.plugins_home().to_path_buf();
-    std::fs::create_dir_all(&home).ok();
+    tokio::fs::create_dir_all(&home).await.ok();
 
     // Resolve the source into home/<slug>.
     let src = req.source.trim();

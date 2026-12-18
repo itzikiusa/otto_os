@@ -87,7 +87,7 @@ pub(super) fn search_objects_sql(req: &ObjectSearchReq) -> String {
     let (schema_pattern, pattern) = search_patterns(&req.q);
     let scoped = !req.all_schemas() && schema_pattern.is_none();
     let pat_lit = escape_sql_literal(&pattern);
-    let prefix_lit = escape_sql_literal(&pattern[1..]);
+    let prefix_lit = escape_sql_literal(pattern.strip_prefix('%').unwrap_or(&pattern));
     let mut sql = format!(
         "SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR), CAST(table_type AS CHAR) \
          FROM information_schema.tables \

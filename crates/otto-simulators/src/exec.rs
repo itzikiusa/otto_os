@@ -668,7 +668,11 @@ pub mod fake {
         where
             F: Fn(&CmdSpec) -> Option<CmdOutput> + Send + Sync + 'static,
         {
-            self.inner.lock().unwrap().handlers.push(Box::new(f));
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .handlers
+                .push(Box::new(f));
         }
 
         pub fn on_exact(&self, program_suffix: &str, args: &[&str], out: CmdOutput) {
@@ -686,34 +690,55 @@ pub mod fake {
         }
 
         pub fn set_log_lines(&self, lines: Vec<String>) {
-            self.inner.lock().unwrap().log_lines = lines;
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .log_lines = lines;
         }
 
         pub fn set_log_exit_code(&self, code: i32) {
-            self.inner.lock().unwrap().log_exit_code = code;
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .log_exit_code = code;
         }
 
         pub fn set_log_delay(&self, delay: Duration) {
-            self.inner.lock().unwrap().log_delay = Some(delay);
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .log_delay = Some(delay);
         }
 
         pub fn recorded(&self) -> Vec<(String, Vec<String>)> {
-            self.inner.lock().unwrap().recorded.clone()
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recorded
+                .clone()
         }
 
         pub fn clear_recorded(&self) {
-            self.inner.lock().unwrap().recorded.clear();
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recorded
+                .clear();
         }
 
         pub fn detached(&self) -> Vec<(String, Vec<String>)> {
-            self.inner.lock().unwrap().detached.clone()
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .detached
+                .clone()
         }
     }
 
     #[async_trait]
     impl CommandRunner for FakeCommandRunner {
         async fn run(&self, spec: CmdSpec) -> otto_core::Result<CmdOutput> {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .recorded
                 .push((spec.program.clone(), spec.args.clone()));
@@ -730,7 +755,7 @@ pub mod fake {
         }
 
         async fn run_silent(&self, spec: CmdSpec) -> otto_core::Result<i32> {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .recorded
                 .push((spec.program.clone(), spec.args.clone()));
@@ -745,7 +770,7 @@ pub mod fake {
         async fn spawn_detached(&self, spec: CmdSpec) -> otto_core::Result<()> {
             self.inner
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .detached
                 .push((spec.program, spec.args));
             Ok(())
@@ -753,7 +778,7 @@ pub mod fake {
 
         async fn spawn_log_stream(&self, spec: CmdSpec) -> otto_core::Result<LogStreamHandle> {
             let (lines, exit_code, delay) = {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 guard
                     .recorded
                     .push((spec.program.clone(), spec.args.clone()));
@@ -805,30 +830,34 @@ pub mod fake {
         }
 
         pub fn set_home(&self, home: impl Into<PathBuf>) {
-            self.inner.lock().unwrap().home = Some(home.into());
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).home = Some(home.into());
         }
 
         pub fn add_path(&self, path: impl Into<PathBuf>) {
-            self.inner.lock().unwrap().existing.insert(path.into());
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .existing
+                .insert(path.into());
         }
 
         pub fn add_executable(&self, path: impl Into<PathBuf>) {
             let p = path.into();
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.existing.insert(p.clone());
             g.executables.insert(p);
         }
 
         pub fn add_file(&self, path: impl Into<PathBuf>, content: impl Into<String>) {
             let p = path.into();
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.existing.insert(p.clone());
             g.files.insert(p, content.into());
         }
 
         pub fn add_dir(&self, path: impl Into<PathBuf>, entries: Vec<String>) {
             let p = path.into();
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.existing.insert(p.clone());
             g.dirs.insert(p, entries);
         }
@@ -836,14 +865,14 @@ pub mod fake {
         pub fn set_env(&self, key: impl Into<String>, value: impl Into<String>) {
             self.inner
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .envs
                 .insert(key.into(), value.into());
         }
 
         pub fn add_which(&self, bin: impl Into<String>, path: impl Into<PathBuf>) {
             let p = path.into();
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.existing.insert(p.clone());
             g.executables.insert(p.clone());
             g.bins.insert(bin.into(), p);
@@ -852,21 +881,34 @@ pub mod fake {
 
     impl HostProbe for FakeHostProbe {
         fn path_exists(&self, path: &Path) -> bool {
-            self.inner.lock().unwrap().existing.contains(path)
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .existing
+                .contains(path)
         }
 
         fn is_executable(&self, path: &Path) -> bool {
-            self.inner.lock().unwrap().executables.contains(path)
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .executables
+                .contains(path)
         }
 
         fn read_to_string(&self, path: &Path) -> Option<String> {
-            self.inner.lock().unwrap().files.get(path).cloned()
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .files
+                .get(path)
+                .cloned()
         }
 
         fn list_dir(&self, path: &Path) -> Vec<String> {
             self.inner
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .dirs
                 .get(path)
                 .cloned()
@@ -874,15 +916,29 @@ pub mod fake {
         }
 
         fn env_var(&self, key: &str) -> Option<String> {
-            self.inner.lock().unwrap().envs.get(key).cloned()
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .envs
+                .get(key)
+                .cloned()
         }
 
         fn home_dir(&self) -> Option<PathBuf> {
-            self.inner.lock().unwrap().home.clone()
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .home
+                .clone()
         }
 
         fn which(&self, bin: &str) -> Option<PathBuf> {
-            self.inner.lock().unwrap().bins.get(bin).cloned()
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bins
+                .get(bin)
+                .cloned()
         }
     }
 

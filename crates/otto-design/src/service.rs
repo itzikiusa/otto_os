@@ -1874,8 +1874,10 @@ impl DesignService {
         }
         if shas.len() == 1 {
             let mut removed = Vec::new();
-            if self.blobs.remove(&shas[0]).await? {
-                removed.push(shas.into_iter().next().unwrap());
+            if let Some(sha) = shas.into_iter().next() {
+                if self.blobs.remove(&sha).await? {
+                    removed.push(sha);
+                }
             }
             return Ok(removed);
         }

@@ -32,6 +32,7 @@
   import { isReleased, releasedRows, resultBudget } from '../../lib/stores/db-result-budget';
   import { findInPage } from '../../lib/findinpage.svelte';
   import { toasts } from '../../lib/toast.svelte';
+  import { downloadBlob } from '../../lib/downloadBlob';
   import { copyTextOrThrow } from '../../lib/clipboard';
   import {
     database,
@@ -1173,15 +1174,7 @@
     }
   }
   function download(parts: string[], name: string, mime: string): void {
-    const blob = new Blob(parts, { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    downloadBlob(new Blob(parts, { type: mime }), name);
   }
   async function exportCsv(): Promise<void> {
     if (!canExport || filterStale) return;

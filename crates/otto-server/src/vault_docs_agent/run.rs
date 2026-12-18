@@ -49,7 +49,7 @@ pub(super) async fn run_docs(
     // this pre-created temp file; parsed tolerantly, with a before/after diff
     // of note paths under target_dir as the fallback.
     let results_path = std::env::temp_dir().join(format!("otto-vaultdocs-{run_id}.json"));
-    let _ = std::fs::write(&results_path, "");
+    let _ = tokio::fs::write(&results_path, "").await;
     let results_str = results_path.to_string_lossy().to_string();
 
     // Pre-trust every distinct provider on the vault root (mirrors product_run)
@@ -163,7 +163,7 @@ pub(super) async fn run_docs(
     if cancel.load(Ordering::Relaxed) {
         finish_run(&reg, &run_id, "cancelled", None);
         finalize_run(&reg, &repo, &run_id).await;
-        let _ = std::fs::remove_file(&results_path);
+        let _ = tokio::fs::remove_file(&results_path).await;
         return;
     }
 
@@ -198,7 +198,7 @@ pub(super) async fn run_docs(
             finish_run(&reg, &run_id, "error", Some("writer agent failed".into()));
             finalize_run(&reg, &repo, &run_id).await;
         }
-        let _ = std::fs::remove_file(&results_path);
+        let _ = tokio::fs::remove_file(&results_path).await;
         return;
     }
 
@@ -238,13 +238,13 @@ pub(super) async fn run_docs(
             Some("all writer agents failed".into()),
         );
         finalize_run(&reg, &repo, &run_id).await;
-        let _ = std::fs::remove_file(&results_path);
+        let _ = tokio::fs::remove_file(&results_path).await;
         return;
     }
     if cancel.load(Ordering::Relaxed) {
         finish_run(&reg, &run_id, "cancelled", None);
         finalize_run(&reg, &repo, &run_id).await;
-        let _ = std::fs::remove_file(&results_path);
+        let _ = tokio::fs::remove_file(&results_path).await;
         return;
     }
 
@@ -307,8 +307,8 @@ pub(super) async fn run_docs(
             .join("_drafts")
             .join(format!("docs-run-{run8}"));
         let trash = std::path::Path::new(&vault.root_path).join(".trash");
-        let _ = std::fs::create_dir_all(&trash);
-        let _ = std::fs::rename(&src, trash.join(format!("docs-run-{run8}")));
+        let _ = tokio::fs::create_dir_all(&trash).await;
+        let _ = tokio::fs::rename(&src, trash.join(format!("docs-run-{run8}"))).await;
     }
     let _ = ctx.vault.scan(vault.id).await;
 
@@ -348,5 +348,5 @@ pub(super) async fn run_docs(
     if sum_err.is_some() {
         finalize_run(&reg, &repo, &run_id).await;
     }
-    let _ = std::fs::remove_file(&results_path);
+    let _ = tokio::fs::remove_file(&results_path).await;
 }

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use otto_core::{Error, Result};
@@ -557,13 +557,11 @@ fn is_go_tidy_diff(stdout: &str) -> bool {
     lines.next() == Some(headers.0)
         && lines.next() == Some(headers.1)
         && lines.next().is_some_and(|hunk| {
-            static RE_HUNK: OnceLock<Regex> = OnceLock::new();
-            RE_HUNK
-                .get_or_init(|| {
-                    Regex::new(r"^@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@$")
-                        .expect("valid unified diff hunk pattern")
-                })
-                .is_match(hunk)
+            static RE_HUNK: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"^@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@$")
+                    .expect("valid unified diff hunk pattern")
+            });
+            RE_HUNK.is_match(hunk)
         })
         && lines.any(|line| line.starts_with(['+', '-']))
 }

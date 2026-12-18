@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 import type { Repo, Session } from '../../lib/api/types';
 import type { InboxClass } from '../../lib/statusWords';
 
@@ -57,7 +58,7 @@ function parseTimestamp(ts: string | null | undefined): { at: number; nanos: num
   return { at: Date.parse(ts) || 0, nanos: Number(fraction?.padEnd(6, '0') ?? 0) };
 }
 
-const INBOX_COLLATOR = new Intl.Collator();
+const INBOX_COLLATOR = getCollator();
 
 /** Compare activity timestamps once per row. Break ties by id so a refresh
  *  that brings the same rows in a different order doesn't move them. */

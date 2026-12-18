@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // Pure overlay/matching helpers for E-08 (Inline AI Review Overlay in DiffViewer).
 // Maps active review draft comments (ReviewComment[]) and persisted findings
 // (Finding[]) onto normalized (filePath, line) keys and computes total + per-file
@@ -6,7 +7,7 @@
 import type { Finding, FindingSeverity, ReviewComment } from '../../lib/api/types';
 import type { BadgeTone } from '../../lib/status';
 
-const OVERLAY_KEY_COLLATOR = new Intl.Collator();
+const OVERLAY_KEY_COLLATOR = getCollator();
 
 export type AiOverlaySeverity = ReviewComment['severity'] | FindingSeverity;
 

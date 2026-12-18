@@ -1,10 +1,11 @@
+import { getNumberFormat } from '../../lib/intlCache.ts';
 // perf K8s R5: the log viewer's capped line buffer, appended IN PLACE.
 // `lines.concat(add)` per animation frame copied the whole 20k-line buffer
 // (plus a second copy to trim it) ~60×/s while a busy workload streamed; an
 // in-place push + front splice touches only the new lines and the trimmed
 // head. The caller bumps a version counter so the view re-renders.
 
-const LOG_INT_FMT = new Intl.NumberFormat();
+const LOG_INT_FMT = getNumberFormat();
 
 /** Append `add` to `buf` in place and trim the head so at most `cap` lines
  *  remain. Returns the lines trimmed off the head (oldest first) — the

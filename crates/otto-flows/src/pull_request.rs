@@ -333,7 +333,7 @@ fn branch_name(run: &ThreadFlowRun) -> String {
             break;
         }
     }
-    let tail = &run.id[run.id.len().saturating_sub(6)..];
+    let tail = &run.id[run.id.ceil_char_boundary(run.id.len().saturating_sub(6))..];
     let slug = slug.trim_end_matches('-');
     let slug = if slug.is_empty() { "run" } else { slug };
     format!("flow/{slug}-{}", tail.to_lowercase())

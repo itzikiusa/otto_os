@@ -137,9 +137,11 @@ pub fn classify_resume(
             .filter(|n| !is_restart_resumable(n) && !checkpointed_loop(run, n))
             .collect();
         if !unsafe_nodes.is_empty() {
+            let unsafe_ids: std::collections::HashSet<&str> =
+                unsafe_nodes.iter().map(|u| u.id.as_str()).collect();
             // Unknown outcome: mark the steps themselves, settle the rest.
             for n in nodes.iter_mut() {
-                if unsafe_nodes.iter().any(|u| u.id == n.node_id) {
+                if unsafe_ids.contains(n.node_id.as_str()) {
                     n.status = NodeStatus::Error;
                     n.error = Some(
                         "interrupted mid-step by a daemon restart — outcome unknown (this step has external side effects)".into(),

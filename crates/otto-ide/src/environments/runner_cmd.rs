@@ -1,5 +1,6 @@
 //! Command-line and working-directory builders for multi-language IDE Run Configurations.
 
+use std::sync::LazyLock;
 #[path = "runner_cmd_langs.rs"]
 mod runner_cmd_langs;
 #[path = "runner_java.rs"]
@@ -644,7 +645,7 @@ fn build_cpp_runner_cmd(
                 }
             }
             // Compile and run a standalone C or C++ source file cleanly via a temp binary.
-            let is_c = src.to_ascii_lowercase().ends_with(".c");
+            let is_c = crate::scratches::ends_with_ascii_ci(src, ".c");
             let compiler = if is_c {
                 env_map
                     .get("CC")
@@ -716,33 +717,34 @@ fn build_cmake_target_exec_cmd(
 /// `--gtest_filter=`, doctest `--test-case=`, Catch2 the bare test name (BUG-11).
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn cpp_test_filter_arg(cwd: &str, source_path: Option<&str>, filter: &str) -> String {
-    static RE_DOCTEST: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static RE_CATCH_SRC: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static RE_GTEST_SRC: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_DOCTEST: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?m)#\s*include\s*[<"](?:[^>"]*/)?doctest\.h"#)
+            .expect("valid static regex")
+    });
+    static RE_CATCH_SRC: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?m)(?:\b(?:TEST_CASE|SCENARIO|TEMPLATE_TEST_CASE|TEST_CASE_METHOD)\s*\(|#\s*include\s*[<"](?:[^>"]*/)?(?:catch2/|catch\.hpp|catch_amalgamated\.hpp))"#,
+        )
+        .expect("valid static regex")
+    });
+    static RE_GTEST_SRC: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?m)(?:\b(?:TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P)\s*\(|#\s*include\s*[<"]gtest/gtest\.h[>"])"#,
+        )
+        .expect("valid static regex")
+    });
     let src = source_path
         .filter(|s| is_cpp_source_path(s))
         .and_then(|sp| std::fs::read_to_string(Path::new(cwd).join(sp)).ok())
         .unwrap_or_default();
-    let re_doctest = RE_DOCTEST.get_or_init(|| {
-        regex::Regex::new(r#"(?m)#\s*include\s*[<"](?:[^>"]*/)?doctest\.h"#).unwrap()
-    });
+    let re_doctest = &*RE_DOCTEST;
     if re_doctest.is_match(&src) {
         return format!("--test-case={filter}");
     }
     // The same whitespace-tolerant macros as `gutter/compiled.rs`, plus the Catch2 v3
     // (`catch2/`) and v2 single-header (`catch.hpp` / `catch_amalgamated.hpp`) includes.
-    let re_catch = RE_CATCH_SRC.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?m)(?:\b(?:TEST_CASE|SCENARIO|TEMPLATE_TEST_CASE|TEST_CASE_METHOD)\s*\(|#\s*include\s*[<"](?:[^>"]*/)?(?:catch2/|catch\.hpp|catch_amalgamated\.hpp))"#,
-        )
-        .unwrap()
-    });
-    let re_gtest = RE_GTEST_SRC.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?m)(?:\b(?:TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P)\s*\(|#\s*include\s*[<"]gtest/gtest\.h[>"])"#,
-        )
-        .unwrap()
-    });
+    let re_catch = &*RE_CATCH_SRC;
+    let re_gtest = &*RE_GTEST_SRC;
     let (is_catch2, is_gtest) = (re_catch.is_match(&src), re_gtest.is_match(&src));
     let gtest = if is_catch2 != is_gtest {
         is_gtest
@@ -828,13 +830,13 @@ fn collect_cmake_targets_recursive(
     if lower_cm.contains("file(glob") || lower_cm.contains("aux_source_directory") {
         *uses_glob = true;
     }
-    static RE_TARGET: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re_target = RE_TARGET.get_or_init(|| {
+    static RE_TARGET: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?is)\b(add_executable|add_library|target_sources)\s*\(\s*([A-Za-z0-9_.-]+)([^)]*)\)",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
+    let re_target = &*RE_TARGET;
     for cap in re_target.captures_iter(&cmake_text) {
         let idx = match targets.iter().position(|t| t.name == cap[2]) {
             Some(i) => i,
@@ -857,9 +859,10 @@ fn collect_cmake_targets_recursive(
                 .filter_map(|tok| cmake_source_rel(&dir_prefix, tok)),
         );
     }
-    static RE_SUBDIR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re_sub = RE_SUBDIR
-        .get_or_init(|| regex::Regex::new(r"(?is)add_subdirectory\s*\(\s*([^\s)#]+)").unwrap());
+    static RE_SUBDIR: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?is)add_subdirectory\s*\(\s*([^\s)#]+)").expect("valid static regex")
+    });
+    let re_sub = &*RE_SUBDIR;
     for cap in re_sub.captures_iter(&cmake_text) {
         let sub = cap[1].trim_matches(|c| c == '"' || c == '\'');
         if sub.is_empty() || sub.contains("${") || sub.contains("..") {
@@ -955,7 +958,7 @@ pub(crate) fn infer_cmake_target_for_source(
     if uses_glob {
         exe_targets
             .iter()
-            .find(|t| !t.name.to_ascii_lowercase().contains("test"))
+            .find(|t| !crate::scratches::contains_ascii_ci_lower(&t.name, b"test"))
             .or_else(|| exe_targets.first())
             .map(|t| t.name.clone())
     } else {

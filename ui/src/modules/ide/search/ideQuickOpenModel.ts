@@ -1,3 +1,4 @@
+import { compileSafeRegExp } from '../../../lib/regexCache.ts';
 // Pure rules of the IDE quick-open (⌘P / ⇧⇧ / ⌘G / ⌘E): query parsing, the empty
 // query's recent-files list, and the "All" merge that drops a text hit already
 // shown as a symbol. Type-only imports, so Node runs it directly in unit tests.
@@ -106,7 +107,8 @@ export function compileFileMask(rawMask: string): CompiledFileMask | null {
     // **/ can span zero directories, whereas * never crosses a path separator.
     const escaped = clean.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\/?|\*|\?/g,
       (token) => token === '*' ? '[^/]*' : token === '?' ? '.' : '.*');
-    rules.push({ neg, matchPath: clean.includes('/'), re: new RegExp(`^${escaped}$`, 'iu') });
+    const re = compileSafeRegExp(`^${escaped}$`, 'iu');
+    if (re) rules.push({ neg, matchPath: clean.includes('/'), re });
   }
   const compiled: CompiledFileMask | null = rules.length === 0 ? null : (baseName: string, relPath: string): boolean => {
     let included = false;

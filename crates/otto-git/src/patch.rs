@@ -142,7 +142,7 @@ fn build_hunk_patch_dir(
         if hunk_idx < n {
             break;
         }
-        if (f, t) != *blocks.last().expect("non-empty") {
+        if blocks.last() != Some(&(f, t)) {
             hunk_idx -= n;
         }
     }

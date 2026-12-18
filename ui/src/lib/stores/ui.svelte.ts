@@ -2,6 +2,7 @@
 // to localStorage.
 
 import { lsGet, lsSet, ssGet, ssSet, ssRemove } from '../storage';
+import { safeJsonParse } from '../safeJson';
 import {
   ACTIVE_TASK_LAYOUT, clampRail, clampRight, geometryKeys, layoutKey, railKey, RIGHT_MIN,
   savedLayout, savedRail, taskLayout, workspaceLook, type TaskLayout, type WorkspaceLook,
@@ -87,13 +88,7 @@ export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in
 
 /** Read a JSON-encoded value from localStorage, falling back on miss/parse-error. */
 function lsGetJson<T>(key: string, fallback: T): T {
-  const raw = lsGet(key);
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
+  return safeJsonParse<T>(lsGet(key), fallback);
 }
 
 /** A persisted string list (ids): anything that isn't an array of strings —

@@ -1,5 +1,6 @@
 <script lang="ts">
-  const SHARE_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const SHARE_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtShareTime = (ts: string): string => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : SHARE_TIME_FMT.format(d); };
   // Settings → Sharing → Active links: every live share link the caller has
   // minted, across ALL sessions (`GET /auth/shares`), with Revoke per row and

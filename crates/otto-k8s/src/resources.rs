@@ -53,7 +53,16 @@ pub enum Kind {
 
 impl Kind {
     pub fn parse(s: &str) -> Option<Self> {
-        Some(match s.trim().to_ascii_lowercase().as_str() {
+        let trimmed = s.trim();
+        let mut buf = [0u8; 32];
+        if trimmed.len() > buf.len() || !trimmed.is_ascii() {
+            return None;
+        }
+        for (dst, &b) in buf.iter_mut().zip(trimmed.as_bytes()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&buf[..trimmed.len()]).ok()?;
+        Some(match lower {
             "pods" | "pod" | "po" => Kind::Pods,
             "deployments" | "deployment" | "deploy" => Kind::Deployments,
             "statefulsets" | "statefulset" | "sts" => Kind::Statefulsets,

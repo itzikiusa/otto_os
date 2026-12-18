@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParse } from '../safeJson';
   // One model panel (T3 Code's composer model chip): a thin provider rail
   // (★ favorites, then each harness), the provider's models with search,
   // ⌘1–⌘4 and a ☆ per row, a Reasoning column, and the access mode in the
@@ -77,7 +78,7 @@
 
   function readFavs(): string[] {
     try {
-      const v: unknown = JSON.parse(localStorage.getItem(FAV_KEY) ?? '[]');
+      const v: unknown = safeJsonParse<unknown>(localStorage.getItem(FAV_KEY), null);
       return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
     } catch {
       return [];

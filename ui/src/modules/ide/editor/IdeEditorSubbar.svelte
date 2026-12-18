@@ -1,5 +1,6 @@
 <script lang="ts">
-  const SUBBAR_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../../lib/intlCache';
+  const SUBBAR_COLLATOR = getCollator();
   // Locked 30px crumbs row (CLS = 0): path › symbol crumbs, then only what applies to THIS
   // file — Go build tags when it has some, JSON tools for JSON, notices, the selection's
   // Agent / Edit / Wrap — and ONE ⋯ with the rest (ideEditorMoreMenu). Line/column,

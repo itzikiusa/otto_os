@@ -2,6 +2,7 @@
 
 pub mod active_grant;
 pub mod cloudflare;
+pub mod consensus;
 mod dast;
 mod download;
 pub mod edge;
@@ -20,6 +21,7 @@ pub mod routes_discovery;
 pub mod sarif;
 mod sast;
 pub mod schedule;
+pub mod secrets_scanner;
 mod service;
 mod store;
 pub mod triage;

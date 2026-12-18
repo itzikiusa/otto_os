@@ -675,8 +675,13 @@ impl Kubectl {
                 return None;
             }
             let e = classify_failure(program, &out.stderr);
-            (is_credentials_rejected(&e) || out.stderr.to_ascii_lowercase().contains("forbidden"))
-                .then_some(e)
+            (is_credentials_rejected(&e)
+                || out
+                    .stderr
+                    .as_bytes()
+                    .windows(9)
+                    .any(|w| w.eq_ignore_ascii_case(b"forbidden")))
+            .then_some(e)
         }
         let args: Vec<String> = args.into_iter().map(Into::into).collect();
         let argv = self.argv(args.iter().cloned());

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getCollator } from '../../lib/intlCache';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { rowMenu } from '../../lib/rowMenu';
   import { ListSelection } from '../../lib/listSelection.svelte';
@@ -41,7 +42,7 @@
     lsSet(SORT_KEY, next);
   }
 
-  const NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const NAME_COLLATOR = getCollator(undefined, { numeric: true, sensitivity: 'base' });
   const recentRank = $derived.by(() => {
     const map = new Map<string, number>();
     const paths = vault.recentPaths;

@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../lib/safeJson.ts';
 // Browser live-tab autofill & overlay-drain runners extracted from BrowserView
 // so the main view stays below its LOC ratchet and cleanly separated.
 import * as browserApi from '../../lib/api/browser';
@@ -62,7 +63,7 @@ export async function drainOverlayTick(id: string, url: string): Promise<void> {
   if (!raw) return;
   let drained: Array<{ selector: string; outerHtml: string; text: string }>;
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = safeJsonParse<unknown>(raw, null);
     if (!Array.isArray(parsed)) return;
     drained = parsed;
   } catch {

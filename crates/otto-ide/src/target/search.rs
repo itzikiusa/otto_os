@@ -6,7 +6,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use ignore::WalkState;
@@ -990,6 +990,8 @@ pub(super) fn build_matcher(
         .case_insensitive(!case_sensitive)
         .multi_line(true)
         .crlf(true)
+        .size_limit(2 * 1024 * 1024)
+        .dfa_size_limit(2 * 1024 * 1024)
         .build()
         .map_err(|e| Error::Invalid(format!("invalid search pattern: {e}")))
 }
@@ -1038,7 +1040,12 @@ impl CompiledMask {
             }
         }
         rx.push('$');
-        match RegexBuilder::new(&rx).case_insensitive(true).build() {
+        match RegexBuilder::new(&rx)
+            .case_insensitive(true)
+            .size_limit(1 << 20)
+            .dfa_size_limit(1 << 20)
+            .build()
+        {
             Ok(re) => Self::Regex { full_path, re },
             Err(_) => Self::Never,
         }
@@ -3388,24 +3395,26 @@ fn scan_symbols_in_file(
     items: &mut Vec<(i32, IdeSearchItem)>,
     truncated: &mut bool,
 ) {
-    static SYM_RE: OnceLock<Regex> = OnceLock::new();
-    static GO_METHOD_RE: OnceLock<Regex> = OnceLock::new();
-    static SHELL_FN_RE: OnceLock<Regex> = OnceLock::new();
-
-    let sym_re = SYM_RE.get_or_init(|| {
+    static SYM_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^\s*(?:pub(?:\([^)]*\))?\s+|public\s+|private\s+|protected\s+|export\s+|default\s+|async\s+|static\s+|final\s+|abstract\s+)*(?P<kw>fn|func|function|def|class|struct|enum|trait|interface|type|record|const)\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let go_method_re = GO_METHOD_RE.get_or_init(|| {
-        Regex::new(r"^\s*func\s*\([^)]+\)\s*(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap()
+    static GO_METHOD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*func\s*\([^)]+\)\s*(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\(")
+            .expect("valid static regex")
     });
+    static SHELL_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:function\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\)")
+            .expect("valid static regex")
+    });
+
+    let sym_re = &*SYM_RE;
+    let go_method_re = &*GO_METHOD_RE;
     let is_shell =
         full_path.ends_with(".sh") || full_path.ends_with(".bash") || full_path.ends_with(".zsh");
-    let shell_fn_re = SHELL_FN_RE.get_or_init(|| {
-        Regex::new(r"^\s*(?:function\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\)").unwrap()
-    });
+    let shell_fn_re = &*SHELL_FN_RE;
 
     for (idx, line) in text.lines().enumerate() {
         if !line_could_declare_symbol(line, is_shell) {

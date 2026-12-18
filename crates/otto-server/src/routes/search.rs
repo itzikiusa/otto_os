@@ -172,13 +172,15 @@ pub async fn search(
             viewer: (!user.is_root).then(|| user.id.clone()),
             ..Default::default()
         };
+        let q_ascii = q.is_ascii();
+        let q_bytes = q.as_bytes();
         repo.search_keyword(ws_id.as_str(), &q, &filter)
             .await
             .unwrap_or_default()
             .into_iter()
             .take(CAP)
             .map(|(mem, _)| Scored {
-                score: if mem.title.to_lowercase().contains(&q) {
+                score: if contains_ci_lower(&mem.title, &q, q_bytes, q_ascii) {
                     2
                 } else {
                     1
@@ -213,13 +215,14 @@ pub async fn search(
                 let opts = otto_vault::types::SearchOpts {
                     include_snippets: false,
                 };
+                let q_ascii = q_str.is_ascii();
                 vault
                     .search_with_opts(ws.as_str(), v.id, &req, opts)
                     .await
                     .unwrap_or_default()
                     .into_iter()
                     .map(move |h| Scored {
-                        score: if h.title.to_lowercase().contains(&q_str) {
+                        score: if contains_ci_lower(&h.title, &q_str, q_str.as_bytes(), q_ascii) {
                             2
                         } else {
                             1
@@ -258,6 +261,20 @@ pub async fn search(
     });
 
     Ok(Json(all.into_iter().map(|s| s.hit).collect()))
+}
+
+#[inline]
+fn contains_ci_lower(
+    hay: &str,
+    needle_lower: &str,
+    needle_bytes: &[u8],
+    needle_ascii: bool,
+) -> bool {
+    if needle_ascii {
+        otto_sessions::host_util::contains_ascii_icase(hay.as_bytes(), needle_bytes)
+    } else {
+        !hay.is_ascii() && hay.to_lowercase().contains(needle_lower)
+    }
 }
 
 // ---------------------------------------------------------------------------

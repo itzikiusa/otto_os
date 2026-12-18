@@ -1,3 +1,4 @@
+import { formatTime } from '../../lib/intlCache.ts';
 // "Today" on the Home desktop: the glance strip above the widgets — what needs
 // you, what is running, what is next, what you touched recently. Built from
 // data Otto already has (no new endpoints):
@@ -76,7 +77,7 @@ function folderName(cwd: string | null | undefined): string | null {
 }
 
 function timeOfDay(iso: string): string {
-  return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return formatTime(iso, { hour: '2-digit', minute: '2-digit' });
 }
 
 class TodayStore {

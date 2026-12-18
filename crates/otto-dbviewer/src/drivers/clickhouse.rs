@@ -2619,8 +2619,11 @@ fn output_format_sql(sql: &str, format: &str) -> String {
                     let mut column = 1u64;
                     for (offset, ch) in sql.char_indices() {
                         if line == name.span.start.line && column == name.span.start.column {
-                            let end = offset + name.token.to_string().len();
-                            return format!("{}{format}{}", &sql[..offset], &sql[end..]);
+                            let end = offset.saturating_add(name.token.to_string().len());
+                            if let Some(tail) = sql.get(end..) {
+                                return format!("{}{format}{tail}", &sql[..offset]);
+                            }
+                            break;
                         }
                         if ch == '\n' {
                             line += 1;

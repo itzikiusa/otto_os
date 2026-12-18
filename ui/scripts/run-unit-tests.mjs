@@ -39,6 +39,7 @@ const PERF_FILES = new Set([
   'unit/gitRefBudget.test.ts',
   'unit/dbResultBudget.test.ts',
   'unit/ciLogRowsPerf.test.ts',
+  'unit/perfIter1Bench.test.ts',
 ]);
 
 const AUTO_ISOLATE_RE = /\bglobalThis\b|\bDate\.now\s*=|\bprocess\.env\b/;

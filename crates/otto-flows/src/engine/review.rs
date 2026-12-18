@@ -822,20 +822,21 @@ impl Stage<'_> {
         };
         let mut known = self.known_issues().await?;
         let mut fix = false;
+        let questions_by_id: std::collections::HashMap<&str, _> =
+            snap.questions.iter().map(|q| (q.id.as_str(), q)).collect();
+        let mut known_set: std::collections::HashSet<String> = known.iter().cloned().collect();
         for (finding, question) in &asked {
-            let accepted = snap
-                .questions
-                .iter()
-                .find(|q| &q.id == question)
-                .is_none_or(|q| {
-                    q.status == QuestionStatus::Dismissed
-                        || q.answer
-                            .as_deref()
-                            .is_some_and(|a| a.to_lowercase().contains("accept"))
-                });
+            let accepted = questions_by_id.get(question.as_str()).is_none_or(|q| {
+                q.status == QuestionStatus::Dismissed
+                    || q.answer.as_deref().is_some_and(|a| {
+                        a.as_bytes()
+                            .windows(6)
+                            .any(|w| w.eq_ignore_ascii_case(b"accept"))
+                    })
+            });
             if !accepted {
                 fix = true;
-            } else if !known.contains(finding) {
+            } else if known_set.insert(finding.clone()) {
                 known.push(finding.clone());
             }
         }
@@ -962,16 +963,22 @@ impl Stage<'_> {
                 if !self.live(snap) {
                     return Ok(false);
                 }
+                let done_task_sessions: std::collections::HashMap<&str, &Option<String>> = snap
+                    .tasks
+                    .iter()
+                    .filter(|t| t.status == TaskStatus::Done)
+                    .map(|t| (t.id.as_str(), &t.assigned_session_id))
+                    .collect();
                 for f in &mut snap.findings {
                     if f.round <= round
                         && f.status == FindingStatus::Assigned
-                        && let Some(task) = snap.tasks.iter().find(|t| {
-                            Some(&t.id) == f.assigned_task_id.as_ref()
-                                && t.status == TaskStatus::Done
-                        })
+                        && let Some(session_id) = f
+                            .assigned_task_id
+                            .as_deref()
+                            .and_then(|id| done_task_sessions.get(id))
                     {
                         f.status = FindingStatus::Fixed;
-                        f.fixer_session_id.clone_from(&task.assigned_session_id);
+                        f.fixer_session_id.clone_from(session_id);
                         f.updated_at = Utc::now();
                     }
                 }

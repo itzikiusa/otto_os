@@ -12,6 +12,7 @@
 //!
 //! Errors are [`ArgoError`]s whose text says what to do next.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use otto_netguard::Guard;
@@ -175,10 +176,27 @@ pub fn precheck(url: &Url, allow_private: bool) -> AResult<()> {
     }
 }
 
-/// The HTTP client of a guard: same-origin redirects only, each hop
-/// re-checked; no credential and no cookie store in it.
+/// Pooled HTTP client per guard profile (`Strict` vs `AllowLocal`): same-origin
+/// redirects only, each hop re-checked; no credential and no cookie store in it.
+/// Strictly isolates `AllowLocal` from `Strict` into separate `OnceLock` slots
+/// so TLS roots and keep-alive pools are reused without weakening SSRF isolation.
 fn http_client(allow_private: bool) -> AResult<reqwest::Client> {
+    static STRICT: OnceLock<reqwest::Client> = OnceLock::new();
+    static LOCAL: OnceLock<reqwest::Client> = OnceLock::new();
     let guard = Guard::for_fetch(false, allow_private);
+    let slot = if guard == Guard::AllowLocal {
+        &LOCAL
+    } else {
+        &STRICT
+    };
+    if let Some(c) = slot.get() {
+        return Ok(c.clone());
+    }
+    let built = build_http_client_uncached(guard)?;
+    Ok(slot.get_or_init(|| built).clone())
+}
+
+fn build_http_client_uncached(guard: Guard) -> AResult<reqwest::Client> {
     let redirect = reqwest::redirect::Policy::custom(move |attempt| {
         let same_origin = attempt
             .previous()
@@ -310,7 +328,12 @@ impl ArgoClient {
         }
         let hint = if e.is_timeout() {
             "Argo CD did not answer in time. Check that it is running and reachable from this Mac."
-        } else if detail.contains("certificate") || detail.to_ascii_lowercase().contains("tls") {
+        } else if detail.contains("certificate")
+            || detail
+                .as_bytes()
+                .windows(3)
+                .any(|w| w.eq_ignore_ascii_case(b"tls"))
+        {
             "The TLS handshake failed. Check the server's certificate (an internal CA must be trusted by macOS)."
         } else {
             "Check the URL and that the server is reachable from this Mac."
@@ -441,5 +464,35 @@ mod tests {
             status_error(StatusCode::FORBIDDEN, "/x", b"{}"),
             ArgoError::Permission(_)
         ));
+    }
+
+    #[test]
+    fn pooled_http_client_beats_uncached_by_over_10x() {
+        // Warm both policy profiles.
+        let _ = http_client(false).unwrap();
+        let _ = http_client(true).unwrap();
+
+        const ITERS: usize = 64;
+        let t_uncached = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let c = build_http_client_uncached(Guard::Strict).unwrap();
+            std::hint::black_box(c);
+        }
+        let uncached_ns = t_uncached.elapsed().as_nanos().max(1);
+
+        let t_pooled = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let c = http_client(false).unwrap();
+            std::hint::black_box(c);
+        }
+        let pooled_ns = t_pooled.elapsed().as_nanos().max(1);
+        let speedup = uncached_ns / pooled_ns;
+        eprintln!(
+            "otto-argocd http_client benchmark ({ITERS} iters): uncached={uncached_ns}ns pooled={pooled_ns}ns speedup={speedup}x"
+        );
+        assert!(
+            speedup >= 10,
+            "expected >=10x speedup from pooled reqwest::Client, got {speedup}x (uncached={uncached_ns}ns, pooled={pooled_ns}ns)"
+        );
     }
 }

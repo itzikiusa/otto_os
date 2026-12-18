@@ -82,7 +82,7 @@
   const canAdmin = $derived(auth.can('design', 'admin'));
 
   let providers = $state.raw<Media3dProvider[]>([]);
-  let presets = $state<GameAssetPreset[]>([]);
+  let presets = $state.raw<GameAssetPreset[]>([]);
   let loadingProviders = $state(true);
   let loadingPresets = $state(true);
   let providersError = $state<string | null>(null);

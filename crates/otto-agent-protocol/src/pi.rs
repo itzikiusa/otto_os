@@ -376,7 +376,9 @@ impl PiDriver {
                 chrono::Utc::now(),
             ));
         }
-        let (id, text, started_at) = self.thought.as_mut().expect("set above");
+        let Some((id, text, started_at)) = self.thought.as_mut() else {
+            return;
+        };
         text.push_str(delta);
         let mut it = item(
             id.clone(),
@@ -409,7 +411,9 @@ impl PiDriver {
                 chrono::Utc::now(),
             ));
         }
-        let (id, text, started_at) = self.message.as_mut().expect("set above");
+        let Some((id, text, started_at)) = self.message.as_mut() else {
+            return;
+        };
         text.push_str(delta);
         let mut it = item(
             id.clone(),

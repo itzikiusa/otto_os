@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { formatBytes } from '../../lib/metric-format';
+  import { formatBytes } from '../../lib/metric-format'; import { formatNumber } from '../../lib/intlCache';
   import { pluralNoun } from '../../lib/plural';
   import Badge from '../../lib/components/Badge.svelte';
   // Object structure: a columns table (name/type/nullable/default/key), primary
@@ -694,7 +694,7 @@
         <h2 class="mono">{detail.name}</h2>
         <span class="kind-chip">{detail.kind}</span>
         {#if detail.row_count != null}
-          <span class="rowcount">{detail.row_count.toLocaleString()} {pluralNoun(detail.row_count, 'row')}</span>
+          <span class="rowcount">{formatNumber(detail.row_count)} {pluralNoun(detail.row_count, 'row')}</span>
         {/if}
       </div>
       <div class="st-head-actions">

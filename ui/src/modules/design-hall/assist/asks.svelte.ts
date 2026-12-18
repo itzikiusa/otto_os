@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // What the person asked Otto, per turn / variants run. The daemon's turn
 // record carries the agent's side (status, summary, citations, findings) but
 // not the request text, so the Otto panel remembers the asks it sent — and the
@@ -28,7 +29,7 @@ const CAP = 300;
 function read(): Ask[] {
   try {
     const raw = localStorage.getItem(STORE_KEY);
-    const v = raw ? (JSON.parse(raw) as unknown) : [];
+    const v: unknown = safeJsonParse<unknown>(raw, []);
     return Array.isArray(v) ? (v as Ask[]).filter((a) => a && typeof a.key === 'string') : [];
   } catch {
     return [];

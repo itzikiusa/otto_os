@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../../lib/intlCache';
   // Review a stopped recording as an editable workflow draft (backlog X4).
   // Everything here is local until Create: change a build number (a second
   // build replaces the recorded one), drop steps, add a condition, preview the
@@ -47,7 +48,7 @@
   const edits = $derived<DraftEdits>({ name, values, excluded: excludedSet, conditions });
   const lines = $derived(preview(draft, edits));
   const issues = $derived(problems(draft, edits));
-  const when = $derived(new Date(stored.recordedAt).toLocaleString());
+  const when = $derived(formatDateTime(stored.recordedAt));
   const toggle = (id: string, on: boolean) => {
     excluded = on ? excluded.filter((x) => x !== id) : [...excluded, id];
   };

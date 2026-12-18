@@ -118,8 +118,13 @@ fn ack_reply(
 /// for an em dash, other spacing) — say which workflow actually runs.
 fn matched_name_note(typed: &str, actual: &str) -> Option<String> {
     let typed = typed.trim();
-    (typed.to_lowercase() != actual.trim().to_lowercase())
-        .then(|| format!("ℹ️ No workflow is named exactly \"{typed}\" — matched **{actual}**."))
+    let actual_trimmed = actual.trim();
+    let differs = if typed.is_ascii() && actual_trimmed.is_ascii() {
+        !typed.eq_ignore_ascii_case(actual_trimmed)
+    } else {
+        typed.to_lowercase() != actual_trimmed.to_lowercase()
+    };
+    differs.then(|| format!("ℹ️ No workflow is named exactly \"{typed}\" — matched **{actual}**."))
 }
 
 /// A reply that refuses an explicit trigger (logged at warn by the caller).
@@ -651,6 +656,9 @@ fn contains_ci(haystack: &str, needle: &str) -> bool {
         }
         return false;
     }
+    if haystack.is_ascii() && !needle.is_ascii() {
+        return false;
+    }
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
@@ -731,7 +739,10 @@ pub fn parse_workflow_command(text: &str) -> Option<WorkflowCommand> {
         }
     }
 
-    if fields.get("action").map(|s| s.to_lowercase()) != Some("workflow".to_string()) {
+    if !fields
+        .get("action")
+        .is_some_and(|s| s.eq_ignore_ascii_case("workflow"))
+    {
         return None;
     }
     let name = fields.get("name").cloned().unwrap_or_default();

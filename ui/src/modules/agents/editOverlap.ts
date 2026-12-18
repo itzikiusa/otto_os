@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 import type { Repo, Session, Turn, TurnItem } from '../../lib/api/types';
 
 type Edit = { path: string; time: number; patch?: string; turn: string; tool: string; truncated?: boolean; source: object };
@@ -138,7 +139,7 @@ export function localEditFiles(
   return { loaded, files };
 }
 
-const EDIT_OVERLAP_COLLATOR = new Intl.Collator();
+const EDIT_OVERLAP_COLLATOR = getCollator();
 
 export function sharedEdits(
   rows: readonly { session: Session; stale: boolean }[], repos: readonly Pick<Repo, 'workspace_id' | 'path'>[], records: Input, now: number,

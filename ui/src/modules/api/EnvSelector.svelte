@@ -24,7 +24,7 @@
   // for new rows) — renaming the row sends `secret_renames` so the stored
   // value follows the new name instead of being deleted.
   interface VarRow { key: string; value: string; secret: boolean; touched: boolean; storedKey: string | null; }
-  let rows: VarRow[] = $state([]);
+  let rows: VarRow[] = $state.raw([]);
 
   function startEdit(env: ApiEnvironment): void {
     editing = editing === env.id ? null : env.id;

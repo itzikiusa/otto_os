@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // Runs are per project (review I3-03). Switching away from a project used to drop
 // the run's handle while the process kept running — no output, no Stop, nothing
 // that could list it again. Now the live run is PARKED under the project's target
@@ -92,7 +93,7 @@ export function setParkedRunCurrentKey(fn: () => string): void {
 
 function readParked(): ParkedRun[] {
   try {
-    const raw = JSON.parse(ssGet(PARKED_RUNS_KEY) ?? '[]') as unknown;
+    const raw: unknown = safeJsonParse<unknown>(ssGet(PARKED_RUNS_KEY), []);
     return Array.isArray(raw) ? (raw as ParkedRun[]).filter((p) => p && typeof p.runId === 'string' && typeof p.targetKey === 'string') : [];
   } catch {
     return [];

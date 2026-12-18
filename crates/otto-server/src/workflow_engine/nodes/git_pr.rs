@@ -141,7 +141,7 @@ pub(in crate::workflow_engine) async fn execute(
     // Draft (+ optionally open) a PR per resolved repo. A per-repo failure
     // (no diff / open error) becomes a note + a skipped entry, so one bad
     // repo never sinks the others.
-    let mut prs: Vec<Value> = Vec::new();
+    let mut prs: Vec<Value> = Vec::with_capacity(resolved.len());
     let mut opened_n: u64 = 0;
     for (repo_id, worktree, base) in &resolved {
         let repo = match ctx.git_store.get_repo(repo_id).await {
@@ -195,7 +195,7 @@ pub(in crate::workflow_engine) async fn execute(
                     logs.push(format!(
                         "git_pr: committed leftover worktree changes on {} ({})",
                         repo.name,
-                        &sha[..sha.len().min(9)]
+                        &sha[..sha.floor_char_boundary(9)]
                     ));
                     logs.extend(hooks_note.take());
                 }

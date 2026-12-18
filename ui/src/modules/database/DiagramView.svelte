@@ -17,6 +17,7 @@
   import { SvelteSet } from 'svelte/reactivity';
   import Icon from '../../lib/components/Icon.svelte';
   import { escapeHtml } from '../../lib/html';
+  import { downloadBlob } from '../../lib/downloadBlob';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -397,15 +398,10 @@
         accent: cs.getPropertyValue('--accent').trim() || 'blue',
       },
     });
-    const blob = new Blob([svg], { type: 'image/svg+xml' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${(schemaLabel || 'diagram').replace(/[^a-zA-Z0-9._-]/g, '_')}.svg`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    downloadBlob(
+      new Blob([svg], { type: 'image/svg+xml' }),
+      `${(schemaLabel || 'diagram').replace(/[^a-zA-Z0-9._-]/g, '_')}.svg`,
+    );
   }
   function zoomBy(factor: number): void {
     zoom = Math.min(2, Math.max(0.25, +(zoom * factor).toFixed(3)));

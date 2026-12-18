@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../lib/intlCache';
   import { scrollBehavior } from '../../lib/motion';
   import { plural } from '../../lib/plural';
   // One automation, edited in the main area: an ordered list of saved requests
@@ -622,7 +623,7 @@
         >
           {#snippet emptyView()}<p class="sub-empty">No runs yet.</p>{/snippet}
           {#each runs as savedRun (savedRun.id)}
-            <button class="run-row" class:sel={historyRun?.id === savedRun.id} onclick={() => void openHistoryRun(savedRun.id)} title={new Date(savedRun.created_at).toLocaleString()}>
+            <button class="run-row" class:sel={historyRun?.id === savedRun.id} onclick={() => void openHistoryRun(savedRun.id)} title={formatDateTime(savedRun.created_at)}>
               {RUN_STATUS[savedRun.status]} · {savedRun.steps_total ?? savedRun.report.steps.length} steps · {rel(savedRun.created_at)}
             </button>
           {/each}

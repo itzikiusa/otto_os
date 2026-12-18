@@ -108,7 +108,7 @@ impl LocalGit {
                     ..
                 } = &mut collected;
                 for sha in &commits {
-                    let short = &sha[..sha.len().min(7)];
+                    let short = &sha[..sha.floor_char_boundary(7)];
 
                     // 1. Touched files and new blob OIDs (diff-tree --raw -z).
                     for (status, dst_oid, path) in raw_by_commit.remove(sha).unwrap_or_default() {

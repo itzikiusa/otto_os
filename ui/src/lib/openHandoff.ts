@@ -1,3 +1,4 @@
+import { formatTime } from './intlCache.ts';
 import { mount, unmount } from 'svelte';
 import AgentHandoff from './components/AgentHandoff.svelte';
 import { ws, SCRATCH_WORKSPACE_ID } from './stores/workspace.svelte';
@@ -22,7 +23,7 @@ export function openHandoff(source: HandoffSource) {
   const app = mount(AgentHandoff, {
     target: document.body,
     props: {
-      source, targets, sessionId, workspaceName: workspace.name, capturedAt: new Date().toLocaleTimeString(),
+      source, targets, sessionId, workspaceName: workspace.name, capturedAt: formatTime(Date.now()),
       inScope: () => ws.currentId === scope && owner === auth.me?.id && auth.can('agents', 'edit') && location.hash === route,
       onclose() {
         if (!open) return;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime, formatNumber } from '../../lib/intlCache';
   import { formatBytes } from '../../lib/metric-format';
   import { focusOnMount } from '../../lib/focusOnMount';
   // The expandable cell viewer: full value in a modal, SQL formatting toggle,
@@ -138,7 +139,7 @@
         const ms = Number.parseInt(hexMs, 16);
         if (Number.isFinite(ms)) {
           const d = new Date(ms);
-          if (!Number.isNaN(d.getTime())) items.push({ k: 'Timestamp (UTC)', v: d.toISOString() }, { k: 'Local', v: d.toLocaleString() });
+          if (!Number.isNaN(d.getTime())) items.push({ k: 'Timestamp (UTC)', v: d.toISOString() }, { k: 'Local', v: formatDateTime(d) });
         }
       }
       return { label: 'UUID', items };
@@ -153,7 +154,7 @@
           label: raw.length === 10 ? 'Unix epoch (s)' : 'Unix epoch (ms)',
           items: [
             { k: 'UTC', v: d.toISOString() },
-            { k: 'Local', v: d.toLocaleString() },
+            { k: 'Local', v: formatDateTime(d) },
           ],
         };
       }
@@ -165,7 +166,7 @@
         return {
           label: 'Timestamp',
           items: [
-            { k: 'Local', v: d.toLocaleString() },
+            { k: 'Local', v: formatDateTime(d) },
             { k: 'UTC', v: d.toISOString() },
             { k: 'Epoch ms', v: String(d.getTime()) },
           ],
@@ -263,7 +264,7 @@
           {/if}
         </div>
       {:else if bytes}
-        <div class="cv-binary">Binary · {bytes.length.toLocaleString()} {bytes.length === 1 ? 'byte' : 'bytes'} · Read-only hex</div>
+        <div class="cv-binary">Binary · {formatNumber(bytes.length)} {bytes.length === 1 ? 'byte' : 'bytes'} · Read-only hex</div>
       {:else if flow.viewer.binary}
         <div class="cv-binary">Read-only · The full bytes are unavailable. Check whether this result is shortened or masked.</div>
       {/if}

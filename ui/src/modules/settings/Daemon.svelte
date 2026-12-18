@@ -1,5 +1,6 @@
 <script lang="ts">
-  const DAEMON_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../lib/intlCache';
+  const DAEMON_COLLATOR = getCollator();
   import { announce, announceShown } from '../../lib/announce.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { sectionLabel } from './sections';

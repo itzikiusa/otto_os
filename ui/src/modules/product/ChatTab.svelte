@@ -1,6 +1,7 @@
 <script lang="ts">
-  const CHAT_COLLATOR = new Intl.Collator();
-  const CHAT_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { getCollator, getDateTimeFormat } from '../../lib/intlCache';
+  const CHAT_COLLATOR = getCollator();
+  const CHAT_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtChatTime = (ts: string): string => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : CHAT_TIME_FMT.format(d); };
   import { rel } from '../../lib/stores/now.svelte';
   // ChatTab — the story Chat (the former Chat and Refine tabs, merged), a list

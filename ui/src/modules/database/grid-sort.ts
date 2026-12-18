@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // The results grid's in-memory sort over the filtered view (C-218: several
 // keys — Shift+click a header adds one). Type-aware per key: numeric compare
 // within a numeric group (exact for plain decimal strings), then one
@@ -26,7 +27,7 @@ function sortScalar(v: unknown): unknown {
 
 // ONE collator for every comparison: `localeCompare(…, { sensitivity })`
 // built a fresh collator per call in JSC — ~1.5 s to sort 100k strings.
-const SORT_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' });
+const SORT_COLLATOR = getCollator(undefined, { sensitivity: 'base' });
 
 /** `base` ordered by `keys` (first key first; a tie falls to the next, then to the original order). */
 export function sortView<T extends { row: unknown[] }>(base: readonly T[], keys: readonly SortKey[]): T[] {

@@ -56,7 +56,7 @@
     draftCtl?.abort();
   });
 
-  let branches: BranchInfo[] = $state([]);
+  let branches: BranchInfo[] = $state.raw([]);
   /** Why the branch list failed to load — shown inline (the selects would
    *  otherwise sit empty with Create silently disabled). */
   let branchesError = $state<string | null>(null);
@@ -67,7 +67,7 @@
   let source = $state('');
   let target = $state('');
   /** Target choices: local branches plus remote-only ones (`prTargetNames`). */
-  let targetNames: string[] = $state([]);
+  let targetNames: string[] = $state.raw([]);
   let title = $state(untrack(() => initialDraft?.title ?? ''));
   let description = $state(untrack(() => initialDraft?.description ?? ''));
   /** The repo's PR template the description was prefilled with (G-348). */
@@ -100,9 +100,9 @@
   // Reviewers (optional): chips + provider-backed typeahead. When the
   // collaborator lookup fails (no account, unsupported plan, network), the
   // input degrades to free text — names are passed through verbatim.
-  let reviewers: string[] = $state([]);
+  let reviewers: string[] = $state.raw([]);
   let revQuery = $state('');
-  let revSuggestions: Collaborator[] = $state([]);
+  let revSuggestions: Collaborator[] = $state.raw([]);
   let revLookupFailed = $state(false);
   /** Keyboard-highlighted suggestion (combobox active option). */
   let revActive = $state(0);

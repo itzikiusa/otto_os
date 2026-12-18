@@ -128,7 +128,11 @@ pub(crate) fn parse(xhtml: &str) -> Result<Node, String> {
                 return Err("a stray `]]>` in text".into());
             }
             let text = decode(raw)?;
-            stack.last_mut().unwrap().children.push(text_node(text));
+            stack
+                .last_mut()
+                .ok_or("internal parser stack underflow")?
+                .children
+                .push(text_node(text));
             i += end;
             continue;
         }
@@ -136,7 +140,7 @@ pub(crate) fn parse(xhtml: &str) -> Result<Node, String> {
             let end = body.find("]]>").ok_or("an unterminated CDATA section")?;
             stack
                 .last_mut()
-                .unwrap()
+                .ok_or("internal parser stack underflow")?
                 .children
                 .push(text_node(body[..end].to_string()));
             i += 9 + end + 3;
@@ -165,7 +169,11 @@ pub(crate) fn parse(xhtml: &str) -> Result<Node, String> {
             if open.name != name {
                 return Err(format!("`</{name}>` closes `<{}>`", open.name));
             }
-            stack.last_mut().unwrap().children.push(open);
+            stack
+                .last_mut()
+                .ok_or("internal parser stack underflow")?
+                .children
+                .push(open);
             continue;
         }
         let (tag, self_closing) = match tag.strip_suffix('/') {
@@ -188,7 +196,11 @@ pub(crate) fn parse(xhtml: &str) -> Result<Node, String> {
             text: String::new(),
         };
         if self_closing {
-            stack.last_mut().unwrap().children.push(node);
+            stack
+                .last_mut()
+                .ok_or("internal parser stack underflow")?
+                .children
+                .push(node);
         } else {
             // `stack[0]` is `#root`, so `stack.len()` is the open depth.
             if stack.len() > MAX_DEPTH {
@@ -203,7 +215,9 @@ pub(crate) fn parse(xhtml: &str) -> Result<Node, String> {
         let open: Vec<String> = stack[1..].iter().map(|n| format!("<{}>", n.name)).collect();
         return Err(format!("unclosed {}", open.join(" ")));
     }
-    Ok(stack.pop().unwrap())
+    stack
+        .pop()
+        .ok_or_else(|| "internal parser stack underflow".into())
 }
 
 /// Index of the `>` ending the tag at the start of `s`, skipping quoted values.

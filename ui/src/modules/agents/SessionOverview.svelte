@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getNumberFormat } from '../../lib/intlCache';
   import type { Session } from '../../lib/api/types';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Modal from '../../lib/components/Modal.svelte';
@@ -49,7 +50,7 @@
     if (canUsage) untrack(() => void sessionUsage.loadWorkspace(id));
   });
   const usageAt = $derived(canUsage && sessionUsage.available ? sessionUsage.workspaceReadAt[usageWs] : null);
-  const cost = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 3 });
+  const cost = getNumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 3 });
   // A split can have focus while the route still names its sibling. A
   // same-hash navigation then does nothing, so explicitly focus the pane.
   function openSession(session: Session) {

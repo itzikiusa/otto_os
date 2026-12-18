@@ -48,7 +48,7 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { untrack } from 'svelte'; import { getDateTimeFormat } from '../../lib/intlCache';
   import { announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
   import { plural } from '../../lib/plural';
@@ -101,7 +101,7 @@
   const failure = $derived(apiClient.lastError);
   /** Set when this tab shows a history entry's stored response (not a send). */
   const fromHistory = $derived(apiClient.responseFromHistory);
-  const RESP_HIST_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const RESP_HIST_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   function historyWhen(at: string): string { const d = new Date(at); return Number.isNaN(d.getTime()) ? at : RESP_HIST_FMT.format(d); }
   // ── Pretty-print: memoized + 1 MB auto ceiling (+ on-demand large format) ──
   let manualFormatted = $state.raw<{ body: string; parsed: unknown; pretty: string } | null>(null);

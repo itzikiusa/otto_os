@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use sysinfo::{
@@ -40,6 +40,39 @@ impl Drop for OwnerLock {
         // `fileglob` refcount on this `O_CLOEXEC` descriptor before `execve`.
         let _ = self.0.unlock();
     }
+}
+
+/// Pooled loopback-only HTTP client for local collector readiness probes
+/// (`127.0.0.1`, `no_proxy`, 1s timeout). Isolated from the external archive
+/// download client.
+fn readiness_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(1))
+                .build()
+                .map_err(|e| format!("build collector readiness client: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Pooled external HTTP client for downloading pinned collector release
+/// archives (300s timeout). Kept strictly separate from the loopback readiness
+/// client.
+fn download_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(300))
+                .build()
+                .map_err(|e| format!("build collector download client: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 pub(crate) struct Collector {
@@ -256,10 +289,7 @@ impl Collector {
             health: format!("http://127.0.0.1:{health_port}"),
             metrics: format!("http://127.0.0.1:{metrics_port}/metrics"),
         };
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(1))
-            .build()?;
+        let client = readiness_client()?;
         for _ in 0..60 {
             if !collector.alive() {
                 bail!("collector exited before readiness; verify the local ClickHouse engine is available");
@@ -402,12 +432,10 @@ async fn install(dir: &Path) -> Result<std::path::PathBuf> {
         }
     }
     let archive = install_dir.join("download.tar.gz");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()?;
+    let client = download_client()?;
     let url = format!("https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v{VERSION}/otelcol-contrib_{VERSION}_{platform}.tar.gz");
     download_and_extract_archive(
-        &client,
+        client,
         &url,
         &install_dir,
         &archive,
@@ -928,5 +956,32 @@ mod archive_cleanup_tests {
         let (p1, p2, p3) = three_ports().expect("bind 3 ephemeral ports");
         assert!(p1 != 0 && p2 != 0 && p3 != 0);
         assert!(p1 != p2 && p2 != p3 && p1 != p3);
+    }
+
+    #[test]
+    fn pooled_readiness_client_reuses_and_beats_per_call_build() {
+        let _ = readiness_client().expect("warm readiness client");
+        const ITERS: usize = 64;
+        let t_uncached = Instant::now();
+        for _ in 0..ITERS {
+            let c = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(1))
+                .build()
+                .unwrap();
+            std::hint::black_box(c);
+        }
+        let uncached_ns = t_uncached.elapsed().as_nanos().max(1);
+
+        let t_pooled = Instant::now();
+        for _ in 0..ITERS {
+            let c = readiness_client().unwrap().clone();
+            std::hint::black_box(c);
+        }
+        let pooled_ns = t_pooled.elapsed().as_nanos().max(1);
+        assert!(
+            pooled_ns < uncached_ns,
+            "pooled client ({pooled_ns}ns) should be dramatically faster than uncached ({uncached_ns}ns)"
+        );
     }
 }

@@ -1,3 +1,4 @@
+import { getNumberFormat } from '../intlCache.ts';
 // Binary stays base64 in query results, keys and exports. Only opt-in blob
 // columns can use this text projection, never arbitrary base64-looking strings.
 import { textToBase64 } from '../b64.ts';
@@ -80,7 +81,7 @@ export function restoreBlobDraft(source: string, draft: string): string {
 }
 
 const BLOB_ENCODER = new TextEncoder();
-const BLOB_INT_FMT = new Intl.NumberFormat();
+const BLOB_INT_FMT = getNumberFormat();
 
 export function blobDraftError(draft: string, json: boolean, type?: string | null): string | null {
   if (controls.test(draft)) return 'Text must contain valid UTF-8 without binary controls.';

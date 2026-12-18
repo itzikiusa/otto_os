@@ -1,7 +1,8 @@
 <script lang="ts" module>
+  import { getDateTimeFormat } from '../../lib/intlCache';
   // Scope unsent WebSocket message drafts per workspace+tab so switching
   // streaming tabs never leaks a message onto a different server (UX #67).
-  const STREAM_FULL_FMT = new Intl.DateTimeFormat(undefined, {
+  const STREAM_FULL_FMT = getDateTimeFormat(undefined, {
     year: 'numeric',
     month: 'numeric',
     day: 'numeric',

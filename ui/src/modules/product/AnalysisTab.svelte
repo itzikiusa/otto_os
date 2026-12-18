@@ -1,7 +1,7 @@
 <script lang="ts">
   // Analysis tab — multi-provider per-lens config, summarizer select, live polling.
-  const ANALYSIS_COLLATOR = new Intl.Collator(); import { rel } from '../../lib/stores/now.svelte';
-  import type { Poller } from '../../lib/poll';
+  const ANALYSIS_COLLATOR = getCollator(); import { rel } from '../../lib/stores/now.svelte';
+  import type { Poller } from '../../lib/poll'; import { getCollator } from '../../lib/intlCache';
   import { pageLiveQuery } from '../../lib/pagePoll.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import { untrack } from 'svelte';
   import { product } from '../../lib/stores/product.svelte';

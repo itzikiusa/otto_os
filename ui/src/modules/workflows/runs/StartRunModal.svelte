@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParse } from '../../../lib/safeJson';
   // Start a run (ux.md §7): a form built from the Start step's inputs (else
   // the chat trigger's keys), "Run again with these inputs" pre-filled from an
   // earlier run, what the run will touch and where its result goes — the form
@@ -34,7 +35,7 @@
   function loadRecentInputs(wfId: string): RecentInputEntry[] {
     try {
       const raw = localStorage.getItem(RECENT_PREFIX + wfId);
-      const parsed = raw ? JSON.parse(raw) : [];
+      const parsed = safeJsonParse<unknown>(raw, []);
       return Array.isArray(parsed) ? parsed.slice(0, 5) : [];
     } catch {
       return [];
@@ -62,7 +63,7 @@
   function loadDraft(wfId: string): FormState | null {
     try {
       const raw = sessionStorage.getItem(DRAFT_PREFIX + wfId);
-      return raw ? (JSON.parse(raw) as FormState) : null;
+      return safeJsonParse<FormState | null>(raw, null);
     } catch {
       return null;
     }

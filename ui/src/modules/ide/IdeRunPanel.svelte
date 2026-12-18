@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   // Structured Test Runner & Streaming Output panel: the tests are the list of
   // a ListDetail nested in the tool window (suites are tree nodes, a failed
   // test keeps Debug and Fix with Agent and its message), beside
@@ -131,8 +132,8 @@
     }
   }
 
-  const RUN_TIME_FMT = new Intl.DateTimeFormat(undefined, { timeStyle: 'short' });
-  const RUN_DATETIME_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' });
+  const RUN_TIME_FMT = getDateTimeFormat(undefined, { timeStyle: 'short' });
+  const RUN_DATETIME_FMT = getDateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' });
   function sessionTime(s: IdeTestSession): string {
     const when = new Date(s.started_at);
     if (Number.isNaN(when.getTime())) return s.started_at;

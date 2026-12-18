@@ -448,7 +448,9 @@ impl Detect<'_> {
         for s in &self.l[i..i + len] {
             let s = s.trim_start();
             if let Some(st) = layer_state(s) {
-                ids.insert(&s[..12]);
+                if let Some(id) = s.get(..12) {
+                    ids.insert(id);
+                }
                 match st {
                     "Pushed" => pushed += 1,
                     "Pull complete" => pulled += 1,
@@ -1286,10 +1288,9 @@ enum Front {
 /// Angular / Vite / webpack / esbuild output lines.
 fn frontend_line(line: &str) -> Option<Front> {
     let t = line.trim();
-    let low = t.to_ascii_lowercase();
-    if low.contains("chunk files") && t.contains('|')
-        || low.starts_with("initial total")
-        || low.starts_with("lazy chunk files")
+    if (crate::reads::contains_ascii_ci(t, "chunk files") && t.contains('|'))
+        || crate::reads::starts_with_ascii_ci(t, "initial total")
+        || crate::reads::starts_with_ascii_ci(t, "lazy chunk files")
     {
         return Some(Front::Header);
     }

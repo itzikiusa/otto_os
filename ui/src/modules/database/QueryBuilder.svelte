@@ -3,7 +3,7 @@
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { announce } from '../../lib/announce.svelte';
   import { historyKeyAction, isTextEntry } from '../../lib/undoredo';
-  import { DocHistory } from './builder/history';
+  import { DocHistory } from './builder/history'; import { safeJsonParse } from '../../lib/safeJson';
   // Visual query builder for the SQL engines (MySQL · PostgreSQL · ClickHouse).
   //
   //  ┌ tables ┐┌──────────── canvas: table cards + drawn JOINs ─────────────┐
@@ -305,8 +305,8 @@
   function stepHistory(action: 'undo' | 'redo'): void {
     if (rewrite || textOnly) return;
     const json = history.step(action);
-    if (!json) return;
-    ({ tables, edges, clauses, db: selectedDb } = JSON.parse(json) as BuilderDoc);
+    const doc = safeJsonParse<BuilderDoc | null>(json, null);
+    if (doc) ({ tables, edges, clauses, db: selectedDb } = doc);
   }
   let rootEl = $state<HTMLDivElement | null>(null);
   /** ⌘= ⌘− ⌘0 anywhere in the builder outside text; F on the canvas fits. */

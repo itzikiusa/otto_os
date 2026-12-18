@@ -1,6 +1,7 @@
 <script module lang="ts">
-  const GHA_INT_FMT = new Intl.NumberFormat();
-  const GHA_TIME_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
+  import { getDateTimeFormat, getNumberFormat } from '../../../lib/intlCache';
+  const GHA_INT_FMT = getNumberFormat();
+  const GHA_TIME_FMT = getDateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
 </script>
 
 <script lang="ts">

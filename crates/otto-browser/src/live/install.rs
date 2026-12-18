@@ -600,7 +600,8 @@ async fn install_inner(
     if !executable(&dest.join(pin.exe)) {
         return Err("archive does not contain the expected executable".into());
     }
-    std::fs::write(dest.join(INSTALLED_MARKER), &digest)
+    tokio::fs::write(dest.join(INSTALLED_MARKER), &digest)
+        .await
         .map_err(|e| format!("write install marker: {e}"))?;
     let final_dir = build_dir(data_dir, pin);
     let _ = tokio::fs::remove_dir_all(&final_dir).await;

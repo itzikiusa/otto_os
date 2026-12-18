@@ -105,8 +105,12 @@
         let url = u;
         if (kk === 'pdf') {
           // Re-type the bytes: the frame only ever renders them as a PDF.
-          const bytes = await (await fetch(u)).blob();
-          if (u.startsWith('blob:')) URL.revokeObjectURL(u);
+          let bytes: Blob;
+          try {
+            bytes = await (await fetch(u)).blob();
+          } finally {
+            if (u.startsWith('blob:')) URL.revokeObjectURL(u);
+          }
           url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
         }
         if (!live) {

@@ -25,7 +25,7 @@
   }
   let { canAdmin, onclose, onchanged }: Props = $props();
 
-  let providers = $state<TtsProvider[]>([]);
+  let providers = $state.raw<TtsProvider[]>([]);
   let loading = $state(true);
   let error = $state<string | null>(null);
   let editing = $state<TtsProvider | 'new' | null>(null);

@@ -1,5 +1,6 @@
 <script lang="ts" module>
-  const GOOPT_US_INT_FMT = new Intl.NumberFormat('en-US');
+  import { getNumberFormat } from '../../../lib/intlCache';
+  const GOOPT_US_INT_FMT = getNumberFormat('en-US');
 </script>
 
 <script lang="ts">

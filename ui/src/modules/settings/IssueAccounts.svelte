@@ -1,5 +1,6 @@
 <script lang="ts">
-  const IA_DATE_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const IA_DATE_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric' });
   import { onDestroy } from 'svelte';
   import { nowMinute } from '../../lib/stores/now.svelte';
   import { originChanged } from './credentialOrigin';

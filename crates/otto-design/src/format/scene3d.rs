@@ -877,14 +877,38 @@ fn check_color(at: &str, c: &str) -> Result<(), Error> {
 /// Parse a validated colour into linear-ish 0..1 RGB (sRGB values as-is —
 /// Blender's Principled Base Color socket expects sRGB-encoded floats from the
 /// UI, which is what agents author).
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex_byte(hi: u8, lo: u8) -> u8 {
+    match (hex_nibble(hi), hex_nibble(lo)) {
+        (Some(h), Some(l)) => (h << 4) | l,
+        _ => 0,
+    }
+}
+
 fn rgb(c: &str) -> (f64, f64, f64) {
-    let hex = c.trim_start_matches('#');
+    let hex = c.trim_start_matches('#').as_bytes();
+    if !hex.iter().all(u8::is_ascii_hexdigit) {
+        return (0.0, 0.0, 0.0);
+    }
     let (r, g, b) = if hex.len() == 3 {
-        let d = |i: usize| u8::from_str_radix(&hex[i..i + 1].repeat(2), 16).unwrap_or(0);
-        (d(0), d(1), d(2))
+        let d = |b: u8| hex_nibble(b).map_or(0, |n| n * 0x11);
+        (d(hex[0]), d(hex[1]), d(hex[2]))
+    } else if hex.len() >= 6 {
+        (
+            hex_byte(hex[0], hex[1]),
+            hex_byte(hex[2], hex[3]),
+            hex_byte(hex[4], hex[5]),
+        )
     } else {
-        let d = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0);
-        (d(0), d(2), d(4))
+        (0, 0, 0)
     };
     (
         f64::from(r) / 255.0,
@@ -1597,5 +1621,19 @@ add_group(\"g\", \"g\", [\"b\", \"t\"])
         assert!(py.contains("add_object(\"hero\", \"Hero\", \"gltf\""));
         // The attachment id never reaches the script (no fs path surface).
         assert!(!py.contains("01HXYZ"));
+    }
+
+    #[test]
+    fn rgb_survives_short_and_multibyte_utf8_inputs() {
+        assert_eq!(rgb("#fff"), (1.0, 1.0, 1.0));
+        assert_eq!(rgb("#00ff00"), (0.0, 1.0, 0.0));
+        // Short / malformed / multi-byte UTF-8 inputs across 3-byte and 6-byte boundaries must never panic.
+        assert_eq!(rgb(""), (0.0, 0.0, 0.0));
+        assert_eq!(rgb("#a"), (0.0, 0.0, 0.0));
+        assert_eq!(rgb("#1234"), (0.0, 0.0, 0.0));
+        assert_eq!(rgb("#éa"), (0.0, 0.0, 0.0)); // 3 bytes with multi-byte char
+        assert_eq!(rgb("#🔥ab"), (0.0, 0.0, 0.0)); // 6 bytes with 4-byte emoji
+        assert_eq!(rgb("#中文"), (0.0, 0.0, 0.0)); // 6 bytes of CJK
+        assert_eq!(rgb("#שלו"), (0.0, 0.0, 0.0)); // 6 bytes of Hebrew
     }
 }

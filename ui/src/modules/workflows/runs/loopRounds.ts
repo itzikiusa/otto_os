@@ -1,3 +1,4 @@
+import { compileSafeRegExp, escapeRegExp } from '../../../lib/regexCache.ts';
 // Loop round grouping, loop position lines, and named waiting threads for the
 // run page (re-exported from stepOrder.ts; unit-tested in
 // ui/unit/workflowStepOrder.test.ts). Pure.
@@ -160,15 +161,8 @@ function reviewFindingsCount(
   return sum > 0 ? { count: sum, word: 'findings' } : null;
 }
 
-const reviewAssocReCache = new Map<string, RegExp>();
-function getReviewAssocRe(stepId: string): RegExp {
-  let re = reviewAssocReCache.get(stepId);
-  if (!re) {
-    if (reviewAssocReCache.size >= 64) reviewAssocReCache.clear();
-    re = new RegExp(`^${stepId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}#(\\d+)\\.(\\d+)#review\\.(\\d+)$`);
-    reviewAssocReCache.set(stepId, re);
-  }
-  return re;
+function getReviewAssocRe(stepId: string): RegExp | null {
+  return compileSafeRegExp(`^${escapeRegExp(stepId)}#(\\d+)\\.(\\d+)#review\\.(\\d+)$`);
 }
 
 /** Group a `loop` step's checkpoints and children into per-round blocks in
@@ -216,7 +210,7 @@ export function groupLoopRounds(
   const stepByIterName = new Map<string, number>();
 
   for (const cp of loopCps) {
-    const assoc = reviewAssocRe.exec(cp.node_id);
+    const assoc = reviewAssocRe?.exec(cp.node_id) ?? null;
     if (!assoc) {
       if (cp.thread_id && !stepByIterThread.has(`${cp.iteration}\0${cp.thread_id}`)) stepByIterThread.set(`${cp.iteration}\0${cp.thread_id}`, cp.step_index);
       const nameKey = `${cp.iteration}\0${cp.name.toLowerCase()}`;

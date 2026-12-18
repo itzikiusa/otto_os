@@ -573,8 +573,10 @@ impl MemoriesRepo {
             return Ok(Vec::new());
         }
         if items.len() == 1 {
-            let nm = items.into_iter().next().unwrap();
-            return Ok(vec![self.save_one(ws, by, nm, fts).await?]);
+            if let Some(nm) = items.into_iter().next() {
+                return Ok(vec![self.save_one(ws, by, nm, fts).await?]);
+            }
+            return Ok(Vec::new());
         }
         for nm in &items {
             validate_visibility(&nm.visibility)?;

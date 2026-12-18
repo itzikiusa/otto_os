@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { announce } from '../../lib/announce.svelte';
+  import { announce } from '../../lib/announce.svelte'; import { getNumberFormat } from '../../lib/intlCache';
   import { plural } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
@@ -37,7 +37,7 @@
   }
   let { cluster, onjumptopic }: Props = $props();
 
-  const INT_FMT = new Intl.NumberFormat();
+  const INT_FMT = getNumberFormat();
   const guarded = $derived(cluster.read_only || cluster.environment === 'prod');
   const lagClass = (lag: number): 'lag-high' | 'lag-warn' | '' => lag >= 1000 ? 'lag-high' : lag > 0 ? 'lag-warn' : '';
 

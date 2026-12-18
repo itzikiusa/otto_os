@@ -424,7 +424,7 @@
             {#if f.linked_test}<Badge tone="ok" label="Test" title={f.linked_test} />{/if}
             {#if f.jira_key}
               {#if isHttpUrl(f.jira_url)}
-                <a class="chip fb-artifact fb-jira" href={f.jira_url} target="_blank" rel="noreferrer">{f.jira_key}</a>
+                <a class="chip fb-artifact fb-jira" href={f.jira_url} target="_blank" rel="noopener noreferrer">{f.jira_key}</a>
               {:else}
                 <Badge tone="ok" label={f.jira_key} />
               {/if}

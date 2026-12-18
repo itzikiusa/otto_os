@@ -1,9 +1,10 @@
+import { getNumberFormat } from '../../lib/intlCache.ts';
 // Display text for the Kafka figures the daemon reports as "unknown" with
 // `null`: cluster throughput before two watermark sweeps exist, and a
 // consumer group's lag that could not be (or is not yet) computed. Unknown
 // must never render as a hard 0 — that read as "no traffic" / "caught up".
 
-const BROKER_INT_FMT = new Intl.NumberFormat();
+const BROKER_INT_FMT = getNumberFormat();
 
 /** Overview throughput: `null` rate → "measuring…" while samples are still
  *  arriving, "—" when the metrics request failed. */

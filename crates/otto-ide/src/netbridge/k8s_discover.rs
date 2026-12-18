@@ -276,7 +276,7 @@ async fn run_kubectl_json(spec: &IdeK8sSpec, resource: &str) -> Result<Value> {
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let first = stderr.lines().next().unwrap_or("kubectl failed").trim();
-        if stderr.to_ascii_lowercase().contains("forbidden") {
+        if crate::scratches::contains_ascii_ci_lower(&stderr, b"forbidden") {
             return Err(Error::Forbidden(format!("cluster RBAC: {first}")));
         }
         return Err(Error::Upstream(format!("kubectl get {resource}: {first}")));

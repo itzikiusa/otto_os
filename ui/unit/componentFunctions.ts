@@ -1,6 +1,9 @@
 import { readFileSync, statSync } from 'node:fs';
 import { Script } from 'node:vm';
 import ts from 'typescript';
+import * as intlCache from '../src/lib/intlCache.ts';
+import * as safeJson from '../src/lib/safeJson.ts';
+import * as regexCache from '../src/lib/regexCache.ts';
 
 const scriptCache = new Map<string, Script>();
 
@@ -25,7 +28,32 @@ export function componentFunctions(path: URL, names: string[], state: Record<str
     script = new Script(js, { filename: path.pathname });
     scriptCache.set(key, script);
   }
-  const context: Record<string, any> = { Error, setTimeout, clearTimeout, ...state };
+  const context: Record<string, any> = {
+    Error,
+    setTimeout,
+    clearTimeout,
+    ...intlCache,
+    ...safeJson,
+    ...regexCache,
+    downloadBlob(blob: Blob, filename: string) {
+      const urlApi = context.URL ?? URL;
+      const doc = context.document;
+      const blobUrl = urlApi.createObjectURL(blob);
+      const a = doc?.createElement?.('a');
+      if (a) {
+        a.href = blobUrl;
+        a.download = filename;
+        doc.body?.appendChild?.(a);
+        try { a.click?.(); } finally {
+          a.remove?.();
+          (context.setTimeout ?? setTimeout)(() => urlApi.revokeObjectURL?.(blobUrl), 1000);
+        }
+      } else {
+        (context.setTimeout ?? setTimeout)(() => urlApi.revokeObjectURL?.(blobUrl), 1000);
+      }
+    },
+    ...state,
+  };
   if (imports) context.require = (name: string) => {
     if (!Object.hasOwn(imports, name)) throw new Error(`Missing fixture import: ${name}`);
     return imports[name];

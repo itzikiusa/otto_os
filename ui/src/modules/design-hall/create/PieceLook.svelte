@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParse } from '../../../lib/safeJson';
   // One made piece, large — turn it with a finger — and, for a person, what
   // shows it can move: its moves as plain buttons ("Stand", "Walk", "Run",
   // from the clips the model really carries), the first one playing as soon
@@ -71,7 +72,7 @@
     if (!info.hasSkeleton) return;
     let seen: string[] = [];
     try {
-      seen = JSON.parse(localStorage.getItem(SEEN_KEY) ?? '[]') as string[];
+      seen = safeJsonParse<string[]>(localStorage.getItem(SEEN_KEY), []);
     } catch {
       /* none seen */
     }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getNumberFormat } from '../../lib/intlCache';
   import { plural } from '../../lib/plural';
   import { pollWhileVisible } from '../../lib/poll';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -67,7 +68,7 @@
 
   const esc = escapeHtml;
   const LEVEL_RE = /(^|\s)(ERROR|WARN|WARNING)(?=\s)/g;
-  const COUNT_FMT = new Intl.NumberFormat();
+  const COUNT_FMT = getNumberFormat();
   /** `raw` (search, Copy) keeps the whole line; only the rendered html is
    *  clipped at MAX_LINE_CHARS. The byte budget bounds the total. */
   function makeLogLine(raw: string, id = nextLineId++): LogLine {

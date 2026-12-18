@@ -342,7 +342,10 @@ pub async fn screen(
             Ok(t) => (t, None),
             Err(e) => (String::new(), Some(e.to_string())),
         };
-        let queued = r.recap.as_ref().unwrap().enqueue(
+        let Some(recap) = r.recap.as_ref() else {
+            return;
+        };
+        let queued = recap.enqueue(
             req.capture_epoch,
             RecapEventData::Screen {
                 source_id: req.source_id.clone(),

@@ -1,5 +1,6 @@
 <script lang="ts" module>
-  const CHART_FULL_FMT = new Intl.DateTimeFormat(undefined, {
+  import { getDateTimeFormat } from '../intlCache';
+  const CHART_FULL_FMT = getDateTimeFormat(undefined, {
     year: 'numeric',
     month: 'numeric',
     day: 'numeric',

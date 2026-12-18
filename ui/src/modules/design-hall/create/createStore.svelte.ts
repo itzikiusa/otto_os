@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // Create's shared state. Module-level on purpose: the work a person started
 // keeps being watched while they browse elsewhere in the app, and every
 // Create screen picks it up again (the jobs themselves run in the daemon).
@@ -41,7 +42,7 @@ const READY_FOR_MS = 86_400_000;
 
 function readLooked(): Record<string, true> {
   try {
-    const ids = JSON.parse(localStorage.getItem(LOOKED_KEY) ?? '[]') as string[];
+    const ids = safeJsonParse<string[]>(localStorage.getItem(LOOKED_KEY), []);
     return Object.fromEntries(ids.map((id) => [id, true as const]));
   } catch {
     return {};
@@ -50,7 +51,7 @@ function readLooked(): Record<string, true> {
 
 function readPending(): Record<string, CreationMeta> {
   try {
-    return JSON.parse(localStorage.getItem(PENDING_KEY) ?? '{}') as Record<string, CreationMeta>;
+    return safeJsonParse<Record<string, CreationMeta>>(localStorage.getItem(PENDING_KEY), {});
   } catch {
     return {};
   }

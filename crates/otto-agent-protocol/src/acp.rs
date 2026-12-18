@@ -1440,7 +1440,9 @@ impl AcpDriver {
                 }
             });
         }
-        let seg = self.state.segment.as_mut().expect("set above");
+        let Some(seg) = self.state.segment.as_mut() else {
+            return;
+        };
         seg.text.push_str(text);
         if emit_deltas {
             step.push(DriverEvent::TextDelta {
@@ -1453,7 +1455,9 @@ impl AcpDriver {
             return;
         }
         let item = {
-            let seg = self.state.segment.as_ref().expect("set above");
+            let Some(seg) = self.state.segment.as_ref() else {
+                return;
+            };
             self.segment_item(seg, true)
         };
         step.push(DriverEvent::TurnItem(item));

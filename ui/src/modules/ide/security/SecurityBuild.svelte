@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../../lib/intlCache';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { onMount } from 'svelte';
   import { jenkinsApi } from '../../../lib/api/jenkins';
@@ -64,7 +65,7 @@
       <button class="btn small" type="button"
         onclick={() => onadd(`Jenkins · ${name} · ${job.trim()} #${b.number} · ${status} · ${new Date(b.timestamp).toISOString()}`,
           { controllerId: controller, job: job.trim(), number: b.number })}>
-        Add #{b.number} · {status} · {new Date(b.timestamp).toLocaleString()}
+        Add #{b.number} · {status} · {formatDateTime(b.timestamp)}
       </button>
     {/each}
   </div>

@@ -327,13 +327,13 @@ async fn read_inline_mockup_capped(path: &std::path::Path, max_chars: usize) -> 
 }
 
 fn is_text_mockup(mime: &str, filename: &str) -> bool {
-    let m = mime.to_lowercase();
-    m == "text/vnd.mermaid"
-        || m == "text/html"
-        || m == "text/markdown"
-        || m == "text/plain"
-        || filename.to_lowercase().ends_with(".mmd")
-        || filename.to_lowercase().ends_with(".md")
+    let fb = filename.as_bytes();
+    mime.eq_ignore_ascii_case("text/vnd.mermaid")
+        || mime.eq_ignore_ascii_case("text/html")
+        || mime.eq_ignore_ascii_case("text/markdown")
+        || mime.eq_ignore_ascii_case("text/plain")
+        || (fb.len() >= 4 && fb[fb.len() - 4..].eq_ignore_ascii_case(b".mmd"))
+        || (fb.len() >= 3 && fb[fb.len() - 3..].eq_ignore_ascii_case(b".md"))
 }
 
 /// Assemble the bounded context string. Text mockups are inlined; the whole

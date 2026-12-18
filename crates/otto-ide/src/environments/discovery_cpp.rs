@@ -3,7 +3,7 @@
 //! (`.uproject` / `.uplugin`).
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::Value;
@@ -205,9 +205,10 @@ pub(crate) fn parse_cmake_presets(json_text: &str) -> CmakePresetsSummary {
 }
 
 pub(crate) fn parse_cmake_project_name(cmake_text: &str) -> Option<String> {
-    static RE_PROJ: OnceLock<Regex> = OnceLock::new();
-    let re = RE_PROJ
-        .get_or_init(|| Regex::new(r"(?i)\bproject\s*\(\s*([A-Za-z_][A-Za-z0-9_.-]*)").unwrap());
+    static RE_PROJ: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bproject\s*\(\s*([A-Za-z_][A-Za-z0-9_.-]*)").expect("valid static regex")
+    });
+    let re = &*RE_PROJ;
     for line in cmake_text.lines() {
         let code = line.split('#').next().unwrap_or("");
         if let Some(cap) = re.captures(code) {
@@ -218,10 +219,11 @@ pub(crate) fn parse_cmake_project_name(cmake_text: &str) -> Option<String> {
 }
 
 pub(crate) fn parse_cmake_executables(cmake_text: &str) -> Vec<String> {
-    static RE_EXE: OnceLock<Regex> = OnceLock::new();
-    let re = RE_EXE.get_or_init(|| {
-        Regex::new(r"(?i)\badd_executable\s*\(\s*([A-Za-z_][A-Za-z0-9_.-]*)").unwrap()
+    static RE_EXE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\badd_executable\s*\(\s*([A-Za-z_][A-Za-z0-9_.-]*)")
+            .expect("valid static regex")
     });
+    let re = &*RE_EXE;
     let mut targets = Vec::new();
     for line in cmake_text.lines() {
         let code = line.split('#').next().unwrap_or("");
@@ -403,9 +405,9 @@ fn discover_meson(
     let Some(raw) = read_head(&meson_build) else {
         return false;
     };
-    static RE_PROJ: OnceLock<Regex> = OnceLock::new();
+    static RE_PROJ: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"project\s*\(\s*'([^']+)'").expect("valid static regex"));
     let name = RE_PROJ
-        .get_or_init(|| Regex::new(r"project\s*\(\s*'([^']+)'").unwrap())
         .captures(&raw)
         .map(|c| c[1].to_string())
         .unwrap_or_else(|| proj_name.to_string());
@@ -457,8 +459,10 @@ fn discover_meson(
 // ── 4. Make (`Makefile` / `GNUmakefile`) ────────────────────────────────────
 
 pub(crate) fn parse_makefile_targets(text: &str) -> Vec<String> {
-    static RE_TGT: OnceLock<Regex> = OnceLock::new();
-    let re = RE_TGT.get_or_init(|| Regex::new(r"^([A-Za-z_][A-Za-z0-9_.-]*)\s*:[^=]").unwrap());
+    static RE_TGT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^([A-Za-z_][A-Za-z0-9_.-]*)\s*:[^=]").expect("valid static regex")
+    });
+    let re = &*RE_TGT;
     let mut targets = Vec::new();
     for line in text.lines() {
         if line.starts_with('\t') || line.starts_with(' ') || line.starts_with('#') {

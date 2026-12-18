@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // Pure ranking, summary and routing helpers for the Phase 2 Home live widgets
 // (`PrQueueBox.svelte` and `AutomationsBox.svelte`). Kept free of Svelte / DOM
 // imports so `node --test` exercises them directly.
@@ -17,7 +18,7 @@ import { homeWorkflowRun } from '../homeWorkflowRun.ts';
 
 export const DEFAULT_BOX_ROW_LIMIT = 8;
 
-const BOX_COLLATOR = new Intl.Collator();
+const BOX_COLLATOR = getCollator();
 
 function parseTime(iso: string | null | undefined): number {
   if (!iso) return 0;

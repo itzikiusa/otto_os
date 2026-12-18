@@ -1,3 +1,4 @@
+import { getNumberFormat } from '../../../lib/intlCache.ts';
 // Go Optimization tool window (IdeGoOptPanel): the kept view state per project and the
 // pure helpers the panel draws from. The state survives leaving the IDE, switching
 // projects, a reload and a restart (localStorage, one entry per project root).
@@ -144,7 +145,7 @@ export function flameFocus(root: GoFlameNode, zoom: readonly string[]): { node: 
 
 export interface FlameRect { node: GoFlameNode; depth: number; x: number; w: number; path: string[] }
 
-const US_NUM_FMT = new Intl.NumberFormat('en-US');
+const US_NUM_FMT = getNumberFormat('en-US');
 
 /** Icicle layout of `root`'s subtree: x and w are shares (0..1) of `root.value`; rects
  *  narrower than `minW` are dropped (with their children). */

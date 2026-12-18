@@ -7,6 +7,7 @@
 </script>
 
 <script lang="ts">
+  import { formatDateTime } from '../../../lib/intlCache';
   // A newer version of the source an adopted design came from (a Product
   // story attachment or a Canvas board). The daemon keeps it aside as a
   // one-version `sync-…` run — it is NOT an agent variant, so it reads as
@@ -83,7 +84,7 @@
     <div class="head">
       <Icon name="refresh" size={14} />
       <strong>Newer version from {from}</strong>
-      <span class="dim">{new Date(version.created_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}</span>
+      <span class="dim">{formatDateTime(version.created_at, { dateStyle: 'medium', timeStyle: 'short' })}</span>
     </div>
     {#if accepted}
       <p class="dim"><Icon name="check" size={12} /> Accepted.</p>

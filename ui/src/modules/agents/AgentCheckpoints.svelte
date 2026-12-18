@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime, formatTime } from '../../lib/intlCache';
   import { onDestroy, onMount } from 'svelte';
   import { ApiError } from '../../lib/api/client';
   import type { Session } from '../../lib/api/types';
@@ -193,7 +194,7 @@
     <label>Recorded edit
       <select class="input" value={record?.key ?? ''} disabled={saving} onchange={e => { clear(); index = 0; key = e.currentTarget.value; }}>
         {#each edits as r}
-          <option value={r.key}>{r.session.title} · {r.path.slice(r.root.length + 1)} · {new Date(r.edit.time).toLocaleTimeString()}</option>
+          <option value={r.key}>{r.session.title} · {r.path.slice(r.root.length + 1)} · {formatTime(r.edit.time)}</option>
         {/each}
       </select>
     </label>
@@ -203,7 +204,7 @@
       <p>This edit needs manual review. Otto requires a complete patch for one existing file.</p>
     {:else}
       {@const r = selection}
-      <p dir="auto">{r.path}<br />{r.session.title} · {new Date(r.edit.time).toLocaleString()} · Turn {r.edit.turn}</p>
+      <p dir="auto">{r.path}<br />{r.session.title} · {formatDateTime(r.edit.time)} · Turn {r.edit.turn}</p>
       {#if chunks.length > 1}
         <label>Change
           <select class="input" value={String(index)} disabled={saving} onchange={e => { clear(); index = Number(e.currentTarget.value); }}>

@@ -507,7 +507,9 @@ fn scan_source_text(
                     kind: IdeDetectedDbKind,
                     op: fn(&Captures) -> &'static str| {
         for cap in re.captures_iter(&code) {
-            let m = cap.get(group).expect("group in pattern");
+            let Some(m) = cap.get(group) else {
+                continue;
+            };
             let (db, name) = match m.as_str().split_once('.') {
                 Some((db, name))
                     if kind == IdeDetectedDbKind::Table && !db.is_empty() && !name.is_empty() =>
@@ -539,7 +541,9 @@ fn scan_source_text(
     }
     for (re, group) in [(&p.redis_call, 2), (&p.redis_fmt_key, 1)] {
         for cap in re.captures_iter(&code) {
-            let m = cap.get(group).expect("group in pattern");
+            let Some(m) = cap.get(group) else {
+                continue;
+            };
             if m.as_str().contains("//") {
                 continue; // a URL, not a key
             }

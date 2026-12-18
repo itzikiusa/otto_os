@@ -1,6 +1,6 @@
 <script lang="ts">
-  const MON_COLLATOR = new Intl.Collator();
-  import { rel } from '../../../lib/stores/now.svelte';
+  const MON_COLLATOR = getCollator();
+  import { rel } from '../../../lib/stores/now.svelte'; import { getCollator } from '../../../lib/intlCache';
   import { rowMenu as rowMenuKeys } from '../../../lib/rowMenu';
   import { loadErrorText } from '../../../lib/loadError';
   import { radioKey } from '../../../lib/radioKey';

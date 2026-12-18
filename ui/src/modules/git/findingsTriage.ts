@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 import type { Finding, FindingSeverity, FindingStatus } from '../../lib/api/types';
 
 // Triage of a long findings board: group (by file, or by severity), sort by
@@ -14,7 +15,7 @@ const SEV_RANK: Record<FindingSeverity, number> = {
   low: 3,
   info: 4,
 };
-const PATH_COLLATOR = new Intl.Collator();
+const PATH_COLLATOR = getCollator();
 const sevRank = (s: FindingSeverity): number => SEV_RANK[s] ?? 5;
 
 /** Severity first (critical → info), then file, then line. */

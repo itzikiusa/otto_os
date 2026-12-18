@@ -82,16 +82,16 @@ pub struct JobList {
     pub next_offset: Option<usize>,
 }
 
-pub(crate) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
-    let nb = needle_lower.as_bytes();
+pub(crate) fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let nb = needle.as_bytes();
     if nb.is_empty() {
-        return true;
+        return Some(0);
     }
     let hb = haystack.as_bytes();
     if nb.len() > hb.len() {
-        return false;
+        return None;
     }
-    let first = nb[0];
+    let first = nb[0].to_ascii_lowercase();
     let first_is_alpha = first.is_ascii_lowercase();
     let last = hb.len() - nb.len();
     for i in 0..=last {
@@ -102,10 +102,21 @@ pub(crate) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
             b == first
         };
         if matched && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(&nb[1..]) {
-            return true;
+            return Some(i);
         }
     }
-    false
+    None
+}
+
+pub(crate) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    find_ascii_ci(haystack, needle_lower).is_some()
+}
+
+pub(crate) fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 /// The tree depth-first, filtered by `q` (case-insensitive, in the full name).

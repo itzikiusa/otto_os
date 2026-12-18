@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../../lib/intlCache';
   // The left timeline / revision / branch list of `IdeComparisonModal` (a list pane).
   import type { CommitInfo, RefBranch } from '../../../lib/api/types';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
@@ -69,7 +70,7 @@
     return 'Change';
   }
 
-  const HIST_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  const HIST_TIME_FMT = getDateTimeFormat(undefined, {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',

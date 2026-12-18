@@ -408,7 +408,9 @@ impl Room {
             if audible && !open {
                 windows.push((at, None));
             } else if !audible && open {
-                windows.last_mut().unwrap().1 = Some(at);
+                if let Some(last) = windows.last_mut() {
+                    last.1 = Some(at);
+                }
             }
             windows.retain(|(_, end)| end.is_none_or(|end| at.saturating_sub(end) < 60000));
         }

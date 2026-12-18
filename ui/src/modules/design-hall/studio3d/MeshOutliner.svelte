@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../../lib/intlCache';
   // Sub-mesh hierarchy outliner + real-time game-dev polygon budget meter.
   // Works for both standalone GLB/glTF/OBJ models and scene3d scenes.
   import Icon from '../../../lib/components/Icon.svelte';
@@ -98,7 +99,7 @@
             type="button"
             class="mo-name"
             onclick={() => onfocus(m.uid)}
-            title={`Focus ${m.name} (${m.triangles.toLocaleString()} tris · ${m.materialName})`}
+            title={`Focus ${m.name} (${formatNumber(m.triangles)} tris · ${m.materialName})`}
           >
             <Icon name="layers" size={12} />
             <span class="mo-n"><span class="mo-h">{m.name.slice(0, m.name.length - tail.length)}</span><span class="mo-t">{tail}</span></span>

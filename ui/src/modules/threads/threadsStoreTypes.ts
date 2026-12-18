@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../lib/safeJson.ts';
 // Shared types and localStorage persistence helpers for threadsStore.svelte.ts.
 
 export type ThreadsLayoutMode = 'single' | 'split' | 'grid';
@@ -91,7 +92,7 @@ export function readThreadsPrefs(): PersistedThreadsPrefs {
   try {
     const raw = localStorage.getItem(THREADS_STORAGE_KEY);
     if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
+    const parsed: unknown = safeJsonParse<unknown>(raw, null);
     return parsed && typeof parsed === 'object' ? (parsed as PersistedThreadsPrefs) : {};
   } catch {
     return {};

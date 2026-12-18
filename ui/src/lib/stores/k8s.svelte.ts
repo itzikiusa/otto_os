@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../safeJson';
 // Kubernetes console store: tool status + installer polling, the cluster list
 // (+ per-cluster capabilities), the workspace selection (cluster / kind /
 // namespace / filter / selected row / drawer tab) and the resource-table cache
@@ -82,12 +83,8 @@ function lsSet(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* optional preference */ }
 }
 function knownNamespaces(clusterId: string): string[] {
-  try {
-    const v = JSON.parse(lsGet(KNOWN_NS_KEY(clusterId)) ?? '[]');
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x !== '') : [];
-  } catch {
-    return [];
-  }
+  const v = safeJsonParse<unknown>(lsGet(KNOWN_NS_KEY(clusterId)), null);
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x !== '') : [];
 }
 
 /** The lowercased text a filter matches against: the columns a user would

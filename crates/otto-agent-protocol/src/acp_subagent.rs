@@ -318,7 +318,9 @@ impl AcpDriver {
                 started_at: Utc::now(),
             });
         }
-        let seg = card.child_segment.as_mut().expect("set above");
+        let Some(seg) = card.child_segment.as_mut() else {
+            return;
+        };
         seg.text.push_str(text);
         let item = build_child_segment_item(&card.item_id, card.turn_id.clone(), seg, true);
         step.push(DriverEvent::TurnItem(item));

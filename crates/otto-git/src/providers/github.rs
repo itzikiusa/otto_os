@@ -737,9 +737,11 @@ fn build_reviewers_and_approvals(
             None => reviewers.push(entry),
         }
     }
+    let mut seen_reviewers: std::collections::HashSet<String> =
+        reviewers.iter().map(|r| r.name.clone()).collect();
     for u in varr(pr, &["requested_reviewers"]) {
         let name = vstr(u, &["login"]);
-        if name.is_empty() || reviewers.iter().any(|r| r.name == name) {
+        if name.is_empty() || !seen_reviewers.insert(name.clone()) {
             continue;
         }
         reviewers.push(PrReviewer {

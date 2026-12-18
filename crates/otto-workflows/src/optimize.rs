@@ -171,8 +171,10 @@ pub fn apply(
         ..*opts
     };
     let built = build(&wf.graph, history, &opts);
+    let applied: std::collections::HashSet<&str> =
+        built.applied.iter().map(String::as_str).collect();
     for id in change_ids {
-        if built.applied.iter().any(|a| a == id) {
+        if applied.contains(id.as_str()) {
             continue;
         }
         let why = built

@@ -3,6 +3,7 @@
 //! bytes are parsed or verified (the plugin's own `check`/`download` follow
 //! any redirect and buffer any size — D-017).
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::{redirect, StatusCode, Url};
@@ -54,7 +55,11 @@ fn test_seam(_: &Url) -> bool {
 }
 
 fn client() -> Result<reqwest::Client, FetchError> {
-    reqwest::Client::builder()
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let built = reqwest::Client::builder()
         .user_agent(concat!("Otto/", env!("CARGO_PKG_VERSION"), " updater"))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(60))
@@ -70,7 +75,8 @@ fn client() -> Result<reqwest::Client, FetchError> {
             }
         }))
         .build()
-        .map_err(|e| FetchError::Refused(format!("could not build the HTTP client: {e}")))
+        .map_err(|e| FetchError::Refused(format!("could not build the HTTP client: {e}")))?;
+    Ok(CLIENT.get_or_init(|| built).clone())
 }
 
 fn net_error(e: reqwest::Error) -> FetchError {

@@ -37,7 +37,7 @@
   let addUrl = $state('');
   let addName = $state('');
   let addAccount = $state('');
-  let accounts: GitAccount[] = $state([]);
+  let accounts: GitAccount[] = $state.raw([]);
   let accountsLoaded = $state(false);
   let accountsError = $state('');
   let busy = $state(false);

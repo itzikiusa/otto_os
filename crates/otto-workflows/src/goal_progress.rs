@@ -931,11 +931,22 @@ pub fn chat_round_lines(goal: &GoalProgress) -> Vec<String> {
     if iterations.is_empty() {
         return Vec::new();
     }
-    let mut lines = Vec::new();
+    let iter_pos_by_criterion: Vec<std::collections::HashMap<u32, usize>> = goal
+        .criteria
+        .iter()
+        .map(|c| {
+            let mut m = std::collections::HashMap::with_capacity(c.history.len());
+            for (idx, pt) in c.history.iter().enumerate() {
+                m.entry(pt.iteration).or_insert(idx);
+            }
+            m
+        })
+        .collect();
+    let mut lines = Vec::with_capacity(iterations.len());
     for iter in iterations {
-        let mut entries = Vec::new();
-        for c in &goal.criteria {
-            let Some(pos) = c.history.iter().position(|p| p.iteration == iter) else {
+        let mut entries = Vec::with_capacity(goal.criteria.len());
+        for (c, pos_map) in goal.criteria.iter().zip(&iter_pos_by_criterion) {
+            let Some(&pos) = pos_map.get(&iter) else {
                 continue;
             };
             let pt = &c.history[pos];

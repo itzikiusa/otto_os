@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../lib/intlCache';
   import { announceShown } from '../../lib/announce.svelte';
   // One file's history, opened from a diff header's ⋯ menu (via `gitBridge`)
   // in History's Detail pane (its header carries the title and Close).
@@ -159,7 +160,7 @@
 
   function when(date: string): string {
     const d = new Date(date);
-    return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
+    return Number.isNaN(d.getTime()) ? '' : formatDateTime(d);
   }
 
   function copySha(e: MouseEvent, c: CommitInfo): void {

@@ -3,6 +3,7 @@
 // are) and cached per device, so the first paint already has it; the More
 // row's open state is remembered per device.
 import { api } from '../api/client';
+import { safeJsonParse } from '../safeJson';
 import type { NavigationCount } from '../api/types';
 import { navBadge } from '../navBadge';
 import { navIdForModule, type SidebarModule, type SidebarSection } from '../sidebar';
@@ -16,12 +17,8 @@ const MORE_KEY = 'otto_sidebar_more_open';
 const BADGED = ['agents', 'threads', 'workflows'];
 
 function cachedUsed(): string[] | null {
-  try {
-    const v: unknown = JSON.parse(lsGet(USED_KEY) ?? 'null');
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : null;
-  } catch {
-    return null;
-  }
+  const v: unknown = safeJsonParse<unknown>(lsGet(USED_KEY), null);
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : null;
 }
 
 class NavUsage {

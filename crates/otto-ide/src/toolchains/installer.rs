@@ -811,7 +811,10 @@ pub(super) async fn ensure_local_uv(
     {
         return Ok(sys_uv);
     }
-    tokio::fs::create_dir_all(uv_bin.parent().unwrap())
+    let uv_parent = uv_bin
+        .parent()
+        .ok_or_else(|| format!("uv binary path has no parent: {}", uv_bin.display()))?;
+    tokio::fs::create_dir_all(uv_parent)
         .await
         .map_err(|e| e.to_string())?;
     let companion_sha = match expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {

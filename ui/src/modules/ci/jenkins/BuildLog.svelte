@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../../lib/intlCache';
   // The build's log (design §4): the structured view — stages → typed blocks
   // → lines, loaded lazily from the daemon's outline (log/logModel) and
   // virtualized (log/LogList) — or Raw, the untouched console, windowed the
@@ -318,7 +319,7 @@
   const EXPAND_ALL_MAX_LINES = 100_000;
   function expandAll(open: boolean): void {
     if (open && (outline?.lines ?? 0) > EXPAND_ALL_MAX_LINES) {
-      toasts.info('This log is too long to open everything at once', `${outline!.lines.toLocaleString()} lines: open the stages you need, or use Find, Filter or Raw.`);
+      toasts.info('This log is too long to open everything at once', `${formatNumber(outline!.lines)} lines: open the stages you need, or use Find, Filter or Raw.`);
       return;
     }
     patch(foldAll(open));
@@ -434,7 +435,7 @@
     <Icon name="search" size={12} />
     <input bind:this={findInput} dir="auto" placeholder="Find in log" aria-label="Find in log" bind:value={findText} oninput={onFind} onkeydown={onFindKey} data-testid="jk-log-find" />
     {#if search && findText}
-      <span class="count mono">{search.loading ? '…' : search.count ? `${view.find.hit + 1}/${search.count.toLocaleString()}` : '0'}</span>
+      <span class="count mono">{search.loading ? '…' : search.count ? `${view.find.hit + 1}/${formatNumber(search.count)}` : '0'}</span>
     {/if}
     {#if !phone}
       {#if search && findText}
@@ -472,8 +473,8 @@
       <span class="grow"></span>
       {#if outline}
         <span class="meta" data-testid="jk-log-count">
-          {#if filterQuery}{filterCount === null ? 'Filtering…' : `${filterCount.toLocaleString()} of ${outline.lines.toLocaleString()} lines`}
-          {:else}{outline.lines.toLocaleString()} lines{/if}
+          {#if filterQuery}{filterCount === null ? 'Filtering…' : `${formatNumber(filterCount)} of ${formatNumber(outline.lines)} lines`}
+          {:else}{formatNumber(outline.lines)} lines{/if}
           {#if downloading}· {formatBytes(outline.fetched)}{outline.total ? ` of ${formatBytes(outline.total)}` : ''}{/if}
         </span>
       {/if}
@@ -490,7 +491,7 @@
     </div>
   {:else if filterQuery}
     <div class="fbanner" data-testid="jk-log-filter-banner">
-      <span class="grow">{filterLabel}{filterCount !== null ? ` · ${filterCount.toLocaleString()} lines` : ''}</span>
+      <span class="grow">{filterLabel}{filterCount !== null ? ` · ${formatNumber(filterCount)} lines` : ''}</span>
       <button type="button" class="icon-btn" onclick={() => patch({ filters: { ...NO_FILTERS } })} aria-label="Clear filters" title="Clear filters"><Icon name="x" size={16} /></button>
     </div>
   {/if}

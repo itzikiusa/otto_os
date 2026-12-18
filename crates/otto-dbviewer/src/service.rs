@@ -1160,11 +1160,9 @@ impl DbViewerService {
             if !config.params.is_object() {
                 config.params = serde_json::json!({});
             }
-            config
-                .params
-                .as_object_mut()
-                .unwrap()
-                .insert("__mysql_local_infile_authorized".into(), Value::Bool(true));
+            if let Some(obj) = config.params.as_object_mut() {
+                obj.insert("__mysql_local_infile_authorized".into(), Value::Bool(true));
+            }
         } else if crate::drivers::mysql::requires_local_infile(statement) {
             // Early actionable error; the driver also checks each statement.
             self.require_local_path_access(conn_id, user_id).await?;
@@ -1222,11 +1220,9 @@ impl DbViewerService {
         if !config.params.is_object() {
             config.params = serde_json::json!({});
         }
-        config
-            .params
-            .as_object_mut()
-            .unwrap()
-            .insert("__mongosh_authorized".into(), Value::Bool(true));
+        if let Some(obj) = config.params.as_object_mut() {
+            obj.insert("__mongosh_authorized".into(), Value::Bool(true));
+        }
         Ok(())
     }
 
@@ -3018,11 +3014,9 @@ impl DbViewerService {
         if snap.enforced() && !crate::access::only_reads(&operations) {
             // Direct nonproduction mutations passed their separate resource gate.
             // Approved changes use another resolver operation entirely.
-            r.config
-                .params
-                .as_object_mut()
-                .unwrap()
-                .remove("__read_only_execution");
+            if let Some(obj) = r.config.params.as_object_mut() {
+                obj.remove("__read_only_execution");
+            }
         }
         if read_only || snap.conn.read_only {
             // Set AFTER the enforced-mode removal above: the MCP path is

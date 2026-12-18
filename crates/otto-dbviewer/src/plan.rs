@@ -96,7 +96,10 @@ fn collect_mysql_tables(v: &Value, out: &mut Vec<PlanNode>) {
                 // table`, or a "Table scan on …" operation label.
                 if access.eq_ignore_ascii_case("ALL")
                     || access.eq_ignore_ascii_case("table")
-                    || operation.to_ascii_lowercase().starts_with("table scan")
+                    || operation
+                        .as_bytes()
+                        .get(..10)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"table scan"))
                 {
                     n.warnings.push("full table scan".into());
                 }

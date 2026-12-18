@@ -1,3 +1,4 @@
+import { getDateTimeFormat } from './intlCache.ts';
 import type { InsightsConfig, InsightsScheduleRow } from './api/types';
 
 export const REPORTS = [
@@ -6,7 +7,7 @@ export const REPORTS = [
   { key: 'monthly', label: 'Monthly', hint: 'Covers the previous calendar month.' },
 ] as const;
 
-const UTC_DATE_FMT = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', dateStyle: 'medium' });
+const UTC_DATE_FMT = getDateTimeFormat(undefined, { timeZone: 'UTC', dateStyle: 'medium' });
 
 // Report dates identify days on the daemon. Only the instant when a new
 // report becomes eligible should move into the viewer's time zone.
@@ -23,13 +24,13 @@ function range(row: InsightsScheduleRow): string {
 function formatInZone(ms: number, zone: string): string | null {
   if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return null;
   try {
-    return new Intl.DateTimeFormat(undefined, {
+    return getDateTimeFormat(undefined, {
       timeZone: zone || 'UTC',
       dateStyle: 'medium',
       timeStyle: 'short',
     }).format(ms);
   } catch {
-    return new Intl.DateTimeFormat(undefined, {
+    return getDateTimeFormat(undefined, {
       timeZone: 'UTC',
       dateStyle: 'medium',
       timeStyle: 'short',

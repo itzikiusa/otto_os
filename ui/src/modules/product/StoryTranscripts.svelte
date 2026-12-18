@@ -1,5 +1,6 @@
 <script lang="ts" module>
-  const TRANSCRIPT_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const TRANSCRIPT_FULL_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtFull = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : TRANSCRIPT_FULL_FMT.format(d); };
 </script>
 

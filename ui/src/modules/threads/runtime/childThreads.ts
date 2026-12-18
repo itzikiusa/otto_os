@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // Threads inside a thread (docs/features/threads-structured-runtime.md
 // "Threads inside a thread"): what the parent's timeline and the sidebar
 // read about a child thread — the daemon's notice markers, the child's
@@ -199,7 +200,7 @@ export function elapsedMs(p: RuntimeProjection | null | undefined, nowMs: number
   return ms >= 0 ? ms : null;
 }
 
-const CHILD_THREAD_COLLATOR = new Intl.Collator();
+const CHILD_THREAD_COLLATOR = getCollator();
 
 /** Threads opened FROM `parentId` (by a person or its agent), oldest first. */
 export function childrenOf(rows: readonly RuntimeSession[], parentId: string): RuntimeSession[] {

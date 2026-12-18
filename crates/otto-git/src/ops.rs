@@ -388,7 +388,7 @@ impl LocalGit {
                 return Some(format!(
                     "couldn't switch back to {origin} ({e}) — your uncommitted changes stay in \
                      `git stash list` (stash {})",
-                    &sha[..sha.len().min(12)]
+                    &sha[..sha.floor_char_boundary(12)]
                 ));
             }
         }

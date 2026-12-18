@@ -152,10 +152,7 @@ pub fn bound_log_text(
         let has_nl = seg.ends_with('\n');
         let line = if has_nl { &seg[..seg.len() - 1] } else { seg };
         if line.len() > max_line_bytes {
-            let mut cut = max_line_bytes;
-            while cut > 0 && !line.is_char_boundary(cut) {
-                cut -= 1;
-            }
+            let cut = line.floor_char_boundary(max_line_bytes);
             let omitted = line.len() - cut;
             omitted_bytes += omitted;
             truncated = true;

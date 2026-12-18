@@ -99,7 +99,7 @@ async fn run_lens_session(
     on_session: Option<&(dyn Fn(&Id) + Send + Sync)>,
 ) -> RunOutcome {
     // Clear any stale output from a previous run.
-    let _ = std::fs::remove_file(out_path);
+    let _ = tokio::fs::remove_file(out_path).await;
 
     // Carry model into meta so SessionManager can inject `--model <name>` for
     // providers that support it (claude/codex); for others it is attribution-only.

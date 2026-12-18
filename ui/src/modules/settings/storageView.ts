@@ -1,3 +1,4 @@
+import { getNumberFormat } from '../../lib/intlCache.ts';
 // Settings → Storage: the view state that must survive leaving the page, a
 // reload and a restart (which category is open, the window chosen per
 // category, the scroll position), plus the last measurement for this app
@@ -6,7 +7,7 @@ import type { StorageCategory, StorageGone, StorageReport } from '../../lib/api/
 import { formatBytes } from '../../lib/metric-format.ts';
 import { pluralNoun } from '../../lib/plural.ts';
 
-const STORAGE_INT_FMT = new Intl.NumberFormat();
+const STORAGE_INT_FMT = getNumberFormat();
 
 export const STORAGE_VIEW_KEY = 'otto.settings.storage.view';
 /** "Older than" choices, in days. */

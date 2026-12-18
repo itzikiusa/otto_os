@@ -1,3 +1,4 @@
+import { formatDate } from '../../lib/intlCache.ts';
 // Live hydration for `![[otto://design/<id>]]` and `![[otto://canvas/<id>]]`
 // transclusion cards in Vault's reading view. Fetches metadata & thumbnails
 // lazily, guards detached DOM / note switches, and revokes blob URLs on teardown.
@@ -84,7 +85,7 @@ export function hydrateOttoTransclusions(host: HTMLElement): () => void {
           if (statusEl) statusEl.textContent = formatCanvasLabel(docFormat);
           if (metaEl) {
             const section = scene.section ? `${scene.section} · ` : '';
-            const updated = scene.updated_at ? new Date(scene.updated_at).toLocaleDateString() : '';
+            const updated = scene.updated_at ? formatDate(scene.updated_at) : '';
             metaEl.textContent = `${section}${updated ? `Updated ${updated}` : `otto://canvas/${id}`}`;
           }
           if (thumbEl && scene.thumbnail && /^data:image\/(?:png|jpeg|webp);base64,/i.test(scene.thumbnail)) {

@@ -795,7 +795,8 @@ fn files_differ(a: &PathBuf, b: &PathBuf) -> std::io::Result<bool> {
 fn install_daemon() -> Result<String, String> {
     let src = bundled_ottod().ok_or("bundled ottod not found next to app binary")?;
     let dst = installed_bin();
-    std::fs::create_dir_all(dst.parent().unwrap()).map_err(|e| e.to_string())?;
+    let dst_parent = dst.parent().ok_or("invalid daemon binary path")?;
+    std::fs::create_dir_all(dst_parent).map_err(|e| e.to_string())?;
     install_binary(&src, &dst)?;
 
     let logs = dirs::home_dir()
@@ -839,7 +840,8 @@ fn install_daemon() -> Result<String, String> {
         logs.display(),
     );
     let pp = plist_path();
-    std::fs::create_dir_all(pp.parent().unwrap()).map_err(|e| e.to_string())?;
+    let pp_parent = pp.parent().ok_or("invalid launchd plist path")?;
+    std::fs::create_dir_all(pp_parent).map_err(|e| e.to_string())?;
     std::fs::write(&pp, plist).map_err(|e| e.to_string())?;
 
     let uid = libc_getuid();
@@ -878,7 +880,9 @@ fn install_daemon() -> Result<String, String> {
     let mut attempt = 0_usize;
     loop {
         let out = std::process::Command::new("launchctl")
-            .args(["bootstrap", &domain, pp.to_str().unwrap()])
+            .arg("bootstrap")
+            .arg(&domain)
+            .arg(&pp)
             .output()
             .map_err(|e| e.to_string())?;
         if out.status.success() {

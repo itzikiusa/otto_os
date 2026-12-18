@@ -1,5 +1,6 @@
 <script module lang="ts">
-  const BLAME_DATE_FMT = new Intl.DateTimeFormat();
+  import { getDateTimeFormat } from '../intlCache';
+  const BLAME_DATE_FMT = getDateTimeFormat();
 </script>
 
 <script lang="ts">

@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>Otto v0.8.4 — 3-Swarm 5-Iteration Live Evidence Monitor</title>
+<style>
+  :root {
+    --bg: #0b1120; --card: #111827; --border: #1e293b; --text: #f1f5f9;
+    --muted: #94a3b8; --sky: #38bdf8; --violet: #a78bfa; --emerald: #34d399;
+    --amber: #fbbf24; --rose: #fb7185;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+         background: var(--bg); color: var(--text); line-height: 1.5; }
+  .wrap { max-width: 1320px; margin: 0 auto; padding: 24px 28px 60px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+           border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 24px; gap: 12px; }
+  h1 { margin: 0; font-size: 26px; letter-spacing: -0.02em; }
+  h2 { margin: 28px 0 12px; font-size: 19px; color: #e2e8f0; }
+  .subtitle { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 22px; }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+  .kpi-label { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  .kpi-val { font-size: 28px; font-weight: 700; margin: 4px 0; }
+  .kpi-sub { font-size: 12px; color: var(--muted); }
+  .progress-bar { height: 7px; background: #1e293b; border-radius: 99px; overflow: hidden; margin-top: 8px; }
+  .progress-fill { height: 100%; border-radius: 99px; }
+  .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(560px, 1fr)); gap: 18px; margin-bottom: 24px; }
+  .chart-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+  .chart-card img { width: 100%; height: auto; border-radius: 8px; display: block; }
+  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; font-size: 13px; }
+  th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+  th { background: #0f172a; color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  .highlight-row { background: rgba(16, 185, 129, 0.09); }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+  .badge-ok { background: rgba(52,211,153,.15); color: var(--emerald); }
+  .badge-run { background: rgba(56,189,248,.18); color: var(--sky); }
+  .badge-wait { background: rgba(148,163,184,.15); color: var(--muted); }
+  .badge-info { background: rgba(167,139,250,.18); color: var(--violet); }
+  .badge-carbon { background: rgba(251,191,36,.18); color: var(--amber); }
+  .muted { color: var(--muted); font-size: 12px; }
+  .ev-grid { display: grid; grid-template-columns: 1fr; gap: 10px; }
+  .ev-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .carbon-card { border-left: 3px solid var(--amber); }
+  .ev-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .ev-body { font-size: 13px; color: #cbd5e1; white-space: pre-wrap; }
+  .ev-code { background: #020617; color: #93c5fd; padding: 8px 10px; border-radius: 6px; font-size: 12px; overflow-x: auto; margin: 8px 0 0; }
+  .release-box { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; display: flex; flex-wrap: wrap; gap: 20px; }
+  .release-item { min-width: 180px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Otto v0.8.4 — 3-Swarm × 5-Iteration Evidence Monitor</h1>
+      <div class="subtitle">Swarm 1: Performance (1k+ target) · Swarm 2: Bug &amp; Correctness (1k+ target) · Swarm 3: Security Scanner vs Snyk &amp; Top SAST/SCA · Advisor: Gemini 4 Carbon</div>
+    </div>
+    <div style="text-align:right">
+      <span class="badge badge-run" style="font-size:13px;padding:4px 12px">IN PROGRESS — ITERATION 2 ACTIVE (ITER 1 SIGNED OFF)</span>
+      <div class="subtitle">Updated: 2026-12-18 10:41:23 · Branch: <code>release/0.8.4-swarms</code></div>
+    </div>
+  </header>
+
+  <section class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">Swarm 1 · Performance</div>
+      <div class="kpi-val" style="color:var(--sky)">774 <span class="muted">/ 1,000+</span></div>
+      <div class="kpi-sub">63 major (10x+) measured wins</div>
+      <div class="progress-bar"><div class="progress-fill" style="width:77.4%;background:var(--sky)"></div></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Swarm 2 · Bug &amp; Correctness</div>
+      <div class="kpi-val" style="color:var(--violet)">413 <span class="muted">/ 1,000+</span></div>
+      <div class="kpi-sub">95 critical/high verified fixes</div>
+      <div class="progress-bar"><div class="progress-fill" style="width:41.3%;background:var(--violet)"></div></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Swarm 3 · Security Scanner</div>
+      <div class="kpi-val" style="color:var(--emerald)">25 <span class="muted">upgrades</span></div>
+      <div class="kpi-sub">Iter 1 landed: +5 SAST packs, Cross-Scanner Consensus (11.8ms/2k), Native Secret Scanner (19 rules, 24 MiB/s)</div>
+      <div class="progress-bar"><div class="progress-fill" style="width:35%;background:var(--emerald)"></div></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Storage Guardrail</div>
+      <div class="kpi-val" style="color:var(--amber)">17.10 GB</div>
+      <div class="kpi-sub">target/ (baseline 8.80 GB) · Disk 702.7/926 GB (75.9%)</div>
+    </div>
+  </section>
+
+  <h2>Visual Evidence Charts</h2>
+  <section class="charts">
+    <div class="chart-card"><img src="./assets/v0.8.4/progress_burndown.png?t=1797583283" alt="Cumulative Progress Chart"></div>
+    <div class="chart-card"><img src="./assets/v0.8.4/perf_speedups.png?t=1797583283" alt="Top Measured Performance Speedups"></div>
+    <div class="chart-card"><img src="./assets/v0.8.4/scanner_comparison.png?t=1797583283" alt="Security Scanner Comparison Chart"></div>
+    <div class="chart-card"><img src="./assets/v0.8.4/storage_tracker.png?t=1797583283" alt="Storage Guardrail Chart"></div>
+  </section>
+
+  <h2>5-Iteration Full-App Verification Matrix</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Iteration</th><th>Status</th><th>Perf Verified</th><th>Bug/Correctness Verified</th><th>Security Upgrades</th><th>Previous-Round Verification</th><th>Carbon Advisor Sign-Off</th>
+      </tr>
+    </thead>
+    <tbody>
+      
+        <tr>
+          <td><strong>Iteration 1</strong></td>
+          <td><span class="badge badge-ok">DONE</span></td>
+          <td>774 <span class="muted">(63 big 10x+)</span></td>
+          <td>413 <span class="muted">(95 big)</span></td>
+          <td>25</td>
+          <td>Baseline verified (57 crates + Tauri + 38 UI modules green)</td>
+          <td>SIGNED OFF (1,212 wins)</td>
+        </tr>
+        <tr>
+          <td><strong>Iteration 2</strong></td>
+          <td><span class="badge badge-run">IN_PROGRESS</span></td>
+          <td>0 <span class="muted">(0 big 10x+)</span></td>
+          <td>0 <span class="muted">(0 big)</span></td>
+          <td>0</td>
+          <td>Auditing Iter 1 in progress</td>
+          <td>Pending</td>
+        </tr>
+        <tr>
+          <td><strong>Iteration 3</strong></td>
+          <td><span class="badge badge-wait">PENDING</span></td>
+          <td>0 <span class="muted">(0 big 10x+)</span></td>
+          <td>0 <span class="muted">(0 big)</span></td>
+          <td>0</td>
+          <td>Will audit Iter 2</td>
+          <td>Pending</td>
+        </tr>
+        <tr>
+          <td><strong>Iteration 4</strong></td>
+          <td><span class="badge badge-wait">PENDING</span></td>
+          <td>0 <span class="muted">(0 big 10x+)</span></td>
+          <td>0 <span class="muted">(0 big)</span></td>
+          <td>0</td>
+          <td>Will audit Iter 3</td>
+          <td>Pending</td>
+        </tr>
+        <tr>
+          <td><strong>Iteration 5</strong></td>
+          <td><span class="badge badge-wait">PENDING</span></td>
+          <td>0 <span class="muted">(0 big 10x+)</span></td>
+          <td>0 <span class="muted">(0 big)</span></td>
+          <td>0</td>
+          <td>Will audit Iter 1-4</td>
+          <td>Pending</td>
+        </tr>
+    </tbody>
+  </table>
+
+  <h2>Security Scanner Head-to-Head Matrix (Otto vs Snyk &amp; Top SAST/SCA Scanners)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Scanner</th><th>Scope</th><th>Precision</th><th>Recall</th><th>F1 Score</th><th>Category Coverage</th><th>Latency</th><th>Evidence / Key Findings</th>
+      </tr>
+    </thead>
+    <tbody>
+      
+        <tr class="highlight-row">
+          <td><strong>Otto Security (Baseline v0.8.3)</strong></td>
+          <td>SAST+SCA+Secrets+IaC</td>
+          <td>91.5%</td>
+          <td>76.0%</td>
+          <td><strong>83.0%</strong></td>
+          <td>75%</td>
+          <td>3.2s</td>
+          <td>Trivy(31 vuln/28 misconfig/1 sec) + Opengrep(38) + Gitleaks(2) + Gosec(9) + Verifier; lacks cross-scanner consensus, native GHA/IaC, PEM/JWT secrets, OSV dep chains</td>
+        </tr>
+        <tr class="">
+          <td><strong>Snyk Suite (Code+OSS+IaC)</strong></td>
+          <td>SAST+SCA+IaC (Cloud)</td>
+          <td>90.0%</td>
+          <td>85.0%</td>
+          <td><strong>87.4%</strong></td>
+          <td>82%</td>
+          <td>38.2s</td>
+          <td>43 SCA vulns (12.6s) + 37 SAST (17.1s) + 13 IaC (8.5s); caught fflate/picomatch on otto_os ui; MISSED Rust (0%) &amp; GitHub Actions (0%)</td>
+        </tr>
+        <tr class="">
+          <td><strong>Trivy 0.77.0 (Standalone)</strong></td>
+          <td>SCA+Misconfig+Secrets</td>
+          <td>92.0%</td>
+          <td>74.0%</td>
+          <td><strong>82.0%</strong></td>
+          <td>68%</td>
+          <td>2.14s</td>
+          <td>31 vulns + 28 misconfigs + 1 secret; 6x faster than Snyk; 12 fewer SCA vulns than Snyk on corpus, 0 on stale cache vs Snyk 2 on otto_os ui</td>
+        </tr>
+        <tr class="">
+          <td><strong>Opengrep 2.1.0 (Community)</strong></td>
+          <td>SAST Only</td>
+          <td>86.0%</td>
+          <td>72.0%</td>
+          <td><strong>78.4%</strong></td>
+          <td>45%</td>
+          <td>0.78s</td>
+          <td>38 SAST findings in 785ms (22x faster than Snyk Code); missing TS/Node/Python/JWT/GHA packs in Otto baseline</td>
+        </tr>
+        <tr class="">
+          <td><strong>Gitleaks 8.30.1</strong></td>
+          <td>Secrets Only</td>
+          <td>95.0%</td>
+          <td>50.0%</td>
+          <td><strong>65.5%</strong></td>
+          <td>15%</td>
+          <td>0.29s</td>
+          <td>2 secrets (GitHub PAT, Stripe); missed RSA PEM header, AWS AKIA key, hardcoded JWT secret</td>
+        </tr>
+        <tr class="">
+          <td><strong>Gosec 2.30.0</strong></td>
+          <td>Go SAST Only</td>
+          <td>94.0%</td>
+          <td>92.0%</td>
+          <td><strong>93.0%</strong></td>
+          <td>18%</td>
+          <td>0.47s</td>
+          <td>9 Go findings (G202/G204/G401/G402/G501/G701/G702/G704/G705) on corpus</td>
+        </tr>
+        <tr class="">
+          <td><strong>cargo-audit</strong></td>
+          <td>Rust SCA Only</td>
+          <td>98.0%</td>
+          <td>90.0%</td>
+          <td><strong>93.8%</strong></td>
+          <td>15%</td>
+          <td>2.60s</td>
+          <td>0 vulns, 8 unmaintained/unsound warnings on otto_os Cargo.lock</td>
+        </tr>
+    </tbody>
+  </table>
+
+  <h2>Gemini 4 Carbon Advisor Log</h2>
+  <section class="ev-grid">
+    
+        <div class="ev-card carbon-card">
+          <div class="ev-head">
+            <span class="badge badge-carbon">CARBON ADVISOR</span>
+            <span class="badge badge-wait">Iter 1 · ALL SWARMS — SIGN-OFF</span>
+            <strong>Carbon Advisor Signed Off Iteration 1 &amp; Approved Iteration 2 Blueprint</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 10:41</span>
+          </div>
+          <div class="ev-body">VERDICT: SIGNED OFF (774 perf, 413 bug/correctness, 25 security = 1,212 wins). Iter 2 must first audit Iter 1 invariants (migration_compat, otto-secrets consensus redaction, TLS/SSRF client pool isolation, $state.raw zero in-place mutation) then execute: (1) SQLite N+1 batching + SELECT * pruning + 0308 indexes, remaining async std::fs -&gt; tokio::fs, O(N^2)-&gt;O(N), UI Intl/RegExp/$state.raw wave 2 + O(N^2) Map/Set + poller gating; (2) Rust slice/math/unwrap/CLI `--`/path/SSRF/body caps + UI async race tokens/AbortController/teardowns/re-entrancy/JSON.parse/NaN/form-type/IME; (3) Native GitHub Actions CI/CD scanner + TS/JS Prototype Pollution/ReDoS/JWT + Python SSTI/Deser/TLS + Rust unsafe/SQLi/CMDi + Snyk Code re-benchmark.</div>
+        </div>
+        <div class="ev-card carbon-card">
+          <div class="ev-head">
+            <span class="badge badge-carbon">CARBON ADVISOR</span>
+            <span class="badge badge-wait">Iter 1 · SWARM 1+2 · PERF &amp; BUG</span>
+            <strong>Carbon Iter 1 Prioritization &amp; Guardrails</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 10:08</span>
+          </div>
+          <div class="ev-body">Top 10x+ Perf targets: (1) Composite SQLite indexes on unbounded high-growth tables (mcp_call_log, mcp_approvals, design_signals, skill_reviews, goal_loops, phone_devices, agent_runtime_sessions) proving SCAN-&gt;SEARCH 50x+ latency drop; (2) Hoist 182 Regex::new into LazyLock&lt;Regex&gt; (20-150x); (3) Pool reqwest::Client preserving SSRF/TLS/cookie trust boundaries (&gt;10x); (4) Svelte 5 $state.raw on wholesale-reassigned arrays + keyed Intl cache (15-50x); (5) Zero-alloc ASCII case-insensitive scanning (10-30x). Top Bug classes: UTF-8 boundary slicing panics, subprocess kill_on_drop/timeouts/spawn_blocking, XSS/tabnabbing/blob-URL leaks, panic-free mutex critical sections, unchecked JSON.parse boundaries.</div>
+        </div>
+        <div class="ev-card carbon-card">
+          <div class="ev-head">
+            <span class="badge badge-carbon">CARBON ADVISOR</span>
+            <span class="badge badge-wait">Iter 1 · SWARM 3 · SECURITY</span>
+            <strong>Carbon 5-Iteration Architecture Blueprint for otto-security vs Snyk</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 10:07</span>
+          </div>
+          <div class="ev-body">1) Expand Opengrep packs (p/typescript, p/nodejs, p/python, p/jwt, p/github-actions). 2) Replace raw findings.append with (path, line_span, CWE/CVE) cross-scanner clustering &amp; consensus confidence boosting. 3) Add native high-recall secret detector (PEM headers, AKIA/ASIA, JWT/HMAC, entropy). 4) Add TS/Python/Rust AST SAST rules (ProtoPollution, ReDoS, JWT, SSTI, Deser, TLS, Rust unsafe) + native GHA/IaC checks (Snyk 0% recall blind spots). 5) Integrate OSV-Scanner &amp; cargo-audit/rustsec + lockfile dependency_chain &amp; direct-parent upgrades + polyglot reachability + .ottoignore/.snyk expiry &amp; SARIF parity.</div>
+        </div>
+  </section>
+
+  <h2>Verified Evidence Log (Latest 40 Entries)</h2>
+  <section class="ev-grid">
+    
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 1+2 (W3 + GATE)</span>
+            <span class="badge badge-wait">Iter 1</span>
+            <strong>Iteration 1 Full Workspace Gate GREEN — 774 Perf, 413 Bug, 25 Security</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 10:41</span>
+          </div>
+          <div class="ev-body">Worker 3 added 105 Perf + 96 Bug fixes (2,901 tests pass). Fixed otto-channels test-util cfg &amp; otto-ide security_active expectations. Full cargo check --workspace --all-targets GREEN, otto-workflows 371/371, otto-security 458/458, Tauri 182/182, UI npm run check 0 errors + 8,015/8,015 unit tests GREEN.</div>
+          <pre class='ev-code'>Iter 1 Totals: 774 Perf (63 big 10x+) | 413 Bug (95 high/crit) | 25 Security | target/: 17.0 GB (will prune at cleanup)</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 1+2 (W4 UI)</span>
+            <span class="badge badge-wait">Iter 1</span>
+            <strong>Iter 1 Worker 4 (UI) Complete — 357 Perf + 112 Bug Fixes (8,015/8,015 Tests Pass)</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 10:30</span>
+          </div>
+          <div class="ev-body">Created intlCache.ts (317 Intl/toLocaleString sites migrated, 35.3x measured speedup), regexCache.ts (15 dynamic RegExp sites, 15.9-34.5x), 25 verified mutation-safe $state.raw arrays, 29 blob URL leak/revocation fixes (8 async-race leaks + 21 downloadBlob), 5 tabnabbing fixes (100% gaps closed), 75 safeJsonParse hardenings, 3 empty-catch/XSS fixes. npm run check 0 errors/0 warnings, 8,015/8,015 unit tests green.</div>
+          <pre class='ev-code'>intlCache: 35.3x (204.8ms-&gt;5.8ms) | RegExp: 34.5x (19.3ms-&gt;0.56ms) | 8,015/8,015 unit tests | 0 svelte-check warnings</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 1+2 (W1)</span>
+            <span class="badge badge-wait">Iter 1</span>
+            <strong>Iter 1 Worker 1 Complete — 247 Perf + 77 Bug Fixes across otto-state, otto-ide, otto-jenkins</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 10:29</span>
+          </div>
+          <div class="ev-body">Added migration 0307_v084_iter1_indexes.sql (30 rollback-safe indexes across 17 tables, migration_compat 3/3 pass, 5k-row queries 80-158us with COVERING INDEX), hoisted 190 Regex::new to LazyLock&lt;Regex&gt; (1552.2x measured speedup!), 27 zero-alloc hot-path fixes, 13 dynamic regex ReDoS size_limit guards, 15 UTF-8 boundary fixes, 42 mutex/unwrap fixes, 7 subprocess kill_on_drop/stdin fixes. Clippy -D warnings clean.</div>
+          <pre class='ev-code'>LazyLock Regex: 1552.2x (2.38s-&gt;1.53ms) | 5k-row SQLite idx: 80us-158us | 1,512 tests green (4 otto-ide expectations to update for new otto-secrets engine)</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 1+2 (W2)</span>
+            <span class="badge badge-wait">Iter 1</span>
+            <strong>Iter 1 Worker 2 Complete — 65 Perf + 128 Bug Fixes across 13 Crates &amp; Tauri (2,457 Tests Pass)</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 10:27</span>
+          </div>
+          <div class="ev-body">Pooled reqwest::Client (preserving SSRF/TLS isolation) across 7 profiles, eliminated 37 ASCII CI allocs &amp; 21 hot-loop allocs, fixed 9 high-severity UTF-8 char-boundary panics (confluence, scene3d, clickhouse, mysql, secrets_redact, docker logs), hardened 96 production mutex locks (incl. PendingSpans::drop double-panic abort), and removed 23 fallible unwraps. Clippy -D warnings &amp; rustfmt clean.</div>
+          <pre class='ev-code'>ArgoCD client: 380x (507us-&gt;1.3us) | Postman client: 359x (389us-&gt;1.1us) | 2,457 tests passed, 0 failed</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 3</span>
+            <span class="badge badge-wait">Iter 1</span>
+            <strong>Iter 1 Security Upgrades Complete — 458 Tests Green, 0 Clippy Warnings</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 10:21</span>
+          </div>
+          <div class="ev-body">Added 5 Opengrep SAST packs (typescript, nodejs, python, jwt, github-actions), cross-scanner consensus &amp; dedup engine (12 CWE alias groups + CVE/GHSA/OSV/RUSTSEC alias merging + multi-engine confidence boosting), and native zero-dep secret scanner (19 rules / 22+ formats including PEM private keys, AWS AKIA/ASIA, JWT signing secrets, DB URIs, OpenAI/Anthropic/Stripe/GitHub/Slack/GCP + Shannon entropy). 458/458 tests pass (+14 new), clippy -D warnings clean.</div>
+          <pre class='ev-code'>Consensus: 11.83 ms / 2,000 findings | Native Secret Scanner: 39.93 ms / 200 files (969 KiB, ~24 MiB/s debug)</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 1+2</span>
+            <span class="badge badge-wait">Iter 1</span>
+            <strong>Full-Codebase Static Census &amp; SQLite EXPLAIN QUERY PLAN Audit</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 10:07</span>
+          </div>
+          <div class="ev-body">Scanned all 57 Rust crates, Tauri desktop, and 38 Svelte 5 UI modules (5,391 files) plus all 293 SQLite migrations (240 tables, 413 indexes). Found 29 full-table SCAN queries, 182 Regex::new, 45 reqwest::Client constructions, 37 .to_lowercase().contains, 495 .lock().unwrap(), 356 byte-slice &amp;s[..n] candidates, 265 new Intl.*, 126 .toLocaleString(), 73 $state([]), 331 JSON.parse, 27 target=_blank, 11 unrevoked blob URLs.</div>
+          <pre class='ev-code'>SQLite full-table SCANs: 29 | Rust hotspots: 182 Regex::new, 495 lock.unwrap, 356 byte-slices | UI hotspots: 391 Intl/toLocale, 73 $state([]), 331 JSON.parse</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 3</span>
+            <span class="badge badge-wait">Iter 1</span>
+            <strong>Live Multi-Scanner Baseline Completed (Polyglot Corpus + otto_os UI)</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 10:07</span>
+          </div>
+          <div class="ev-body">Benchmarked Snyk (Code+OSS+IaC), Trivy 0.77.0, Opengrep 2.1.0, Gitleaks 8.30.1, Gosec 2.30.0, and cargo-audit. Snyk found 43 SCA + 37 SAST + 13 IaC (38.2s) and 2 real npm vulns on otto_os ui/package-lock.json (fflate 0.8.3 High, picomatch 4.0.7 Med), while missing 100% of Rust &amp; GitHub Actions vulnerabilities. Trivy+Opengrep+Gitleaks ran in 3.2s (12x faster) with clear gaps now being closed in Iter 1-5.</div>
+          <pre class='ev-code'>Snyk: 43 SCA / 37 SAST / 13 IaC (38.2s) | Trivy: 31/28/1 (2.14s) | Opengrep: 38 (0.78s) | Gitleaks: 2 (0.29s) | Gosec: 9 (0.47s)</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SETUP</span>
+            <span class="badge badge-wait">Iter 0</span>
+            <strong>Workspace &amp; Storage Baseline Captured</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 10:00</span>
+          </div>
+          <div class="ev-body">Created branch release/0.8.4-swarms off main (de088c213). Verified Gemini 4 Carbon advisor CLI, Snyk 1.1309.1, CodeQL 2.26.4, Trivy 0.77.0, Opengrep 2.1.0, Gitleaks 8.30.1, Gosec 2.30.0, Govulncheck 1.11.0, and cargo-audit.</div>
+          <pre class='ev-code'>Disk: 668 GiB used / 233 GiB avail (75%) | target/: 8.80 GB | 57 Rust crates + Tauri + 38 UI modules (5,391 files)</pre>
+        </div>
+  </section>
+
+  <h2>Release Pipeline (v0.8.4)</h2>
+  <section class="release-box">
+    <div class="release-item"><div class="kpi-label">Pull Request</div><div><strong>Pending 5 iterations</strong></div></div>
+    <div class="release-item"><div class="kpi-label">CI Gate</div><div><strong>Pending</strong></div></div>
+    <div class="release-item"><div class="kpi-label">Main Merge</div><div><strong>Pending</strong></div></div>
+    <div class="release-item"><div class="kpi-label">Tag &amp; Release</div><div><strong>v0.8.4 (Pending)</strong></div></div>
+    <div class="release-item"><div class="kpi-label">Release Approval</div><div><strong>Pending</strong></div></div>
+  </section>
+</div>
+</body>
+</html>

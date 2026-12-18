@@ -251,7 +251,9 @@ where
                         // awaiting it inline: suspending `turn` while `publish`
                         // hits the DB deadlocks on a small/single-connection
                         // pool when `turn` itself is mid-query.
-                        publishing.set(Some(publish.take().expect("publish once")(sid)));
+                        if let Some(p) = publish.take() {
+                            publishing.set(Some(p(sid)));
+                        }
                     }
                     pub_res = std::future::poll_fn(|cx| match publishing.as_mut().as_pin_mut() {
                         Some(f) => f.poll(cx),
@@ -271,7 +273,9 @@ where
                         } else if session_id.is_none() {
                             if let Ok(sid) = ready.try_recv() {
                                 session_id = Some(sid.clone());
-                                publish.take().expect("publish once")(sid).await?;
+                                if let Some(p) = publish.take() {
+                                    p(sid).await?;
+                                }
                             }
                         }
                         break result;

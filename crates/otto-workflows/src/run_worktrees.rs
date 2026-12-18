@@ -277,7 +277,7 @@ pub async fn reap(data_dir: &Path, run_id: &str, dir: &Path, worktrees: Vec<Path
         {
             Ok(Some(sha)) => tracing::info!(
                 "wf reap: committed leftover changes in {wt_str} onto {branch} ({})",
-                &sha[..sha.len().min(9)]
+                &sha[..sha.floor_char_boundary(9)]
             ),
             Ok(None) => {}
             Err(e) => {

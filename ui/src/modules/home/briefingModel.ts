@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // Pure composer for the opt-in Home Morning Briefing (X9/X10).
 // Re-exports types and prefs from ./briefing/prefs.ts so unit tests and UI share one entry point.
 
@@ -19,7 +20,7 @@ import {
 export * from './briefing/prefs.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const BRIEFING_COLLATOR = new Intl.Collator();
+const BRIEFING_COLLATOR = getCollator();
 
 function briefingPrRoute(repoId: string, prNumber?: number | null): string {
   const rid = encodeURIComponent(repoId);

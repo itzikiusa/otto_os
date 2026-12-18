@@ -117,7 +117,12 @@ fn merge_autonomy(mut cfg: AgentAutonomy, req: SaveAutonomyReq) -> Result<AgentA
                 "at most {MAX_GOALS} standing goals"
             ))));
         }
-        let mut next = Vec::new();
+        let existing_last_run: std::collections::HashMap<&str, Option<&str>> = cfg
+            .goals
+            .iter()
+            .map(|o| (o.id.as_str(), o.last_run_at.as_deref()))
+            .collect();
+        let mut next = Vec::with_capacity(goals.len());
         for g in goals {
             let text = clean_text(&g.text, "a goal")?;
             if text.is_empty() {
@@ -126,11 +131,10 @@ fn merge_autonomy(mut cfg: AgentAutonomy, req: SaveAutonomyReq) -> Result<AgentA
             let id =
                 g.id.filter(|i| !i.trim().is_empty())
                     .unwrap_or_else(otto_core::new_id);
-            let last_run_at = cfg
-                .goals
-                .iter()
-                .find(|o| o.id == id)
-                .and_then(|o| o.last_run_at.clone());
+            let last_run_at = existing_last_run
+                .get(id.as_str())
+                .and_then(|v| *v)
+                .map(str::to_string);
             next.push(StandingGoal {
                 id,
                 text,
@@ -146,7 +150,7 @@ fn merge_autonomy(mut cfg: AgentAutonomy, req: SaveAutonomyReq) -> Result<AgentA
                 "at most {MAX_RULES} rules"
             ))));
         }
-        let mut next = Vec::new();
+        let mut next = Vec::with_capacity(rules.len());
         for r in rules {
             let text = clean_text(&r.text, "a rule")?;
             if text.is_empty() {

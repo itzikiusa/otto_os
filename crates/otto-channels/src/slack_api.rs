@@ -842,10 +842,21 @@ impl SlackApi {
                 let list = self
                     .conversations(as_user, Some("public_channel,private_channel"), Some(n), 50)
                     .await?;
-                let n = n.to_lowercase();
+                let ascii = n.is_ascii();
+                let n_lower = if ascii {
+                    String::new()
+                } else {
+                    n.to_lowercase()
+                };
                 list.conversations
                     .into_iter()
-                    .find(|c| c.name.to_lowercase() == n)
+                    .find(|c| {
+                        if ascii {
+                            c.name.eq_ignore_ascii_case(n)
+                        } else {
+                            c.name.to_lowercase() == n_lower
+                        }
+                    })
                     .map(|c| c.id)
                     .ok_or_else(|| SlackError::new("conversations.list", "channel_not_found"))
             }

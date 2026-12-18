@@ -1,9 +1,10 @@
+import { getCollator } from '../intlCache.ts';
 // Session-list bucketing + the shown-list query — the PURE half (no runes) so
 // `node --test` can exercise it; the workspace store derives every sidebar
 // list from ONE `bucketSessions` pass instead of ~12 separate O(n) filters.
 
 import type { Session } from '../api/types';
-export const BUCKET_COLLATOR = new Intl.Collator();
+export const BUCKET_COLLATOR = getCollator();
 
 /** = `SCRATCH_WORKSPACE_ID` (sessionScope.ts) — inlined so this module has no
  *  runtime imports (`node --test` loads it directly; the unit test pins the

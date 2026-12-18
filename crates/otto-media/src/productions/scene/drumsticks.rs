@@ -39,7 +39,7 @@ pub(super) fn measure<'a>(
             .max_by(|&a, &b| {
                 (s.scale[a] * m.bounds.size(a)).total_cmp(&(s.scale[b] * m.bounds.size(b)))
             })
-            .unwrap();
+            .unwrap_or(0);
         let extent = m.bounds.max[axis] - m.bounds.min[axis];
         let mut sum = [[0.; 3]; 2];
         let mut n = [0usize; 2];

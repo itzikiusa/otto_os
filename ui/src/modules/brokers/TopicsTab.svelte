@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getNumberFormat } from '../../lib/intlCache';
   import { untrack } from 'svelte';
   import { plural } from '../../lib/plural';
   import { api } from '../../lib/api/client';
@@ -311,7 +312,7 @@
     page = 1;
   });
 
-  const TOPIC_INT_FMT = new Intl.NumberFormat();
+  const TOPIC_INT_FMT = getNumberFormat();
 
   function countText(name: string): string {
     const s = stats[name];

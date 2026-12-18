@@ -1,5 +1,6 @@
 <script lang="ts">
-  const WS_SCOPE_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../lib/intlCache';
+  const WS_SCOPE_COLLATOR = getCollator();
   // The "which workspace am I editing?" line at the top of every
   // per-workspace Settings page (Channels, MCP servers, Workspace context,
   // Self-improvement). With a dozen workspaces, "for this workspace" alone

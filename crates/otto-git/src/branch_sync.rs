@@ -218,8 +218,8 @@ impl LocalGit {
             if let Some(c) = self.commit_of(&remote).await {
                 let is_head = head_sha.is_none_or(|want| {
                     want.len() >= 7
-                        && c.to_ascii_lowercase()
-                            .starts_with(&want.to_ascii_lowercase())
+                        && c.len() >= want.len()
+                        && c.as_bytes()[..want.len()].eq_ignore_ascii_case(want.as_bytes())
                 });
                 if is_head {
                     return Ok(remote);

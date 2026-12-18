@@ -1,9 +1,10 @@
+import { safeJsonParse } from '../lib/safeJson.ts';
 // Route measurements only store module keys. No URLs, file names or user data.
 const seen = new Set<string>();
 const recentKey = 'otto:recent-pages';
 export function recentPages(): string[] {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(recentKey) ?? '[]');
+    const value: unknown = safeJsonParse<unknown>(localStorage.getItem(recentKey), []);
     return Array.isArray(value) ? value.filter(v => typeof v === 'string').slice(0, 8) : [];
   } catch { return []; }
 }

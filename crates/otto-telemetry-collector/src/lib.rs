@@ -407,16 +407,20 @@ impl TelemetryService {
         if schedule_changed {
             let _lock = service.analysis_lock.lock().await;
             if service.save().await.is_err() {
-                *service.error.write().unwrap() =
+                *service.error.write().unwrap_or_else(|e| e.into_inner()) =
                     Some("Could not persist telemetry analysis schedule".into());
             }
         }
         let worker = service.clone();
-        *service.worker.lock().unwrap() = Some(tokio::spawn(async move {
-            worker.run().await;
-        }));
+        *service.worker.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(tokio::spawn(async move {
+                worker.run().await;
+            }));
         let sampling = service.clone();
-        *service.sampling_worker.lock().unwrap() = Some(tokio::spawn(async move {
+        *service
+            .sampling_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tokio::spawn(async move {
             sampling.run_sampling().await;
         }));
         service
@@ -425,19 +429,25 @@ impl TelemetryService {
         self.enabled.load(Ordering::Relaxed)
     }
     pub fn config(&self) -> TelemetryConfig {
-        self.config.read().unwrap().clone()
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
     fn ensure_persisted_loaded(&self) {
         if self.persisted_loaded.load(Ordering::Acquire) {
             return;
         }
-        let _guard = self.persisted_load_lock.lock().unwrap();
+        let _guard = self
+            .persisted_load_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.persisted_loaded.load(Ordering::Acquire) {
             return;
         }
         if let Ok(bytes) = read_bounded_sync(&self.dir.join("analysis.json"), 2 * 1024 * 1024) {
             if let Ok(loaded) = serde_json::from_slice::<Persisted>(&bytes) {
-                let mut state = self.persisted.write().unwrap();
+                let mut state = self.persisted.write().unwrap_or_else(|e| e.into_inner());
                 let is_empty = state.schedule_started_at.is_none()
                     && state.latest_profile.is_none()
                     && state.dismissed_ids.is_empty()
@@ -453,20 +463,28 @@ impl TelemetryService {
     pub fn status(&self) -> TelemetryStatus {
         self.ensure_persisted_loaded();
         let c = self.config();
-        let last = self.persisted.read().unwrap().last_analysis_at;
+        let last = self
+            .persisted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_analysis_at;
         TelemetryStatus {
             enabled: self.enabled(),
             collector_ready: self.ready.load(Ordering::Relaxed),
             collector_version: collector::VERSION.into(),
-            queued: self.queue.lock().unwrap().len(),
-            buffered_samples: self.points.lock().unwrap().len()
-                + self.pending_logs.lock().unwrap().len(),
+            queued: self.queue.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            buffered_samples: self.points.lock().unwrap_or_else(|e| e.into_inner()).len()
+                + self
+                    .pending_logs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len(),
             dropped: self.dropped.load(Ordering::Relaxed),
             exported: self.exported.load(Ordering::Relaxed),
             collector_send_failed: self.collector_failed.load(Ordering::Relaxed),
             collector_queue_size: self.collector_queue.load(Ordering::Relaxed),
-            last_flush_at: *self.last_flush_at.lock().unwrap(),
-            last_error: self.error.read().unwrap().clone(),
+            last_flush_at: *self.last_flush_at.lock().unwrap_or_else(|e| e.into_inner()),
+            last_error: self.error.read().unwrap_or_else(|e| e.into_inner()).clone(),
             last_analysis_at: last,
             next_analysis_at: c.enabled.then(|| self.next_analysis_at(&c)),
             native_profiling_supported: cfg!(target_os = "macos"),
@@ -475,7 +493,7 @@ impl TelemetryService {
     /// The first pass runs [`FIRST_ANALYSIS_AFTER`] after enabling (capped by
     /// the interval); every later pass follows the configured interval.
     fn next_analysis_at(&self, c: &TelemetryConfig) -> i64 {
-        let state = self.persisted.read().unwrap();
+        let state = self.persisted.read().unwrap_or_else(|e| e.into_inner());
         let interval = i64::from(c.analysis_interval_hours) * 3600;
         match state.last_analysis_at {
             Some(last) => last + interval,
@@ -490,15 +508,27 @@ impl TelemetryService {
         if config.enabled {
             let _lock = self.analysis_lock.lock().await;
             self.ensure_persisted_loaded();
-            if self.persisted.read().unwrap().schedule_started_at.is_none() {
-                self.persisted.write().unwrap().schedule_started_at = Some(now_seconds());
+            if self
+                .persisted
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .schedule_started_at
+                .is_none()
+            {
+                self.persisted
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .schedule_started_at = Some(now_seconds());
                 self.save().await?;
             }
         }
         {
-            let _launch = self.profile_launch.lock().unwrap();
+            let _launch = self
+                .profile_launch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.enabled.store(config.enabled, Ordering::SeqCst);
-            *self.config.write().unwrap() = config.clone();
+            *self.config.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
             self.revision.fetch_add(1, Ordering::SeqCst);
         }
         if !config.enabled {
@@ -512,18 +542,25 @@ impl TelemetryService {
         if !config.enabled {
             self.runtime.lock().await.stop().await;
             self.ready.store(false, Ordering::Relaxed);
-            *self.last_sample.lock().unwrap() = None;
-            *self.sampler.lock().unwrap() = resource::Sampler::new();
-            *self.spikes.lock().unwrap() = resource::SpikeDetector::default();
+            *self.last_sample.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.sampler.lock().unwrap_or_else(|e| e.into_inner()) = resource::Sampler::new();
+            *self.spikes.lock().unwrap_or_else(|e| e.into_inner()) =
+                resource::SpikeDetector::default();
         }
         Ok(())
     }
     fn clear_buffers(&self) {
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         self.dropped.fetch_add(q.len() as u64, Ordering::Relaxed);
         q.clear();
-        self.points.lock().unwrap().clear();
-        self.pending_logs.lock().unwrap().clear();
+        self.points
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.pending_logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
     /// Ask the worker to flush promptly, waking ClickHouse if needed.
     pub fn request_flush(&self) {
@@ -539,7 +576,7 @@ impl TelemetryService {
             && self
                 .last_flush
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .is_none_or(|t| t.elapsed() >= READ_REFRESH_AFTER)
         {
             self.request_flush();
@@ -547,7 +584,7 @@ impl TelemetryService {
     }
     fn push_log(&self, body: Value) {
         {
-            let mut logs = self.pending_logs.lock().unwrap();
+            let mut logs = self.pending_logs.lock().unwrap_or_else(|e| e.into_inner());
             if logs.len() >= LOG_LIMIT {
                 logs.pop_front();
                 self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -560,7 +597,7 @@ impl TelemetryService {
     }
     /// Put unsent log payloads back at the front on a failed/canceled flush.
     fn requeue_logs(&self, logs: Vec<Value>) {
-        let mut pending = self.pending_logs.lock().unwrap();
+        let mut pending = self.pending_logs.lock().unwrap_or_else(|e| e.into_inner());
         if !self.enabled() {
             self.dropped.fetch_add(logs.len() as u64, Ordering::Relaxed);
             return;
@@ -576,14 +613,18 @@ impl TelemetryService {
     /// Keep the per-minute maximum of each resource gauge (what the
     /// `resource_minutes` rollup stores), bounded by [`POINT_LIMIT`].
     fn buffer_point(&self, point: &ResourcePoint) {
-        merge_point(&mut self.points.lock().unwrap(), point, &self.dropped);
+        merge_point(
+            &mut self.points.lock().unwrap_or_else(|e| e.into_inner()),
+            point,
+            &self.dropped,
+        );
         if !self.has_flushed.load(Ordering::Relaxed) {
             self.flush_notify.notify_one();
         }
     }
     /// Put spans that a failed flush could not deliver back at the front.
     fn requeue(&self, spans: Vec<SpanRecord>) {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if !self.enabled() {
             self.dropped
                 .fetch_add(spans.len() as u64, Ordering::Relaxed);
@@ -606,7 +647,7 @@ impl TelemetryService {
             return false;
         }
         let notify = {
-            let mut queue = self.queue.lock().unwrap();
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if !self.enabled() {
                 return false;
             }
@@ -629,7 +670,7 @@ impl TelemetryService {
             return 0;
         }
         let (accepted, notify) = {
-            let mut queue = self.queue.lock().unwrap();
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if !self.enabled() {
                 return 0;
             }
@@ -657,13 +698,18 @@ impl TelemetryService {
     }
     #[doc(hidden)]
     pub fn queued_spans_for_tests(&self) -> Vec<SpanRecord> {
-        self.queue.lock().unwrap().iter().cloned().collect()
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
     pub fn suggestions(&self) -> Vec<Suggestion> {
         self.ensure_persisted_loaded();
         self.persisted
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .suggestions
             .iter()
             .filter(|s| !s.dismissed)
@@ -673,7 +719,7 @@ impl TelemetryService {
     async fn save(&self) -> Result<()> {
         self.persisted_loaded.store(true, Ordering::Release);
         self.ensure_private_dir().await?;
-        let bytes = serde_json::to_vec(&*self.persisted.read().unwrap())?;
+        let bytes = serde_json::to_vec(&*self.persisted.read().unwrap_or_else(|e| e.into_inner()))?;
         let pending = self.dir.join("analysis.pending.json");
         tokio::fs::write(&pending, bytes).await?;
         tokio::fs::rename(pending, self.dir.join("analysis.json")).await?;
@@ -683,7 +729,7 @@ impl TelemetryService {
         let _lock = self.analysis_lock.lock().await;
         self.ensure_persisted_loaded();
         {
-            let mut state = self.persisted.write().unwrap();
+            let mut state = self.persisted.write().unwrap_or_else(|e| e.into_inner());
             if state.dismissed_ids.len() >= 4096 && !state.dismissed_ids.contains(id) {
                 bail!("telemetry dismissal history is full");
             }
@@ -706,7 +752,11 @@ impl TelemetryService {
     }
     pub fn latest_profile(&self) -> Option<NativeProfile> {
         self.ensure_persisted_loaded();
-        self.persisted.read().unwrap().latest_profile.clone()
+        self.persisted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest_profile
+            .clone()
     }
     pub async fn overview(&self, hours: u32) -> Result<TelemetryOverview> {
         let hours = hours.clamp(1, self.config().metrics_days * 24);
@@ -761,7 +811,10 @@ impl TelemetryService {
     /// Whether the navigation cache has already been hydrated from persisted
     /// `settings` (`telemetry_nav_cache`) during this daemon lifetime.
     pub fn nav_cache_loaded(&self) -> bool {
-        self.nav_cache.read().unwrap().loaded_from_store
+        self.nav_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .loaded_from_store
     }
     /// Navigations per module and device class over the last `days` (1–30),
     /// served from RAM / `telemetry_nav_cache` without waking a deferred or
@@ -790,7 +843,7 @@ impl TelemetryService {
     ) -> Result<(Vec<NavigationCount>, Option<Value>)> {
         let days = days.clamp(1, 30);
         let (cached_counts, fresh) = {
-            let mut state = self.nav_cache.write().unwrap();
+            let mut state = self.nav_cache.write().unwrap_or_else(|e| e.into_inner());
             if !state.loaded_from_store && (mark_store_loaded || persisted.is_some()) {
                 if let Some(raw) = persisted {
                     if let Ok(disk) = serde_json::from_value::<PersistedNavCache>(raw) {
@@ -860,7 +913,7 @@ impl TelemetryService {
             })
             .collect();
         let dirty = {
-            let mut state = self.nav_cache.write().unwrap();
+            let mut state = self.nav_cache.write().unwrap_or_else(|e| e.into_inner());
             let changed = state
                 .entries
                 .get(&days)
@@ -963,7 +1016,7 @@ impl TelemetryService {
             suggestions.push(Suggestion{id:analysis::id("resource",&component,"resource.spike"),kind:"resource".into(),component,name:"resource.spike".into(),count:number(&row,"count")as u64,p50_ms:0.0,p95_ms:0.0,p99_ms:None,max_ms:0.0,total_ms:0.0,self_ms:None,threshold_ms:0.0,window_hours:c.analysis_window_hours.min(c.logs_days*24),observed_at:now,action:"Compare measured process CPU and RSS around this spike. If it recurs in the daemon, capture a native profile and inspect the sampled functions.".into(),trace_id:String::new(),dismissed:false,peak_cpu_percent:Some(number(&row,"cpu")),peak_rss_mb:Some(number(&row,"rss"))});
         }
         {
-            let mut state = self.persisted.write().unwrap();
+            let mut state = self.persisted.write().unwrap_or_else(|e| e.into_inner());
             for suggestion in &mut suggestions {
                 suggestion.dismissed = state.dismissed_ids.contains(&suggestion.id)
                     || state
@@ -988,44 +1041,61 @@ impl TelemetryService {
             .await?;
         Ok(rows
             .into_iter()
-            .map(|r| {
-                let attrs = r["SpanAttributes"].as_object();
+            .map(|mut r| {
+                let mut attrs = r
+                    .as_object_mut()
+                    .and_then(|o| o.remove("SpanAttributes"))
+                    .and_then(|v| match v {
+                        Value::Object(m) => Some(m),
+                        _ => None,
+                    });
+                let component = attrs
+                    .as_mut()
+                    .and_then(|a| a.remove("otto.component"))
+                    .and_then(|v| match v {
+                        Value::String(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let otto_status = attrs
+                    .as_mut()
+                    .and_then(|a| a.remove("otto.status"))
+                    .and_then(|v| match v {
+                        Value::String(s) => Some(s),
+                        _ => None,
+                    });
+                let parent_span_id = r["ParentSpanId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let name = r["SpanName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_end_matches(otlp::CANCELLED_SUFFIX)
+                    .to_owned();
+                let kind = r["SpanKind"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let status = span_status(
+                    r["StatusCode"].as_str().unwrap_or_default(),
+                    otto_status.as_deref(),
+                )
+                .into();
                 SpanRecord {
                     trace_id: string(&r, "TraceId"),
                     span_id: string(&r, "SpanId"),
-                    parent_span_id: (!string(&r, "ParentSpanId").is_empty())
-                        .then(|| string(&r, "ParentSpanId")),
-                    name: string(&r, "SpanName")
-                        .trim_end_matches(otlp::CANCELLED_SUFFIX)
-                        .to_owned(),
-                    component: attrs
-                        .and_then(|a| a.get("otto.component"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .into(),
-                    kind: string(&r, "SpanKind").to_lowercase(),
+                    parent_span_id,
+                    name,
+                    component,
+                    kind,
                     start_unix_nano: r["started"]
                         .as_u64()
                         .or_else(|| r["started"].as_str().and_then(|s| s.parse().ok()))
                         .unwrap_or_default(),
                     duration_ms: number(&r, "Duration") / 1e6,
-                    status: span_status(
-                        &string(&r, "StatusCode"),
-                        attrs
-                            .and_then(|a| a.get("otto.status"))
-                            .and_then(Value::as_str),
-                    )
-                    .into(),
-                    attributes: attrs
-                        .map(|a| {
-                            a.iter()
-                                .filter(|(k, _)| {
-                                    !matches!(k.as_str(), "otto.component" | "otto.status")
-                                })
-                                .map(|(k, v)| (k.clone(), v.clone()))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
+                    status,
+                    attributes: attrs.map(|m| m.into_iter().collect()).unwrap_or_default(),
                 }
             })
             .collect())
@@ -1053,7 +1123,11 @@ impl TelemetryService {
         self.last_profile.store(now, Ordering::Relaxed);
         #[cfg(test)]
         {
-            let hook = self.profile_setup_hook.lock().unwrap().clone();
+            let hook = self
+                .profile_setup_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             if let Some((arrived, resume)) = hook {
                 arrived.notify_one();
                 resume.notified().await;
@@ -1063,7 +1137,10 @@ impl TelemetryService {
         // NamedTempFile creates mode 0600 and unlinks on every error/cancellation path.
         let raw = tempfile::NamedTempFile::new_in(&self.dir)?;
         let mut child = {
-            let _launch = self.profile_launch.lock().unwrap();
+            let _launch = self
+                .profile_launch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if !self.enabled()
                 || !self.config().native_profiling
                 || self.revision.load(Ordering::SeqCst) != revision
@@ -1119,7 +1196,10 @@ impl TelemetryService {
             if !self.enabled() || self.revision.load(Ordering::SeqCst) != revision {
                 bail!("profiling was disabled before saving");
             }
-            self.persisted.write().unwrap().latest_profile = Some(profile.clone());
+            self.persisted
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .latest_profile = Some(profile.clone());
             self.save().await?;
         }
         // A safe metadata span links the local sampled-stack artifact to telemetry.
@@ -1129,7 +1209,10 @@ impl TelemetryService {
     }
     pub async fn shutdown(&self) {
         {
-            let _launch = self.profile_launch.lock().unwrap();
+            let _launch = self
+                .profile_launch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.enabled.store(false, Ordering::SeqCst);
             self.stopped.store(true, Ordering::SeqCst);
             self.revision.fetch_add(1, Ordering::SeqCst);
@@ -1137,11 +1220,15 @@ impl TelemetryService {
         self.profile_cancel.notify_waiters();
         self.changed.notify_one();
         self.sampling_changed.notify_one();
-        let worker = self.worker.lock().unwrap().take();
+        let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(worker) = worker {
             let _ = worker.await;
         }
-        let sampling = self.sampling_worker.lock().unwrap().take();
+        let sampling = self
+            .sampling_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(sampling) = sampling {
             let _ = sampling.await;
         }
@@ -1158,7 +1245,7 @@ impl TelemetryService {
             match collector::recover_orphans(&self.dir).await {
                 Ok(()) => self.orphans_recovered.store(true, Ordering::Relaxed),
                 Err(_) => {
-                    *self.error.write().unwrap() = Some(
+                    *self.error.write().unwrap_or_else(|e| e.into_inner()) = Some(
                         "Could not recover managed telemetry collector: another owner is active or ownership could not be verified"
                             .to_owned(),
                     );
@@ -1182,9 +1269,9 @@ impl TelemetryService {
                         if self.enabled() {
                             #[cfg(test)] eprintln!("telemetry tick error: {error:?}");
                             #[cfg(not(test))] let _ = error;
-                            *self.error.write().unwrap()=Some("Local telemetry export failed; buffered data is kept and retried automatically. Check the embedded ClickHouse engine and telemetry/collector.log.".into());
+                            *self.error.write().unwrap_or_else(|e| e.into_inner())=Some("Local telemetry export failed; buffered data is kept and retried automatically. Check the embedded ClickHouse engine and telemetry/collector.log.".into());
                             self.ready.store(false,Ordering::Relaxed);
-                            let backoff=*self.flush_backoff.lock().unwrap();
+                            let backoff=*self.flush_backoff.lock().unwrap_or_else(|e| e.into_inner());
                             self.runtime.lock().await.next_start=Some(Instant::now()+backoff);
                         }
                     }
@@ -1213,7 +1300,7 @@ impl TelemetryService {
                 wait = wait.min(when.saturating_duration_since(now));
             }
         }
-        if let Some(last) = *self.last_flush.lock().unwrap() {
+        if let Some(last) = *self.last_flush.lock().unwrap_or_else(|e| e.into_inner()) {
             let flush_at = last + FLUSH_INTERVAL;
             if flush_at > now {
                 wait = wait.min(flush_at.saturating_duration_since(now));
@@ -1237,7 +1324,7 @@ impl TelemetryService {
     }
     #[cfg(test)]
     pub(crate) fn set_flush_backoff(&self, backoff: Duration) {
-        *self.flush_backoff.lock().unwrap() = backoff;
+        *self.flush_backoff.lock().unwrap_or_else(|e| e.into_inner()) = backoff;
     }
     async fn tick(&self) -> Result<()> {
         let c = self.config();
@@ -1265,7 +1352,7 @@ impl TelemetryService {
             // pipeline for it, retry later and surface it in status.
             if self.analyze().await.is_err() && self.enabled() {
                 self.runtime.lock().await.analysis_retry = Some(Instant::now() + ANALYSIS_BACKOFF);
-                *self.error.write().unwrap() =
+                *self.error.write().unwrap_or_else(|e| e.into_inner()) =
                     Some("Scheduled telemetry analysis failed; retrying later.".into());
             }
         }
@@ -1305,7 +1392,7 @@ impl TelemetryService {
         let remaining = self
             .last_sample
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .map(|last| gap.saturating_sub(last.elapsed()))
             .unwrap_or(gap);
         #[cfg(not(test))]
@@ -1318,12 +1405,15 @@ impl TelemetryService {
     /// ClickHouse: a parked engine has no pid and is simply not sampled.
     async fn sample(&self) -> Result<()> {
         let (c, revision) = {
-            let _launch = self.profile_launch.lock().unwrap();
+            let _launch = self
+                .profile_launch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let c = self.config();
             if !self.enabled() || !c.enabled {
                 return Ok(());
             }
-            let mut last = self.last_sample.lock().unwrap();
+            let mut last = self.last_sample.lock().unwrap_or_else(|e| e.into_inner());
             let min_gap = Self::sample_gap(&c);
             if last.is_some_and(|last| last.elapsed() < min_gap) {
                 return Ok(());
@@ -1335,15 +1425,25 @@ impl TelemetryService {
         if let Some(pid) = self.usage.clickhouse().and_then(|ch| ch.server_pid()) {
             processes.push(("clickhouse".into(), pid));
         }
-        let collector = *self.collector_process.lock().unwrap();
+        let collector = *self
+            .collector_process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let sampler = self.sampler.clone();
         let points = tokio::task::spawn_blocking(move || {
-            sampler.lock().unwrap().sample(&processes, collector)
+            sampler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sample(&processes, collector)
         })
         .await?;
         #[cfg(test)]
         {
-            let hook = self.sample_publish_hook.lock().unwrap().take();
+            let hook = self
+                .sample_publish_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             if let Some((entered, release)) = hook {
                 entered.notify_one();
                 release.notified().await;
@@ -1352,17 +1452,28 @@ impl TelemetryService {
         // Serialize publication with consent/config updates. A sample already
         // running when consent is revoked cannot refill the cleared buffers,
         // even if collection has since been enabled again.
-        let _launch = self.profile_launch.lock().unwrap();
+        let _launch = self
+            .profile_launch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !self.enabled() || revision != self.revision.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let current_collector = self.collector_process.lock().unwrap();
+        let current_collector = self
+            .collector_process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for point in &points {
             if point.process == "collector" && *current_collector != collector {
                 continue;
             }
             self.buffer_point(point);
-            if self.spikes.lock().unwrap().observe(point, &c) {
+            if self
+                .spikes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe(point, &c)
+            {
                 self.push_log(otlp::spike(point));
             }
         }
@@ -1372,12 +1483,24 @@ impl TelemetryService {
     /// buffered; wake a parked engine only on request, on the first flush
     /// after enabling, after [`MAX_DEFER`], or under span-queue pressure.
     fn flush_due(&self) -> (bool, bool) {
-        let queued = self.queue.lock().unwrap().len();
+        let queued = self.queue.lock().unwrap_or_else(|e| e.into_inner()).len();
         let has_data = queued > 0
-            || !self.points.lock().unwrap().is_empty()
-            || !self.pending_logs.lock().unwrap().is_empty();
+            || !self
+                .points
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !self
+                .pending_logs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
         let requested = self.flush_requested.load(Ordering::SeqCst);
-        let since = self.last_flush.lock().unwrap().map(|t| t.elapsed());
+        let since = self
+            .last_flush
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed());
         flush_decision(has_data, requested, since, queued)
     }
     async fn flush(&self, c: &TelemetryConfig, must_wake: bool) -> Result<()> {
@@ -1431,15 +1554,15 @@ impl TelemetryService {
         self.collector_failed
             .fetch_add(settled.failed, Ordering::Relaxed);
         result?;
-        *self.last_flush.lock().unwrap() = Some(Instant::now());
-        *self.last_flush_at.lock().unwrap() = Some(now_seconds());
+        *self.last_flush.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        *self.last_flush_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_seconds());
         self.has_flushed.store(true, Ordering::Relaxed);
         self.ready.store(settled.error.is_none(), Ordering::Relaxed);
         match settled.error {
             // A clean, confirmed run clears an earlier error; a partial one
             // never does (it replaces it with its own).
-            None => *self.error.write().unwrap() = None,
-            Some(error) => *self.error.write().unwrap() = Some(error),
+            None => *self.error.write().unwrap_or_else(|e| e.into_inner()) = None,
+            Some(error) => *self.error.write().unwrap_or_else(|e| e.into_inner()) = Some(error),
         }
         Ok(())
     }
@@ -1448,7 +1571,7 @@ impl TelemetryService {
     async fn export(&self, endpoint: &str, exported: &mut ExportedCounts) -> Result<()> {
         loop {
             let spans: Vec<_> = {
-                let mut queue = self.queue.lock().unwrap();
+                let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 let count = queue.len().min(BATCH_LIMIT);
                 queue.drain(..count).collect()
             };
@@ -1481,7 +1604,7 @@ impl TelemetryService {
         let mut points = PendingPoints {
             buffer: &self.points,
             dropped: &self.dropped,
-            points: std::mem::take(&mut *self.points.lock().unwrap())
+            points: std::mem::take(&mut *self.points.lock().unwrap_or_else(|e| e.into_inner()))
                 .into_values()
                 .collect(),
             sent: 0,
@@ -1504,7 +1627,12 @@ impl TelemetryService {
             }
             points.sent = end;
         }
-        let logs: Vec<_> = self.pending_logs.lock().unwrap().drain(..).collect();
+        let logs: Vec<_> = self
+            .pending_logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
         if !logs.is_empty() {
             let mut pending = PendingLogs {
                 service: self,
@@ -1855,6 +1983,34 @@ mod s17_tests {
         assert_eq!(again, counts);
         assert!(usage.clickhouse().is_none());
 
+        svc.shutdown().await;
+        usage.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn status_and_record_survive_poisoned_queue_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let usage = UsageEngine::start(
+            otto_usage::UsageConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+        )
+        .await;
+        let svc = TelemetryService::start(
+            usage.clone(),
+            dir.path().to_path_buf(),
+            TelemetryConfig::default(),
+        )
+        .await;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = svc.queue.lock().unwrap();
+            panic!("intentional poison");
+        }));
+        assert!(svc.queue.is_poisoned());
+        let st = svc.status();
+        assert_eq!(st.queued, 0);
         svc.shutdown().await;
         usage.shutdown().await;
     }

@@ -318,7 +318,11 @@ pub async fn boot_device(
         .await?;
     if !out.success() {
         let err = out.combined_err();
-        if !err.to_ascii_lowercase().contains("current state: booted") {
+        if !err
+            .as_bytes()
+            .windows(21)
+            .any(|w| w.eq_ignore_ascii_case(b"current state: booted"))
+        {
             return Err(otto_core::Error::Upstream(format!(
                 "simctl boot failed: {err}"
             )));
@@ -366,7 +370,11 @@ pub async fn shutdown_device(
         .await?;
     if !out.success() {
         let err = out.combined_err();
-        if !err.to_ascii_lowercase().contains("current state: shutdown") {
+        if !err
+            .as_bytes()
+            .windows(23)
+            .any(|w| w.eq_ignore_ascii_case(b"current state: shutdown"))
+        {
             return Err(otto_core::Error::Upstream(format!(
                 "simctl shutdown failed: {err}"
             )));

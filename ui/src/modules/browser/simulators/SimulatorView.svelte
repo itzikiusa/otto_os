@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParse } from '../../../lib/safeJson';
   // Live Simulator / Emulator Mirror & Control Stage inside Otto Browser.
   // Streams frames over `WS /ws/simulators/{id}/stream` (binary envelope via
   // `decodeSimFrame`), routes capability-gated tap/swipe/text/key/rotate/
@@ -311,7 +312,7 @@
     ws.onmessage = (ev) => {
       if (typeof ev.data !== 'string' || logSock !== ws) return;
       try {
-        const msg = JSON.parse(ev.data) as SimLogServerMsg;
+        const msg = safeJsonParse<SimLogServerMsg | null>(typeof ev.data === 'string' ? ev.data : null, null); if (!msg) return;
         if (msg.type === 'log') {
           pendingLogs.push({ ...msg, id: ++logSeq });
           // rAF doesn't run while hidden: O(1) amortized ring trim at the drawer's limit.

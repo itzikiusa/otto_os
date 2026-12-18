@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { announce, focusAppContent } from '../../../lib/announce.svelte';
+  import { announce, focusAppContent } from '../../../lib/announce.svelte'; import { formatNumber } from '../../../lib/intlCache';
   // Remote live browser: daemon-owned Chromium streamed over WS /ws/browser/{tab_id}/live.
   // Pure logic lives in geometry.ts, keys.ts, throttle.ts, connection.ts, protocol.ts, approvalFlow.ts, approvalFacts.ts.
   // Keyboard model: a visually-hidden <textarea> is the focus sink so IME
@@ -819,7 +819,7 @@
     if (!text) return;
     if (text.length > PASTE_CAP) {
       text = text.slice(0, PASTE_CAP);
-      toasts.warn('Paste shortened', `Only the first ${PASTE_CAP.toLocaleString()} characters were sent to the page.`);
+      toasts.warn('Paste shortened', `Only the first ${formatNumber(PASTE_CAP)} characters were sent to the page.`);
     }
     act({ type: 'paste', text });
   }

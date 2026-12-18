@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../../lib/intlCache';
   // The flow's story — the root thread's body (docs/features/thread-flows.md,
   // "The story"): the person's request, then each stage and every worker
   // thread it opened, in order, with the run's questions, decisions, review
@@ -35,7 +36,7 @@
     }).catch(() => (img.alt = `${img.alt} (couldn’t load)`));
     return { destroy: () => { gone = true; if (url) URL.revokeObjectURL(url); } };
   }
-  const STORY_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+  const STORY_TIME_FMT = getDateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
   const when = (at: string): string => {
     const d = new Date(at);
     return Number.isNaN(d.getTime()) ? at : STORY_TIME_FMT.format(d);
@@ -104,7 +105,7 @@
       </section>
     {/each}
     {#each story.tail as pr (pr.key)}
-      <p class="fst-event fst-pr" data-testid="flow-story-pr"><Icon name="pr" size={12} />{#if isHttpUrl(pr.url)}<a href={pr.url} target="_blank" rel="noreferrer">#{pr.number} {pr.title}</a>{:else}<span>#{pr.number} {pr.title}</span>{/if}</p>
+      <p class="fst-event fst-pr" data-testid="flow-story-pr"><Icon name="pr" size={12} />{#if isHttpUrl(pr.url)}<a href={pr.url} target="_blank" rel="noopener noreferrer">#{pr.number} {pr.title}</a>{:else}<span>#{pr.number} {pr.title}</span>{/if}</p>
     {/each}
   </section>
 {:else if !snap && threadFlows.sessionLookup[sessionId]?.loading}

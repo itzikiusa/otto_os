@@ -1,3 +1,4 @@
+import { compileSafeRegExp } from '../regexCache.ts';
 // Pre-request / post-response script runtime. Runs the user's JS with a
 // Postman-compatible-ish `pm` object so requests can be mutated, variables set
 // (request chaining), and tests asserted. Scripts are the user's own code run
@@ -118,7 +119,7 @@ function expect(actual: unknown) {
         assert(len === n, `expected length ${String(len)} to equal ${n}`);
       },
       match: (re: RegExp | string) => assert(
-        re instanceof RegExp ? re.test(String(actual)) : new RegExp(String(re)).test(String(actual)),
+        re instanceof RegExp ? re.test(String(actual)) : (compileSafeRegExp(String(re))?.test(String(actual)) ?? false),
         `expected ${JSON.stringify(actual)} to match ${String(re)}`,
       ),
     };

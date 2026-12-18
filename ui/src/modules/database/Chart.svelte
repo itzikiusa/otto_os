@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../lib/intlCache';
   // Hand-rolled inline-SVG charts (no chart dependency). Maps a QueryResult onto
   // a viz: number (first cell), table (mini grid), line/bar/area/pie. `mapping.x`
   // picks the label column; `mapping.y[]` pick the numeric series.
@@ -79,7 +80,7 @@
   function fmtNum(v: unknown): string {
     const n = toNum(v);
     if (Number.isNaN(n)) return String(v ?? '');
-    return n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+    return formatNumber(n, { maximumFractionDigits: 2 });
   }
 
   // ── Geometry helpers (viewBox 0..W x 0..H) ─────────────────────────────────
@@ -314,7 +315,7 @@
           {/each}
         {/if}
         {#if resolved.aggregated > 0}
-          <li class="dim" data-testid="chart-aggregated">{resolved.aggregated.toLocaleString()} points {viz === 'bar' ? 'averaged' : 'sampled'}</li>
+          <li class="dim" data-testid="chart-aggregated">{formatNumber(resolved.aggregated)} points {viz === 'bar' ? 'averaged' : 'sampled'}</li>
         {/if}
       </ul>
     {/if}

@@ -435,7 +435,9 @@ fn preview_replacement(
     let mut cursor = ls;
     let mut end = le;
     for caps in matcher.captures_iter(text) {
-        let m = caps.get(0).unwrap();
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
         if m.start() > end {
             break;
         }
@@ -502,7 +504,9 @@ fn apply_replacement(
         };
         out.reserve(text.len().min(max_output_bytes));
         for caps in std::iter::once(first_caps).chain(iter) {
-            let m = caps.get(0).unwrap();
+            let Some(m) = caps.get(0) else {
+                continue;
+            };
             count += 1;
             if first_line_start.is_none() {
                 let (ls, le) = line_bounds_at(text, bytes, m.start());
@@ -639,16 +643,20 @@ pub(super) async fn search_remote_ssh(
         const MAX_FILES: usize = 5_000;
         let files = mgr.list_files(target, MAX_FILES + 1).await?;
         partial_scan = files.len() > MAX_FILES;
+        let q_lower_ascii = q_lower.is_ascii();
         for f in files.into_iter().take(MAX_FILES) {
-            if !search_roots
-                .iter()
-                .any(|sr| f == *sr || f.starts_with(&format!("{}/", sr.trim_end_matches('/'))))
-            {
+            if !search_roots.iter().any(|sr| {
+                let trimmed = sr.trim_end_matches('/');
+                f.strip_prefix(trimmed)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            }) {
                 continue;
             }
             let rel = display_remote_rel_path(&f, root, additional_roots);
             let matched = if req.case_sensitive {
                 rel.contains(&req.query)
+            } else if q_lower_ascii {
+                crate::scratches::contains_ascii_ci_lower(&rel, q_lower.as_bytes())
             } else {
                 rel.to_lowercase().contains(&q_lower)
             };

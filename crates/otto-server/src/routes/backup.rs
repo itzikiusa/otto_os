@@ -150,8 +150,8 @@ pub async fn import_settings(
     crate::auth::require_human(&auth.0)?;
 
     let repo = SettingsRepo::new(ctx.pool.clone());
-    let mut filtered = Map::new();
-    let mut accepted: Vec<String> = Vec::new();
+    let mut filtered = Map::with_capacity(req.settings.len());
+    let mut accepted: Vec<String> = Vec::with_capacity(req.settings.len());
     let mut rejected: Vec<String> = Vec::new();
 
     for (key, value) in &req.settings {
@@ -333,8 +333,8 @@ pub async fn state_restore(
     }
 
     let repo = SettingsRepo::new(ctx.pool.clone());
-    let mut filtered = Map::new();
-    let mut accepted: Vec<String> = Vec::new();
+    let mut filtered = Map::with_capacity(req.backup.settings.len());
+    let mut accepted: Vec<String> = Vec::with_capacity(req.backup.settings.len());
 
     for (key, value) in &req.backup.settings {
         if is_secret_key(key) {

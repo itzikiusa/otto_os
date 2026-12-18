@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../lib/safeJson.ts';
 import type { LimitsResp } from '../../lib/api/types/usage-limits.ts';
 import { normalizeEffort, type EffortLevel } from '../../lib/providerModels.ts';
 
@@ -8,7 +9,7 @@ type Prefs = { provider?: string; browser?: boolean };
 export function loadPrefs(): Prefs {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
-    const v: unknown = raw ? JSON.parse(raw) : null;
+    const v: unknown = safeJsonParse<unknown>(raw, null);
     return v && typeof v === 'object' ? (v as Prefs) : {};
   } catch {
     return {};
@@ -50,7 +51,7 @@ export function projectPreset(value: unknown): LaunchPreset | null {
 export function decodePresets(raw: string | null): LaunchPreset[] | null {
   if (raw === null) return [];
   try {
-    const values: unknown = JSON.parse(raw);
+    const values: unknown = safeJsonParse<unknown>(raw, null);
     if (!Array.isArray(values)) return null;
     const seen = new Set<string>();
     const items: LaunchPreset[] = [];

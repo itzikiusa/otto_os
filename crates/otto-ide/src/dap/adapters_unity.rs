@@ -81,6 +81,7 @@ async fn process_executable(pid: u32) -> Option<PathBuf> {
     // macOS `ps -o comm=` prints the executable's full path (and fails for a dead PID).
     let out = tokio::process::Command::new("/bin/ps")
         .args(["-o", "comm=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output()
         .await

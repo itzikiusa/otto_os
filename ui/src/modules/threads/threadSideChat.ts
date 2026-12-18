@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // Side chats (`/btw`, T3 Code / PandaCode "By the way"): a question about the
 // main thread answered in its own session, so the main turn is never
 // interrupted. The side session is an ordinary agent session tagged
@@ -22,7 +23,7 @@ import { threads } from './threadsStore.svelte';
 import { threadTextPrefix } from './threadTitle';
 import { offerUndo } from './threadUndo';
 
-const SIDE_CHAT_COLLATOR = new Intl.Collator();
+const SIDE_CHAT_COLLATOR = getCollator();
 
 /** The live side chat of `mainId`, newest first. */
 export function sideChatFor(mainId: string | null): Session | null {

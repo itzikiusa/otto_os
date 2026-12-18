@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   import { untrack } from 'svelte';
   import { vault } from './vault.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -15,7 +16,7 @@
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
 
-  const dateTimeFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const dateTimeFmt = getDateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   const fmtTime = (iso: string): string => {
     const t = Date.parse(iso);
     return Number.isNaN(t) ? iso : dateTimeFmt.format(t);

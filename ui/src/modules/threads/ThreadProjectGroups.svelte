@@ -1,5 +1,6 @@
 <script lang="ts" module>
-  const GROUP_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../lib/intlCache';
+  const GROUP_COLLATOR = getCollator();
 </script>
 
 <script lang="ts">

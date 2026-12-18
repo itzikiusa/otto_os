@@ -5,6 +5,7 @@
 // helpers cover what is already in memory.
 
 import { copyTextOrThrow } from '../clipboard';
+import { downloadBlob } from '../downloadBlob';
 
 /** Copy a value to the clipboard as pretty JSON (strings are copied verbatim).
  *  Throws when the browser blocked the copy, so callers report a failure rather
@@ -19,15 +20,7 @@ export async function copyAsJson(value: unknown): Promise<void> {
 /** Trigger a browser download of arbitrary text. */
 export function downloadText(text: string, filename: string, mime = 'text/plain'): void {
   if (typeof document === 'undefined') return;
-  const blob = new Blob([text], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadBlob(new Blob([text], { type: mime }), filename);
 }
 
 /** Download a value as a `.json` file. */

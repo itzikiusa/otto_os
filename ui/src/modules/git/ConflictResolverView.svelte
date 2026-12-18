@@ -59,7 +59,7 @@
   // Files still conflicted (pulled from merge status). When a file is resolved
   // we move it from `pending` to `resolved` locally so the user sees progress
   // without a full reload.
-  let pending = $state<string[]>([]);
+  let pending = $state.raw<string[]>([]);
   let resolved = $state<Set<string>>(new Set());
   let selected = $state<string | null>(null);
   /** Partial per-hunk choices per file: kept across file switches and across

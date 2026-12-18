@@ -112,7 +112,7 @@ pub(super) async fn run(
     // A leftover handoff from a PRIOR attempt/run of this step would complete
     // the new turn instantly with stale content — clear it before submitting.
     if let Some(df) = &done_file {
-        let _ = std::fs::remove_file(df);
+        let _ = tokio::fs::remove_file(df).await;
     }
     // Steps whose reply must come from the transcript (goals eval, PR draft,
     // canvas) never name a handoff file — the oracle completes them on the turn

@@ -476,12 +476,14 @@ impl SecurityScans {
             findings.append(&mut extra);
         }
 
-        findings.sort_unstable_by(|a, b| {
-            a.severity
-                .cmp(&b.severity)
-                .then_with(|| a.fingerprint.cmp(&b.fingerprint))
-        });
-        findings.dedup_by(|a, b| a.fingerprint == b.fingerprint);
+        let stats = crate::consensus::cluster_and_deduplicate(&mut findings);
+        tracing::debug!(
+            input = stats.input_findings,
+            output = stats.output_findings,
+            corroborated = stats.corroborated_findings,
+            elapsed_us = stats.elapsed_us,
+            "DAST cross-scanner consensus complete"
+        );
         Ok((runs, findings))
     }
 
@@ -729,6 +731,44 @@ impl SecurityScans {
             findings.append(&mut result);
             truncated |= engine_truncated;
         }
+        if settings.checks.contains(&crate::Check::Secret) && !roots.is_empty() {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            if let Some(tracker) = progress {
+                tracker.add_extra_steps(1);
+                tracker.set_stage(
+                    ScanStage::Scanning,
+                    "Scanning workspace with otto-secrets",
+                    Some(crate::secrets_scanner::ENGINE_NAME),
+                    None,
+                );
+            }
+            let roots_owned = roots.to_vec();
+            let settings_owned = settings.clone();
+            let cancel_owned = cancel.clone();
+            let (secret_run, mut secret_findings) = tokio::task::spawn_blocking(move || {
+                crate::secrets_scanner::scan_roots_blocking(
+                    &roots_owned,
+                    &settings_owned,
+                    &cancel_owned,
+                )
+            })
+            .await
+            .map_err(|_| Error::Internal("native secret scanner worker stopped".into()))??;
+            crate::relevance::evaluate_relevance(&mut secret_findings, hints);
+            runs.push(secret_run);
+            findings.append(&mut secret_findings);
+            if findings.len() > crate::report::MAX_FINDINGS * 2 {
+                truncated |= crate::report::sort_and_truncate_findings(
+                    &mut findings,
+                    crate::report::MAX_FINDINGS,
+                );
+            }
+            if let Some(tracker) = progress {
+                tracker.record_extra_step_complete(&findings);
+            }
+        }
         if self.extra_scanners_enabled.load(Ordering::Relaxed) {
             let extra_engines = crate::extra_scanners::ExtraScannerEngines {
                 gosec: &self.gosec,
@@ -748,6 +788,16 @@ impl SecurityScans {
             )
             .await?;
         }
+        let consensus_stats = crate::consensus::cluster_and_deduplicate(&mut findings);
+        tracing::debug!(
+            input = consensus_stats.input_findings,
+            output = consensus_stats.output_findings,
+            clusters_merged = consensus_stats.clusters_merged,
+            corroborated = consensus_stats.corroborated_findings,
+            relevance_upgraded = consensus_stats.relevance_upgraded,
+            elapsed_us = consensus_stats.elapsed_us,
+            "cross-scanner consensus clustering complete"
+        );
         Ok((runs, findings, skipped, truncated))
     }
 
@@ -1424,5 +1474,93 @@ printf '%s' '{"Results":[
         assert_eq!(final_detail.finding_count, Some(2));
         // Live map must be cleaned up after completion.
         assert!(service.live.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn secret_scan_runs_native_detector_and_corroborates_trivy_overlap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let service = SecurityScans::new(&root.join("tools"));
+        // Disable external gitleaks download in this hermetic unit test so only stub Trivy + otto-secrets run.
+        service.set_extra_scanners_enabled(false);
+
+        let tools = root.join("tools/security-trivy");
+        let binary = tools.join("releases/1.2.3/trivy");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        // Stub Trivy detects ONLY the AWS key on line 1 of src/config.ts (misses PEM key & jwt.sign).
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
+OUT=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--output" ]; then OUT="$2"; shift 2; else shift; fi
+done
+printf '%s' '{"Results":[{"Target":"src/config.ts","Secrets":[{"RuleID":"aws-access-key-id","Severity":"CRITICAL","StartLine":1,"EndLine":1,"Title":"AWS Key"}]}]}' > "$OUT"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::engine::write_json(
+            &tools.join("engine.json"),
+            &crate::EngineVersion {
+                version: "1.2.3".into(),
+                checked_at: store::now(),
+                updated_at: store::now(),
+            },
+        )
+        .await
+        .unwrap();
+        crate::engine::write_json(&tools.join("release-attempt.json"), &store::now())
+            .await
+            .unwrap();
+
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let content = format!(
+            "const awsKey = \"{}3X9K2M7P4Q8R5T1W\";\nconst tok = jwt.sign(payload, \"hardcoded-jwt-signing-secret-42\");\nconst key = `-----BEGIN {}-----\nMIIEpAIBAAKCAQEA7VZn6v2k9q3xLmNpQrStUvWxYz\n-----END {}-----`;\n",
+            "AKIA", "RSA PRIVATE KEY", "RSA PRIVATE KEY"
+        );
+        std::fs::write(repo.join("src/config.ts"), content).unwrap();
+
+        let settings = ScanSettings {
+            checks: vec![Check::Secret],
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let (runs, findings) = service
+            .scan_sources(std::slice::from_ref(&repo), &settings, &cancel, &|| async {
+                false
+            })
+            .await
+            .unwrap();
+
+        // Both trivy and otto-secrets recorded EngineRun entries.
+        assert!(runs.iter().any(|r| r.name == "trivy"));
+        assert!(runs
+            .iter()
+            .any(|r| r.name == crate::secrets_scanner::ENGINE_NAME));
+
+        // 3 distinct secrets total: AWS key (deduplicated & corroborated by 2 engines),
+        // hardcoded jwt.sign secret, and RSA PEM private key.
+        assert_eq!(findings.len(), 3, "unexpected findings: {findings:?}");
+
+        let aws = findings
+            .iter()
+            .find(|f| f.line == Some(1))
+            .expect("corroborated AWS key on line 1");
+        assert_eq!(aws.severity, crate::Severity::Critical);
+        assert_eq!(aws.relevance, Some(crate::FindingRelevance::Applicable));
+        assert_eq!(crate::consensus::corroborated_engines(aws).len(), 1);
+        assert!(aws.description.contains("2 independent engines"));
+
+        assert!(findings
+            .iter()
+            .any(|f| f.rule == "otto-secret-jwt-hardcoded" && f.line == Some(2)));
+        assert!(findings
+            .iter()
+            .any(|f| f.rule == "otto-secret-private-key-pem" && f.line == Some(3)));
     }
 }

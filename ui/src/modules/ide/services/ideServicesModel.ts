@@ -1,3 +1,5 @@
+import { getCollator } from '../../../lib/intlCache.ts';
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // The IDE's Services list (JetBrains' Services tool window, two changes): every run
 // configuration of the open project, the live ones (running, debugging, stopping) first,
 // then alphabetical, case-insensitive; grouped by project folder. Pure functions plus the
@@ -89,8 +91,8 @@ export function serviceRows(
   });
 }
 
-const BASE_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' });
-const ID_COLLATOR = new Intl.Collator();
+const BASE_COLLATOR = getCollator(undefined, { sensitivity: 'base' });
+const ID_COLLATOR = getCollator();
 const serviceHaystackCache = new WeakMap<ServiceRow, { groupLabel: string; hay: string }>();
 
 function serviceHaystack(r: ServiceRow, gLabel: string): string {
@@ -161,7 +163,7 @@ const MAX_VIEWS = 40;
 
 function readViews(): Record<string, ServicesView> {
   try {
-    const raw = JSON.parse(lsGet(SERVICES_VIEW_KEY) ?? '{}') as unknown;
+    const raw: unknown = safeJsonParse<unknown>(lsGet(SERVICES_VIEW_KEY), {});
     return raw && typeof raw === 'object' ? (raw as Record<string, ServicesView>) : {};
   } catch {
     return {};

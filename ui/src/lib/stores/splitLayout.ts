@@ -1,3 +1,5 @@
+import { safeJsonParse } from '../safeJson.ts';
+
 // Split-layout tree — the PURE half (no runes, no DOM, no runtime imports) so
 // `node --test` can exercise it directly and the store file can re-export it.
 // A layout is a binary tree of `col`/`row` splits with a fraction per node and
@@ -216,12 +218,7 @@ export function storeTabs(refs: readonly PaneRef[]): string {
 }
 /** Parse `otto_tabs_<ws>`: corrupt → no tabs (never a throw); unknown entries are skipped; duplicates dropped. */
 export function parseTabRefs(raw: string | null): PaneRef[] {
-  let v: unknown;
-  try {
-    v = JSON.parse(raw ?? '[]');
-  } catch {
-    return [];
-  }
+  const v: unknown = safeJsonParse<unknown>(raw, null);
   if (!Array.isArray(v)) return [];
   const seen = new Set<Id>();
   const out: PaneRef[] = [];
@@ -266,12 +263,7 @@ export function parseLayout(
   rowFrac: number,
 ): { tree: LayoutNode | null; focused: string | null } {
   if (raw == null) return { tree: null, focused: null };
-  let obj: unknown;
-  try {
-    obj = JSON.parse(raw);
-  } catch {
-    return { tree: null, focused: null };
-  }
+  const obj: unknown = safeJsonParse<unknown>(raw, null);
   if (!obj || typeof obj !== 'object') return { tree: null, focused: null };
   const o = obj as Record<string, unknown>;
   let tree: LayoutNode | null;

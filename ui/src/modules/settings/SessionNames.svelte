@@ -1,6 +1,7 @@
 <script lang="ts">
-  const SN_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
-  const SN_INT_FMT = new Intl.NumberFormat();
+  import { getDateTimeFormat, getNumberFormat } from '../../lib/intlCache';
+  const SN_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const SN_INT_FMT = getNumberFormat();
   import { plural } from '../../lib/plural';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { sectionLabel } from './sections';

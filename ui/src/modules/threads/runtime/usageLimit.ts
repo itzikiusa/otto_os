@@ -1,3 +1,4 @@
+import { getDateTimeFormat } from '../../../lib/intlCache.ts';
 // A turn that ended on the provider's usage limit is a state with a next
 // step (T3 Code's UsageLimitRecoveryBanner / UsageLimitRecoveryWorker, MIT):
 // when the limit resets — from the provider's own words when it states it,
@@ -75,8 +76,8 @@ export function resetFromLimits(
   return exhausted ? latest : fallback;
 }
 
-const LIMIT_HM_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
-const LIMIT_WD_FMT = new Intl.DateTimeFormat([], { weekday: 'short' });
+const LIMIT_HM_FMT = getDateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
+const LIMIT_WD_FMT = getDateTimeFormat([], { weekday: 'short' });
 
 /** "14:00", or "Tue 14:00" when it is not today. */
 export function resetClock(at: number, now: number): string {

@@ -221,11 +221,14 @@ impl SweepCpu {
         if let Some(v) = self.verdicts.get(id) {
             return *v;
         }
-        if self.index.is_none() {
-            let table = self.table.get().await;
-            self.index = Some(ProcIndex::from_table(table));
-        }
-        let now = self.index.as_ref().unwrap().descendant_cpu_ms(pid);
+        let index = match self.index.as_ref() {
+            Some(idx) => idx,
+            None => {
+                let table = self.table.get().await;
+                self.index.insert(ProcIndex::from_table(table))
+            }
+        };
+        let now = index.descendant_cpu_ms(pid);
         let v = cpu_verdict(baselines.insert(id.clone(), now), now);
         self.verdicts.insert(id.clone(), v);
         v

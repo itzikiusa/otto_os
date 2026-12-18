@@ -1,6 +1,6 @@
 //! Gutter Run & Debug detectors for compiled languages (Go, Java, Rust).
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -13,16 +13,20 @@ use super::strip_line_comment;
 // ---------------------------------------------------------------------------
 
 pub(super) fn detect_go(path: &str, dir: &str, content: &str, out: &mut Vec<IdeGutterItem>) {
-    static RE_PKG: OnceLock<Regex> = OnceLock::new();
-    static RE_FN: OnceLock<Regex> = OnceLock::new();
-    static RE_SUBTEST: OnceLock<Regex> = OnceLock::new();
-    let re_pkg =
-        RE_PKG.get_or_init(|| Regex::new(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap());
-    let re_fn = RE_FN
-        .get_or_init(|| Regex::new(r"^\s*func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)").unwrap());
-    let re_subtest = RE_SUBTEST.get_or_init(|| {
-        Regex::new(r#"\b[A-Za-z_][A-Za-z0-9_]*\.Run\s*\(\s*(?:"([^"\\]+)"|`([^`]+)`)"#).unwrap()
+    static RE_PKG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)").expect("valid static regex")
     });
+    static RE_FN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)")
+            .expect("valid static regex")
+    });
+    static RE_SUBTEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\b[A-Za-z_][A-Za-z0-9_]*\.Run\s*\(\s*(?:"([^"\\]+)"|`([^`]+)`)"#)
+            .expect("valid static regex")
+    });
+    let re_pkg = &*RE_PKG;
+    let re_fn = &*RE_FN;
+    let re_subtest = &*RE_SUBTEST;
 
     let go_tags = crate::go_build_tags::extract_go_file_build_tags(content);
     let tags_flag = (!go_tags.is_empty()).then(|| format!("-tags={}", go_tags.join(",")));
@@ -207,38 +211,39 @@ pub(super) fn detect_go(path: &str, dir: &str, content: &str, out: &mut Vec<IdeG
 // ---------------------------------------------------------------------------
 
 pub(super) fn detect_java(path: &str, dir: &str, content: &str, out: &mut Vec<IdeGutterItem>) {
-    static RE_PKG: OnceLock<Regex> = OnceLock::new();
-    static RE_CLASS: OnceLock<Regex> = OnceLock::new();
-    static RE_TEST_ANN: OnceLock<Regex> = OnceLock::new();
-    static RE_MAIN: OnceLock<Regex> = OnceLock::new();
-    static RE_METHOD: OnceLock<Regex> = OnceLock::new();
-
-    let re_pkg =
-        RE_PKG.get_or_init(|| Regex::new(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;").unwrap());
-    let re_class = RE_CLASS.get_or_init(|| {
+    static RE_PKG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;").expect("valid static regex")
+    });
+    static RE_CLASS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^\s*(?:public\s+|protected\s+|private\s+|abstract\s+|final\s+|static\s+)*(?:class|record)\s+([A-Za-z_][A-Za-z0-9_]*)",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_test_ann = RE_TEST_ANN.get_or_init(|| {
+    static RE_TEST_ANN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"@(?:org\.junit\.jupiter\.api\.|org\.junit\.jupiter\.params\.|org\.junit\.|org\.testng\.annotations\.)?(?:Test|ParameterizedTest|RepeatedTest|TestFactory)\b",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_main = RE_MAIN.get_or_init(|| {
+    static RE_MAIN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^\s*(?:public\s+)?static\s+void\s+main\s*\(\s*String\s*(?:\[\s*\]|\.\.\.)\s*[A-Za-z_][A-Za-z0-9_]*\s*\)",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_method = RE_METHOD.get_or_init(|| {
+    static RE_METHOD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^\s*(?:public\s+|protected\s+|private\s+|static\s+|final\s+|synchronized\s+)*(?:[A-Za-z0-9_<>,\[\]\.?]+\s+)+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
+
+    let re_pkg = &*RE_PKG;
+    let re_class = &*RE_CLASS;
+    let re_test_ann = &*RE_TEST_ANN;
+    let re_main = &*RE_MAIN;
+    let re_method = &*RE_METHOD;
 
     // Run and debug from the module that owns the file (`<module>/src/test/java/...`), as
     // Maven/Gradle need its build file; the runner refines this on local targets.
@@ -465,42 +470,44 @@ fn kotest_item(
 }
 
 pub(super) fn detect_kotlin(path: &str, dir: &str, content: &str, out: &mut Vec<IdeGutterItem>) {
-    static RE_PKG: OnceLock<Regex> = OnceLock::new();
-    static RE_CLASS: OnceLock<Regex> = OnceLock::new();
-    static RE_KOTEST_CLASS: OnceLock<Regex> = OnceLock::new();
-    static RE_TEST_ANN: OnceLock<Regex> = OnceLock::new();
-    static RE_MAIN: OnceLock<Regex> = OnceLock::new();
-    static RE_FUN: OnceLock<Regex> = OnceLock::new();
-
-    let re_pkg =
-        RE_PKG.get_or_init(|| Regex::new(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)").unwrap());
-    let re_class = RE_CLASS.get_or_init(|| {
+    static RE_PKG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)").expect("valid static regex")
+    });
+    static RE_CLASS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^\s*(?:(?:public|protected|private|internal|abstract|final|open|sealed|data|inner)\s+)*(?:class|object)\s+([A-Za-z_][A-Za-z0-9_]*)",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_kotest_class = RE_KOTEST_CLASS.get_or_init(|| {
+    static RE_KOTEST_CLASS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^\s*(?:(?:public|internal|open|abstract)\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)\b[^:{]*:\s*(?:io\.kotest\.core\.spec\.style\.)?(StringSpec|FunSpec|BehaviorSpec|DescribeSpec|ShouldSpec|WordSpec|FreeSpec|FeatureSpec|ExpectSpec|AnnotationSpec)\b",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_test_ann = RE_TEST_ANN.get_or_init(|| {
+    static RE_TEST_ANN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"@(?:org\.junit\.jupiter\.api\.|org\.junit\.jupiter\.params\.|org\.junit\.|kotlin\.test\.|org\.testng\.annotations\.)?(?:Test|ParameterizedTest|RepeatedTest|TestFactory)\b",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_main = RE_MAIN.get_or_init(|| {
-        Regex::new(r"^\s*(?:(?:public|internal|suspend)\s+)*fun\s+main\s*\(").unwrap()
+    static RE_MAIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:(?:public|internal|suspend)\s+)*fun\s+main\s*\(")
+            .expect("valid static regex")
     });
-    let re_fun = RE_FUN.get_or_init(|| {
+    static RE_FUN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^\s*(?:(?:public|protected|private|internal|override|open|suspend|inline)\s+)*fun\s+(?:`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*))\s*\(",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
+
+    let re_pkg = &*RE_PKG;
+    let re_class = &*RE_CLASS;
+    let re_kotest_class = &*RE_KOTEST_CLASS;
+    let re_test_ann = &*RE_TEST_ANN;
+    let re_main = &*RE_MAIN;
+    let re_fun = &*RE_FUN;
 
     let dir = path
         .rfind("/src/")
@@ -730,22 +737,25 @@ fn emit_kotlin_test(
 // ---------------------------------------------------------------------------
 
 pub(super) fn detect_rust(path: &str, dir: &str, content: &str, out: &mut Vec<IdeGutterItem>) {
-    static RE_TEST_ATTR: OnceLock<Regex> = OnceLock::new();
-    static RE_BENCH_ATTR: OnceLock<Regex> = OnceLock::new();
-    static RE_MOD: OnceLock<Regex> = OnceLock::new();
-    static RE_FN: OnceLock<Regex> = OnceLock::new();
-
-    let re_test_attr = RE_TEST_ATTR.get_or_init(|| {
-        Regex::new(r"^\s*#\[\s*(?:[A-Za-z0-9_]+\s*::\s*)*(?:test|rstest)\b").unwrap()
+    static RE_TEST_ATTR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*#\[\s*(?:[A-Za-z0-9_]+\s*::\s*)*(?:test|rstest)\b")
+            .expect("valid static regex")
     });
-    let re_bench_attr = RE_BENCH_ATTR.get_or_init(|| Regex::new(r"^\s*#\[\s*bench\b").unwrap());
-    let re_mod = RE_MOD.get_or_init(|| {
-        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{").unwrap()
+    static RE_BENCH_ATTR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*#\[\s*bench\b").expect("valid static regex"));
+    static RE_MOD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
+            .expect("valid static regex")
     });
-    let re_fn = RE_FN.get_or_init(|| {
+    static RE_FN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
-            .unwrap()
+            .expect("valid static regex")
     });
+
+    let re_test_attr = &*RE_TEST_ATTR;
+    let re_bench_attr = &*RE_BENCH_ATTR;
+    let re_mod = &*RE_MOD;
+    let re_fn = &*RE_FN;
 
     let cargo_target = super::cargo_target::cargo_target_for(path);
     let file_mods = cargo_target
@@ -874,15 +884,18 @@ fn infer_rust_file_modules(path: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 pub(super) fn detect_zig(path: &str, dir: &str, content: &str, out: &mut Vec<IdeGutterItem>) {
-    static RE_MAIN: OnceLock<Regex> = OnceLock::new();
-    static RE_TEST_STR: OnceLock<Regex> = OnceLock::new();
-    static RE_TEST_DECL: OnceLock<Regex> = OnceLock::new();
+    static RE_MAIN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*pub\s+fn\s+main\s*\(").expect("valid static regex"));
+    static RE_TEST_STR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^\s*test\s+"((?:\\.|[^"\\])+)"\s*\{"#).expect("valid static regex")
+    });
+    static RE_TEST_DECL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*test\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{").expect("valid static regex")
+    });
 
-    let re_main = RE_MAIN.get_or_init(|| Regex::new(r"^\s*pub\s+fn\s+main\s*\(").unwrap());
-    let re_test_str =
-        RE_TEST_STR.get_or_init(|| Regex::new(r#"^\s*test\s+"((?:\\.|[^"\\])+)"\s*\{"#).unwrap());
-    let re_test_decl = RE_TEST_DECL
-        .get_or_init(|| Regex::new(r"^\s*test\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{").unwrap());
+    let re_main = &*RE_MAIN;
+    let re_test_str = &*RE_TEST_STR;
+    let re_test_decl = &*RE_TEST_DECL;
 
     let project_root = find_zig_project_root(dir);
     let build_steps: Vec<String> = project_root
@@ -1024,22 +1037,23 @@ pub(super) fn detect_c_cpp(
     content: &str,
     out: &mut Vec<IdeGutterItem>,
 ) {
-    static RE_MAIN: OnceLock<Regex> = OnceLock::new();
-    static RE_GTEST: OnceLock<Regex> = OnceLock::new();
-    static RE_CATCH: OnceLock<Regex> = OnceLock::new();
-
-    let re_main = RE_MAIN
-        .get_or_init(|| Regex::new(r"^\s*(?:(?:int|auto|signed)\s+)main\s*\([^;]*$").unwrap());
-    let re_gtest = RE_GTEST.get_or_init(|| {
+    static RE_MAIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:(?:int|auto|signed)\s+)main\s*\([^;]*$").expect("valid static regex")
+    });
+    static RE_GTEST: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^\s*(?:TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_catch = RE_CATCH.get_or_init(|| {
+    static RE_CATCH: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"^\s*(?:TEST_CASE|SCENARIO|TEMPLATE_TEST_CASE)\s*\(\s*"((?:\\.|[^"\\])+)""#)
-            .unwrap()
+            .expect("valid static regex")
     });
+
+    let re_main = &*RE_MAIN;
+    let re_gtest = &*RE_GTEST;
+    let re_catch = &*RE_CATCH;
 
     let effective_cwd = find_cpp_project_root(dir).unwrap_or_else(|| dir.to_string());
     let mut emitted_suites = std::collections::HashSet::<String>::new();
@@ -1163,39 +1177,40 @@ fn find_cpp_project_root(dir: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 pub(super) fn detect_csharp(path: &str, dir: &str, content: &str, out: &mut Vec<IdeGutterItem>) {
-    static RE_NS: OnceLock<Regex> = OnceLock::new();
-    static RE_CLASS: OnceLock<Regex> = OnceLock::new();
-    static RE_MAIN: OnceLock<Regex> = OnceLock::new();
-    static RE_TEST_ATTR: OnceLock<Regex> = OnceLock::new();
-    static RE_METHOD: OnceLock<Regex> = OnceLock::new();
-
-    let re_ns = RE_NS.get_or_init(|| {
-        Regex::new(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)\s*(?:;|\{)?").unwrap()
+    static RE_NS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)\s*(?:;|\{)?")
+            .expect("valid static regex")
     });
-    let re_class = RE_CLASS.get_or_init(|| {
+    static RE_CLASS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^\s*(?:(?:public|internal|private|protected|static|abstract|sealed|partial|file)\s+)*(?:class|record|struct)\s+([A-Za-z_][A-Za-z0-9_]*)",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_main = RE_MAIN.get_or_init(|| {
+    static RE_MAIN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^\s*(?:(?:public|private|internal|protected|async|unsafe)\s+)*static\s+(?:async\s+)?(?:void|int|Task|Task<int>|System\.Threading\.Tasks\.Task(?:<int>)?)\s+Main\s*\(",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_test_attr = RE_TEST_ATTR.get_or_init(|| {
+    static RE_TEST_ATTR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"\[\s*(?:(?:Xunit|NUnit\.Framework|Microsoft\.VisualStudio\.TestTools\.UnitTesting)\.)?(?:Fact|Theory|Test|TestCase|TestCaseSource|TestMethod|DataTestMethod)\b",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_method = RE_METHOD.get_or_init(|| {
+    static RE_METHOD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^\s*(?:(?:public|private|internal|protected|static|async|virtual|override|sealed|new|unsafe)\s+)*(?:[A-Za-z0-9_<>,\[\]\.?\s]+?\s+)([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
+
+    let re_ns = &*RE_NS;
+    let re_class = &*RE_CLASS;
+    let re_main = &*RE_MAIN;
+    let re_test_attr = &*RE_TEST_ATTR;
+    let re_method = &*RE_METHOD;
 
     let proj_root = find_dotnet_project_root(dir).unwrap_or_else(|| dir.to_string());
     let mut namespace_name = String::new();
@@ -1374,10 +1389,11 @@ pub(super) fn detect_csharp(path: &str, dir: &str, content: &str, out: &mut Vec<
 // ---------------------------------------------------------------------------
 
 pub(super) fn detect_fsharp(path: &str, dir: &str, content: &str, out: &mut Vec<IdeGutterItem>) {
-    static RE_LET: OnceLock<Regex> = OnceLock::new();
-    let re_let = RE_LET.get_or_init(|| {
-        Regex::new(r"^\s*let\s+(?:``([^`]+)``|([A-Za-z_][A-Za-z0-9_']*)\b)").unwrap()
+    static RE_LET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*let\s+(?:``([^`]+)``|([A-Za-z_][A-Za-z0-9_']*)\b)")
+            .expect("valid static regex")
     });
+    let re_let = &*RE_LET;
     let proj_root = find_dotnet_project_root(dir).unwrap_or_else(|| dir.to_string());
     let mut pending_entry = false;
     let mut pending_test = false;
@@ -1405,7 +1421,9 @@ pub(super) fn detect_fsharp(path: &str, dir: &str, content: &str, out: &mut Vec<
         }
         if pending_entry {
             if let Some(cap) = re_let.captures(line) {
-                let name = cap.get(1).or_else(|| cap.get(2)).unwrap().as_str();
+                let Some(name) = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str()) else {
+                    continue;
+                };
                 out.push(IdeGutterItem {
                     line: line_no,
                     kind: IdeGutterKind::Main,

@@ -1239,8 +1239,10 @@ impl Stage<'_> {
         // Measured checks come first; the agent's rows add what they lack.
         let mut comparison = measured;
         if self.run.config.capture_before_after {
+            let mut seen_metrics: std::collections::HashSet<String> =
+                comparison.iter().map(|c| c.metric.clone()).collect();
             for row in rows {
-                if !comparison.iter().any(|c| c.metric == row.metric) {
+                if seen_metrics.insert(row.metric.clone()) {
                     comparison.push(row);
                 }
             }

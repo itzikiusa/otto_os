@@ -1,5 +1,6 @@
 <script lang="ts" module>
-  const K8S_SORT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  import { getCollator } from '../../lib/intlCache';
+  const K8S_SORT_COLLATOR = getCollator(undefined, { numeric: true, sensitivity: 'base' });
 </script>
 
 <script lang="ts">

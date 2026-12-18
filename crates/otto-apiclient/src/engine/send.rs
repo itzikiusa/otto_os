@@ -657,10 +657,12 @@ pub fn attach_body(resp: &mut ApiResponse, raw: Vec<u8>, park: Option<BodyParker
     if resp.too_large || raw.is_empty() {
         return;
     }
-    let image = resp
-        .content_type
-        .as_deref()
-        .is_some_and(|c| c.trim_start().to_ascii_lowercase().starts_with("image/"));
+    let image = resp.content_type.as_deref().is_some_and(|c| {
+        c.trim_start()
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"image/"))
+    });
     if image && raw.len() <= INLINE_PREVIEW_MAX {
         use base64::engine::general_purpose::STANDARD as B64;
         use base64::Engine;
@@ -777,11 +779,19 @@ pub(crate) fn source_chain(e: &dyn std::error::Error) -> Vec<String> {
 /// refused / reset, a connect timeout, or a TLS certificate problem with its
 /// reason. `None` when nothing in the chain is recognised.
 pub(crate) fn classify_send_failure(chain: &[String]) -> Option<String> {
+    #[inline]
+    fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+        let nb = needle.as_bytes();
+        let hb = haystack.as_bytes();
+        if nb.is_empty() {
+            return true;
+        }
+        hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+    }
     fn first_with<'a>(chain: &'a [String], needles: &[&str]) -> Option<&'a String> {
-        chain.iter().find(|text| {
-            let lower = text.to_ascii_lowercase();
-            needles.iter().any(|needle| lower.contains(needle))
-        })
+        chain
+            .iter()
+            .find(|text| needles.iter().any(|needle| contains_ascii_ci(text, needle)))
     }
     let find = |needles: &[&str]| first_with(chain, needles);
     // Metadata / the daemon's own port: allowing private addresses won't help.
@@ -794,16 +804,20 @@ pub(crate) fn classify_send_failure(chain: &[String]) -> Option<String> {
         ));
     }
     if let Some(cert) = find(&["certificate", "unknownissuer", "notvalidforname"]) {
-        let lower = cert.to_ascii_lowercase();
-        let reason = if lower.contains("unknownissuer") || lower.contains("unknown issuer") {
+        let reason = if contains_ascii_ci(cert, "unknownissuer")
+            || contains_ascii_ci(cert, "unknown issuer")
+        {
             "it is signed by an unknown authority (self-signed or a private CA)"
-        } else if lower.contains("expired") {
+        } else if contains_ascii_ci(cert, "expired") {
             "it has expired"
-        } else if lower.contains("notvalidforname") || lower.contains("not valid for name") {
+        } else if contains_ascii_ci(cert, "notvalidforname")
+            || contains_ascii_ci(cert, "not valid for name")
+        {
             "it is not valid for this host name"
-        } else if lower.contains("notyetvalid") || lower.contains("not yet valid") {
+        } else if contains_ascii_ci(cert, "notyetvalid") || contains_ascii_ci(cert, "not yet valid")
+        {
             "it is not valid yet"
-        } else if lower.contains("revoked") {
+        } else if contains_ascii_ci(cert, "revoked") {
             "it has been revoked"
         } else {
             "it was rejected"

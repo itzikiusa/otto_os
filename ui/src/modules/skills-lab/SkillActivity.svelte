@@ -7,6 +7,7 @@
 </script>
 
 <script lang="ts">
+  import { formatDateTime } from '../../lib/intlCache';
   // Skills Lab → Skills → Evals / Usage for one skill, from data Otto already
   // keeps (no new API):
   //   Evals — Skills Evaluator runs whose source skill is this one: the latest
@@ -290,7 +291,7 @@
   <section class="block">
     <div class="list-head">
       <h3 class="section-title">Otto activity in this workspace</h3>
-      {#if lastActivity}<span class="dim" title={new Date(lastActivity).toLocaleString()}>Last {rel(lastActivity)}</span>{/if}
+      {#if lastActivity}<span class="dim" title={formatDateTime(lastActivity)}>Last {rel(lastActivity)}</span>{/if}
     </div>
     <div class="stats">
       <button

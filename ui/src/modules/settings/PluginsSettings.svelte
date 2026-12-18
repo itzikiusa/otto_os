@@ -1,5 +1,6 @@
 <script lang="ts">
-  const PLUG_DATE_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const PLUG_DATE_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric' });
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { sectionLabel } from './sections';

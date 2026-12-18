@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatTime } from '../../lib/intlCache';
   import { approvalFeed } from '../../lib/stores/approvalFeed.svelte';
   import { workAttention } from '../../lib/stores/workAttention.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -23,7 +24,7 @@
     {#each rows as row (row.id)}
       <div class="later">
         <span class="ellipsis" title={row.title} dir="auto">{row.title}</span>
-        <span>{new Date(approvalFeed.until(row.id)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+        <span>{formatTime(approvalFeed.until(row.id), { hour: '2-digit', minute: '2-digit' })}</span>
         <button class="btn small" aria-label={'Show ' + row.title + ' now'} onclick={() => restore(row.id)}>Show now</button>
       </div>
     {/each}

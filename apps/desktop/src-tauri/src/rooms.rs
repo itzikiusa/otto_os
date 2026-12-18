@@ -87,7 +87,10 @@ fn local_network_host(url: &Url) -> bool {
             let first = ip.segments()[0];
             (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
         }
-        Err(_) => host.to_ascii_lowercase().ends_with(".local"),
+        Err(_) => host
+            .len()
+            .checked_sub(6)
+            .is_some_and(|i| host.as_bytes()[i..].eq_ignore_ascii_case(b".local")),
     }
 }
 

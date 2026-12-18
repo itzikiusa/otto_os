@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../lib/intlCache';
   // The results footer's sort chip. The header sort orders the LOADED rows in
   // memory; on a capped or paged result that is a slice of the table, so the
   // chip says "sorted N loaded rows" and — when the statement can be rewritten
@@ -24,13 +25,13 @@
 <button
   class="sort-chip"
   title={loaded !== null
-    ? `Sorted the ${loaded.toLocaleString()} loaded rows by ${name}, not the whole table — click to clear`
+    ? `Sorted the ${formatNumber(loaded)} loaded rows by ${name}, not the whole table — click to clear`
     : `Clear sort on ${name}`}
   onclick={onclear}
 >
   <Icon name={dir === 'asc' ? 'arrowUp' : 'arrowDown'} size={12} />
   <span class="sort-chip-name">{name}</span>
-  {#if loaded !== null}<span class="sort-chip-scope">sorted {loaded.toLocaleString()} loaded rows</span>{/if}
+  {#if loaded !== null}<span class="sort-chip-scope">sorted {formatNumber(loaded)} loaded rows</span>{/if}
   <Icon name="x" size={12} />
 </button>
 {#if loaded !== null && serverSql}

@@ -73,6 +73,11 @@
       URL.revokeObjectURL(url);
       return url;
     }
+    const raced = blobUrls.get(id);
+    if (raced) {
+      URL.revokeObjectURL(url);
+      return raced;
+    }
     blobUrls.set(id, url);
     return url;
   }

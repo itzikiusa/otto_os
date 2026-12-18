@@ -10,7 +10,7 @@ mod pool_mux_rpc;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::extract::ws::Utf8Bytes;
@@ -348,13 +348,13 @@ pub(super) async fn run_actor(
 /// be the first member, or follow `"jsonrpc":"2.0"`, so a nested `id` inside a
 /// `result` is never mistaken for it.
 fn oversized_response_error(head: &[u8], len: usize) -> Option<Vec<u8>> {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r#"^\s*\{\s*(?:"jsonrpc"\s*:\s*"2\.0"\s*,\s*)?"id"\s*:\s*(-?\d+|"(?:[^"\\]|\\.)*")\s*,\s*"(?:result|error)""#,
         )
         .expect("static LSP response id regex")
     });
+    let re = &*RE;
     let text = String::from_utf8_lossy(head);
     let id: Value = serde_json::from_str(re.captures(&text)?.get(1)?.as_str()).ok()?;
     serde_json::to_vec(&json!({

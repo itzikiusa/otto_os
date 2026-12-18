@@ -3,7 +3,7 @@
 // scheduledTasks/loops stores it does NOT import events.svelte.ts — the event
 // dispatcher calls `personalAgents.apply*Event(...)` on this singleton.
 
-import { personalAgentsApi, type AgentScheduleInput, type PersonalAgentInput } from '../api/personalAgents';
+import { personalAgentsApi, type AgentScheduleInput, type PersonalAgentInput } from '../api/personalAgents'; import { getCollator } from '../intlCache.ts';
 import type {
   AgentRoomMessage,
   AgentRoomWithMembers,
@@ -25,7 +25,7 @@ import { latestByKey } from '../latest';
 import { mapLimit } from '../poll';
 import { agentRunsWorking } from './agentRunsWorking.svelte';
 
-const PA_COLLATOR = new Intl.Collator();
+const PA_COLLATOR = getCollator();
 /** `set_session_status` in otto-agent-protocol's runtime.rs (as Threads maps it). */
 const THREAD_STATUS: Record<ProviderSessionStatus, RuntimeSessionStatus> = {
   starting: 'starting', ready: 'idle', running: 'working', waiting: 'awaiting_permission', stopped: 'dormant', error: 'dormant',

@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../safeJson.ts';
 // Shared WebSocket frame stream client for iOS Simulators & Android Emulators
 // (`WS /ws/simulators/{id}/stream`). Handles generation/close guarding against
 // stale sockets, JSON control message dispatch, binary frame decoding, and
@@ -90,8 +91,8 @@ export function openSimFrameStream(
   sock.onmessage = (ev) => {
     if (!isActive()) return;
     if (typeof ev.data === 'string') {
-      try {
-        const msg = JSON.parse(ev.data) as SimStreamServerMsg;
+      const msg = safeJsonParse<SimStreamServerMsg | null>(ev.data, null);
+      if (msg && typeof msg === 'object') {
         if (msg.type === 'hello') {
           callbacks.onHello?.(msg.device, msg.can_drive);
         } else if (msg.type === 'state') {
@@ -101,8 +102,6 @@ export function openSimFrameStream(
         } else if (msg.type === 'closed') {
           callbacks.onClosed?.(msg.reason);
         }
-      } catch {
-        /* ignore malformed control frame */
       }
       return;
     }

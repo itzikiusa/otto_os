@@ -736,7 +736,13 @@ pub async fn reconcile_interrupted_runs(ctx: &ServerCtx) -> (usize, usize) {
                     .await
                 {
                     Ok(rev) => {
-                        let (wf, ws) = loaded.expect("Resume implies a loaded workflow");
+                        let Ok((wf, ws)) = loaded else {
+                            tracing::warn!(
+                                run = %run.id,
+                                "workflow recovery: resume skipped because workflow was not loaded"
+                            );
+                            continue;
+                        };
                         tracing::info!(
                             run = %run.id, workflow = %wf.name,
                             attempt = run.resume_attempts + 1,
@@ -2412,9 +2418,13 @@ pub(crate) async fn ensure_run_location_as(
                 .await?;
         }
     }
+    let registered_repos: std::collections::HashSet<&str> = repos
+        .iter()
+        .flat_map(|r| [r.id.as_str(), r.name.as_str()])
+        .collect();
     for e in crate::workflow_context::parse_repo_entries(input.get("repos").unwrap_or(&Value::Null))
     {
-        let registered = repos.iter().any(|r| r.id == e.repo || r.name == e.repo);
+        let registered = registered_repos.contains(e.repo.as_str());
         if !registered {
             // A path names a folder; anything else (`org/name` included) is a
             // repo name or id, and an unknown one says so — not "must be an

@@ -494,12 +494,14 @@ pub(super) fn rank(tools: Vec<Value>, f: Filter) -> Value {
     }
     ranked.sort_by_cached_key(|&(score, name, _, _)| (priority(name), score, name));
     let total = ranked.len();
-    let mut page = Vec::new();
+    let mut page = Vec::with_capacity(limit.min(total));
     let mut bytes = 0;
     for (_, _, group, tool) in ranked.into_iter().skip(f.offset).take(limit) {
         let mut tool = tool.clone();
         if !f.schemas {
-            tool.as_object_mut().unwrap().remove("inputSchema");
+            if let Some(obj) = tool.as_object_mut() {
+                obj.remove("inputSchema");
+            }
             if let Some(s) = tool["description"]
                 .as_str()
                 .filter(|s| s.chars().count() > 175)

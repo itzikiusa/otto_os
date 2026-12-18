@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../../lib/intlCache';
   // The body of History's Detail pane (arch-1-09: split out of GraphView.svelte):
   // the WIP staging panel when the working-tree row is selected, otherwise the
   // selected commit's header (sha, refs, subject, author, the "on <branch>"
@@ -80,7 +81,7 @@
   }
   function fmtDateTitle(iso: string): string {
     const d = new Date(iso);
-    return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
+    return Number.isNaN(d.getTime()) ? '' : formatDateTime(d);
   }
 
   // The list row carries only the subject; the body comes from the commit's

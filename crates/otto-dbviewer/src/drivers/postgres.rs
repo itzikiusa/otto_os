@@ -446,13 +446,13 @@ impl Driver for PostgresDriver {
             || parent.get("view").is_some()
             || parent.get("matview").is_some()
         {
-            let obj = parent
+            if let Some(obj) = parent
                 .get("table")
                 .or_else(|| parent.get("view"))
                 .or_else(|| parent.get("matview"))
-                .unwrap()
-                .to_string();
-            return self.columns_of(cfg, &schema, &obj, parent, filter).await;
+            {
+                return self.columns_of(cfg, &schema, obj, parent, filter).await;
+            }
         }
 
         // db:<schema>/folder:<f> → the objects in that folder.
@@ -1643,22 +1643,22 @@ impl PostgresDriver {
             }
         }
 
-        let mut by_table: HashMap<String, Vec<FieldSnap>> = HashMap::new();
-        let mut order: Vec<String> = Vec::new();
+        let mut by_table: HashMap<String, Vec<FieldSnap>> = HashMap::with_capacity(tables.len());
+        let mut order: Vec<String> = Vec::with_capacity(tables.len());
         for (t, c, ty) in cols {
             let key = (t.to_ascii_lowercase(), c.to_ascii_lowercase());
             let r = rank.get(&key).copied().unwrap_or(Rank::Plain);
-            by_table.entry(t.clone()).or_insert_with(|| {
-                order.push(t.clone());
-                Vec::new()
-            });
-            by_table
-                .get_mut(&t)
-                .unwrap()
-                .push(FieldSnap::new(c, Some(ty), r));
+            let fields = match by_table.get_mut(&t) {
+                Some(v) => v,
+                None => {
+                    order.push(t.clone());
+                    by_table.entry(t).or_default()
+                }
+            };
+            fields.push(FieldSnap::new(c, Some(ty), r));
         }
 
-        let mut objects: Vec<ObjectSnap> = Vec::new();
+        let mut objects: Vec<ObjectSnap> = Vec::with_capacity(tables.len());
         for (name, ttype) in tables {
             let kind = if ttype.eq_ignore_ascii_case("VIEW") {
                 ObjKind::View

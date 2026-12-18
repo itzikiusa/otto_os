@@ -501,7 +501,7 @@ pub fn plan(req: &K8sActionReq, now: DateTime<Utc>, inputs: &PlanInputs<'_>) -> 
             let app = inputs.application.ok_or_else(|| {
                 Error::Internal("application manifest required to plan a restart".into())
             })?;
-            let want_kind = p_str(req, "resource_kind").map(|k| k.to_ascii_lowercase());
+            let want_kind = p_str(req, "resource_kind");
             let want_name = p_str(req, "resource_name");
             let dest_ns = app
                 .pointer("/spec/destination/namespace")
@@ -525,8 +525,8 @@ pub fn plan(req: &K8sActionReq, now: DateTime<Utc>, inputs: &PlanInputs<'_>) -> 
                 ) {
                     continue;
                 }
-                if let Some(w) = &want_kind {
-                    if w != &rk.to_ascii_lowercase() && w != k.as_str() {
+                if let Some(w) = want_kind {
+                    if !w.eq_ignore_ascii_case(rk) && !w.eq_ignore_ascii_case(k.as_str()) {
                         continue;
                     }
                 }

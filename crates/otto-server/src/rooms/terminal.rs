@@ -143,7 +143,9 @@ async fn run(
         if room.connected(&member, generation).is_err() || room.admitted(&member).is_err() {
             return;
         }
-        let m = room.members.get_mut(&member).unwrap();
+        let Ok(m) = room.member_mut(&member) else {
+            return;
+        };
         if m.terminal_active {
             return;
         }

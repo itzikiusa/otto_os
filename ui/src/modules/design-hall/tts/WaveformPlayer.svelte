@@ -22,7 +22,7 @@
   let loop = $state(false);
   let currentSec = $state(0);
   let durationSec = $state(0);
-  let peaks = $state<number[]>([]);
+  let peaks = $state.raw<number[]>([]);
   let decoding = $state(false);
   let decodeError = $state<string | null>(null);
   let playbackError = $state<string | null>(null);

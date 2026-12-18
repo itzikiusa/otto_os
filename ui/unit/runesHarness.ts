@@ -29,14 +29,19 @@ export async function importRunes<T = Record<string, unknown>>(path: URL): Promi
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, verbatimModuleSyntax: false },
   }).outputText;
   const filename = fileURLToPath(path).replace(/\.ts$/, '.js');
-  const out = compileModule(js, { filename, generate: 'client', dev: false }).js.code.replace(
-    /from\s+['"](svelte(?:\/[^'"]*)?)['"]/g,
-    (m, spec: string) => {
-      const target = CLIENT[spec];
-      if (!target) throw new Error(`runesHarness: no client mapping for '${spec}'`);
-      return `from '${target}'`;
-    },
-  );
+  const out = compileModule(js, { filename, generate: 'client', dev: false }).js.code
+    .replace(
+      /from\s+['"](svelte(?:\/[^'"]*)?)['"]/g,
+      (_m, spec: string) => {
+        const target = CLIENT[spec];
+        if (!target) throw new Error(`runesHarness: no client mapping for '${spec}'`);
+        return `from '${target}'`;
+      },
+    )
+    .replace(
+      /from\s+['"](?:\.\.?\/)+(intlCache|safeJson|regexCache)(?:\.ts)?['"]/g,
+      (_m, mod: string) => `from '${new URL(`../src/lib/${mod}.ts`, import.meta.url).href}'`,
+    );
   dir ??= mkdtempSync(join(tmpdir(), 'otto-runes-'));
   const file = join(dir, `${Math.random().toString(36).slice(2)}.mjs`);
   writeFileSync(file, out);

@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use otto_core::{Error, Result};
 use serde_json::json;
@@ -1026,39 +1027,40 @@ pub(crate) struct ZigModuleGraph {
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn parse_build_zig_module_graph(build_zig: &str, zig_cwd: &Path) -> ZigModuleGraph {
     use regex::Regex;
-    use std::sync::OnceLock;
-    static RE_CREATE: OnceLock<Regex> = OnceLock::new();
-    static RE_ADD_MOD_VAR: OnceLock<Regex> = OnceLock::new();
-    static RE_ADD_MOD: OnceLock<Regex> = OnceLock::new();
-    static RE_ROOT_SRC: OnceLock<Regex> = OnceLock::new();
-    static RE_ADD_IMPORT: OnceLock<Regex> = OnceLock::new();
-    static RE_INLINE_IMPORT: OnceLock<Regex> = OnceLock::new();
-
-    let re_create = RE_CREATE.get_or_init(|| {
+    use std::sync::LazyLock;
+    static RE_CREATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?s)const\s+([A-Za-z_]\w*)\s*=\s*b\.createModule\s*\(\.\{(.*?)\}\s*\)"#)
-            .unwrap()
+            .expect("valid static regex")
     });
-    let re_add_mod_var = RE_ADD_MOD_VAR.get_or_init(|| {
+    static RE_ADD_MOD_VAR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"(?s)const\s+([A-Za-z_]\w*)\s*=\s*b\.addModule\(\s*"([^"]+)"\s*,\s*\.\{(.*?)\}\s*\)"#,
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_add_mod = RE_ADD_MOD.get_or_init(|| {
+    static RE_ADD_MOD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?s)b\.addModule\(\s*"([^"]+)"\s*,\s*\.\{[^}]*?\.root_source_file\s*=\s*b\.path\(\s*"([^"]+)"\s*\)"#)
-            .unwrap()
+            .expect("valid static regex")
     });
-    let re_root_src = RE_ROOT_SRC.get_or_init(|| {
-        Regex::new(r#"\.root_source_file\s*=\s*b\.path\(\s*"([^"]+)"\s*\)"#).unwrap()
+    static RE_ROOT_SRC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\.root_source_file\s*=\s*b\.path\(\s*"([^"]+)"\s*\)"#)
+            .expect("valid static regex")
     });
-    let re_add_import = RE_ADD_IMPORT.get_or_init(|| {
+    static RE_ADD_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.addImport\(\s*"([^"]+)"\s*,\s*([A-Za-z_]\w*)\s*\)"#)
-            .unwrap()
+            .expect("valid static regex")
     });
-    let re_inline_import = RE_INLINE_IMPORT.get_or_init(|| {
+    static RE_INLINE_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?s)\.\{\s*\.name\s*=\s*"([^"]+)"\s*,\s*\.module\s*=\s*([A-Za-z_]\w*)"#)
-            .unwrap()
+            .expect("valid static regex")
     });
+
+    let re_create = &*RE_CREATE;
+    let re_add_mod_var = &*RE_ADD_MOD_VAR;
+    let re_add_mod = &*RE_ADD_MOD;
+    let re_root_src = &*RE_ROOT_SRC;
+    let re_add_import = &*RE_ADD_IMPORT;
+    let re_inline_import = &*RE_INLINE_IMPORT;
 
     // var_name -> (abs_path, canonical_import_name_opt)
     let mut vars: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
@@ -1345,8 +1347,10 @@ pub(crate) fn select_zig_test_bin(
 /// `@import("x.zig")` chains (named-module imports belong to other suites).
 #[allow(clippy::disallowed_methods)]
 fn zig_file_imports_reach(root: &Path, target: &Path) -> bool {
-    static RE_IMPORT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE_IMPORT.get_or_init(|| regex::Regex::new(r#"@import\("([^"]+\.zig)"\)"#).unwrap());
+    static RE_IMPORT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"@import\("([^"]+\.zig)"\)"#).expect("valid static regex")
+    });
+    let re = &*RE_IMPORT;
     let Ok(target) = std::fs::canonicalize(target) else {
         return false;
     };

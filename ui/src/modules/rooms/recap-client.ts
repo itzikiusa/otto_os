@@ -51,9 +51,14 @@ export async function recapExportStream(
   }
   const blob = await response.blob();
   const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = suggestedName;
-  link.click();
-  return { cancelled: false, revokeUrl: url };
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = suggestedName;
+    link.click();
+    return { cancelled: false, revokeUrl: url };
+  } catch (e) {
+    URL.revokeObjectURL(url);
+    throw e;
+  }
 }

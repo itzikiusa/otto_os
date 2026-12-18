@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../lib/intlCache';
   import { onDestroy } from 'svelte';
   import AccountPicker from '../../lib/components/AccountPicker.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -108,7 +109,7 @@
             {:else if !catalog.rows}Reading this account’s catalog…
             {:else}
               {catalog.rows.length} models for the selected account
-              {#if catalog.modified && !Number.isNaN(Date.parse(catalog.modified))} · Updated <time datetime={new Date(catalog.modified).toISOString()} title={new Date(catalog.modified).toLocaleString()}>{rel(catalog.modified)}</time>
+              {#if catalog.modified && !Number.isNaN(Date.parse(catalog.modified))} · Updated <time datetime={new Date(catalog.modified).toISOString()} title={formatDateTime(catalog.modified)}>{rel(catalog.modified)}</time>
               {:else if catalog.readAt} · Read {rel(catalog.readAt)}{/if}
             {/if}
           </p>

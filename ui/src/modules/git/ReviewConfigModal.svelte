@@ -66,11 +66,11 @@
     model: '',
     prompt: '',
   });
-  let editPresets: ReviewAgentCfg[] = $state([]);
+  let editPresets: ReviewAgentCfg[] = $state.raw([]);
   let configScope: 'global' | 'repo' = $state('global');
   let globalCfg: ReviewConfig | null = $state(null);
   let repoCfg: RepoReviewConfigResp | null = $state(null);
-  let namedPresets: ReviewConfigPreset[] = $state([]);
+  let namedPresets: ReviewConfigPreset[] = $state.raw([]);
   // '' = repo-only custom config (no preset backing it).
   let selectedPresetId = $state('');
   let presetSaveOpen = $state(false);
@@ -79,7 +79,7 @@
   // doesn't show (set via API / MCP / preset) survive.
   let editBase: ReviewConfig | null = null;
   let editAdvanced: ReviewAdvanced = $state(advancedOf(null));
-  let skillPresets: ReviewerPreset[] = $state([]);
+  let skillPresets: ReviewerPreset[] = $state.raw([]);
   /** Preserve per-scope unsaved drafts while toggling between Global and Repo tabs. */
   let scopeDrafts: Record<'global' | 'repo', { cfg: ReviewConfig; presetId: string } | null> = {
     global: null,

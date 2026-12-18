@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatTime } from '../../lib/intlCache';
   import { onMount } from 'svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
@@ -344,7 +345,7 @@
 {#if inviteOpen}<Modal title="Invite someone" onclose={() => inviteOpen = false}>
   <p>A single-use invitation expires after ten minutes. You still approve admission and terminal control.</p>
   <label>Maximum access <select bind:value={inviteRole} onchange={resetInvite}><option value="viewer">View only</option><option value="editor">May be granted control</option></select></label>
-  {#if invitation}<label>Invitation link ({invitationRole === 'editor' ? 'May be granted control' : 'View only'}) <input dir="ltr" readonly value={invitation.url} aria-label="Invitation link" /></label><p>Expires {new Date(invitation.expires_at).toLocaleTimeString()}.</p>{/if}
+  {#if invitation}<label>Invitation link ({invitationRole === 'editor' ? 'May be granted control' : 'View only'}) <input dir="ltr" readonly value={invitation.url} aria-label="Invitation link" /></label><p>Expires {formatTime(invitation.expires_at)}.</p>{/if}
   {#if inviteError}<p class="alert-text">{inviteError}<button class="btn small" type="button" onclick={dismissInviteError}>Dismiss</button></p>{/if}
   {#snippet footer()}<button class="btn" bind:this={inviteDoneEl} onclick={() => inviteOpen = false}>Done</button>{#if invitation}<button class="btn primary" onclick={copyInvite}>{copied ? 'Copied' : 'Copy invitation'}</button>{:else}<button class="btn primary" disabled={inviting} onclick={makeInvite}>{inviting ? 'Creating…' : 'Create invitation'}</button>{/if}{/snippet}
 </Modal>{/if}

@@ -1,5 +1,6 @@
 <script lang="ts">
-  const BR_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const BR_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtBrTime = (ts: string): string => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : BR_TIME_FMT.format(d); };
   import { onDestroy } from 'svelte';
   import { plural } from '../../lib/plural';

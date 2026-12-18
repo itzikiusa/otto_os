@@ -589,22 +589,26 @@ fn rewrite_line_into(
                     if let Some(new_raw) = f("md", &link.raw_target) {
                         // Splice ONLY the path bytes: text, `<…>`, anchor and
                         // a `"title"` stay exactly as written.
-                        let close = chunk[1..].find(']').unwrap() + 1;
-                        let dest_start = close + 2;
-                        let dest = &chunk[dest_start..chunk.len() - 1];
-                        let (start, end, angle) = md_path_span(dest);
-                        let enc = if angle {
-                            new_raw
-                        } else {
-                            percent_encode_spaces(&new_raw)
-                        };
-                        out.push_str(&line[copy_from..i]);
-                        out.push_str(&chunk[..dest_start + start]);
-                        out.push_str(&enc);
-                        out.push_str(&chunk[dest_start + end..]);
-                        i += consumed;
-                        copy_from = i;
-                        continue;
+                        if let Some(rel_close) = chunk[1..].find(']') {
+                            let close = rel_close + 1;
+                            let dest_start = close + 2;
+                            if dest_start < chunk.len() {
+                                let dest = &chunk[dest_start..chunk.len() - 1];
+                                let (start, end, angle) = md_path_span(dest);
+                                let enc = if angle {
+                                    new_raw
+                                } else {
+                                    percent_encode_spaces(&new_raw)
+                                };
+                                out.push_str(&line[copy_from..i]);
+                                out.push_str(&chunk[..dest_start + start]);
+                                out.push_str(&enc);
+                                out.push_str(&chunk[dest_start + end..]);
+                                i += consumed;
+                                copy_from = i;
+                                continue;
+                            }
+                        }
                     }
                 }
                 i += consumed;

@@ -153,10 +153,12 @@ async fn settle_orphaned_reviews(
     .unwrap_or_default();
     // An adopted thread of a review that does not resume stops now (CR1-027).
     let rt = &ctx.agent_runtime;
+    let resume_held: std::collections::HashSet<&str> =
+        settled.resume_held.iter().map(String::as_str).collect();
     for id in &adopted.handled_ids {
         let meta = rt.get(id).await.ok().and_then(|s| s.meta);
         let review = meta.as_ref().and_then(|m| m.get("review_id")?.as_str());
-        if review.is_some_and(|r| !settled.resume_held.iter().any(|h| h == r)) {
+        if review.is_some_and(|r| !resume_held.contains(r)) {
             let until = chrono::Utc::now() + chrono::Duration::hours(168);
             let _ = rt.close_retained(id, until).await;
         }

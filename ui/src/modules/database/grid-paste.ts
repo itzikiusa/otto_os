@@ -1,3 +1,4 @@
+import { formatNumber } from '../../lib/intlCache.ts';
 // Paste TSV from a spreadsheet over the results grid as parked drafts
 // (C-270). Pure parsing and mapping, so node tests import it; GridView owns
 // the keypress and parks each cell through EditFlow (nothing is written until
@@ -24,7 +25,7 @@ export function parseTsv(text: string, quoting = true): (string | null)[][] {
   let cells = 0;
   const endField = (): void => {
     if (rows.length >= PASTE_MAX_ROWS || ++cells > PASTE_MAX_CELLS)
-      throw new RangeError(`The clipboard holds more than ${PASTE_MAX_ROWS.toLocaleString()} rows or ${PASTE_MAX_CELLS.toLocaleString()} cells`);
+      throw new RangeError(`The clipboard holds more than ${formatNumber(PASTE_MAX_ROWS)} rows or ${formatNumber(PASTE_MAX_CELLS)} cells`);
     row.push((f === '' || f === 'NULL') && !quoted ? null : f);
     [f, start, quoted] = ['', true, false];
   };

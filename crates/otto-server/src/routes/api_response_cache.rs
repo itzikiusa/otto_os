@@ -54,8 +54,9 @@ impl Cache {
             .front()
             .is_some_and(|e| now.duration_since(e.at) > TTL)
         {
-            let e = self.entries.pop_front().expect("front checked");
-            self.total -= e.bytes.len();
+            if let Some(e) = self.entries.pop_front() {
+                self.total = self.total.saturating_sub(e.bytes.len());
+            }
         }
         if self.entries.is_empty() {
             self.entries.shrink_to_fit();
@@ -68,8 +69,9 @@ impl Cache {
         self.entries.push_back(entry);
         // Evict oldest until within the cap — but never the entry just added.
         while self.total > cap && self.entries.len() > 1 {
-            let e = self.entries.pop_front().expect("len > 1");
-            self.total -= e.bytes.len();
+            if let Some(e) = self.entries.pop_front() {
+                self.total = self.total.saturating_sub(e.bytes.len());
+            }
         }
     }
 

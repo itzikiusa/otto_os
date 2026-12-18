@@ -282,9 +282,11 @@ async fn poll_story(
     }
 
     // Keep the prior cursor until parsing and all question/event writes succeed.
-    let next_cursor =
+    let Some(next_cursor) =
         crate::service::advance_watch_cursor(story.watch_cursor.as_deref(), &comments)
-            .expect("nonempty comment batch has a cursor");
+    else {
+        return Ok(());
+    };
 
     // Step 5: reconcile — build prompt from open questions + new comments.
     let open_questions: Vec<ProductQuestion> = product_repo

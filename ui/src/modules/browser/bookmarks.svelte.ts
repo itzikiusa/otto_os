@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../lib/safeJson.ts';
 // Lightweight workspace-scoped bookmarks / quick URLs for the Browser module.
 // Stored in localStorage per workspace so dev URLs (docs, staging, previews)
 // are one click away without adding database migrations or toolbar clutter.
@@ -39,7 +40,7 @@ function readStored(wsId: string): BrowserBookmark[] {
   try {
     const raw = localStorage.getItem(storageKey(wsId));
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = safeJsonParse<unknown>(raw, null);
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter((x): x is BrowserBookmark => !!x && typeof x.url === 'string' && typeof x.title === 'string')

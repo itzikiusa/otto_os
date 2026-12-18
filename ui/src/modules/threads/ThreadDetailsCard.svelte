@@ -1,7 +1,8 @@
 <script module lang="ts">
-  const COMPACT_FMT = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
-  const INT_FMT = new Intl.NumberFormat();
-  const RESUME_TIME_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
+  import { formatNumber, getDateTimeFormat, getNumberFormat } from '../../lib/intlCache';
+  const COMPACT_FMT = getNumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+  const INT_FMT = getNumberFormat();
+  const RESUME_TIME_FMT = getDateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
   const fmtResume = (at: string): string => { const d = new Date(at); return Number.isNaN(d.getTime()) ? '' : `resumes ${RESUME_TIME_FMT.format(d)}`; };
 </script>
 
@@ -479,7 +480,7 @@
         {#if stats.fileLabel}
           <span class="dc-stat" data-testid="details-changes-files">{stats.fileLabel}</span>
         {:else if stats.lines}
-          <span class="dc-stat mono" dir="ltr" title="{stats.lines.added.toLocaleString()} added, {stats.lines.deleted.toLocaleString()} deleted">
+          <span class="dc-stat mono" dir="ltr" title="{formatNumber(stats.lines.added)} added, {formatNumber(stats.lines.deleted)} deleted">
             <span class="dc-add">+{fmt(stats.lines.added)}</span>
             <span class="dc-del">−{fmt(stats.lines.deleted)}</span>
           </span>

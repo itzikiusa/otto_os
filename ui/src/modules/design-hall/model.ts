@@ -5,7 +5,7 @@
 //
 // Contract: docs/contracts/api.md § Design Hall; docs/features/design-hall.md.
 
-import { badgeTone, designStatus } from '../../lib/status.ts';
+import { badgeTone, designStatus } from '../../lib/status.ts'; import { getCollator } from '../../lib/intlCache.ts';
 import type {
   DesignArtifact,
   DesignLink,
@@ -21,7 +21,7 @@ import type {
 } from '../../lib/api/types';
 import { plural } from '../../lib/plural.ts';
 
-const DH_COLLATOR = new Intl.Collator();
+const DH_COLLATOR = getCollator();
 
 // ── Studios ─────────────────────────────────────────────────────────────────
 

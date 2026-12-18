@@ -1,5 +1,6 @@
 <script lang="ts">
-  const SEC_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const SEC_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   // Detailed Security Posture card (`E-12`): displays the overall verdict,
   // categorized diagnostic checks (sorted fail -> warn -> pass), inline/expandable
   // remediation guidance and a relative `checked_at` timestamp.

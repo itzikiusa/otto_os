@@ -642,10 +642,7 @@ fn cap_cell(v: Value) -> Value {
         Value::String(s) if s.len() > MAX_CELL_BYTES => {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             s.hash(&mut h);
-            let mut end = MAX_CELL_BYTES;
-            while !s.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = s.floor_char_boundary(MAX_CELL_BYTES);
             Value::String(format!(
                 "{}… ({} bytes, #{:016x})",
                 &s[..end],

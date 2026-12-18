@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // Pure IDE project discovery, canonical path matching, alias table building,
 // and thread-to-IDE-project grouping for the Threads sidebar and `@` completion.
 // Zero Svelte/DOM runtime imports so `node --test` runs directly against it.
@@ -13,7 +14,7 @@ import {
   parseNamedIdeProjectsJson,
 } from '../../lib/ideProjectsModel.ts';
 
-const IDE_PROJ_COLLATOR = new Intl.Collator();
+const IDE_PROJ_COLLATOR = getCollator();
 export const IDE_NAMED_PROJECTS_KEY = LS_IDE_PROJECTS;
 export const IDE_LAST_ROOT_KEY = 'otto.ide.lastRoot';
 export const IDE_ROOTS_KEY_PREFIX = 'otto.ide.roots:local:';

@@ -2,6 +2,8 @@
 // Used by both MermaidCanvas and D2Canvas zoombars (their preview is always an
 // inline <svg>, regardless of which renderer produced it).
 
+import { downloadBlob } from '../../lib/downloadBlob';
+
 export const MAX_EXPORT_PIXELS = 4_194_304;
 export const MAX_EXPORT_DIM = 4096;
 
@@ -76,12 +78,7 @@ export function svgToPngDownload(
           reject(new Error('Couldn’t encode PNG image.'));
           return;
         }
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        downloadBlob(blob, filename);
         resolve({ width: outW, height: outH, scaledDown });
       }, 'image/png');
     };

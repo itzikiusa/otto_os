@@ -1,3 +1,4 @@
+import { getDateTimeFormat } from '../../../lib/intlCache.ts';
 // Reviewable engineering memory (backlog X7/X8). Pure rules over the existing
 // workspace memory API: which kinds of remembered material exist and who can
 // read each, how a suggestion is previewed before anything is stored, and what
@@ -89,8 +90,8 @@ export function provenanceOf(m: Pick<Memory, 'provenance_json' | 'source_kind' |
   return [op, src].filter(Boolean).join(' · ');
 }
 
-const MEM_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
-const MEM_DATE_FMT = new Intl.DateTimeFormat();
+const MEM_FULL_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+const MEM_DATE_FMT = getDateTimeFormat();
 const fmtMemFull = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : MEM_FULL_FMT.format(d); };
 const fmtMemDate = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : MEM_DATE_FMT.format(d); };
 

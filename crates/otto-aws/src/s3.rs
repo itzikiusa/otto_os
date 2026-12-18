@@ -444,20 +444,29 @@ pub fn inline_content_type(content_type: Option<&str>, key: &str) -> String {
     if !generic {
         return ct.to_string();
     }
-    let ext = key.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "bmp" => "image/bmp",
-        "ico" => "image/x-icon",
-        "avif" => "image/avif",
-        "pdf" => "application/pdf",
-        _ => "application/octet-stream",
-    }
-    .to_string()
+    let ext = key.rsplit('.').next().unwrap_or("");
+    let mime = if ext.eq_ignore_ascii_case("png") {
+        "image/png"
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        "image/jpeg"
+    } else if ext.eq_ignore_ascii_case("gif") {
+        "image/gif"
+    } else if ext.eq_ignore_ascii_case("webp") {
+        "image/webp"
+    } else if ext.eq_ignore_ascii_case("svg") {
+        "image/svg+xml"
+    } else if ext.eq_ignore_ascii_case("bmp") {
+        "image/bmp"
+    } else if ext.eq_ignore_ascii_case("ico") {
+        "image/x-icon"
+    } else if ext.eq_ignore_ascii_case("avif") {
+        "image/avif"
+    } else if ext.eq_ignore_ascii_case("pdf") {
+        "application/pdf"
+    } else {
+        "application/octet-stream"
+    };
+    mime.to_string()
 }
 
 /// Guard against `..`, leading `/` and control chars in a caller-supplied key

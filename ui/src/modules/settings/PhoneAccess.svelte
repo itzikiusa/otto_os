@@ -1,5 +1,6 @@
 <script lang="ts">
-  const PHONE_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const PHONE_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   // Settings → Phone access. Reach Otto from your own phone over Tailscale
   // (tailnet-only, WireGuard-encrypted — never Funnel), pair it with a QR +
   // a 6-digit comparison code approved here, and manage paired devices.
@@ -286,7 +287,7 @@
               {#if status.serving}
                 <Badge tone="ok" label="On" />
                 <Badge tone={status.serving.https ? 'ok' : 'info'} label={status.serving.https ? 'HTTPS' : 'HTTP over Tailscale'} />
-                <a class="mono url" dir="ltr" href={status.serving.url} target="_blank" rel="noreferrer">{status.serving.url}</a>
+                <a class="mono url" dir="ltr" href={status.serving.url} target="_blank" rel="noopener noreferrer">{status.serving.url}</a>
                 {#if status.serving.https}
                   {@const url = status.serving.url}
                   <button class="icon-btn" aria-label="Copy Otto address" title="Copy Otto address" onclick={() => void copyWithToast(url, 'Otto address')}>

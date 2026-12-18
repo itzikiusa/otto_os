@@ -40,7 +40,10 @@ fn parent(root: &Path, path: &str, create: bool) -> ApiResult<Option<(OwnedFd, S
             }
         };
     }
-    Ok(Some((fd, parts.last().unwrap().to_string())))
+    let Some(last) = parts.last() else {
+        return Ok(None);
+    };
+    Ok(Some((fd, (*last).to_string())))
 }
 fn read_at(fd: &OwnedFd, name: &str) -> ApiResult<Option<Vec<u8>>> {
     let file = match fs::openat(

@@ -1,7 +1,7 @@
 //! Hierarchical Document Structure (`document_symbols`) parser across Built-in & Plugin Languages.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -155,26 +155,30 @@ pub(super) fn match_brace_symbol(
 }
 
 fn match_rust_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bool)> {
-    static RE_C: OnceLock<Regex> = OnceLock::new();
-    static RE_IMPL: OnceLock<Regex> = OnceLock::new();
-    static RE_FN: OnceLock<Regex> = OnceLock::new();
-    static RE_CONST: OnceLock<Regex> = OnceLock::new();
-
-    if let Some(cap) = RE_C
-        .get_or_init(|| {
-            Regex::new(
+    static RE_C: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
                 r"^(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(struct|enum|trait|mod)\s+([A-Za-z_][A-Za-z0-9_]*)",
             )
-            .unwrap()
-        })
-        .captures(trimmed)
-    {
+            .expect("valid static regex")
+    });
+    static RE_IMPL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:unsafe\s+)?impl(?:<[^>]*>)?\s+([^{]+?)\s*\{").expect("valid static regex")
+    });
+    static RE_FN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+                r"^(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)",
+            )
+            .expect("valid static regex")
+    });
+    static RE_CONST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?(const|static|type)\s+([A-Za-z_][A-Za-z0-9_]*)")
+            .expect("valid static regex")
+    });
+
+    if let Some(cap) = RE_C.captures(trimmed) {
         return Some((cap[2].to_string(), cap[1].to_string(), None, true));
     }
-    if let Some(cap) = RE_IMPL
-        .get_or_init(|| Regex::new(r"^(?:unsafe\s+)?impl(?:<[^>]*>)?\s+([^{]+?)\s*\{").unwrap())
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_IMPL.captures(trimmed) {
         let mut target = String::with_capacity(cap[1].len() + 5);
         target.push_str("impl");
         for w in cap[1].split_whitespace() {
@@ -183,15 +187,7 @@ fn match_rust_symbol(trimmed: &str) -> Option<(String, String, Option<String>, b
         }
         return Some((target, "impl".into(), None, true));
     }
-    if let Some(cap) = RE_FN
-        .get_or_init(|| {
-            Regex::new(
-                r"^(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)",
-            )
-            .unwrap()
-        })
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_FN.captures(trimmed) {
         let params = cap[2].trim();
         let is_m = params.starts_with("&self")
             || params.starts_with("&mut self")
@@ -204,46 +200,39 @@ fn match_rust_symbol(trimmed: &str) -> Option<(String, String, Option<String>, b
             false,
         ));
     }
-    let cap = RE_CONST
-        .get_or_init(|| {
-            Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?(const|static|type)\s+([A-Za-z_][A-Za-z0-9_]*)")
-                .unwrap()
-        })
-        .captures(trimmed)?;
+    let cap = RE_CONST.captures(trimmed)?;
     Some((cap[2].to_string(), cap[1].to_string(), None, false))
 }
 
 fn match_go_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bool)> {
-    static RE_TYPE: OnceLock<Regex> = OnceLock::new();
-    static RE_TYPE_ALIAS: OnceLock<Regex> = OnceLock::new();
-    static RE_M: OnceLock<Regex> = OnceLock::new();
-    static RE_F: OnceLock<Regex> = OnceLock::new();
-    static RE_C: OnceLock<Regex> = OnceLock::new();
+    static RE_TYPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^type\s+([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\s+(struct|interface)\b")
+            .expect("valid static regex")
+    });
+    static RE_TYPE_ALIAS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+=").expect("valid static regex")
+    });
+    static RE_M: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^func\s*\(([^)]+)\)\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\(([^)]*)\)",
+        )
+        .expect("valid static regex")
+    });
+    static RE_F: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^func\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\(([^)]*)\)")
+            .expect("valid static regex")
+    });
+    static RE_C: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(const|var)\s+([A-Za-z_][A-Za-z0-9_]*)").expect("valid static regex")
+    });
 
-    if let Some(cap) = RE_TYPE
-        .get_or_init(|| {
-            Regex::new(r"^type\s+([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\s+(struct|interface)\b")
-                .unwrap()
-        })
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_TYPE.captures(trimmed) {
         return Some((cap[1].to_string(), cap[2].to_string(), None, true));
     }
-    if let Some(cap) = RE_TYPE_ALIAS
-        .get_or_init(|| Regex::new(r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+=").unwrap())
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_TYPE_ALIAS.captures(trimmed) {
         return Some((cap[1].to_string(), "type".into(), None, false));
     }
-    if let Some(cap) = RE_M
-        .get_or_init(|| {
-            Regex::new(
-                r"^func\s*\(([^)]+)\)\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\(([^)]*)\)",
-            )
-            .unwrap()
-        })
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_M.captures(trimmed) {
         return Some((
             cap[2].to_string(),
             "method".into(),
@@ -251,12 +240,7 @@ fn match_go_symbol(trimmed: &str) -> Option<(String, String, Option<String>, boo
             false,
         ));
     }
-    if let Some(cap) = RE_F
-        .get_or_init(|| {
-            Regex::new(r"^func\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\(([^)]*)\)").unwrap()
-        })
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_F.captures(trimmed) {
         return Some((
             cap[1].to_string(),
             "function".into(),
@@ -264,39 +248,37 @@ fn match_go_symbol(trimmed: &str) -> Option<(String, String, Option<String>, boo
             false,
         ));
     }
-    let cap = RE_C
-        .get_or_init(|| Regex::new(r"^(const|var)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap())
-        .captures(trimmed)?;
+    let cap = RE_C.captures(trimmed)?;
     Some((cap[2].to_string(), cap[1].to_string(), None, false))
 }
 
 fn match_zig_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bool)> {
-    static RE_TYPE: OnceLock<Regex> = OnceLock::new();
-    static RE_FN: OnceLock<Regex> = OnceLock::new();
-    static RE_TEST_STR: OnceLock<Regex> = OnceLock::new();
-    static RE_TEST_IDENT: OnceLock<Regex> = OnceLock::new();
-    static RE_CONST: OnceLock<Regex> = OnceLock::new();
-
-    if let Some(cap) = RE_TYPE
-        .get_or_init(|| {
-            Regex::new(
+    static RE_TYPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
                 r"^(?:pub\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:(?:packed|extern)\s+)?(struct|enum|union|opaque|error)\b",
             )
-            .unwrap()
-        })
-        .captures(trimmed)
-    {
-        return Some((cap[1].to_string(), cap[2].to_string(), None, true));
-    }
-    if let Some(cap) = RE_FN
-        .get_or_init(|| {
-            Regex::new(
+            .expect("valid static regex")
+    });
+    static RE_FN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
                 r#"^(?:pub\s+)?(?:export\s+|extern(?:\s+"[^"]*")?\s+|inline\s+|noinline\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)"#,
             )
-            .unwrap()
-        })
-        .captures(trimmed)
-    {
+            .expect("valid static regex")
+    });
+    static RE_TEST_STR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"^test\s+"([^"]+)"\s*\{"#).expect("valid static regex"));
+    static RE_TEST_IDENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^test\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{").expect("valid static regex")
+    });
+    static RE_CONST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:pub\s+)?(?:threadlocal\s+)?(const|var)\s+([A-Za-z_][A-Za-z0-9_]*)")
+            .expect("valid static regex")
+    });
+
+    if let Some(cap) = RE_TYPE.captures(trimmed) {
+        return Some((cap[1].to_string(), cap[2].to_string(), None, true));
+    }
+    if let Some(cap) = RE_FN.captures(trimmed) {
         let params = cap[2].trim();
         let is_m = params.starts_with("self:") || params.starts_with("self ");
         let kind = if is_m { "method" } else { "function" };
@@ -307,51 +289,47 @@ fn match_zig_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bo
             false,
         ));
     }
-    if let Some(cap) = RE_TEST_STR
-        .get_or_init(|| Regex::new(r#"^test\s+"([^"]+)"\s*\{"#).unwrap())
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_TEST_STR.captures(trimmed) {
         return Some((cap[1].to_string(), "test".into(), None, false));
     }
-    if let Some(cap) = RE_TEST_IDENT
-        .get_or_init(|| Regex::new(r"^test\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{").unwrap())
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_TEST_IDENT.captures(trimmed) {
         return Some((cap[1].to_string(), "test".into(), None, false));
     }
-    let cap = RE_CONST
-        .get_or_init(|| {
-            Regex::new(r"^(?:pub\s+)?(?:threadlocal\s+)?(const|var)\s+([A-Za-z_][A-Za-z0-9_]*)")
-                .unwrap()
-        })
-        .captures(trimmed)?;
+    let cap = RE_CONST.captures(trimmed)?;
     Some((cap[2].to_string(), cap[1].to_string(), None, false))
 }
 
 fn match_cpp_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bool)> {
-    static RE_NS: OnceLock<Regex> = OnceLock::new();
-    static RE_TYPE: OnceLock<Regex> = OnceLock::new();
-    static RE_GTEST: OnceLock<Regex> = OnceLock::new();
-    static RE_CATCH: OnceLock<Regex> = OnceLock::new();
-    static RE_FN: OnceLock<Regex> = OnceLock::new();
-
-    if let Some(cap) = RE_NS
-        .get_or_init(|| {
-            Regex::new(r"^(?:inline\s+)?namespace\s+([A-Za-z_][A-Za-z0-9_:]*)").unwrap()
-        })
-        .captures(trimmed)
-    {
-        return Some((cap[1].to_string(), "namespace".into(), None, true));
-    }
-    if let Some(cap) = RE_TYPE
-        .get_or_init(|| {
-            Regex::new(
+    static RE_NS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:inline\s+)?namespace\s+([A-Za-z_][A-Za-z0-9_:]*)")
+            .expect("valid static regex")
+    });
+    static RE_TYPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
                 r"^(?:template\s*<[^>]*>\s*)?(?:typedef\s+)?(class|struct|enum\s+class|enum|union)\s+(?:[A-Z0-9_]+_API\s+)?([A-Za-z_][A-Za-z0-9_]*)",
             )
-            .unwrap()
-        })
-        .captures(trimmed)
-    {
+            .expect("valid static regex")
+    });
+    static RE_GTEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+                r"^(?:TEST|TEST_F|TEST_P|TYPED_TEST)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)",
+            )
+            .expect("valid static regex")
+    });
+    static RE_CATCH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^(?:TEST_CASE|SCENARIO)\s*\(\s*"([^"]+)""#).expect("valid static regex")
+    });
+    static RE_FN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+                r"^(?:(?:template\s*<[^>]*>\s*)?(?:static|inline|virtual|explicit|constexpr|consteval|extern|friend|override|final|unsigned|signed|const|volatile)\s+)*(?:[A-Za-z_][A-Za-z0-9_:<>*,&\s]*?)\s+([A-Za-z_~][A-Za-z0-9_:~]*)\s*\(([^)]*)\)\s*(?:const\s*)?(?:noexcept(?:\([^)]*\))?\s*)?(?:override\s*)?(?:final\s*)?(?:\{|->|;)",
+            )
+            .expect("valid static regex")
+    });
+
+    if let Some(cap) = RE_NS.captures(trimmed) {
+        return Some((cap[1].to_string(), "namespace".into(), None, true));
+    }
+    if let Some(cap) = RE_TYPE.captures(trimmed) {
         let kind = if cap[1].starts_with("enum") {
             "enum"
         } else {
@@ -359,21 +337,15 @@ fn match_cpp_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bo
         };
         return Some((cap[2].to_string(), kind.into(), None, true));
     }
-    if let Some(cap) = RE_GTEST
-        .get_or_init(|| {
-            Regex::new(
-                r"^(?:TEST|TEST_F|TEST_P|TYPED_TEST)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)",
-            )
-            .unwrap()
-        })
-        .captures(trimmed)
-    {
-        return Some((format!("{}.{}", &cap[1], &cap[2]), "test".into(), None, false));
+    if let Some(cap) = RE_GTEST.captures(trimmed) {
+        return Some((
+            format!("{}.{}", &cap[1], &cap[2]),
+            "test".into(),
+            None,
+            false,
+        ));
     }
-    if let Some(cap) = RE_CATCH
-        .get_or_init(|| Regex::new(r#"^(?:TEST_CASE|SCENARIO)\s*\(\s*"([^"]+)""#).unwrap())
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_CATCH.captures(trimmed) {
         return Some((cap[1].to_string(), "test".into(), None, false));
     }
     if trimmed.starts_with("return ")
@@ -391,14 +363,7 @@ fn match_cpp_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bo
     {
         return None;
     }
-    let cap = RE_FN
-        .get_or_init(|| {
-            Regex::new(
-                r"^(?:(?:template\s*<[^>]*>\s*)?(?:static|inline|virtual|explicit|constexpr|consteval|extern|friend|override|final|unsigned|signed|const|volatile)\s+)*(?:[A-Za-z_][A-Za-z0-9_:<>*,&\s]*?)\s+([A-Za-z_~][A-Za-z0-9_:~]*)\s*\(([^)]*)\)\s*(?:const\s*)?(?:noexcept(?:\([^)]*\))?\s*)?(?:override\s*)?(?:final\s*)?(?:\{|->|;)",
-            )
-            .unwrap()
-        })
-        .captures(trimmed)?;
+    let cap = RE_FN.captures(trimmed)?;
     let full_name = &cap[1];
     let params = cap[2].trim();
     if matches!(
@@ -421,43 +386,40 @@ fn match_cpp_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bo
 }
 
 fn match_jvm_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bool)> {
-    static RE_CLS: OnceLock<Regex> = OnceLock::new();
-    static RE_COMPANION: OnceLock<Regex> = OnceLock::new();
-    static RE_KT: OnceLock<Regex> = OnceLock::new();
-    static RE_M: OnceLock<Regex> = OnceLock::new();
+    static RE_CLS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+                r"^(?:(?:public|private|protected|abstract|final|static|sealed|non-sealed|open|data|internal|annotation|value|inline|inner|enum|expect|actual)\s+)*(class|interface|enum|record|object)\s+([A-Za-z_][A-Za-z0-9_]*)",
+            )
+            .expect("valid static regex")
+    });
+    static RE_COMPANION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^companion\s+object(?:\s+([A-Za-z_][A-Za-z0-9_]*))?\b")
+            .expect("valid static regex")
+    });
+    static RE_KT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+                r"^(?:(?:public|private|protected|internal|override|open|final|abstract|suspend|inline|tailrec|operator|infix|external|expect|actual)\s+)*fun\s+(?:<[^>]*>\s+)?(?:[A-Za-z_][A-Za-z0-9_<>,.?* ]*\.)?`?([A-Za-z0-9_ ]+?)`?\s*\(([^)]*)\)",
+            )
+            .expect("valid static regex")
+    });
+    static RE_M: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+                r"^(?:(?:public|private|protected|static|final|synchronized|abstract|default|native)\s+)*(?:<[^>]+>\s+)?(?:[A-Za-z_][A-Za-z0-9_<>,.\[\]?]*\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:throws\s+[^{;]+)?(?:\{|;)",
+            )
+            .expect("valid static regex")
+    });
 
-    if let Some(cap) = RE_COMPANION
-        .get_or_init(|| {
-            Regex::new(r"^companion\s+object(?:\s+([A-Za-z_][A-Za-z0-9_]*))?\b").unwrap()
-        })
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_COMPANION.captures(trimmed) {
         let name = cap
             .get(1)
             .map(|m| m.as_str().to_string())
             .unwrap_or_else(|| "Companion".into());
         return Some((name, "object".into(), None, true));
     }
-    if let Some(cap) = RE_CLS
-        .get_or_init(|| {
-            Regex::new(
-                r"^(?:(?:public|private|protected|abstract|final|static|sealed|non-sealed|open|data|internal|annotation|value|inline|inner|enum|expect|actual)\s+)*(class|interface|enum|record|object)\s+([A-Za-z_][A-Za-z0-9_]*)",
-            )
-            .unwrap()
-        })
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_CLS.captures(trimmed) {
         return Some((cap[2].to_string(), cap[1].to_string(), None, true));
     }
-    if let Some(cap) = RE_KT
-        .get_or_init(|| {
-            Regex::new(
-                r"^(?:(?:public|private|protected|internal|override|open|final|abstract|suspend|inline|tailrec|operator|infix|external|expect|actual)\s+)*fun\s+(?:<[^>]*>\s+)?(?:[A-Za-z_][A-Za-z0-9_<>,.?* ]*\.)?`?([A-Za-z0-9_ ]+?)`?\s*\(([^)]*)\)",
-            )
-            .unwrap()
-        })
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_KT.captures(trimmed) {
         return Some((
             cap[1].trim().to_string(),
             "method".into(),
@@ -474,14 +436,7 @@ fn match_jvm_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bo
     {
         return None;
     }
-    let cap = RE_M
-        .get_or_init(|| {
-            Regex::new(
-                r"^(?:(?:public|private|protected|static|final|synchronized|abstract|default|native)\s+)*(?:<[^>]+>\s+)?(?:[A-Za-z_][A-Za-z0-9_<>,.\[\]?]*\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:throws\s+[^{;]+)?(?:\{|;)",
-            )
-            .unwrap()
-        })
-        .captures(trimmed)?;
+    let cap = RE_M.captures(trimmed)?;
     Some((
         cap[1].to_string(),
         "method".into(),
@@ -491,26 +446,32 @@ fn match_jvm_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bo
 }
 
 fn match_csharp_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bool)> {
-    static RE_NS: OnceLock<Regex> = OnceLock::new();
-    static RE_TYPE: OnceLock<Regex> = OnceLock::new();
-    static RE_METHOD: OnceLock<Regex> = OnceLock::new();
-    static RE_PROP: OnceLock<Regex> = OnceLock::new();
-
-    if let Some(cap) = RE_NS
-        .get_or_init(|| Regex::new(r"^namespace\s+([A-Za-z_][A-Za-z0-9_.]*)").unwrap())
-        .captures(trimmed)
-    {
-        return Some((cap[1].to_string(), "namespace".into(), None, true));
-    }
-    if let Some(cap) = RE_TYPE
-        .get_or_init(|| {
-            Regex::new(
+    static RE_NS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^namespace\s+([A-Za-z_][A-Za-z0-9_.]*)").expect("valid static regex")
+    });
+    static RE_TYPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
                 r"^(?:(?:public|private|protected|internal|static|abstract|sealed|partial|readonly|ref|file|new)\s+)*(class|struct|interface|enum|record(?:\s+struct|\s+class)?)\s+([A-Za-z_][A-Za-z0-9_]*)",
             )
-            .unwrap()
-        })
-        .captures(trimmed)
-    {
+            .expect("valid static regex")
+    });
+    static RE_METHOD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+                r"^(?:(?:public|private|protected|internal|static|async|virtual|override|sealed|abstract|extern|unsafe|new|partial)\s+)+(?:[A-Za-z0-9_<>,.\[\]?\s]+?\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(([^)]*)\)",
+            )
+            .expect("valid static regex")
+    });
+    static RE_PROP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+                r"^(?:(?:public|private|protected|internal|static|virtual|override|sealed|abstract|required|new)\s+)+[A-Za-z0-9_<>,.\[\]?]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\{\s*(?:get|set|init)|=>)",
+            )
+            .expect("valid static regex")
+    });
+
+    if let Some(cap) = RE_NS.captures(trimmed) {
+        return Some((cap[1].to_string(), "namespace".into(), None, true));
+    }
+    if let Some(cap) = RE_TYPE.captures(trimmed) {
         let raw_kind = cap[1].split_whitespace().next().unwrap_or("class");
         let kind = if raw_kind == "record" {
             "class"
@@ -529,15 +490,7 @@ fn match_csharp_symbol(trimmed: &str) -> Option<(String, String, Option<String>,
     {
         return None;
     }
-    if let Some(cap) = RE_METHOD
-        .get_or_init(|| {
-            Regex::new(
-                r"^(?:(?:public|private|protected|internal|static|async|virtual|override|sealed|abstract|extern|unsafe|new|partial)\s+)+(?:[A-Za-z0-9_<>,.\[\]?\s]+?\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(([^)]*)\)",
-            )
-            .unwrap()
-        })
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_METHOD.captures(trimmed) {
         return Some((
             cap[1].to_string(),
             "method".into(),
@@ -545,78 +498,68 @@ fn match_csharp_symbol(trimmed: &str) -> Option<(String, String, Option<String>,
             false,
         ));
     }
-    let cap = RE_PROP
-        .get_or_init(|| {
-            Regex::new(
-                r"^(?:(?:public|private|protected|internal|static|virtual|override|sealed|abstract|required|new)\s+)+[A-Za-z0-9_<>,.\[\]?]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\{\s*(?:get|set|init)|=>)",
-            )
-            .unwrap()
-        })
-        .captures(trimmed)?;
+    let cap = RE_PROP.captures(trimmed)?;
     Some((cap[1].to_string(), "property".into(), None, false))
 }
 
 fn match_fsharp_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bool)> {
-    static RE_MOD: OnceLock<Regex> = OnceLock::new();
-    static RE_TYPE: OnceLock<Regex> = OnceLock::new();
-    static RE_LET: OnceLock<Regex> = OnceLock::new();
-
-    if let Some(cap) = RE_MOD
-        .get_or_init(|| {
-            Regex::new(r"^(namespace|module)\s+(?:rec\s+)?([A-Za-z_][A-Za-z0-9_.]*)").unwrap()
-        })
-        .captures(trimmed)
-    {
-        return Some((cap[2].to_string(), cap[1].to_string(), None, true));
-    }
-    if let Some(cap) = RE_TYPE
-        .get_or_init(|| {
-            Regex::new(r"^type\s+(?:private\s+|internal\s+|public\s+)?([A-Za-z_][A-Za-z0-9_']*)")
-                .unwrap()
-        })
-        .captures(trimmed)
-    {
-        return Some((cap[1].to_string(), "class".into(), None, true));
-    }
-    let cap = RE_LET
-        .get_or_init(|| {
-            Regex::new(
+    static RE_MOD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(namespace|module)\s+(?:rec\s+)?([A-Za-z_][A-Za-z0-9_.]*)")
+            .expect("valid static regex")
+    });
+    static RE_TYPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^type\s+(?:private\s+|internal\s+|public\s+)?([A-Za-z_][A-Za-z0-9_']*)")
+            .expect("valid static regex")
+    });
+    static RE_LET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
                 r"^(?:let|member|static\s+member|override)\s+(?:rec\s+)?(?:inline\s+)?(?:private\s+|internal\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\.)?(?:``([^`]+)``|([A-Za-z_][A-Za-z0-9_']*))\b",
             )
-            .unwrap()
-        })
-        .captures(trimmed)?;
-    let name = cap.get(1).or_else(|| cap.get(2)).unwrap().as_str();
+            .expect("valid static regex")
+    });
+
+    if let Some(cap) = RE_MOD.captures(trimmed) {
+        return Some((cap[2].to_string(), cap[1].to_string(), None, true));
+    }
+    if let Some(cap) = RE_TYPE.captures(trimmed) {
+        return Some((cap[1].to_string(), "class".into(), None, true));
+    }
+    let cap = RE_LET.captures(trimmed)?;
+    let name = cap.get(1).or_else(|| cap.get(2))?.as_str();
     Some((name.to_string(), "function".into(), None, false))
 }
 
 fn match_ts_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bool)> {
-    static RE_T: OnceLock<Regex> = OnceLock::new();
-    static RE_FN: OnceLock<Regex> = OnceLock::new();
-    static RE_ARR: OnceLock<Regex> = OnceLock::new();
-    static RE_M: OnceLock<Regex> = OnceLock::new();
-
-    if let Some(cap) = RE_T
-        .get_or_init(|| {
-            Regex::new(
+    static RE_T: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
                 r"^(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(class|interface|enum|namespace|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
             )
-            .unwrap()
-        })
-        .captures(trimmed)
-    {
+            .expect("valid static regex")
+    });
+    static RE_FN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+                r"^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)",
+            )
+            .expect("valid static regex")
+    });
+    static RE_ARR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+                r"^(?:export\s+)?(const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?\(([^)]*)\)\s*(?::\s*[^=]+?)?\s*=>",
+            )
+            .expect("valid static regex")
+    });
+    static RE_M: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+                r"^(?:(?:public|private|protected|static|readonly|async|get|set)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)\s*(?::\s*[^{]+)?\{",
+            )
+            .expect("valid static regex")
+    });
+
+    if let Some(cap) = RE_T.captures(trimmed) {
         let kind = cap[1].to_string();
         return Some((cap[2].to_string(), kind.clone(), None, kind != "type"));
     }
-    if let Some(cap) = RE_FN
-        .get_or_init(|| {
-            Regex::new(
-                r"^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)",
-            )
-            .unwrap()
-        })
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_FN.captures(trimmed) {
         return Some((
             cap[1].to_string(),
             "function".into(),
@@ -624,15 +567,7 @@ fn match_ts_symbol(trimmed: &str) -> Option<(String, String, Option<String>, boo
             false,
         ));
     }
-    if let Some(cap) = RE_ARR
-        .get_or_init(|| {
-            Regex::new(
-                r"^(?:export\s+)?(const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?\(([^)]*)\)\s*(?::\s*[^=]+?)?\s*=>",
-            )
-            .unwrap()
-        })
-        .captures(trimmed)
-    {
+    if let Some(cap) = RE_ARR.captures(trimmed) {
         return Some((
             cap[2].to_string(),
             "function".into(),
@@ -646,14 +581,7 @@ fn match_ts_symbol(trimmed: &str) -> Option<(String, String, Option<String>, boo
     {
         return None;
     }
-    let cap = RE_M
-        .get_or_init(|| {
-            Regex::new(
-                r"^(?:(?:public|private|protected|static|readonly|async|get|set)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)\s*(?::\s*[^{]+)?\{",
-            )
-            .unwrap()
-        })
-        .captures(trimmed)?;
+    let cap = RE_M.captures(trimmed)?;
     Some((
         cap[1].to_string(),
         "method".into(),
@@ -663,26 +591,23 @@ fn match_ts_symbol(trimmed: &str) -> Option<(String, String, Option<String>, boo
 }
 
 fn match_proto_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bool)> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let cap = RE
-        .get_or_init(|| {
-            Regex::new(r"^(service|message|enum|rpc)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
-        })
-        .captures(trimmed)?;
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(service|message|enum|rpc)\s+([A-Za-z_][A-Za-z0-9_]*)")
+            .expect("valid static regex")
+    });
+    let cap = RE.captures(trimmed)?;
     let kind = cap[1].to_string();
     Some((cap[2].to_string(), kind.clone(), None, kind != "rpc"))
 }
 
 fn match_graphql_symbol(trimmed: &str) -> Option<(String, String, Option<String>, bool)> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let cap = RE
-        .get_or_init(|| {
-            Regex::new(
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
                 r"^(type|input|interface|enum|union|query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)",
             )
-            .unwrap()
-        })
-        .captures(trimmed)?;
+            .expect("valid static regex")
+    });
+    let cap = RE.captures(trimmed)?;
     Some((cap[2].to_string(), cap[1].to_string(), None, true))
 }
 
@@ -698,14 +623,18 @@ fn leaf_symbol(name: impl Into<String>, kind: impl Into<String>, ln: u32) -> Ide
 }
 
 pub(super) fn parse_python_symbols(lines: &[&str]) -> Vec<IdeSymbolNode> {
-    static RE_CLS: OnceLock<Regex> = OnceLock::new();
-    static RE_DEF: OnceLock<Regex> = OnceLock::new();
-    static RE_CONST: OnceLock<Regex> = OnceLock::new();
-    let re_cls = RE_CLS.get_or_init(|| Regex::new(r"^class\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap());
-    let re_def = RE_DEF.get_or_init(|| {
-        Regex::new(r"^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)").unwrap()
+    static RE_CLS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^class\s+([A-Za-z_][A-Za-z0-9_]*)").expect("valid static regex")
     });
-    let re_const = RE_CONST.get_or_init(|| Regex::new(r"^([A-Z][A-Z0-9_]{1,})\s*=").unwrap());
+    static RE_DEF: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)")
+            .expect("valid static regex")
+    });
+    static RE_CONST: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^([A-Z][A-Z0-9_]{1,})\s*=").expect("valid static regex"));
+    let re_cls = &*RE_CLS;
+    let re_def = &*RE_DEF;
+    let re_const = &*RE_CONST;
     let mut raw = Vec::new();
     for (idx, &line) in lines.iter().enumerate() {
         let trimmed = line.trim();
@@ -783,8 +712,10 @@ fn parse_markdown_symbols(lines: &[&str]) -> Vec<IdeSymbolNode> {
 }
 
 fn parse_makefile_symbols(lines: &[&str]) -> Vec<IdeSymbolNode> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"^([A-Za-z][A-Za-z0-9._-]*)\s*:(?:[^=]|$)").unwrap());
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^([A-Za-z][A-Za-z0-9._-]*)\s*:(?:[^=]|$)").expect("valid static regex")
+    });
+    let re = &*RE;
     lines
         .iter()
         .enumerate()
@@ -801,32 +732,35 @@ fn parse_makefile_symbols(lines: &[&str]) -> Vec<IdeSymbolNode> {
 /// A class or enum body member: `#token: string`, `retries = 3;`, `onError = (e) => …`,
 /// `abstract find(): T;`, or an enum's `Active = 'a',`.
 fn match_ts_member(trimmed: &str, in_enum: bool) -> Option<(String, String, Option<String>, bool)> {
-    static RE_ENUM: OnceLock<Regex> = OnceLock::new();
-    static RE_SIG: OnceLock<Regex> = OnceLock::new();
-    static RE_FIELD: OnceLock<Regex> = OnceLock::new();
+    const MODS: &str = r"^(?:(?:public|private|protected|static|readonly|abstract|override|declare|accessor|async)\s+)*";
+    static RE_ENUM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:=[^,]*)?,?$").expect("valid static regex")
+    });
+    static RE_SIG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"{MODS}(#?[A-Za-z_$][A-Za-z0-9_$]*)\??\s*(?:<[^>]*>)?\s*\(([^)]*)\)\s*(?::[^;{{]+)?;$"
+        ))
+        .expect("valid static regex")
+    });
+    static RE_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"{MODS}(#?[A-Za-z_$][A-Za-z0-9_$]*)[?!]?\s*(?::\s*[^=;]+?)?\s*(?:=\s*(.*?))?;?$"
+        ))
+        .expect("valid static regex")
+    });
     if in_enum {
-        let cap = RE_ENUM
-            .get_or_init(|| Regex::new(r"^([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:=[^,]*)?,?$").unwrap())
-            .captures(trimmed)?;
+        let cap = RE_ENUM.captures(trimmed)?;
         return Some((cap[1].to_string(), "constant".into(), None, false));
     }
-    const MODS: &str = r"^(?:(?:public|private|protected|static|readonly|abstract|override|declare|accessor|async)\s+)*";
-    if let Some(cap) = RE_SIG
-        .get_or_init(|| {
-            Regex::new(&format!(r"{MODS}(#?[A-Za-z_$][A-Za-z0-9_$]*)\??\s*(?:<[^>]*>)?\s*\(([^)]*)\)\s*(?::[^;{{]+)?;$")).unwrap()
-        })
-        .captures(trimmed)
-    {
-        return Some((cap[1].to_string(), "method".into(), Some(format!("({})", cap[2].trim())), false));
+    if let Some(cap) = RE_SIG.captures(trimmed) {
+        return Some((
+            cap[1].to_string(),
+            "method".into(),
+            Some(format!("({})", cap[2].trim())),
+            false,
+        ));
     }
-    let cap = RE_FIELD
-        .get_or_init(|| {
-            Regex::new(&format!(
-                r"{MODS}(#?[A-Za-z_$][A-Za-z0-9_$]*)[?!]?\s*(?::\s*[^=;]+?)?\s*(?:=\s*(.*?))?;?$"
-            ))
-            .unwrap()
-        })
-        .captures(trimmed)?;
+    let cap = RE_FIELD.captures(trimmed)?;
     let arrow = cap.get(2).is_some_and(|v| {
         (v.as_str().starts_with('(') && v.as_str().contains("=>"))
             || v.as_str().starts_with("async")
@@ -922,4 +856,66 @@ pub(super) fn nest_symbols(raw: Vec<RawSymbol>, by_indent: bool) -> Vec<IdeSymbo
         pop_to_parent(&mut stack, &mut roots);
     }
     roots
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn microbench_lazylock_vs_per_call_regex_5k_lines() {
+        const PAT: &str = r"^(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)";
+        static HOISTED: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(PAT).expect("valid static regex"));
+
+        let lines: Vec<String> = (0..5_000)
+            .map(|i| {
+                if i % 10 == 0 {
+                    format!(
+                        "pub async fn handle_request_{i}(req: &Request, id: u64) -> Result<()> {{"
+                    )
+                } else {
+                    format!("    let x_{i} = compute_value({i});")
+                }
+            })
+            .collect();
+
+        // Warm LazyLock once.
+        let _ = HOISTED.is_match("");
+
+        let t0 = Instant::now();
+        let mut lazy_hits = 0usize;
+        for line in &lines {
+            if HOISTED.is_match(line) {
+                lazy_hits += 1;
+            }
+        }
+        let dt_lazy = t0.elapsed();
+
+        // Compare against compiling per call over 500 lines (extrapolated linearly to 5,000 lines
+        // so debug test runs stay fast while giving an exact per-line measurement).
+        let sample = 500usize;
+        let t1 = Instant::now();
+        let mut per_call_hits = 0usize;
+        for line in &lines[..sample] {
+            #[allow(clippy::regex_creation_in_loops)]
+            let re = Regex::new(PAT).expect("valid static regex");
+            if re.is_match(line) {
+                per_call_hits += 1;
+            }
+        }
+        let dt_per_call_5k = t1.elapsed() * (lines.len() / sample) as u32;
+
+        assert_eq!(lazy_hits, 500);
+        assert_eq!(per_call_hits, 50);
+        let speedup = dt_per_call_5k.as_secs_f64() / dt_lazy.as_secs_f64().max(1e-9);
+        eprintln!(
+            "[symbols regex microbench 5,000 lines] LazyLock={dt_lazy:?} per_call_est={dt_per_call_5k:?} speedup={speedup:.1}x"
+        );
+        assert!(
+            speedup > 20.0,
+            "expected LazyLock to be >20x faster than per-call Regex::new, got {speedup:.1}x"
+        );
+    }
 }

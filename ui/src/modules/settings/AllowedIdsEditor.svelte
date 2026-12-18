@@ -1,5 +1,6 @@
 <script lang="ts">
-  const ALLOWED_IDS_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../lib/intlCache';
+  const ALLOWED_IDS_COLLATOR = getCollator();
   // Settings → Channels: the allowed-users list as a LIST (one row per id,
   // with the Slack member's name when the directory knows it) instead of a
   // comma-separated text box. The comma string stays the value — it is what

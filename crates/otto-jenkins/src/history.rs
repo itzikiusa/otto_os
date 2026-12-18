@@ -46,10 +46,10 @@ enum WantResult {
 
 impl WantResult {
     fn parse(want: Option<&str>) -> Self {
-        match want.map(str::to_ascii_lowercase).as_deref() {
+        match want {
             None | Some("") => Self::Any,
-            Some("running") => Self::Running,
-            Some(w) => Self::Exact(w.to_string()),
+            Some(w) if w.eq_ignore_ascii_case("running") => Self::Running,
+            Some(w) => Self::Exact(w.to_ascii_lowercase()),
         }
     }
 

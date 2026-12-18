@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../lib/intlCache';
   // Vertical result view: one bordered block per record, `field: value` rows
   // (like Postgres `\x` / ClickHouse FORMAT Vertical) — with sub-documents as
   // NESTED rows (VerticalTree) instead of a collapsed blob. Not virtualized —
@@ -23,6 +24,7 @@
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import Icon from '../../lib/components/Icon.svelte';
   import { registerFindProvider } from '../../lib/findProviders';
+  import { downloadBlob } from '../../lib/downloadBlob';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import VerticalTree from './VerticalTree.svelte';
   import type { QueryResult, DbEngine } from '../../lib/api/types';
@@ -124,7 +126,7 @@
   function expandAll(): void {
     const total = objRows.reduce((n, r) => n + estimateNodes(r.obj, EXPAND_ALL_WARN), 0);
     if (total >= EXPAND_ALL_WARN) {
-      toasts.info('Expanding everything', `${objRows.length} records with ~${total.toLocaleString()}+ fields — this can take a moment`);
+      toasts.info('Expanding everything', `${objRows.length} records with ~${formatNumber(total)}+ fields — this can take a moment`);
     }
     setExpansionMode(exp, 'all');
   }
@@ -237,15 +239,7 @@
   // Local copy of ResultsGrid's `download()` (results-format.ts is not this
   // view's to extend) — flagged for the reviewer to fold into one helper.
   function download(text: string, name: string, mime: string): void {
-    const blob = new Blob([text], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    downloadBlob(new Blob([text], { type: mime }), name);
   }
   function exportRecord(obj: Record<string, unknown>, ri: number): void {
     const coll = flow.editTable ?? flow.copyTarget?.table ?? 'record';
@@ -511,8 +505,8 @@
           class="vv-tool"
           disabled={flow.filterStale}
           onclick={oncopyall}
-          title="Copy all {totalRows.toLocaleString()} filtered records as a JSON array"
-        >Copy all filtered ({totalRows.toLocaleString()})</button>
+          title="Copy all {formatNumber(totalRows)} filtered records as a JSON array"
+        >Copy all filtered ({formatNumber(totalRows)})</button>
       {/if}
       {#if canEdit}<span class="vv-hint dim"><Icon name="edit" size={12} />double-click or Enter to edit · right-click, ⋯ or ⇧F10 for more</span>{/if}
     </div>

@@ -1,7 +1,8 @@
 <script module lang="ts">
-  const ALERT_COLLATOR = new Intl.Collator();
-  const ALERT_INT_FMT = new Intl.NumberFormat();
-  const ALERT_TIME_FMT = new Intl.DateTimeFormat();
+  import { getCollator, getDateTimeFormat, getNumberFormat } from '../../lib/intlCache';
+  const ALERT_COLLATOR = getCollator();
+  const ALERT_INT_FMT = getNumberFormat();
+  const ALERT_TIME_FMT = getDateTimeFormat();
   const fmtAlertTime = (d: Date): string => (Number.isNaN(d.getTime()) ? '' : ALERT_TIME_FMT.format(d));
 </script>
 

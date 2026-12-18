@@ -67,12 +67,17 @@ impl Default for NetguardFetcher {
 
 impl NetguardFetcher {
     pub fn new() -> Self {
-        let client = otto_netguard::guarded_client_builder()
-            .https_only(true)
-            .connect_timeout(Duration::from_secs(30))
-            .user_agent("Otto-Simulators/1.0")
-            .build()
-            .expect("build netguarded http client");
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let client = CLIENT
+            .get_or_init(|| {
+                otto_netguard::guarded_client_builder()
+                    .https_only(true)
+                    .connect_timeout(Duration::from_secs(30))
+                    .user_agent("Otto-Simulators/1.0")
+                    .build()
+                    .expect("build netguarded http client")
+            })
+            .clone();
         Self { client }
     }
 }

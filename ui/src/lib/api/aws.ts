@@ -3,6 +3,7 @@
 // service call takes an account id; `region` overrides the account's default.
 
 import { api, getToken, ApiError, laneFetch } from './client';
+import { downloadBlob } from '../downloadBlob';
 import type {
   AthenaExecution,
   AthenaQueryReq,
@@ -386,12 +387,5 @@ export async function awsDownloadBlob(
 /** Hand a Blob to the browser as a file download (`<a download>`). Works in the
  *  Tauri WKWebView too (the shell routes the download to ~/Downloads). */
 export function saveBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadBlob(blob, filename);
 }

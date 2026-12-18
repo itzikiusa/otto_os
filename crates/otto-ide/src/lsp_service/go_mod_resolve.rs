@@ -279,10 +279,12 @@ pub(crate) fn resolve_go_package_dirs_with_ctx(
             }
         }
         if let Some((rep_mod, rep_dir)) = best_rep {
-            let cand = if import_path == rep_mod {
-                rep_dir.clone()
-            } else {
-                rep_dir.join(&import_path[rep_mod.len() + 1..])
+            let cand = match import_path
+                .strip_prefix(rep_mod)
+                .and_then(|s| s.strip_prefix('/'))
+            {
+                Some(sub) => rep_dir.join(sub),
+                None => rep_dir.clone(),
             };
             if cand.is_dir() {
                 push_dir(&mut dirs, cand);
@@ -333,10 +335,12 @@ pub(crate) fn resolve_go_package_dirs_with_ctx(
                 {
                     let escaped = escape_go_module_path(req_mod);
                     let mod_dir = cache.join(format!("{escaped}@{ver}"));
-                    let target_dir = if import_path == req_mod {
-                        mod_dir
-                    } else {
-                        mod_dir.join(&import_path[req_mod.len() + 1..])
+                    let target_dir = match import_path
+                        .strip_prefix(req_mod.as_str())
+                        .and_then(|s| s.strip_prefix('/'))
+                    {
+                        Some(sub) => mod_dir.join(sub),
+                        None => mod_dir,
                     };
                     if target_dir.is_dir() {
                         push_dir(&mut dirs, target_dir);

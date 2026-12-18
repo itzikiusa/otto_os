@@ -185,13 +185,26 @@ pub fn remote_refs(out: &str) -> Vec<RemoteRef> {
 /// A plain "name contains" filter: comma-separated words, any of them,
 /// case-insensitive; no word = everything. Not a pattern language.
 pub fn name_matches(name: &str, filter: &str) -> bool {
-    let name = name.to_lowercase();
-    let mut words = filter
-        .split(',')
-        .map(|w| w.trim().to_lowercase())
-        .filter(|w| !w.is_empty())
-        .peekable();
-    words.peek().is_none() || words.any(|w| name.contains(&w))
+    let mut any_word = false;
+    let mut name_lower: Option<String> = None;
+    for raw in filter.split(',') {
+        let word = raw.trim();
+        if word.is_empty() {
+            continue;
+        }
+        any_word = true;
+        if word.is_ascii() {
+            if crate::reads::contains_ascii_ci(name, word) {
+                return true;
+            }
+        } else {
+            let nl = name_lower.get_or_insert_with(|| name.to_lowercase());
+            if nl.contains(&word.to_lowercase()) {
+                return true;
+            }
+        }
+    }
+    !any_word
 }
 
 impl Reader {

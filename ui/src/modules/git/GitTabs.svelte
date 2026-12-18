@@ -32,7 +32,7 @@
   }
   let { onopen, onadd, embedded = false, focus = false, ontogglefocus }: Props = $props();
   /** Open repos whose tabs don't fit the header: listed under the "+N" menu. */
-  let hiddenIds = $state<string[]>([]);
+  let hiddenIds = $state.raw<string[]>([]);
   /** So tight that even the active tab needs Focus's word: Focus is its icon. */
   let focusIcon = $state(false);
   let stripEl = $state<HTMLDivElement | null>(null);

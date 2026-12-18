@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../../lib/intlCache';
   // Profiles (IdeGoOptPanel): what to capture (a test / benchmark, or a running service's
   // /debug/pprof), the project's stored profiles, and the selected one as a top-functions
   // table or a flame graph. Capture starts from the panel's Capture button only.
@@ -59,7 +60,7 @@
     void ideGoOpt.openProfile(ide.targetPayload);
   }
 
-  const PROFILE_WHEN_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const PROFILE_WHEN_FMT = getDateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   const pct = (n: number): string => (view && view.total ? `${((n / view.total) * 100).toFixed(1)}%` : '—');
   const when = (ms: number): string => {
     if (!Number.isFinite(ms)) return '';

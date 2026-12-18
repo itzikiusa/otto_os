@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getNumberFormat } from '../../lib/intlCache';
   // The footnote under a peek's message list: how much of the range a
   // FILTERED peek actually searched (the daemon scans past non-matches, up to
   // its 50,000-message cap), so "no matches" never reads as "not in the topic"
@@ -15,7 +16,7 @@
   }
   let { result, fromStart, continuing = false, oncontinue }: Props = $props();
 
-  const SCAN_INT_FMT = new Intl.NumberFormat();
+  const SCAN_INT_FMT = getNumberFormat();
   const fmt = (n: number) => SCAN_INT_FMT.format(n);
 </script>
 

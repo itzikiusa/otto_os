@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // The open project's runs for the Services list: one `GET /ide/runs/events` stream while
 // the list is on screen. The daemon pushes the list when a run starts, starts stopping or
 // ends, so nothing polls.
@@ -31,7 +32,7 @@ class IdeServicesLive {
     };
     void streamIdeSse(`/ide/runs/events?${query}`, {}, ctl.signal, (raw) => {
       try {
-        this.runs = (JSON.parse(raw) as { runs?: IdeRunState[] }).runs ?? [];
+        const parsed = safeJsonParse<{ runs?: IdeRunState[] } | null>(raw, null); if (parsed) this.runs = parsed.runs ?? [];
         this.loading = false;
       } catch { /* keepalive */ }
     }).then(() => failed('The daemon stopped sending run states.'), (e) => failed(loadErrorText(e)));

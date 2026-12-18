@@ -143,7 +143,11 @@ pub fn apply_auth_header(
             .filter(|h| !h.is_empty())
             .unwrap_or("Authorization");
         if header.eq_ignore_ascii_case("authorization") {
-            let val = if key.to_ascii_lowercase().starts_with("bearer ") {
+            let val = if key
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+            {
                 key.to_string()
             } else {
                 format!("Bearer {key}")

@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 import { api } from '../../lib/api/client';
 import type { RuntimeSession, RuntimeEvent } from '../../lib/api/types';
 import { onLive } from '../../lib/live';
@@ -5,7 +6,7 @@ import { auth } from '../../lib/stores/auth.svelte';
 import { sessionProviderSlug } from '../../lib/providerRegistry';
 import { midTurnDelivery, readThreadPrefs } from '../../lib/threadDelivery';
 
-const DELIVERY_COLLATOR = new Intl.Collator();
+const DELIVERY_COLLATOR = getCollator();
 
 /** Settings can open before the Threads page mounts. Subscribe while this
  * page is open and let sequenced capability updates outrank the list read. */
