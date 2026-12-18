@@ -20,36 +20,42 @@ impl UsageEngine {
     /// `usage_events` and `usage_events_durable`, mark the affected dates dirty
     /// in `usage_rollup_daily`, and bump `usage_gen` so cached summaries refresh.
     ///
-    /// Fast no-op when ClickHouse is disabled/parked, when `workspace_id` is
-    /// empty or `external`, or when no external rows exist for `raw_session_id`.
+    /// Returns `None` when ClickHouse is disabled or parked (caller should retry
+    /// later rather than permanently caching the session as checked), or
+    /// `Some(updated_days)` once checked.
     pub(crate) async fn reattribute_external_workspace(
         &self,
         raw_session_id: &str,
         workspace_id: &str,
-    ) -> usize {
+    ) -> Option<usize> {
         if raw_session_id.is_empty()
             || workspace_id.is_empty()
             || workspace_id == crate::EXTERNAL_WORKSPACE
         {
-            return 0;
+            return Some(0);
         }
-        let Some(ch) = self.ch() else {
-            return 0;
-        };
+        let ch = self.ch()?;
         // Avoid waking a parked ClickHouse server for speculative checks; if it
         // is already running, re-attribute right away.
         if ch.is_parked() {
-            return 0;
+            return None;
         }
         let sid_esc = ch_string(raw_session_id);
         let ws_esc = ch_string(workspace_id);
         let ext_esc = ch_string(crate::EXTERNAL_WORKSPACE);
+        // Query raw tables directly without `usage_accounted` (`FINAL` + `SELECT *`),
+        // reading only the `event_date` column.
         let check_sql = format!(
-            "SELECT DISTINCT toString(event_date) AS d FROM usage_accounted \
-             WHERE workspace_id = '{ext_esc}' AND session_id = '{sid_esc}'"
+            "SELECT DISTINCT toString(event_date) AS d FROM (\
+             SELECT event_date FROM usage_events WHERE workspace_id = '{ext_esc}' AND session_id = '{sid_esc}' \
+             UNION ALL \
+             SELECT event_date FROM usage_events_durable WHERE workspace_id = '{ext_esc}' AND session_id = '{sid_esc}'\
+             )"
         );
-        let Ok(Some(rows)) = ch.query_rows_background(&check_sql, false).await else {
-            return 0;
+        let rows = match ch.query_rows_background(&check_sql, false).await {
+            Ok(Some(rows)) => rows,
+            Ok(None) => return None,
+            Err(_) => return None,
         };
         let dates: Vec<String> = rows
             .iter()
@@ -57,7 +63,7 @@ impl UsageEngine {
             .filter(|d| is_valid_ymd(d))
             .collect();
         if dates.is_empty() {
-            return 0;
+            return Some(0);
         }
         let updated_days = dates.len();
         let upd_legacy = format!(
@@ -78,6 +84,6 @@ impl UsageEngine {
         if let Ok(mut sc) = self.summary_cache.lock() {
             sc.clear();
         }
-        updated_days
+        Some(updated_days)
     }
 }

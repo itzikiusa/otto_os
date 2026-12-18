@@ -154,6 +154,19 @@ impl RestCatalog {
             .map(|(name, op)| (name.as_str(), &op.method, op.template))
     }
 
+    pub fn contains(&self, short: &str) -> bool {
+        self.ops.contains_key(short)
+    }
+
+    pub async fn visible_tool_names(&self, pool: &DbPool, auth: &AuthContext) -> Vec<String> {
+        self.visible(pool, auth)
+            .await
+            .into_iter()
+            .filter(|b| self.ops.contains_key(b))
+            .map(|b| format!("otto.{b}"))
+            .collect()
+    }
+
     pub fn spec(&self, short: &str) -> Option<Value> {
         let op = self.ops.get(short)?;
         let mut fields = json!({"query":{"type":"object","description":"URL query parameters, scalar values only"}});

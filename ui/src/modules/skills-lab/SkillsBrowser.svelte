@@ -62,9 +62,9 @@
 
   // ---- Data (restored from skillsLabState so switching tabs/pages preserves state) ----
   const initialBrowser = skillsLabState.browser;
-  let library = $state<LibrarySkill[]>(initialBrowser.library);
-  let bundled = $state<BundledSkillView[]>(initialBrowser.bundled);
-  let providerSkills = $state<ProviderSkillInfo[]>(initialBrowser.providerSkills);
+  let library = $state.raw<LibrarySkill[]>(initialBrowser.library);
+  let bundled = $state.raw<BundledSkillView[]>(initialBrowser.bundled);
+  let providerSkills = $state.raw<ProviderSkillInfo[]>(initialBrowser.providerSkills);
   let loading = $state(!initialBrowser.loaded);
   let loadError = $state<string | null>(null);
   let partialError = $state<string | null>(null);

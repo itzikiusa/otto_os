@@ -268,14 +268,18 @@
               />
             {/if}
             {#if jira.editmeta}
+              {@const populatedFieldKeys = new Set(
+                (issueFull?.fields ?? [])
+                  .filter((f) => f.value && f.value.trim() !== '')
+                  .map((f) => f.key),
+              )}
               {#each jira.editmeta.filter((ef) => {
                 // Skip fields rendered by dedicated controls above.
                 if (ef.key === 'priority' || ef.key === 'labels') return false;
                 if (jira.estimateField && ef.key === jira.estimateField.key) return false;
                 if (!jira.estimateField && /story\s*point/i.test(ef.name)) return false;
                 // Skip if there's already a populated value row for this field.
-                const existing = issueFull?.fields.find((f) => f.key === ef.key);
-                if (existing && existing.value && existing.value.trim() !== '') return false;
+                if (populatedFieldKeys.has(ef.key)) return false;
                 return true;
               }) as ef (ef.key)}
                 <span class="detail-key detail-key-empty">{ef.name}</span>

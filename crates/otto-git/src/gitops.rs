@@ -229,14 +229,28 @@ impl LocalGit {
                 .await;
             return Err(e);
         }
-        let want = std::fs::canonicalize(&path).unwrap_or(path);
-        self.worktree_list_detailed()
-            .await?
-            .into_iter()
-            .find(|w| std::fs::canonicalize(&w.path).ok().as_deref() == Some(want.as_path()))
-            .ok_or_else(|| {
-                Error::Internal("the new worktree is missing from git worktree list".into())
-            })
+        let want = tokio::fs::canonicalize(&path).await.unwrap_or(path);
+        let (rows, refs) = tokio::join!(self.worktree_list_light(), self.worktree_refs());
+        let rows = rows?;
+        let mut found = tokio::task::spawn_blocking(move || {
+            rows.into_iter()
+                .find(|w| std::fs::canonicalize(&w.path).ok().as_deref() == Some(want.as_path()))
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            Error::Internal("the new worktree is missing from git worktree list".into())
+        })?;
+        // Freshly created worktree has a clean checkout; skip spawning `git status`
+        // across every sibling worktree.
+        found.changes = 0;
+        found.untracked = 0;
+        found.dirty = false;
+        found.dirty_known = true;
+        self.enrich_with(std::slice::from_mut(&mut found), refs)
+            .await;
+        Ok(found)
     }
 
     /// Porcelain-only worktree listing (1 git spawn, no per-worktree status

@@ -55,6 +55,18 @@
   const loadingList = $derived(ws.sessions.length === 0 && (ws.sessionsLoading || !ws.listSettled));
   const unknown = $derived(ws.sessions.length === 0 && (loadingList || !!ws.sessionsError));
   const count = (n: number): string => (unknown ? '—' : String(n));
+  const sessionsBoxDtFmt = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  function fmtTs(iso: string): string {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? iso : sessionsBoxDtFmt.format(d);
+  }
 </script>
 
 <div class="sessions">
@@ -87,7 +99,7 @@
             <span class="title ellipsis">{s.title}</span>
             {#if threadIds.has(s.id)}<Badge tone="neutral" label="Thread" />{/if}
             {#if ws.needsYou[s.id]}<Badge tone="warn" label="Needs you" />{/if}
-            <span class="ago" title={new Date(s.last_active_at).toLocaleString()}>{rel(s.last_active_at, { compact: true })}</span>
+            <span class="ago" title={fmtTs(s.last_active_at)}>{rel(s.last_active_at, { compact: true })}</span>
             <span class="go" aria-hidden="true"><Icon name="chevronRight" size={12} /></span>
           </button>
         </li>

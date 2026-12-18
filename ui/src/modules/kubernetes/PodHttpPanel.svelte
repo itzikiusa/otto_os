@@ -100,7 +100,12 @@
   }
   async function loadSaved(): Promise<void> {
     const seq = ++savedSeq;
-    if (!workload) return;
+    if (!workload) {
+      saved = [];
+      savedError = '';
+      savedLoading = false;
+      return;
+    }
     savedLoading = true;
     try {
       const r = await k8sApi.podActions(clusterId, { namespace: ns, workload_kind: workload.kind, workload: workload.name });

@@ -164,9 +164,11 @@
 
   $effect(() => {
     void branchesRev;
+    let stale = false;
     branchesError = null;
     void Promise.all([api.get<BranchInfo[]>(`/repos/${repoId}/branches`), git.refs(repoId)])
       .then(([b, r]) => {
+        if (stale || !alive) return;
         branches = b;
         targetNames = prTargetNames(
           b.map((x) => x.name),
@@ -181,10 +183,12 @@
         if (target === '') target = defaultPrTarget(targetNames, source);
       })
       .catch((e) => {
+        if (stale || !alive) return;
         branches = [];
         targetNames = [];
         branchesError = loadErrorText(e);
       });
+    return () => { stale = true; };
   });
 
   // Prefill the description from the repo's PR template, once a source is known.
@@ -211,6 +215,7 @@
     const base = target;
     drafting = true;
     draftElapsed = 0;
+    draftCtl?.abort();
     const ctl = (draftCtl = new AbortController());
     const tick = setInterval(() => (draftElapsed += 1), 1000);
     if (typeof draftTick !== 'undefined') {
@@ -259,7 +264,7 @@
     } finally {
       clearInterval(tick);
       if (typeof draftTick !== 'undefined' && draftTick === tick) draftTick = null;
-      drafting = false;
+      if (draftCtl === ctl) drafting = false;
     }
   }
 

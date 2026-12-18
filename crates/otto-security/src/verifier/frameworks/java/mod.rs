@@ -672,8 +672,8 @@ const SOURCE_TOKENS: &[&str] = &[
 /// Cheap textual prefilter: false only when the file cannot contain a framework sink reached
 /// by an untrusted source (or an unconditional configuration sink).
 pub(crate) fn might_contain_framework_sink(src: &str) -> bool {
-    if contains_any(src, UNCONDITIONAL_TOKENS) {
+    if super::contains_any_static(src, UNCONDITIONAL_TOKENS) {
         return true;
     }
-    contains_any(src, SINK_TOKENS) && contains_any(src, SOURCE_TOKENS)
+    super::contains_any_static(src, SINK_TOKENS) && super::contains_any_static(src, SOURCE_TOKENS)
 }

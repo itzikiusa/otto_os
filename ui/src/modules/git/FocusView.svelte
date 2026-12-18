@@ -22,9 +22,9 @@
   import IssueHandoff from './IssueHandoff.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import { emptyPrList, freshPrs, groupPrRowsByForge, minePrRows, prCandidateRepos, savePrs, type FocusPrRow as PrRow } from './focusPrHelpers';
-  import { fetchFocusPrs } from './focusPrLoader';
+  import { fetchFocusPrs } from './focusPrLoader'; import { fmtLocalDateTime } from '../../lib/dateFmt';
 
-  let prRows = $state<PrRow[]>([]);
+  let prRows = $state.raw<PrRow[]>([]);
   let prsLoading = $state(true);
   /** Repos whose PR listing failed (no forge account, network) — shown once. */
   let prErrors = $state(0);
@@ -80,12 +80,12 @@
   const prGroups = $derived(groupPrRowsByForge(visiblePrRows));
 
   // ── MY WORK (Jira) ──────────────────────────────────────────────────────────
-  let issueAccounts = $state<IssueAccount[]>([]);
+  let issueAccounts = $state.raw<IssueAccount[]>([]);
   let accountsError = $state<string | null>(null);
   let issueAccountId = $state<string>('');
   /** The selected account's tracker name — copy and "Open in" follow it. */
   const tracker = $derived(issueAccounts.find((a) => a.id === issueAccountId)?.provider === 'linear' ? 'Linear' : 'Jira');
-  let work = $state<MyWorkIssue[]>([]);
+  let work = $state.raw<MyWorkIssue[]>([]);
   let workLoading = $state(true);
   let workError = $state<string | null>(null);
 
@@ -272,7 +272,7 @@
       <span class="grow"></span>
       {#if node.issue.priority}<span class="fx-prio dim">{node.issue.priority}</span>{/if}
       <span class="fx-status">{node.issue.status}</span>
-      <span class="fx-ago dim" title={node.issue.updated_at ? `Updated ${new Date(node.issue.updated_at).toLocaleString()}` : undefined}>{ago(node.issue.updated_at)}</span>
+      <span class="fx-ago dim" title={node.issue.updated_at ? `Updated ${fmtLocalDateTime(node.issue.updated_at)}` : undefined}>{ago(node.issue.updated_at)}</span>
     </button>
     <button
       class="fx-ext"
@@ -330,7 +330,7 @@
           </div>
           {#each rows as row (row.repo.id + '#' + row.pr.number)}
             <div class="fx-pr">
-              <span class="fx-ago dim" title="Updated {new Date(row.pr.updated_at).toLocaleString()}">{ago(row.pr.updated_at)}</span>
+              <span class="fx-ago dim" title="Updated {fmtLocalDateTime(row.pr.updated_at)}">{ago(row.pr.updated_at)}</span>
               <button
                 class="fx-pr-title"
                 onclick={() => openExternal(row.pr.url)}

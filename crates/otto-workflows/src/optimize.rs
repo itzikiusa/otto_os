@@ -781,16 +781,26 @@ fn rewire(g: &mut WorkflowGraph, id: &str) {
             lost.retain(|a| reads.contains(a));
         }
         // A lost node reached from another lost one by unconditional edges
-        // needs no edge of its own.
-        let keep: Vec<&String> = lost
+        // needs no edge of its own. Build `GraphIndex` once per `x` instead of
+        // inside the nested `lost x lost` loop (O(V^4) -> O(V * (V + E))).
+        let idx = GraphIndex::new(g);
+        let uncond_by_lost: HashMap<&str, HashSet<&str>> = lost
             .iter()
+            .map(|b| (b.as_str(), idx.walk_back(b, |e| e.condition.is_none())))
+            .collect();
+        let keep: HashSet<&str> = lost
+            .iter()
+            .map(String::as_str)
             .filter(|a| {
-                !lost
-                    .iter()
-                    .any(|b| b != *a && unconditional_ancestors(g, b).contains(*a))
+                !lost.iter().any(|b| {
+                    b.as_str() != *a
+                        && uncond_by_lost
+                            .get(b.as_str())
+                            .is_some_and(|anc| anc.contains(*a))
+                })
             })
             .collect();
-        for a in order.iter().filter(|o| keep.contains(o)) {
+        for a in order.iter().filter(|o| keep.contains(o.as_str())) {
             let eid = new_edge_id(g, a, x);
             g.edges.push(WorkflowEdge {
                 id: eid,
@@ -1629,14 +1639,6 @@ fn writers_of_with(
 
 // ---------------------------------------------------------------- graph --
 // The run order and ancestors are the engine's (`crate::graph`).
-
-fn unconditional_ancestors(g: &WorkflowGraph, id: &str) -> HashSet<String> {
-    GraphIndex::new(g)
-        .walk_back(id, |e| e.condition.is_none())
-        .into_iter()
-        .map(str::to_string)
-        .collect()
-}
 
 // ------------------------------------------------------------- estimate --
 

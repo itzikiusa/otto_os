@@ -176,3 +176,99 @@ impl FrameworkSinkHit {
 pub(crate) fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
+
+/// Cached Aho-Corasick automaton keyed by `('static slice ptr, len)` so large
+/// language sink tables (118–463 tokens) scan in one O(N) linear pass instead
+/// of K separate `str::contains` scans.
+pub(crate) fn cached_ac(
+    needles: &'static [&'static str],
+) -> std::sync::Arc<aho_corasick::AhoCorasick> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, OnceLock, RwLock};
+    type AcCache = HashMap<(usize, usize), Arc<aho_corasick::AhoCorasick>>;
+    static CACHE: OnceLock<RwLock<AcCache>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = (needles.as_ptr() as usize, needles.len());
+    if let Ok(guard) = map.read() {
+        if let Some(ac) = guard.get(&key) {
+            return Arc::clone(ac);
+        }
+    }
+    let built = Arc::new(
+        aho_corasick::AhoCorasick::new(needles).expect("static framework sink tokens build"),
+    );
+    if let Ok(mut guard) = map.write() {
+        return Arc::clone(guard.entry(key).or_insert_with(|| Arc::clone(&built)));
+    }
+    built
+}
+
+/// O(N) single-pass multi-pattern check over a `'static` token table.
+#[inline]
+pub(crate) fn contains_any_static(haystack: &str, needles: &'static [&'static str]) -> bool {
+    cached_ac(needles).is_match(haystack)
+}
+
+/// Collect sorted, deduplicated 1-based line numbers in `source` containing any
+/// token in `needles` in ONE O(N) Aho-Corasick pass over `source`.
+pub(crate) fn sink_lines_for_ac(source: &str, ac: &aho_corasick::AhoCorasick) -> Vec<u64> {
+    let bytes = source.as_bytes();
+    let mut lines = Vec::new();
+    let mut cursor = 0usize;
+    let mut line_no = 1u64;
+    let mut last_pushed = 0u64;
+    for m in ac.find_iter(source) {
+        let start = m.start();
+        if start > cursor {
+            line_no += bytes[cursor..start].iter().filter(|&&b| b == b'\n').count() as u64;
+            cursor = start;
+        }
+        if line_no != last_pushed {
+            lines.push(line_no);
+            last_pushed = line_no;
+        }
+    }
+    lines
+}
+
+/// Collect sorted, deduplicated 1-based line numbers containing any sink token
+/// for a polyglot language in one O(N) Aho-Corasick pass where possible.
+pub(crate) fn poly_sink_lines(lang: super::polyglot::PolyLang, src: &str) -> Vec<u64> {
+    use super::polyglot::PolyLang;
+    match lang {
+        PolyLang::Go => go::go_sink_lines(src),
+        PolyLang::Rust => rust::rust_sink_lines(src),
+        PolyLang::CSharp => csharp::cs_sink_lines(src),
+        PolyLang::C => c_cpp::c_sink_lines(src),
+        PolyLang::Cpp => {
+            let mut lines = c_cpp::c_sink_lines(src);
+            if src.contains("<<") {
+                for (idx, line) in src.lines().enumerate() {
+                    if line.contains("<<")
+                        && (line.contains(".once")
+                            || line.contains(".prepare")
+                            || line.contains("soci"))
+                    {
+                        lines.push(idx as u64 + 1);
+                    }
+                }
+                lines.sort_unstable();
+                lines.dedup();
+            }
+            lines
+        }
+        PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx
+            if !(src.contains("<script")
+                || src.contains("{@html")
+                || src.contains("svelte")
+                || src.contains("$app/")) =>
+        {
+            js_ts::jsts_sink_lines(src)
+        }
+        _ => src
+            .lines()
+            .enumerate()
+            .filter_map(|(idx, line)| lang.might_contain_sink(line).then_some(idx as u64 + 1))
+            .collect(),
+    }
+}

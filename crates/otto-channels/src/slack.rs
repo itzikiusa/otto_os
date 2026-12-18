@@ -163,19 +163,48 @@ pub(crate) fn build_http_client() -> reqwest::Client {
         .clone()
 }
 
-/// The process-wide HTTP client for downloading attachment files (larger
-/// overall budget); shared like [`build_http_client`].
+/// The process-wide SSRF-guarded HTTP client for downloading Slack attachment
+/// files; redirects are handled manually so `Authorization` is never forwarded
+/// off `*.slack.com`.
 fn build_download_client() -> reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
+            otto_netguard::guarded_client_builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(DOWNLOAD_TIMEOUT)
                 .build()
                 .unwrap_or_default()
         })
         .clone()
+}
+
+fn is_slack_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "slack.com" || h.ends_with(".slack.com")
+}
+
+async fn validate_slack_download_url(
+    raw: &str,
+    require_slack_host: bool,
+) -> anyhow::Result<reqwest::Url> {
+    let parsed =
+        reqwest::Url::parse(raw).map_err(|e| anyhow::anyhow!("invalid Slack download URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!("Slack download URL must use https://");
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("Slack download URL missing host"))?;
+    if require_slack_host && !is_slack_host(host) {
+        anyhow::bail!("Slack download URL host '{host}' is not *.slack.com");
+    }
+    otto_netguard::check_url(parsed.as_str())
+        .await
+        .map_err(|e| anyhow::anyhow!("Slack download URL blocked: {e}"))?;
+    Ok(parsed)
 }
 
 /// The process-wide HTTP client for attachment uploads ([`UPLOAD_TIMEOUT`]);
@@ -1586,15 +1615,39 @@ async fn handle_event(
 /// attachments); everything else is forwarded.
 pub(crate) async fn with_attachments(
     event: &serde_json::Value,
+    inbound: Inbound,
+    bot_token: &str,
+) -> Option<Inbound> {
+    with_attachments_with(event, inbound, bot_token, build_download_client(), true).await
+}
+
+pub(crate) async fn with_attachments_for_fixture(
+    event: &serde_json::Value,
+    inbound: Inbound,
+    bot_token: &str,
+) -> Option<Inbound> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    with_attachments_with(event, inbound, bot_token, client, false).await
+}
+
+async fn with_attachments_with(
+    event: &serde_json::Value,
     mut inbound: Inbound,
     bot_token: &str,
+    client: reqwest::Client,
+    validate_url: bool,
 ) -> Option<Inbound> {
     let content = if inbound.edited {
         &event["message"]
     } else {
         event
     };
-    let (files_note, attachments) = collect_attachments(content, bot_token).await;
+    let (files_note, attachments) =
+        collect_attachments(content, bot_token, client, validate_url).await;
     inbound.attachments = attachments;
     let text = std::mem::take(&mut inbound.text);
     inbound.text = match (text.is_empty(), files_note.is_empty()) {
@@ -1616,12 +1669,13 @@ pub(crate) async fn with_attachments(
 async fn collect_attachments(
     content: &serde_json::Value,
     bot_token: &str,
+    client: reqwest::Client,
+    validate_url: bool,
 ) -> (String, Vec<InboundAttachment>) {
     let files = match content["files"].as_array() {
         Some(f) if !f.is_empty() => f,
         _ => return (String::new(), vec![]),
     };
-    let client = build_download_client();
     // Up to ATTACHMENT_PARALLELISM downloads at once (a multi-file message
     // used to fetch them strictly one after another); notes keep the
     // message's file order.
@@ -1629,7 +1683,9 @@ async fn collect_attachments(
     let mut attachments = Vec::with_capacity(files.len());
     for batch in files.chunks(ATTACHMENT_PARALLELISM) {
         for (note, file) in futures_util::future::join_all(
-            batch.iter().map(|f| attachment_note(&client, f, bot_token)),
+            batch
+                .iter()
+                .map(|f| attachment_note(&client, f, bot_token, validate_url)),
         )
         .await
         {
@@ -1650,6 +1706,7 @@ async fn attachment_note(
     client: &reqwest::Client,
     f: &serde_json::Value,
     bot_token: &str,
+    validate_url: bool,
 ) -> (String, InboundAttachment) {
     let name = f["name"].as_str().unwrap_or("file");
     let id = f["id"].as_str().unwrap_or("nofileid");
@@ -1665,7 +1722,7 @@ async fn attachment_note(
         error: None,
     };
     let note = match url {
-        Some(u) => match download_slack_file(client, u, bot_token, id, name).await {
+        Some(u) => match download_slack_file(client, u, bot_token, id, name, validate_url).await {
             Ok((path, written)) => {
                 let note = format!("• {name} ({mimetype}) — saved to: {}", path.display());
                 file.path = Some(path);
@@ -1696,12 +1753,44 @@ async fn download_slack_file(
     bot_token: &str,
     id: &str,
     name: &str,
+    validate_url: bool,
 ) -> anyhow::Result<(std::path::PathBuf, u64)> {
-    let mut resp = client
-        .get(url)
-        .header("Authorization", format!("Bearer {bot_token}"))
-        .send()
-        .await?;
+    let mut current = if validate_url {
+        validate_slack_download_url(url, true).await?
+    } else {
+        reqwest::Url::parse(url)?
+    };
+    let mut resp = {
+        let mut hops = 0usize;
+        loop {
+            let mut req = client.get(current.clone());
+            if !validate_url || current.host_str().is_some_and(is_slack_host) {
+                req = req.header("Authorization", format!("Bearer {bot_token}"));
+            }
+            let r = req.send().await?;
+            if r.status().is_redirection() {
+                hops += 1;
+                if hops > 3 {
+                    anyhow::bail!("too many redirects downloading Slack file");
+                }
+                let loc = r
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| anyhow::anyhow!("redirect missing Location header"))?;
+                let next = current
+                    .join(loc)
+                    .map_err(|e| anyhow::anyhow!("invalid redirect URL: {e}"))?;
+                current = if validate_url {
+                    validate_slack_download_url(next.as_str(), false).await?
+                } else {
+                    next
+                };
+                continue;
+            }
+            break r;
+        }
+    };
     if !resp.status().is_success() {
         anyhow::bail!("http {}", resp.status());
     }

@@ -52,7 +52,15 @@ impl FindTools {
                     ));
                 }
                 if matches!(self.source, All | Rest) {
-                    tools.extend(rest.operations().filter_map(|(key, _, _)| rest.spec(key)));
+                    // `FindTools::search` only returns tool names/groups (never schemas);
+                    // pass lightweight `{name, description}` entries instead of constructing
+                    // ~900 full JSON Schema objects per keystroke.
+                    tools.extend(rest.operations().map(|(key, method, path)| {
+                        json!({
+                            "name": format!("otto.{key}"),
+                            "description": format!("{method} {path}"),
+                        })
+                    }));
                 }
                 Ok(tools)
             })

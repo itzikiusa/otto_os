@@ -143,7 +143,13 @@
     const url = qrUrl;
     const canvas = qrCanvas;
     if (!url || !canvas) return;
-    void import('qrcode').then((QR) => QR.toCanvas(canvas, url, { width: 208, margin: 1 }));
+    let stale = false;
+    void import('qrcode')
+      .then((QR) => {
+        if (!stale) return QR.toCanvas(canvas, url, { width: 208, margin: 1 });
+      })
+      .catch(() => {});
+    return () => { stale = true; };
   });
 
   const left = $derived(secondsLeft(view?.expires_at ?? pairing?.expires_at, now()));

@@ -28,7 +28,20 @@
 
   const POLL_MS = 60_000;
 
-  let workflows = $state<Workflow[]>([]);
+  const autoBoxDtFmt = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  function fmtTs(iso: string): string {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? iso : autoBoxDtFmt.format(d);
+  }
+
+  let workflows = $state.raw<Workflow[]>([]);
   let loading = $state(true);
   let loaded = $state(false);
   let error = $state('');
@@ -155,7 +168,7 @@
             </span>
             <Badge tone={row.badgeTone} label={row.badgeLabel} live={row.live} />
             {#if row.at}
-              <span class="ago" title={new Date(row.at).toLocaleString()}>{rel(row.at, { compact: true })}</span>
+              <span class="ago" title={fmtTs(row.at)}>{rel(row.at, { compact: true })}</span>
             {/if}
             <span class="go" aria-hidden="true"><Icon name="chevronRight" size={12} /></span>
           </button>

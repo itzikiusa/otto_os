@@ -136,6 +136,7 @@ fn shared_default_client() -> Result<reqwest::Client> {
     }
     let built = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(types::upstream)?;
     Ok(CLIENT.get_or_init(|| built).clone())
@@ -149,10 +150,12 @@ pub(super) fn build_client(cfg: &ResolvedConfig) -> Result<reqwest::Client> {
     if cfg.param_str("__tunnel_host").is_none() && uses_default_tls {
         return shared_default_client();
     }
-    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(tunnel_host) = cfg.param_str("__tunnel_host") {
         let local = std::net::SocketAddr::from(([127, 0, 0, 1], cfg.port));
-        builder = builder.resolve(&tunnel_host, local);
+        builder = builder.no_proxy().resolve(&tunnel_host, local);
     }
     if cfg.tls.enabled() {
         let files = TlsFiles::materialize(&cfg.tls)?;

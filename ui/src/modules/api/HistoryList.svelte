@@ -1,5 +1,17 @@
 <script module lang="ts">
   const HIST_INT_FMT = new Intl.NumberFormat();
+  const histDtFmt = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  function fmtExecTs(iso: string): string {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? iso : histDtFmt.format(d);
+  }
 </script>
 
 <script lang="ts">
@@ -359,7 +371,7 @@
           {@const src = apiClient.historySource(h)}
           {@const u = splitUrl(h.url)}
           <div class="side-row two-line">
-            <button class="side-row-main hist-row" data-side-row data-url={h.url} onclick={() => open(h)} title="{h.method} {h.url}&#10;{new Date(h.executed_at).toLocaleString()}">
+            <button class="side-row-main hist-row" data-side-row data-url={h.url} onclick={() => open(h)} title="{h.method} {h.url}&#10;{fmtExecTs(h.executed_at)}">
               <span class="l1">
                 <MethodTag method={h.method} fixed />
                 <span class="path mono" dir="ltr">{u.path}</span>

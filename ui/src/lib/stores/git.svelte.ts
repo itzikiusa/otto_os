@@ -464,7 +464,7 @@ class GitStore {
   /** Index writes have no worktree paths. Forced reads also invalidate the staged summary. */
   indexRev: Record<string, number> = $state({});
   /** Repo-relative paths covered by the latest `liveRev` bump (`null` = unknown). */
-  liveChanged: Record<string, string[] | null> = $state({});
+  liveChanged: Record<string, string[] | null> = $state.raw({});
   private readonly liveCtrl = new GitLiveController({
     isTracked: (repoId) => this.openRepoIds.includes(repoId) || this.primary?.id === repoId,
     runRefresh: async (repoId, had, taken, movedRefs) => {

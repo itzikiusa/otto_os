@@ -721,11 +721,13 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO workspaces(id,name,root_path,created_at) VALUES('ws-otto','w','/repo',?)")
-            .bind(now)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO workspaces(id,name,root_path,created_at) VALUES('ws-otto','w','/repo',?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO sessions(id,workspace_id,kind,provider,title,status,cwd,provider_session_id,created_by,created_at,last_active_at,meta_json) \
              VALUES('s-coord','ws-otto','agent','agy','t','running','/repo','coord-root','u',?,?,'{}')",
@@ -766,7 +768,12 @@ mod tests {
         tailer.scan_native().await.unwrap();
         // Worker resolves immediately; grandchild waited because `grandchild-1` sorted before `swarm-worker-1`.
         tailer.scan_native().await.unwrap();
-        assert_eq!(tailer.pending_events.len(), 2, "{:?}", tailer.pending_events);
+        assert_eq!(
+            tailer.pending_events.len(),
+            2,
+            "{:?}",
+            tailer.pending_events
+        );
         for ev in &tailer.pending_events {
             assert_eq!(ev.workspace_id, "ws-otto");
             assert_eq!(ev.session_id, "s-coord");

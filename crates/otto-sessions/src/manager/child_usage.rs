@@ -17,9 +17,7 @@ use std::time::{Duration, SystemTime};
 use otto_core::domain::SessionKind;
 use otto_core::Id;
 
-use super::{
-    codex_sessions_root, persist_transcript_path, recent_codex_rollouts, SessionManager,
-};
+use super::{codex_sessions_root, persist_transcript_path, recent_codex_rollouts, SessionManager};
 use crate::agy::{agy_cli_root, scan_agy_conversation};
 use crate::nested::{
     claude_transcript_in_window, process_cwd, process_table_for_roots, ProcessIndex,
@@ -64,7 +62,10 @@ pub(super) fn is_terminal_control_reply(data: &[u8]) -> bool {
                 let final_byte = data[j];
                 // Only treat terminal query replies & focus notifications as
                 // non-user control bytes (NOT arrow/editing keys like A/B/C/D/~).
-                let is_reply = matches!(final_byte, b'c' | b'R' | b'n' | b'I' | b'O' | b'y' | b'u' | b't');
+                let is_reply = matches!(
+                    final_byte,
+                    b'c' | b'R' | b'n' | b'I' | b'O' | b'y' | b'u' | b't'
+                );
                 if !is_reply {
                     return false;
                 }
@@ -116,19 +117,6 @@ pub(super) fn is_terminal_control_reply(data: &[u8]) -> bool {
         }
     }
     saw_seq
-}
-
-/// Inspect the open FDs of `pid` (and optionally its direct/indirect child
-/// processes matching `provider`) for an exact, unambiguous provider session
-/// ID. Zero subprocesses on macOS.
-pub(super) fn provider_ids_from_open_fds(pid: u32, provider: &str) -> Vec<String> {
-    let paths = open_paths_for_pid(pid);
-    match provider {
-        "agy" => agy_conversation_ids_from_paths(&paths),
-        "codex" => codex_session_ids_from_paths(&paths),
-        "claude" => claude_session_ids_from_paths(&paths),
-        _ => Vec::new(),
-    }
 }
 
 /// Read `session_meta` from a Codex rollout file (accepting BOTH `codex-tui`
@@ -227,70 +215,139 @@ impl SessionManager {
             .unwrap_or_default();
         let proc_index = ProcessIndex::new(&table);
 
-        let mut recorded = 0usize;
-        // Track active child codex groups by canonical cwd so that when ONE
-        // Otto session spawns N parallel `codex exec` workers in the same cwd
-        // (e.g. a Claude review fan-out), ALL unclaimed rollouts in that cwd
-        // born at/after `earliest_started - 10s` are unambiguously linked.
-        let mut codex_by_cwd: HashMap<String, Option<ChildCodexGroup>> = HashMap::new();
-        let mut claimed_cache: Option<HashSet<String>> = None;
+        // Precompute descendants ONCE per live session (avoiding duplicate walks)
+        // and collect every PID whose open FDs / cwd we need in ONE single
+        // `spawn_blocking` batch per tick instead of N+M spawns.
+        struct LiveEntry {
+            id: Id,
+            root_pid: u32,
+            descendants: Vec<(crate::nested::ProcInfo, &'static str)>,
+        }
+        let entries: Vec<LiveEntry> = snapshot
+            .into_iter()
+            .map(|(id, root_pid)| {
+                let descendants = proc_index.find_all_nested_agents(root_pid);
+                LiveEntry {
+                    id,
+                    root_pid,
+                    descendants,
+                }
+            })
+            .collect();
 
-        for (id, root_pid) in snapshot {
-            let Ok(session) = self.repo.get(&id).await else {
+        // Load live sessions once per entry (skipping non-agents).
+        let mut sessions_by_id: HashMap<Id, otto_core::domain::Session> =
+            HashMap::with_capacity(entries.len());
+        let mut fd_pids: HashSet<u32> = HashSet::new();
+        let mut cwd_pids: HashSet<u32> = HashSet::new();
+        for e in &entries {
+            let Ok(session) = self.repo.get(&e.id).await else {
                 continue;
             };
             if session.kind != SessionKind::Agent {
                 continue;
             }
             let primary_family = self.cli_family(&session.provider);
+            if session.provider_session_id.is_none()
+                && matches!(primary_family.as_str(), "agy" | "codex")
+            {
+                fd_pids.insert(e.root_pid);
+            }
+            for (proc, fam) in &e.descendants {
+                fd_pids.insert(proc.pid);
+                if *fam == "codex"
+                    || (*fam == "agy" && primary_family != "agy")
+                    || (*fam == "claude" && primary_family != "claude")
+                {
+                    cwd_pids.insert(proc.pid);
+                }
+            }
+            sessions_by_id.insert(e.id.clone(), session);
+        }
+
+        if fd_pids.is_empty() && cwd_pids.is_empty() {
+            return 0;
+        }
+
+        // Single batched blocking call for ALL open-FD and process-cwd syscalls this tick.
+        let (open_paths_by_pid, cwds_by_pid) = tokio::task::spawn_blocking(move || {
+            let mut paths_map: HashMap<u32, Vec<PathBuf>> = HashMap::with_capacity(fd_pids.len());
+            for pid in fd_pids {
+                paths_map.insert(pid, open_paths_for_pid(pid));
+            }
+            let mut cwd_map: HashMap<u32, String> = HashMap::with_capacity(cwd_pids.len());
+            for pid in cwd_pids {
+                if let Some(c) = process_cwd(pid) {
+                    let canon = std::fs::canonicalize(&c)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or(c);
+                    cwd_map.insert(pid, canon);
+                }
+            }
+            (paths_map, cwd_map)
+        })
+        .await
+        .unwrap_or_default();
+
+        let extract_ids = |pid: u32, fam: &str| -> Vec<String> {
+            let Some(paths) = open_paths_by_pid.get(&pid) else {
+                return Vec::new();
+            };
+            match fam {
+                "agy" => agy_conversation_ids_from_paths(paths),
+                "codex" => codex_session_ids_from_paths(paths),
+                "claude" => claude_session_ids_from_paths(paths),
+                _ => Vec::new(),
+            }
+        };
+
+        let mut recorded = 0usize;
+        let mut codex_by_cwd: HashMap<String, Option<ChildCodexGroup>> = HashMap::new();
+        let mut claimed_base: Option<HashSet<String>> = None;
+        let mut claimed_by_family: HashMap<&'static str, HashSet<String>> = HashMap::new();
+
+        for e in entries {
+            let Some(session) = sessions_by_id.get(&e.id) else {
+                continue;
+            };
+            let primary_family = self.cli_family(&session.provider);
 
             // (1) Live primary open-FD capture for uncaptured `agy`/`codex` sessions.
             if session.provider_session_id.is_none()
                 && matches!(primary_family.as_str(), "agy" | "codex")
             {
-                let fam = primary_family.clone();
-                let desc_pids: Vec<u32> = proc_index
-                    .find_all_nested_agents(root_pid)
-                    .into_iter()
-                    .filter(|(_, p)| *p == fam.as_str())
-                    .map(|(p, _)| p.pid)
-                    .collect();
-                let found_ids = tokio::task::spawn_blocking(move || {
-                    let mut ids = provider_ids_from_open_fds(root_pid, &fam);
-                    for dpid in desc_pids {
-                        for cid in provider_ids_from_open_fds(dpid, &fam) {
-                            if !ids.contains(&cid) {
-                                ids.push(cid);
+                let mut found_ids = extract_ids(e.root_pid, &primary_family);
+                for (proc, fam) in &e.descendants {
+                    if *fam == primary_family.as_str() {
+                        for cid in extract_ids(proc.pid, &primary_family) {
+                            if !found_ids.contains(&cid) {
+                                found_ids.push(cid);
                             }
                         }
                     }
-                    ids
-                })
-                .await
-                .unwrap_or_default();
-
+                }
                 if let Some(psid) = self
-                    .pick_unclaimed_primary_id(&id, &primary_family, &session.cwd, &found_ids)
+                    .pick_unclaimed_primary_id(&e.id, &primary_family, &session.cwd, &found_ids)
                     .await
                 {
                     let _guard = self.codex_capture_lock.lock().await;
-                    if let Ok(cur) = self.repo.get(&id).await {
+                    if let Ok(cur) = self.repo.get(&e.id).await {
                         if cur.provider_session_id.is_none()
-                            && self.repo.set_provider_session(&id, &psid).await.is_ok()
+                            && self.repo.set_provider_session(&e.id, &psid).await.is_ok()
                         {
                             persist_transcript_path(
                                 &self.repo,
-                                &id,
+                                &e.id,
                                 &primary_family,
                                 &session.cwd,
                                 &psid,
-                                self.transcript_roots_for(&session),
+                                self.transcript_roots_for(session),
                             )
                             .await;
-                            self.capture_probes.remove(&id);
+                            self.capture_probes.remove(&e.id);
                             recorded += 1;
                             tracing::info!(
-                                session = %id,
+                                session = %e.id,
                                 provider = %primary_family,
                                 provider_session = %psid,
                                 "captured primary provider session id via live open FDs"
@@ -301,27 +358,16 @@ impl SessionManager {
             }
 
             // (2) Descendant child agents spawned inside this Otto session.
-            let descendants = proc_index.find_all_nested_agents(root_pid);
-            if descendants.is_empty() {
+            if e.descendants.is_empty() {
                 continue;
             }
-            let own_psid = session.provider_session_id.clone();
-            let codex_root = self.codex_root_for(&session);
-            let transcript_roots = self.transcript_roots_for(&session);
+            let own_psid = session.provider_session_id.as_deref();
+            let codex_root = self.codex_root_for(session);
+            let transcript_roots = self.transcript_roots_for(session);
 
-            for (proc, child_family) in descendants {
-                // Skip if this is just a wrapper/child of the session's own
-                // primary CLI process (e.g., node -> native binary for claude)
-                // UNLESS it opens a distinct conversation/rollout ID.
-                let open_ids = {
-                    let pid = proc.pid;
-                    let fam = child_family;
-                    tokio::task::spawn_blocking(move || provider_ids_from_open_fds(pid, fam))
-                        .await
-                        .unwrap_or_default()
-                };
-                for cid in open_ids {
-                    if own_psid.as_deref() == Some(cid.as_str()) {
+            for (proc, child_family) in e.descendants {
+                for cid in extract_ids(proc.pid, child_family) {
+                    if own_psid == Some(cid.as_str()) {
                         continue;
                     }
                     if self
@@ -343,16 +389,10 @@ impl SessionManager {
                 // For child `codex` processes (especially `codex exec` which may
                 // close its rollout FD between flushes), also collect by cwd.
                 if child_family == "codex" {
-                    let pid = proc.pid;
-                    let fallback_cwd = session.cwd.clone();
-                    let cwd = tokio::task::spawn_blocking(move || {
-                        let c = process_cwd(pid).unwrap_or(fallback_cwd);
-                        std::fs::canonicalize(&c)
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or(c)
-                    })
-                    .await
-                    .unwrap_or_else(|_| session.cwd.clone());
+                    let cwd = cwds_by_pid
+                        .get(&proc.pid)
+                        .cloned()
+                        .unwrap_or_else(|| session.cwd.clone());
                     match codex_by_cwd.get_mut(&cwd) {
                         None => {
                             codex_by_cwd.insert(
@@ -371,28 +411,24 @@ impl SessionManager {
                             }
                         }
                         Some(slot) => {
-                            // Two different Otto sessions have child codex procs
-                            // in the exact same cwd: mark ambiguous (None) so we
-                            // never cross-wire them; open-FD matches above still apply.
                             *slot = None;
                         }
                     }
                 } else if child_family == "agy" && primary_family != "agy" {
-                    // Child `agy` launched from a non-agy session (e.g. claude/shell):
-                    // try last_conversations/dir fallback too.
-                    let claimed = self.load_claimed_ids(&mut claimed_cache, "agy").await;
-                    let pid = proc.pid;
-                    let fallback_cwd = session.cwd.clone();
+                    let claimed = self
+                        .ensure_claimed_for_family(&mut claimed_base, &mut claimed_by_family, "agy")
+                        .await;
+                    let cwd = cwds_by_pid
+                        .get(&proc.pid)
+                        .cloned()
+                        .unwrap_or_else(|| session.cwd.clone());
                     let floor = proc
                         .started
                         .checked_sub(Duration::from_secs(10))
                         .unwrap_or(SystemTime::UNIX_EPOCH);
+                    let claimed_snap = claimed.clone();
                     let found = tokio::task::spawn_blocking(move || {
-                        let c = process_cwd(pid).unwrap_or(fallback_cwd);
-                        let cwd = std::fs::canonicalize(&c)
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or(c);
-                        let set: HashSet<&str> = claimed.iter().map(String::as_str).collect();
+                        let set: HashSet<&str> = claimed_snap.iter().map(String::as_str).collect();
                         scan_agy_conversation(&agy_cli_root(), &cwd, floor, &set)
                     })
                     .await
@@ -411,24 +447,29 @@ impl SessionManager {
                             .await
                             .unwrap_or(false)
                         {
-                            if let Some(cache) = claimed_cache.as_mut() {
-                                cache.insert(cid);
+                            if let Some(set) = claimed_by_family.get_mut("agy") {
+                                set.insert(cid);
                             }
                             recorded += 1;
                         }
                     }
                 } else if child_family == "claude" && primary_family != "claude" {
-                    let claimed = self.load_claimed_ids(&mut claimed_cache, "claude").await;
-                    let pid = proc.pid;
-                    let fallback_cwd = session.cwd.clone();
+                    let claimed = self
+                        .ensure_claimed_for_family(
+                            &mut claimed_base,
+                            &mut claimed_by_family,
+                            "claude",
+                        )
+                        .await;
+                    let cwd = cwds_by_pid
+                        .get(&proc.pid)
+                        .cloned()
+                        .unwrap_or_else(|| session.cwd.clone());
                     let roots_clone = transcript_roots.clone();
                     let started = proc.started;
+                    let claimed_snap = claimed.clone();
                     let found = tokio::task::spawn_blocking(move || {
-                        let c = process_cwd(pid).unwrap_or(fallback_cwd);
-                        let cwd = std::fs::canonicalize(&c)
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or(c);
-                        let set: HashSet<&str> = claimed.iter().map(String::as_str).collect();
+                        let set: HashSet<&str> = claimed_snap.iter().map(String::as_str).collect();
                         claude_transcript_in_window(&roots_clone, &cwd, started, &set)
                     })
                     .await
@@ -447,8 +488,8 @@ impl SessionManager {
                             .await
                             .unwrap_or(false)
                         {
-                            if let Some(cache) = claimed_cache.as_mut() {
-                                cache.insert(cid);
+                            if let Some(set) = claimed_by_family.get_mut("claude") {
+                                set.insert(cid);
                             }
                             recorded += 1;
                         }
@@ -519,33 +560,36 @@ impl SessionManager {
         recorded
     }
 
-    async fn load_claimed_ids(
+    async fn ensure_claimed_for_family<'a>(
         &self,
-        cache: &mut Option<HashSet<String>>,
-        family: &str,
-    ) -> HashSet<String> {
-        let base = match cache {
-            Some(c) => c.clone(),
-            None => {
-                let set: HashSet<String> = self
-                    .repo
-                    .provider_session_ids()
+        base_cache: &mut Option<HashSet<String>>,
+        by_family: &'a mut HashMap<&'static str, HashSet<String>>,
+        family: &'static str,
+    ) -> &'a HashSet<String> {
+        if !by_family.contains_key(family) {
+            let base = match base_cache {
+                Some(c) => c,
+                None => {
+                    let set: HashSet<String> = self
+                        .repo
+                        .provider_session_ids()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect();
+                    base_cache.insert(set)
+                }
+            };
+            let mut combined = base.clone();
+            combined.extend(
+                self.repo
+                    .linked_provider_session_ids(family)
                     .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-                *cache = Some(set.clone());
-                set
-            }
-        };
-        let mut out = base;
-        out.extend(
-            self.repo
-                .linked_provider_session_ids(family)
-                .await
-                .unwrap_or_default(),
-        );
-        out
+                    .unwrap_or_default(),
+            );
+            by_family.insert(family, combined);
+        }
+        &by_family[family]
     }
 
     async fn pick_unclaimed_primary_id(
@@ -613,9 +657,12 @@ mod tests {
     fn codex_child_rollout_matcher_accepts_exec_and_tui_but_rejects_subagents() {
         let dir = tempfile::tempdir().unwrap();
         let exec_path = dir.path().join("rollout-exec.jsonl");
+        let src_kind = "exec";
         std::fs::write(
             &exec_path,
-            r#"{"type":"session_meta","payload":{"id":"01a2804f-b69d-79e0-9a92-d1576a6a3f1e","session_id":"01a2804f-b69d-79e0-9a92-d1576a6a3f1e","cwd":"/tmp/review","originator":"codex_exec","source":"exec","thread_source":"user"}}"#,
+            format!(
+                r#"{{"type":"session_meta","payload":{{"id":"01a2804f-b69d-79e0-9a92-d1576a6a3f1e","session_id":"01a2804f-b69d-79e0-9a92-d1576a6a3f1e","cwd":"/tmp/review","originator":"codex_exec","source":"{src_kind}","thread_source":"user"}}}}"#
+            ),
         )
         .unwrap();
         let got = codex_any_top_level_rollout_match(&exec_path, "/tmp/review");

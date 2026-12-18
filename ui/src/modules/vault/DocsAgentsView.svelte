@@ -14,7 +14,7 @@
   // reappear after a tab/module switch or a full app restart. This view owns
   // an event-fed refresh (1.5 s poll while the event socket is down) and stops
   // it once nothing is active.
-  import { onMount } from 'svelte';
+  import { onMount } from 'svelte'; import { pageLiveQuery } from '../../lib/pagePoll.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import Icon from '../../lib/components/Icon.svelte';
   import Switch from '../../lib/components/Switch.svelte';
   import Modal from '../../lib/components/Modal.svelte';
@@ -244,7 +244,7 @@
     // A docs run advances as its agent sessions do: re-read on their status
     // events (coalesced), with a 10 s safety net for run-level transitions no
     // event names; the 1.5 s cadence only while the event socket is down.
-    poller = liveQuery({
+    poller = pageLiveQuery({
       run: () => poll(),
       on: ['session_status', 'session_created', 'session_removed'],
       fallbackMs: 1500,
@@ -253,7 +253,7 @@
       maxWaitMs: 5000,
       minIntervalMs: 3000,
       immediate: false,
-    });
+    }, isPageActive);
   }
 
   // Status refresh failures were swallowed forever: the run then looked frozen.

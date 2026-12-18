@@ -48,7 +48,7 @@ pub struct Rate {
 pub const NOT_RELEASED: &str = "GitHub has not released this file yet: try again in a moment.";
 
 static RATES: LazyLock<Mutex<HashMap<String, Rate>>> = LazyLock::new(Mutex::default);
-type Etag = (String, Value);
+type Etag = (String, std::sync::Arc<Value>);
 static ETAGS: LazyLock<Mutex<HashMap<String, Etag>>> = LazyLock::new(Mutex::default);
 
 fn lock<T>(m: &'static LazyLock<Mutex<T>>) -> std::sync::MutexGuard<'static, T> {
@@ -220,15 +220,18 @@ impl Gh {
     pub async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
         let url = self.url(path, query);
         let key = format!("{}\n{url}", self.key);
-        let cached = lock(&ETAGS).get(&key).cloned();
+        let cached_tag = lock(&ETAGS).get(&key).map(|(tag, _)| tag.clone());
         let mut rb = self.request(Method::GET, url);
-        if let Some((tag, _)) = &cached {
+        if let Some(tag) = &cached_tag {
             rb = rb.header("If-None-Match", tag);
         }
         let resp = self.send_raw(rb, path).await?;
         if resp.status() == StatusCode::NOT_MODIFIED {
-            if let Some((_, body)) = cached {
-                return Ok(body);
+            let body_arc = lock(&ETAGS)
+                .get(&key)
+                .map(|(_, body)| std::sync::Arc::clone(body));
+            if let Some(body_arc) = body_arc {
+                return Ok((*body_arc).clone());
             }
         }
         let tag = resp
@@ -244,11 +247,12 @@ impl Gh {
         let body: Value = serde_json::from_slice(&bytes)
             .map_err(|e| Error::Upstream(format!("GitHub answered {path} with bad JSON ({e}).")))?;
         if let Some(tag) = tag {
+            let shared = std::sync::Arc::new(body.clone());
             let mut map = lock(&ETAGS);
             if map.len() >= ETAGS_MAX {
                 map.clear();
             }
-            map.insert(key, (tag, body.clone()));
+            map.insert(key, (tag, shared));
         }
         Ok(body)
     }

@@ -5,7 +5,7 @@
   import { SvelteSet } from 'svelte/reactivity';
   import { api } from '../../../lib/api/client';
   import { loadErrorText } from '../../../lib/loadError';
-  import { pollWhileVisible, type Poller } from '../../../lib/poll';
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte'; import { usePageActive } from '../../../lib/pageActive.svelte'; import type { Poller } from '../../../lib/poll'; const isPageActive = usePageActive();
   import { announceShown } from '../../../lib/announce.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
@@ -283,9 +283,9 @@
 
   onMount(() => {
     void refreshPassive();
-    poller = pollWhileVisible(async (signal) => {
+    poller = pagePollWhileVisible(async (signal) => {
       if (!overview || (active || overview.schedule) && !acting) await refresh(undefined, signal);
-    }, { get ms() { return scanPollMs(); } });
+    }, { get ms() { return scanPollMs(); } }, isPageActive);
     return () => {
       alive = false;
       editorReport.invalidate();

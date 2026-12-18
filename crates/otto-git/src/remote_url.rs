@@ -36,10 +36,39 @@ pub fn validate_remote_url(url: &str) -> Result<()> {
             Some((u, h)) => (Some(u), h),
             None => (None, authority),
         };
+        let decode_pct = |raw: &str| -> String {
+            let bytes = raw.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' && i + 2 < bytes.len() {
+                    let hex = |b: u8| match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    };
+                    if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                        out.push((hi << 4) | lo);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        };
         if scheme == "ssh" {
             if let Some(ui) = userinfo {
                 let user = ui.split_once(':').map(|(u, _)| u).unwrap_or(ui);
-                if user.starts_with('-') {
+                let decoded_user = decode_pct(user);
+                if user.starts_with('-')
+                    || decoded_user.starts_with('-')
+                    || decoded_user
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace())
+                {
                     return bad("ssh user must not start with '-'");
                 }
             }
@@ -47,7 +76,13 @@ pub fn validate_remote_url(url: &str) -> Result<()> {
         if host.is_empty() {
             return bad("missing host");
         }
-        if host.starts_with('-') {
+        let decoded_host = decode_pct(host);
+        if host.starts_with('-')
+            || decoded_host.starts_with('-')
+            || decoded_host
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
             return bad("host must not start with '-'");
         }
         if path.is_empty() {
@@ -114,6 +149,9 @@ mod tests {
             "https://-host.example/org/repo.git",
             "git@-oProxyCommand=id:org/repo.git",
             "-oProxyCommand=id@example.com:org/repo.git",
+            "ssh://%2doProxyCommand=id@host/r.git",
+            "ssh://%2DoProxyCommand=id@host/r.git",
+            "ssh://git@%2doProxyCommand=id/r.git",
         ] {
             assert!(
                 validate_remote_url(bad).is_err(),

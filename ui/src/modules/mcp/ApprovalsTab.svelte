@@ -185,15 +185,19 @@
   const who = (id: string | null | undefined): string => userLabel(id, auth.me?.id, members);
   const requesterLabel = (a: McpApproval): string => who(a.requested_by);
 
+  let allowSeq = 0;
+
   async function openAlwaysAllow(a: McpApproval): Promise<void> {
+    const seq = ++allowSeq;
     allowLoading = a.id;
     try {
       const list = await mcpCpExtraApi.autoApproveRules();
+      if (seq !== allowSeq) return;
       allowFor = { approval: a, catalog: list.categories };
     } catch (e) {
-      toastError('Couldn’t load the auto-approve catalog', e);
+      if (seq === allowSeq) toastError('Couldn’t load the auto-approve catalog', e);
     } finally {
-      allowLoading = null;
+      if (seq === allowSeq) allowLoading = null;
     }
   }
 

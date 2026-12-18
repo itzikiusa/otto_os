@@ -243,13 +243,24 @@ impl Projection {
 
         let new_bytes = prev_bytes + delta_bytes;
         let new_newlines = prev_newlines + delta_newlines;
-        let id = item.id.clone();
-        self.streaming_text_stats
-            .insert(id.clone(), (new_bytes, new_newlines));
         let est = paging::text_lines_from_counts(new_bytes, new_newlines).max(1);
-        self.item_lines.insert(id.clone(), (est, est));
-        self.streaming_ids.insert(id.clone());
-        self.open_item_ids.insert(id);
+        if let Some(slot) = self.streaming_text_stats.get_mut(item_id) {
+            *slot = (new_bytes, new_newlines);
+        } else {
+            self.streaming_text_stats
+                .insert(item_id.to_owned(), (new_bytes, new_newlines));
+        }
+        if let Some(slot) = self.item_lines.get_mut(item_id) {
+            *slot = (est, est);
+        } else {
+            self.item_lines.insert(item_id.to_owned(), (est, est));
+        }
+        if !self.streaming_ids.contains(item_id) {
+            self.streaming_ids.insert(item_id.to_owned());
+        }
+        if !self.open_item_ids.contains(item_id) {
+            self.open_item_ids.insert(item_id.to_owned());
+        }
         true
     }
 

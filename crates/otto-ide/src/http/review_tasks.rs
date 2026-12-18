@@ -73,10 +73,12 @@ impl Key {
             "SELECT json_extract(j.value,'$.root'),json_extract(j.value,'$.title')
              FROM ide_security_scans s CROSS JOIN json_each(s.findings) j
              WHERE s.project_id=? AND s.id=? AND s.status='completed'
+             AND instr(s.findings, ?) > 0
              AND json_extract(j.value,'$.fingerprint')=?",
         )
         .bind(&self.project)
         .bind(&self.scan)
+        .bind(&self.fp)
         .bind(&self.fp)
         .fetch_all(&ctx.pool())
         .await
@@ -242,7 +244,7 @@ pub(super) async fn update(
         changed(&*ctx, owner);
     }
     if let Some(next) = assignee {
-        if let Err(error) = deliver(&*ctx, &id, &next.id).await {
+        if let Err(error) = deliver(&*ctx, &mut RemindCache::default(), &id, &next.id).await {
             tracing::warn!(%error,"review reminder deferred to background tick");
         }
     }
@@ -255,10 +257,97 @@ fn changed(ctx: &dyn IdeCtx, user_id: String) {
     }
 }
 
+#[derive(Default)]
+struct RemindCache {
+    users: std::collections::HashMap<String, Option<User>>,
+    can_edit: std::collections::HashMap<String, bool>,
+    roots: std::collections::HashMap<(String, String), Vec<std::path::PathBuf>>,
+    scans:
+        std::collections::HashMap<(String, String), std::collections::HashMap<String, Vec<String>>>,
+}
+
+impl RemindCache {
+    async fn can_receive(
+        &mut self,
+        ctx: &dyn IdeCtx,
+        owner: &str,
+        key: &Key,
+    ) -> Result<Option<String>> {
+        let user = if let Some(u) = self.users.get(owner) {
+            u.clone()
+        } else {
+            let u = UsersRepo::new(ctx.pool()).get(&owner.to_owned()).await.ok();
+            self.users.insert(owner.to_owned(), u.clone());
+            u
+        };
+        let Some(user) = user else {
+            return Ok(None);
+        };
+        let editable = if let Some(&v) = self.can_edit.get(owner) {
+            v
+        } else {
+            let v = capability(&ctx.pool(), &user).await? >= Capability::Edit;
+            self.can_edit.insert(owner.to_owned(), v);
+            v
+        };
+        if !editable {
+            return Ok(None);
+        }
+        let root_key = (owner.to_owned(), key.project.clone());
+        let roots = if let Some(r) = self.roots.get(&root_key) {
+            r.clone()
+        } else {
+            let r = project_roots(ctx, &user, &key.project)
+                .await
+                .unwrap_or_default();
+            self.roots.insert(root_key, r.clone());
+            r
+        };
+        if roots.is_empty() {
+            return Ok(None);
+        }
+        let scan_key = (key.project.clone(), key.scan.clone());
+        let scan_map = match self.scans.entry(scan_key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let mut map: std::collections::HashMap<String, Vec<String>> =
+                    std::collections::HashMap::new();
+                if let Some((findings_json,)) = sqlx::query_as::<_, (String,)>(
+                    "SELECT findings FROM ide_security_scans WHERE project_id=? AND id=? AND status='completed'",
+                )
+                .bind(&key.project)
+                .bind(&key.scan)
+                .fetch_optional(&ctx.pool())
+                .await
+                .map_err(db)?
+                {
+                    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&findings_json) {
+                        for item in arr {
+                            if let (Some(fp), Some(root)) = (
+                                item.get("fingerprint").and_then(Value::as_str),
+                                item.get("root").and_then(Value::as_str),
+                            ) {
+                                map.entry(fp.to_owned()).or_default().push(root.to_owned());
+                            }
+                        }
+                    }
+                }
+                e.insert(map)
+            }
+        };
+        let visible = scan_map.get(&key.fp).is_some_and(|finding_roots| {
+            finding_roots
+                .iter()
+                .any(|fr| roots.iter().any(|r| r == std::path::Path::new(fr)))
+        });
+        Ok(visible.then_some(user.id))
+    }
+}
+
 // Load only due, undelivered assignments. Delivery and the receipt commit
 // together. An earlier owner, an old timer, or a second daemon wake cannot
 // resurrect a notice after a handoff, snooze or dismissal.
-async fn deliver(ctx: &dyn IdeCtx, id: &str, owner: &str) -> Result<()> {
+async fn deliver(ctx: &dyn IdeCtx, cache: &mut RemindCache, id: &str, owner: &str) -> Result<()> {
     let pool = ctx.pool();
     let now = Utc::now();
     let Some((project, scan, fp)) = sqlx::query_as::<_, (String, String, String)>(
@@ -275,11 +364,10 @@ async fn deliver(ctx: &dyn IdeCtx, id: &str, owner: &str) -> Result<()> {
     else {
         return Ok(());
     };
-    let user = UsersRepo::new(pool.clone()).get(&owner.to_owned()).await?;
     let key = Key { project, scan, fp };
-    if !key.can_receive(ctx, &user).await? {
+    let Some(user_id) = cache.can_receive(ctx, owner, &key).await? else {
         return Ok(());
-    }
+    };
     let action = NoticeAction::OpenRoute {
         route: format!("ide/security/review/{id}"),
         workspace_id: None,
@@ -309,7 +397,7 @@ async fn deliver(ctx: &dyn IdeCtx, id: &str, owner: &str) -> Result<()> {
         .bind(notice).bind(now.to_rfc3339()).bind(format!("review-task:{id}"))
         .bind(action).bind(owner).execute(&mut *tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
-    changed(ctx, user.id);
+    changed(ctx, user_id);
     Ok(())
 }
 
@@ -322,8 +410,9 @@ pub async fn remind_due(ctx: &dyn IdeCtx) -> Result<()> {
     .fetch_all(&ctx.pool())
     .await
     .map_err(db)?;
+    let mut cache = RemindCache::default();
     for (id, owner) in pending {
-        if let Err(error) = deliver(ctx, &id, &owner).await {
+        if let Err(error) = deliver(ctx, &mut cache, &id, &owner).await {
             tracing::warn!(%error,"could not deliver review task reminder");
         }
     }

@@ -502,9 +502,8 @@
   // ── Columns on cards ↔ SELECT items ─────────────────────────────────────────
   /** `alias.column` (a GROUP BY ordinal: the number as written) — option keys and chip labels. */
   const refKey = (r: GroupItem): string => ('kind' in r ? String(r.n) : `${r.alias}.${r.column}`);
-  function isSelected(alias: string, column: string): boolean {
-    return clauses.select.some((s) => s.kind === 'column' && s.ref.alias === alias && s.ref.column === column);
-  }
+  const selectedColKeys = $derived(new Set(clauses.select.flatMap((s) => (s.kind === 'column' ? [`${s.ref.alias}\0${s.ref.column}`] : []))));
+  const isSelected = (alias: string, column: string): boolean => selectedColKeys.has(`${alias}\0${column}`);
   function toggleCol(alias: string, column: string): void {
     if (isSelected(alias, column)) {
       clauses.select = clauses.select.filter(
@@ -1096,9 +1095,10 @@
                   {#if !t.columns}
                     <div class="node-loading"><Skeleton rows={3} height={16} label="columns" /></div>
                   {:else}
+                    {@const pkSet = new Set(t.pk)}{@const fkSet = new Set(t.fks.flatMap((f) => f.columns))}
                     {#each shownCols(t) as c, ci (c.name)}
-                      {@const pk = t.pk.includes(c.name)}
-                      {@const fk = t.fks.some((f) => f.columns.includes(c.name))}
+                      {@const pk = pkSet.has(c.name)}
+                      {@const fk = fkSet.has(c.name)}
                       <div class="col-row" id="qb-col-{t.uid}-{ci}" class:kb={kb?.uid === t.uid && kb.col === c.name} class:join-src={kbJoin?.uid === t.uid && kbJoin.col === c.name} data-uid={t.uid} data-col={c.name} style="height:{ROW_H}px">
                         <!-- Drag-to-join dots are a pointer shortcut; the keyboard path is
                              the "Add join" designer and the FK suggestions. -->

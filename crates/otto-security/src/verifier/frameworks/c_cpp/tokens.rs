@@ -2,8 +2,6 @@
 //!
 //! A source file that contains none of [`SINK_TOKENS`] provably contains no modeled C/C++ sink.
 
-use crate::verifier::frameworks::contains_any;
-
 /// Fast prefilter tokens: a file without any of these has no modeled C/C++ sink.
 const SINK_TOKENS: &[&str] = &[
     // POSIX / Win32 / libuv / GLib / APR / process / memory / FS
@@ -482,5 +480,12 @@ const SINK_TOKENS: &[&str] = &[
 
 /// Cheap prefilter: false means the source provably contains no modeled C/C++ sink token.
 pub(crate) fn might_contain_c_sink(src: &str) -> bool {
-    contains_any(src, SINK_TOKENS)
+    crate::verifier::frameworks::contains_any_static(src, SINK_TOKENS)
+}
+
+pub(crate) fn c_sink_lines(src: &str) -> Vec<u64> {
+    crate::verifier::frameworks::sink_lines_for_ac(
+        src,
+        &crate::verifier::frameworks::cached_ac(SINK_TOKENS),
+    )
 }

@@ -78,7 +78,7 @@ impl IntoResponse for ApiErr {
         };
         let body = Problem {
             code: self.0.code().to_string(),
-            message: self.0.to_string(),
+            message: self.0.public_message(),
         };
         (status, Json(body)).into_response()
     }

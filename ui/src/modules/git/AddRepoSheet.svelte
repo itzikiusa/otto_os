@@ -60,7 +60,7 @@
     remembered.query = browseQuery;
     remembered.account = browseAccount;
   });
-  let remoteRepos: RemoteRepoSummary[] = $state([]);
+  let remoteRepos: RemoteRepoSummary[] = $state.raw([]);
   let remoteLoading = $state(false);
   let remoteError = $state('');
   let remoteRevision = 0;

@@ -412,10 +412,14 @@ pub fn yaml_value(text: &str, key: &str) -> Option<String> {
 /// The word after `ver:` / `version:` in a deploy commit's subject
 /// (`svc ver: 1.2.3-45-abc1234 commit: abc1234`).
 pub fn version_from_subject(subject: &str) -> Option<String> {
-    let lower = subject.to_lowercase();
+    let lower = subject.to_ascii_lowercase();
     ["version:", "ver:"].iter().find_map(|tag| {
         let at = lower.find(tag)? + tag.len();
-        subject[at..].split_whitespace().next().map(String::from)
+        subject
+            .get(at..)?
+            .split_whitespace()
+            .next()
+            .map(String::from)
     })
 }
 
@@ -1449,4 +1453,19 @@ async fn get_sources(
     Ok(Json(
         sources(&reader, &repo, filter.trim(), path, &versions, wait).await?,
     ))
+}
+
+#[cfg(test)]
+mod version_from_subject_tests {
+    use super::version_from_subject;
+
+    #[test]
+    fn unicode_case_fold_prefix_never_panics_or_misaligns() {
+        assert_eq!(
+            version_from_subject("İSTANBUL svc ver: 1.2.3").as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(version_from_subject("İ ver:"), None);
+        assert_eq!(version_from_subject("İ ver: 🚀").as_deref(), Some("🚀"));
+    }
 }

@@ -248,21 +248,7 @@ impl MediaService {
             ..Default::default()
         };
         let design = self.design_service();
-        let clips_fut = async {
-            let mut set = tokio::task::JoinSet::new();
-            for id in &ids {
-                let store = self.store().clone();
-                let ws_id = id.clone();
-                set.spawn(async move { store.list_tts_clips(&ws_id, None, None, None, 200).await });
-            }
-            let mut all = Vec::new();
-            while let Some(res) = set.join_next().await {
-                let batch =
-                    res.map_err(|e| Error::Internal(format!("list clips task failed: {e}")))??;
-                all.extend(batch);
-            }
-            Ok::<_, Error>(all)
-        };
+        let clips_fut = self.store().list_tts_clips_in_workspaces(&ids, 200);
         let (mut productions, models, mut clips) = tokio::try_join!(
             self.list_productions(workspaces, 1_000),
             design.store().list_artifacts(&filter),

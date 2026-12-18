@@ -18,7 +18,7 @@
   import { formatBytes } from '../../lib/metric-format';
   import { loadErrorText } from '../../lib/loadError';
   import { pollWhileVisible } from '../../lib/poll';
-  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  import { INT_FMT, fmtLocalDateTime } from '../../lib/dateFmt'; import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
   import { adaptiveCadence } from '../../lib/pollBackoff';
   import { TableWindow } from '../../lib/tableWindow.svelte';
@@ -636,7 +636,7 @@
     if (ms === null) return '—';
     if (tsMode === 'epoch') return String(ms);
     const dt = new Date(ms);
-    return Number.isNaN(dt.getTime()) ? String(ms) : tsMode === 'utc' ? dt.toISOString().replace('T', ' ').replace('Z', ' UTC') : dt.toLocaleString();
+    return Number.isNaN(dt.getTime()) ? String(ms) : tsMode === 'utc' ? dt.toISOString().replace('T', ' ').replace('Z', ' UTC') : fmtLocalDateTime(dt);
   }
 
   function applyTsPreset(minutesAgo: number) {
@@ -1590,13 +1590,13 @@
                     {/if}
                   </span>
                 </td>
-                <td class="muted mono">{p.low.toLocaleString()}</td>
-                <td class="muted mono">{p.high.toLocaleString()}</td>
-                <td class="mono">{p.message_count.toLocaleString()}</td>
+                <td class="muted mono">{INT_FMT.format(p.low)}</td>
+                <td class="muted mono">{INT_FMT.format(p.high)}</td>
+                <td class="mono">{INT_FMT.format(p.message_count)}</td>
                 <td class="skew-col">
                   <div
                     class="skew-bar-wrap"
-                    title="{p.message_count.toLocaleString()} msgs ({maxPartCount > 0 ? Math.round((p.message_count / maxPartCount) * 100) : 0}% of max partition)"
+                    title="{INT_FMT.format(p.message_count)} msgs ({maxPartCount > 0 ? Math.round((p.message_count / maxPartCount) * 100) : 0}% of max partition)"
                   >
                     <div
                       class="skew-bar"

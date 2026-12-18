@@ -235,11 +235,13 @@ pub async fn sweep_all(ctx: &ServerCtx) -> bool {
         }
     };
     let any = !pending.is_empty();
-    let mut sessions: Vec<Id> = pending.iter().map(|p| p.session_id.clone()).collect();
-    sessions.sort();
-    sessions.dedup();
-    for sid in sessions {
-        sweep_session(ctx, &sid).await;
+    let mut by_session: std::collections::BTreeMap<Id, Vec<PendingNudge>> =
+        std::collections::BTreeMap::new();
+    for p in pending {
+        by_session.entry(p.session_id.clone()).or_default().push(p);
+    }
+    for (sid, nudges) in by_session {
+        deliver(ctx, &repo, &sid, &nudges).await;
     }
     any
 }

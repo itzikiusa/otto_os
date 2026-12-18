@@ -53,22 +53,31 @@
 
   const eco = $derived(detectManifestEcosystem(filePath));
 
+  let refreshSeq = 0;
+
   async function refreshDeps(): Promise<void> {
+    const seq = ++refreshSeq;
+    const fp = filePath;
+    const body = content;
     loading = true;
     try {
-      const inspected = await inspectIdeDependencies({ root, connectionId, projectFolders, path: filePath, content });
-      items = inspected.length > 0 ? inspected : parseManifestDependencies(filePath, content);
+      const inspected = await inspectIdeDependencies({ root, connectionId, projectFolders, path: fp, content: body });
+      if (seq !== refreshSeq) return;
+      items = inspected.length > 0 ? inspected : parseManifestDependencies(fp, body);
+    } catch {
+      if (seq !== refreshSeq) return;
+      items = parseManifestDependencies(fp, body);
     } finally {
-      loading = false;
+      if (seq === refreshSeq) loading = false;
     }
   }
 
   $effect(() => {
-    const _fp = filePath;
-    const _c = content;
-    void _fp; void _c;
-    items = initialDeps.length > 0 ? initialDeps : parseManifestDependencies(filePath, content);
+    const fp = filePath;
+    const body = content;
+    items = initialDeps.length > 0 ? initialDeps : parseManifestDependencies(fp, body);
     void refreshDeps();
+    return () => { refreshSeq++; };
   });
 
   const filtered = $derived.by(() => {

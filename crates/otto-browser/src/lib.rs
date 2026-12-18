@@ -22,6 +22,37 @@ pub use engine::{BrowserEngine, EngineError, MatchedNode, Page, PAGE_BYTE_CAP, P
 pub use extract::{html_to_markdown, page_markdown, readability};
 pub use lightpanda::Lightpanda;
 
+/// Rewrite proxied HTML in one pass: inject `<base href="...">` inside `<head>`
+/// (or at the start if absent) and `picker_script` before `</body>` (or at the
+/// end if absent), without allocating lowercase copies of the full document.
+pub fn proxy_transform_html(html: &str, base_tag: &str, picker_script: &str) -> String {
+    let b = html.as_bytes();
+    let find_ci = |n: &[u8]| b.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n));
+    let head_at = find_ci(b"<head>")
+        .map(|p| p + 6)
+        .or_else(|| {
+            find_ci(b"<head ")
+                .and_then(|p| b[p..].iter().position(|&c| c == b'>').map(|r| p + r + 1))
+        })
+        .unwrap_or(0);
+    let body_at = b
+        .windows(7)
+        .rposition(|w| w.eq_ignore_ascii_case(b"</body>"))
+        .unwrap_or(b.len());
+    let mut out = String::with_capacity(html.len() + base_tag.len() + picker_script.len());
+    let (a, first, b_pos, second) = if head_at <= body_at {
+        (head_at, base_tag, body_at, picker_script)
+    } else {
+        (body_at, picker_script, head_at, base_tag)
+    };
+    out.push_str(&html[..a]);
+    out.push_str(first);
+    out.push_str(&html[a..b_pos]);
+    out.push_str(second);
+    out.push_str(&html[b_pos..]);
+    out
+}
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

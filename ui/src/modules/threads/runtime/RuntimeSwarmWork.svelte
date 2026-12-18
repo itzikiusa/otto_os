@@ -9,6 +9,8 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import type { RuntimeSwarmMember, RuntimeSwarm } from '../../../lib/api/types';
 
   interface Props {
@@ -64,8 +66,10 @@
       };
     }
     const p = pollWhileVisible(load, { ms: POLL_MS });
+    const stopPauseSync = syncPollerWithPageActive(p, isPageActive);
     poller = p;
     return () => {
+      stopPauseSync();
       p.stop();
       poller = null;
       activeCtl?.abort();

@@ -156,31 +156,7 @@ pub(crate) fn proxy_error_page(
 /// `<head>` and the picker script before `</body>`.
 pub(crate) fn proxy_transform_html(html: &str, url: &str) -> String {
     let base_tag = format!(r#"<base href="{}">"#, proxy_html_escape(url));
-    let html = {
-        // Try to find <head> (case-insensitive). `to_ascii_lowercase` keeps
-        // byte offsets aligned with `html` (full Unicode lowercasing doesn't).
-        let lower = html.to_ascii_lowercase();
-        if let Some(pos) = lower.find("<head>") {
-            let insert_at = pos + "<head>".len();
-            format!("{}{}{}", &html[..insert_at], base_tag, &html[insert_at..])
-        } else if let Some(pos) = lower.find("<head ") {
-            // <head …> with attributes: advance to the closing >.
-            if let Some(close) = lower[pos..].find('>') {
-                let insert_at = pos + close + 1;
-                format!("{}{}{}", &html[..insert_at], base_tag, &html[insert_at..])
-            } else {
-                format!("{}{}", base_tag, html)
-            }
-        } else {
-            format!("{}{}", base_tag, html)
-        }
-    };
-    let lower = html.to_ascii_lowercase();
-    if let Some(pos) = lower.rfind("</body>") {
-        format!("{}{}{}", &html[..pos], PICKER_SCRIPT, &html[pos..])
-    } else {
-        format!("{}{}", html, PICKER_SCRIPT)
-    }
+    otto_browser::proxy_transform_html(html, &base_tag, PICKER_SCRIPT)
 }
 
 pub(crate) async fn browser_proxy(

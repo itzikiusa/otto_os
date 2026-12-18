@@ -776,7 +776,7 @@ impl MemoriesRepo {
             sql.push_str(" AND story_id = ?");
         }
         if f.tag.is_some() {
-            sql.push_str(" AND tags_json LIKE ?");
+            sql.push_str(" AND EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value = ?)");
         }
         if f.viewer.is_some() {
             sql.push_str(" AND (visibility = 'shared' OR created_by = ?)");
@@ -793,7 +793,7 @@ impl MemoriesRepo {
             q = q.bind(s);
         }
         if let Some(t) = &f.tag {
-            q = q.bind(format!("%\"{t}\"%"));
+            q = q.bind(t);
         }
         if let Some(v) = &f.viewer {
             q = q.bind(v);
@@ -849,7 +849,10 @@ impl MemoriesRepo {
         } else {
             // Candidates for the term-hit ranking below; bounded relative to
             // the page (was a flat 2 000 rows / ~3 MB decoded per miss).
-            sql.push_str(&format!(" LIMIT {}", (lim * 10).clamp(100, 1000)));
+            sql.push_str(&format!(
+                " ORDER BY updated_at DESC LIMIT {}",
+                (lim * 10).clamp(100, 1000)
+            ));
         }
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(ws);
         if let Some(c) = &f.collection {

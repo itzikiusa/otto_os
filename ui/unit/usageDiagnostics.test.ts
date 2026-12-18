@@ -54,6 +54,7 @@ test('a late window cannot relabel measurements and unsaved retention edits leav
   const started = deferred<void>();
   const { ottoTelemetry: t } = loadSource(new URL('../src/modules/usage/ottoTelemetryStore.svelte.ts', import.meta.url), {
     '../../lib/announce.svelte': { announce() {} }, '../../lib/poll': {},
+    '../../lib/pageActive.svelte': { syncPollerWithPageActive: () => () => {} },
     '../../lib/loadError': { loadErrorText: String }, '../../lib/plural': {},
     '../../lib/telemetryBoot': {},
     '../../lib/api/client': { api: { async get(path: string) {

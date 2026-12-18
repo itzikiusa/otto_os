@@ -266,7 +266,7 @@ where
     if public != target.allow_public {
         return Err(Error::Forbidden("Confirm the audit target again.".into()));
     }
-    let (_host, addrs) = otto_netguard::resolve_checked_for(url.as_str(), !public)
+    let (resolved_host, addrs) = otto_netguard::resolve_checked_for(url.as_str(), !public)
         .await
         .map_err(Error::Forbidden)?;
 
@@ -319,7 +319,7 @@ where
             let mut proxy = None;
             let mut zap_args = Vec::new();
             if let Some(r) = review {
-                let host = url.host_str().unwrap_or_default().to_owned();
+                let host = resolved_host.clone();
                 let port = url.port_or_known_default().unwrap_or(80);
                 let pinned = crate::dast::PinnedTargetProxy::start(
                     host.clone(),

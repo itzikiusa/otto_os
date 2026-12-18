@@ -1056,6 +1056,8 @@ describe('ContainerDetail single-key secret reveal and discard', () => {
         revealedValues: new Map<string, string>(),
         revealTimers: new Map<string, ReturnType<typeof setTimeout>>(),
         loadSeq: 1,
+        secretSeq: 0,
+        tab: 'overview',
         toastError: () => {},
         api: {
           post: (path: string, body: unknown) => {

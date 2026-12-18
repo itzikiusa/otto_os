@@ -72,14 +72,21 @@ fn close(term: &str, word: &str) -> bool {
         && strsim::osa_distance(term, word) <= edits
 }
 
-struct Document {
+struct Document<'a> {
     name: String,
     group: String,
-    fields: String,
+    schema: &'a Value,
+    fields: std::cell::OnceCell<String>,
     text: String,
 }
 
-impl Document {
+impl<'a> Document<'a> {
+    fn fields_str(&self) -> &str {
+        self.fields
+            .get_or_init(|| self.schema.to_string().to_lowercase())
+            .as_str()
+    }
+
     fn weight(&self, term: &str) -> usize {
         if words(&self.name).any(|w| w == term) {
             return 100;
@@ -93,7 +100,7 @@ impl Document {
         if words(&self.group).any(|w| w == term) {
             return 55;
         }
-        if self.fields.contains(term) {
+        if self.fields_str().contains(term) {
             return 42;
         }
         if self.text.contains(term) || self.group.contains(term) {
@@ -103,7 +110,7 @@ impl Document {
             return 25;
         }
         if words(&self.group)
-            .chain(words(&self.fields))
+            .chain(words(self.fields_str()))
             .chain(words(&self.text))
             .any(|w| close(term, w))
         {
@@ -195,7 +202,7 @@ impl Document {
                 } else {
                     40
                 }
-            } else if !route && term.len() > 2 && self.fields.contains(term) {
+            } else if !route && term.len() > 2 && self.fields_str().contains(term) {
                 32
             } else if term.len() >= 3 && subsequence(term, key) {
                 22
@@ -209,7 +216,7 @@ impl Document {
             strong |= weight >= 60;
             direct += usize::from(weight >= 90);
         }
-        if q.raw.contains('_') && self.fields.contains(q.raw) {
+        if q.raw.contains('_') && self.fields_str().contains(q.raw) {
             score += 180;
         } else if hits == 0 || (!strong && hits < 2 && terms.len() > 1) {
             return 0;
@@ -382,6 +389,23 @@ pub(super) fn rank(tools: Vec<Value>, f: Filter) -> Value {
         }
         let score = if qs.is_empty() {
             1
+        } else if f.r#match == Match::Exact {
+            let name_lower = name.to_lowercase();
+            let canon = canonical(&name_lower);
+            let mut high = 0;
+            for (q, top) in qs.iter().zip(&mut best) {
+                let score = if q.raw == name_lower || q.raw == canon {
+                    100_000
+                } else {
+                    0
+                };
+                high = high.max(score);
+                let candidate = (Reverse(score), name);
+                if score > 0 && top.is_none_or(|prev| candidate < prev) {
+                    *top = Some(candidate);
+                }
+            }
+            high
         } else {
             let doc = Document {
                 name: name.to_lowercase(),
@@ -391,7 +415,8 @@ pub(super) fn rank(tools: Vec<Value>, f: Filter) -> Value {
                     aliases(group)
                 )
                 .to_lowercase(),
-                fields: tool["inputSchema"].to_string().to_lowercase(),
+                schema: &tool["inputSchema"],
+                fields: std::cell::OnceCell::new(),
                 text: tool["description"]
                     .as_str()
                     .unwrap_or_default()

@@ -56,7 +56,7 @@
   }
   let { evalId, onupdate, ondeleted }: Props = $props();
 
-  let run = $state<SkillEval | null>(null);
+  let run = $state.raw<SkillEval | null>(null);
   let loading = $state(true);
   // First-load failure: shown inline with Retry (a toast over a blank pane
   // left nothing to act on).
@@ -77,7 +77,7 @@
   let openFindings = $state<Set<string>>(new Set());
   let openDiffs = $state<Set<string>>(new Set());
   let openImplDiffs = $state<Set<string>>(new Set());
-  let implDiffs = $state<Record<string, ImplDiffResp>>({});
+  let implDiffs = $state.raw<Record<string, ImplDiffResp>>({});
   let implDiffLoading = $state<Set<string>>(new Set());
   let implDiffErrors = $state<Record<string, string>>({});
   let implDiffLineLimits = $state<Record<string, number>>({});

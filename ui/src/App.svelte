@@ -35,7 +35,7 @@
   // One promise per chunk, so re-renders never re-import.
   function once<T>(load: () => Promise<T>) {
     let pending: Promise<T> | undefined;
-    return () => pending ??= load();
+    return () => (pending ??= load().catch((e) => { pending = undefined; throw e; }));
   }
   let Remote = $state.raw<typeof import('./modules/settings/RemoteComputers.svelte').default | null>(null);
   async function openRemote(event: MouseEvent): Promise<void> {

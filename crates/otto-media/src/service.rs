@@ -178,12 +178,16 @@ impl MediaService {
 
     pub async fn list_3d_providers(&self) -> Result<Vec<Media3dProvider>> {
         let recs = self.store.list_3d_providers().await?;
-        let mut out = Vec::with_capacity(recs.len());
-        for rec in recs {
-            let has_key = self.has_secret(rec.secret_key_ref.as_deref()).await;
-            out.push(rec.into_public(has_key));
-        }
-        Ok(out)
+        let flags = futures_util::future::join_all(
+            recs.iter()
+                .map(|rec| self.has_secret(rec.secret_key_ref.as_deref())),
+        )
+        .await;
+        Ok(recs
+            .into_iter()
+            .zip(flags)
+            .map(|(rec, has_key)| rec.into_public(has_key))
+            .collect())
     }
 
     pub async fn create_3d_provider(
@@ -1122,12 +1126,16 @@ impl MediaService {
 
     pub async fn list_tts_providers(&self) -> Result<Vec<TtsProvider>> {
         let recs = self.store.list_tts_providers().await?;
-        let mut out = Vec::with_capacity(recs.len());
-        for rec in recs {
-            let has_key = self.has_secret(rec.secret_key_ref.as_deref()).await;
-            out.push(rec.into_public(has_key));
-        }
-        Ok(out)
+        let flags = futures_util::future::join_all(
+            recs.iter()
+                .map(|rec| self.has_secret(rec.secret_key_ref.as_deref())),
+        )
+        .await;
+        Ok(recs
+            .into_iter()
+            .zip(flags)
+            .map(|(rec, has_key)| rec.into_public(has_key))
+            .collect())
     }
 
     pub async fn create_tts_provider(&self, req: CreateTtsProviderReq) -> Result<TtsProvider> {

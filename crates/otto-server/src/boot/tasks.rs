@@ -407,7 +407,7 @@ fn spawn_nested_agent_capture(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
     let manager = Arc::clone(&ctx.manager);
     let interval = Duration::from_secs(5);
     supervise::spawn("nested-agent-capture", manager, move |manager| async move {
-        for tick in 1u64.. {
+        for tick in 1u64..=u64::MAX {
             tokio::time::sleep(interval).await;
             manager.run_nested_and_child_capture_tick(tick).await;
         }

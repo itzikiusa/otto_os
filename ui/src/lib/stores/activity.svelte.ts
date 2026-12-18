@@ -322,10 +322,17 @@ class ActivityStore {
     let nextTs: Record<string, string> | null = null;
     let perLoaded: Map<string, TrailEvent[]> | null = null;
 
+    let touchedPending: Set<string> | null = null;
     for (let i = 0; i < events.length; i++) {
       const { session_id: sid, event } = events[i];
       const pending = this.reads.get(sid);
-      if (pending) pending.trail = [...pending.trail, event].slice(-TRAIL_CAP);
+      if (pending) {
+        pending.trail.push(event);
+        if (pending.trail.length > TRAIL_CAP) {
+          if (!touchedPending) touchedPending = new Set();
+          touchedPending.add(sid);
+        }
+      }
 
       const curTs = nextTs ? nextTs[sid] : this.lastTsBySession[sid];
       if (event.ts && event.ts !== curTs) {
@@ -341,6 +348,14 @@ class ActivityStore {
         perLoaded.set(sid, bucket);
       }
       bucket.push(event);
+    }
+    if (touchedPending) {
+      for (const sid of touchedPending) {
+        const pending = this.reads.get(sid);
+        if (pending && pending.trail.length > TRAIL_CAP) {
+          pending.trail = pending.trail.slice(-TRAIL_CAP);
+        }
+      }
     }
 
     if (perLoaded) {

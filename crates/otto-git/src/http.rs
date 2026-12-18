@@ -356,13 +356,9 @@ impl IntoResponse for ApiError {
         if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %self.0, "git router internal error");
         }
-        let message = match &self.0 {
-            Error::Internal(_) => "internal server error".to_string(),
-            other => other.to_string(),
-        };
         let body = Problem {
             code: self.0.code().to_string(),
-            message,
+            message: self.0.public_message(),
         };
         (status, Json(body)).into_response()
     }

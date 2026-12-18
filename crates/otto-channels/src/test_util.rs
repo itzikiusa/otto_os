@@ -262,7 +262,7 @@ pub async fn slack_inbound(
     bot_token: &str,
 ) -> Option<Inbound> {
     let inbound = crate::slack::slack_inbound(event, integ);
-    crate::slack::with_attachments(event, inbound, bot_token).await
+    crate::slack::with_attachments_for_fixture(event, inbound, bot_token).await
 }
 
 #[cfg(test)]

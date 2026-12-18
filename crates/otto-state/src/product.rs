@@ -1287,6 +1287,32 @@ impl ProductRepo {
         self.get_question(id).await
     }
 
+    pub async fn mark_questions_posted(&self, ids: &[Id], posted_ref: &str) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let now = fmt(Utc::now());
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "UPDATE product_questions SET status = 'posted', posted_ref = ",
+        );
+        qb.push_bind(posted_ref);
+        qb.push(", updated_at = ");
+        qb.push_bind(&now);
+        qb.push(" WHERE id IN (");
+        {
+            let mut sep = qb.separated(", ");
+            for id in ids {
+                sep.push_bind(id);
+            }
+        }
+        qb.push(")");
+        qb.build()
+            .execute(&self.pool)
+            .await
+            .map_err(dberr("mark questions posted"))?;
+        Ok(())
+    }
+
     pub async fn delete_question(&self, id: &Id) -> Result<()> {
         sqlx::query("DELETE FROM product_questions WHERE id = ?")
             .bind(id)

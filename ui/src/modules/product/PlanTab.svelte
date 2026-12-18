@@ -7,6 +7,8 @@
   import { plural } from '../../lib/plural';
   import type { Poller } from '../../lib/poll';
   import { liveQuery } from '../../lib/live';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { onStoryChange } from './storyReset.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { router } from '../../lib/router.svelte';
@@ -105,6 +107,7 @@
   // Shared poll helper (lib/poll.ts): paused while hidden, never stacked,
   // aborted on stop. `pollTimer !== null` still means "polling" to the UI.
   let pollTimer = $state.raw<Poller | null>(null);
+  let stopPauseSync: (() => void) | null = null;
   const POLL_INTERVAL_MS = 3000;
   const POLL_MAX_MS = 120_000;
   let pollStartedAt = 0;
@@ -117,6 +120,8 @@
   let pollLoadingPlan = false;
 
   function clearPoll(): void {
+    stopPauseSync?.();
+    stopPauseSync = null;
     if (pollTimer !== null) {
       pollTimer.stop();
       pollTimer = null;
@@ -211,6 +216,7 @@
     // `product_changed` (onSectionChange, below) settles it; this chain is
     // a 15 s safety net while events flow, POLL_INTERVAL_MS while they cannot.
     pollTimer = liveQuery({ run: () => pollForPlan(), on: [], fallbackMs: POLL_INTERVAL_MS, safetyMs: 15_000, jitter: 0 });
+    stopPauseSync = syncPollerWithPageActive(pollTimer, isPageActive);
   }
 
   // ── Initial load + reset on story change ─────────────────────────────────────

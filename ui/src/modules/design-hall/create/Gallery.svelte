@@ -58,6 +58,8 @@
     };
   });
 
+  /** Cache full Production payloads keyed by id so unchanged polls skip GET /productions/{id}. */
+  const productionCache = new Map<string, Production>();
   /** Only the latest load's answer is used (an older one that lands last is dropped). */
   let generation = 0;
   async function load(quiet = false): Promise<void> {
@@ -70,8 +72,26 @@
       if (mine !== generation) return;
       summaries = listed;
       // One card per scene: its pieces and lines live inside it, not loose on the shelf.
-      // One that can't be read in full right now still shows, from its summary.
-      const prods = (await Promise.all(listed.slice(0, 20).map((s) => getProduction(s.id).catch(() => s as unknown as Production)))).filter((p) => ['done', 'running', 'planning', 'ready', 'cancelled'].includes(p.status));
+      // Reuse cached Production when updated_at & status are unchanged; bound cold fetches to 4 concurrent.
+      const slice = listed.slice(0, 20);
+      const fetched: Production[] = new Array(slice.length);
+      let nextIdx = 0;
+      const worker = async () => {
+        while (nextIdx < slice.length) {
+          const i = nextIdx++;
+          const s = slice[i];
+          const cached = productionCache.get(s.id);
+          if (cached && cached.updated_at === s.updated_at && cached.status === s.status) {
+            fetched[i] = cached;
+            continue;
+          }
+          const prod = await getProduction(s.id).catch(() => s as unknown as Production);
+          if (prod.plan) productionCache.set(s.id, prod);
+          fetched[i] = prod;
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, slice.length) }, () => worker()));
+      const prods = fetched.filter((p) => ['done', 'running', 'planning', 'ready', 'cancelled'].includes(p.status));
       // Creations being made are watched, so their cards (and the "In progress" strip) keep up.
       for (const p of prods) if (p.plan && (p.status === 'running' || p.status === 'planning')) createStore.watchProduction(p);
       const inside = new Set<string>();

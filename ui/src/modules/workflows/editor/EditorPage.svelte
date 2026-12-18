@@ -469,24 +469,19 @@
   let versionsError = $state<string | null>(null);
   let versionsMoreError = $state<string | null>(null);
   let versionsLoadingMore = $state(false);
-  let versionsMore = $state(false);
+  let versionsMore = $state(false), versionsSeq = 0;
   const VERSION_PAGE = 30;
-  /** Versions page newest first using an exclusive cursor, stable across saves. */
+  $effect(() => { void workflowId; versionsSeq++; });
   async function openVersions(before?: number): Promise<void> {
-    panel = 'versions';
-    versionsError = null;
+    const targetId = workflowId, seq = ++versionsSeq;
+    panel = 'versions'; versionsError = null;
     try {
-      const page = await listWorkflowVersions(workflowId, { limit: VERSION_PAGE, beforeVersion: before });
-      if (before !== undefined) {
-        const seen = new Set((versions ?? []).map((x) => x.id));
-        versions = [...(versions ?? []), ...page.filter((x) => !seen.has(x.id))];
-      } else {
-        versions = page;
-      }
+      const page = await listWorkflowVersions(targetId, { limit: VERSION_PAGE, beforeVersion: before });
+      if (seq !== versionsSeq || workflowId !== targetId) return;
+      const seen = before !== undefined ? new Set((versions ?? []).map((v) => v.id)) : null;
+      versions = seen ? [...(versions ?? []), ...page.filter((x) => !seen.has(x.id))] : page;
       versionsMore = page.length === VERSION_PAGE;
-    } catch (e) {
-      versionsError = loadErrorText(e);
-    }
+    } catch (e) { if (seq === versionsSeq && workflowId === targetId) versionsError = loadErrorText(e); }
   }
   async function loadOlderVersions(): Promise<void> {
     const cursor = versions?.at(-1)?.version;

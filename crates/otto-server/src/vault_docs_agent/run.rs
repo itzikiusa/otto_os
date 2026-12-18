@@ -94,16 +94,13 @@ pub(super) async fn run_docs(
     let skill_bundle_dir = otto_context::materialize::default_context_root()
         .join("vault-docs-skills")
         .join(&run_id);
-    let skill_bundle = (!staged_skill_names.is_empty())
-        .then(|| {
-            crate::modules::stage_skill_packages_at(
-                &ctx.context_library,
-                &staged_skill_names,
-                &skill_bundle_dir,
-            )
-        })
-        .flatten();
-    let fallback_text = skill_fallbacks(&ctx.context_library, &author_skill_names);
+    let (skill_bundle, fallback_text) = stage_skills_and_fallbacks(
+        &ctx.context_library,
+        staged_skill_names,
+        author_skill_names.clone(),
+        skill_bundle_dir,
+    )
+    .await;
 
     // ---- Stage 1: writers, concurrently (per-writer errors isolated) --------
     // The shared fan-out runner drives each writer's turn loop: normally one

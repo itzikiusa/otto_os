@@ -351,14 +351,13 @@ pub async fn fetch_pooled(
 ) -> Vec<Result<ProbeResult>> {
     match t {
         TransportUsed::Proxy => {
-            let mut out = Vec::with_capacity(probes.len());
-            for p in probes {
-                out.push(match gw {
+            futures_util::future::join_all(probes.iter().map(|p| async move {
+                match gw {
                     Some(gw) => fetch_gateway(gw, target, p).await,
                     None => fetch_proxy(k, target, p).await,
-                });
-            }
-            out
+                }
+            }))
+            .await
         }
         TransportUsed::PortForward => {
             let res = match pool {
@@ -847,6 +846,7 @@ fn scrape_http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .pool_idle_timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("k8s scrape reqwest client")

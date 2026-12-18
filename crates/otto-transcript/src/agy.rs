@@ -144,7 +144,8 @@ pub fn parse_agy_trajectory_metadata(trajectory_blobs: &[Vec<u8>]) -> AgyTraject
                 (6, proto::WireValue::Bytes(sub)) => {
                     if let Ok(s) = std::str::from_utf8(sub) {
                         let trimmed = s.trim();
-                        if !trimmed.is_empty() && trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                        if !trimmed.is_empty()
+                            && trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
                         {
                             out.root_conversation_id = Some(trimmed.to_string());
                         }

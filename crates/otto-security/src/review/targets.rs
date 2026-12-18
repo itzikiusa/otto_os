@@ -120,13 +120,16 @@ impl TargetSpec {
         if !path.starts_with('/') || path.starts_with("//") {
             return Err(refuse("a path starts with a single '/'"));
         }
+        let lower = path.to_ascii_lowercase();
         if path
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
             || path.contains('#')
+            || lower.contains("%2f")
+            || lower.contains("%5c")
         {
             return Err(refuse(
-                "control characters, spaces, '\\' and '#' are not allowed",
+                "control characters, spaces, '\\', '#', '%2f' and '%5c' are not allowed",
             ));
         }
         let base = Url::parse(&self.base_url).map_err(|_| refuse("the base URL is invalid"))?;

@@ -1100,18 +1100,18 @@ impl SessionsRepo {
     pub async fn list_usage_attribution(&self) -> sqlx::Result<Vec<UsageAttrRow>> {
         let rows = sqlx::query(
             "SELECT id, workspace_id, provider, '' AS cwd, provider_session_id \
-             FROM usage_session_history, usage_history_policy WHERE recorded_at >= unixepoch() - MAX(180, days) * 86400 AND provider_session_id IS NOT NULL AND provider_session_id <> '' \
+             FROM usage_session_history, usage_history_policy WHERE recorded_at >= unixepoch() - MAX(180, days) * 86400 AND provider_session_id > '' \
              UNION ALL \
              SELECT session_id AS id, workspace_id, provider, '' AS cwd, provider_session_id \
              FROM session_usage_links \
-             WHERE provider_session_id IS NOT NULL AND provider_session_id <> '' \
+             WHERE provider_session_id > '' \
              UNION ALL \
-             SELECT id, workspace_id, provider, cwd, native_thread_id AS provider_session_id \
+             SELECT id, workspace_id, provider, '' AS cwd, native_thread_id AS provider_session_id \
              FROM agent_runtime_sessions \
-             WHERE native_thread_id IS NOT NULL AND native_thread_id <> '' \
+             WHERE native_thread_id > '' \
              UNION ALL \
-             SELECT id, workspace_id, provider, cwd, provider_session_id FROM sessions \
-             WHERE provider_session_id IS NOT NULL AND provider_session_id <> ''",
+             SELECT id, workspace_id, provider, '' AS cwd, provider_session_id FROM sessions \
+             WHERE provider_session_id > ''",
         )
         .fetch_all(&self.pool)
         .await?;

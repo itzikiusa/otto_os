@@ -415,15 +415,25 @@
   // leak and stale ids never count against the live budget.
   $effect(() => {
     const ids = new Set(allOrdered.map((s) => s.id));
-    let pinsChanged = false;
-    for (const id of [...pinned]) {
+    let nextPinned: Set<string> | null = null;
+    for (const id of pinned) {
       if (!ids.has(id)) {
-        pinned.delete(id);
-        pinsChanged = true;
+        nextPinned ??= new Set(pinned);
+        nextPinned.delete(id);
       }
     }
-    if (pinsChanged) savePinned();
-    for (const id of [...visible]) if (!ids.has(id)) visible.delete(id);
+    if (nextPinned) {
+      pinned = nextPinned;
+      savePinned();
+    }
+    let nextVisible: Set<string> | null = null;
+    for (const id of visible) {
+      if (!ids.has(id)) {
+        nextVisible ??= new Set(visible);
+        nextVisible.delete(id);
+      }
+    }
+    if (nextVisible) visible = nextVisible;
   });
 
   // One-directional tiled mount selection: Frame 0 mounts only the priority tile,

@@ -24,6 +24,7 @@ class IdeGoOptState {
   #runId: string | null = null;
   #abort: AbortController | null = null;
   #viewKey = '';
+  #viewSeq = 0;
 
   /** Heap escapes for the editor gutter, when switched on. */
   readonly annotations = $derived(escapeAnnotations(this.view));
@@ -38,8 +39,10 @@ class IdeGoOptState {
     this.profiles = null;
     this.profilesError = null;
     this.profileView = null;
+    this.profileLoading = false;
     this.profileError = null;
     this.#viewKey = '';
+    this.#viewSeq++;
   }
 
   save(): void {
@@ -133,29 +136,34 @@ class IdeGoOptState {
     if (!id) return;
     const key = `${id}|${sampleIndex ?? ''}`;
     if (key === this.#viewKey && !force) return;
+    const root = this.#root;
+    const seq = ++this.#viewSeq;
     this.#viewKey = key;
     this.profileLoading = true;
     this.profileError = null;
     try {
       const v = await api.long.post<GoProfileView>('/ide/go-opt/profiles/view', { target, id, sample_index: sampleIndex ?? undefined });
-      if (this.#viewKey === key) this.profileView = v;
+      if (root === this.#root && seq === this.#viewSeq) this.profileView = v;
     } catch (e) {
-      if (this.#viewKey === key) {
+      if (root === this.#root && seq === this.#viewSeq) {
         this.profileView = null;
         this.profileError = loadErrorText(e);
         this.#viewKey = '';
       }
     } finally {
-      if (this.#viewKey === key || !this.#viewKey) this.profileLoading = false;
+      if (root === this.#root && seq === this.#viewSeq) this.profileLoading = false;
     }
   }
 
   async deleteProfile(target: IdeTargetSpec, id: string): Promise<void> {
+    const root = this.#root;
     await api.post('/ide/go-opt/profiles/delete', { target, id });
+    if (root !== this.#root) return;
     this.profiles = (this.profiles ?? []).filter((p) => p.id !== id);
     if (this.view.profileId === id) {
       this.profileView = null;
       this.#viewKey = '';
+      this.#viewSeq++;
       this.patch({ profileId: null, sampleIndex: null, flameZoom: [] });
     }
   }

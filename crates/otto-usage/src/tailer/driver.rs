@@ -1118,11 +1118,23 @@ impl UsageTailer {
         self.refresh_roots().await;
         let roots = self.roots.clone();
         match tokio::task::spawn_blocking(move || {
-            let mut seen = HashSet::new();
+            #[cfg(unix)]
+            let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+            let mut seen_paths: HashSet<PathBuf> = HashSet::new();
             let mut unique = |files: Vec<(PathBuf, u64)>, out: &mut Vec<(PathBuf, u64)>| {
                 for (path, size) in files {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if let Ok(meta) = std::fs::metadata(&path) {
+                            if seen_inodes.insert((meta.dev(), meta.ino())) {
+                                out.push((path, size));
+                            }
+                            continue;
+                        }
+                    }
                     let identity = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                    if seen.insert(identity) {
+                    if seen_paths.insert(identity) {
                         out.push((path, size));
                     }
                 }
@@ -1260,23 +1272,26 @@ impl UsageTailer {
         {
             return;
         }
-        if self.reattributed_ids.len() >= 10_000 {
-            self.reattributed_ids.clear();
-        }
-        if !self.reattributed_ids.insert(raw_session_id.to_string()) {
+        if self.reattributed_ids.contains(raw_session_id) {
             return;
         }
-        let n = self
+        if let Some(n) = self
             .usage
             .reattribute_external_workspace(raw_session_id, workspace_id)
-            .await;
-        if n > 0 {
-            tracing::info!(
-                session_id = raw_session_id,
-                workspace_id,
-                days = n,
-                "usage tailer: re-attributed late external rows to Otto workspace"
-            );
+            .await
+        {
+            if self.reattributed_ids.len() >= 10_000 {
+                self.reattributed_ids.clear();
+            }
+            self.reattributed_ids.insert(raw_session_id.to_string());
+            if n > 0 {
+                tracing::info!(
+                    session_id = raw_session_id,
+                    workspace_id,
+                    days = n,
+                    "usage tailer: re-attributed late external rows to Otto workspace"
+                );
+            }
         }
     }
 

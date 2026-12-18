@@ -14,6 +14,9 @@
   import { operationTable } from './telemetryOperations';
   import { scrollFocus } from './scrollFocus';
   import { usageUi } from './usageUiState.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+
+  const isPageActive = usePageActive();
 
   $effect(() => {
     usageUi.telemetryDirty = t.dirty;
@@ -102,7 +105,7 @@
   onMount(() => {
     usageUi.onDiscardTelemetry = () => t.discardChanges();
     usageUi.telemetryHours = t.hours;
-    const stop = t.mount({ getScope: () => ({ hours: usageUi.telemetryHours }) });
+    const stop = t.mount({ getScope: () => ({ hours: usageUi.telemetryHours }), isActive: isPageActive });
     return () => {
       if (usageUi.onDiscardTelemetry) usageUi.onDiscardTelemetry = null;
       stop();

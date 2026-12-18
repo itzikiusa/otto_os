@@ -10,9 +10,11 @@ use otto_core::{Error, Id, Result};
 use otto_issues::{
     markdown_to_storage, CommentRef, ConfluenceClient, IssueComment, PageComment, Tracker,
 };
+#[cfg(test)]
+use otto_state::QuestionPatch;
 use otto_state::{
     IssuesRepo, NewEvent, NewStory, NewVersion, ProductQuestion, ProductRepo, ProductStory,
-    QuestionPatch, StoryPatch,
+    StoryPatch,
 };
 use tracing;
 
@@ -548,10 +550,22 @@ impl ProductService {
         let account = self.issues.get_account(&story.account_id).await?;
         let token = self.account_token(&account).await?;
 
-        // 2. Load each requested question (skipping any whose story_id doesn't match).
+        // 2. Load each requested question in one story query (falling back to
+        //    get_question on miss so unknown IDs still return NotFound while
+        //    cross-story IDs are skipped).
+        let mut by_id: std::collections::HashMap<Id, ProductQuestion> = self
+            .repo
+            .list_questions(story_id)
+            .await?
+            .into_iter()
+            .map(|q| (q.id.clone(), q))
+            .collect();
         let mut questions: Vec<ProductQuestion> = Vec::with_capacity(ids.len());
         for id in ids {
-            let q = self.repo.get_question(id).await?;
+            let q = match by_id.remove(id) {
+                Some(q) => q,
+                None => self.repo.get_question(id).await?,
+            };
             if &q.story_id != story_id {
                 continue; // defensive: skip questions belonging to a different story
             }
@@ -597,24 +611,15 @@ impl ProductService {
             .clone()
             .unwrap_or_else(|| comment_ref.id.clone());
 
-        // 6. Update every question: status → "posted", posted_ref set.
-        let mut results: Vec<(Id, CommentRef)> = Vec::with_capacity(questions.len());
-        for q in &questions {
-            self.repo
-                .update_question(
-                    &q.id,
-                    QuestionPatch {
-                        text: None,
-                        rationale: None,
-                        category: None,
-                        status: Some("posted".into()),
-                        answer: None,
-                        posted_ref: Some(Some(posted_ref_value.clone())),
-                    },
-                )
-                .await?;
-            results.push((q.id.clone(), comment_ref.clone()));
-        }
+        // 6. Update every question in one batch: status → "posted", posted_ref set.
+        let posted_ids: Vec<Id> = questions.iter().map(|q| q.id.clone()).collect();
+        self.repo
+            .mark_questions_posted(&posted_ids, &posted_ref_value)
+            .await?;
+        let results: Vec<(Id, CommentRef)> = posted_ids
+            .into_iter()
+            .map(|id| (id, comment_ref.clone()))
+            .collect();
 
         // 7. Emit a single event.
         self.repo

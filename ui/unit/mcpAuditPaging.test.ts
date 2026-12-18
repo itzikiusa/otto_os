@@ -12,7 +12,7 @@ test('Load more pages the applied filters, not the half-typed tool box', async (
     ['query', 'load', 'loadMore'],
     {
       PAGE: 200, generation: 0, nextOffset: 0, hasMore: false, loading: false, loadingMore: false,
-      moreError: null, loadError: null, rows: [],
+      moreError: null, loadError: null, rows: [], seenIds: new Set<string>(),
       applied: { server: '', tool: '', decision: '' }, filtered: false,
       fServer: 'srv', fTool: ' fs.read ', fDecision: 'denied', fRule: 'rule-one',
       loadErrorText: (e: Error) => e.message,
@@ -47,7 +47,7 @@ test('a filter change during Load more does not leave Load more stuck', async ()
     ['query', 'load', 'loadMore'],
     {
       PAGE: 200, generation: 0, nextOffset: 0, hasMore: false, loading: false, loadingMore: false,
-      moreError: null, loadError: null, rows: [],
+      moreError: null, loadError: null, rows: [], seenIds: new Set<string>(),
       applied: { server: '', tool: '', decision: '' }, filtered: false,
       fServer: '', fTool: '', fDecision: '', fRule: '',
       loadErrorText: (e: Error) => e.message,

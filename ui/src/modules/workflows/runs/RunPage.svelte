@@ -27,6 +27,7 @@
   import type { NodeRunState, RuntimeSession, Workflow, WorkflowGraph, WorkflowRun, WorkflowVersion } from '../../../lib/api/types';
   import { runDeepLink } from '../runRoute';
   import { RunSync } from '../runSync.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
   import { goalWorkPrompt, graphCriteria } from '../goal/goalCheck';
   import ListDetail from '../../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../../lib/components/side/ListPane.svelte';
@@ -58,7 +59,7 @@
   }
   let { workspaceId, inbox = false, workflowLabel, runId, nodeId = null, childId = null, onselect, onback, onopenworkflow, onrunagain }: Props = $props();
 
-  const sync = new RunSync();
+  const sync = new RunSync(usePageActive());
   sync.track();
 
   let graph = $state.raw<WorkflowGraph>({ nodes: [], edges: [] });

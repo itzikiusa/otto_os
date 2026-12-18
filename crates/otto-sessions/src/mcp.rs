@@ -209,12 +209,16 @@ fn agy_mcp_path(workspace_root: &str) -> PathBuf {
 /// a plain std mutex is enough and every caller — create, restart, tests — is
 /// covered without plumbing state through `SessionManager`.
 fn cwd_lock(workspace_root: &str) -> std::sync::Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = OnceLock::new();
+    static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>> = OnceLock::new();
     let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
-    map.entry(workspace_root.to_string())
-        .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
-        .clone()
+    if let Some(lock) = map.get(workspace_root).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    map.retain(|_, w| w.strong_count() > 0);
+    let lock = std::sync::Arc::new(Mutex::new(()));
+    map.insert(workspace_root.to_string(), std::sync::Arc::downgrade(&lock));
+    lock
 }
 
 /// A user-configured MCP server to reconcile into the workspace launcher

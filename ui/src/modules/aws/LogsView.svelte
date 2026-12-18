@@ -383,7 +383,7 @@
   let qid = $state<string | null>(null);
   let iRunning = $state(false);
   let iStopping = $state(false);
-  let iResult = $state<AwsLogsInsightsResults | null>(null);
+  let iResult = $state.raw<AwsLogsInsightsResults | null>(null);
   let iError = $state('');
   let iPollFails = $state(0);
   const MAX_INSIGHTS_POLL_FAILS = 5;

@@ -2252,8 +2252,8 @@ fn mongosh_invocation(cfg: &ResolvedConfig, node: Option<&str>) -> Result<String
     // Tunnelled (service::resolve set `__socks_port`): dial through the SSH
     // dynamic SOCKS5 proxy exactly like the native client does.
     if let Some(port) = cfg.params.get("__socks_port").and_then(Value::as_u64) {
-        let sep = if uri.contains('?') { '&' } else { '?' };
-        uri.push_str(&format!("{sep}proxyHost=127.0.0.1&proxyPort={port}"));
+        let proxy_port = format!("proxyPort={port}");
+        tls_opts::append_query_params(&mut uri, &["proxyHost=127.0.0.1", &proxy_port]);
     }
     Ok(uri)
 }

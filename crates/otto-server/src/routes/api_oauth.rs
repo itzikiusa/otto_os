@@ -91,7 +91,11 @@ pub async fn start(
     let request = ApiClientRepo::new(ctx.pool.clone())
         .get_request(&req.request_id)
         .await?;
-    require_ws_role(&ctx, &user, &request.workspace_id, WorkspaceRole::Editor).await?;
+    if request.workspace_id != wid {
+        return Err(ApiError(otto_core::Error::NotFound(
+            "request not found".into(),
+        )));
+    }
     let secret_fingerprint = fingerprint(
         &api_secrets::load_blob_checked_async(
             &ctx.secrets,

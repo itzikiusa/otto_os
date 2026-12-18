@@ -399,21 +399,17 @@
     }
   }
 
+  let versionSeq = 0;
   async function selectVersion(vid: string): Promise<void> {
-    if (!vid) {
-      viewingVersion = null;
-      versionError = null;
-      return;
-    }
-    versionLoading = true;
-    versionError = null;
+    const seq = ++versionSeq, s = story;
+    if (!vid || !s) { viewingVersion = null; versionError = null; versionLoading = false; return; }
+    versionLoading = true; versionError = null;
     try {
-      viewingVersion = await product.getVersion(vid);
+      const next = await product.getVersion(vid);
+      if (seq === versionSeq && onStory(s)) viewingVersion = next;
     } catch (err) {
-      versionError = { id: vid, message: loadErrorText(err) };
-    } finally {
-      versionLoading = false;
-    }
+      if (seq === versionSeq && onStory(s)) versionError = { id: vid, message: loadErrorText(err) };
+    } finally { if (seq === versionSeq) versionLoading = false; }
   }
   function onVersionChange(e: Event): void {
     void selectVersion((e.target as HTMLSelectElement).value);

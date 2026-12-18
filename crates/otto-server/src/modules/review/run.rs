@@ -548,10 +548,7 @@ pub(crate) async fn run_review_core(
         g.iter().filter_map(|s| s.session_id.clone()).collect()
     };
     otto_review::session::stop_review_sessions(&ctx.manager, &session_ids).await;
-    let rid = review_id.to_string();
-    for i in 0..run_count {
-        otto_review::session::remove_lens_findings_files(&rid, i);
-    }
+    otto_review::session::remove_all_lens_findings_files_async(review_id.to_string()).await;
     if let (Some(t), Ok(()), Ok((_, rows))) = (
         &threads,
         &result,

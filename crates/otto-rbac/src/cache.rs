@@ -103,9 +103,15 @@ impl InvalidationHistory {
 type Registered = (
     Weak<Entries>,
     Weak<ByUser>,
+    Weak<ManagedRev>,
     Weak<Mutex<InvalidationHistory>>,
 );
-type LiveCache = (Arc<Entries>, Arc<ByUser>, Arc<Mutex<InvalidationHistory>>);
+type LiveCache = (
+    Arc<Entries>,
+    Arc<ByUser>,
+    Arc<ManagedRev>,
+    Arc<Mutex<InvalidationHistory>>,
+);
 
 fn registry() -> &'static Mutex<Vec<Registered>> {
     static REG: OnceLock<Mutex<Vec<Registered>>> = OnceLock::new();
@@ -115,13 +121,15 @@ fn registry() -> &'static Mutex<Vec<Registered>> {
 fn register(
     entries: &Arc<Entries>,
     by_user: &Arc<ByUser>,
+    managed_rev: &Arc<ManagedRev>,
     generation: &Arc<Mutex<InvalidationHistory>>,
 ) {
     let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
-    reg.retain(|(e, _, _)| e.strong_count() > 0);
+    reg.retain(|(e, _, _, _)| e.strong_count() > 0);
     reg.push((
         Arc::downgrade(entries),
         Arc::downgrade(by_user),
+        Arc::downgrade(managed_rev),
         Arc::downgrade(generation),
     ));
 }
@@ -131,19 +139,21 @@ fn live_caches() -> Vec<LiveCache> {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .iter()
-        .filter_map(|(e, u, g)| Some((e.upgrade()?, u.upgrade()?, g.upgrade()?)))
+        .filter_map(|(e, u, m, g)| Some((e.upgrade()?, u.upgrade()?, m.upgrade()?, g.upgrade()?)))
         .collect()
 }
 
 fn evict_in(
     entries: &Entries,
     by_user: &ByUser,
+    managed_rev: &ManagedRev,
     generation: &Mutex<InvalidationHistory>,
     token_hash: &str,
 ) {
     let mut generation = generation.lock().unwrap_or_else(|e| e.into_inner());
     generation.record(Invalidated::Token(token_hash.into()));
     entries.remove(token_hash);
+    managed_rev.remove(token_hash);
     // Scrub from all reverse-index entries (the hash appears in at most one
     // user's set, but a linear scan is fine for the small cardinality).
     by_user.retain(|_, hashes| {
@@ -155,6 +165,7 @@ fn evict_in(
 fn evict_user_in(
     entries: &Entries,
     by_user: &ByUser,
+    managed_rev: &ManagedRev,
     generation: &Mutex<InvalidationHistory>,
     user_id: &str,
 ) {
@@ -163,21 +174,22 @@ fn evict_user_in(
     if let Some((_, hashes)) = by_user.remove(user_id) {
         for h in hashes {
             entries.remove(&h);
+            managed_rev.remove(&h);
         }
     }
 }
 
 /// Evict `token_hash` from EVERY live [`AuthCache`] in the process.
 pub fn evict_everywhere(token_hash: &str) {
-    for (entries, by_user, generation) in live_caches() {
-        evict_in(&entries, &by_user, &generation, token_hash);
+    for (entries, by_user, managed_rev, generation) in live_caches() {
+        evict_in(&entries, &by_user, &managed_rev, &generation, token_hash);
     }
 }
 
 /// Evict every cached token of `user_id` from EVERY live [`AuthCache`].
 pub fn evict_user_everywhere(user_id: &str) {
-    for (entries, by_user, generation) in live_caches() {
-        evict_user_in(&entries, &by_user, &generation, user_id);
+    for (entries, by_user, managed_rev, generation) in live_caches() {
+        evict_user_in(&entries, &by_user, &managed_rev, &generation, user_id);
     }
 }
 
@@ -222,7 +234,7 @@ impl AuthCache {
         let by_user = Arc::default();
         let managed_rev = Arc::default();
         let generation = Arc::new(Mutex::new(InvalidationHistory::default()));
-        register(&entries, &by_user, &generation);
+        register(&entries, &by_user, &managed_rev, &generation);
         Self {
             entries,
             by_user,
@@ -363,14 +375,26 @@ impl AuthCache {
     /// Evict a single token entry by `token_hash`. Also cleans the reverse index
     /// to keep `by_user` from accumulating stale pointers over time.
     pub fn evict(&self, token_hash: &str) {
-        evict_in(&self.entries, &self.by_user, &self.generation, token_hash);
+        evict_in(
+            &self.entries,
+            &self.by_user,
+            &self.managed_rev,
+            &self.generation,
+            token_hash,
+        );
     }
 
     /// Evict ALL cached entries belonging to `user_id`. Called on
     /// `revoke_all_for_user` and `set_grants` to flush stale auth/grant state.
     pub fn evict_user(&self, user_id: &str) {
         self.grants.invalidate_user(user_id);
-        evict_user_in(&self.entries, &self.by_user, &self.generation, user_id);
+        evict_user_in(
+            &self.entries,
+            &self.by_user,
+            &self.managed_rev,
+            &self.generation,
+            user_id,
+        );
         crate::tokens::signal_revocation();
     }
 }

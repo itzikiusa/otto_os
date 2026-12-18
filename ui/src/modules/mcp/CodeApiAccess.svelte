@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import type { McpOttoToolInfo } from '../../lib/api/types';
-  import { fuzzyMatch } from '../../lib/commandSearch';
+  import { fuzzyScoreLower } from '../../lib/commandSearch';
   import { confirmer } from '../../lib/confirm.svelte';
 
   let { operations, disabled, save, native = false }: {
@@ -12,26 +12,56 @@
   } = $props();
 
   let query = $state('');
+  let debouncedQuery = $state('');
   let enabledOnly = $state(false);
   let expanded = $state(false);
+  $effect(() => {
+    const q = query;
+    if (!q.trim()) {
+      debouncedQuery = '';
+      return;
+    }
+    const timer = setTimeout(() => { debouncedQuery = q; }, 120);
+    return () => clearTimeout(timer);
+  });
+  const indexed = $derived(operations.map((op) => ({
+    op,
+    nameLower: op.name.toLowerCase(),
+    descLower: op.description.toLowerCase(),
+  })));
   const enabled = $derived(operations.filter(op => op.enabled));
-  const alternatives = $derived(query.split('|').map(q => q.trim()).filter(Boolean).map(q => q.split(/\s+/)));
+  const alternatives = $derived(
+    debouncedQuery
+      .toLowerCase()
+      .split('|')
+      .map(q => q.trim())
+      .filter(Boolean)
+      .map(q => q.split(/\s+/)),
+  );
   const matches = $derived.by(() => {
-    const items = enabledOnly ? enabled : operations;
-    if (!alternatives.length) return items;
-    const scored = items.flatMap(op => {
+    if (!alternatives.length) return enabledOnly ? enabled : operations;
+    const scored: { op: McpOttoToolInfo; score: number }[] = [];
+    for (const item of indexed) {
+      if (enabledOnly && !item.op.enabled) continue;
       let best = -Infinity;
       for (const terms of alternatives) {
         let score = 0;
         for (const term of terms) {
-          score += Math.max(fuzzyMatch(term, op.description)?.score ?? -Infinity,
-            fuzzyMatch(term, op.name)?.score ?? -Infinity);
+          const dScore = fuzzyScoreLower(term, item.descLower);
+          const nScore = fuzzyScoreLower(term, item.nameLower);
+          const hit = Math.max(dScore ?? -Infinity, nScore ?? -Infinity);
+          if (!Number.isFinite(hit)) {
+            score = -Infinity;
+            break;
+          }
+          score += hit;
         }
-        best = Math.max(best, score);
+        if (score > best) best = score;
       }
-      return Number.isFinite(best) ? [{ op, score: best }] : [];
-    });
-    return scored.sort((a, b) => b.score - a.score).map(({ op }) => op);
+      if (Number.isFinite(best)) scored.push({ op: item.op, score: best });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.map(({ op }) => op);
   });
   let count = $state(25);
   let searchField = $state<HTMLInputElement>();
@@ -39,6 +69,7 @@
     expanded = true;
     enabledOnly = false;
     query = name;
+    debouncedQuery = name;
     count = 25;
     await tick();
     searchField?.focus({ preventScroll: true });

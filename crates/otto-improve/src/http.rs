@@ -52,7 +52,7 @@ impl IntoResponse for ApiErr {
             status,
             Json(Problem {
                 code: self.0.code().to_string(),
-                message: self.0.to_string(),
+                message: self.0.public_message(),
             }),
         )
             .into_response()

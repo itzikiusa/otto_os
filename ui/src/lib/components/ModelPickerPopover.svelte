@@ -361,6 +361,7 @@
       searchEl?.focus();
     }
   }
+  const favSet = $derived(new Set(favs));
 </script>
 
 <button type="button" class="mp-catch" aria-label="Close model picker" title="Close model picker" tabindex="-1" onclick={closePicker}></button>
@@ -482,7 +483,8 @@
           {@const isCur = r.p === provider && model !== null && currentId === r.m.id}
           {@const rowSelectable = pickable(r.p)}
           {@const rowIdx = rowSelectable ? (optionIndices.get(key) ?? -1) : -1}
-          {@const favTitle = favs.includes(key) ? `Remove ${r.m.label} from favorites` : `Add ${r.m.label} to favorites`}
+          {@const isFav = favSet.has(key)}
+          {@const favTitle = isFav ? `Remove ${r.m.label} from favorites` : `Add ${r.m.label} to favorites`}
           <div class="mp-rowwrap">
             <button
               type="button"
@@ -505,8 +507,8 @@
             <button
               type="button"
               class="icon-btn mp-fav"
-              class:on={favs.includes(key)}
-              aria-pressed={favs.includes(key)}
+              class:on={isFav}
+              aria-pressed={isFav}
               aria-label={favTitle}
               title={favTitle}
               onclick={() => toggleFav(key)}

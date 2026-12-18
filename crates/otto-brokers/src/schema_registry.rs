@@ -16,6 +16,31 @@ use std::time::Duration;
 const MAX_CACHED_SCHEMAS: usize = 1024;
 /// Hard ceiling on cached subject summary metadata entries per cluster.
 const MAX_CACHED_SUBJECT_SUMMARIES: usize = 4096;
+/// Hard ceiling on a single Schema Registry HTTP JSON response body (8 MiB).
+const MAX_SCHEMA_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+async fn read_json_capped<T: serde::de::DeserializeOwned>(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err(Error::PayloadTooLarge(format!(
+                "schema registry response ({len} bytes) exceeds {max_bytes}-byte cap"
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(up)? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(Error::PayloadTooLarge(format!(
+                "schema registry response exceeded {max_bytes}-byte cap"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|e| Error::Upstream(format!("schema registry JSON: {e}")))
+}
 
 #[derive(Clone)]
 struct SubjectSummaryMeta {
@@ -270,11 +295,11 @@ impl SchemaRegistry {
                 #[serde(rename = "schemaType")]
                 schema_type: Option<String>,
             }
-            let body: SchemaResp = match resp.json().await {
+            let body: SchemaResp = match read_json_capped(resp, MAX_SCHEMA_BODY_BYTES).await {
                 Ok(b) => b,
                 Err(e) => {
-                    let is_timeout = e.is_timeout();
-                    let e = up(e);
+                    let is_timeout =
+                        matches!(&e, Error::Upstream(msg) if msg.contains("timed out"));
                     if !is_timeout || max_wait.is_none() {
                         self.remember_failure(id, TRANSIENT_NEGATIVE_TTL, &e);
                     }
@@ -455,7 +480,7 @@ impl SchemaRegistry {
                 resp.status()
             )));
         }
-        let mut names: Vec<String> = resp.json().await.map_err(up)?;
+        let mut names: Vec<String> = read_json_capped(resp, MAX_SCHEMA_BODY_BYTES).await?;
         names.sort();
         *self
             .subject_names_cache
@@ -491,7 +516,9 @@ impl SchemaRegistry {
                 if !resp.status().is_success() {
                     return None;
                 }
-                let v = resp.json::<Version>().await.ok()?;
+                let v = read_json_capped::<Version>(resp, MAX_SCHEMA_BODY_BYTES)
+                    .await
+                    .ok()?;
                 let schema_type = v.schema_type.unwrap_or_else(|| "AVRO".into());
                 if self.subject_meta_cache.len() >= MAX_CACHED_SUBJECT_SUMMARIES
                     && !self.subject_meta_cache.contains_key(&v.subject)
@@ -721,7 +748,9 @@ impl SchemaRegistry {
                 if !resp.status().is_success() {
                     return None;
                 }
-                let v = resp.json::<Version>().await.ok()?;
+                let v = read_json_capped::<Version>(resp, MAX_SCHEMA_BODY_BYTES)
+                    .await
+                    .ok()?;
                 Some(SchemaSubject {
                     subject: v.subject,
                     version: v.version,
@@ -750,7 +779,7 @@ impl SchemaRegistry {
                 resp.status()
             )));
         }
-        let version_nums: Vec<i32> = resp.json().await.map_err(up)?;
+        let version_nums: Vec<i32> = read_json_capped(resp, MAX_SCHEMA_BODY_BYTES).await?;
 
         // Bodies are fetched only for the comparison's two selected versions.
         // A history with 100 versions costs one registry request, not 101.
@@ -770,6 +799,11 @@ impl SchemaRegistry {
         subject: &str,
         version: &str,
     ) -> Result<SchemaVersionDetail> {
+        if version != "latest" && !version.parse::<u32>().is_ok_and(|n| n > 0) {
+            return Err(Error::Invalid(format!(
+                "invalid schema version '{version}': expected a positive integer or 'latest'"
+            )));
+        }
         let url = format!(
             "{}/subjects/{}/versions/{version}",
             self.base,
@@ -792,7 +826,7 @@ impl SchemaRegistry {
             #[serde(rename = "schemaType")]
             schema_type: Option<String>,
         }
-        let r: Resp = resp.json().await.map_err(up)?;
+        let r: Resp = read_json_capped(resp, MAX_SCHEMA_BODY_BYTES).await?;
         Ok(SchemaVersionDetail {
             subject: r.subject,
             version: r.version,
@@ -845,7 +879,7 @@ impl SchemaRegistry {
             #[serde(default)]
             messages: Vec<String>,
         }
-        let r: CompatResp = resp.json().await.map_err(up)?;
+        let r: CompatResp = read_json_capped(resp, MAX_SCHEMA_BODY_BYTES).await?;
         Ok(CompatCheckResp {
             compatible: r.is_compatible,
             messages: r.messages,

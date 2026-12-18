@@ -36,6 +36,18 @@ pub fn specs() -> Vec<Value> {
 
 pub trait Host: Sync {
     fn catalog(&self) -> impl Future<Output = Result<Vec<Value>, String>> + Send;
+    fn tool_names(
+        &self,
+    ) -> impl Future<Output = Result<std::collections::HashSet<String>, String>> + Send {
+        async {
+            Ok(self
+                .catalog()
+                .await?
+                .into_iter()
+                .filter_map(|v| v["name"].as_str().map(String::from))
+                .collect())
+        }
+    }
     /// Return data for success, the original denial/pending/error for a stop.
     fn invoke(&self, name: &str, args: Value) -> impl Future<Output = Result<Value, Value>> + Send;
 }

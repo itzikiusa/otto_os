@@ -43,6 +43,7 @@
   import { runStatus } from '../../lib/status';
   import FindingsBoard from './FindingsBoard.svelte';
   import { reviewBus } from '../../lib/events.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte'; import { watchPageActive } from '../../lib/pagePoll.svelte'; const isPageActive = usePageActive();
   import { appLive } from '../../lib/live';
   import { snippetLinesFor } from './reviewSnippetIndex';
   import { collectSnippetPaths, sameReviewPayload } from './reviewPanelHelpers';
@@ -367,19 +368,14 @@
 
   function schedulePoll(delay?: number): void {
     if (pollTimer !== null) clearTimeout(pollTimer);
-    if (disposed || cancelling || pollPaused) return;
+    if (disposed || cancelling || pollPaused || !isPageActive()) return;
     pollTimer = setTimeout(() => void poll(), delay ?? pollDelay(pollCount));
   }
 
-  function handleVisibilityChange(): void {
-    if (document.hidden) {
-      pollPaused = true;
-      if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
-    } else {
-      pollPaused = false;
-      if (!pollStale && review?.status === 'running') schedulePoll(0);
-    }
-  }
+  function pausePoll(): void { pollPaused = true; if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; } }
+  function resumePoll(): void { pollPaused = false; if (!pollStale && review?.status === 'running') schedulePoll(0); }
+  function handleVisibilityChange(): void { if (document.hidden || !isPageActive()) pausePoll(); else resumePoll(); }
+  watchPageActive(isPageActive, pausePoll, resumePoll);
 
   function resumePolling(): void {
     pollCount = 0;

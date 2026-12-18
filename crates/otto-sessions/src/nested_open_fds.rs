@@ -46,15 +46,8 @@ pub fn open_paths_for_pid(pid: u32) -> Vec<PathBuf> {
     ];
     let buf_bytes = (fds.len() * fd_size) as c_int;
     // SAFETY: `fds` has `buf_bytes` writable bytes.
-    let actual = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            PROC_PIDLISTFDS,
-            0,
-            fds.as_mut_ptr().cast(),
-            buf_bytes,
-        )
-    };
+    let actual =
+        unsafe { libc::proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), buf_bytes) };
     if actual <= 0 {
         return Vec::new();
     }
@@ -205,7 +198,7 @@ pub fn codex_session_id_from_path(path: &Path) -> Option<String> {
     if !under_sessions {
         return None;
     }
-    let tail = &stem[stem.len() - 36..];
+    let tail = stem.get(stem.len() - 36..)?;
     if is_uuid_like(tail) {
         Some(tail.to_string())
     } else {
@@ -308,5 +301,12 @@ mod tests {
             ids.iter().any(|id| id == uuid),
             "expected live open FD {uuid} in {ids:?}"
         );
+    }
+
+    #[test]
+    fn codex_path_with_multibyte_utf8_at_tail_boundary_never_panics() {
+        // Multi-byte UTF-8 character straddling `stem.len() - 36`.
+        let p = PathBuf::from(format!("/tmp/sessions/rollout-🚀{}.jsonl", "a".repeat(34)));
+        assert_eq!(codex_session_id_from_path(&p), None);
     }
 }

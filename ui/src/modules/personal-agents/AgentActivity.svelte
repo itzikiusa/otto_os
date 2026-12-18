@@ -8,6 +8,8 @@
   import { mcpCpApi } from '../../lib/api/mcp';
   import { liveQuery } from '../../lib/live';
   import type { Poller } from '../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { openAgentSession } from '../../lib/openAgentSession';
   import { personalAgents } from '../../lib/stores/personalAgents.svelte';
   import { router } from '../../lib/router.svelte';
@@ -69,9 +71,12 @@
   }
 
   let poll: Poller | null = null;
+  let stopPauseSync: (() => void) | null = null;
   $effect(() => {
     const id = agentId;
     untrack(() => {
+      stopPauseSync?.();
+      stopPauseSync = null;
       poll?.stop();
       data = null;
       error = null;
@@ -88,9 +93,14 @@
         fallbackMs: 10_000,
         debounceMs: 400,
       });
+      stopPauseSync = syncPollerWithPageActive(poll, isPageActive);
     });
   });
-  onDestroy(() => poll?.stop());
+  onDestroy(() => {
+    stopPauseSync?.();
+    stopPauseSync = null;
+    poll?.stop();
+  });
 
   type Entry =
     | { key: string; at: string; kind: 'item'; item: PersonalAgentActivityItem }

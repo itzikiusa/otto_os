@@ -78,7 +78,7 @@ impl IntoResponse for SiteErr {
         };
         let problem = Problem {
             code: self.0.code().to_string(),
-            message: self.0.to_string(),
+            message: self.0.public_message(),
         };
         (status, Json(problem)).into_response()
     }

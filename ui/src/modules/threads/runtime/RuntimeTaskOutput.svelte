@@ -10,6 +10,8 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
 
   interface Props {
     sessionId: string;
@@ -84,8 +86,10 @@
       };
     }
     const p = pollWhileVisible((sig) => load(sig), { ms: POLL_MS });
+    const stopPauseSync = syncPollerWithPageActive(p, isPageActive);
     poller = p;
     return () => {
+      stopPauseSync();
       p.stop();
       poller = null;
       loadSeq++;

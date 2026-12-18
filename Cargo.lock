@@ -4379,6 +4379,7 @@ dependencies = [
  "hyper-util",
  "otto-connections",
  "otto-core",
+ "otto-netguard",
  "otto-pty",
  "reqwest",
  "serde",
@@ -4820,6 +4821,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "futures-util",
  "hex",
  "http-body-util",
  "libc",
@@ -5029,6 +5031,7 @@ dependencies = [
 name = "otto-security"
 version = "0.7.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.23.1",
  "chrono",
  "chrono-tz",

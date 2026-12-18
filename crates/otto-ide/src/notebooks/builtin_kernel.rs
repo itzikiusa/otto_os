@@ -406,8 +406,10 @@ pub(super) async fn send_kernel_rpc(
         .await
         .map_err(|e| Error::Upstream(format!("flush notebook kernel: {e}")))?;
 
+    use tokio::io::AsyncReadExt;
     let mut buf = Vec::new();
-    let n = tokio::time::timeout(timeout, proc.stdout.read_until(b'\n', &mut buf))
+    let mut limited = (&mut proc.stdout).take((MAX_OUTPUT_LINE_BYTES + 1) as u64);
+    let n = tokio::time::timeout(timeout, limited.read_until(b'\n', &mut buf))
         .await
         .map_err(|_| Error::Upstream("notebook cell timed out".into()))?
         .map_err(|e| Error::Upstream(format!("read notebook kernel output: {e}")))?;

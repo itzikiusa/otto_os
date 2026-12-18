@@ -155,7 +155,7 @@
   let pickKind = $state<SelectionKind3d>('polygon');
   let hoveredAnchor = $state<Pin3dAnchor | null>(null);
   let draftAnchor = $state<Pin3dAnchor | null>(null);
-  let projectedPins = $state<ProjectedPin3d[]>([]);
+  let projectedPins = $state.raw<ProjectedPin3d[]>([]);
   let subMeshes = $state<SubMeshInfo[]>([]);
   let topologyStats = $state<MeshTopologyStats>({ triangles: 0, vertices: 0, subMeshes: 0, materials: 0, bounds: null });
   let activeMeshUid = $state<string | null>(null);

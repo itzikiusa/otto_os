@@ -79,6 +79,7 @@
     if (reset && noAccount) accountProviders = null;
     noAccount = false;
     if (!targetRepo || !targetRepo.provider || !forgeLabel(targetRepo)) {
+      loading = false;
       if (reset) { items = []; loadedRepoId = null; hasMore = false; }
       return;
     }
@@ -93,12 +94,14 @@
         providers = await ensureAccounts();
       } catch (e) {
         if (seq !== loadSeq) return;
+        loading = false;
         error = loadErrorText(e);
         if (reset) { items = []; loadedRepoId = null; }
         return;
       }
       if (seq !== loadSeq || repo?.id !== targetRepo.id || prState !== targetState) return;
       if (!providers.has(targetRepo.provider)) {
+        loading = false;
         if (reset) { items = []; loadedRepoId = null; }
         hasMore = false;
         error = null;

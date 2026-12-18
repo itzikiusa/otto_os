@@ -28,7 +28,7 @@ test('workflow version wrapper requests bounded summaries and an exclusive curso
 test('the Versions panel pages to the oldest version, a save made meanwhile never shifts the cursor',async()=>{
   const h=history();
   const ctx=componentFunctions(new URL('../src/modules/workflows/editor/EditorPage.svelte',import.meta.url),['openVersions'],{
-    workflowId:'wf',panel:null,versions:null,versionsError:null,versionsMore:false,VERSION_PAGE:30,
+    workflowId:'wf',panel:null,versions:null,versionsError:null,versionsMore:false,versionsSeq:0,VERSION_PAGE:30,
     listWorkflowVersions:h.wrapper.listWorkflowVersions,loadErrorText:String,
   });
   await ctx.openVersions();

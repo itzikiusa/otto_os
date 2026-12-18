@@ -139,6 +139,23 @@ impl otto_mcp::code_mode::Host for Caller<'_> {
         }
         Ok(specs)
     }
+    async fn tool_names(&self) -> Result<std::collections::HashSet<String>, String> {
+        let ctx = self.tools.ctx;
+        let mut names: std::collections::HashSet<String> =
+            mcp_tools_list(&ctx.pool, self.auth.mcp_scope.as_ref())
+                .await
+                .into_iter()
+                .filter_map(|v| v["name"].as_str().map(String::from))
+                .collect();
+        names.extend(REST.visible_tool_names(&ctx.pool, self.auth).await);
+        if let Some(f) = otto_mcp::profiles::resolve_param_strict(&ctx.pool, self.tools.profile)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            names.retain(|n| f.allows(n));
+        }
+        Ok(names)
+    }
     async fn invoke(&self, name: &str, args: Value) -> Result<Value, Value> {
         use serde_json::json;
         let ctx = self.tools.ctx;

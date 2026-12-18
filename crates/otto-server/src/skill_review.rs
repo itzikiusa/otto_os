@@ -249,8 +249,11 @@ async fn start_review(
     } else {
         "library"
     };
-    // Validate the target resolves before creating the row.
-    stage_target(&ctx, &req.skill_name, source).map_err(ApiError)?;
+    let (sctx, sname, ssrc) = (ctx.clone(), req.skill_name.clone(), source.to_string());
+    let staged = tokio::task::spawn_blocking(move || stage_target(&sctx, &sname, &ssrc))
+        .await
+        .map_err(|e| ApiError(otto_core::Error::Internal(format!("skill staging: {e}"))))?
+        .map_err(ApiError)?;
 
     // Determine mode + providers.
     let want_agents = req.agent_mode != "static" && !req.providers.is_empty();
@@ -279,7 +282,6 @@ async fn start_review(
     let ctx_bg = ctx.clone();
     let review_id = review.id.clone();
     let skill_name = req.skill_name.clone();
-    let source_s = source.to_string();
     let cancel = ctx.skill_review_cancels.register(&review_id);
     otto_core::supervise::spawn_boxed(async move {
         run_review(
@@ -287,8 +289,8 @@ async fn start_review(
             review_id,
             ws,
             user,
+            staged,
             skill_name,
-            source_s,
             providers,
             instructions,
             cancel,
@@ -633,8 +635,8 @@ async fn run_review(
     review_id: Id,
     ws: Workspace,
     user: User,
+    staged: Staged,
     skill_name: String,
-    source: String,
     providers: Vec<String>,
     instructions: String,
     registration: CancelGuard,
@@ -645,8 +647,8 @@ async fn run_review(
         &review_id,
         &ws,
         &user,
+        staged,
         &skill_name,
-        &source,
         &providers,
         &instructions,
         &cancel,
@@ -680,22 +682,18 @@ async fn run_review_inner(
     review_id: &Id,
     ws: &Workspace,
     user: &User,
+    staged: Staged,
     skill_name: &str,
-    source: &str,
     providers: &[String],
     instructions: &str,
     cancel: &Arc<AtomicBool>,
 ) -> Result<()> {
-    let staging_ctx = ctx.clone();
-    let staging_name = skill_name.to_string();
-    let staging_source = source.to_string();
     let (staged, static_report) = tokio::task::spawn_blocking(move || {
-        let staged = stage_target(&staging_ctx, &staging_name, &staging_source)?;
         let report = otto_skills::review_static::static_review(staged.path());
-        Ok::<_, otto_core::Error>((staged, report))
+        (staged, report)
     })
     .await
-    .map_err(|e| otto_core::Error::Internal(format!("skill review preparation: {e}")))??;
+    .map_err(|e| otto_core::Error::Internal(format!("skill review preparation: {e}")))?;
     let dir = staged.path();
 
     // 1. Static pass — always deterministic, filesystem work off the reactor.

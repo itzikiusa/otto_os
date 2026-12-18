@@ -72,7 +72,7 @@ class BrowserStore {
   /** The open tab's id, or null when nothing is open. */
   activeId: string | null = $state(null);
   /** The active tab's fetched page (reader mode), or null while loading/empty. */
-  page: BrowserPage | null = $state(null);
+  page: BrowserPage | null = $state.raw(null);
   loadingPage = $state(false);
   pageError = $state('');
   /** Annotations for the active tab's URL. */

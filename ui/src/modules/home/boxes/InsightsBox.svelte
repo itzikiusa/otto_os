@@ -24,7 +24,7 @@
   }
   let { box: _box, zoomed, tick, active = true }: Props = $props();
 
-  let reports = $state<InsightReport[]>([]);
+  let reports = $state.raw<InsightReport[]>([]);
   let loading = $state(true);
   let error = $state('');
 

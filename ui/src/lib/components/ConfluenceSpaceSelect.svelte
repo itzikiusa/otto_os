@@ -35,7 +35,9 @@
   async function load(): Promise<void> {
     const account = accountId;
     const mine = ++seq;
-    spaces = []; error = ''; truncated = false;
+    abort();
+    abort = () => {};
+    spaces = []; error = ''; truncated = false; loading = false;
     if (!account) return;
     loading = true;
     const ctl = new AbortController();

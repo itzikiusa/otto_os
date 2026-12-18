@@ -127,6 +127,8 @@ export function modifiedLabel(e: SftpEntry): string {
   return e.modified?.replace('T', ' ') ?? e.mtime ?? '';
 }
 
+const sftpCollator = new Intl.Collator();
+
 export function filterAndSortSftpEntries(
   entries: readonly SftpEntry[],
   opts: { query: string; showDotfiles: boolean; sortCol: SortCol; sortDir: 'asc' | 'desc' },
@@ -138,16 +140,16 @@ export function filterAndSortSftpEntries(
     return true;
   });
   const dirMul = opts.sortDir === 'asc' ? 1 : -1;
-  return [...list].sort((a, b) => {
+  return list.sort((a, b) => {
     if (opts.sortCol === 'name') {
       const aDir = a.kind === 'dir' ? 0 : 1;
       const bDir = b.kind === 'dir' ? 0 : 1;
       if (aDir !== bDir) return aDir - bDir;
-      return a.name.localeCompare(b.name) * dirMul;
+      return sftpCollator.compare(a.name, b.name) * dirMul;
     }
-    if (opts.sortCol === 'size') return ((a.size ?? 0) - (b.size ?? 0)) * dirMul || a.name.localeCompare(b.name);
-    if (opts.sortCol === 'mtime') return (a.modified ?? a.mtime ?? '').localeCompare(b.modified ?? b.mtime ?? '') * dirMul || a.name.localeCompare(b.name);
-    return (a.perms ?? '').localeCompare(b.perms ?? '') * dirMul || a.name.localeCompare(b.name);
+    if (opts.sortCol === 'size') return ((a.size ?? 0) - (b.size ?? 0)) * dirMul || sftpCollator.compare(a.name, b.name);
+    if (opts.sortCol === 'mtime') return sftpCollator.compare(a.modified ?? a.mtime ?? '', b.modified ?? b.mtime ?? '') * dirMul || sftpCollator.compare(a.name, b.name);
+    return sftpCollator.compare(a.perms ?? '', b.perms ?? '') * dirMul || sftpCollator.compare(a.name, b.name);
   });
 }
 

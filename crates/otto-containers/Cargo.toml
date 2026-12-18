@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 otto-core = { workspace = true }
+otto-netguard = { workspace = true }
 otto-connections = { workspace = true }
 otto-pty = { workspace = true }
 tokio = { workspace = true }

@@ -14,6 +14,7 @@ import { browseRunContext, readRunContext, workflowCheckpointDetail, workflowChe
 import type { NodeRunState, WorkflowCheckpoint, WorkflowRun } from '../../lib/api/types';
 import { workflowRunBus } from '../../lib/events.svelte';
 import { liveQuery } from '../../lib/live';
+import { syncPollerWithPageActive, type PageActiveGetter } from '../../lib/pageActive.svelte';
 import { loadErrorText } from '../../lib/loadError';
 import { ui } from '../../lib/stores/ui.svelte';
 import { toasts } from '../../lib/toast.svelte';
@@ -75,6 +76,10 @@ export function isLive(status: string): boolean {
 export type ApprovalKind = 'approve' | 'deny';
 
 export class RunSync {
+  private readonly isPageActive: PageActiveGetter;
+  constructor(isPageActive: PageActiveGetter = () => true) {
+    this.isPageActive = isPageActive;
+  }
   /** The run on screen. The page assigns it when it opens or starts a run;
    *  live updates merge INTO it (see `applyRunSnapshot`). */
   run = $state<WorkflowRun | null>(null);
@@ -204,7 +209,8 @@ export class RunSync {
       if (!isLive(cur.status)) return;
       const id = cur.id;
       const p = liveQuery({ run: () => this.refetchRun(id), on: [], fallbackMs: 2500, safetyMs: 15_000, immediate: false });
-      return () => p.stop();
+      const stopPauseSync = syncPollerWithPageActive(p, this.isPageActive);
+      return () => { stopPauseSync(); p.stop(); };
     });
 
     $effect(() => {

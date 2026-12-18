@@ -579,9 +579,8 @@ fn status() -> Result<Status, String> {
     })
 }
 
-fn clear(s: &mut Store) {
-    let gone = std::mem::take(&mut s.entries);
-    forget_images(&s.dir, &gone);
+fn take_entries_for_clear(s: &mut Store) -> (PathBuf, Vec<Entry>) {
+    (s.dir.clone(), std::mem::take(&mut s.entries))
 }
 
 #[tauri::command]
@@ -591,32 +590,40 @@ pub fn clipboard_status() -> Result<Status, String> {
 
 /// Turn capture on/off (off deletes the history) or pause/resume it.
 #[tauri::command]
-pub fn clipboard_set(
+pub async fn clipboard_set(
     app: AppHandle,
     enabled: Option<bool>,
     paused: Option<bool>,
 ) -> Result<Status, String> {
-    let (became_active, save_gen, cleared) = with_store(|s| {
+    let (became_active, save_gen, cleared_files) = with_store(|s| {
         let was_active = s.settings.enabled && !s.settings.paused;
-        let mut cleared = false;
+        let mut cleared_files = None;
         if let Some(on) = enabled {
             s.settings = Settings {
                 enabled: on,
                 paused: false,
             };
             if !on {
-                clear(s);
-                cleared = true;
+                cleared_files = Some(take_entries_for_clear(s));
             }
         }
         if let Some(p) = paused {
             s.settings.paused = p;
         }
+        let cleared = cleared_files.is_some();
         let save_gen = schedule_save(s, cleared, true, true);
         let now_active = s.settings.enabled && !s.settings.paused;
-        (!was_active && now_active, save_gen, cleared)
+        (!was_active && now_active, save_gen, cleared_files)
     })?;
-    wait_for_save(save_gen, cleared, true)?;
+    let cleared = cleared_files.is_some();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some((dir, gone)) = cleared_files {
+            forget_images(&dir, &gone);
+        }
+        wait_for_save(save_gen, cleared, true)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if became_active {
         // Snapshot the current pasteboard changeCount before waking the watcher
         // so content copied while disabled or paused is never retroactively captured.
@@ -635,12 +642,18 @@ pub fn clipboard_set(
 }
 
 #[tauri::command]
-pub fn clipboard_clear() -> Result<Status, String> {
-    let save_gen = with_store(|s| {
-        clear(s);
-        schedule_save(s, true, false, true)
+pub async fn clipboard_clear() -> Result<Status, String> {
+    let ((dir, gone), save_gen) = with_store(|s| {
+        let files = take_entries_for_clear(s);
+        let gen = schedule_save(s, true, false, true);
+        (files, gen)
     })?;
-    wait_for_save(save_gen, true, false)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        forget_images(&dir, &gone);
+        wait_for_save(save_gen, true, false)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     status()
 }
 
@@ -704,8 +717,17 @@ pub fn clipboard_list(
             .iter()
             .filter(|e| history::matches_normalized(e, &query_lower, kind))
             .map(|e| Entry {
+                id: e.id.clone(),
+                kind: e.kind,
                 text: e.text.chars().take(ROW_TEXT).collect(),
-                ..e.clone()
+                width: e.width,
+                height: e.height,
+                size: e.size,
+                source: e.source.clone(),
+                first_ms: e.first_ms,
+                last_ms: e.last_ms,
+                count: e.count,
+                pinned: e.pinned,
             })
             .collect()
     })
@@ -718,14 +740,17 @@ pub fn clipboard_text(webview: tauri::Webview, id: String) -> Result<String, Str
 }
 
 #[tauri::command]
-pub fn clipboard_image(
+pub async fn clipboard_image(
     webview: tauri::Webview,
     id: String,
     thumb: bool,
 ) -> Result<tauri::ipc::Response, String> {
     panel_only(&webview)?;
     let (e, dir) = find(&id)?;
-    fs::read(image_path(&dir, &e.id, thumb))
+    let path = image_path(&dir, &e.id, thumb);
+    tauri::async_runtime::spawn_blocking(move || fs::read(path))
+        .await
+        .map_err(|e| e.to_string())?
         .map(tauri::ipc::Response::new)
         .map_err(|e| e.to_string())
 }
@@ -761,7 +786,9 @@ pub async fn clipboard_icon(
             return Err("no icon".into());
         }
     }
-    fs::read(&png)
+    tauri::async_runtime::spawn_blocking(move || fs::read(&png))
+        .await
+        .map_err(|e| e.to_string())?
         .map(tauri::ipc::Response::new)
         .map_err(|e| e.to_string())
 }
@@ -770,7 +797,7 @@ pub async fn clipboard_icon(
 /// ⌘V to the app in front. Resolves whether it pasted (false = copied only:
 /// no Accessibility permission, or a plain copy was asked for).
 #[tauri::command]
-pub fn clipboard_paste(
+pub async fn clipboard_paste(
     app: AppHandle,
     webview: tauri::Webview,
     id: String,
@@ -778,9 +805,15 @@ pub fn clipboard_paste(
 ) -> Result<bool, String> {
     panel_only(&webview)?;
     let (e, dir) = find(&id)?;
-    let png = (e.kind == Kind::Image)
-        .then(|| fs::read(image_path(&dir, &e.id, false)).ok())
-        .flatten();
+    let png = if e.kind == Kind::Image {
+        let path = image_path(&dir, &e.id, false);
+        tauri::async_runtime::spawn_blocking(move || fs::read(path).ok())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let plan = if paste {
         history::paste_plan(mac::accessibility(false))
     } else {

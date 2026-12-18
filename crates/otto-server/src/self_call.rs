@@ -50,7 +50,8 @@ pub(crate) const TOKEN_REUSE: Duration = Duration::from_secs(60);
 /// these labels are only ever this cache's own.
 pub(crate) const LABEL_EXEC: &str = "mcp-otto-exec";
 pub(crate) const LABEL_REFS: &str = "mcp-otto-refs";
-const LABELS: [&str; 2] = [LABEL_EXEC, LABEL_REFS];
+pub(crate) const LABEL_UI: &str = "mcp-otto-ui";
+const LABELS: [&str; 3] = [LABEL_EXEC, LABEL_REFS, LABEL_UI];
 
 /// The shared self-call HTTP client. No client-wide timeout: each caller
 /// bounds its own call (`RequestBuilder::timeout` or `tokio::time::timeout`).

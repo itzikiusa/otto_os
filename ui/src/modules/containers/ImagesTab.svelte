@@ -99,18 +99,20 @@
     return 2;
   }
 
+  const imageCollator = new Intl.Collator();
   const visible = $derived.by(() => {
     const list = filterImages(images, query, onlyDangling);
     const dir = sortDir === 'asc' ? 1 : -1;
-    return [...list].sort((a, b) => {
-      if (sortKey === 'size') return (a.size_bytes - b.size_bytes) * dir;
-      if (sortKey === 'created') return (a.created - b.created) * dir;
-      if (sortKey === 'status') return (statusRank(a) - statusRank(b)) * dir;
-      const na = imageDisplayName(a);
-      const nb = imageDisplayName(b);
-      if (sortKey === 'tag') return na.tag.localeCompare(nb.tag) * dir;
-      return (na.repo.localeCompare(nb.repo) || na.tag.localeCompare(nb.tag)) * dir;
-    });
+    if (sortKey === 'size') return [...list].sort((a, b) => (a.size_bytes - b.size_bytes) * dir);
+    if (sortKey === 'created') return [...list].sort((a, b) => (a.created - b.created) * dir);
+    if (sortKey === 'status') return [...list].sort((a, b) => (statusRank(a) - statusRank(b)) * dir);
+    const decorated = list.map((img) => ({ img, name: imageDisplayName(img) }));
+    decorated.sort((a, b) =>
+      sortKey === 'tag'
+        ? imageCollator.compare(a.name.tag, b.name.tag) * dir
+        : (imageCollator.compare(a.name.repo, b.name.repo) || imageCollator.compare(a.name.tag, b.name.tag)) * dir,
+    );
+    return decorated.map((d) => d.img);
   });
   const paged = $derived(paginateItems(visible, page, RESOURCE_PAGE_SIZE));
   const totalBytes = $derived(images.reduce((sum, i) => sum + i.size_bytes, 0));

@@ -25,7 +25,7 @@ mod tests;
 mod web;
 
 use crate::verifier::eval::AbstractValue;
-use crate::verifier::frameworks::{contains_any, FrameworkSinkHit};
+use crate::verifier::frameworks::FrameworkSinkHit;
 
 pub(crate) use sanitizers::{cs_sanitizer_mask, is_cs_path_normalizer};
 pub(crate) use sources::{is_cs_source_call, is_cs_source_member, is_cs_source_param};
@@ -414,5 +414,9 @@ pub(crate) fn match_cs_sink(
 
 /// Cheap prefilter: false means the source provably contains no modeled C# sink token.
 pub(crate) fn might_contain_cs_sink(src: &str) -> bool {
-    contains_any(src, SINK_TOKENS)
+    super::contains_any_static(src, SINK_TOKENS)
+}
+
+pub(crate) fn cs_sink_lines(src: &str) -> Vec<u64> {
+    super::sink_lines_for_ac(src, &super::cached_ac(SINK_TOKENS))
 }

@@ -258,6 +258,25 @@ pub fn verify_sast_findings_with_options(
             file_analyses.insert(rel_path, methods);
         }
         let root_str = root.to_string_lossy().into_owned();
+        // Pre-index existing non-LowConfidence findings by `(path, cwe)` so
+        // Stage-2 sink deduplication is O(F + S) instead of O(S * F).
+        let mut existing_by_path_cwe: HashMap<(String, String), Vec<(bool, u64)>> =
+            HashMap::with_capacity(findings.len());
+        for existing in findings.iter() {
+            if existing.relevance == Some(FindingRelevance::LowConfidence) {
+                continue;
+            }
+            let Some(l) = existing.line else {
+                continue;
+            };
+            let is_verifier = existing.engine == "otto-verifier";
+            for cwe in &existing.cwe_ids {
+                existing_by_path_cwe
+                    .entry((existing.path.clone(), cwe.clone()))
+                    .or_default()
+                    .push((is_verifier, l));
+            }
+        }
         for (rel_path, _) in all_supported_files {
             let Some(methods) = file_analyses.get(&rel_path) else {
                 continue;
@@ -268,21 +287,23 @@ pub fn verify_sast_findings_with_options(
                     // + CWE, and against existing `otto-verifier` findings on the exact same line
                     // + CWE so two distinct sinks on different lines (e.g. Svelte `{@html}` and
                     // `<iframe srcdoc={...}>`) never swallow each other.
-                    let already_present = findings.iter().any(|existing| {
-                        existing.path == rel_path
-                            && existing.relevance != Some(FindingRelevance::LowConfidence)
-                            && existing.cwe_ids.iter().any(|c| c == sink.cwe)
-                            && existing.line.is_some_and(|l| {
-                                if existing.engine == "otto-verifier" {
-                                    l == sink.line
-                                } else {
-                                    l >= *m_start && l <= *m_end
-                                }
-                            })
+                    let key = (rel_path.clone(), sink.cwe.to_string());
+                    let already_present = existing_by_path_cwe.get(&key).is_some_and(|entries| {
+                        entries.iter().any(|&(is_verifier, l)| {
+                            if is_verifier {
+                                l == sink.line
+                            } else {
+                                l >= *m_start && l <= *m_end
+                            }
+                        })
                     });
                     if already_present {
                         continue;
                     }
+                    existing_by_path_cwe
+                        .entry(key)
+                        .or_default()
+                        .push((true, sink.line));
                     let identity = format!(
                         "otto-verifier\0{root_str}\0{rel_path}\0{}\0{}",
                         sink.rule_id, sink.line

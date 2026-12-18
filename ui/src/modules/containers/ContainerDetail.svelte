@@ -79,12 +79,16 @@
     }
   }
 
+  let secretSeq = 0;
+
   function clearRevealedSecrets(): void {
+    secretSeq++;
     for (const t of revealTimers.values()) clearTimeout(t);
     revealTimers.clear();
     if (revealedValues.size > 0) {
       revealedValues = new Map();
     }
+    revealingSecret = false;
   }
 
   async function loadDetail(): Promise<void> {
@@ -146,6 +150,7 @@
     }
     const targetId = container.id;
     const seq = loadSeq;
+    const sSeq = secretSeq;
     revealingSecret = true;
     try {
       // Request ONLY the selected secret key; never store all unmasked secrets on `detail`.
@@ -153,7 +158,7 @@
         `/containers/${encodeURIComponent(targetId)}/secrets/reveal`,
         { key },
       );
-      if (d.id !== container.id || seq !== loadSeq) return;
+      if (d.id !== container.id || seq !== loadSeq || sSeq !== secretSeq || tab !== 'overview') return;
       const entry = d.env.find((e) => e.key === key && !e.masked);
       if (!entry) return;
       const next = new Map(revealedValues);
@@ -172,11 +177,11 @@
         }, SECRET_REVEAL_TTL_MS),
       );
     } catch (e) {
-      if (seq === loadSeq && container.id === targetId) {
+      if (seq === loadSeq && sSeq === secretSeq && tab === 'overview' && container.id === targetId) {
         toastError('Couldn’t reveal secret value', e);
       }
     } finally {
-      if (seq === loadSeq) revealingSecret = false;
+      if (seq === loadSeq && sSeq === secretSeq) revealingSecret = false;
     }
   }
 

@@ -67,7 +67,25 @@ pub fn build_http_client(allow_local_network: bool, timeout: Duration) -> Result
     } else {
         otto_netguard::guarded_client_builder()
     };
+    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        let Some(prev) = attempt.previous().last() else {
+            return attempt.error("missing redirect origin");
+        };
+        let next = attempt.url();
+        let downgrade = prev.scheme() == "https" && next.scheme() != "https";
+        let same_origin = prev.scheme() == next.scheme()
+            && prev.host_str() == next.host_str()
+            && prev.port_or_known_default() == next.port_or_known_default();
+        if downgrade || !same_origin {
+            return attempt.error("cross-origin or scheme-downgrade redirect blocked");
+        }
+        attempt.follow()
+    });
     let client = builder
+        .redirect(redirect)
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(15))
         .user_agent("Otto-Media/1.0")

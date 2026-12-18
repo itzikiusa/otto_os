@@ -48,14 +48,17 @@ fn clip(s: &str, max: usize) -> String {
     s.trim().chars().take(max).collect()
 }
 
-/// Removes the request (and its card) however the call ends.
+/// Removes the request (and its card + attention notice) however the call ends.
 struct Settle<'a> {
+    inner: &'a super::Inner,
+    thread: &'a otto_core::agent_runtime::RuntimeSession,
     events: &'a broadcast::Sender<Event>,
     id: Id,
 }
 
 impl Drop for Settle<'_> {
     fn drop(&mut self) {
+        super::attention::signal(self.inner, self.thread, None);
         if let Some(p) = pending().remove(&self.id) {
             let _ = self.events.send(Event::SecretRequestUpdated {
                 user_id: p.owner,
@@ -117,6 +120,8 @@ impl AgentRuntime {
             },
         );
         let _settle = Settle {
+            inner: &self.inner,
+            thread: &thread,
             events,
             id: id.clone(),
         };

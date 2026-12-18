@@ -1322,6 +1322,26 @@ fn skill_fallbacks(library: &otto_context::Library, names: &[String]) -> HashMap
         .collect()
 }
 
+async fn stage_skills_and_fallbacks(
+    library: &otto_context::Library,
+    staged_names: Vec<String>,
+    fallback_names: Vec<String>,
+    bundle_dir: std::path::PathBuf,
+) -> (
+    Option<crate::modules::StagedSkillPackages>,
+    HashMap<String, String>,
+) {
+    let library = library.clone();
+    tokio::task::spawn_blocking(move || {
+        let bundle = (!staged_names.is_empty())
+            .then(|| crate::modules::stage_skill_packages_at(&library, &staged_names, &bundle_dir))
+            .flatten();
+        (bundle, skill_fallbacks(&library, &fallback_names))
+    })
+    .await
+    .unwrap_or_default()
+}
+
 fn staged_package_root(staged: Option<&crate::modules::StagedSkillPackages>) -> Option<&str> {
     staged.map(|packages| packages.root.as_str())
 }

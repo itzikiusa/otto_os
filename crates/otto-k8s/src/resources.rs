@@ -1877,7 +1877,7 @@ pub struct ListPage {
 
 struct CachedPodMetrics {
     at: Instant,
-    pods: Vec<PodMetrics>,
+    pods: std::sync::Arc<Vec<PodMetrics>>,
 }
 
 fn pod_metrics_cache() -> &'static Mutex<HashMap<String, CachedPodMetrics>> {
@@ -1890,12 +1890,16 @@ fn pod_metrics_cache_key(k: &Kubectl, ns: Option<&str>) -> String {
 }
 
 fn get_cached_pod_metrics(key: &str, max_age: Duration) -> Option<Vec<PodMetrics>> {
-    let m = pod_metrics_cache().lock().ok()?;
-    let entry = m.get(key)?;
-    (entry.at.elapsed() < max_age).then(|| entry.pods.clone())
+    let pods = {
+        let m = pod_metrics_cache().lock().ok()?;
+        let entry = m.get(key)?;
+        (entry.at.elapsed() < max_age).then(|| std::sync::Arc::clone(&entry.pods))?
+    };
+    Some((*pods).clone())
 }
 
 fn put_cached_pod_metrics(key: String, pods: Vec<PodMetrics>) {
+    let pods = std::sync::Arc::new(pods);
     let Ok(mut m) = pod_metrics_cache().lock() else {
         return;
     };
@@ -3012,7 +3016,7 @@ mod tests {
             key.to_string(),
             CachedPodMetrics {
                 at: old,
-                pods: sample.clone(),
+                pods: std::sync::Arc::new(sample.clone()),
             },
         );
         remember_pod_metrics(key, &sample, true);
