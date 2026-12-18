@@ -589,13 +589,22 @@ impl super::UsageTailer {
                     continue;
                 }
             };
-            let mut session = self.lookup_native("agy", &snapshot.conversation).await;
-            for ancestor in [snapshot.parent.as_deref(), snapshot.root.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                if session.is_none() {
-                    session = self.lookup_native("agy", ancestor).await;
+            self.remember_agy_lineage(
+                &snapshot.conversation,
+                snapshot.parent.as_deref(),
+                snapshot.root.as_deref(),
+            );
+            let mut session = self.lookup_agy_owner(&snapshot.conversation).await;
+            if session.is_none() {
+                if let Some(claude_sid) = snapshot
+                    .workspace_cwd
+                    .as_deref()
+                    .and_then(super::extract_claude_scratchpad_session_id)
+                {
+                    if let Some(mut claude_owner) = self.lookup_claude(&claude_sid).await {
+                        claude_owner.provider = "agy".into();
+                        session = Some(claude_owner);
+                    }
                 }
             }
             // The manager learns an Antigravity id from this DB after the CLI
@@ -605,6 +614,10 @@ impl super::UsageTailer {
                 continue;
             }
             self.owner_wait.remove(&path);
+            if let Some(ref s) = session {
+                self.maybe_reattribute_external(&snapshot.conversation, &s.workspace_id)
+                    .await;
+            }
             for row in snapshot.rows {
                 let cost = crate::estimate_cost(
                     &row.usage.model,
@@ -710,6 +723,64 @@ impl super::UsageTailer {
             }
         }
         self.native.forget_prefixes(prefixes);
+    }
+
+    fn remember_agy_lineage(
+        &mut self,
+        conversation: &str,
+        parent: Option<&str>,
+        root: Option<&str>,
+    ) {
+        let mut ancestors = Vec::new();
+        for anc in [parent, root].into_iter().flatten() {
+            if !anc.is_empty() && anc != conversation && !ancestors.iter().any(|a| a == anc) {
+                ancestors.push(anc.to_string());
+            }
+        }
+        if !ancestors.is_empty() {
+            let entry = self
+                .agy_parents
+                .entry(conversation.to_string())
+                .or_default();
+            for anc in ancestors {
+                if !entry.contains(&anc) {
+                    entry.push(anc);
+                }
+            }
+        }
+    }
+
+    fn agy_owner(&self, conversation: &str) -> Option<super::SessionRef> {
+        let attr = self.attr.as_ref()?;
+        let mut stack: Vec<&str> = vec![conversation];
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..32 {
+            let Some(id) = stack.pop() else { break };
+            if !visited.insert(id) {
+                continue;
+            }
+            if let Some(owner) = attr
+                .by_provider_identity
+                .get(&("agy".to_owned(), id.to_owned()))
+            {
+                return Some(owner.clone());
+            }
+            if let Some(parents) = self.agy_parents.get(id) {
+                for p in parents {
+                    stack.push(p.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    async fn lookup_agy_owner(&mut self, conversation: &str) -> Option<super::SessionRef> {
+        self.attribution().await;
+        let found = self.agy_owner(conversation);
+        if found.is_some() || !self.refresh_after_miss().await {
+            return found;
+        }
+        self.agy_owner(conversation)
     }
 
     async fn lookup_native(&mut self, provider: &str, id: &str) -> Option<super::SessionRef> {

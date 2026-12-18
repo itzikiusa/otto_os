@@ -89,7 +89,7 @@
   /** Only the newest load (for the current kit) may assign (S18-09). */
   let loadSeq = 0;
   let metaSeq = 0;
-  let usageSeq = 0;
+  let usageSeq = 0, rulesSeq = 0;
   let alive = true;
   $effect(() => () => { alive = false; });
 
@@ -204,10 +204,12 @@
   // ── Learned rules that talk about the brand ───────────────────────────────
   let rules = $state.raw<DesignLearnedRule[]>([]);
   async function loadRules(workspaceId: string): Promise<void> {
+    const seq = ++rulesSeq;
     try {
-      rules = (await getLearned(workspaceId)).active;
+      const next = (await getLearned(workspaceId)).active;
+      if (alive && seq === rulesSeq && artifact?.workspace_id === workspaceId) rules = next;
     } catch {
-      rules = []; // optional garnish — never an error state
+      if (alive && seq === rulesSeq && artifact?.workspace_id === workspaceId) rules = []; // optional garnish — never an error state
     }
   }
   const kitRules = $derived(rulesForKit(rules, doc));

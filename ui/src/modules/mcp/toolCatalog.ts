@@ -16,7 +16,7 @@ export interface CatalogTool {
 }
 
 export type CatalogRow<T extends CatalogTool> =
-  | { kind: 'cat'; key: string; cat: string; on: number; total: number; open: boolean; tools: T[] }
+  | { kind: 'cat'; key: string; cat: string; on: number; total: number; open: boolean; tools: T[]; subset: readonly T[]; subsetOn: number }
   | { kind: 'tool'; key: string; cat: string; tool: T };
 
 /** Categories in catalog order with every tool of each (unfiltered). */
@@ -47,7 +47,12 @@ export function catalogRows<T extends CatalogTool>(tools: readonly T[], open: Re
     const shown = matchingTools(g.tools, q);
     if (shown.length === 0) continue;
     const isOpen = !!q || open.has(g.cat);
-    rows.push({ kind: 'cat', key: `cat:${g.cat}`, cat: g.cat, on: g.tools.filter((t) => t.enabled).length, total: g.tools.length, open: isOpen, tools: g.tools });
+    let on = 0;
+    for (const t of g.tools) if (t.enabled) on += 1;
+    let subsetOn = 0;
+    if (shown === g.tools) subsetOn = on;
+    else for (const t of shown) if (t.enabled) subsetOn += 1;
+    rows.push({ kind: 'cat', key: `cat:${g.cat}`, cat: g.cat, on, total: g.tools.length, open: isOpen, tools: g.tools, subset: shown, subsetOn });
     if (isOpen) for (const t of shown) rows.push({ kind: 'tool', key: `tool:${t.name}`, cat: g.cat, tool: t });
   }
   return rows;

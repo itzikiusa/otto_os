@@ -21,6 +21,55 @@ export interface InboxFilterState {
   workflowFilter: string | null;
 }
 
+let lastRawQ = '';
+let lastTerms: string[] = [];
+function queryTerms(raw: string): string[] {
+  if (raw === lastRawQ) return lastTerms;
+  lastRawQ = raw;
+  const q = raw.trim().toLowerCase();
+  lastTerms = q ? q.split(/\s+/).filter(Boolean) : [];
+  return lastTerms;
+}
+
+const runHayCache = new WeakMap<InboxRun, { stamp: string; overview: InboxRun['overview']; hay: string }>();
+function runHaystack(run: InboxRun): string {
+  const stamp = `${run.state}\0${run.status}\0${run.currentStep ?? ''}\0${run.error ?? ''}\0${run.overview?.headline ?? ''}\0${run.overview?.failed_step?.error ?? ''}`;
+  const cached = runHayCache.get(run);
+  if (cached && cached.stamp === stamp && cached.overview === run.overview) return cached.hay;
+  const parts: string[] = [];
+  const push = (v: string | null | undefined): void => {
+    if (typeof v === 'string' && v.length > 0) parts.push(v);
+  };
+  push(run.id);
+  push(run.workflowName);
+  push(runTitle(run));
+  push(runContext(run));
+  push(headline(run));
+  push(run.branch);
+  push(run.repo);
+  push(run.pr);
+  push(run.message);
+  push(run.currentStep);
+  push(run.error);
+  push(run.origin?.user_name);
+  push(run.origin?.channel_name);
+  push(run.origin?.name);
+  push(run.overview?.headline);
+  push(run.overview?.failed_step?.name);
+  push(run.overview?.failed_step?.error);
+  push(run.overview?.subject?.repo);
+  push(run.overview?.subject?.branch);
+  push(run.overview?.subject?.ticket?.key);
+  push(run.overview?.subject?.ticket?.title);
+  push(run.overview?.subject?.pr?.title);
+  if (run.overview?.now?.node_names) {
+    for (const n of run.overview.now.node_names) push(n);
+  }
+  const hay = parts.join('\n').toLowerCase();
+  runHayCache.set(run, { stamp, overview: run.overview, hay });
+  return hay;
+}
+
 /** Apply workflow, status, and free-text query filters to any InboxRun
  *  (both live active runs and finished recent runs). */
 export function matchesRunFilter(run: InboxRun, filter: InboxFilterState): boolean {
@@ -32,36 +81,10 @@ export function matchesRunFilter(run: InboxRun, filter: InboxFilterState): boole
   if (st === 'running' && !['running', 'waiting', 'queued', 'needs_you', 'paused', 'blocked', 'exhausted'].includes(run.state)) {
     return false;
   }
-  const q = filter.q.trim().toLowerCase();
-  if (!q) return true;
-  const terms = q.split(/\s+/).filter(Boolean);
-  const fields: (string | null | undefined)[] = [
-    run.id,
-    run.workflowName,
-    runTitle(run),
-    runContext(run),
-    headline(run),
-    run.branch,
-    run.repo,
-    run.pr,
-    run.message,
-    run.currentStep,
-    run.error,
-    run.origin?.user_name,
-    run.origin?.channel_name,
-    run.origin?.name,
-    run.overview?.headline,
-    run.overview?.failed_step?.name,
-    run.overview?.failed_step?.error,
-    run.overview?.subject?.repo,
-    run.overview?.subject?.branch,
-    run.overview?.subject?.ticket?.key,
-    run.overview?.subject?.ticket?.title,
-    run.overview?.subject?.pr?.title,
-    ...(run.overview?.now?.node_names ?? []),
-  ];
-  const haystack = fields.filter((f): f is string => typeof f === 'string' && f.length > 0).map((f) => f.toLowerCase());
-  return terms.every((term) => haystack.some((h) => h.includes(term)));
+  const terms = queryTerms(filter.q);
+  if (terms.length === 0) return true;
+  const hay = runHaystack(run);
+  return terms.every((term) => hay.includes(term));
 }
 
 /** Merge a newly fetched first page into existing paginated `recent` runs:

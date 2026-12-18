@@ -82,7 +82,7 @@ fn err_resp(err: otto_core::Error) -> Response {
         status,
         Json(Problem {
             code: err.code().to_string(),
-            message: err.to_string(),
+            message: err.public_message(),
         }),
     )
         .into_response()

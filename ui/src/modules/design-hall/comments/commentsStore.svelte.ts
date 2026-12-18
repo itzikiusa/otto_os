@@ -22,7 +22,7 @@ const RELOAD_MS = 250;
 
 export class CommentsStore {
   readonly artifactId: string;
-  items: DesignComment[] = $state([]);
+  items: DesignComment[] = $state.raw([]);
   loading = $state(false);
   loaded = $state(false);
   error: string | null = $state(null);

@@ -324,31 +324,33 @@
   }
 
   async function saveSkipPermissions(): Promise<void> {
-    // Turning the bypass back ON removes a safety prompt from every new
-    // session — ask first. Turning it off (safer) needs no confirmation.
-    if (
-      skipPermissions &&
-      !(await confirmer.ask(
-        'New agent sessions will run tools, edit files and execute commands without asking you first.',
-        { title: 'Skip permission prompts?', confirmLabel: 'Skip prompts', danger: true },
-      ))
-    ) {
-      skipPermissions = false;
-      return;
-    }
+    if (savingSkip) return;
+    const target = skipPermissions;
     savingSkip = true;
     try {
+      // Turning the bypass back ON removes a safety prompt from every new
+      // session — ask first. Turning it off (safer) needs no confirmation.
+      if (
+        target &&
+        !(await confirmer.ask(
+          'New agent sessions will run tools, edit files and execute commands without asking you first.',
+          { title: 'Skip permission prompts?', confirmLabel: 'Skip prompts', danger: true },
+        ))
+      ) {
+        skipPermissions = false;
+        return;
+      }
       const saved = await api.put<Record<string, unknown>>('/settings', {
-        agent_skip_permissions: skipPermissions,
+        agent_skip_permissions: target,
       });
-      skipPermissions = (saved['agent_skip_permissions'] as boolean | undefined) ?? true;
+      skipPermissions = (saved['agent_skip_permissions'] as boolean | undefined) ?? target;
       await auth.refreshMeta();
       toasts.success(
         skipPermissions ? 'Permission prompts skipped' : 'Permission prompts enabled',
         'Applies to new sessions; running sessions are unchanged.',
       );
     } catch (e) {
-      skipPermissions = !skipPermissions; // revert the optimistic toggle on failure
+      skipPermissions = !target; // revert the optimistic toggle on failure
       toasts.error('Couldn’t save the permission setting', settingsSaveErrorText(e, loadErrorText));
     } finally {
       savingSkip = false;

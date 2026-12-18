@@ -154,12 +154,16 @@ pub fn is_due_since(
             slot.is_some_and(|t| now >= t)
         }
         "weekly" => {
-            let wd = spec.get("weekday").and_then(Value::as_i64).unwrap_or(0) as u32;
+            let wd = spec
+                .get("weekday")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(0, 6) as u32;
             let (h, m) = parse_at(spec);
             let slot = match last_run {
                 Some(cursor) => next_weekly_after(cursor, tz, h, m, wd),
                 None => {
-                    if now.with_timezone(&tz).weekday().num_days_from_monday() != wd.min(6) {
+                    if now.with_timezone(&tz).weekday().num_days_from_monday() != wd {
                         return false;
                     }
                     scheduled_today(now, tz, h, m)
@@ -246,11 +250,21 @@ pub fn served_occurrence(
             }
         }
         "weekly" => {
-            let wd = spec.get("weekday").and_then(Value::as_i64).unwrap_or(0) as u32;
+            let wd = spec
+                .get("weekday")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(0, 6) as u32;
             let (h, m) = parse_at(spec);
             match cursor {
                 Some(c) => latest_weekly_at_or_before(now, tz, h, m, wd).filter(|t| c < *t),
-                None => scheduled_today(now, tz, h, m).filter(|t| now >= *t),
+                None => {
+                    if now.with_timezone(&tz).weekday().num_days_from_monday() == wd {
+                        scheduled_today(now, tz, h, m).filter(|t| now >= *t)
+                    } else {
+                        None
+                    }
+                }
             }
         }
         "cron" => {
@@ -1517,6 +1531,24 @@ mod tests {
             Tz::UTC
         )
         .starts_with("once at 2026-09-24T17:00"));
+    }
+
+    #[test]
+    fn weekly_clamps_negative_weekday_and_checks_day_on_first_occurrence() {
+        // 2026-03-18 is Wednesday (num_days_from_monday == 2); Friday is 4.
+        let wed_10 = utc(2026, 3, 18, 10, 0);
+        let fri_spec = json!({"cadence":"weekly","weekday":4,"at":"09:00"});
+        assert_eq!(
+            served_occurrence(&fri_spec, None, None, wed_10, Tz::UTC),
+            wed_10
+        );
+
+        // Negative weekday clamps to Monday (0), never wraps to Sunday.
+        let mon_10 = utc(2026, 3, 16, 10, 0);
+        let sun_10 = utc(2026, 3, 22, 10, 0);
+        let neg_spec = json!({"cadence":"weekly","weekday":-1,"at":"09:00"});
+        assert!(is_due_since(&neg_spec, None, None, mon_10, Tz::UTC));
+        assert!(!is_due_since(&neg_spec, None, None, sun_10, Tz::UTC));
     }
 
     #[test]

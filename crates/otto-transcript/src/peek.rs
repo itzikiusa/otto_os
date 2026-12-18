@@ -67,10 +67,14 @@ pub fn session_id_from_name(provider: Provider, path: &Path) -> Option<String> {
         Provider::Codex => {
             // rollout-2026-06-18T08-53-25-<uuid>: the uuid is the last 36 chars.
             let s = stem.strip_prefix("rollout-").unwrap_or(stem);
-            if s.len() > 36 {
-                Some(s[s.len() - 36..].to_string())
-            } else {
-                Some(s.to_string())
+            match s
+                .len()
+                .checked_sub(36)
+                .filter(|&i| i > 0)
+                .and_then(|i| s.get(i..))
+            {
+                Some(tail) => Some(tail.to_string()),
+                None => Some(s.to_string()),
             }
         }
         Provider::Agy => {
@@ -117,5 +121,11 @@ mod tests {
         assert_eq!(pk.title.as_deref(), Some("Hello"));
         assert_eq!(pk.first_prompt.as_deref(), Some("hello there"));
         assert_eq!(pk.turns, Some(1));
+    }
+
+    #[test]
+    fn codex_session_id_from_name_never_panics_on_multibyte_boundary() {
+        let p = Path::new("/x/rollout-🚀aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl");
+        assert!(session_id_from_name(Provider::Codex, p).is_some());
     }
 }

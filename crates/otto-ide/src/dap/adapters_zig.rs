@@ -416,7 +416,8 @@ pub(crate) async fn plan_zig_test_steps(
     bins.sort_by_key(|b| b.source.ends_with("src/main.zig"));
     // Zig prints canonical paths (`/private/var/…` for `/var/…`).
     let root = req.target.root.trim_end_matches('/').to_string();
-    let canon_root = std::fs::canonicalize(&root)
+    let canon_root = tokio::fs::canonicalize(&root)
+        .await
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| root.clone());
     let steps: Vec<PlannedStep> = bins
@@ -524,7 +525,9 @@ async fn compile_zig_debug_artifact(
         let (zig_cwd, build_zig_src) = match remote_build {
             Some((dir, src)) => (dir, Some(src)),
             None if has_build_zig => {
-                let src = std::fs::read_to_string(Path::new(&zig_cwd).join("build.zig")).ok();
+                let src = tokio::fs::read_to_string(Path::new(&zig_cwd).join("build.zig"))
+                    .await
+                    .ok();
                 (zig_cwd.clone(), src)
             }
             None => (zig_cwd.clone(), None),

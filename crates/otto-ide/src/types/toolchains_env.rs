@@ -185,7 +185,7 @@ pub struct IdeInstallJob {
     pub target_arch: String,
     pub status: IdeInstallJobStatus,
     pub progress_pct: u8,
-    pub log_lines: Vec<String>,
+    pub log_lines: std::collections::VecDeque<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

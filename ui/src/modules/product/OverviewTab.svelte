@@ -1,8 +1,8 @@
 <script lang="ts">
   const OV_DATE_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric' });
-  const OV_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtOvDate = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : OV_DATE_FMT.format(d); };
-  const fmtOvFull = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : OV_FULL_FMT.format(d); };
+  import { fmtLocalDateTime } from '../../lib/dateFmt';
+  import { isHttpUrl } from '../../lib/safeUrl';
   import { rel } from '../../lib/stores/now.svelte';
   import { formatBytes } from '../../lib/metric-format';
   import { plural } from '../../lib/plural';
@@ -143,9 +143,10 @@
 
   /** Related stories: share ≥1 tag with current story, from the stories list. */
   const currentTagSet = $derived(new Set(currentTags));
-  const relatedStories = $derived(
-    currentTagSet.size === 0 ? [] : product.stories.filter((s) => s.id !== story?.id && parseTags(s.tags).some((t) => currentTagSet.has(t))),
-  );
+  const relatedStories = $derived(currentTagSet.size === 0 ? [] : product.stories.flatMap((s) => {
+    const sharedTags = s.id === story?.id ? [] : parseTags(s.tags).filter((t) => currentTagSet.has(t));
+    return sharedTags.length ? [{ story: s, sharedTags }] : [];
+  }));
 
   async function addTag(): Promise<void> {
     const tag = tagInput.trim();
@@ -179,6 +180,8 @@
     viewingVersion = null;
     versionError = null;
     versionsLoaded = false;
+    ++versionSeq;
+    versionLoading = false;
     // The keyed tab already owns a fresh JiraIssue. Reset would discard its first read.
     editingTitle = false;
     titleDraft = '';
@@ -399,21 +402,17 @@
     }
   }
 
+  let versionSeq = 0;
   async function selectVersion(vid: string): Promise<void> {
-    if (!vid) {
-      viewingVersion = null;
-      versionError = null;
-      return;
-    }
-    versionLoading = true;
-    versionError = null;
+    const seq = ++versionSeq, s = story;
+    if (!vid || !s) { viewingVersion = null; versionError = null; versionLoading = false; return; }
+    versionLoading = true; versionError = null;
     try {
-      viewingVersion = await product.getVersion(vid);
+      const next = await product.getVersion(vid);
+      if (seq === versionSeq && onStory(s)) viewingVersion = next;
     } catch (err) {
-      versionError = { id: vid, message: loadErrorText(err) };
-    } finally {
-      versionLoading = false;
-    }
+      if (seq === versionSeq && onStory(s)) versionError = { id: vid, message: loadErrorText(err) };
+    } finally { if (seq === versionSeq) versionLoading = false; }
   }
   function onVersionChange(e: Event): void {
     void selectVersion((e.target as HTMLSelectElement).value);
@@ -527,7 +526,7 @@
         {#if story.issue_type}
           <Badge label={story.issue_type} />
         {/if}
-        {#if story.url}
+        {#if isHttpUrl(story.url)}
           <a class="source-link mono" href={story.url} target="_blank" rel="noopener noreferrer" title="Open in source">
             {story.source_key}
             <Icon name="external" size={12} />
@@ -682,7 +681,7 @@
             {#if viewingVersion}
               <div class="version-banner">
                 Viewing v{viewingVersion.version_no} ({kindLabel(viewingVersion.kind)})
-                — {fmtOvFull(viewingVersion.created_at)}
+                — {fmtLocalDateTime(viewingVersion.created_at)}
                 {#if viewingVersion.change_notes}
                   <span class="change-notes">· {viewingVersion.change_notes}</span>
                 {/if}
@@ -755,7 +754,7 @@
                         <div class="comment-item">
                           <div class="comment-meta">
                             <span class="comment-author">{comment.author}</span>
-                            <span class="comment-date" title={fmtOvFull(comment.created)}>{rel(comment.created)}</span>
+                            <span class="comment-date" title={fmtLocalDateTime(comment.created)}>{rel(comment.created)}</span>
                           </div>
                           <div class="comment-body md-body">{@html renderMarkdown(comment.body_md)}</div>
                         </div>
@@ -804,7 +803,7 @@
                         <div class="history-entry">
                           <div class="history-meta">
                             <span class="history-author">{entry.author}</span>
-                            <span class="history-date" title={fmtOvFull(entry.created)}>{rel(entry.created)}</span>
+                            <span class="history-date" title={fmtLocalDateTime(entry.created)}>{rel(entry.created)}</span>
                           </div>
                           {#each entry.items as item, j (j)}
                             <div class="history-change">
@@ -930,7 +929,7 @@
         {#if viewingVersion}
           <div class="version-banner">
             Viewing v{viewingVersion.version_no} ({kindLabel(viewingVersion.kind)})
-            — {fmtOvFull(viewingVersion.created_at)}
+            — {fmtLocalDateTime(viewingVersion.created_at)}
             {#if viewingVersion.change_notes}
               <span class="change-notes">· {viewingVersion.change_notes}</span>
             {/if}
@@ -970,7 +969,7 @@
       <div class="related-section">
         <span class="section-label-sm">Related stories</span>
         <div class="related-list">
-          {#each relatedStories as rel (rel.id)}
+          {#each relatedStories as { story: rel, sharedTags } (rel.id)}
             <button
               class="related-item"
               onclick={() => void product.select(rel.id)}
@@ -978,7 +977,7 @@
             >
               <span class="related-title">{rel.title}</span>
               <span class="related-tags">
-                {#each parseTags(rel.tags).filter((t) => currentTagSet.has(t)) as sharedTag (sharedTag)}
+                {#each sharedTags as sharedTag (sharedTag)}
                   <span class="tag-chip-sm">{sharedTag}</span>
                 {/each}
               </span>

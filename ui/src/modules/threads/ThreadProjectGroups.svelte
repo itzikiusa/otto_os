@@ -1,3 +1,7 @@
+<script lang="ts" module>
+  const GROUP_COLLATOR = new Intl.Collator();
+</script>
+
 <script lang="ts">
   // The sidebar's "Group by project" view (filter menu): IDE projects, then a
   // folder per project with its threads in inbox order (pinned projects
@@ -121,7 +125,7 @@
       return i < 0 ? Number.MAX_SAFE_INTEGER : i;
     };
     return [...groups.values()]
-      .sort((a, b) => pinRank(a.key) - pinRank(b.key) || a.label.localeCompare(b.label) || a.key.localeCompare(b.key))
+      .sort((a, b) => pinRank(a.key) - pinRank(b.key) || GROUP_COLLATOR.compare(a.label, b.label) || GROUP_COLLATOR.compare(a.key, b.key))
       .map((g) => ({ ...g, ordered: inboxOrder(g.items, score, threadParentId, isFolded, cameBack) }));
   });
 

@@ -514,7 +514,7 @@ async fn create_project(
     let svc = ctx.design();
     let name = clean_title(&req.name)?;
     if let Some(epic) = &req.epic_story_id {
-        if svc.store().story_workspace(epic).await?.is_none() {
+        if svc.store().story_workspace(epic).await?.as_deref() != Some(req.workspace_id.as_str()) {
             return Err(ApiErr(Error::NotFound(format!("product story {epic}"))));
         }
     }
@@ -598,7 +598,7 @@ async fn update_project(
     }
     p.epic_story_id = patch_opt(p.epic_story_id, req.epic_story_id);
     if let Some(epic) = &p.epic_story_id {
-        if svc.store().story_workspace(epic).await?.is_none() {
+        if svc.store().story_workspace(epic).await?.as_deref() != Some(p.workspace_id.as_str()) {
             return Err(ApiErr(Error::NotFound(format!("product story {epic}"))));
         }
     }
@@ -2683,5 +2683,85 @@ mod tests {
             .map(|a| a["title"].as_str().unwrap())
             .collect();
         assert_eq!(titles, vec!["Visible"]);
+    }
+
+    #[tokio::test]
+    async fn project_epic_story_id_rejects_cross_workspace_story() {
+        struct DbCtx {
+            pool: otto_state::DbPool,
+            dir: Arc<tempfile::TempDir>,
+            roles: Arc<dyn RoleChecker>,
+        }
+        impl DesignCtx for DbCtx {
+            fn design(&self) -> DesignService {
+                DesignService::new(self.pool.clone(), self.dir.path(), None)
+            }
+            fn roles(&self) -> &Arc<dyn RoleChecker> {
+                &self.roles
+            }
+        }
+        let pool = otto_state::db::test_pool().await;
+        let users = otto_state::UsersRepo::new(pool.clone());
+        let workspaces = otto_state::WorkspacesRepo::new(pool.clone());
+        let root = users.create("root", "h", "Root", true).await.unwrap();
+        let ws_a = workspaces.create("A", "/tmp/a", &root.id).await.unwrap();
+        let ws_b = workspaces.create("B", "/tmp/b", &root.id).await.unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO product_stories (id, workspace_id, source_kind, account_id, source_key, title, url, created_by, created_at, updated_at) \
+             VALUES ('story-b', ?, 'jira', 'acc-1', 'B-1', 'Secret B', 'https://example.com/B-1', ?, ?, ?)",
+        )
+        .bind(&ws_b.id)
+        .bind(&root.id)
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let dir = Arc::new(tempfile::tempdir().unwrap());
+        let ctx = Arc::new(DbCtx {
+            pool,
+            dir,
+            roles: Arc::new(Roles),
+        });
+        let app = router(ctx).layer(Extension(AuthUser(root)));
+
+        // Creating a project in Workspace A linked to Workspace B's story returns 404.
+        let (st, _, _) = call(
+            &app,
+            Method::POST,
+            "/design/projects",
+            Some(serde_json::json!({
+                "workspace_id": ws_a.id,
+                "name": "Proj A",
+                "epic_story_id": "story-b"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Creating a project in Workspace A without a story succeeds, then PATCHing
+        // epic_story_id to Workspace B's story returns 404.
+        let (st, body, _) = call(
+            &app,
+            Method::POST,
+            "/design/projects",
+            Some(serde_json::json!({
+                "workspace_id": ws_a.id,
+                "name": "Proj A"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let pid = json_of(&body)["id"].as_str().unwrap().to_string();
+        let (st, _, _) = call(
+            &app,
+            Method::PATCH,
+            &format!("/design/projects/{pid}"),
+            Some(serde_json::json!({ "epic_story_id": "story-b" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
     }
 }

@@ -6,7 +6,7 @@
 //! re-login on 401, redaction and the request log.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -163,6 +163,8 @@ struct Raw {
     body: Vec<u8>,
 }
 
+type PinnedClientKey = (String, String, Vec<SocketAddr>);
+
 /// One per daemon: holds the in-memory sessions (tokens never leave memory),
 /// limiters and run budgets.
 pub struct SecurityClient {
@@ -171,6 +173,7 @@ pub struct SecurityClient {
     data_dir: PathBuf,
     gates: Mutex<HashMap<String, Arc<Gate>>>,
     sessions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Session>>>>,
+    http_clients: Mutex<HashMap<PinnedClientKey, reqwest::Client>>,
     spent: Mutex<HashMap<(String, String), u32>>,
     log: tokio::sync::Mutex<()>,
 }
@@ -183,9 +186,41 @@ impl SecurityClient {
             data_dir,
             gates: Mutex::default(),
             sessions: Mutex::default(),
+            http_clients: Mutex::default(),
             spent: Mutex::default(),
             log: tokio::sync::Mutex::default(),
         }
+    }
+
+    fn pinned_client(
+        &self,
+        target_id: &str,
+        host: &str,
+        addrs: &[SocketAddr],
+    ) -> Result<reqwest::Client> {
+        let mut sorted = addrs.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let key = (target_id.to_owned(), host.to_owned(), sorted);
+        if let Some(cached) = self.http_clients.lock().unwrap().get(&key).cloned() {
+            return Ok(cached);
+        }
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(TIMEOUT);
+        if host.parse::<IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(host, &key.2);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| Error::Internal(e.to_string()))?;
+        let mut cache = self.http_clients.lock().unwrap();
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(key, client.clone());
+        Ok(client)
     }
 
     /// Sends one request through the target's scope and returns it redacted.
@@ -468,15 +503,7 @@ impl SecurityClient {
                     jwt,
                 }
             }
-            Err(e) => LoginTest {
-                ok: false,
-                detail: e.to_string(),
-                status,
-                token_found_in: None,
-                token_kind: None,
-                length: 0,
-                jwt: None,
-            },
+            Err(e) => login_test_err(e, status),
         })
     }
 
@@ -584,7 +611,7 @@ impl SecurityClient {
             .expires
             .is_none_or(|exp| exp - 30 > chrono::Utc::now().timestamp());
         if let Some(token) = &s.token {
-            if (rejected.is_none() && live) || rejected.is_some_and(|r| r != token) {
+            if live && rejected.is_none_or(|r| r != token) {
                 return Ok(make(token.clone()));
             }
             let at = Instant::now();
@@ -759,16 +786,7 @@ impl SecurityClient {
                 stray.ip()
             )));
         }
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(TIMEOUT);
-        if host.parse::<IpAddr>().is_err() {
-            builder = builder.resolve_to_addrs(&host, &addrs);
-        }
-        let client = builder
-            .build()
-            .map_err(|e| Error::Internal(e.to_string()))?;
+        let client = self.pinned_client(&target.id, &host, &addrs)?;
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| Error::Invalid(format!("invalid method {method}")))?;
         let mut rb = client
@@ -882,4 +900,39 @@ pub(crate) fn base64url(s: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::URL_SAFE_NO_PAD_INDIFFERENT
         .decode(s)
         .ok()
+}
+
+fn login_test_err(e: Error, status: Option<u16>) -> LoginTest {
+    if matches!(e, Error::Internal(_)) {
+        tracing::error!(error = %e, "security review test_login internal error");
+    }
+    LoginTest {
+        ok: false,
+        detail: e.public_message(),
+        status,
+        token_found_in: None,
+        token_kind: None,
+        length: 0,
+        jwt: None,
+    }
+}
+
+#[cfg(test)]
+mod login_err_tests {
+    use super::*;
+
+    #[test]
+    fn login_test_err_scrubs_internal_errors_and_strips_public_sentinel() {
+        let internal = login_test_err(Error::Internal("/secret/path".into()), Some(500));
+        assert!(!internal.ok);
+        assert!(
+            !internal.detail.contains("/secret/path"),
+            "leaked: {}",
+            internal.detail
+        );
+
+        let public = login_test_err(Error::internal_public("safe detail"), Some(502));
+        assert!(!public.ok);
+        assert_eq!(public.detail, "safe detail");
+    }
 }

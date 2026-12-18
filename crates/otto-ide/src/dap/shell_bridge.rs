@@ -310,7 +310,8 @@ async fn run_shell_bridge_loop(
                     "setBreakpoints" => {
                         let args = req.arguments.unwrap_or_else(|| json!({}));
                         let raw_path = args.get("source").and_then(|s| s.get("path")).and_then(Value::as_str).unwrap_or("");
-                        let canon = std::fs::canonicalize(raw_path)
+                        let canon = tokio::fs::canonicalize(raw_path)
+                            .await
                             .map(|p| p.to_string_lossy().into_owned())
                             .unwrap_or_else(|_| raw_path.to_string());
                         let mut file_bps = Vec::new();

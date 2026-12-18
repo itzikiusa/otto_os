@@ -67,22 +67,24 @@ pub(super) fn xss_sink(
 ) -> Option<FrameworkSinkHit> {
     const RULE: &str = "otto.verifier.js.xss";
     let xss = |msg: &'static str, scope| hit("CWE-79", CWE_MASK_XSS, RULE, msg, scope);
-    let first = arg_text(raw, 0).unwrap_or_default();
-    let raw_l = squash_ws(raw).to_ascii_lowercase();
-    let html_typed = c.lower.contains("text/html") || raw_l.contains("text/html");
-    let recv_l = c.recv().to_ascii_lowercase();
     if m.starts_with("bypassSecurityTrust") {
         return xss(
             "Tainted value marked trusted via Angular DomSanitizer.bypassSecurityTrust*.",
             SinkArgScope::Index(0),
         );
     }
+    let recv_l = c.recv_lower();
+    let html_typed = || {
+        c.lower.contains("text/html") || squash_ws(raw).to_ascii_lowercase().contains("text/html")
+    };
     match m {
         // Express / Node http / Next.js Pages API / Restify `sendRaw` / Fastify `reply.raw`.
         "send" | "sendRaw" | "write" | "end"
             if c.root_in(RES_ROOTS) || (c.root() == "reply" && c.recv() == "raw") =>
         {
-            if has_non_html_type(&c.lower) || is_object_or_array_literal(&first) {
+            if has_non_html_type(&c.lower)
+                || is_object_or_array_literal(&arg_text(raw, 0).unwrap_or_default())
+            {
                 return None;
             }
             xss(
@@ -91,17 +93,17 @@ pub(super) fn xss_sink(
             )
         }
         // Fastify serializes objects to JSON and strings as text/plain unless typed as HTML.
-        "send" if c.root() == "reply" && html_typed => xss(
+        "send" if c.root() == "reply" && html_typed() => xss(
             "Tainted data sent as text/html via Fastify reply.send.",
             SinkArgScope::Index(0),
         ),
         // Micro `micro.send(res, 200, html)` when typed as HTML.
-        "send" if c.root() == "micro" && html_typed => xss(
+        "send" if c.root() == "micro" && html_typed() => xss(
             "Tainted data sent as text/html via micro.send.",
             SinkArgScope::Index(2),
         ),
         // h3 `send(event, html, 'text/html')` and Polka `@polka/send-type` `send(res, 200, html)`.
-        "send" if c.bare() && html_typed => {
+        "send" if c.bare() && html_typed() => {
             let body_idx = if matches!(args.get(1), Some(AbstractValue::ConstInt(_))) {
                 2
             } else {
@@ -114,6 +116,7 @@ pub(super) fn xss_sink(
         }
         // Hono `c.html`, Elysia bare `html(body)`, jQuery / Cheerio `$(...).html`.
         "html" if c.bare() || c.root_in(&["c", "ctx", "context", "$", "jQuery", "cheerio"]) => {
+            let first = arg_text(raw, 0).unwrap_or_default();
             if is_tagged_template(&first) || first.starts_with('<') {
                 return None;
             }
@@ -144,6 +147,7 @@ pub(super) fn xss_sink(
         ),
         // Hapi: string payloads default to text/html.
         "response" if c.root() == "h" && c.n() == 2 => {
+            let first = arg_text(raw, 0).unwrap_or_default();
             if is_object_or_array_literal(&first) {
                 return None;
             }
@@ -152,22 +156,27 @@ pub(super) fn xss_sink(
                 SinkArgScope::Index(0),
             )
         }
-        "Response" | "NextResponse" if c.n() <= 2 && html_typed => xss(
+        "Response" | "NextResponse" if c.n() <= 2 && html_typed() => xss(
             "Tainted body returned as text/html Response.",
             SinkArgScope::Index(0),
         ),
         // Playwright / Puppeteer `page.setContent(html)` / `frame.setContent(html)`.
-        "setContent" if c.n() >= 2 && is_browser_page_receiver(&recv_l) => xss(
+        "setContent" if c.n() >= 2 && is_browser_page_receiver(recv_l) => xss(
             "Tainted HTML loaded into Playwright/Puppeteer page.setContent.",
             SinkArgScope::Index(0),
         ),
         // `@angular/ssr` `commonEngine.render({ document: html })`.
-        "render" if recv_l.contains("commonengine") && raw_l.contains("document:") => xss(
-            "Tainted HTML document passed to Angular SSR CommonEngine.render.",
-            SinkArgScope::Index(0),
-        ),
+        "render"
+            if recv_l.contains("commonengine")
+                && squash_ws(raw).to_ascii_lowercase().contains("document:") =>
+        {
+            xss(
+                "Tainted HTML document passed to Angular SSR CommonEngine.render.",
+                SinkArgScope::Index(0),
+            )
+        }
         // `serialize-javascript` explicitly disables XSS escaping when `{ unsafe: true }`.
-        "serialize" if raw_l.contains("unsafe:true") => xss(
+        "serialize" if squash_ws(raw).to_ascii_lowercase().contains("unsafe:true") => xss(
             "Tainted value serialized with serialize-javascript unsafe: true.",
             SinkArgScope::Index(0),
         ),
@@ -371,7 +380,7 @@ fn is_fixed_host_url_expr(arg: &str) -> bool {
 /// (`page.goto(url)`), `@angular/common/http` SSR `httpClient.*`.
 /// Angular browser `this.http.get` is explicitly exempted (not server-side SSRF).
 pub(super) fn ssrf_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
-    let recv_l = c.recv().to_ascii_lowercase();
+    let recv_l = c.recv_lower();
     let bare_client = c.bare()
         && matches!(
             m,
@@ -415,7 +424,7 @@ pub(super) fn ssrf_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkH
                 | "call"
                 | "raw"
         );
-    let headless_goto = m == "goto" && c.n() >= 2 && is_browser_page_receiver(&recv_l);
+    let headless_goto = m == "goto" && c.n() >= 2 && is_browser_page_receiver(recv_l);
     let ws_client = m == "WebSocket" && c.n() <= 2;
     if !(bare_client || member_client || headless_goto || ws_client) {
         return None;

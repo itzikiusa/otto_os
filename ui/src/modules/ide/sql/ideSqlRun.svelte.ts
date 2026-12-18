@@ -44,7 +44,7 @@ class IdeSqlRun {
   path = $state('');
   conn = $state<Connection | null>(null);
   statement = $state('');
-  result = $state<QueryResult | null>(null);
+  result = $state.raw<QueryResult | null>(null);
   error = $state<string | null>(null);
   running = $state(false);
   startedAt = $state<number | null>(null);

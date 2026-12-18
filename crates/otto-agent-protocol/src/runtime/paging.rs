@@ -35,40 +35,45 @@ fn text_lines(s: &str) -> usize {
     text_lines_from_counts(s.len(), s.bytes().filter(|&b| b == b'\n').count())
 }
 
-pub(super) fn estimate_item_lines(item: &TurnItem, compact: bool) -> usize {
-    let omit_settled = compact && !item.status.is_open() && !item.is_streaming();
+/// Compute `(full_lines, compact_lines)` for `item` in a single pass so
+/// projection inserts don't scan large `TurnItem` text/diff/output fields twice.
+pub(super) fn estimate_item_lines_pair(item: &TurnItem) -> (usize, usize) {
+    let settled = !item.status.is_open() && !item.is_streaming();
     let err_lines = item.error.as_deref().map_or(0, text_lines);
     match &item.kind {
         TurnItemKind::UserMessage { text, attachments } => {
-            text_lines(text).max(1) + attachments.len()
+            let n = text_lines(text).max(1) + attachments.len();
+            (n, n)
         }
         TurnItemKind::AssistantMessage { text, .. } | TurnItemKind::Reasoning { text, .. } => {
-            text_lines(text).max(1)
+            let n = text_lines(text).max(1);
+            (n, n)
         }
         TurnItemKind::TodoList {
             steps, explanation, ..
-        } => 1 + steps.len() + explanation.as_deref().map_or(0, text_lines),
+        } => {
+            let n = 1 + steps.len() + explanation.as_deref().map_or(0, text_lines);
+            (n, n)
+        }
         TurnItemKind::FileChange {
             diff_str,
             old_str,
             new_str,
             ..
         } => {
-            if omit_settled {
-                2 + err_lines
-            } else {
-                1 + diff_str.as_deref().map_or(0, text_lines)
-                    + old_str.as_deref().map_or(0, text_lines)
-                    + new_str.as_deref().map_or(0, text_lines)
-                    + err_lines
-            }
+            let full = 1
+                + diff_str.as_deref().map_or(0, text_lines)
+                + old_str.as_deref().map_or(0, text_lines)
+                + new_str.as_deref().map_or(0, text_lines)
+                + err_lines;
+            let compact = if settled { 2 + err_lines } else { full };
+            (full, compact)
         }
         TurnItemKind::CommandExecution { input, output, .. } => {
-            if omit_settled {
-                2 + err_lines
-            } else {
-                text_lines(input).max(1) + output.as_deref().map_or(0, text_lines) + err_lines
-            }
+            let full =
+                text_lines(input).max(1) + output.as_deref().map_or(0, text_lines) + err_lines;
+            let compact = if settled { 2 + err_lines } else { full };
+            (full, compact)
         }
         TurnItemKind::DynamicTool {
             input,
@@ -76,38 +81,63 @@ pub(super) fn estimate_item_lines(item: &TurnItem, compact: bool) -> usize {
             images,
             ..
         } => {
-            if omit_settled {
+            let full = 2
+                + input.as_str().map_or(1, text_lines)
+                + output.as_deref().map_or(0, text_lines)
+                + images.len()
+                + err_lines;
+            let compact = if settled {
                 2 + images.len() + err_lines
             } else {
-                2 + input.as_str().map_or(1, text_lines)
-                    + output.as_deref().map_or(0, text_lines)
-                    + images.len()
-                    + err_lines
-            }
+                full
+            };
+            (full, compact)
         }
-        TurnItemKind::WebSearch { patterns } => 1 + patterns.len().min(8),
+        TurnItemKind::WebSearch { patterns } => {
+            let n = 1 + patterns.len().min(8);
+            (n, n)
+        }
         TurnItemKind::ApprovalRequest {
             prompt,
             reason,
             options,
             ..
         } => {
-            1 + options.len()
+            let n = 1
+                + options.len()
                 + prompt.as_deref().map_or(0, text_lines)
-                + reason.as_deref().map_or(0, text_lines)
+                + reason.as_deref().map_or(0, text_lines);
+            (n, n)
         }
-        TurnItemKind::SessionBoundary { .. } => 1,
-        TurnItemKind::SystemNotice { message, .. } => text_lines(message).max(1),
+        TurnItemKind::SessionBoundary { .. } => (1, 1),
+        TurnItemKind::SystemNotice { message, .. } => {
+            let n = text_lines(message).max(1);
+            (n, n)
+        }
         TurnItemKind::Subagent { prompt, output, .. } => {
-            if omit_settled {
-                2 + output.as_deref().map_or(0, |s| text_lines(s).min(12)) + err_lines
+            let out_lines = output.as_deref().map_or(0, text_lines);
+            let full = 2 + prompt.as_deref().map_or(0, text_lines) + out_lines + err_lines;
+            let compact = if settled {
+                2 + out_lines.min(12) + err_lines
             } else {
-                2 + prompt.as_deref().map_or(0, text_lines)
-                    + output.as_deref().map_or(0, text_lines)
-                    + err_lines
-            }
+                full
+            };
+            (full, compact)
         }
-        TurnItemKind::Error { failure } => text_lines(&failure.message).max(1),
+        TurnItemKind::Error { failure } => {
+            let n = text_lines(&failure.message).max(1);
+            (n, n)
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn estimate_item_lines(item: &TurnItem, compact: bool) -> usize {
+    let (full, comp) = estimate_item_lines_pair(item);
+    if compact {
+        comp
+    } else {
+        full
     }
 }
 

@@ -1459,7 +1459,7 @@ impl TelemetryService {
                 service: self,
                 spans,
             };
-            self.send_retry(endpoint, "traces", otlp::traces(&pending.spans))
+            self.send_retry_bytes(endpoint, "traces", otlp::traces_bytes(&pending.spans))
                 .await?;
             let delivered = std::mem::take(&mut pending.spans);
             exported.spans += delivered.len() as u64;
@@ -1467,7 +1467,7 @@ impl TelemetryService {
             if error_count > 0 {
                 // The spans are delivered; a lost error-log copy is not retried.
                 if self
-                    .send_retry(endpoint, "logs", otlp::errors(&delivered))
+                    .send_retry_bytes(endpoint, "logs", otlp::errors_bytes(&delivered))
                     .await
                     .is_ok()
                 {
@@ -1498,8 +1498,8 @@ impl TelemetryService {
                 })
                 .sum();
             if data_points > 0 {
-                let body = otlp::metrics(slice);
-                self.send_retry(endpoint, "metrics", body).await?;
+                let body = otlp::metrics_bytes(slice);
+                self.send_retry_bytes(endpoint, "metrics", body).await?;
                 exported.metric_points += data_points;
             }
             points.sent = end;
@@ -1550,10 +1550,14 @@ impl TelemetryService {
     /// One OTLP POST with bounded retries; a single transient failure no
     /// longer tears the pipeline down.
     async fn send_retry(&self, endpoint: &str, signal: &str, body: Value) -> Result<()> {
+        let bytes = serde_json::to_vec(&body)?;
+        self.send_retry_bytes(endpoint, signal, bytes).await
+    }
+    async fn send_retry_bytes(&self, endpoint: &str, signal: &str, body: Vec<u8>) -> Result<()> {
         let mut delay = Duration::from_millis(250);
         let mut attempt = 1;
         loop {
-            match self.send(endpoint, signal, &body).await {
+            match self.send_bytes(endpoint, signal, body.clone()).await {
                 Ok(()) => return Ok(()),
                 Err(error) if attempt >= SEND_ATTEMPTS || !self.enabled() => return Err(error),
                 Err(_) => {
@@ -1564,14 +1568,15 @@ impl TelemetryService {
             }
         }
     }
-    async fn send(&self, endpoint: &str, signal: &str, body: &Value) -> Result<()> {
+    async fn send_bytes(&self, endpoint: &str, signal: &str, body: Vec<u8>) -> Result<()> {
         if !self.enabled() {
             bail!("telemetry export canceled by opt-out");
         }
         let response = self
             .http
             .post(format!("{endpoint}/v1/{signal}"))
-            .json(body)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
             .send()
             .await?
             .error_for_status()?;

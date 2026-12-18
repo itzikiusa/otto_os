@@ -20,6 +20,7 @@
   import { rel } from '../../../lib/stores/now.svelte';
   import type { HomeBox } from '../home.svelte';
   import { plural } from '../../../lib/plural';
+  import { fmtLocalDateTime } from '../../../lib/dateFmt';
   import { sessionRoster, threadRoute, threadSessions, unlistedWaiting } from '../homeThreads';
 
   interface Props {
@@ -87,7 +88,7 @@
             <span class="title ellipsis">{s.title}</span>
             {#if threadIds.has(s.id)}<Badge tone="neutral" label="Thread" />{/if}
             {#if ws.needsYou[s.id]}<Badge tone="warn" label="Needs you" />{/if}
-            <span class="ago" title={new Date(s.last_active_at).toLocaleString()}>{rel(s.last_active_at, { compact: true })}</span>
+            <span class="ago" title={fmtLocalDateTime(s.last_active_at)}>{rel(s.last_active_at, { compact: true })}</span>
             <span class="go" aria-hidden="true"><Icon name="chevronRight" size={12} /></span>
           </button>
         </li>

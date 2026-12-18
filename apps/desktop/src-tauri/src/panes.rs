@@ -370,9 +370,35 @@ fn text_field(v: &Value, key: &str, max: usize) -> bool {
         .and_then(Value::as_str)
         .is_some_and(|s| s.len() <= max)
 }
+struct BoundedCounter {
+    len: usize,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(buf.len());
+        if self.len > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "relay message exceeds byte cap",
+            ));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn relay_ok(message: &Value, guest: bool) -> bool {
+    let mut counter = BoundedCounter {
+        len: 0,
+        limit: 2_097_152,
+    };
     if message.get("ns").and_then(Value::as_str) != Some("otto-side")
-        || serde_json::to_vec(message).map_or(true, |v| v.len() > 2_097_152)
+        || serde_json::to_writer(&mut counter, message).is_err()
     {
         return false;
     }

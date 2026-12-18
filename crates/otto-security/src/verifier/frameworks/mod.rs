@@ -176,3 +176,74 @@ impl FrameworkSinkHit {
 pub(crate) fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
+
+/// Build an Aho-Corasick automaton for a static language token table (used
+/// inside each language module's own `OnceLock<AhoCorasick>` so parallel
+/// verifier threads never contend on a shared cache lock).
+pub(crate) fn build_ac(needles: &'static [&'static str]) -> aho_corasick::AhoCorasick {
+    aho_corasick::AhoCorasick::new(needles).expect("static framework sink tokens build")
+}
+
+/// Collect sorted, deduplicated 1-based line numbers in `source` containing any
+/// token in `needles` in ONE O(N) Aho-Corasick pass over `source`.
+pub(crate) fn sink_lines_for_ac(source: &str, ac: &aho_corasick::AhoCorasick) -> Vec<u64> {
+    let bytes = source.as_bytes();
+    let mut lines = Vec::new();
+    let mut cursor = 0usize;
+    let mut line_no = 1u64;
+    let mut last_pushed = 0u64;
+    for m in ac.find_iter(source) {
+        let start = m.start();
+        if start > cursor {
+            line_no += memchr::memchr_iter(b'\n', &bytes[cursor..start]).count() as u64;
+            cursor = start;
+        }
+        if line_no != last_pushed {
+            lines.push(line_no);
+            last_pushed = line_no;
+        }
+    }
+    lines
+}
+
+/// Collect sorted, deduplicated 1-based line numbers containing any sink token
+/// for a polyglot language in one O(N) Aho-Corasick pass where possible.
+pub(crate) fn poly_sink_lines(lang: super::polyglot::PolyLang, src: &str) -> Vec<u64> {
+    use super::polyglot::PolyLang;
+    match lang {
+        PolyLang::Go => go::go_sink_lines(src),
+        PolyLang::Rust => rust::rust_sink_lines(src),
+        PolyLang::CSharp => csharp::cs_sink_lines(src),
+        PolyLang::C => c_cpp::c_sink_lines(src),
+        PolyLang::Cpp => {
+            let mut lines = c_cpp::c_sink_lines(src);
+            if src.contains("<<") {
+                for (idx, line) in src.lines().enumerate() {
+                    if line.contains("<<")
+                        && (line.contains(".once")
+                            || line.contains(".prepare")
+                            || line.contains("soci"))
+                    {
+                        lines.push(idx as u64 + 1);
+                    }
+                }
+                lines.sort_unstable();
+                lines.dedup();
+            }
+            lines
+        }
+        PolyLang::JavaScript | PolyLang::TypeScript | PolyLang::Tsx
+            if !(src.contains("<script")
+                || src.contains("{@html")
+                || src.contains("svelte")
+                || src.contains("$app/")) =>
+        {
+            js_ts::jsts_sink_lines(src)
+        }
+        _ => src
+            .lines()
+            .enumerate()
+            .filter_map(|(idx, line)| lang.might_contain_sink(line).then_some(idx as u64 + 1))
+            .collect(),
+    }
+}

@@ -250,6 +250,7 @@ test('RunSync drops superseded checkpoint traversals and tracks finalOutput load
     },
     '../../lib/events.svelte': { workflowRunBus: { tick: 0, runId: '', rev: 0, status: '', node: null, waitingApproval: false } },
     '../../lib/live': { liveQuery: () => ({ stop() {} }) },
+    '../../lib/pageActive.svelte': { syncPollerWithPageActive: () => () => {} },
     '../../lib/md': { renderMarkdownGfm: (s: string) => s },
     '../../lib/stores/ui.svelte': { ui: { theme: 'system', accent: 'blue', resolvedScheme: 'light' } },
     '../../lib/toast.svelte': { toasts: { success() {} } },

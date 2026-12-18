@@ -284,11 +284,15 @@ pub fn copy_dir(src: &Path, dest: &Path) -> Result<(), String> {
         ) {
             continue;
         }
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
         let from = entry.path();
+        if ft.is_symlink() {
+            return Err(format!("refusing to copy symlink {}", from.display()));
+        }
         let to = dest.join(&name);
-        if from.is_dir() {
+        if ft.is_dir() {
             copy_dir(&from, &to)?;
-        } else {
+        } else if ft.is_file() {
             std::fs::copy(&from, &to).map_err(|e| format!("copy {}: {e}", from.display()))?;
         }
     }
@@ -413,5 +417,26 @@ mod tests {
         );
         assert!(file_uri_to_path("file://evil.example/tmp/a").is_none());
         assert!(file_uri_to_path("https://example.com/a").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_rejects_file_and_dir_symlinks() {
+        let root = std::env::temp_dir().join(format!("otto-copydir-test-{}", crate::new_id()));
+        let src_loop = root.join("src-loop");
+        let src_leak = root.join("src-leak");
+        let dst = root.join("dst");
+        let outside = root.join("secret.txt");
+        std::fs::create_dir_all(&src_loop).unwrap();
+        std::fs::create_dir_all(&src_leak).unwrap();
+        std::fs::write(&outside, "secret").unwrap();
+        std::os::unix::fs::symlink(".", src_loop.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&outside, src_leak.join("leak")).unwrap();
+
+        assert!(copy_dir(&src_loop, &dst).is_err());
+        assert!(copy_dir(&src_leak, &dst).is_err());
+        assert!(!dst.join("loop").exists());
+        assert!(!dst.join("leak").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

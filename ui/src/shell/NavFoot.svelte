@@ -17,7 +17,7 @@
 
   let { extras }: { extras?: Snippet } = $props();
   const name = $derived(auth.me?.display_name ?? '');
-  const role = $derived(auth.isRoot ? 'root' : (ws.workspaces.find((w) => w.id === ws.currentId)?.my_role ?? auth.me?.username ?? ''));
+  const role = $derived(auth.isRoot ? 'root' : ((ws.currentId ? ws.workspaceById.get(ws.currentId)?.my_role : undefined) ?? auth.me?.username ?? ''));
 
   function openShortcuts(): void {
     queueMicrotask(() => {

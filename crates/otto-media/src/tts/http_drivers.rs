@@ -73,25 +73,39 @@ fn capitalize(s: &str) -> String {
     }
 }
 
+fn base_with_trailing_slash(base: &reqwest::Url) -> reqwest::Url {
+    let mut out = base.clone();
+    if !out.path().ends_with('/') {
+        let mut p = out.path().to_string();
+        p.push('/');
+        out.set_path(&p);
+    }
+    out
+}
+
 fn speech_endpoint(base: &reqwest::Url) -> Result<reqwest::Url> {
     let path = base.path().trim_end_matches('/');
     if path.ends_with("/audio/speech") || path.ends_with("/speech") {
         Ok(base.clone())
-    } else if path.ends_with("/v1") {
-        base.join("audio/speech")
-            .map_err(|e| Error::Invalid(format!("speech url: {e}")))
     } else {
-        base.join("v1/audio/speech")
+        let dir = base_with_trailing_slash(base);
+        let rel = if path.ends_with("/v1") {
+            "audio/speech"
+        } else {
+            "v1/audio/speech"
+        };
+        dir.join(rel)
             .map_err(|e| Error::Invalid(format!("speech url: {e}")))
     }
 }
 
 fn voices_endpoint(base: &reqwest::Url) -> Option<reqwest::Url> {
     let path = base.path().trim_end_matches('/');
+    let dir = base_with_trailing_slash(base);
     if path.ends_with("/v1") {
-        base.join("audio/voices").ok()
+        dir.join("audio/voices").ok()
     } else {
-        base.join("v1/audio/voices").ok()
+        dir.join("v1/audio/voices").ok()
     }
 }
 
@@ -364,7 +378,7 @@ impl TtsDriver for ElevenLabsDriver {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(DEFAULT_ELEVENLABS_BASE);
         let base = validate_endpoint_url(raw, true, provider.allow_local_network)?;
-        let url = base
+        let url = base_with_trailing_slash(&base)
             .join("v1/voices")
             .map_err(|e| Error::Invalid(format!("elevenlabs voices url: {e}")))?;
         let client = build_http_client(provider.allow_local_network, VOICE_FETCH_TIMEOUT)?;
@@ -441,7 +455,7 @@ impl TtsDriver for ElevenLabsDriver {
         {
             return Err(Error::Invalid("invalid ElevenLabs voice_id".into()));
         }
-        let mut url = base
+        let mut url = base_with_trailing_slash(&base)
             .join(&format!("v1/text-to-speech/{}", req.voice_id))
             .map_err(|e| Error::Invalid(format!("elevenlabs tts url: {e}")))?;
         let fmt = if req.format == "wav" { "wav" } else { "mp3" };
@@ -727,5 +741,31 @@ async fn test_http_tts_endpoint(
             detected_version: None,
             details: None,
         }),
+    }
+}
+
+#[cfg(test)]
+mod endpoint_join_tests {
+    use super::*;
+
+    #[test]
+    fn endpoints_preserve_last_segment_without_trailing_slash() {
+        let v1 = reqwest::Url::parse("https://api.openai.com/v1").unwrap();
+        assert_eq!(
+            speech_endpoint(&v1).unwrap().as_str(),
+            "https://api.openai.com/v1/audio/speech"
+        );
+        assert_eq!(
+            voices_endpoint(&v1).unwrap().as_str(),
+            "https://api.openai.com/v1/audio/voices"
+        );
+        let proxy = reqwest::Url::parse("https://gw.example/elevenlabs").unwrap();
+        assert_eq!(
+            base_with_trailing_slash(&proxy)
+                .join("v1/voices")
+                .unwrap()
+                .as_str(),
+            "https://gw.example/elevenlabs/v1/voices"
+        );
     }
 }

@@ -37,9 +37,23 @@ pub(crate) const BODY_SNIPPET_MAX: usize = 500;
 /// Cap on bytes buffered from an error response body before clipping to
 /// [`BODY_SNIPPET_MAX`], so an oversized HTML/dump error page cannot bloat RAM.
 pub(crate) const ERROR_BODY_CAP: usize = 64 * 1024;
+/// Hard cap on JSON response bodies from Jira/Confluence endpoints (16 MiB,
+/// matching `linear.rs`).
+pub(crate) const JSON_BODY_CAP: usize = 16 * 1024 * 1024;
 /// Longest rate-limit wait a READ absorbs (once) before the error names the
 /// wait instead — the same bound the git providers' client retries within.
 pub(crate) const RATE_LIMIT_RETRY_MAX: Duration = Duration::from_secs(10);
+
+/// Stream a `reqwest::Response` into JSON while enforcing [`JSON_BODY_CAP`].
+pub(crate) async fn read_json_capped<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    what: &str,
+) -> Result<T> {
+    let bytes = otto_netguard::read_bytes_capped(resp, JSON_BODY_CAP)
+        .await
+        .map_err(|e| Error::Upstream(format!("{what}: {e}")))?;
+    serde_json::from_slice(&bytes).map_err(|e| Error::Upstream(format!("{what} parse: {e}")))
+}
 
 /// Stream at most `max_bytes` from `resp` and decode lossily as UTF-8.
 pub(crate) async fn read_text_capped(mut resp: reqwest::Response, max_bytes: usize) -> String {
@@ -208,7 +222,7 @@ fn build_client_for(https_only: bool, allow_loopback: bool) -> reqwest::Client {
         .https_only(https_only)
         .redirect(atlassian_redirect_policy(allow_loopback))
         .build()
-        .unwrap_or_default()
+        .expect("build hardened Atlassian reqwest client")
 }
 
 static ATTACHMENT_HOP_CLIENTS: [OnceLock<reqwest::Client>; 4] = [
@@ -238,7 +252,7 @@ pub(crate) fn build_attachment_hop_client(
                 .https_only(https_only)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .unwrap_or_default()
+                .expect("build hardened Atlassian attachment hop reqwest client")
         })
         .clone()
 }
@@ -825,5 +839,38 @@ mod tests {
             .unwrap();
         let text = read_text_capped(resp, 1024).await;
         assert_eq!(text.len(), 1024);
+    }
+
+    #[tokio::test]
+    async fn read_json_capped_rejects_oversized_response_fast() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let declared = JSON_BODY_CAP + 4096;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+            }
+        });
+
+        let client = build_client_for(false, true);
+        let resp = client
+            .get(format!("http://{addr}/rest/api/3/search"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_json_capped::<serde_json::Value>(resp, "jira search")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Upstream(ref m) if m.contains("exceeds")),
+            "{err:?}"
+        );
     }
 }

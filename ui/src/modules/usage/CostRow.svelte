@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from '../../lib/components/Icon.svelte';
   import { formatCount, formatUsd } from '../../lib/metric-format';
+  import { INT_FMT } from '../../lib/dateFmt';
   import { usageUi } from './usageUiState.svelte';
 
   let { label, sub, cost, tokens, share, title, action }: {
@@ -26,7 +27,7 @@
     <div class="track" aria-hidden="true"><span class="bar" style:inline-size={share + '%'}></span></div>
     <span>{percent}</span>
   </div>
-  <span class="bar-cost" title={tokens.toLocaleString() + ' tokens'}>{amount}</span>
+  <span class="bar-cost" title={INT_FMT.format(tokens) + ' tokens'}>{amount}</span>
   {#if action}<Icon name="chevronRight" size={12} />{/if}
 </div>
 

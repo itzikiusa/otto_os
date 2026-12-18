@@ -391,6 +391,7 @@ impl ReqwestFetcher {
     /// rather than ever falling back to an unhardened `reqwest::Client::default()`.
     pub fn new() -> Result<Self, reqwest::Error> {
         let client = otto_netguard::guarded_client_builder()
+            .https_only(true)
             .connect_timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self { client })
@@ -538,9 +539,10 @@ async fn install_inner(
             return Err(format!("unexpected archive size {n} (pinned {})", pin.size));
         }
     }
-    let mut file = tokio::fs::File::create(part)
+    let file = tokio::fs::File::create(part)
         .await
         .map_err(|e| format!("create {}: {e}", part.display()))?;
+    let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut hasher = Sha256::new();
     let mut last_tick = Instant::now();
     loop {
@@ -554,7 +556,8 @@ async fn install_inner(
             return Err("archive is larger than the pinned size".into());
         }
         hasher.update(&chunk);
-        file.write_all(&chunk)
+        writer
+            .write_all(&chunk)
             .await
             .map_err(|e| format!("write archive: {e}"))?;
         if last_tick.elapsed() >= PROGRESS_EVERY {
@@ -562,10 +565,11 @@ async fn install_inner(
             progress(job);
         }
     }
-    file.flush()
+    writer
+        .flush()
         .await
         .map_err(|e| format!("flush archive: {e}"))?;
-    drop(file);
+    drop(writer);
     progress(job);
 
     job.state = InstallState::Verifying;
@@ -835,6 +839,20 @@ mod tests {
     fn reqwest_fetcher_new_returns_result_with_guarded_client() {
         let fetcher = ReqwestFetcher::new();
         assert!(fetcher.is_ok(), "guarded client builder should succeed");
+    }
+
+    #[tokio::test]
+    async fn reqwest_fetcher_rejects_plain_http_urls() {
+        let fetcher = ReqwestFetcher::new().unwrap();
+        let err = fetcher
+            .open("http://8.8.8.8/chrome.zip")
+            .await
+            .err()
+            .expect("plain http download URL must be rejected");
+        assert!(
+            err.to_ascii_lowercase().contains("https") || err.contains("builder"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

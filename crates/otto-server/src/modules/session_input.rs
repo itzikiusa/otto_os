@@ -241,9 +241,13 @@ pub(crate) async fn broadcast_sessions(
                     .map_err(|e| Error::Internal(format!("broadcast target lookup: {e}")))?;
                 matched_ids.extend(rows);
             }
+            let mut loaded = otto_state::SessionsRepo::new(ctx.pool.clone())
+                .get_many(&matched_ids)
+                .await
+                .unwrap_or_default();
             let mut candidates = Vec::with_capacity(matched_ids.len());
             for id in matched_ids {
-                if let Ok(session) = ctx.manager.get(&id).await {
+                if let Some(session) = loaded.remove(&id) {
                     if session.workspace_id == *ws_id
                         && !session.archived
                         && is_live_agent_for(&authority, who.agent, &session)

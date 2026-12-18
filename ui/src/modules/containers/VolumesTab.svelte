@@ -1,3 +1,7 @@
+<script lang="ts" module>
+  const VOL_COLLATOR = new Intl.Collator();
+</script>
+
 <script lang="ts">
   // Volumes tab: list local Docker volumes, inspect mountpoint/labels, delete
   // individual volumes, or prune unused volumes. All destructive actions gate
@@ -51,7 +55,7 @@
   let page = $state(1);
   let busyName = $state<string | null>(null);
   let pruning = $state(false);
-  let inspected = $state<VolumeSummary | null>(null);
+  let inspected = $state.raw<VolumeSummary | null>(null);
 
   $effect(() => {
     void contextKey;
@@ -89,15 +93,15 @@
       dec.sort((a, b) => (a.ts - b.ts) * dir);
       return dec.map((d) => d.v);
     }
-    return [...list].sort((a, b) => {
-      if (sortKey === 'driver') return a.driver.localeCompare(b.driver) * dir;
+    return list.sort((a, b) => {
+      if (sortKey === 'driver') return VOL_COLLATOR.compare(a.driver, b.driver) * dir;
       if (sortKey === 'status') return (usageRank(a) - usageRank(b)) * dir;
       if (sortKey === 'size') {
         const sa = a.size_bytes != null && a.size_bytes >= 0 ? a.size_bytes : -1;
         const sb = b.size_bytes != null && b.size_bytes >= 0 ? b.size_bytes : -1;
         return (sa - sb) * dir;
       }
-      return a.name.localeCompare(b.name) * dir;
+      return VOL_COLLATOR.compare(a.name, b.name) * dir;
     });
   });
   const paged = $derived(paginateItems(visible, page, RESOURCE_PAGE_SIZE));

@@ -282,6 +282,7 @@ pub async fn assist(
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         return Err(ApiError(Error::Internal(format!("db_assist dir: {e}"))));
     }
+    set_private_dir_mode(&dir).await;
     let schema_md = ctx
         .db_explorer
         .schema_context(&conn_id, &user.id, node.as_deref())
@@ -300,8 +301,8 @@ pub async fn assist(
         }
     }
     let q_path = dir.join("q");
-    let _ = tokio::fs::write(&q_path, q_script_body(daemon_port(), &assist_id, &key)).await;
-    make_executable(&q_path).await;
+    let _ =
+        write_private_executable(&q_path, &q_script_body(daemon_port(), &assist_id, &key)).await;
 
     let dir_str = dir.to_string_lossy().to_string();
     // RC1 fix: trust the dir BEFORE the turn so the PTY never stalls on the
@@ -520,7 +521,9 @@ pub async fn query_tool(
         .get("x-assist-key")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    if presented.is_empty() || presented != entry.key {
+    if presented.is_empty()
+        || !crate::routes::channel_webhook::ct_eq(presented.as_bytes(), entry.key.as_bytes())
+    {
         return Err(ApiError(Error::Unauthorized));
     }
 
@@ -572,15 +575,34 @@ fn daemon_port() -> u16 {
         .unwrap_or(7700)
 }
 
-/// `chmod 0755` the `q` script so the agent can run `./q`.
-async fn make_executable(path: &std::path::Path) {
+/// Restrict `dir` to owner-only (`0o700`) on Unix so the assist workspace and
+/// `./q` key never leak to other local users.
+async fn set_private_dir_mode(dir: &std::path::Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).await;
+        let _ = tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await;
     }
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = dir;
+}
+
+/// Write `./q` with owner-only `0o700` permissions from creation (no world-readable window).
+async fn write_private_executable(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o700);
+    let mut file = opts.open(path).await?;
+    file.write_all(body.as_bytes()).await?;
+    file.flush().await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await;
+    }
+    Ok(())
 }
 
 async fn read_trimmed(path: &std::path::Path) -> Option<String> {
@@ -1061,5 +1083,72 @@ mod tests {
     fn first_line_picks_first_nonempty() {
         assert_eq!(first_line("\n\n  hello \nworld"), "hello");
         assert_eq!(first_line("   "), "Done.");
+    }
+
+    #[tokio::test]
+    async fn private_assist_files_use_0700_and_query_tool_rejects_bad_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("assist-dir");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        set_private_dir_mode(&dir).await;
+        let q = dir.join("q");
+        write_private_executable(&q, "#!/bin/sh\necho ok\n")
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dmode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let qmode = std::fs::metadata(&q).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dmode, 0o700, "dir mode {dmode:o}");
+            assert_eq!(qmode, 0o700, "q mode {qmode:o}");
+        }
+        assert!(crate::routes::channel_webhook::ct_eq(
+            b"secret-assist-key",
+            b"secret-assist-key"
+        ));
+        assert!(!crate::routes::channel_webhook::ct_eq(
+            b"secret-assist-key",
+            b"wrong-assist-key"
+        ));
+        assert!(!crate::routes::channel_webhook::ct_eq(
+            b"",
+            b"secret-assist-key"
+        ));
+
+        let pool = crate::test_support::mem_pool().await;
+        let ctx = ServerCtx::for_tests(&pool, tmp.path().join("data")).await;
+        let aid: Id = "a-bad-key".into();
+        ctx.db_assist.lock().unwrap().insert(
+            aid.clone(),
+            DbAssistEntry {
+                dir,
+                key: "expected-key".into(),
+                session_id: "s".into(),
+                connection_id: "c".into(),
+                workspace_id: "w".into(),
+                provider: "claude".into(),
+                user_id: "u".into(),
+                node: None,
+                poll: None,
+            },
+        );
+        for bad in [None, Some(""), Some("wrong-key")] {
+            let mut h = HeaderMap::new();
+            if let Some(v) = bad {
+                h.insert("x-assist-key", v.parse().unwrap());
+            }
+            let err = query_tool(
+                Path(aid.clone()),
+                State(ctx.clone()),
+                h,
+                Json(QueryToolReq {
+                    sql: "SELECT 1".into(),
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err.0, Error::Unauthorized), "{bad:?}: {:?}", err.0);
+        }
     }
 }

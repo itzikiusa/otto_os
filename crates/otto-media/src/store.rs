@@ -771,6 +771,36 @@ impl MediaStore {
             .collect()
     }
 
+    pub async fn list_tts_clips_in_workspaces(
+        &self,
+        workspace_ids: &[Id],
+        limit: i64,
+    ) -> Result<Vec<TtsClip>> {
+        if workspace_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, 200);
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT * FROM media_tts_clips WHERE workspace_id IN (",
+        );
+        {
+            let mut sep = qb.separated(", ");
+            for id in workspace_ids {
+                sep.push_bind(id);
+            }
+        }
+        qb.push(") ORDER BY created_at DESC, id DESC LIMIT ");
+        qb.push_bind(limit);
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("media.tts_clips.list_in_workspaces"))?;
+        rows.iter()
+            .map(|r| row_tts_clip(r).map(|rec| rec.clip))
+            .collect()
+    }
+
     pub async fn set_tts_clip_exported(&self, id: &str, exported_path: &str) -> Result<()> {
         sqlx::query("UPDATE media_tts_clips SET exported_path = ? WHERE id = ?")
             .bind(exported_path)

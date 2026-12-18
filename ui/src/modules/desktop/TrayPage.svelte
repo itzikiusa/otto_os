@@ -143,7 +143,7 @@
 
   // The supervisor's diagnosis + Restart, mirrored from the offline screen
   // (error-handling-5-01): a wedged daemon is recoverable from the menu bar.
-  let daemonReport = $state<DaemonReport | null>(null);
+  let daemonReport = $state.raw<DaemonReport | null>(null);
   const daemonDetail = $derived(offlineDetail(daemonReport));
   let restarting = $state(false);
   let restartError = $state('');

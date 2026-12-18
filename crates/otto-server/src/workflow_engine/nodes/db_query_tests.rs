@@ -385,3 +385,89 @@ async fn a_stored_db_query_write_migrates_and_still_runs() {
     let run = repo.get_run(&run.id).await.unwrap();
     assert_eq!(run.status, RunStatus::Success, "{:?}", run.error);
 }
+
+#[tokio::test]
+async fn db_and_broker_steps_enforce_database_feature_grant() {
+    use otto_core::domain::{Capability, Feature};
+
+    let mut f = NodeFixture::new().await;
+    let ch = clickhouse().await;
+    let conn = connection(&f, &ch, Environment::Dev, false).await;
+
+    let editor = otto_state::UsersRepo::new(f.ctx.pool.clone())
+        .create("wf_ed", "x", "WF Editor", false)
+        .await
+        .unwrap();
+    let grants = otto_state::GrantsRepo::new(f.ctx.pool.clone())
+        .with_opt_cache(f.ctx.auth_cache.grant_cache());
+    grants
+        .set_grants(
+            &editor.id,
+            &[
+                (Feature::Workflows, Capability::Edit),
+                (Feature::Database, Capability::None),
+            ],
+        )
+        .await
+        .unwrap();
+    f.user = editor.clone();
+
+    let err = f
+        .run(
+            step(
+                "db_query",
+                json!({"connection_id": conn, "statement": "SELECT 1"}),
+            ),
+            json!({}),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, otto_core::Error::Forbidden(_)), "{err:?}");
+
+    let err = f
+        .run(
+            step(
+                "db_execute",
+                json!({"connection_id": conn, "statement": "INSERT INTO t VALUES (1)", "allow_write": {"by": "root", "at": "2026-12-08"}}),
+            ),
+            json!({}),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, otto_core::Error::Forbidden(_)), "{err:?}");
+
+    let err = f
+        .run(
+            step(
+                "broker_peek",
+                json!({"cluster_id": "c1", "topic": "orders"}),
+            ),
+            json!({}),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, otto_core::Error::Forbidden(_)), "{err:?}");
+
+    // Upgrading Database to View still forbids db_execute (requires Edit).
+    grants
+        .set_grants(
+            &editor.id,
+            &[
+                (Feature::Workflows, Capability::Edit),
+                (Feature::Database, Capability::View),
+            ],
+        )
+        .await
+        .unwrap();
+    let err = f
+        .run(
+            step(
+                "db_execute",
+                json!({"connection_id": conn, "statement": "INSERT INTO t VALUES (1)", "allow_write": {"by": "root", "at": "2026-12-08"}}),
+            ),
+            json!({}),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, otto_core::Error::Forbidden(_)), "{err:?}");
+}

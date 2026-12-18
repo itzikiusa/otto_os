@@ -212,14 +212,7 @@ pub async fn summary(ctx: &dyn RoomsCtx, owner: &str, id: String) -> Result<Reca
     .await
     .map_err(|e| Error::Internal(e.to_string()))??;
     let through = events.last().and_then(|e| e["seq"].as_u64()).unwrap_or(0);
-    let (generation, snapshot) = {
-        let mut s = archive.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.summary_generation += 1;
-        s.metadata.summary_status = RecapSummaryStatus::Running;
-        s.metadata.summary_error = None;
-        (s.summary_generation, s.metadata.clone())
-    };
-    persist_metadata_snapshot(archive.clone(), generation, snapshot).await?;
+    let generation = begin_summary_persist(&archive).await?;
     let task_archive = archive.clone();
     let task = tokio::spawn(async move {
         let archive = task_archive;
@@ -259,6 +252,25 @@ pub async fn cancel_summary(ctx: &dyn RoomsCtx, owner: &str, id: &str) -> Result
 /// without holding `archive.state` across disk I/O / `fsync`. If a newer
 /// generation superseded `generation` before or during the write, the latest
 /// metadata snapshot wins on disk so stale writes never clobber a cancel.
+async fn begin_summary_persist(archive: &std::sync::Arc<archive::Archive>) -> Result<u64> {
+    let (generation, snapshot) = {
+        let mut s = archive.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.summary_generation += 1;
+        s.metadata.summary_status = RecapSummaryStatus::Running;
+        s.metadata.summary_error = None;
+        (s.summary_generation, s.metadata.clone())
+    };
+    if let Err(e) = persist_metadata_snapshot(archive.clone(), generation, snapshot).await {
+        let mut s = archive.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.summary_generation == generation {
+            s.metadata.summary_status = RecapSummaryStatus::Error;
+            s.metadata.summary_error = Some(e.public_message());
+        }
+        return Err(e);
+    }
+    Ok(generation)
+}
+
 async fn persist_metadata_snapshot(
     archive: std::sync::Arc<archive::Archive>,
     generation: u64,
@@ -533,5 +545,22 @@ mod tests {
             .metadata
             .clone();
         assert_eq!(meta.summary_status, RecapSummaryStatus::Error);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn begin_summary_persist_marks_error_when_metadata_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = archive::Store::open(dir.path().join("archives")).unwrap();
+        let arch = store.create(sample_metadata("alice")).unwrap();
+        std::fs::set_permissions(&arch.path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = begin_summary_persist(&arch).await;
+        let _ = std::fs::set_permissions(&arch.path, std::fs::Permissions::from_mode(0o755));
+        assert!(res.is_err());
+        let meta = arch.metadata();
+        assert_eq!(meta.summary_status, RecapSummaryStatus::Error);
+        assert!(meta.summary_error.is_some());
     }
 }

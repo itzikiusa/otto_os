@@ -80,3 +80,72 @@ impl super::UsageTailer {
         });
     }
 }
+
+/// Extract a Claude Code session UUID embedded in a Claude scratchpad working
+/// directory such as `/tmp/claude-501/-Users-u-repo/<claude-uuid>/scratchpad/...`
+/// or `/private/tmp/claude-501/-Users-u-repo/<claude-uuid>/...`.
+///
+/// When a Claude session inside Otto spawns `codex exec` or `agy` in its own
+/// scratchpad directory, this lets the usage tailer attribute that child run
+/// back to the initiating Otto Claude session even if the child finished
+/// between process-tree sweeps.
+pub(super) fn extract_claude_scratchpad_session_id(cwd: &str) -> Option<String> {
+    let parts: Vec<&str> = cwd.split('/').filter(|p| !p.is_empty()).collect();
+    for (idx, part) in parts.iter().enumerate() {
+        if part.starts_with("claude-") && part[7..].chars().all(|c| c.is_ascii_digit()) {
+            // Layout: .../claude-<uid>/<encoded-project>/<claude-session-uuid>/...
+            if let Some(&candidate) = parts.get(idx + 2) {
+                if is_uuid_like(candidate) {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_uuid_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &c) in b.iter().enumerate() {
+        match i {
+            8 | 13 | 18 | 23 => {
+                if c != b'-' {
+                    return false;
+                }
+            }
+            _ => {
+                if !c.is_ascii_hexdigit() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_claude_uuid_from_scratchpad_cwds() {
+        assert_eq!(
+            extract_claude_scratchpad_session_id(
+                "/private/tmp/claude-501/-Users-itziklavon-otto-os/d49a2d07-d0e1-4ec0-88c3-a2567038a29e/scratchpad/proj"
+            )
+            .as_deref(),
+            Some("d49a2d07-d0e1-4ec0-88c3-a2567038a29e")
+        );
+        assert_eq!(
+            extract_claude_scratchpad_session_id("/tmp/claude-501/s/565921739761/scratchpad"),
+            None
+        );
+        assert_eq!(
+            extract_claude_scratchpad_session_id("/Users/itziklavon/otto_os"),
+            None
+        );
+    }
+}

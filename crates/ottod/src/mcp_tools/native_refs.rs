@@ -137,15 +137,29 @@ pub(super) async fn resolve_native_refs(
     if !out.is_object() {
         out = json!({});
     }
-    for (arg, kind, reference) in plan {
+    let build_path = |arg: &str, kind: &str, reference: Option<&str>| {
         let mut path = format!("/refs/resolve?kind={}&arg={}", seg(kind), seg(arg));
-        if let Some(r) = &reference {
+        if let Some(r) = reference {
             path.push_str(&format!("&ref={}", seg(r)));
         }
         if let Some(ws) = ctx.workspace_id.as_deref().filter(|s| !s.is_empty()) {
             path.push_str(&format!("&prefer_workspace_id={}", seg(ws)));
         }
-        let v = match ctx.get_json(&path).await {
+        path
+    };
+    let responses: Vec<(&'static str, &'static str, Result<Value, String>)> = if plan.len() > 1 {
+        let futs = plan.into_iter().map(|(arg, kind, reference)| {
+            let path = build_path(arg, kind, reference.as_deref());
+            async move { (arg, kind, ctx.get_json(&path).await) }
+        });
+        futures_util::future::join_all(futs).await
+    } else {
+        let (arg, kind, reference) = plan.into_iter().next().unwrap();
+        let path = build_path(arg, kind, reference.as_deref());
+        vec![(arg, kind, ctx.get_json(&path).await)]
+    };
+    for (arg, kind, res) in responses {
+        let v = match res {
             Ok(v) => v,
             // The daemon could not be reached at all: pass the reference
             // through untouched so the call's own argument checks — and then

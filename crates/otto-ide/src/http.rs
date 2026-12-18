@@ -144,7 +144,7 @@ impl IntoResponse for ApiErr {
         }
         let problem = Problem {
             code: self.0.code().to_string(),
-            message: self.0.to_string(),
+            message: self.0.public_message(),
         };
         (status, Json(problem)).into_response()
     }
@@ -879,6 +879,24 @@ mod tests {
                 .status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test]
+    async fn api_err_uses_public_message_without_sentinel_or_internal_leaks() {
+        let public_resp = ApiErr(Error::internal_public("scanner unavailable")).into_response();
+        assert_eq!(public_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(public_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["message"], "scanner unavailable");
+
+        let private_resp = ApiErr(Error::Internal("/secret/path".into())).into_response();
+        let bytes = axum::body::to_bytes(private_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["message"], "internal server error");
     }
 
     /// A sub-folder that fails after the root listing succeeded is left out, whatever the

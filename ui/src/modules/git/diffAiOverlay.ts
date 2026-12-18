@@ -6,6 +6,8 @@
 import type { Finding, FindingSeverity, ReviewComment } from '../../lib/api/types';
 import type { BadgeTone } from '../../lib/status';
 
+const OVERLAY_KEY_COLLATOR = new Intl.Collator();
+
 export type AiOverlaySeverity = ReviewComment['severity'] | FindingSeverity;
 
 export type AiOverlayItem =
@@ -212,7 +214,7 @@ export function buildAiOverlayIndex(
   }
 
   const sortItems = (list: AiOverlayItem[]): void => {
-    list.sort((a, b) => severityRank(a.severity) - severityRank(b.severity) || a.key.localeCompare(b.key));
+    list.sort((a, b) => severityRank(a.severity) - severityRank(b.severity) || OVERLAY_KEY_COLLATOR.compare(a.key, b.key));
   };
   for (const list of byLine.values()) sortItems(list);
   for (const list of fileLevel.values()) sortItems(list);

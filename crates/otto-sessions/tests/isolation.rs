@@ -140,13 +140,15 @@ async fn seed_workspace(pool: &DbPool, ws_id: &str) {
 }
 
 async fn set_member(pool: &DbPool, ws_id: &str, user_id: &str, role: &str) {
-    sqlx::query("INSERT INTO workspace_members (workspace_id, user_id, role) VALUES (?, ?, ?)")
-        .bind(ws_id)
-        .bind(user_id)
-        .bind(role)
-        .execute(pool)
-        .await
-        .expect("set member");
+    sqlx::query(
+        "INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role) VALUES (?, ?, ?)",
+    )
+    .bind(ws_id)
+    .bind(user_id)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("set member");
 }
 
 /// Insert a session row owned by `created_by` and return its id.
@@ -237,13 +239,13 @@ async fn non_owner_editor_forbidden_on_all_controls() {
     }
 }
 
-/// The **owner** can act on their own session (not 403).
+/// The **owner** (holding at least `editor`) can act on their own session (not 403).
 #[tokio::test]
 async fn owner_can_control_own_session() {
     let pool = mem_pool().await;
     seed_user(&pool, "alice", false).await;
     seed_workspace(&pool, "ws1").await;
-    set_member(&pool, "ws1", "alice", "viewer").await; // even a mere viewer-owner
+    set_member(&pool, "ws1", "alice", "editor").await;
 
     let repo = SessionsRepo::new(pool.clone());
     let sid = insert_session(&repo, "ws1", "alice").await;
@@ -264,6 +266,27 @@ async fn owner_can_control_own_session() {
             status,
             StatusCode::FORBIDDEN,
             "owner alice must not be forbidden on {method} {uri}"
+        );
+    }
+
+    // Demoting the owner to `viewer` preserves read-only access (GET) while
+    // blocking mutating routes (PATCH/archive/unarchive).
+    set_member(&pool, "ws1", "alice", "viewer").await;
+    assert_ne!(
+        status_as(&app, &alice, Method::GET, &format!("/sessions/{sid}")).await,
+        StatusCode::FORBIDDEN,
+        "viewer-owner alice retains read access"
+    );
+    for (method, uri) in [
+        (Method::PATCH, format!("/sessions/{sid}")),
+        (Method::POST, format!("/sessions/{sid}/archive")),
+        (Method::POST, format!("/sessions/{sid}/unarchive")),
+    ] {
+        let status = status_as(&app, &alice, method.clone(), &uri).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "demoted viewer-owner alice must get 403 on {method} {uri}"
         );
     }
 }

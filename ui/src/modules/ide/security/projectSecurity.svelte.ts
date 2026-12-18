@@ -104,7 +104,7 @@ export function resetSecurityUiStateForTests(): void {
  *  status strip and the editor gutter: the latest security scan's findings (IdePage) and the
  *  Jenkins controller linter's errors per file (ide/jenkins, source "Jenkins"). */
 class ProjectProblems {
-  security = $state<IdeDiagnostic[]>([]);
+  security = $state.raw<IdeDiagnostic[]>([]);
   jenkins = $state<Record<string, IdeDiagnostic[]>>({});
 
   get problems(): IdeDiagnostic[] {

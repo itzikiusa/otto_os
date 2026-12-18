@@ -23,7 +23,8 @@ impl Default for ScoreWeights {
 
 impl ScoreWeights {
     /// The node's `scoring` overrides over the defaults. A missing or
-    /// non-integer weight keeps its default.
+    /// non-integer weight keeps its default; configured weights are clamped to
+    /// `0..=100` so extreme or negative inputs cannot overflow or reward bugs.
     pub fn from_params(p: &Value) -> Self {
         let d = Self::default();
         let weight = |key: &str, default: i64| -> i64 {
@@ -31,6 +32,7 @@ impl ScoreWeights {
                 .and_then(|s| s.get(key))
                 .and_then(Value::as_i64)
                 .unwrap_or(default)
+                .clamp(0, 100)
         };
         Self {
             bug: weight("bug", d.bug),
@@ -48,7 +50,14 @@ pub fn review_score(bugs: u64, warns: u64, infos: u64, w: ScoreWeights, no_chang
     if no_changes {
         return 0;
     }
-    (100 - bugs as i64 * w.bug - warns as i64 * w.warn - infos as i64 * w.info).clamp(0, 100)
+    let bugs_i = i64::try_from(bugs).unwrap_or(i64::MAX);
+    let warns_i = i64::try_from(warns).unwrap_or(i64::MAX);
+    let infos_i = i64::try_from(infos).unwrap_or(i64::MAX);
+    let penalty = bugs_i
+        .saturating_mul(w.bug.clamp(0, 100))
+        .saturating_add(warns_i.saturating_mul(w.warn.clamp(0, 100)))
+        .saturating_add(infos_i.saturating_mul(w.info.clamp(0, 100)));
+    100i64.saturating_sub(penalty).clamp(0, 100)
 }
 
 /// The gate's score for one target: the review's own score, averaged with
@@ -422,5 +431,61 @@ mod tests {
             assert_eq!(blocked.reason, "1 must-fix finding(s) remain open");
             assert!(review_verdict("done", true, false, 0, score, 80, "main").passed);
         }
+    }
+
+    #[test]
+    fn extreme_and_negative_weights_and_counts_never_overflow_or_reward_bugs() {
+        let w_max = ScoreWeights::from_params(&json!({
+            "scoring": { "bug": i64::MAX, "warn": i64::MAX, "info": i64::MAX }
+        }));
+        assert_eq!(
+            w_max,
+            ScoreWeights {
+                bug: 100,
+                warn: 100,
+                info: 100
+            }
+        );
+        assert_eq!(review_score(u64::MAX, u64::MAX, u64::MAX, w_max, false), 0);
+        assert_eq!(
+            review_score(
+                u64::MAX,
+                0,
+                0,
+                ScoreWeights {
+                    bug: i64::MAX,
+                    warn: 0,
+                    info: 0
+                },
+                false
+            ),
+            0
+        );
+
+        let w_neg = ScoreWeights::from_params(&json!({
+            "scoring": { "bug": -10, "warn": -5, "info": -1 }
+        }));
+        assert_eq!(
+            w_neg,
+            ScoreWeights {
+                bug: 0,
+                warn: 0,
+                info: 0
+            }
+        );
+        assert_eq!(
+            review_score(
+                5,
+                3,
+                2,
+                ScoreWeights {
+                    bug: -10,
+                    warn: -5,
+                    info: -1
+                },
+                false
+            ),
+            100
+        );
     }
 }

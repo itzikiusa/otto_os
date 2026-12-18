@@ -15,7 +15,6 @@ mod web_sinks;
 mod tests;
 
 use super::super::eval::MethodAnalysis;
-use super::contains_any;
 use analyzer::Analyzer;
 use scanner::{split_statements, StmtKind};
 
@@ -364,5 +363,7 @@ pub(crate) fn analyze_zig_framework_source(source: &str) -> Vec<((u64, u64), Met
 
 /// Cheap prefilter: false means the Zig source provably contains no modeled sink token.
 pub(crate) fn might_contain_zig_sink(src: &str) -> bool {
-    contains_any(src, SINK_TOKENS)
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| super::build_ac(SINK_TOKENS))
+        .is_match(src)
 }

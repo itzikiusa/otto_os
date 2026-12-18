@@ -8,6 +8,7 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { plural } from '../../lib/plural';
   import { rel } from '../../lib/stores/now.svelte';
+  import { fmtLocalDateTime } from '../../lib/dateFmt';
   import { buildTimeline, type TimelineEvent } from './prTimeline';
 
   interface Props {
@@ -53,7 +54,7 @@
               {:else if ev.kind === 'changes'} requested changes
               {:else if ev.kind === 'closed'}{ev.state === 'merged' ? 'Merged' : 'Closed without merging'}
               {/if}
-              <span class="dim at" title={new Date(ev.at).toLocaleString()}>{rel(ev.at)}</span>
+              <span class="dim at" title={fmtLocalDateTime(ev.at)}>{rel(ev.at)}</span>
             </div>
             {#if ev.kind === 'commits'}
               <ul class="commits">

@@ -54,6 +54,7 @@ function monitor(transport: Transport) {
       polls.push(p);
       return { stop() { p.stopped = true; } };
     } },
+    '../../lib/pageActive.svelte': { syncPollerWithPageActive: () => () => {} },
     '../../lib/md': { renderMarkdownGfm: (md: string, opts?: { breaks?: boolean }) => (opts?.breaks ? md.replace(/\n/g, '<br>') : md) },
     '../../lib/stores/ui.svelte': { ui: { theme: 'system', accent: 'blue', resolvedScheme: 'light' } },
     '../../lib/toast.svelte': { toasts: { success: (t: string) => toasts.push(t), info: (t: string) => toasts.push(t) } },

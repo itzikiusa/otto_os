@@ -31,8 +31,10 @@ const MANIFEST_FILE: &str = ".otto-managed.json";
 pub fn merge_otto_region(existing: &str, new_block: &str) -> String {
     let region = format!("{START}\n{new_block}\n{END}");
 
-    if let (Some(start_idx), Some(end_idx)) = (existing.find(START), existing.find(END)) {
-        if start_idx < end_idx {
+    if let Some(start_idx) = existing.find(START) {
+        let search_from = start_idx + START.len();
+        if let Some(rel_end) = existing[search_from..].find(END) {
+            let end_idx = search_from + rel_end;
             let before = &existing[..start_idx];
             let after = &existing[end_idx + END.len()..];
             return format!("{before}{region}{after}");
@@ -86,13 +88,16 @@ pub fn read_manifest_checked(skills_dir: &Path) -> io::Result<Vec<String>> {
 /// of a truncated one.
 pub fn write_manifest(skills_dir: &Path, names: &[String]) -> io::Result<()> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(skills_dir)?;
     let manifest = Manifest {
         skills: names.to_vec(),
     };
     let json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let tmp = skills_dir.join(format!("{MANIFEST_FILE}.{}.tmp", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = skills_dir.join(format!("{MANIFEST_FILE}.{}.{seq}.tmp", std::process::id()));
     let written = (|| {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(json.as_bytes())?;
@@ -179,5 +184,34 @@ mod tests {
         let names = vec!["a".to_string(), "b".to_string()];
         write_manifest(dir.path(), &names).unwrap();
         assert_eq!(read_manifest(dir.path()), names);
+    }
+
+    #[test]
+    fn stray_leading_end_marker_still_replaces_real_region() {
+        let existing = "stray <!-- OTTO:END -->\n<!-- OTTO:START -->\nold\n<!-- OTTO:END -->\ntail";
+        let out = merge_otto_region(existing, "fresh");
+        assert_eq!(
+            out,
+            "stray <!-- OTTO:END -->\n<!-- OTTO:START -->\nfresh\n<!-- OTTO:END -->\ntail"
+        );
+    }
+
+    #[test]
+    fn concurrent_write_manifest_never_clobbers_temp_file() {
+        let dir = TempDir::new().unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    for j in 0..10 {
+                        write_manifest(&p, &[format!("s-{i}-{j}")]).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(read_manifest_checked(dir.path()).unwrap().len(), 1);
     }
 }

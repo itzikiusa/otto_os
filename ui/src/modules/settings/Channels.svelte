@@ -194,14 +194,25 @@
     return () => {
       p.stop();
       if (statusPoll === p) statusPoll = null;
+      if (rescanTimer !== null) {
+        clearTimeout(rescanTimer);
+        rescanTimer = null;
+      }
     };
   });
+
+  let rescanTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Re-read health soon after a config change (the daemon's supervisor
    *  respawns listeners on its ~15 s rescan, so read again a bit later too). */
   function refreshStatusSoon(): void {
-    statusPoll?.now({ background: true });
-    setTimeout(() => statusPoll?.now({ background: true }), 16_000);
+    const poll = statusPoll;
+    poll?.now({ background: true });
+    if (rescanTimer !== null) clearTimeout(rescanTimer);
+    rescanTimer = setTimeout(() => {
+      rescanTimer = null;
+      if (statusPoll === poll) poll?.now({ background: true });
+    }, 16_000);
   }
 
   // Generation guard + owner: after a workspace switch the previous

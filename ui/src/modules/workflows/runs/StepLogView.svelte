@@ -12,17 +12,41 @@
 
   const WINDOW = 500;
   let query = $state('');
+  let activeQuery = $state('');
   let wrap = $state(true);
   let follow = $state(true);
   let preEl = $state<HTMLElement | null>(null);
+
+  $effect(() => {
+    const q = query;
+    if (!q.trim()) {
+      activeQuery = '';
+      return;
+    }
+    const t = setTimeout(() => { activeQuery = q; }, 120);
+    return () => clearTimeout(t);
+  });
+
+  let cachedLogsRef: readonly string[] | null = null;
+  let cachedLower: string[] = [];
+  function lowerLines(arr: readonly string[]): string[] {
+    if (cachedLogsRef === arr && cachedLower.length === arr.length) return cachedLower;
+    cachedLogsRef = arr;
+    cachedLower = arr.map((line) => line.toLowerCase());
+    return cachedLower;
+  }
 
   const recent = $derived(logs.length > WINDOW ? logs.slice(-WINDOW) : logs);
   // Filter across the FULL log when searching so earlier errors aren't hidden by
   // the tail window; cap displayed matches to WINDOW to keep the <pre> bounded.
   const matchInfo = $derived.by(() => {
-    const q = query.trim().toLowerCase();
+    const q = activeQuery.trim().toLowerCase();
     if (!q) return { lines: recent, totalMatches: recent.length, active: false };
-    const matched = logs.filter((line) => line.toLowerCase().includes(q));
+    const lower = lowerLines(logs);
+    const matched: string[] = [];
+    for (let i = 0; i < logs.length; i++) {
+      if (lower[i].includes(q)) matched.push(logs[i]);
+    }
     return {
       lines: matched.length > WINDOW ? matched.slice(-WINDOW) : matched,
       totalMatches: matched.length,
@@ -51,8 +75,16 @@
   /** The whole log, or every matching line while filtering (not just the shown window). */
   function copyLog(): void {
     const q = query.trim().toLowerCase();
-    const lines = q ? logs.filter((line) => line.toLowerCase().includes(q)) : logs;
-    void copyWithToast(lines.join('\n'), q ? 'Matching log lines' : 'Step log');
+    if (!q) {
+      void copyWithToast(logs.join('\n'), 'Step log');
+      return;
+    }
+    const lower = lowerLines(logs);
+    const lines: string[] = [];
+    for (let i = 0; i < logs.length; i++) {
+      if (lower[i].includes(q)) lines.push(logs[i]);
+    }
+    void copyWithToast(lines.join('\n'), 'Matching log lines');
   }
 
   function onScroll(): void {
@@ -84,7 +116,7 @@
     {#if filtered.length}
       <pre class="log-pre" class:nowrap={!wrap} bind:this={preEl} onscroll={onScroll}>{text}</pre>
     {:else}
-      <p class="none">No log lines match “{query}”.</p>
+      <p class="none">No log lines match “{activeQuery}”.</p>
     {/if}
   </div>
 {:else}

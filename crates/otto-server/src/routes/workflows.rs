@@ -1275,7 +1275,12 @@ pub async fn create_trigger(
         Value::Object(m) => Value::Object(m),
         _ => Value::Object(Default::default()),
     };
-    if req.kind == "webhook" && spec.get("token").and_then(Value::as_str).is_none() {
+    if req.kind == "webhook"
+        && spec
+            .get("token")
+            .and_then(Value::as_str)
+            .is_none_or(|t| t.trim().is_empty())
+    {
         let token = generate_webhook_token();
         if let Value::Object(obj) = &mut spec {
             obj.insert("token".into(), Value::String(token));
@@ -1373,21 +1378,58 @@ pub async fn delete_trigger(
 // Consumers: any external system that knows the workflow id + token.
 // ---------------------------------------------------------------------------
 
+fn wf_webhook_rate_limiter() -> &'static otto_channels::webhook::AuthRateLimiter {
+    static LIMITER: std::sync::OnceLock<otto_channels::webhook::AuthRateLimiter> =
+        std::sync::OnceLock::new();
+    LIMITER.get_or_init(otto_channels::webhook::AuthRateLimiter::default)
+}
+
 /// `POST /workflows/{id}/webhook/{token}` — start a workflow run. The bearer
 /// auth is NOT required; the token in the URL path IS the credential.
 /// The request body (if any, JSON) becomes the run input.
 pub async fn webhook_trigger(
     Path((wf_id, token)): Path<(Id, String)>,
     State(ctx): State<ServerCtx>,
+    client: Option<axum::extract::Extension<otto_sessions::share_throttle::ClientIp>>,
     body: axum::body::Bytes,
-) -> ApiResult<Json<WorkflowRun>> {
-    // Verify the token belongs to an enabled webhook trigger on this workflow.
-    let trigger = triggers(&ctx)
-        .find_webhook(&wf_id, &token)
-        .await
-        .map_err(|_| ApiError(Error::Unauthorized))?;
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let ip = crate::routes::channel_webhook::client_ip_key(client.as_ref().map(|c| &c.0));
+    let limiter = wf_webhook_rate_limiter();
+    let now = std::time::Instant::now();
+    if limiter.is_limited_at(&wf_id, &ip, now) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(otto_core::api::Problem {
+                code: "rate_limited".into(),
+                message: "too many failed webhook authentication attempts; retry later".into(),
+            }),
+        )
+            .into_response();
+    }
+    let trigger = match triggers(&ctx).find_webhook(&wf_id, &token).await {
+        Ok(t) => {
+            limiter.clear_ip(&wf_id, &ip);
+            t
+        }
+        Err(_) => {
+            limiter.record_failure_at(&wf_id, &ip, now);
+            return ApiError(Error::Unauthorized).into_response();
+        }
+    };
+    match run_webhook_trigger(&ctx, &wf_id, trigger, body).await {
+        Ok(run) => Json(run).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
 
-    let wf = repo(&ctx).get(&wf_id).await.map_err(ApiError)?;
+async fn run_webhook_trigger(
+    ctx: &ServerCtx,
+    wf_id: &Id,
+    trigger: WorkflowTrigger,
+    body: axum::body::Bytes,
+) -> ApiResult<WorkflowRun> {
+    let wf = repo(ctx).get(wf_id).await.map_err(ApiError)?;
     let ws = ctx
         .workspaces
         .get(&wf.workspace_id)
@@ -1434,7 +1476,7 @@ pub async fn webhook_trigger(
     // the same admission the schedule/event triggers and scheduled tasks use,
     // so a retrying CI caller can't stack concurrent runs (409 instead).
     let busy = "a run of this workflow is already in progress — retry once it finishes";
-    let admitted = triggers(&ctx)
+    let admitted = triggers(ctx)
         .claim_immediate_run(&trigger, &wf, &input)
         .await;
     let Some(run) = admitted.map_err(ApiError)? else {
@@ -1453,7 +1495,7 @@ pub async fn webhook_trigger(
         None,
     );
 
-    Ok(Json(run))
+    Ok(run)
 }
 
 // ---------------------------------------------------------------------------
@@ -2060,5 +2102,39 @@ mod approval_gate_tests {
         assert!(approval_ancestors(&graph, "implement").is_empty());
         assert!(approval_ancestors(&graph, "notify").is_empty());
         assert!(approval_ancestors(&graph, "missing").is_empty());
+    }
+
+    #[tokio::test]
+    async fn webhook_trigger_rate_limits_repeated_bad_tokens_with_429() {
+        use axum::extract::{Extension, Path, State};
+        use axum::http::StatusCode;
+        use otto_sessions::share_throttle::ClientIp;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = crate::test_support::mem_pool().await;
+        let ctx = crate::state::ServerCtx::for_tests(&pool, tmp.path().join("data")).await;
+        let wf_id: otto_core::Id = format!("wf-rl-{}", otto_core::new_id());
+        let ip = Extension(ClientIp {
+            ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 42)),
+            local: false,
+        });
+        for _ in 0..otto_channels::webhook::AUTH_FAIL_IP_LIMIT {
+            let resp = super::webhook_trigger(
+                Path((wf_id.clone(), "bad-token".into())),
+                State(ctx.clone()),
+                Some(ip),
+                axum::body::Bytes::new(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let limited = super::webhook_trigger(
+            Path((wf_id, "bad-token".into())),
+            State(ctx),
+            Some(ip),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }

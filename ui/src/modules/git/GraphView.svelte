@@ -4,7 +4,7 @@
   import { tick, untrack } from 'svelte';
   import { graphCache } from './graph-cache';
   import { rowMenu } from '../../lib/rowMenu';
-  import { plural } from '../../lib/plural';
+  import { plural } from '../../lib/plural'; import { fmtLocalDateTime } from '../../lib/dateFmt';
   import type { RepoStatusResp } from '../../lib/api/types';
   import { git } from '../../lib/stores/git.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -230,7 +230,7 @@
 
   function fmtDateTitle(iso: string): string {
     const d = new Date(iso);
-    return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
+    return Number.isNaN(d.getTime()) ? '' : fmtLocalDateTime(d);
   }
 
   // A file's history / blame or a compare (through `gitBridge`) takes the Detail pane while open.

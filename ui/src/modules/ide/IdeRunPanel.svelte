@@ -61,7 +61,7 @@
   let listMode = $state<'tests' | 'coverage'>('tests');
   let liveNow = $state(Date.now());
   /** A past session from the test history, shown instead of the run's own results. */
-  let historySession = $state<IdeTestSession | null>(null);
+  let historySession = $state.raw<IdeTestSession | null>(null); let historySelectSeq = 0;
   const phone = $derived(viewport.navDrawer);
   let phoneOpen = $state(false);
 
@@ -69,9 +69,7 @@
   $effect(() => {
     const id = ide.activeRun?.id ?? '';
     if (id && id !== lastActiveId) {
-      lastActiveId = id;
-      selectedRunId = id;
-      historySession = null;
+      lastActiveId = id; historySelectSeq++; selectedRunId = id; historySession = null;
     }
   });
 
@@ -126,7 +124,7 @@
 
   function toggleCoverageView(): void {
     if (!shownRun) return;
-    listMode = listMode === 'coverage' ? 'tests' : 'coverage';
+    historySelectSeq++; listMode = listMode === 'coverage' ? 'tests' : 'coverage';
     if (listMode === 'coverage') {
       showTestsPane = true;
       if (ideCoverage.runId !== shownRun.id) void ideCoverage.load(shownRun.id, resolveReportPath);
@@ -148,21 +146,16 @@
   }
 
   async function selectHistorySession(s: IdeTestSession, parentRunId: string): Promise<void> {
-    if (allRuns.some((r) => r.id === s.run_id)) {
-      selectedRunId = s.run_id;
-      historySession = null;
-      listMode = 'tests';
-      return;
-    }
+    const seq = ++historySelectSeq;
+    if (allRuns.some((r) => r.id === s.run_id)) { selectedRunId = s.run_id; historySession = null; listMode = 'tests'; return; }
     if (s.details_omitted || (s.tests.length === 0 && (s.total_tests ?? 0) > 0)) {
       try {
-        historySession = await api.get<IdeTestSession>(`/ide/runs/${encodeURIComponent(parentRunId)}/history/${encodeURIComponent(s.run_id)}`);
-        listMode = 'tests';
+        const full = await api.get<IdeTestSession>(`/ide/runs/${encodeURIComponent(parentRunId)}/history/${encodeURIComponent(s.run_id)}`);
+        if (seq === historySelectSeq) { historySession = full; listMode = 'tests'; }
         return;
-      } catch { /* fall back to summary */ }
+      } catch { if (seq !== historySelectSeq) return; }
     }
-    historySession = s;
-    listMode = 'tests';
+    if (seq === historySelectSeq) { historySession = s; listMode = 'tests'; }
   }
 
   async function openHistory(e: MouseEvent): Promise<void> {
@@ -549,7 +542,7 @@
   {:else}
     <header class="run-bar">
       {#if allRuns.length > 1}
-        <select class="input run-picker" dir="ltr" aria-label="Select run" value={shownRun.id} onchange={(e) => { selectedRunId = (e.currentTarget as HTMLSelectElement).value; historySession = null; }}>
+        <select class="input run-picker" dir="ltr" aria-label="Select run" value={shownRun.id} onchange={(e) => { historySelectSeq++; selectedRunId = (e.currentTarget as HTMLSelectElement).value; historySession = null; }}>
           {#each allRuns as r (r.id)}<option value={r.id}>{r.title} ({r.status})</option>{/each}
         </select>
       {:else}
@@ -560,7 +553,7 @@
       <Badge tone="neutral" variant="outline" label={(historySession ?? shownRun).runner} />
       {#if historySession}
         <Badge tone="neutral" variant="outline" label={`History · ${sessionTime(historySession)}`} />
-        <button type="button" class="run-pane-toggle" title="Return to latest run" onclick={() => (historySession = null)}>Latest</button>
+        <button type="button" class="run-pane-toggle" title="Return to latest run" onclick={() => { historySelectSeq++; historySession = null; }}>Latest</button>
       {/if}
       {#if hasCoverage}
         <button type="button" class="run-pane-toggle" class:is-on={coverageShown} aria-pressed={coverageShown} title={coverageShown ? 'Show the test results' : 'Show the coverage of each file'} onclick={toggleCoverageView} data-testid="ide-run-coverage-toggle">

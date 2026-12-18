@@ -9,6 +9,7 @@
   import Skeleton from '../../../lib/components/Skeleton.svelte';
   import { authedBlobUrl } from '../../../lib/api/client';
   import { flowAttachmentPath } from '../../../lib/api/thread-flows';
+  import { isHttpUrl } from '../../../lib/safeUrl';
   import FlowBadge from './FlowBadge.svelte';
   import FlowStoryEntry from './FlowStoryEntry.svelte';
   import { checkMeta, durationLabel, questionMeta, reviewRoundLabel, stepMeta } from './flowModel';
@@ -103,7 +104,7 @@
       </section>
     {/each}
     {#each story.tail as pr (pr.key)}
-      <p class="fst-event fst-pr" data-testid="flow-story-pr"><Icon name="pr" size={12} /><a href={pr.url} target="_blank" rel="noreferrer">#{pr.number} {pr.title}</a></p>
+      <p class="fst-event fst-pr" data-testid="flow-story-pr"><Icon name="pr" size={12} />{#if isHttpUrl(pr.url)}<a href={pr.url} target="_blank" rel="noreferrer">#{pr.number} {pr.title}</a>{:else}<span>#{pr.number} {pr.title}</span>{/if}</p>
     {/each}
   </section>
 {:else if !snap && threadFlows.sessionLookup[sessionId]?.loading}

@@ -810,7 +810,7 @@ fn is_allowed_standard_runner_command(runner: IdeRunnerKind, cmd: &str) -> bool 
         IdeRunnerKind::JavaJunit | IdeRunnerKind::Maven => matches!(cmd, "mvn" | "./mvnw"),
         IdeRunnerKind::Kotest => matches!(cmd, "mvn" | "./mvnw" | "gradle" | "./gradlew"),
         IdeRunnerKind::Gradle => matches!(cmd, "gradle" | "./gradlew"),
-        IdeRunnerKind::Shell => matches!(cmd, "bash" | "sh" | "bats"),
+        IdeRunnerKind::Shell => matches!(cmd, "bash" | "sh" | "zsh" | "bats"),
         IdeRunnerKind::Xcode => matches!(cmd, "xcodebuild" | "swift"),
         IdeRunnerKind::Flutter => matches!(cmd, "flutter" | "dart"),
         IdeRunnerKind::ReactNative => matches!(cmd, "npx" | "npm" | "yarn" | "pnpm"),

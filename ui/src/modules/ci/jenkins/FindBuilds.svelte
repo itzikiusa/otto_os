@@ -49,6 +49,7 @@
     if (!text) {
       res = null;
       error = '';
+      loading = false;
       return;
     }
     loading = true;

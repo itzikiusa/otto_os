@@ -183,8 +183,8 @@ pub use scheduled_tasks::{
     FinishRun, NewRun as NewScheduledRun, NewScheduledTask, ScheduledTaskPatch, ScheduledTasksRepo,
 };
 pub use sessions::{
-    DormantPass, NewSession, SessionListFilter, SessionScope, SessionsRepo, UsageAttrRow,
-    UsageDisplayNames, UsageLabelRow,
+    AdminSessionOverviewRow, DormantPass, NewSession, SessionListFilter, SessionScope,
+    SessionsRepo, UsageAttrRow, UsageDisplayNames, UsageLabelRow,
 };
 pub use settings::{
     otto_mcp_enabled_for, pr_draft_model_from, SettingsRepo, DEFAULT_PROVIDER_KEY,

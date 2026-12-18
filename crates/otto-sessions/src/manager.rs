@@ -224,6 +224,9 @@ struct CaptureProbe {
     /// Identity of the process generation whose first input this probe records.
     generation: Arc<()>,
     first_at: Option<std::time::SystemTime>,
+    /// Most recent real (non-terminal-reply) input moment; keeps the capture
+    /// window alive while a user composes a long prompt and re-arms on submit.
+    last_input_at: Option<std::time::SystemTime>,
     raw: Vec<u8>,
     notify: Arc<tokio::sync::Notify>,
 }
@@ -2431,6 +2434,8 @@ impl SessionManager {
         let probes = Arc::clone(&self.capture_probes);
         let in_flight = Arc::clone(&self.captures_in_flight);
         let id = session.id.clone();
+        let created_at = std::time::SystemTime::from(session.created_at);
+        let live = Arc::clone(&self.live);
         // codex/agy record a symlink-RESOLVED cwd (macOS `/var` → `/private/var`,
         // `/tmp` → `/private/tmp`) in their session files; the scans below compare
         // by exact string, so match the canonical form or a session launched from
@@ -2471,27 +2476,44 @@ impl SessionManager {
                     tokio::time::sleep(pause).await;
                 }
                 // Snapshot the probe (guard must not be held across awaits).
-                let Some((first_at, probe_text)) = probes
+                let Some((first_at, last_input_at, probe_text)) = probes
                     .get(&id)
                     .filter(|p| Arc::ptr_eq(&p.generation, &generation))
-                    .map(|p| (p.first_at, normalize_pty_input(&p.raw)))
+                    .map(|p| (p.first_at, p.last_input_at, normalize_pty_input(&p.raw)))
                 else {
                     break; // session removed
                 };
                 let Some(first_at) = first_at else {
-                    if started.elapsed() > NO_INPUT_GIVEUP {
+                    if !live.contains_key(&id) || started.elapsed() > NO_INPUT_GIVEUP {
                         break;
                     }
                     continue; // no input yet — nothing of ours can be on disk
                 };
+                let active_at = last_input_at.unwrap_or(first_at);
                 let since_input = std::time::SystemTime::now()
-                    .duration_since(first_at)
+                    .duration_since(active_at)
                     .unwrap_or_default();
                 if since_input > WINDOW_AFTER_INPUT {
+                    // While the PTY is still live, park and re-arm on the next
+                    // user input instead of permanently giving up (e.g. a user
+                    // who spent >3m composing a prompt before pressing Enter).
+                    if live.contains_key(&id) && started.elapsed() <= NO_INPUT_GIVEUP {
+                        if let Some(mut p) = probes.get_mut(&id) {
+                            if Arc::ptr_eq(&p.generation, &generation) {
+                                p.first_at = None;
+                                p.last_input_at = None;
+                            }
+                        }
+                        pause = Duration::from_millis(500);
+                        continue;
+                    }
                     break;
                 }
                 pause = capture_scan_pause(since_input);
+                // Include eager rollouts created right after spawn (before the
+                // first user keystroke) by flooring at `min(first_at, created_at)`.
                 let floor = first_at
+                    .min(created_at)
                     .checked_sub(Duration::from_secs(2))
                     .unwrap_or(std::time::UNIX_EPOCH);
                 let contended = in_flight.get(&cwd).map(|v| *v).unwrap_or(1) > 1;
@@ -3851,16 +3873,22 @@ impl SessionManager {
         authorization: Option<otto_pty::InputAuthorization>,
     ) -> Result<()> {
         // Feed the pending provider-id capture's probe (absent for sessions
-        // without one — the common case, a single map lookup).
-        if let Some(mut probe) = self.capture_probes.get_mut(id) {
-            if probe.first_at.is_none() {
-                probe.first_at = Some(std::time::SystemTime::now());
+        // without one — the common case, a single map lookup). Ignore pure
+        // terminal query/focus replies (xterm DA1/DSR/OSC) so they never
+        // prematurely start the capture clock before the user actually types.
+        if !child_usage::is_terminal_control_reply(data) {
+            if let Some(mut probe) = self.capture_probes.get_mut(id) {
+                let now = std::time::SystemTime::now();
+                if probe.first_at.is_none() {
+                    probe.first_at = Some(now);
+                }
+                probe.last_input_at = Some(now);
+                let room = 4096usize.saturating_sub(probe.raw.len());
+                if room > 0 {
+                    probe.raw.extend_from_slice(&data[..data.len().min(room)]);
+                }
+                probe.notify.notify_waiters();
             }
-            let room = 4096usize.saturating_sub(probe.raw.len());
-            if room > 0 {
-                probe.raw.extend_from_slice(&data[..data.len().min(room)]);
-            }
-            probe.notify.notify_waiters();
         }
         // Never a blocking `write_all` on a tokio worker: a child that stops
         // reading its tty used to park one worker per keystroke/paste until
@@ -6002,6 +6030,8 @@ fn missing_cwd_refusal_in(session: &Session, otto_data: &std::path::Path) -> Opt
 
 #[path = "manager/background_archive.rs"]
 mod background_archive;
+#[path = "manager/child_usage.rs"]
+mod child_usage;
 #[path = "manager/cli_flags.rs"]
 mod cli_flags;
 #[path = "manager/codex_rollout.rs"]

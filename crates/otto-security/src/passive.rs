@@ -301,10 +301,13 @@ pub async fn run_with_routes(
         if cancel.is_cancelled() {
             return Err(crate::governor::cancelled());
         }
+        if !ep.path.starts_with('/') || ep.path.starts_with("//") {
+            continue;
+        }
         let Ok(ep_url) = Url::parse(&format!("{origin}{}", ep.path)) else {
             continue;
         };
-        if ep_url == url {
+        if ep_url.origin() != url.origin() || ep_url == url {
             continue;
         }
         let probe = tokio::select! {
@@ -314,12 +317,15 @@ pub async fn run_with_routes(
         };
         let resp = match probe {
             Ok(Ok(r)) if r.status() == StatusCode::METHOD_NOT_ALLOWED => {
-                match tokio::time::timeout(
-                    Duration::from_secs(4),
-                    client.get(ep_url.clone()).send(),
-                )
-                .await
-                {
+                let get_probe = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(crate::governor::cancelled()),
+                    res = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        client.get(ep_url.clone()).send(),
+                    ) => res,
+                };
+                match get_probe {
                     Ok(Ok(r2)) => r2,
                     _ => continue,
                 }
@@ -913,5 +919,81 @@ mod tests {
             rules.contains(&"http.unauthenticated-protected-route"),
             "missing CWE-306 finding: {rules:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn skips_cross_origin_route_paths_and_cancels_405_get_fallback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_on_get = cancel.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let c = cancel_on_get.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    while !req.ends_with(b"\r\n\r\n") {
+                        let Ok(b) = stream.read_u8().await else {
+                            return;
+                        };
+                        req.push(b);
+                    }
+                    let text = String::from_utf8_lossy(&req);
+                    if text.starts_with("HEAD / ") {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    } else if text.starts_with("HEAD /slow ") {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await;
+                    } else if text.starts_with("GET /slow ") {
+                        c.cancel();
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                });
+            }
+        });
+
+        let target = Target {
+            url: format!("http://{addr}/"),
+            run_config_id: "gw".into(),
+            allow_public: false,
+            scheduled: false,
+            confirmed_at: now(),
+        };
+        let mk = |path: &str| crate::routes_discovery::DiscoveredEndpoint {
+            method: "GET".into(),
+            path: path.into(),
+            root: "/repo/app".into(),
+            repo: "app".into(),
+            file: "routes.rs".into(),
+            line: Some(1),
+            framework: "axum".into(),
+            auth_hint: None,
+        };
+        let bad1 = mk("@127.0.0.1/x");
+        let bad2 = mk("//evil.test/x");
+        let slow = mk("/slow");
+        let started = std::time::Instant::now();
+        let res = run_with_routes(
+            &target,
+            Path::new("/repo/app"),
+            &[&bad1, &bad2, &slow],
+            &cancel,
+        )
+        .await;
+        assert!(res.is_err(), "cancelled 405 GET fallback must abort");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "405 GET fallback ignored cancellation: {:?}",
+            started.elapsed()
+        );
+        server.abort();
     }
 }

@@ -56,9 +56,9 @@
   const canAdmin = $derived(auth.can('product', 'admin') || auth.can('design', 'admin'));
   const wsId = $derived(ws.currentId);
 
-  let providers = $state<TtsProvider[]>([]);
-  let voices = $state<TtsVoice[]>([]);
-  let clips = $state<TtsClip[]>([]);
+  let providers = $state.raw<TtsProvider[]>([]);
+  let voices = $state.raw<TtsVoice[]>([]);
+  let clips = $state.raw<TtsClip[]>([]);
   let loadingInit = $state(true);
   let loadingVoices = $state(false);
   let voicesError = $state<string | null>(null);

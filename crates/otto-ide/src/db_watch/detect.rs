@@ -735,8 +735,9 @@ pub fn detect_project_db_access(
             .then_with(|| writes(b).cmp(&writes(a)))
             .then_with(|| {
                 a.object_name
-                    .to_ascii_lowercase()
-                    .cmp(&b.object_name.to_ascii_lowercase())
+                    .bytes()
+                    .map(|c| c.to_ascii_lowercase())
+                    .cmp(b.object_name.bytes().map(|c| c.to_ascii_lowercase()))
             })
     });
     list.truncate(MAX_DETECTED_ITEMS);

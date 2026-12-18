@@ -440,10 +440,7 @@ pub async fn serve_attachment(
         }
     });
 
-    let disposition = format!(
-        "inline; filename=\"{}\"",
-        att.filename.replace('"', "").replace(['\r', '\n'], "")
-    );
+    let disposition = inline_content_disposition(&att.filename);
     let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, att.mime.as_str())
@@ -462,6 +459,59 @@ pub async fn serve_attachment(
         .body(Body::from_stream(stream))
         .map_err(|e| ApiError(Error::Internal(format!("build response: {e}"))))?;
     Ok(resp)
+}
+
+/// Build a valid RFC 5987 Content-Disposition header value (`inline` or
+/// `attachment`) so non-ASCII filenames (including macOS screenshots with
+/// U+202F) never fail `HeaderValue::try_from`.
+pub fn content_disposition(kind: &str, filename: &str) -> String {
+    let cleaned: String = filename.chars().filter(|ch| !ch.is_control()).collect();
+    let ascii: String = cleaned
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii()
+                && (0x20..=0x7e).contains(&(ch as u8))
+                && !matches!(ch, '"' | '\\' | ';')
+            {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_ascii() {
+        format!("{kind}; filename=\"{ascii}\"")
+    } else {
+        let mut encoded = String::with_capacity(cleaned.len() * 3);
+        for b in cleaned.as_bytes() {
+            if b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'&'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+            {
+                encoded.push(*b as char);
+            } else {
+                use std::fmt::Write;
+                let _ = write!(&mut encoded, "%{b:02X}");
+            }
+        }
+        format!("{kind}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+    }
+}
+
+fn inline_content_disposition(filename: &str) -> String {
+    content_disposition("inline", filename)
 }
 
 /// CSP for an attachment that could run script when rendered inline.
@@ -1235,5 +1285,22 @@ mod tests {
             validate_annotation_body(&"a".repeat(MAX_ANNOTATION_BODY_BYTES + 1)),
             Err(Error::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn inline_content_disposition_handles_non_ascii_and_macos_screenshots() {
+        for name in [
+            "Screenshot 2026-12-18 at 10.00.00\u{202f}AM.png",
+            "עברית.pdf",
+        ] {
+            let hdr = inline_content_disposition(name);
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_DISPOSITION, &hdr)
+                .body(Body::empty())
+                .expect("non-ASCII filename must produce valid HTTP 200 response");
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(hdr.contains("filename*=UTF-8''"), "{hdr}");
+        }
     }
 }

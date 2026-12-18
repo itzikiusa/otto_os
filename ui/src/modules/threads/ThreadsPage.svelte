@@ -112,7 +112,7 @@
       const r = rtRows[i];
       if (threadOrigin(r) === 'main') items.push(r);
     }
-    items.sort((a, b) => b.last_active_at.localeCompare(a.last_active_at));
+    items.sort((a, b) => (b.last_active_at > a.last_active_at ? 1 : b.last_active_at < a.last_active_at ? -1 : 0));
     return items.map((s) => s.id);
   });
   // The focused thread is read: clear a runtime thread's unread dot.

@@ -35,6 +35,7 @@
   } from './ideCsvModel';
   import { idePreferences } from '../../../lib/idePreferences.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
+  import { focusOnMount } from '../../../lib/focusOnMount';
   import { rowMenu } from '../../../lib/rowMenu';
 
   interface Props {
@@ -65,6 +66,12 @@
   let selectedCol = $state(0);
   let selectedRow = $state(0);
   let editingCell = $state<{ rowIdx: number; colIdx: number; draft: string } | null>(null);
+  let swappingEditor = false;
+  function focusCellEditor(node: HTMLElement): void {
+    swappingEditor = false;
+    focusOnMount(node);
+    if (node instanceof HTMLTextAreaElement) node.setSelectionRange(node.value.length, node.value.length);
+  }
   let scrollTop = $state(0);
   let scrollLeft = $state(0);
   let viewportHeight = $state(420);
@@ -477,11 +484,12 @@
                         class="csv-cell-input csv-cell-textarea mono"
                         rows="2"
                         dir="ltr"
-                        data-autofocus
+                        use:focusCellEditor
                         aria-label="Edit row {realRowIdx + 1} column {table.headers[colIdx]}"
                         bind:value={editingCell.draft}
-                        onblur={commitCellEdit}
+                        onblur={() => { if (!swappingEditor) commitCellEdit(); }}
                         onkeydown={(e) => {
+                          if (e.isComposing || e.keyCode === 229) return;
                           if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); commitCellEdit(); }
                           else if (e.key === 'Escape') { e.preventDefault(); editingCell = null; }
                         }}
@@ -491,13 +499,15 @@
                         class="csv-cell-input mono"
                         type="text"
                         dir="ltr"
-                        data-autofocus
+                        use:focusCellEditor
                         aria-label="Edit row {realRowIdx + 1} column {table.headers[colIdx]}"
                         bind:value={editingCell.draft}
-                        onblur={commitCellEdit}
+                        onblur={() => { if (!swappingEditor) commitCellEdit(); }}
                         onkeydown={(e) => {
+                          if (e.isComposing || e.keyCode === 229) return;
                           if (e.key === 'Enter' && e.shiftKey && editingCell) {
                             e.preventDefault();
+                            swappingEditor = true;
                             editingCell.draft = `${editingCell.draft}\n`;
                           } else if (e.key === 'Enter') {
                             e.preventDefault();

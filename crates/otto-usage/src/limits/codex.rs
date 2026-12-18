@@ -340,7 +340,9 @@ pub(crate) async fn query_codex(
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("Couldn’t start codex ({program}): {e}"))?;
+    let mut pg = super::cli::KillGroup::new(child.id());
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        pg.kill_now();
         let _ = child.start_kill();
         return Err("Couldn’t talk to codex.".into());
     };
@@ -364,6 +366,7 @@ pub(crate) async fn query_codex(
         .await
     };
     let out = tokio::time::timeout(timeout, exchange).await;
+    pg.kill_now();
     let _ = child.start_kill();
     let _ = child.wait().await;
     out.unwrap_or_else(|_| {

@@ -132,15 +132,13 @@ pub(super) fn mongosh_tls_params(uri: &str, tls: &TlsConfig) -> Result<Vec<Strin
     Ok(out)
 }
 
-/// A connection string with the form's TLS appended for mongosh.
-pub(super) fn conn_string_with_tls(uri: String, tls: &TlsConfig) -> Result<String> {
-    let params = mongosh_tls_params(&uri, tls)?;
+/// Append query parameters to a MongoDB URI, inserting `/` before `?` when the
+/// URI has no path segment (e.g. `mongodb://host:27017` → `mongodb://host:27017/?...`).
+pub(super) fn append_query_params(uri: &mut String, params: &[&str]) {
     if params.is_empty() {
-        return Ok(uri);
+        return;
     }
-    let mut uri = uri;
     if !uri.contains('?') {
-        // `mongodb://host:27017` needs the `/` before options.
         let authority_start = uri.find("://").map_or(0, |i| i + 3);
         if !uri[authority_start..].contains('/') {
             uri.push('/');
@@ -150,6 +148,15 @@ pub(super) fn conn_string_with_tls(uri: String, tls: &TlsConfig) -> Result<Strin
         uri.push('&');
     }
     uri.push_str(&params.join("&"));
+}
+
+/// A connection string with the form's TLS appended for mongosh.
+pub(super) fn conn_string_with_tls(mut uri: String, tls: &TlsConfig) -> Result<String> {
+    let params = mongosh_tls_params(&uri, tls)?;
+    if !params.is_empty() {
+        let refs: Vec<&str> = params.iter().map(String::as_str).collect();
+        append_query_params(&mut uri, &refs);
+    }
     Ok(uri)
 }
 

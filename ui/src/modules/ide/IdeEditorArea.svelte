@@ -94,10 +94,10 @@
     serverActions: IdeCodeAction[]; refactorOnly?: boolean;
   } | null>(null);
   let manifestModeByPath = $state<Record<string, 'text' | 'analyzer'>>({});
-  let manifestDepsByPath = $state<Record<string, CmIdeDepsMod.IdeDepItem[]>>({});
+  let manifestDepsByPath = $state.raw<Record<string, CmIdeDepsMod.IdeDepItem[]>>({});
   let blameEnabledByPath = $state<Record<string, boolean>>({});
-  let blameByPath = $state<Record<string, Record<number, string> | null>>({});
-  let gitBaseByPath = $state<Record<string, string | null | undefined>>(getPersistedIdeGitBaseSnapshot());
+  let blameByPath = $state.raw<Record<string, Record<number, string> | null>>({});
+  let gitBaseByPath = $state.raw<Record<string, string | null | undefined>>(getPersistedIdeGitBaseSnapshot());
   const gitBaseCtlByPath = new Map<string, AbortController>();
   let splitRatio = $state(readSavedSplitRatio());
   let cancelSplitDrag: (() => void) | null = null;

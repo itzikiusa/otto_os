@@ -2,6 +2,7 @@
   import { untrack } from 'svelte';
   import { api } from '../../lib/api/client';
   import { copyWithToast } from '../../lib/clipboard';
+  import { downloadBlob } from '../../lib/downloadBlob';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -128,12 +129,7 @@
     const ext = kind === 'AVRO' ? 'avsc' : kind === 'PROTOBUF' ? 'proto' : 'json';
     const content = prettySchema(s);
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${s.subject.replace(/[^a-zA-Z0-9._-]/g, '_')}-v${s.version}.${ext}`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, `${s.subject.replace(/[^a-zA-Z0-9._-]/g, '_')}-v${s.version}.${ext}`);
   }
 
   function load(targetPage = page, clearCache = false): void {

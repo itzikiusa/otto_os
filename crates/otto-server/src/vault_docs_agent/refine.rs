@@ -122,16 +122,13 @@ pub(super) async fn refine(
     let refine_bundle_dir = otto_context::materialize::default_context_root()
         .join("vault-docs-skills")
         .join(format!("refine-{}", otto_core::new_id()));
-    let refine_bundle = (!refine_skill_names.is_empty())
-        .then(|| {
-            crate::modules::stage_skill_packages_at(
-                &ctx.context_library,
-                &refine_skill_names,
-                &refine_bundle_dir,
-            )
-        })
-        .flatten();
-    let refine_fallback = skill_fallbacks(&ctx.context_library, &refine_skill_names);
+    let (refine_bundle, refine_fallback) = stage_skills_and_fallbacks(
+        &ctx.context_library,
+        refine_skill_names.clone(),
+        refine_skill_names.clone(),
+        refine_bundle_dir,
+    )
+    .await;
     let skill_guidance = skill_package_guidance(
         &provider,
         refine_bundle.as_ref(),

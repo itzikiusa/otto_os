@@ -89,20 +89,39 @@
   const warnCount = $derived(severityCounts.warnings);
   const infoCount = $derived(severityCounts.infos);
 
+  const indexedProblems = $derived.by(() => {
+    const pathLcByPath = new Map<string, string>();
+    return scopedProblems.map((d) => {
+      let pathLc = pathLcByPath.get(d.path);
+      if (pathLc === undefined) {
+        pathLc = d.path.toLowerCase();
+        pathLcByPath.set(d.path, pathLc);
+      }
+      return {
+        diag: d,
+        pathLc,
+        msgLc: d.message.toLowerCase(),
+        srcLc: (d.source ?? '').toLowerCase(),
+        codeLc: (d.code ?? '').toLowerCase(),
+      };
+    });
+  });
+
   const filteredProblems = $derived.by((): IdeDiagnostic[] => {
     const q = debouncedQuery;
     const out: IdeDiagnostic[] = [];
-    for (let i = 0; i < scopedProblems.length; i++) {
-      const d = scopedProblems[i];
+    for (let i = 0; i < indexedProblems.length; i++) {
+      const entry = indexedProblems[i];
+      const d = entry.diag;
       if (severityFilter === 'error' && d.severity !== 'error') continue;
       if (severityFilter === 'warning' && d.severity !== 'warning') continue;
       if (severityFilter === 'info' && d.severity !== 'info' && d.severity !== 'hint') continue;
       if (
         q &&
-        !d.message.toLowerCase().includes(q) &&
-        !d.path.toLowerCase().includes(q) &&
-        !(d.source ?? '').toLowerCase().includes(q) &&
-        !(d.code ?? '').toLowerCase().includes(q)
+        !entry.msgLc.includes(q) &&
+        !entry.pathLc.includes(q) &&
+        !entry.srcLc.includes(q) &&
+        !entry.codeLc.includes(q)
       ) {
         continue;
       }
@@ -271,11 +290,13 @@
     }
   }
 
+  let quickFixSeq = 0;
   async function openQuickFixes(anchor: HTMLElement | null, d: IdeDiagnostic, key: string): Promise<void> {
+    const seq = ++quickFixSeq;
     fixingKey = key;
     try {
-      const fetched = await ide.fetchCodeActions(d.path, d.line, d.column ?? 1);
-      if (!anchor?.isConnected) return;
+      const fetched = await ide.fetchCodeActions(d.path, d.line, d.column ?? 1).catch(() => []);
+      if (seq !== quickFixSeq || !anchor?.isConnected) return;
       const fixes = quickFixActionsOnly(fetched);
       const actions = fixes.length > 0 ? fixes : (d.quick_fixes ?? []);
       const items: MenuItem[] =
@@ -312,7 +333,7 @@
       );
       ctxMenu.showAt(anchor, items, { align: 'end' });
     } finally {
-      fixingKey = null;
+      if (seq === quickFixSeq) fixingKey = null;
     }
   }
   function hasClearableDiagnostics() {

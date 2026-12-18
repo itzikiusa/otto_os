@@ -190,9 +190,10 @@ async fn download_archive(
             ));
         }
     }
-    let mut file = tokio::fs::File::create(zip_path)
+    let file = tokio::fs::File::create(zip_path)
         .await
         .map_err(|e| format!("create zip file: {e}"))?;
+    let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut received: u64 = 0;
     let mut last_tick = Instant::now();
     while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), stream.next())
@@ -204,7 +205,8 @@ async fn download_archive(
         if received > MAX_CMDLINETOOLS_BYTES {
             return Err("download exceeded size cap".into());
         }
-        file.write_all(&bytes)
+        writer
+            .write_all(&bytes)
             .await
             .map_err(|e| format!("write archive: {e}"))?;
         if last_tick.elapsed() >= Duration::from_millis(250) {
@@ -225,9 +227,11 @@ async fn download_archive(
             }
         }
     }
-    file.flush()
+    writer
+        .flush()
         .await
         .map_err(|e| format!("flush archive: {e}"))?;
+    drop(writer);
     Ok(())
 }
 

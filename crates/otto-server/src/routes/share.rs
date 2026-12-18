@@ -877,19 +877,21 @@ pub async fn list_my_shares(
     let shares = AuthRepo::new(ctx.pool.clone())
         .list_shares_for_user(&user.id)
         .await?;
-    let mut out = Vec::with_capacity(shares.len());
-    for share in shares {
-        let session_title = ctx
-            .manager
-            .get(&share.session_id)
-            .await
-            .ok()
-            .map(|s| s.title);
-        out.push(MyShare {
-            share,
-            session_title,
-        });
-    }
+    let sids: Vec<Id> = shares.iter().map(|s| s.session_id.clone()).collect();
+    let sessions = otto_state::SessionsRepo::new(ctx.pool.clone())
+        .get_many(&sids)
+        .await
+        .unwrap_or_default();
+    let out = shares
+        .into_iter()
+        .map(|share| {
+            let session_title = sessions.get(&share.session_id).map(|s| s.title.clone());
+            MyShare {
+                share,
+                session_title,
+            }
+        })
+        .collect();
     Ok(Json(out))
 }
 

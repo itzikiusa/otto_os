@@ -436,6 +436,8 @@ export function countActiveSecondaryFilters(filters: SecurityFilterState): numbe
   return count;
 }
 
+const secCollator = new Intl.Collator();
+
 export function buildScannedScopeSummary(
   detail: SecurityScanDetail | null,
   projectRoots: readonly string[],
@@ -458,7 +460,7 @@ export function buildScannedScopeSummary(
   if (scannedRoots.length > 0) {
     const repos: RepoCount[] = scannedRoots
       .map((path) => ({ path, name: labels.get(path) ?? repoDisplayName(path), count: counts.get(path) ?? 0 }))
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+      .sort((a, b) => b.count - a.count || secCollator.compare(a.name, b.name));
     const names = repos.map((r) => r.name);
     const headline = unavailable.size
       ? `Report covers ${scannedRoots.length} ${scannedRoots.length === 1 ? 'repo' : 'repos'} · ${unavailable.size} unavailable`
@@ -482,7 +484,7 @@ export function buildScannedScopeSummary(
 
   const inferred = [...counts.entries()]
     .map(([path, count]) => ({ path, name: labels.get(path) ?? repoDisplayName(path), count }))
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+    .sort((a, b) => b.count - a.count || secCollator.compare(a.name, b.name));
   if (inferred.length === 0) {
     return {
       explicit: false, unavailable, labels,
@@ -577,11 +579,11 @@ export function summarizeFindings(
 
   const byEngine: EngineCount[] = [...engineCounts.entries()]
     .map(([engine, count]) => ({ engine, label: engineLabel(engine), count }))
-    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+    .sort((a, b) => b.count - a.count || secCollator.compare(a.label, b.label));
 
   const uniqueRepos: RepoCount[] = [...repoCounts.entries()]
     .map(([path, count]) => ({ path, name: repoDisplayName(path), count }))
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+    .sort((a, b) => b.count - a.count || secCollator.compare(a.name, b.name));
 
   return {
     total,
@@ -649,9 +651,9 @@ function compareFinding(a: SecurityFinding, b: SecurityFinding): number {
   if (sevDiff !== 0) return sevDiff;
   const relDiff = RELEVANCE_RANK[findingRelevance(a)] - RELEVANCE_RANK[findingRelevance(b)];
   if (relDiff !== 0) return relDiff;
-  const repoDiff = repoDisplayName(a.root).localeCompare(repoDisplayName(b.root));
+  const repoDiff = secCollator.compare(repoDisplayName(a.root), repoDisplayName(b.root));
   if (repoDiff !== 0) return repoDiff;
-  const pathDiff = a.path.localeCompare(b.path);
+  const pathDiff = secCollator.compare(a.path, b.path);
   if (pathDiff !== 0) return pathDiff;
   return (a.line ?? 0) - (b.line ?? 0);
 }
@@ -662,7 +664,7 @@ function groupCountLabel(rows: readonly SecurityFinding[]): string {
   const seen = new Set<string>();
   for (const row of rows) {
     if (!row.path) return `${rows.length} occurrences`;
-    const location = JSON.stringify([row.root, row.path, row.line, row.sarif_source?.start_column]);
+    const location = `${row.root ?? ''}\0${row.path}\0${row.line ?? ''}\0${row.sarif_source?.start_column ?? ''}`;
     if (seen.has(location)) return `${rows.length} occurrences`;
     seen.add(location);
   }
@@ -719,7 +721,7 @@ export function groupFindings(
 
     const repos: RepoCount[] = [...repoMap.entries()]
       .map(([path, count]) => ({ path, name: repoDisplayName(path, repoLabels), count }))
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+      .sort((a, b) => b.count - a.count || secCollator.compare(a.name, b.name));
 
     let repoSummary = '';
     if (sorted.length === 1) {
@@ -784,7 +786,7 @@ export function groupFindings(
     const relDiff = RELEVANCE_RANK[a.relevance] - RELEVANCE_RANK[b.relevance];
     if (relDiff !== 0) return relDiff;
     if (b.findings.length !== a.findings.length) return b.findings.length - a.findings.length;
-    return a.title.localeCompare(b.title);
+    return secCollator.compare(a.title, b.title);
   });
 
   return groups;

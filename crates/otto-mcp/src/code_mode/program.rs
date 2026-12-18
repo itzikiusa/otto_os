@@ -67,13 +67,7 @@ pub(super) async fn run(
     let ops = parser::parse(code).map_err(|s| error(&s))?;
     // Validate every literal first. A mistake in a later tool name must not
     // commit an earlier write. Each dispatch still checks current permissions.
-    let names: HashSet<String> = host
-        .catalog()
-        .await
-        .map_err(|s| error(&s))?
-        .into_iter()
-        .filter_map(|v| v["name"].as_str().map(String::from))
-        .collect();
+    let names: HashSet<String> = host.tool_names().await.map_err(|s| error(&s))?;
     for op in &ops {
         if let Op::Call(name) = op {
             if !names.contains(name) || matches!(name.as_str(), super::EXECUTE | super::SEARCH) {
@@ -177,7 +171,7 @@ pub(super) async fn run(
                     return Err(error("Maximum 16 calls per execution"));
                 }
                 let args = stack.pop().unwrap();
-                if !args.is_object() || args.to_string().len() > 65536 {
+                if !args.is_object() || json_exceeds_bytes(&args, 65536) {
                     return Err(error("Expected an argument object up to 64 KiB"));
                 }
                 let data = host.invoke(name, args).await?;
@@ -186,7 +180,7 @@ pub(super) async fn run(
             }
             Op::Return => {
                 let v = stack.pop().unwrap();
-                if v.to_string().len() > 65536 {
+                if json_exceeds_bytes(&v, 65536) {
                     return Err(error("Return value exceeds 64 KiB. Select fewer fields."));
                 }
                 return Ok(v);
@@ -196,4 +190,30 @@ pub(super) async fn run(
         stack.push(value);
     }
     Err(error("Instruction budget exceeded"))
+}
+
+/// Returns `true` if compact JSON serialization of `v` would exceed `max_bytes`,
+/// aborting immediately at `max_bytes + 1` without allocating a full `String`.
+fn json_exceeds_bytes(v: &Value, max_bytes: usize) -> bool {
+    struct LimitWriter {
+        written: usize,
+        limit: usize,
+    }
+    impl std::io::Write for LimitWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written = self.written.saturating_add(buf.len());
+            if self.written > self.limit {
+                return Err(std::io::Error::other("limit"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut w = LimitWriter {
+        written: 0,
+        limit: max_bytes,
+    };
+    serde_json::to_writer(&mut w, v).is_err()
 }

@@ -470,6 +470,16 @@ async fn file_at_commit(
     Ok(f)
 }
 
+fn resolve_run_attempt(latest: &Value, requested: Option<i64>) -> (i64, i64) {
+    let attempts = latest
+        .get("run_attempt")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1);
+    let attempt = requested.unwrap_or(attempts).clamp(1, attempts);
+    (attempts, attempt)
+}
+
 async fn run(
     State(ctx): Ctx,
     Extension(AuthUser(user)): Who,
@@ -481,11 +491,7 @@ async fn run(
     let latest = gh
         .get(&format!("repos/{repo}/actions/runs/{run_id}"), &[])
         .await?;
-    let attempts = latest
-        .get("run_attempt")
-        .and_then(Value::as_i64)
-        .unwrap_or(1);
-    let attempt = q.attempt.unwrap_or(attempts).clamp(1, attempts);
+    let (attempts, attempt) = resolve_run_attempt(&latest, q.attempt);
     let shown = if attempt == attempts {
         latest.clone()
     } else {
@@ -1174,4 +1180,29 @@ async fn action(
     out["sent"] = true.into();
     out["message"] = format!("Done: {} in {repo}.", p.what).into();
     Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_run_attempt_handles_zero_and_negative_without_panic() {
+        assert_eq!(
+            resolve_run_attempt(&json!({"run_attempt": 0}), None),
+            (1, 1)
+        );
+        assert_eq!(
+            resolve_run_attempt(&json!({"run_attempt": -1}), Some(2)),
+            (1, 1)
+        );
+        assert_eq!(
+            resolve_run_attempt(&json!({"run_attempt": 3}), Some(0)),
+            (3, 1)
+        );
+        assert_eq!(
+            resolve_run_attempt(&json!({"run_attempt": 3}), Some(9)),
+            (3, 3)
+        );
+    }
 }

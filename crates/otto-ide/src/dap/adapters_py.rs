@@ -66,11 +66,13 @@ pub(super) async fn resolve_python_adapter(
             rest_args.push(req.launch.args[i].clone());
             i += 1;
         }
-        let raw_nb = std::fs::read_to_string(&raw_program)
+        let raw_nb = tokio::fs::read_to_string(&raw_program)
+            .await
             .map_err(|e| Error::Invalid(format!("could not read notebook {raw_program}: {e}")))?;
         let extracted = crate::notebooks::extract_ipynb_cell_python(&raw_nb, cell_idx)?;
         let nb_dir = crate::go_build_cache::ide_build_cache_root().join("notebooks");
-        std::fs::create_dir_all(&nb_dir)
+        tokio::fs::create_dir_all(&nb_dir)
+            .await
             .map_err(|e| Error::Internal(format!("could not create notebook debug dir: {e}")))?;
         let mut h: u64 = 0xcbf29ce484222325;
         for b in raw_program
@@ -86,7 +88,7 @@ pub(super) async fn resolve_python_adapter(
             .map(|c| format!("cell{c}"))
             .unwrap_or_else(|| "all".into());
         let py_path = nb_dir.join(format!("nb_{cell_suffix}_{h:016x}.py"));
-        std::fs::write(&py_path, &extracted).map_err(|e| {
+        tokio::fs::write(&py_path, &extracted).await.map_err(|e| {
             Error::Internal(format!("could not write extracted notebook script: {e}"))
         })?;
         (py_path.to_string_lossy().into_owned(), rest_args)

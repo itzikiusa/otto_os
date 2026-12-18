@@ -1,7 +1,7 @@
 //! Read Antigravity's authoritative per-conversation SQLite usage snapshots.
 //! Connections are read-only and never migrate or modify a provider database.
 use otto_transcript::agy::{
-    parse_agy_conversation_blobs_from, parse_agy_trajectory_lineage, AgyParseSeed, AgyUsageRecord,
+    parse_agy_conversation_blobs_from, parse_agy_trajectory_metadata, AgyParseSeed, AgyUsageRecord,
 };
 use sqlx::{Connection, Row};
 use std::path::{Path, PathBuf};
@@ -126,6 +126,7 @@ pub(super) struct Snapshot {
     pub conversation: String,
     pub parent: Option<String>,
     pub root: Option<String>,
+    pub workspace_cwd: Option<String>,
     pub rows: Vec<AgyUsageRecord>,
     /// Where the next read of this DB resumes.
     pub mark: Mark,
@@ -146,7 +147,19 @@ pub(super) async fn read(path: &Path, mark: &Mark) -> Result<Snapshot, sqlx::Err
         .read_only(true)
         .create_if_missing(false)
         .busy_timeout(std::time::Duration::from_secs(2));
-    let mut connection = sqlx::SqliteConnection::connect_with(&options).await?;
+    let mut connection = match sqlx::SqliteConnection::connect_with(&options).await {
+        Ok(conn) => conn,
+        Err(first_err) => {
+            // Closed WAL-mode SQLite DBs without a `-shm` file fail `mode=ro`
+            // with SQLITE_CANTOPEN unless opened with `immutable=1`. Only use
+            // immutable mode when no `-wal` file exists alongside the DB.
+            let wal = PathBuf::from(format!("{}-wal", path.display()));
+            if wal.exists() {
+                return Err(first_err);
+            }
+            sqlx::SqliteConnection::connect_with(&options.immutable(true)).await?
+        }
+    };
     let result = async {
         let mut tx = connection.begin().await?;
         // A DB whose rows now end below the mark was recreated: start over.
@@ -204,7 +217,12 @@ pub(super) async fn read(path: &Path, mark: &Mark) -> Result<Snapshot, sqlx::Err
             &steps,
             &mut seed,
         );
-        let (parent, root) = parse_agy_trajectory_lineage(&trajectories);
+        let meta = parse_agy_trajectory_metadata(&trajectories);
+        let (parent, root, workspace_cwd) = (
+            meta.parent_conversation_id,
+            meta.root_conversation_id,
+            meta.workspace_cwd,
+        );
         tx.commit().await?;
         let high = |seen: Option<i64>, batch: &[(i64, Vec<u8>)]| {
             batch.iter().map(|(idx, _)| *idx).max().max(seen)
@@ -213,6 +231,7 @@ pub(super) async fn read(path: &Path, mark: &Mark) -> Result<Snapshot, sqlx::Err
             conversation,
             parent,
             root,
+            workspace_cwd,
             rows,
             mark: Mark {
                 steps: high(mark.steps, &steps),
@@ -642,5 +661,133 @@ mod tests {
             "stat_paths must deduplicate and scope to dirty DB only"
         );
         assert_eq!(got[0].0, all_dbs[7]);
+    }
+
+    #[tokio::test]
+    async fn agy_field6_root_and_grandchild_lineage_and_usage_links_attribute_to_otto() {
+        let temp = std::env::temp_dir().join(format!("otto-agy-swarm-{}", otto_core::new_id()));
+        let home = temp.join("home");
+        let conv_dir = home.join(".gemini/antigravity-cli/conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+
+        let make_db = |name: &str, traj_blob: Vec<u8>, out_tokens: u64| {
+            let p = conv_dir.join(format!("{name}.db"));
+            async move {
+                let options = sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&p)
+                    .create_if_missing(true);
+                let mut w = sqlx::SqliteConnection::connect_with(&options)
+                    .await
+                    .unwrap();
+                sqlx::raw_sql(
+                    "CREATE TABLE steps(idx INTEGER, metadata BLOB); \
+                     CREATE TABLE gen_metadata(idx INTEGER,data BLOB); \
+                     CREATE TABLE trajectory_metadata_blob(data BLOB);",
+                )
+                .execute(&mut w)
+                .await
+                .unwrap();
+                sqlx::query("INSERT INTO steps VALUES(1,?)")
+                    .bind(step(out_tokens))
+                    .execute(&mut w)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO trajectory_metadata_blob VALUES(?)")
+                    .bind(traj_blob)
+                    .execute(&mut w)
+                    .await
+                    .unwrap();
+                w.close().await.unwrap();
+            }
+        };
+
+        // Swarm worker whose field 5 = coordinator, field 6 = coordinator, field 10 = binary blob.
+        let worker_traj = [
+            message(5, b"coord-root"),
+            message(6, b"coord-root"),
+            message(10, &[0x0a, 0x04, 0xff, 0xfe, 0x00, 0x01]),
+        ]
+        .concat();
+        make_db("swarm-worker-1", worker_traj, 33).await;
+
+        // Grandchild subagent whose field 5 = swarm-worker-1 (no field 6): tests transitive chain!
+        let grand_traj = message(5, b"swarm-worker-1");
+        make_db("grandchild-1", grand_traj, 44).await;
+
+        let pool = otto_state::open(&temp.join("state.db")).await.unwrap();
+        let now = "2026-12-17T12:00:00Z";
+        sqlx::query("INSERT INTO users(id,username,password_hash,display_name,is_root,created_at) VALUES('u','u','x','U',0,?)")
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO workspaces(id,name,root_path,created_at) VALUES('ws-otto','w','/repo',?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions(id,workspace_id,kind,provider,title,status,cwd,provider_session_id,created_by,created_at,last_active_at,meta_json) \
+             VALUES('s-coord','ws-otto','agent','agy','t','running','/repo','coord-root','u',?,?,'{}')",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Also record a durable child `codex exec` link for an Otto Claude session.
+        let repo = otto_state::SessionsRepo::new(pool.clone());
+        repo.record_usage_link("s-claude-init", "ws-otto", "codex", "codex", "codex-exec-1")
+            .await
+            .unwrap();
+
+        let engine = crate::UsageEngine::start(
+            crate::UsageConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            temp.join("usage"),
+        )
+        .await;
+        let mut tailer = super::super::super::UsageTailer::new(
+            engine.clone(),
+            pool.clone(),
+            temp.join("data"),
+            home.clone(),
+        );
+        tailer.owner_grace = std::time::Duration::ZERO;
+        // Scan order may visit grandchild before worker: run two passes? Actually first pass
+        // learns worker's parent->coord-root; wait: in sorted order `grandchild-1` < `swarm-worker-1`!
+        // Because `owner_grace` in prod is 180s, a young grandchild waits if parent wasn't seen yet;
+        // here `swarm-worker-1` is visited on pass 1 and `grandchild-1` if tested with owner_grace > 0
+        // waits 1 pass! Let's test realistic `owner_grace = 60s` so grandchild waits for worker!
+        tailer.owner_grace = std::time::Duration::from_secs(60);
+        tailer.scan_native().await.unwrap();
+        // Worker resolves immediately; grandchild waited because `grandchild-1` sorted before `swarm-worker-1`.
+        tailer.scan_native().await.unwrap();
+        assert_eq!(
+            tailer.pending_events.len(),
+            2,
+            "{:?}",
+            tailer.pending_events
+        );
+        for ev in &tailer.pending_events {
+            assert_eq!(ev.workspace_id, "ws-otto");
+            assert_eq!(ev.session_id, "s-coord");
+            assert_eq!(ev.provider, "agy");
+        }
+        // Verify child `codex exec` link resolves to the initiating Otto Claude session & workspace.
+        let codex_owner = tailer
+            .lookup_codex("codex-exec-1")
+            .await
+            .expect("linked codex_exec child must resolve to Otto");
+        assert_eq!(codex_owner.workspace_id, "ws-otto");
+        assert_eq!(codex_owner.otto_session_id, "s-claude-init");
+
+        pool.close().await;
+        let _ = tokio::fs::remove_dir_all(temp).await;
     }
 }

@@ -4358,6 +4358,7 @@ dependencies = [
  "serde_json",
  "shell-words",
  "sqlx",
+ "tempfile",
  "tokio",
  "tower",
  "tracing",
@@ -4379,6 +4380,7 @@ dependencies = [
  "hyper-util",
  "otto-connections",
  "otto-core",
+ "otto-netguard",
  "otto-pty",
  "reqwest",
  "serde",
@@ -4820,6 +4822,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "futures-util",
  "hex",
  "http-body-util",
  "libc",
@@ -4874,6 +4877,7 @@ name = "otto-orchestrator"
 version = "0.7.0"
 dependencies = [
  "chrono",
+ "libc",
  "otto-core",
  "otto-pty",
  "otto-sandbox",
@@ -4901,6 +4905,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -4942,6 +4947,7 @@ version = "0.7.0"
 dependencies = [
  "bytes",
  "libc",
+ "memchr",
  "otto-core",
  "portable-pty",
  "regex",
@@ -4999,6 +5005,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "futures-util",
  "hmac",
  "http",
  "objc2",
@@ -5029,6 +5036,7 @@ dependencies = [
 name = "otto-security"
 version = "0.7.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.23.1",
  "chrono",
  "chrono-tz",
@@ -5037,6 +5045,7 @@ dependencies = [
  "hex",
  "ignore",
  "libc",
+ "memchr",
  "otto-core",
  "otto-netguard",
  "otto-sandbox",
@@ -5334,6 +5343,7 @@ dependencies = [
  "chrono-tz",
  "dirs",
  "futures-util",
+ "libc",
  "notify",
  "otto-core",
  "otto-netguard",
@@ -5406,11 +5416,12 @@ dependencies = [
 
 [[package]]
 name = "ottod"
-version = "0.8.3-rc.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "axum-server",
  "dirs",
+ "futures-util",
  "libc",
  "otto-agent-protocol",
  "otto-core",

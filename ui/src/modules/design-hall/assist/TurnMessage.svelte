@@ -14,6 +14,7 @@
   import AgentChip from '../../../lib/components/AgentChip.svelte';
   import LiveWorkingDot from '../../../lib/components/LiveWorkingDot.svelte';
   import { rel } from '../../../lib/stores/now.svelte';
+  import { fmtLocalDateTime } from '../../../lib/dateFmt';
   import type { DesignAssistTurn, DesignVersion } from '../../../lib/api/types';
   import type { Ask } from './asks.svelte';
   import { findingsOf, provenanceChips, statusInfo, type Finding, type ProvChip } from './model';
@@ -87,7 +88,7 @@
   {#if asked}
     <div class="msg human">
       <div class="who"><span class="av" aria-hidden="true">Y</span> <strong>You</strong>
-        {#if ask}<span class="when" title={new Date(ask.at).toLocaleString()}>{rel(ask.at)}</span>{/if}</div>
+        {#if ask}<span class="when" title={fmtLocalDateTime(ask.at)}>{rel(ask.at)}</span>{/if}</div>
       {#if ask?.selectionLabel}<span class="chip ctx"><Icon name="target" size={12} /> {ask.selectionLabel}</span>{/if}
       <p class="bubble" title={ask && ask.display && ask.display !== ask.prompt ? ask.prompt : undefined}>{asked}</p>
     </div>
@@ -98,7 +99,7 @@
       <ProviderIcon {provider} size={16} />
       <strong>Otto</strong>
       <AgentChip />
-      <span class="when" title={new Date(turn.started_at).toLocaleString()}>{rel(turn.started_at)}</span>
+      <span class="when" title={fmtLocalDateTime(turn.started_at)}>{rel(turn.started_at)}</span>
       <span class="grow"></span>
       <span class="st tone-{st.tone}" data-testid="design-assist-status">
         {#if st.working}<LiveWorkingDot />{/if}

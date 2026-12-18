@@ -14,9 +14,9 @@ const MIN_INTERVAL_MS = 60_000;
 
 class SessionUsageStore {
   /** Per-session totals; `null` = loaded, nothing recorded. */
-  bySession: Record<Id, SessionTotals | null> = $state({});
+  bySession: Record<Id, SessionTotals | null> = $state.raw({});
   /** Workspace rollup: session id → totals (sessions with usage only). */
-  byWorkspace: Record<Id, Record<Id, SessionTotals>> = $state({});
+  byWorkspace: Record<Id, Record<Id, SessionTotals>> = $state.raw({});
   /** Timestamp of the last successful workspace read. Never advance it on failure. */
   workspaceReadAt: Record<Id, number> = $state({});
   workspaceLoad: Record<Id, 'loading' | 'error' | 'ready'> = $state({});

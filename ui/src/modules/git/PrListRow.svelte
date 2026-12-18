@@ -10,6 +10,7 @@
   import InboxRow from '../../lib/components/InboxRow.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { rel } from '../../lib/stores/now.svelte';
+  import { INT_FMT, fmtLocalDateTime } from '../../lib/dateFmt';
   import type { WordTone } from '../../lib/statusWords';
   import { prRowWord } from './prStatus';
   import type { PrStat } from './pr-stats.svelte';
@@ -33,7 +34,7 @@
 
   const word = $derived(prRowWord(pr));
   const tone = $derived<WordTone>(word.tone === 'calm' ? '' : word.tone);
-  const compact = (n: number): string => (n >= 10_000 ? `${Math.round(n / 1000)}k` : n.toLocaleString());
+  const compact = (n: number): string => (n >= 10_000 ? `${Math.round(n / 1000)}k` : INT_FMT.format(n));
   const noop = () => {};
   /** Middle-click anywhere on the row: a background tab. */
   function middleClick(el: HTMLElement): () => void {
@@ -58,7 +59,7 @@
     {/snippet}
     {#snippet line3()}
       <span class="pr-branches mono" dir="ltr" title="{pr.source_branch} → {pr.target_branch}">{pr.source_branch} → {pr.target_branch}</span>
-      <span class="pr-meta">· {pr.author} · <span title="Updated {new Date(pr.updated_at).toLocaleString()}">{rel(pr.updated_at)}</span></span>
+      <span class="pr-meta">· {pr.author} · <span title="Updated {fmtLocalDateTime(pr.updated_at)}">{rel(pr.updated_at)}</span></span>
     {/snippet}
     {#snippet actions()}
       <input type="checkbox" class="pr-check" checked={selected} aria-label="Select #{pr.number}"

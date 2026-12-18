@@ -58,7 +58,7 @@ impl IntoResponse for ApiErr {
         };
         let problem = Problem {
             code: self.0.code().to_string(),
-            message: self.0.to_string(),
+            message: self.0.public_message(),
         };
         (status, Json(problem)).into_response()
     }
@@ -304,8 +304,14 @@ async fn list_apps(
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice)
         .iter()
+        .filter(|v| {
+            matches_name(
+                v.pointer("/metadata/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )
+        })
         .map(apps::app_row)
-        .filter(|a| matches_name(&a.name))
         .collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(Json(rows))

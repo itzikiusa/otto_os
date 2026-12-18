@@ -159,7 +159,7 @@
   let tailError = $state('');
   let tailFails = 0;
   let pinnedToBottom = $state(true);
-  let detail = $state<AwsLogEvent | null>(null);
+  let detail = $state.raw<AwsLogEvent | null>(null);
   let eventsAbort: AbortController | null = null;
   const seen = new Set<string>();
 
@@ -383,7 +383,7 @@
   let qid = $state<string | null>(null);
   let iRunning = $state(false);
   let iStopping = $state(false);
-  let iResult = $state<AwsLogsInsightsResults | null>(null);
+  let iResult = $state.raw<AwsLogsInsightsResults | null>(null);
   let iError = $state('');
   let iPollFails = $state(0);
   const MAX_INSIGHTS_POLL_FAILS = 5;

@@ -126,6 +126,19 @@ pub fn validate_spec(kind: &str, spec: &Value) -> otto_core::Result<()> {
             }
             Ok(())
         }
+        "webhook" => {
+            let token = spec
+                .get("token")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::Invalid("Webhook trigger requires a token".into()))?;
+            if token.len() < 32 || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(Error::Invalid(
+                    "Webhook token must be at least 32 characters with no whitespace or control characters"
+                        .into(),
+                ));
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -839,5 +852,20 @@ mod tests {
                 "invalid destination accepted: {spec}"
             );
         }
+        // Webhook token strength & character validation (B3-RI-03).
+        assert!(validate_spec("webhook", &json!({})).is_err());
+        assert!(validate_spec("webhook", &json!({"token": ""})).is_err());
+        assert!(validate_spec("webhook", &json!({"token": "short"})).is_err());
+        assert!(validate_spec(
+            "webhook",
+            &json!({"token": format!("{} {}", "a".repeat(20), "b".repeat(20))})
+        )
+        .is_err());
+        assert!(validate_spec(
+            "webhook",
+            &json!({"token": format!("{}\n{}", "a".repeat(20), "b".repeat(20))})
+        )
+        .is_err());
+        assert!(validate_spec("webhook", &json!({"token": "a".repeat(32)})).is_ok());
     }
 }

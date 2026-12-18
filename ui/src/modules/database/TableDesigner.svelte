@@ -88,6 +88,7 @@
 
   // Diff the edited rows against the originals → engine-correct ALTER (or
   // CREATE TABLE) SQL (the generators live in `table-designer-sql.ts`, unit-tested).
+  const colByName = $derived(new Map(columns.map((c) => [c.name, c])));
   const problem = $derived(designerProblem(rows));
   const sql = $derived(tableRef ? designerSql({ engine, tableRef, columns, rows, indexes, fks, create, pkName }) : '');
   const verb = $derived(create ? 'CREATE' : 'ALTER');
@@ -111,7 +112,7 @@
         <span>Column</span><span>Type</span><span class="ctr">NN</span><span class="ctr" title="Primary key">PK</span><span class="ctr" title="Auto-increment">AI</span><span>Default</span><span></span>
       </div>
       {#each rows as r, i (i)}
-        {@const gen = isGenerated(engine, columns.find((c) => c.name === r.orig))}
+        {@const gen = isGenerated(engine, r.orig ? colByName.get(r.orig) : undefined)}
         {@const genTitle = gen ? 'Generated column — only its name can be changed here' : undefined}
         <div class="td-row" class:dropped={r.drop}>
           <input dir="ltr" aria-label="Column name" class="mono" bind:value={r.name} placeholder="name" spellcheck="false" />

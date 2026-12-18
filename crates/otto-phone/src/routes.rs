@@ -92,10 +92,15 @@ impl IntoResponse for PhoneErr {
                     Error::Forbidden(_) => StatusCode::FORBIDDEN,
                     Error::Conflict(_) => StatusCode::CONFLICT,
                     Error::Invalid(_) => StatusCode::BAD_REQUEST,
+                    Error::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+                    Error::UnsupportedMedia(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
                     Error::Upstream(_) => StatusCode::BAD_GATEWAY,
-                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                    Error::Internal(_) => {
+                        tracing::error!(error = %e, "phone route internal error");
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
                 };
-                (status, e.code().to_string(), e.to_string())
+                (status, e.code().to_string(), e.public_message())
             }
         };
         let mut resp = (status, Json(Problem { code, message })).into_response();
@@ -1240,5 +1245,36 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::OK);
         assert!(st["serving"].is_null());
+    }
+
+    #[tokio::test]
+    async fn phone_err_scrubs_internal_and_maps_413_415() {
+        use http_body_util::BodyExt;
+
+        async fn decode(err: PhoneErr) -> (StatusCode, serde_json::Value) {
+            let resp = err.into_response();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        let (st, body) = decode(PhoneErr::Api(Error::Internal(
+            "/secret/keychain/path".into(),
+        )))
+        .await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["message"], "internal server error");
+        assert!(!body.to_string().contains("/secret"));
+
+        let (st, body) = decode(PhoneErr::Api(Error::internal_public("safe recovery hint"))).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["message"], "safe recovery hint");
+        assert!(!body["message"].as_str().unwrap().contains('\0'));
+
+        let (st, _) = decode(PhoneErr::Api(Error::PayloadTooLarge("too big".into()))).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let (st, _) = decode(PhoneErr::Api(Error::UnsupportedMedia("bad mime".into()))).await;
+        assert_eq!(st, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 }

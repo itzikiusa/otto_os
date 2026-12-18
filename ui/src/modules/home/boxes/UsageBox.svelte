@@ -35,8 +35,8 @@
   const DAYS = [1, 7, 30] as const;
   const days = $derived(DAYS.includes(Number(box.config.days) as (typeof DAYS)[number]) ? Number(box.config.days) : 7);
 
-  let status = $state<UsageStatus | null>(null);
-  let summary = $state<UsageSummary | null>(null);
+  let status = $state.raw<UsageStatus | null>(null);
+  let summary = $state.raw<UsageSummary | null>(null);
   /** The day window that `summary` actually belongs to (UX #132). */
   let settledDays = $state<number | null>(null);
   let loading = $state(true);

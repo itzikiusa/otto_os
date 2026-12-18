@@ -117,14 +117,14 @@ impl SseSession {
 
     /// Send request `msg` (carrying `id`) and wait for its response on the stream.
     pub(crate) async fn request(&self, msg: Value, id: i64) -> Result<Value, SseError> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(SseError::NotDelivered("event stream closed".into()));
-        }
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, tx);
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if self.closed.load(Ordering::Acquire) {
+                return Err(SseError::NotDelivered("event stream closed".into()));
+            }
+            pending.insert(id, tx);
+        }
         let _guard = PendingGuard {
             pending: &self.pending,
             id,
@@ -320,9 +320,11 @@ async fn read_stream(
             }
         }
     }
+    // Set `closed` and drain waiters under the same lock so `request()` cannot
+    // observe `closed == false` and insert a waiter after `clear()`.
+    let mut waiters = pending.lock().unwrap_or_else(|e| e.into_inner());
     closed.store(true, Ordering::Release);
-    // Waiters see the stream end (their sender drops).
-    pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    waiters.clear();
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
   import { SvelteSet } from 'svelte/reactivity';
   import { api } from '../../../lib/api/client';
   import { loadErrorText } from '../../../lib/loadError';
-  import { pollWhileVisible, type Poller } from '../../../lib/poll';
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte'; import { usePageActive } from '../../../lib/pageActive.svelte'; import type { Poller } from '../../../lib/poll'; const isPageActive = usePageActive();
   import { announceShown } from '../../../lib/announce.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
@@ -283,9 +283,9 @@
 
   onMount(() => {
     void refreshPassive();
-    poller = pollWhileVisible(async (signal) => {
+    poller = pagePollWhileVisible(async (signal) => {
       if (!overview || (active || overview.schedule) && !acting) await refresh(undefined, signal);
-    }, { get ms() { return scanPollMs(); } });
+    }, { get ms() { return scanPollMs(); } }, isPageActive);
     return () => {
       alive = false;
       editorReport.invalidate();
@@ -296,11 +296,11 @@
   });
 
   async function action(run: () => Promise<void>) {
-    acting = true;
+    if (acting || (typeof alive === 'boolean' && !alive)) return; acting = true;
     error = '';
     try { await run(); }
-    catch (e) { error = loadErrorText(e); }
-    finally { acting = false; }
+    catch (e) { if (typeof alive !== 'boolean' || alive) error = loadErrorText(e); }
+    finally { if (typeof alive !== 'boolean' || alive) acting = false; }
   }
 
   function manage<T>(command: SecurityManageAction): Promise<T> {
@@ -330,7 +330,7 @@
     const scheduled = passiveScheduled;
     const prompt = confirmPassivePrompt(candidate, scheduled);
     const accepted = await confirmer.ask(prompt.message, { title: prompt.title, confirmLabel: prompt.confirmLabel });
-    if (!accepted) return;
+    if (!accepted || (typeof alive === 'boolean' && !alive) || acting) return;
     const command: ConfirmPassiveAudit = {
       run_config_id: candidate.run_config_id, url: candidate.url,
       allow_public: candidate.public, scheduled,
@@ -398,7 +398,7 @@
     const until = day(new Date(Date.now() + 30 * 86_400_000).toISOString());
     const prompt = scheduledActivePrompt(offer, config?.run_config_name, runs, until, when);
     const accepted = await confirmer.ask(prompt.message, { title: prompt.title, confirmLabel: prompt.confirmLabel });
-    if (!accepted) return;
+    if (!accepted || (typeof alive === 'boolean' && !alive) || acting) return;
     await action(async () => {
       await api.put(`${base}/dast/schedule`, offer);
       await refreshPassive();
@@ -417,7 +417,7 @@
     if (!confirmed || !passiveRunReady) return;
     const prompt = activeDastPrompt(confirmed);
     const accepted = await confirmer.ask(prompt.message, { title: prompt.title, confirmLabel: prompt.confirmLabel });
-    if (!accepted) return;
+    if (!accepted || (typeof alive === 'boolean' && !alive) || acting) return;
     const body: RunDastRequest = {
       active: true,
       run_config_id: confirmed.run_config_id,
@@ -435,7 +435,7 @@
     if (!confirmed || !passiveRunReady) return;
     const prompt = owaspZapPrompt(confirmed, overview?.zap ?? null);
     const accepted = await confirmer.ask(prompt.message, { title: prompt.title, confirmLabel: prompt.confirmLabel });
-    if (!accepted) return;
+    if (!accepted || (typeof alive === 'boolean' && !alive) || acting) return;
     const body: RunDastRequest = {
       active: false,
       owasp_zap: true,

@@ -1486,3 +1486,136 @@ async fn debug_request_reaches_loopback_for_a_person_only() {
     ctx.ide.shutdown().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn postman_secret_ref_is_scoped_per_user() {
+    use crate::routes::browser::tests::{mem_pool, seed_workspace, test_ctx};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pool = mem_pool().await;
+    let wid: Id = "ws-postman-scope".into();
+    seed_workspace(&pool, &wid).await;
+    let now = chrono::Utc::now().to_rfc3339();
+    for (uid, uname) in [("user-a", "alice"), ("user-b", "bob")] {
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, '', ?)",
+        )
+        .bind(uid)
+        .bind(uname)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES (?, ?, 'editor')",
+        )
+        .bind(wid.as_str())
+        .bind(uid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let ctx = test_ctx(&pool, tmp.path().to_path_buf()).await;
+    // Seed User A's remembered Postman API key.
+    let mut blob = BTreeMap::new();
+    blob.insert("api_key".to_string(), "PMAK-user-a-secret".to_string());
+    api_secrets::store_blob_async(&ctx.secrets, &postman_secret_ref("user-a"), &blob)
+        .await
+        .unwrap();
+
+    // User B calling postman_sync without an explicit key must NOT inherit User A's key.
+    let user_b = User {
+        id: "user-b".into(),
+        username: "bob".into(),
+        display_name: "Bob".into(),
+        is_root: false,
+        disabled: false,
+        created_at: chrono::Utc::now(),
+    };
+    let err = postman_sync(
+        Path(wid),
+        State(ctx),
+        CurrentUser(user_b),
+        Json(PostmanSyncReq {
+            api_key: None,
+            remember: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    let (status, body) = wire(err).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("no Postman API key"), "{body}");
+}
+
+#[tokio::test]
+async fn oauth2_token_rejects_plaintext_http_for_non_loopback_and_allows_loopback() {
+    use crate::routes::browser::tests::{mem_pool, root_user, seed_workspace, test_ctx};
+    use axum::{routing::post, Router};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pool = mem_pool().await;
+    let wid: Id = "ws-oauth-tls".into();
+    seed_workspace(&pool, &wid).await;
+    sqlx::query("UPDATE workspaces SET settings_json = ? WHERE id = ?")
+        .bind(json!({"api_client": {"allow_local": true}}).to_string())
+        .bind(wid.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ctx = test_ctx(&pool, tmp.path().to_path_buf()).await;
+    let user = root_user();
+
+    // Plaintext non-loopback host is rejected with 400 before dialing.
+    let err = oauth2_token(
+        Path(wid.clone()),
+        State(ctx.clone()),
+        CurrentUser(user.clone()),
+        CurrentAuthContext(auth_for(&user)),
+        HeaderMap::new(),
+        Json(
+            serde_json::from_value(json!({
+                "grant": "client_credentials",
+                "token_url": "http://example.com/oauth/token",
+                "client_id": "c",
+                "client_secret": "s"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap_err();
+    let (status, body) = wire(err).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("plain http"), "{body}");
+
+    // Loopback plain http is still allowed when allow_local is enabled.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/token",
+            post(|| async { Json(json!({"access_token": "ok-tok", "token_type": "Bearer"})) }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let Json(resp) = oauth2_token(
+        Path(wid),
+        State(ctx),
+        CurrentUser(user.clone()),
+        CurrentAuthContext(auth_for(&user)),
+        HeaderMap::new(),
+        Json(
+            serde_json::from_value(json!({
+                "grant": "client_credentials",
+                "token_url": format!("http://{addr}/token"),
+                "client_id": "c",
+                "client_secret": "s"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp["access_token"], "ok-tok");
+    server.abort();
+}

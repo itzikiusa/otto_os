@@ -341,6 +341,14 @@ fn default_feed_url() -> &'static str {
     }
 }
 
+fn is_loopback_http(parsed: &reqwest::Url) -> bool {
+    parsed.scheme() == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1") | Some("localhost") | Some("[::1]")
+        )
+}
+
 fn validate_download_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -349,20 +357,55 @@ fn validate_download_url(raw: &str) -> Result<String> {
     let parsed = reqwest::Url::parse(trimmed)
         .map_err(|e| Error::Invalid(format!("invalid download_url: {e}")))?;
     match parsed.scheme() {
-        "https" => Ok(trimmed.to_string()),
-        // Allow http:// only for loopback (used by local staging servers & unit tests).
-        "http"
-            if matches!(
-                parsed.host_str(),
-                Some("127.0.0.1") | Some("localhost") | Some("::1")
-            ) =>
-        {
+        "https" => {
+            if !otto_netguard::check_url_literal(&parsed) {
+                return Err(Error::Invalid(
+                    "download_url points to a blocked/private host".into(),
+                ));
+            }
+            Ok(trimmed.to_string())
+        }
+        // Allow http:// only for loopback (used by local staging servers & unit tests),
+        // still enforcing daemon-port and host safety via otto_netguard.
+        "http" if is_loopback_http(&parsed) => {
+            otto_netguard::precheck_url_allow_local(trimmed)
+                .map_err(|e| Error::Invalid(format!("download_url blocked: {e}")))?;
             Ok(trimmed.to_string())
         }
         other => Err(Error::Invalid(format!(
             "download_url must use https:// (got {other}://)"
         ))),
     }
+}
+
+async fn build_download_client(url: &str, timeout: Duration) -> Result<reqwest::Client> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| Error::Invalid(format!("invalid download_url: {e}")))?;
+    let builder = if is_loopback_http(&parsed) {
+        otto_netguard::precheck_url_allow_local(url)
+            .map_err(|e| Error::Invalid(format!("download_url blocked: {e}")))?;
+        otto_netguard::pinned_client_builder_for(url, true)
+            .await
+            .map_err(|e| Error::Invalid(format!("download_url blocked: {e}")))?
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+    } else {
+        if parsed.scheme() != "https" {
+            return Err(Error::Invalid(format!(
+                "download_url must use https:// (got {}://)",
+                parsed.scheme()
+            )));
+        }
+        otto_netguard::check_url(url)
+            .await
+            .map_err(|e| Error::Invalid(format!("download_url blocked: {e}")))?;
+        otto_netguard::guarded_client_builder().https_only(true)
+    };
+    builder
+        .timeout(timeout)
+        .user_agent("Otto-Containers/1.0")
+        .build()
+        .map_err(|e| Error::Internal(format!("build HTTP client: {e}")))
 }
 
 fn normalize_sha256(raw: Option<&str>) -> Result<Option<String>> {
@@ -396,11 +439,7 @@ async fn download_capped_hashed(
     max_bytes: usize,
     compute_sha256: bool,
 ) -> Result<(Vec<u8>, Option<String>)> {
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .user_agent("Otto-Containers/1.0")
-        .build()
-        .map_err(|e| Error::Internal(format!("build HTTP client: {e}")))?;
+    let client = build_download_client(url, timeout).await?;
     let mut resp = client
         .get(url)
         .send()
@@ -450,11 +489,7 @@ async fn download_to_staging_file(
     max_bytes: usize,
     compute_sha256: bool,
 ) -> Result<Option<String>> {
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .user_agent("Otto-Containers/1.0")
-        .build()
-        .map_err(|e| Error::Internal(format!("build HTTP client: {e}")))?;
+    let client = build_download_client(url, timeout).await?;
     let mut resp = client
         .get(url)
         .send()
@@ -1283,5 +1318,12 @@ mod signature_tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("codesign timed out"), "{err}");
+    }
+
+    #[test]
+    fn validate_download_url_blocks_daemon_port_but_allows_ephemeral_loopback() {
+        let err = validate_download_url("http://127.0.0.1:7700/api/v1/meta").unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "{err:?}");
+        assert!(validate_download_url("http://127.0.0.1:49152/kiri.tar.gz").is_ok());
     }
 }

@@ -16,7 +16,7 @@ mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,7 +25,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncWrite, DuplexStream};
 use tokio::sync::mpsc;
 
-use self::cdp::{discover_attach_ws_path, maybe_tunnel_port, spawn_inspected_node, InspectorWs};
+use self::cdp::{
+    discover_attach_ws_path, maybe_tunnel_port, spawn_inspected_node, CdpEvent, InspectorWs,
+};
 use self::events::handle_node_cdp_msg;
 use super::wire::{DapMessage, DapReader, DapRequest, DapWriter};
 use super::BridgeGuard;
@@ -120,6 +122,9 @@ pub(super) struct NodeBridgeState {
     pub(super) pending_bp_batches: HashMap<i64, PendingBpBatch>,
     pub(super) next_bp_batch_id: i64,
     pub(super) user_bps: HashMap<String, Vec<UserBp>>,
+    /// Pre-canonicalized path per `user_bps` key so `Debugger.paused` never runs
+    /// synchronous `std::fs::canonicalize` O(B) times on the Tokio reactor.
+    pub(super) user_bp_canon: HashMap<String, Option<PathBuf>>,
     /// Node targets: the source map of each script that has one, by CDP `scriptId`.
     pub(super) source_maps: HashMap<String, sourcemap::ScriptMap>,
     /// Paths a loaded script's map names: their breakpoints bind through the map.
@@ -152,6 +157,7 @@ impl NodeBridgeState {
             pending_bp_batches: HashMap::new(),
             next_bp_batch_id: 1,
             user_bps: HashMap::new(),
+            user_bp_canon: HashMap::new(),
             source_maps: HashMap::new(),
             mapped_sources: HashSet::new(),
             mapped_bp_ids: HashMap::new(),
@@ -436,12 +442,19 @@ async fn run_node_bridge_loop(
                     break;
                 }
             }
-            cdp_msg = ws.next_json() => {
+            cdp_ev = ws.next_event() => {
                 while let Ok((cat, text)) = out_rx.try_recv() {
                     dap_w.send_event("output", Some(json!({ "category": cat, "output": text }))).await?;
                 }
-                let should_terminate = match cdp_msg? {
-                    Some(msg) => handle_node_cdp_msg(msg, &mut st, &mut ws, &mut dap_w).await?,
+                let should_terminate = match cdp_ev? {
+                    Some(CdpEvent::Ping) => {
+                        ws.flush_pongs().await?;
+                        false
+                    }
+                    Some(CdpEvent::Json(msg)) => {
+                        ws.flush_pongs().await?;
+                        handle_node_cdp_msg(msg, &mut st, &mut ws, &mut dap_w).await?
+                    }
                     None => true,
                 };
                 if should_terminate {
@@ -671,6 +684,8 @@ async fn handle_node_set_bps<W: AsyncWrite + Unpin>(
         })
         .unwrap_or_default();
     st.user_bps.insert(path.clone(), specs.clone());
+    let canon = tokio::fs::canonicalize(&path).await.ok();
+    st.user_bp_canon.insert(path.clone(), canon);
 
     // BUG-31: answer once V8 says where each breakpoint bound, so `verified` reflects real
     // CDP locations. A source a loaded script's map names binds at its mapped positions.

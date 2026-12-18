@@ -117,7 +117,7 @@
   });
 
   let current: AbortController | null = null;
-  let detail = $state<K8sResourceDetail | null>(null);
+  let detail = $state.raw<K8sResourceDetail | null>(null);
   let detailError = $state('');
   let detailLoading = $state(false);
   // Lazy section state: Describe & Events only fetch when their tabs open

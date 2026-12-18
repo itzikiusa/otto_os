@@ -53,7 +53,7 @@
   const can = (id: string, op: string) => resourceAccess.can('mcp_server',id,op,'mcp','admin');
   // A server shared from another workspace keeps its settings there: only
   // that workspace's members change it (the daemon's `require_reach`).
-  const wsName = (id: string) => ws.workspaces.find((w) => w.id === id)?.name ?? 'another workspace';
+  const wsName = (id: string) => ws.workspaceById.get(id)?.name ?? 'another workspace';
   const homeMember = (s: McpServerDetail) => isHomeMember(s, wsId, auth.isRoot, ws.workspaces);
   const configurable = (s: McpServerDetail) => homeMember(s) && can(s.id, 'configure');
   const noConfigure = (s: McpServerDetail) => (homeMember(s) ? NO_CONFIGURE : `Shared from ${wsName(s.workspace_id)}: only its members can change it`);

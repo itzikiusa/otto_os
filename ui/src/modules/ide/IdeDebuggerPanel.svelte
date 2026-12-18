@@ -12,6 +12,8 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { idePreferences } from '../../lib/idePreferences.svelte';
   import { pollWhileVisible } from '../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { viewport } from '../../lib/stores/viewport.svelte';
   import type { BadgeTone } from '../../lib/status';
   import {
@@ -206,7 +208,8 @@
       },
       { ms: 900, floorMs: 500, immediate: false },
     );
-    return () => poller.stop();
+    const stopPauseSync = syncPollerWithPageActive(poller, isPageActive);
+    return () => { stopPauseSync(); poller.stop(); };
   });
 
   async function onEvalSubmit(e: SubmitEvent): Promise<void> {

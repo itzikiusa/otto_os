@@ -1331,42 +1331,37 @@ async fn self_post(
     body: &Value,
     timeout: Duration,
 ) -> Result<Value, Error> {
-    let (token, _) = otto_rbac::AuthRepo::new(ctx.pool.clone())
-        .issue_api_token(&user.id, Some("mcp-otto-ui"))
-        .await?;
-    let result = async {
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .map_err(|e| Error::Internal(format!("http client: {e}")))?;
-        let resp = client
-            .post(format!("{}{path}", ctx.base_url.trim_end_matches('/')))
-            .bearer_auth(&token)
-            .header("X-Otto-Agent", "mcp-outward")
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| Error::Upstream(format!("self-call: {e}")))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = crate::mcp_outward::read_self_error_body(resp).await;
-            let msg = crate::mcp_outward::self_call_error(status, &text);
-            return Err(match status.as_u16() {
-                400 | 422 => Error::Invalid(msg),
-                403 => Error::Forbidden(msg),
-                404 => Error::NotFound(msg),
-                409 => Error::Conflict(msg),
-                _ => Error::Upstream(msg),
-            });
-        }
-        let text = resp.text().await.unwrap_or_default();
-        Ok(crate::mcp_outward::parse_self_ok(&text))
+    let lease = crate::self_call::lease(
+        &ctx.pool,
+        &ctx.base_url,
+        &user.id,
+        crate::self_call::LABEL_UI,
+        None,
+    )
+    .await?;
+    let resp = crate::self_call::client()
+        .post(format!("{}{path}", ctx.base_url.trim_end_matches('/')))
+        .bearer_auth(lease.token())
+        .header("X-Otto-Agent", "mcp-outward")
+        .timeout(timeout)
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| Error::Upstream(format!("self-call: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = crate::mcp_outward::read_self_error_body(resp).await;
+        let msg = crate::mcp_outward::self_call_error(status, &text);
+        return Err(match status.as_u16() {
+            400 | 422 => Error::Invalid(msg),
+            403 => Error::Forbidden(msg),
+            404 => Error::NotFound(msg),
+            409 => Error::Conflict(msg),
+            _ => Error::Upstream(msg),
+        });
     }
-    .await;
-    let _ = otto_rbac::AuthRepo::new(ctx.pool.clone())
-        .revoke(&token)
-        .await;
-    result
+    let text = resp.text().await.unwrap_or_default();
+    Ok(crate::mcp_outward::parse_self_ok(&text))
 }
 
 /// Session removed → its pending commands end. Spawned once at boot.

@@ -25,7 +25,7 @@ mod tests;
 mod web;
 
 use crate::verifier::eval::AbstractValue;
-use crate::verifier::frameworks::{contains_any, FrameworkSinkHit};
+use crate::verifier::frameworks::FrameworkSinkHit;
 
 pub(crate) use sanitizers::{cs_sanitizer_mask, is_cs_path_normalizer};
 pub(crate) use sources::{is_cs_source_call, is_cs_source_member, is_cs_source_param};
@@ -412,7 +412,16 @@ pub(crate) fn match_cs_sink(
         .or_else(|| deser_xml_crypto::match_cs_ldap_crypto(func_txt, m, recv, recv_type, raw_args))
 }
 
+fn cs_sink_ac() -> &'static aho_corasick::AhoCorasick {
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| super::build_ac(SINK_TOKENS))
+}
+
 /// Cheap prefilter: false means the source provably contains no modeled C# sink token.
 pub(crate) fn might_contain_cs_sink(src: &str) -> bool {
-    contains_any(src, SINK_TOKENS)
+    cs_sink_ac().is_match(src)
+}
+
+pub(crate) fn cs_sink_lines(src: &str) -> Vec<u64> {
+    super::sink_lines_for_ac(src, cs_sink_ac())
 }

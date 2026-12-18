@@ -7,6 +7,10 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.3
 
+- **Accurate "Only Otto" usage attribution for Antigravity and Codex.** Subagent and swarm sessions opened from Antigravity inside Otto — as well as nested Codex (`codex exec` and interactive) sessions launched by Claude or shell sessions within Otto — are now linked durably to their parent Otto session and automatically re-attributed in Usage so "Only Otto" counts all Otto-initiated work.
+- **Full-app performance hardening (3 additional full-app iterations across Rust, Tauri, and UI).** 172 verified improvements including 24 additive SQLite indexes across sessions, workflows, database changes, MCP approvals, media, design links, and GHA pins; batched capabilities, Kubernetes cluster access, MCP auto-approve, memory, and workflow ref lookups; shared HTTP clients, bounded response readers, and buffered streaming writers; non-blocking Tauri window persistence; and 60+ `$state.raw` UI payload migrations, hoisted `Intl` formatters, and hidden keep-alive poller gating.
+- **Full-app reliability and security hardening (3 additional full-app iterations across Rust, Tauri, and UI).** 163 verified fixes covering skill-eval path and archive confinement, workflow database/broker permission checks, webhook token validation and brute-force rate limiting, TLS/redirect/body-cap enforcement on outbound clients, process-group cleanup on probe and scanner timeouts, `root_withheld` authorization enforcement, and Svelte async race, re-entrancy, and download revocation guards.
+
 #### 0.8.3-rc.2
 
 - **MCP Code Mode** lets new sessions discover tools on demand and combine calls in a bounded program. Enable it under MCP → Tools → Tool access. Classic mode remains the default, and existing sessions keep their original mode.

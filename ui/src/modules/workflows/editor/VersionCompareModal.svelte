@@ -37,10 +37,12 @@
     void retry;
     loaded = null;
     error = null;
+    const ac = new AbortController();
     api
-      .get<WorkflowVersion>(`/workflows/${encodeURIComponent(id)}/versions/${v}`)
-      .then((res) => (loaded = res))
-      .catch((e) => (error = loadErrorText(e)));
+      .get<WorkflowVersion>(`/workflows/${encodeURIComponent(id)}/versions/${v}`, ac.signal)
+      .then((res) => { if (!ac.signal.aborted) loaded = res; })
+      .catch((e) => { if (!ac.signal.aborted) error = loadErrorText(e); });
+    return () => ac.abort();
   });
 
   const target = $derived(theirs ?? loaded);

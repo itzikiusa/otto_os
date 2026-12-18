@@ -266,13 +266,22 @@ pub async fn discover(server_url: &str) -> Result<AuthServer, String> {
             o
         }
     };
-    // 3. Authorization-server metadata (OAuth, then OpenID Connect).
-    let meta = match get_json(well_known(&issuer, "oauth-authorization-server")).await {
-        Some(m) => m,
-        None => get_json(well_known(&issuer, "openid-configuration"))
-            .await
-            .ok_or("the server's authorization server publishes no metadata")?,
-    };
+    // 3. Authorization-server metadata (RFC 8414 OAuth, RFC 8414 OIDC, then
+    //    OpenID Connect Discovery 1.0 `<issuer_path>/.well-known/openid-configuration`).
+    let mut meta = get_json(well_known(&issuer, "oauth-authorization-server")).await;
+    if meta.is_none() {
+        meta = get_json(well_known(&issuer, "openid-configuration")).await;
+    }
+    if meta.is_none() {
+        let path = issuer.path().trim_end_matches('/');
+        if !path.is_empty() {
+            let mut oidc_suffix = issuer.clone();
+            oidc_suffix.set_path(&format!("{path}/.well-known/openid-configuration"));
+            oidc_suffix.set_query(None);
+            meta = get_json(oidc_suffix).await;
+        }
+    }
+    let meta = meta.ok_or("the server's authorization server publishes no metadata")?;
     // RFC 8414 §3.3: the metadata must be the issuer's own.
     if let Some(i) = meta["issuer"].as_str() {
         if !same_url(i, issuer.as_str()) {
@@ -555,11 +564,22 @@ pub async fn finish(pending: Pending, now: impl Fn() -> i64) -> Result<Tokens, S
         loop {
             let (mut s, _) = pending.listener.accept().await.map_err(|e| e.to_string())?;
             let mut buf = vec![0u8; 8192];
-            let n = match tokio::time::timeout(CALLBACK_READ, s.read(&mut buf)).await {
-                Ok(Ok(n)) => n,
-                _ => continue,
+            let deadline = tokio::time::Instant::now() + CALLBACK_READ;
+            let mut filled = 0usize;
+            let read_ok = loop {
+                if filled == buf.len() || buf[..filled].contains(&b'\n') {
+                    break true;
+                }
+                match tokio::time::timeout_at(deadline, s.read(&mut buf[filled..])).await {
+                    Ok(Ok(0)) => break true,
+                    Ok(Ok(n)) => filled += n,
+                    _ => break false,
+                }
             };
-            let text = String::from_utf8_lossy(&buf[..n]).to_string();
+            if !read_ok {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&buf[..filled]).to_string();
             let line = text.lines().next().unwrap_or_default().to_string();
             // A favicon or a stray probe: not the answer, keep waiting.
             if !line.contains("/callback") {
@@ -571,13 +591,23 @@ pub async fn finish(pending: Pending, now: impl Fn() -> i64) -> Result<Tokens, S
                 continue;
             }
             let result = callback_code(&line, &pending.state);
-            // Not this flow's answer (anything local can reach the port):
-            // refuse it and keep waiting for the browser.
-            if result.as_ref().is_err_and(|e| e == STATE_MISMATCH) {
-                let _ = s
-                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-                continue;
+            // Not this flow's answer (favicon under /callback/..., stray probe,
+            // or another flow's state): refuse it and keep waiting for the browser.
+            if let Err(err) = &result {
+                if err == "not the callback" {
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    continue;
+                }
+                if err == STATE_MISMATCH || err == "bad request" {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    continue;
+                }
             }
             let body = match &result {
                 Ok(_) => "<p>Signed in. You can close this tab and go back to Otto.</p>",

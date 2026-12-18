@@ -14,7 +14,7 @@
   // reappear after a tab/module switch or a full app restart. This view owns
   // an event-fed refresh (1.5 s poll while the event socket is down) and stops
   // it once nothing is active.
-  import { onMount } from 'svelte';
+  import { onMount } from 'svelte'; import { pageLiveQuery } from '../../lib/pagePoll.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import Icon from '../../lib/components/Icon.svelte';
   import Switch from '../../lib/components/Switch.svelte';
   import Modal from '../../lib/components/Modal.svelte';
@@ -41,7 +41,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { kindLabel, runStateLabel, severityLabel } from '../../lib/labels';
-  import { rel } from '../../lib/stores/now.svelte';
+  import { rel } from '../../lib/stores/now.svelte'; import { fmtLocalDateTime } from '../../lib/dateFmt';
   import Badge from '../../lib/components/Badge.svelte';
   import type { BadgeTone } from '../../lib/status';
   import { DOCS_TEMPLATES } from './docsTemplates';
@@ -144,14 +144,14 @@
   ]);
 
   // Skill viewer — chips are clickable so what gets injected is inspectable.
-  let skillView = $state<{ name: string; body: string } | null>(null);
+  let skillView = $state<{ name: string; body: string } | null>(null), skillViewSeq = 0;
+  $effect(() => () => { skillViewSeq++; });
   async function viewSkill(name: string): Promise<void> {
+    const seq = ++skillViewSeq;
     try {
       const s = await contextApi.getSkill(name);
-      skillView = { name, body: s.body };
-    } catch (e) {
-      toastError('Couldn’t open the skill', e);
-    }
+      if (seq === skillViewSeq) skillView = { name, body: s.body };
+    } catch (e) { if (seq === skillViewSeq) toastError('Couldn’t open the skill', e); }
   }
 
   const providers = $derived(agentProviders());
@@ -244,7 +244,7 @@
     // A docs run advances as its agent sessions do: re-read on their status
     // events (coalesced), with a 10 s safety net for run-level transitions no
     // event names; the 1.5 s cadence only while the event socket is down.
-    poller = liveQuery({
+    poller = pageLiveQuery({
       run: () => poll(),
       on: ['session_status', 'session_created', 'session_removed'],
       fallbackMs: 1500,
@@ -253,7 +253,7 @@
       maxWaitMs: 5000,
       minIntervalMs: 3000,
       immediate: false,
-    });
+    }, isPageActive);
   }
 
   // Status refresh failures were swallowed forever: the run then looked frozen.
@@ -1089,7 +1089,7 @@
               <span class="run-row-text">
                 {r.kind === 'refine' ? `${r.note_path} — ${r.prompt}` : r.prompt}
               </span>
-              <span class="run-row-when" title={new Date(r.started_at).toLocaleString()}>{rel(r.started_at)}</span>
+              <span class="run-row-when" title={fmtLocalDateTime(r.started_at)}>{rel(r.started_at)}</span>
             </button>
             {#if !isActive(r)}
               <button
@@ -1109,7 +1109,7 @@
 </div>
 
 {#if skillView}
-  <Modal title="Skill {skillView.name}" width={760} onclose={() => (skillView = null)}>
+  <Modal title="Skill {skillView.name}" width={760} onclose={() => { skillViewSeq++; skillView = null; }}>
     <pre class="skill-body">{skillView.body}</pre>
   </Modal>
 {/if}

@@ -271,6 +271,7 @@ async fn run(
             Ok(json!({"old": old}))
         }
         ClientOp::TerminalCreate {
+            root,
             terminal_id,
             program,
             args,
@@ -278,6 +279,7 @@ async fn run(
             cwd,
             byte_limit,
         } => {
+            let cwd_real = confined(&root, &cwd, true).await?;
             if TERMINALS
                 .get(sid)
                 .is_some_and(|terms| terms.len() >= MAX_TERMINALS)
@@ -287,7 +289,7 @@ async fn run(
             let mut cmd = tokio::process::Command::new(&program);
             cmd.args(&args)
                 .envs(env)
-                .current_dir(&cwd)
+                .current_dir(&cwd_real)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
@@ -314,10 +316,19 @@ async fn run(
                     .take()
                     .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
             ];
-            TERMINALS
-                .entry(sid.clone())
-                .or_default()
-                .insert(terminal_id.clone(), Arc::clone(&t));
+            let inserted = {
+                let mut terms = TERMINALS.entry(sid.clone()).or_default();
+                if terms.len() >= MAX_TERMINALS {
+                    false
+                } else {
+                    terms.insert(terminal_id.clone(), Arc::clone(&t));
+                    true
+                }
+            };
+            if !inserted {
+                kill(&t);
+                return Err(format!("at most {MAX_TERMINALS} terminals at once"));
+            }
             // The session closed (or its agent went) while this started: its
             // drop_session ran before the insert, so nothing else kills it.
             // Checked after the insert: a drop under the lock after it sees it.
@@ -401,6 +412,7 @@ async fn run(
             let released = TERMINALS
                 .get_mut(sid)
                 .and_then(|mut terms| terms.remove(&terminal_id));
+            TERMINALS.remove_if(sid, |_, terms| terms.is_empty());
             if let Some(t) = released {
                 kill(&t);
             }
@@ -567,5 +579,41 @@ mod tests {
         let mut ring2 = OutputRing::default();
         ring2.push("123€456", 5); // trims "123€" past the 3-byte '€' cleanly -> "456"
         assert_eq!(ring2.render(), ("456".into(), true));
+    }
+
+    #[tokio::test]
+    async fn terminal_cwd_is_confined_and_release_prunes_empty_session_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root_s = root.path().canonicalize().unwrap().display().to_string();
+        let outside_s = outside.path().canonicalize().unwrap().display().to_string();
+
+        assert!(confined(&root_s, "../outside", true).await.is_err());
+        assert!(confined(&root_s, &outside_s, true).await.is_err());
+        assert!(confined(&root_s, &root_s, true).await.is_ok());
+
+        let sid: Id = format!("test-term-{}", otto_core::new_id());
+        let (_tx, exit) = watch::channel(None);
+        let t = Arc::new(Terminal {
+            output: Mutex::new(OutputRing::default()),
+            exit,
+            pgid: None,
+            gone: Default::default(),
+        });
+        TERMINALS
+            .entry(sid.clone())
+            .or_default()
+            .insert("term-1".into(), t);
+        assert!(TERMINALS.contains_key(&sid));
+
+        let released = TERMINALS
+            .get_mut(&sid)
+            .and_then(|mut terms| terms.remove("term-1"));
+        TERMINALS.remove_if(&sid, |_, terms| terms.is_empty());
+        assert!(released.is_some());
+        assert!(
+            !TERMINALS.contains_key(&sid),
+            "releasing the last terminal must remove the session entry"
+        );
     }
 }

@@ -52,7 +52,7 @@
   onDestroy(() => scope.release());
   let doc = $state<Scene3dDoc | null>(null);
   let error = $state<string | null>(null);
-  let projected = $state<ProjectedPin3d[]>([]);
+  let projected = $state.raw<ProjectedPin3d[]>([]);
   let selectedId = $state<string | null>(null);
   let attempt = $state(0);
   /** Where each pin was tapped (as a share of the picture), for when the 3D point can't be placed on screen. */
@@ -63,15 +63,17 @@
     lastTap = { x: (e.clientX - r.left) / Math.max(1, r.width), y: (e.clientY - r.top) / Math.max(1, r.height) };
   }
   /** A pin is always a whole marker inside the picture (CSS clamps it in): its 3D place when that is in view, else where it was tapped. */
-  const shown = $derived(
-    pins.map((pin) => {
-      const p = projected.find((x) => x.id === pin.id);
+  const shown = $derived.by(() => {
+    const byId = new Map<string, ProjectedPin3d>();
+    for (const item of projected) byId.set(item.id, item);
+    return pins.map((pin) => {
+      const p = byId.get(pin.id);
       const t = taps[pin.id];
       const x = p?.visible ? `${p.x.toFixed(1)}px` : `${((t?.x ?? 0.5) * 100).toFixed(1)}%`;
       const y = p?.visible ? `${p.y.toFixed(1)}px` : `${((t?.y ?? 0.5) * 100).toFixed(1)}%`;
       return { id: pin.id, n: pin.n, x: `clamp(24px, ${x}, calc(100% - 24px))`, y: `clamp(40px, ${y}, calc(100% - 10px))` };
-    }),
-  );
+    });
+  });
   // Remember where a new pin was tapped.
   $effect(() => {
     for (const pin of pins) if (!taps[pin.id] && lastTap) taps = { ...taps, [pin.id]: lastTap };

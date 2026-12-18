@@ -9,7 +9,7 @@
   import { toastError } from '../../lib/toastError';
   import { product } from '../../lib/stores/product.svelte';
   import type { Poller } from '../../lib/poll';
-  import { liveQuery } from '../../lib/live';
+  import { pageLiveQuery } from '../../lib/pagePoll.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import { onStoryChange } from './storyReset.svelte';
   import { CaseOrder } from './caseOrder.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -161,7 +161,7 @@
     // Immediate first poll, then every POLL_INTERVAL_MS after each settles.
     // `product_changed` (onSectionChange, below) settles it; this chain is
     // a 15 s safety net while events flow, POLL_INTERVAL_MS while they cannot.
-    pollTimer = liveQuery({ run: () => pollTestcases(), on: [], fallbackMs: POLL_INTERVAL_MS, safetyMs: 15_000, jitter: 0 });
+    pollTimer = pageLiveQuery({ run: () => pollTestcases(), on: [], fallbackMs: POLL_INTERVAL_MS, safetyMs: 15_000, jitter: 0 }, isPageActive);
   }
 
   /** A failed load — inline with Retry, never as "No test cases yet". */

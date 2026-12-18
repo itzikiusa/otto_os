@@ -433,13 +433,15 @@ pub(crate) async fn read_target_file_for_inline(
                 if crate::target::enforce_non_root_path(&canon).is_err() {
                     return None;
                 }
-                let allowed = std::iter::once(target.root.clone())
-                    .chain(target.merged_extra_roots())
-                    .any(|r| {
-                        std::fs::canonicalize(&r)
-                            .map(|cr| canon.starts_with(&cr))
-                            .unwrap_or(false)
-                    });
+                let mut allowed = false;
+                for r in std::iter::once(target.root.clone()).chain(target.merged_extra_roots()) {
+                    if let Ok(cr) = tokio::fs::canonicalize(&r).await {
+                        if canon.starts_with(&cr) {
+                            allowed = true;
+                            break;
+                        }
+                    }
+                }
                 if !allowed {
                     return None;
                 }

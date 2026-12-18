@@ -227,7 +227,7 @@ pub(super) const CRYPTO_MSG: &str = "Weak or broken cryptographic algorithm is u
 /// Call shape shared by all sink matchers.
 pub(super) struct Call<'a> {
     pub(super) obj: &'a str,
-    pub(super) low: String,
+    pub(super) low: std::borrow::Cow<'a, str>,
     pub(super) recv: Option<&'a str>,
     pub(super) m: &'a str,
     pub(super) args: &'a [AbstractValue],
@@ -274,6 +274,31 @@ pub(super) fn hit(
     })
 }
 
+/// Zero-alloc call-level prefilter built once from [`SINK_TOKENS`] +
+/// [`UNCONDITIONAL_TOKENS`] (leading `.` / trailing `(` stripped, case-insensitive).
+fn java_call_ac() -> &'static aho_corasick::AhoCorasick {
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| {
+        let mut pats: Vec<&str> = Vec::new();
+        for &t in UNCONDITIONAL_TOKENS.iter().chain(SINK_TOKENS.iter()) {
+            let trimmed = t.trim_matches(|c: char| matches!(c, '.' | '(' | ')'));
+            if trimmed.is_empty() {
+                continue;
+            }
+            for part in trimmed.split('.') {
+                let p = part.trim_matches(|c: char| matches!(c, '(' | ')'));
+                if !p.is_empty() {
+                    pats.push(p);
+                }
+            }
+        }
+        aho_corasick::AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(pats)
+            .expect("static Java call prefilter builds")
+    })
+}
+
 /// Matches a method call against the Java framework sink catalog.
 pub(crate) fn match_framework_sink(
     obj_txt: &str,
@@ -282,9 +307,18 @@ pub(crate) fn match_framework_sink(
     args: &[AbstractValue],
 ) -> Option<FrameworkSinkHit> {
     let obj = obj_txt.trim();
+    let ac = java_call_ac();
+    if !ac.is_match(mname) && !ac.is_match(obj) && !recv_class.is_some_and(|r| ac.is_match(r)) {
+        return None;
+    }
+    let low = if obj.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(obj.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(obj)
+    };
     let call = Call {
         obj,
-        low: obj.to_ascii_lowercase(),
+        low,
         recv: recv_class,
         m: mname,
         args,
@@ -672,8 +706,20 @@ const SOURCE_TOKENS: &[&str] = &[
 /// Cheap textual prefilter: false only when the file cannot contain a framework sink reached
 /// by an untrusted source (or an unconditional configuration sink).
 pub(crate) fn might_contain_framework_sink(src: &str) -> bool {
-    if contains_any(src, UNCONDITIONAL_TOKENS) {
+    static UNCONDITIONAL_AC: std::sync::OnceLock<aho_corasick::AhoCorasick> =
+        std::sync::OnceLock::new();
+    static SINK_AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    static SOURCE_AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    if UNCONDITIONAL_AC
+        .get_or_init(|| super::build_ac(UNCONDITIONAL_TOKENS))
+        .is_match(src)
+    {
         return true;
     }
-    contains_any(src, SINK_TOKENS) && contains_any(src, SOURCE_TOKENS)
+    SINK_AC
+        .get_or_init(|| super::build_ac(SINK_TOKENS))
+        .is_match(src)
+        && SOURCE_AC
+            .get_or_init(|| super::build_ac(SOURCE_TOKENS))
+            .is_match(src)
 }

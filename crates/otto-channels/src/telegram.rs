@@ -40,10 +40,11 @@ fn build_http_client() -> reqwest::Client {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(REQUEST_TIMEOUT)
                 .build()
-                .unwrap_or_default()
+                .expect("build Telegram HTTP client")
         })
         .clone()
 }
@@ -55,10 +56,11 @@ fn build_long_poll_client() -> reqwest::Client {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(LONG_POLL_REQUEST_TIMEOUT)
                 .build()
-                .unwrap_or_default()
+                .expect("build Telegram long-poll client")
         })
         .clone()
 }
@@ -69,10 +71,11 @@ fn build_upload_client() -> reqwest::Client {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(UPLOAD_TIMEOUT)
                 .build()
-                .unwrap_or_default()
+                .expect("build Telegram upload client")
         })
         .clone()
 }
@@ -216,8 +219,10 @@ impl TelegramAdapter {
         }
     }
 
-    fn api_url(&self, method: &str) -> String {
-        format!("{}/bot{}/{method}", self.base, self.token)
+    fn api_url(&self, method: &str) -> anyhow::Result<String> {
+        otto_netguard::require_tls_or_loopback(&self.base)
+            .map_err(|e| anyhow::anyhow!("Telegram API base URL rejected: {e}"))?;
+        Ok(format!("{}/bot{}/{method}", self.base, self.token))
     }
 
     /// Decode a Bot API reply for ANY HTTP status. Telegram reports request
@@ -233,7 +238,9 @@ impl TelegramAdapter {
         resp: reqwest::Response,
     ) -> anyhow::Result<TgResponse<T>> {
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| self.scrub(e))?;
+        let bytes = otto_netguard::read_bytes_capped(resp, crate::slack::CHANNEL_BODY_CAP)
+            .await
+            .map_err(|e| anyhow::anyhow!(redact_token(e, &self.token)))?;
         match serde_json::from_slice::<TgResponse<T>>(&bytes) {
             Ok(mut tg) => {
                 if !status.is_success() && tg.ok {
@@ -283,7 +290,7 @@ impl TelegramAdapter {
     ) -> anyhow::Result<TgResponse<T>> {
         let resp = self
             .http
-            .post(self.api_url(method))
+            .post(self.api_url(method)?)
             .json(body)
             .send()
             .await
@@ -327,7 +334,7 @@ impl TelegramAdapter {
 
         let resp = self
             .http_upload
-            .post(self.api_url("sendDocument"))
+            .post(self.api_url("sendDocument")?)
             .multipart(form)
             .send()
             .await
@@ -683,6 +690,11 @@ async fn poll_once(
     cancel: &AtomicBool,
     health: &crate::health::Health,
 ) -> Poll {
+    if let Err(e) = otto_netguard::require_tls_or_loopback(base) {
+        error!("telegram getUpdates: {e}");
+        health.failed(&format!("Telegram API base URL rejected: {e}"), true);
+        return Poll::Failed;
+    }
     let url = format!("{base}/bot{token}/getUpdates?timeout={LONG_POLL_TIMEOUT}&offset={offset}");
 
     // The held-open request (up to LONG_POLL_TIMEOUT s) is abandoned as soon
@@ -715,18 +727,22 @@ async fn poll_once(
         }
     };
 
-    let tg: TgResponse<Vec<TgUpdate>> = match resp.json().await {
-        Ok(v) => v,
-        Err(e) => {
-            if cancel.load(Ordering::Relaxed) {
-                return Poll::Cancelled;
+    let tg: TgResponse<Vec<TgUpdate>> =
+        match otto_netguard::read_bytes_capped(resp, crate::slack::CHANNEL_BODY_CAP)
+            .await
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Poll::Cancelled;
+                }
+                let why = redact_token(&e, token);
+                error!("telegram getUpdates parse: {why}");
+                health.failed(&format!("Unreadable reply from Telegram: {why}"), false);
+                return Poll::Failed;
             }
-            let why = redact_token(&e, token);
-            error!("telegram getUpdates parse: {why}");
-            health.failed(&format!("Unreadable reply from Telegram: {why}"), false);
-            return Poll::Failed;
-        }
-    };
+        };
 
     // A respawn (config edit / disable) may have cancelled us while the
     // request was held open: hand these updates to the next generation
@@ -1786,5 +1802,55 @@ mod tests {
             n <= CAPTION_MAX_CHARS && n > CAPTION_MAX_CHARS / 2,
             "{n}: {html}"
         );
+    }
+
+    #[tokio::test]
+    async fn telegram_clients_disable_redirects_and_reject_non_loopback_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bad = TelegramAdapter::with_base("SECRET_TOK", "http://api.telegram.example.com");
+        let err = bad.send("1", None, "hi").await.unwrap_err();
+        assert!(
+            err.to_string().contains("HTTPS") || err.to_string().contains("https"),
+            "{err}"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let leaked = Arc::new(AtomicBool::new(false));
+        let leaked_c = Arc::clone(&leaked);
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/leaked") {
+                        leaked_c.store(true, Ordering::SeqCst);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .await;
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/leaked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                }
+            }
+        });
+        for client in [
+            build_http_client(),
+            build_long_poll_client(),
+            build_upload_client(),
+        ] {
+            let resp = client
+                .get(format!("http://{addr}/botSECRET/getMe"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        }
+        assert!(!leaked.load(Ordering::SeqCst));
     }
 }

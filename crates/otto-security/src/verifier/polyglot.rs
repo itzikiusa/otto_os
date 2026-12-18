@@ -144,13 +144,7 @@ pub(crate) fn analyze_poly_source(
     // Build a sorted list of 1-based line numbers containing any sink token in ONE linear pass
     // over the file (O(N)), preventing quadratic rescans on deeply nested arrow functions.
     let sink_lines: Option<Vec<u64>> = if prefilter_fns && only_lines.is_none() {
-        let mut lines = Vec::new();
-        for (idx, line) in source.lines().enumerate() {
-            if lang.might_contain_sink(line) {
-                lines.push(idx as u64 + 1);
-            }
-        }
-        Some(lines)
+        Some(super::frameworks::poly_sink_lines(lang, source))
     } else {
         None
     };

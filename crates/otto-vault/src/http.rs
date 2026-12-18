@@ -57,7 +57,7 @@ impl IntoResponse for ApiErr {
         };
         let problem = Problem {
             code: self.0.code().to_string(),
-            message: self.0.to_string(),
+            message: self.0.public_message(),
         };
         (status, Json(problem)).into_response()
     }
@@ -158,7 +158,13 @@ async fn create_vault(
     require(c.as_ref(), &user, &ws, WorkspaceRole::Editor).await?;
     Ok(Json(
         c.vault()
-            .register_as(&ws, &req.name, req.root_path, req.okf, user.is_root)
+            .register_as(
+                &ws,
+                &req.name,
+                req.root_path,
+                req.okf,
+                otto_core::auth::root_authority(&user),
+            )
             .await?,
     ))
 }

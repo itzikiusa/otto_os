@@ -54,13 +54,9 @@ impl IntoResponse for ApiErr {
         if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %self.0, "runtime-sessions internal error");
         }
-        let message = match &self.0 {
-            Error::Internal(_) => "internal server error".to_string(),
-            other => other.to_string(),
-        };
         let problem = Problem {
             code: self.0.code().to_string(),
-            message,
+            message: self.0.public_message(),
         };
         (status, Json(problem)).into_response()
     }
@@ -217,7 +213,7 @@ async fn stop_family(
     body: Option<Json<FamilyStopReq>>,
 ) -> ApiResult<Json<FamilyStopResp>> {
     require_human(&ctx, &auth)?;
-    authorized(&ctx, &user, &id).await?;
+    authorized_edit(&ctx, &user, &id).await?;
     let background = body.is_some_and(|b| b.background);
     Ok(Json(
         ctx.agent_runtime().stop_family(&id, background).await?,
@@ -394,6 +390,27 @@ async fn authorized(ctx: &dyn RuntimeCtx, user: &User, id: &Id) -> ApiResult<Run
     }
 }
 
+/// The session, if `user` may mutate it: workspace editor+, then owner / admin / root.
+/// Prevents a creator demoted to `Viewer` in a workspace from reopening,
+/// prompting, approving tool calls, renaming, closing, or deleting threads.
+pub(super) async fn authorized_edit(
+    ctx: &dyn RuntimeCtx,
+    user: &User,
+    id: &Id,
+) -> ApiResult<RuntimeSession> {
+    let s = ctx.agent_runtime().get(id).await?;
+    ctx.roles()
+        .check(user, &s.workspace_id, WorkspaceRole::Editor)
+        .await?;
+    if s.created_by == user.id || is_ws_admin(ctx, user, &s.workspace_id).await {
+        Ok(s)
+    } else {
+        Err(ApiErr(Error::Forbidden(
+            "not the session owner or a workspace admin".into(),
+        )))
+    }
+}
+
 #[derive(Deserialize)]
 struct ListQuery {
     /// Only threads whose `meta.source` is this (an embedded page's lookup).
@@ -550,7 +567,7 @@ async fn prompt(
     Json(req): Json<RuntimePromptReq>,
 ) -> ApiResult<(StatusCode, Json<RuntimePromptResp>)> {
     require_human(&ctx, &auth)?;
-    authorized(&ctx, &user, &id).await?;
+    authorized_edit(&ctx, &user, &id).await?;
     ctx.agent_runtime().person_prompted(&id).await;
     // Runs to its end even if the client goes away mid-handshake.
     let r = ctx.agent_runtime().prompt_owned_to_end(&id, req).await?;
@@ -572,7 +589,7 @@ async fn interrupt(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<InterruptResp>> {
     require_human(&ctx, &auth)?;
-    authorized(&ctx, &user, &id).await?;
+    authorized_edit(&ctx, &user, &id).await?;
     let interrupted = ctx.agent_runtime().interrupt(&id).await?;
     let background_tasks = ctx.agent_runtime().background_count(&id).await?;
     Ok(Json(InterruptResp {
@@ -614,7 +631,7 @@ async fn answer(
     Json(req): Json<RuntimeRequestRespondReq>,
 ) -> ApiResult<StatusCode> {
     require_human(&ctx, &auth)?;
-    authorized(&ctx, &user, &id).await?;
+    authorized_edit(&ctx, &user, &id).await?;
     ctx.agent_runtime()
         .note_resolver(&id, &request_id, &user.id)
         .await;
@@ -646,14 +663,11 @@ async fn rename(
     Json(req): Json<UpdateRuntimeSessionReq>,
 ) -> ApiResult<Json<RuntimeSession>> {
     require_human(&ctx, &auth)?;
-    let s = authorized(&ctx, &user, &id).await?;
+    authorized_edit(&ctx, &user, &id).await?;
     if let Some(meta) = &req.meta {
         // Client-owned thread keys only (pinned / History / seen at); writing
         // them is an editor's act, like any other change to the session.
         validate_thread_meta(meta).map_err(|e| ApiErr(Error::Invalid(e)))?;
-        ctx.roles()
-            .check(&user, &s.workspace_id, WorkspaceRole::Editor)
-            .await?;
     }
     let renamed = match &req.title {
         Some(title) => Some(ctx.agent_runtime().rename(&id, title).await?),
@@ -676,7 +690,7 @@ async fn close(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<RuntimeSession>> {
     require_human(&ctx, &auth)?;
-    authorized(&ctx, &user, &id).await?;
+    authorized_edit(&ctx, &user, &id).await?;
     Ok(Json(ctx.agent_runtime().close(&id).await?))
 }
 
@@ -689,7 +703,7 @@ async fn reopen(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<RuntimeSession>> {
     require_human(&ctx, &auth)?;
-    authorized(&ctx, &user, &id).await?;
+    authorized_edit(&ctx, &user, &id).await?;
     Ok(Json(ctx.agent_runtime().reopen_fast(&id).await?))
 }
 
@@ -711,7 +725,7 @@ async fn resume_at(
     Json(req): Json<ResumeAtReq>,
 ) -> ApiResult<Json<RuntimeSession>> {
     require_human(&ctx, &auth)?;
-    authorized(&ctx, &user, &id).await?;
+    authorized_edit(&ctx, &user, &id).await?;
     if req
         .at
         .is_some_and(|t| t > chrono::Utc::now() + chrono::Duration::days(7))
@@ -729,7 +743,7 @@ async fn delete_one(
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
     require_human(&ctx, &auth)?;
-    authorized(&ctx, &user, &id).await?;
+    authorized_edit(&ctx, &user, &id).await?;
     ctx.agent_runtime().delete(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -744,7 +758,7 @@ async fn deliver_queued(
     Json(req): Json<QueuedDeliverReq>,
 ) -> ApiResult<(StatusCode, Json<RuntimePromptResp>)> {
     require_human(&ctx, &auth)?;
-    authorized(&ctx, &user, &id).await?;
+    authorized_edit(&ctx, &user, &id).await?;
     ctx.agent_runtime().person_prompted(&id).await;
     let r = ctx
         .agent_runtime()
@@ -763,7 +777,7 @@ async fn unqueue(
     Path((id, queued_id)): Path<(Id, String)>,
 ) -> ApiResult<Json<UnqueuePromptResp>> {
     require_human(&ctx, &auth)?;
-    authorized(&ctx, &user, &id).await?;
+    authorized_edit(&ctx, &user, &id).await?;
     if let Some(req) = ctx.agent_runtime().unqueue_prompt(&id, &queued_id).await? {
         Ok(Json(req.into()))
     } else {
@@ -1504,5 +1518,115 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(miss.into_response().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn viewer_creator_can_read_but_gets_forbidden_on_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool: DbPool = otto_state::open(&dir.path().join("db.sqlite"))
+            .await
+            .unwrap();
+        let owner = UsersRepo::new(pool.clone())
+            .create("owner-v", "Owner", "pw", false)
+            .await
+            .unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let ws = WorkspacesRepo::new(pool.clone())
+            .create("W", &cwd, &owner.id)
+            .await
+            .unwrap();
+        let drivers: Arc<dyn DriverFactory> = Arc::new(|_| None);
+        let rt = AgentRuntime::new(
+            AgentRuntimeRepo::new(pool.clone()),
+            Arc::new(DummyHost(cwd.clone())),
+            drivers,
+            RuntimeConfig::default(),
+        );
+        let s = rt
+            .repo()
+            .create(NewRuntimeSession {
+                id: otto_core::new_id(),
+                workspace_id: ws.id,
+                provider: RuntimeProvider::Claude,
+                title: "t".into(),
+                cwd,
+                model: None,
+                access_mode: RuntimeAccessMode::FullAccess,
+                created_by: owner.id.clone(),
+                parent_id: None,
+                meta: None,
+            })
+            .await
+            .unwrap()
+            .session;
+        let ctx: Arc<dyn RuntimeCtx> = Arc::new(TestRuntimeCtx {
+            rt,
+            roles: Arc::new(Roles { editor: false }),
+        });
+        let auth = auth(&owner, false);
+
+        // Read-only GET succeeds for a Viewer creator.
+        assert!(get_one(
+            State(ctx.clone()),
+            Extension(AuthUser(owner.clone())),
+            Path(s.id.clone()),
+        )
+        .await
+        .is_ok());
+
+        // Mutating handlers return 403 Forbidden for a Viewer creator.
+        let r_rename = rename(
+            State(ctx.clone()),
+            Extension(AuthUser(owner.clone())),
+            Extension(auth.clone()),
+            Path(s.id.clone()),
+            Json(UpdateRuntimeSessionReq {
+                title: Some("new".into()),
+                meta: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(r_rename.into_response().status(), StatusCode::FORBIDDEN);
+
+        let r_close = close(
+            State(ctx.clone()),
+            Extension(AuthUser(owner.clone())),
+            Extension(auth.clone()),
+            Path(s.id.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(r_close.into_response().status(), StatusCode::FORBIDDEN);
+
+        let r_reopen = reopen(
+            State(ctx.clone()),
+            Extension(AuthUser(owner.clone())),
+            Extension(auth.clone()),
+            Path(s.id.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(r_reopen.into_response().status(), StatusCode::FORBIDDEN);
+
+        let r_del = delete_one(
+            State(ctx.clone()),
+            Extension(AuthUser(owner.clone())),
+            Extension(auth.clone()),
+            Path(s.id.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(r_del.into_response().status(), StatusCode::FORBIDDEN);
+
+        let r_task = tasks::stop_one(
+            State(ctx.clone()),
+            Extension(AuthUser(owner.clone())),
+            Extension(auth.clone()),
+            Path((s.id.clone(), "t1".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(r_task.into_response().status(), StatusCode::FORBIDDEN);
     }
 }

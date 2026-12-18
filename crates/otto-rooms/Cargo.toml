@@ -12,6 +12,7 @@ license.workspace = true
 otto-core.workspace = true
 otto-pty.workspace = true
 tokio.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

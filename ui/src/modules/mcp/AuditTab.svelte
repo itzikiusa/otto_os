@@ -60,7 +60,7 @@
   let moreError = $state<string | null>(null);
   /** Bumped per (re)load so a stale "load more" never appends to new filters. */
   let generation = 0;
-  let seenIds: Set<string> | undefined;
+  let seenIds = new Set<string>();
   let windowStart = $state(0);
   const visibleRows = $derived(rows.slice(windowStart, windowStart + MAX_RENDERED_ROWS));
   const rowCount = $derived(hasMore ? `${rows.length}+ rows` : plural(rows.length, 'row'));
@@ -109,9 +109,7 @@
     try {
       const page = await mcpCpApi.cpAudit(query(0));
       if (gen !== generation) return;
-      if (typeof seenIds !== 'undefined') {
-        seenIds = new Set(page.rows.map((r) => r.id));
-      }
+      seenIds = new Set(page.rows.map((r) => r.id));
       rows = page.rows;
       // The server reads PAGE ledger rows and THEN drops the ones this caller
       // can't see, so a short (even empty) page doesn't mean the end: it says
@@ -134,15 +132,13 @@
     try {
       const page = await mcpCpApi.cpAudit(query(nextOffset));
       if (gen !== generation) return;
-      const seen = typeof seenIds !== 'undefined' && seenIds ? seenIds : new Set(rows.map((r) => r.id));
       const added: McpCallLogRow[] = [];
       for (const r of page.rows) {
-        if (!seen.has(r.id)) {
-          seen.add(r.id);
+        if (!seenIds.has(r.id)) {
+          seenIds.add(r.id);
           added.push(r);
         }
       }
-      if (typeof seenIds !== 'undefined') seenIds = seen;
       if (added.length > 0) {
         const nextRows = [...rows, ...added];
         rows = nextRows;

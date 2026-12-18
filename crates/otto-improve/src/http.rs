@@ -52,7 +52,7 @@ impl IntoResponse for ApiErr {
             status,
             Json(Problem {
                 code: self.0.code().to_string(),
-                message: self.0.to_string(),
+                message: self.0.public_message(),
             }),
         )
             .into_response()
@@ -341,11 +341,24 @@ async fn list_edits(
     ))
 }
 
-async fn check_edit_ws(s: &dyn ImproveCtx, user: &AuthUser, edit_id: &Id) -> Result<(), ApiErr> {
+async fn check_edit_ws(
+    s: &dyn ImproveCtx,
+    user: &AuthUser,
+    edit_id: &Id,
+    mutates_library: bool,
+) -> Result<(), ApiErr> {
     let edit = s.engine().improvements.get_edit(edit_id).await?;
     s.roles()
         .check(&user.0, &edit.workspace_id, WorkspaceRole::Editor)
         .await?;
+    if mutates_library
+        && !user.0.is_root
+        && crate::engine::is_library_skill_edit(&s.engine().library_root, &edit).await
+    {
+        return Err(ApiErr(Error::Forbidden(
+            "only root may approve or roll back global library skill edits".into(),
+        )));
+    }
     Ok(())
 }
 
@@ -354,7 +367,7 @@ async fn approve(
     Extension(user): Extension<AuthUser>,
     Path(eid): Path<Id>,
 ) -> ApiResult<Json<ImprovementEdit>> {
-    check_edit_ws(s.as_ref(), &user, &eid).await?;
+    check_edit_ws(s.as_ref(), &user, &eid, true).await?;
     Ok(Json(s.engine().approve_edit(&eid, &user.0.id).await?))
 }
 
@@ -363,7 +376,7 @@ async fn reject(
     Extension(user): Extension<AuthUser>,
     Path(eid): Path<Id>,
 ) -> ApiResult<Json<ImprovementEdit>> {
-    check_edit_ws(s.as_ref(), &user, &eid).await?;
+    check_edit_ws(s.as_ref(), &user, &eid, false).await?;
     Ok(Json(s.engine().reject_edit(&eid, &user.0.id).await?))
 }
 
@@ -372,7 +385,7 @@ async fn rollback(
     Extension(user): Extension<AuthUser>,
     Path(eid): Path<Id>,
 ) -> ApiResult<Json<ImprovementEdit>> {
-    check_edit_ws(s.as_ref(), &user, &eid).await?;
+    check_edit_ws(s.as_ref(), &user, &eid, true).await?;
     Ok(Json(s.engine().rollback_edit(&eid, &user.0.id).await?))
 }
 
@@ -674,5 +687,110 @@ mod tests {
         assert_eq!(r.changed, 4);
         let cfg = effective_config(&workspaces.get(&ids[3]).await.unwrap().settings);
         assert!(cfg.enabled && cfg.next_run_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn library_skill_approve_and_rollback_require_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("t.db")).await.unwrap();
+        let workspaces = WorkspacesRepo::new(pool.clone());
+        let users = UsersRepo::new(pool.clone());
+        let root = users.create("root", "pw", "root", true).await.unwrap();
+        let bob = users.create("bob", "pw", "bob", false).await.unwrap();
+        let library_root = dir.path().join("library");
+        let skill_dir = library_root.join("skills").join("demo");
+        tokio::fs::create_dir_all(&skill_dir).await.unwrap();
+        let skill_path = skill_dir.join("SKILL.md");
+        tokio::fs::write(&skill_path, "v1").await.unwrap();
+        let ws = workspaces
+            .create("ws", dir.path().to_str().unwrap(), &root.id)
+            .await
+            .unwrap();
+        workspaces
+            .set_member(&ws.id, &bob.id, WorkspaceRole::Editor)
+            .await
+            .unwrap();
+
+        let (events, _) = tokio::sync::broadcast::channel(4);
+        let ctx = Ctx {
+            engine: Arc::new(ImprovementEngine {
+                improvements: ImprovementsRepo::new(pool.clone()),
+                sessions: SessionsRepo::new(pool.clone()),
+                workspaces: workspaces.clone(),
+                producer: Arc::new(NoProducer),
+                events,
+                library_root,
+            }),
+            roles: Arc::new(Roles(workspaces)),
+            workspaces: WorkspacesRepo::new(pool),
+        };
+        let run = ctx
+            .engine
+            .improvements
+            .create_run(&ws.id, ImprovementTrigger::Manual)
+            .await
+            .unwrap();
+        let lib_edit = ctx
+            .engine
+            .improvements
+            .create_edit(NewEdit {
+                run_id: run.id,
+                workspace_id: ws.id,
+                target: ImprovementTarget::Skill,
+                target_ref: "demo".into(),
+                target_path: skill_path.to_string_lossy().into_owned(),
+                kind: ImprovementEditKind::Modify,
+                risk: ImprovementRisk::Low,
+                status: ImprovementEditStatus::Pending,
+                rationale: "update shared skill".into(),
+                evidence: vec![],
+                before_content: Some("v1".into()),
+                after_content: "v2".into(),
+                actor: None,
+            })
+            .await
+            .unwrap();
+
+        let ctx_dyn: Arc<dyn ImproveCtx> = Arc::new(ctx);
+        let bob_user = AuthUser(bob);
+        let root_user = AuthUser(root);
+
+        // Non-root Editor is forbidden from approving a global library skill edit.
+        let err = approve(
+            State(ctx_dyn.clone()),
+            Extension(bob_user.clone()),
+            Path(lib_edit.id.clone()),
+        )
+        .await
+        .expect_err("non-root must be rejected");
+        assert!(matches!(err.0, Error::Forbidden(_)));
+
+        // Root succeeds on approve.
+        let Json(applied) = approve(
+            State(ctx_dyn.clone()),
+            Extension(root_user.clone()),
+            Path(lib_edit.id.clone()),
+        )
+        .await
+        .ok()
+        .expect("root should approve");
+        assert_eq!(applied.status, ImprovementEditStatus::Applied);
+
+        // Non-root Editor is also forbidden from rolling back a global library skill edit.
+        let err = rollback(
+            State(ctx_dyn.clone()),
+            Extension(bob_user),
+            Path(lib_edit.id.clone()),
+        )
+        .await
+        .expect_err("non-root rollback must be rejected");
+        assert!(matches!(err.0, Error::Forbidden(_)));
+
+        // Root succeeds on rollback.
+        let Json(rolled) = rollback(State(ctx_dyn), Extension(root_user), Path(lib_edit.id))
+            .await
+            .ok()
+            .expect("root should roll back");
+        assert_eq!(rolled.status, ImprovementEditStatus::RolledBack);
     }
 }

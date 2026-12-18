@@ -651,7 +651,7 @@ fn match_header_session_sink(c: &Call<'_>) -> Option<FrameworkSinkHit> {
         "ServletResponse",
         "HttpServletResponseWrapper",
     ]) || c.low.contains("response")
-        || matches!(c.low.as_str(), "resp" | "res");
+        || matches!(c.low.as_ref(), "resp" | "res");
     if c.m_in(&["addHeader", "setHeader"]) && servlet_response {
         return hit(
             "CWE-113",

@@ -727,9 +727,7 @@ impl JiraClient {
         let resp = self.t.send_raw(req, "jira my-work").await?;
 
         let body: serde_json::Value = if resp.status().is_success() {
-            resp.json()
-                .await
-                .map_err(|e| Error::Upstream(format!("jira my-work parse: {e}")))?
+            crate::atlassian::read_json_capped(resp, "jira my-work").await?
         } else if !new_search_unavailable(resp.status()) {
             // A real failure — surface it instead of the classic endpoint's 410.
             return Err(self.t.fail(resp, "jira my-work search").await);
@@ -748,9 +746,7 @@ impl JiraClient {
                     ("fields", fields),
                 ]);
             let resp = self.t.send(req, "jira my-work search").await?;
-            resp.json()
-                .await
-                .map_err(|e| Error::Upstream(format!("jira my-work parse: {e}")))?
+            crate::atlassian::read_json_capped(resp, "jira my-work").await?
         };
         Ok(self.parse_my_work(&body))
     }
@@ -1243,7 +1239,11 @@ impl JiraClient {
             .await
             .ok();
         let summary_body = match summary_resp {
-            Some(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
+            Some(r) if r.status().is_success() => crate::atlassian::read_json_capped::<
+                serde_json::Value,
+            >(r, "jira dev-status summary")
+            .await
+            .ok(),
             _ => None,
         };
 
@@ -1337,7 +1337,12 @@ impl JiraClient {
                 if !resp.status().is_success() {
                     return (app_type, false, None);
                 }
-                let body = resp.json::<serde_json::Value>().await.ok();
+                let body = crate::atlassian::read_json_capped::<serde_json::Value>(
+                    resp,
+                    "jira dev-status detail",
+                )
+                .await
+                .ok();
                 (app_type, true, body)
             }
         });

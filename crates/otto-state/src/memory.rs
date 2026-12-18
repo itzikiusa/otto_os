@@ -721,6 +721,11 @@ impl MemoriesRepo {
         row_to_memory(&r)
     }
 
+    /// Fetch multiple memories by id in chunked `IN (...)` queries.
+    pub async fn get_many(&self, ws: &str, ids: &[String]) -> Result<Vec<Memory>> {
+        self.get_many_visible(ws, ids, None).await
+    }
+
     /// Fetch multiple memories visible to `viewer` in chunked `IN (...)`
     /// queries (single roundtrip for up to 500 ids) instead of N point queries.
     pub async fn get_many_visible(
@@ -776,7 +781,7 @@ impl MemoriesRepo {
             sql.push_str(" AND story_id = ?");
         }
         if f.tag.is_some() {
-            sql.push_str(" AND tags_json LIKE ?");
+            sql.push_str(" AND EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value = ?)");
         }
         if f.viewer.is_some() {
             sql.push_str(" AND (visibility = 'shared' OR created_by = ?)");
@@ -793,12 +798,17 @@ impl MemoriesRepo {
             q = q.bind(s);
         }
         if let Some(t) = &f.tag {
-            q = q.bind(format!("%\"{t}\"%"));
+            q = q.bind(t);
         }
         if let Some(v) = &f.viewer {
             q = q.bind(v);
         }
-        q = q.bind(if f.limit > 0 { f.limit } else { 100 });
+        let lim = if f.limit > 0 {
+            f.limit.clamp(1, 1000)
+        } else {
+            100
+        };
+        q = q.bind(lim);
         let rows = q
             .fetch_all(&self.pool)
             .await
@@ -841,7 +851,11 @@ impl MemoriesRepo {
             }
             sql.push(')');
         }
-        let lim = if f.limit > 0 { f.limit as usize } else { 50 };
+        let lim = if f.limit > 0 {
+            usize::try_from(f.limit).unwrap_or(1000).clamp(1, 1000)
+        } else {
+            50
+        };
         if terms.is_empty() {
             // No terms: every row scores 0 — return the newest `lim`, not an
             // arbitrary 2 000-row slice decoded only to be truncated.
@@ -849,7 +863,10 @@ impl MemoriesRepo {
         } else {
             // Candidates for the term-hit ranking below; bounded relative to
             // the page (was a flat 2 000 rows / ~3 MB decoded per miss).
-            sql.push_str(&format!(" LIMIT {}", (lim * 10).clamp(100, 1000)));
+            sql.push_str(&format!(
+                " ORDER BY updated_at DESC LIMIT {}",
+                lim.saturating_mul(10).clamp(100, 1000)
+            ));
         }
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(ws);
         if let Some(c) = &f.collection {
@@ -1982,7 +1999,11 @@ impl MemoriesRepo {
             q = q.bind(s);
         }
         q = f.bind_extra(q);
-        let lim = if f.limit > 0 { f.limit } else { 50 };
+        let lim = if f.limit > 0 {
+            f.limit.clamp(1, 1000)
+        } else {
+            50
+        };
         q = q.bind(lim);
         let rows = q
             .fetch_all(&self.pool)
@@ -2383,5 +2404,67 @@ mod forget_undo_tests {
         let ids2: Vec<&str> = second.iter().map(|(m, _)| m.id.as_str()).collect();
         assert_eq!(ids1.len(), 2);
         assert_eq!(ids1, ids2);
+    }
+
+    #[tokio::test]
+    async fn extreme_limits_are_clamped_without_overflow() {
+        let pool = crate::db::test_pool().await;
+        sqlx::query(
+            "INSERT OR IGNORE INTO workspaces (id, name, root_path, created_at) \
+             VALUES ('ws', 'ws', '/tmp/ws', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = MemoriesRepo::new(pool);
+        repo.save_one(
+            "ws",
+            "u1",
+            NewMemory {
+                collection: "general".into(),
+                record_type: "item".into(),
+                scope: Scope::Workspace,
+                story_id: None,
+                kind: "decision".into(),
+                title: "bounded".into(),
+                body: "bounded body".into(),
+                entities: vec![],
+                tags: vec![],
+                source_kind: "manual".into(),
+                source_ref: None,
+                refs: vec![],
+                confidence: Some(0.8),
+                salience: Some(0.5),
+                visibility: "shared".into(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+        let listed = repo
+            .list(
+                "ws",
+                &ListFilter {
+                    limit: i64::MAX,
+                    ..ListFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+
+        let found = repo
+            .search_keyword(
+                "ws",
+                "bounded",
+                &SearchFilter {
+                    limit: i64::MAX,
+                    ..SearchFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
     }
 }

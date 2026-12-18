@@ -17,6 +17,8 @@ import { homeWorkflowRun } from '../homeWorkflowRun.ts';
 
 export const DEFAULT_BOX_ROW_LIMIT = 8;
 
+const BOX_COLLATOR = new Intl.Collator();
+
 function parseTime(iso: string | null | undefined): number {
   if (!iso) return 0;
   const t = Date.parse(iso);
@@ -213,9 +215,9 @@ export function summarizePrQueue(input: {
   dec.sort((a, b) =>
     a.r.priority - b.r.priority ||
     b.ts - a.ts ||
-    a.r.repoName.localeCompare(b.r.repoName) ||
+    BOX_COLLATOR.compare(a.r.repoName, b.r.repoName) ||
     (a.r.prNumber ?? 0) - (b.r.prNumber ?? 0) ||
-    a.r.id.localeCompare(b.r.id),
+    BOX_COLLATOR.compare(a.r.id, b.r.id),
   );
   const sorted = dec.map((d) => d.r);
   const bounded = limit >= 0 ? sorted.slice(0, limit) : sorted;
@@ -341,8 +343,8 @@ export function summarizeAutomations(input: {
   dec.sort((a, b) =>
     a.r.priority - b.r.priority ||
     b.ts - a.ts ||
-    a.r.title.localeCompare(b.r.title) ||
-    a.r.id.localeCompare(b.r.id),
+    BOX_COLLATOR.compare(a.r.title, b.r.title) ||
+    BOX_COLLATOR.compare(a.r.id, b.r.id),
   );
   const sorted = dec.map((d) => d.r);
   const bounded = limit >= 0 ? sorted.slice(0, limit) : sorted;

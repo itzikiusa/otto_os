@@ -228,7 +228,7 @@
         {/if}
         <div class="legend">
           {#each tokenSegs(selected) as segment (segment.label)}
-            <span class="lg" title={segment.v.toLocaleString()}><i style:background={segment.color}></i>{segment.label} <b>{formatCount(segment.v)}</b></span>
+            <span class="lg" title={DAILY_INT_FMT.format(segment.v)}><i style:background={segment.color}></i>{segment.label} <b>{formatCount(segment.v)}</b></span>
           {/each}
         </div>
         {#if expanded && models.length}

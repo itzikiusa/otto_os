@@ -66,6 +66,7 @@ class IdeGitController {
   private histModeSeq = 0;
   private manualRepoForActivePath: string | null = null;
   private targetGen = 0;
+  private changedPathSetByStatus = new WeakMap<RepoStatusResp, Set<string>>();
 
   constructor() {
     onIdeTargetReset(() => this.reset());
@@ -173,15 +174,19 @@ class IdeGitController {
   findKnownRepoForPath(absPath: string): Repo | null {
     const clean = normSlash(absPath);
     let best: Repo | null = null;
-    const candidates = [...Object.values(this.repoByRoot), ...this.repos, ...git.repos, ...git.allRepos];
-    for (let i = 0; i < candidates.length; i++) {
-      const r = candidates[i];
-      if (!r?.path || isBroadNonProjectRootClient(r.path)) continue;
+    let bestLen = -1;
+    const visit = (r: Repo | null | undefined): void => {
+      if (!r?.path || isBroadNonProjectRootClient(r.path)) return;
       const rp = normSlash(r.path);
-      if (clean === rp || clean.startsWith(`${rp}/`)) {
-        if (!best || rp.length > normSlash(best.path).length) best = r;
+      if (rp.length > bestLen && (clean === rp || clean.startsWith(`${rp}/`))) {
+        best = r;
+        bestLen = rp.length;
       }
-    }
+    };
+    for (const r of Object.values(this.repoByRoot)) visit(r);
+    for (let i = 0; i < this.repos.length; i++) visit(this.repos[i]);
+    for (let i = 0; i < git.repos.length; i++) visit(git.repos[i]);
+    for (let i = 0; i < git.allRepos.length; i++) visit(git.allRepos[i]);
     return best;
   }
 
@@ -206,7 +211,15 @@ class IdeGitController {
     const repoRoot = normSlash(repo.path);
     const rel = clean === repoRoot ? '' : clean.slice(repoRoot.length + 1);
     if (!rel) return false;
-    return !st.changes.some((c) => c.path.replace(/^\/+/, '').replace(/\/+$/, '') === rel);
+    let paths = this.changedPathSetByStatus.get(st);
+    if (!paths) {
+      paths = new Set<string>();
+      for (let i = 0; i < st.changes.length; i++) {
+        paths.add(st.changes[i].path.replace(/^\/+/, '').replace(/\/+$/, ''));
+      }
+      this.changedPathSetByStatus.set(st, paths);
+    }
+    return !paths.has(rel);
   }
 
   /** Active project root selected in the IDE Git tool panel (defaults to active file's root). */

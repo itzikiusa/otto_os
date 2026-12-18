@@ -72,76 +72,40 @@ fn close(term: &str, word: &str) -> bool {
         && strsim::osa_distance(term, word) <= edits
 }
 
-struct Document {
+struct Document<'a> {
     name: String,
     group: String,
-    fields: String,
+    schema: &'a Value,
+    fields: std::cell::OnceCell<String>,
     text: String,
 }
 
-impl Document {
-    fn weight(&self, term: &str) -> usize {
-        if words(&self.name).any(|w| w == term) {
-            return 100;
-        }
-        if self.name.contains(term) {
-            return 85;
-        }
-        if words(&self.name).any(|w| close(term, w)) {
-            return 75;
-        }
-        if words(&self.group).any(|w| w == term) {
-            return 55;
-        }
-        if self.fields.contains(term) {
-            return 42;
-        }
-        if self.text.contains(term) || self.group.contains(term) {
-            return 35;
-        }
-        if term.len() >= 3 && subsequence(term, &self.name) {
-            return 25;
-        }
-        if words(&self.group)
-            .chain(words(&self.fields))
-            .chain(words(&self.text))
-            .any(|w| close(term, w))
-        {
-            return 12;
-        }
-        0
+struct RequestMeta<'d> {
+    key: &'d str,
+    parts: Vec<&'d str>,
+    route: bool,
+    ui: bool,
+    name: Vec<&'d str>,
+    hint_concepts: Vec<&'static str>,
+    group_concepts: Vec<&'d str>,
+}
+
+impl<'a> Document<'a> {
+    fn fields_str(&self) -> &str {
+        self.fields
+            .get_or_init(|| self.schema.to_string().to_lowercase())
+            .as_str()
     }
 
-    fn request_score(&self, q: &Query<'_>) -> usize {
+    fn prepare_request(&self) -> RequestMeta<'_> {
         let key = canonical(&self.name);
-        let parts: Vec<_> = words(key).collect();
-        // Keep adjacent words and repetitions for a spelled-out identifier.
-        if !parts.is_empty() && q.words == parts && !(key == "query_db" && q.db_read) {
-            return 50_000;
-        }
-        if parts.len() == q.words.len()
-            && !parts.is_empty()
-            && !(key == "query_db" && q.db_read)
-            && parts
-                .iter()
-                .zip(&q.words)
-                .all(|(p, w)| p == w || close(w, p))
-        {
-            // Retain the structure of an identifier with a spelling mistake.
-            return 20_000;
-        }
+        let parts: Vec<&str> = words(key).collect();
         let route = key.starts_with("rest_");
         let ui = key.starts_with("ui_");
-        // This stub only exists while the session lacks the owner's grant.
-        // Never substitute a background write for an explicit UI request.
-        if key == "ui_request_control" && (q.screen || q.control) {
-            return 10_000;
-        }
-        let mut name: Vec<_> = parts.iter().map(|p| concept(p)).collect();
+        let mut name: Vec<&str> = parts.iter().map(|p| concept(p)).collect();
         if key.starts_with("ui_pa_") {
             name.extend(["personal", "agent"]);
         }
-        let terms = q.terms.as_slice();
         if route {
             // Route parameter names such as "id" are implementation details.
             // Compare supplied values to wildcard positions, never their text.
@@ -161,6 +125,78 @@ impl Document {
         } else {
             keywords(key)
         };
+        let hint_concepts = words(hints).map(concept).collect();
+        let group_concepts = words(&self.group).map(concept).collect();
+        RequestMeta {
+            key,
+            parts,
+            route,
+            ui,
+            name,
+            hint_concepts,
+            group_concepts,
+        }
+    }
+
+    fn weight(&self, term: &str) -> usize {
+        if words(&self.name).any(|w| w == term) {
+            return 100;
+        }
+        if self.name.contains(term) {
+            return 85;
+        }
+        if words(&self.name).any(|w| close(term, w)) {
+            return 75;
+        }
+        if words(&self.group).any(|w| w == term) {
+            return 55;
+        }
+        if self.fields_str().contains(term) {
+            return 42;
+        }
+        if self.text.contains(term) || self.group.contains(term) {
+            return 35;
+        }
+        if term.len() >= 3 && subsequence(term, &self.name) {
+            return 25;
+        }
+        if words(&self.group)
+            .chain(words(self.fields_str()))
+            .chain(words(&self.text))
+            .any(|w| close(term, w))
+        {
+            return 12;
+        }
+        0
+    }
+
+    fn request_score(&self, meta: &RequestMeta<'_>, q: &Query<'_>) -> usize {
+        let key = meta.key;
+        let parts = &meta.parts;
+        // Keep adjacent words and repetitions for a spelled-out identifier.
+        if !parts.is_empty() && q.words == *parts && !(key == "query_db" && q.db_read) {
+            return 50_000;
+        }
+        if parts.len() == q.words.len()
+            && !parts.is_empty()
+            && !(key == "query_db" && q.db_read)
+            && parts
+                .iter()
+                .zip(&q.words)
+                .all(|(p, w)| p == w || close(w, p))
+        {
+            // Retain the structure of an identifier with a spelling mistake.
+            return 20_000;
+        }
+        let route = meta.route;
+        let ui = meta.ui;
+        // This stub only exists while the session lacks the owner's grant.
+        // Never substitute a background write for an explicit UI request.
+        if key == "ui_request_control" && (q.screen || q.control) {
+            return 10_000;
+        }
+        let name = &meta.name;
+        let terms = q.terms.as_slice();
         let mut score = 0;
         let mut hits = 0;
         let mut strong = false;
@@ -179,11 +215,11 @@ impl Document {
                             .iter()
                             .any(|p| concept(p) == term && q.words.contains(p)),
                     )
-            } else if words(hints).map(concept).any(|w| w == term) {
+            } else if meta.hint_concepts.contains(&term) {
                 95
             } else if route && name.iter().skip(2).any(|w| route::related(w, term)) {
                 90
-            } else if words(&self.group).any(|w| concept(w) == term) {
+            } else if meta.group_concepts.contains(&term) {
                 60
             } else if term.len() > 2 && name.iter().any(|w| w.contains(term)) {
                 65
@@ -195,7 +231,7 @@ impl Document {
                 } else {
                     40
                 }
-            } else if !route && term.len() > 2 && self.fields.contains(term) {
+            } else if !route && term.len() > 2 && self.fields_str().contains(term) {
                 32
             } else if term.len() >= 3 && subsequence(term, key) {
                 22
@@ -209,7 +245,7 @@ impl Document {
             strong |= weight >= 60;
             direct += usize::from(weight >= 90);
         }
-        if q.raw.contains('_') && self.fields.contains(q.raw) {
+        if q.raw.contains('_') && self.fields_str().contains(q.raw) {
             score += 180;
         } else if hits == 0 || (!strong && hits < 2 && terms.len() > 1) {
             return 0;
@@ -223,7 +259,7 @@ impl Document {
             score += 80;
         }
         if route {
-            score += route::bonus(&name, q);
+            score += route::bonus(name, q);
             if direct >= 2 && !q.screen {
                 score += 20;
             }
@@ -299,7 +335,7 @@ impl Document {
         }
         score
     }
-    fn score(&self, q: &Query<'_>, mode: &Match) -> usize {
+    fn score(&self, q: &Query<'_>, mode: &Match, meta: Option<&RequestMeta<'_>>) -> usize {
         if q.raw == self.name || q.raw == canonical(&self.name) {
             return 100_000;
         }
@@ -307,7 +343,11 @@ impl Document {
             return 0;
         }
         if *mode == Match::Auto {
-            return self.request_score(q);
+            if let Some(m) = meta {
+                return self.request_score(m, q);
+            }
+            let owned = self.prepare_request();
+            return self.request_score(&owned, q);
         }
         let mut total = 0;
         for term in &q.words {
@@ -382,6 +422,23 @@ pub(super) fn rank(tools: Vec<Value>, f: Filter) -> Value {
         }
         let score = if qs.is_empty() {
             1
+        } else if f.r#match == Match::Exact {
+            let name_lower = name.to_lowercase();
+            let canon = canonical(&name_lower);
+            let mut high = 0;
+            for (q, top) in qs.iter().zip(&mut best) {
+                let score = if q.raw == name_lower || q.raw == canon {
+                    100_000
+                } else {
+                    0
+                };
+                high = high.max(score);
+                let candidate = (Reverse(score), name);
+                if score > 0 && top.is_none_or(|prev| candidate < prev) {
+                    *top = Some(candidate);
+                }
+            }
+            high
         } else {
             let doc = Document {
                 name: name.to_lowercase(),
@@ -391,15 +448,17 @@ pub(super) fn rank(tools: Vec<Value>, f: Filter) -> Value {
                     aliases(group)
                 )
                 .to_lowercase(),
-                fields: tool["inputSchema"].to_string().to_lowercase(),
+                schema: &tool["inputSchema"],
+                fields: std::cell::OnceCell::new(),
                 text: tool["description"]
                     .as_str()
                     .unwrap_or_default()
                     .to_lowercase(),
             };
+            let meta = (f.r#match == Match::Auto).then(|| doc.prepare_request());
             let mut high = 0;
             for (q, top) in qs.iter().zip(&mut best) {
-                let score = doc.score(q, &f.r#match);
+                let score = doc.score(q, &f.r#match, meta.as_ref());
                 high = high.max(score);
                 let candidate = (Reverse(score), name);
                 if score > 0 && top.is_none_or(|prev| candidate < prev) {

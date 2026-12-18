@@ -183,10 +183,14 @@ fn copy_dir(src: &Path, dest: &Path) -> io::Result<()> {
     fs::create_dir_all(dest)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let to = dest.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        if ft.is_dir() {
             copy_dir(&entry.path(), &to)?;
-        } else {
+        } else if ft.is_file() {
             fs::copy(entry.path(), &to)?;
         }
     }

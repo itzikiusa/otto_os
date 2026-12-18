@@ -101,9 +101,9 @@
   let submitting = $state(false);
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   const running = $derived(qstate === 'QUEUED' || qstate === 'RUNNING' || submitting);
-  /** Lazily loaded workgroup details (`${rq}:${wgName}`) so catalog startup skips 20 GetWorkGroup calls. */
+  /** Lazily loaded workgroup details (`${account.id}:${rq}:${wgName}`) so catalog startup skips 20 GetWorkGroup calls. */
   let wgDetails = $state<Record<string, { output_location?: string | null; loaded: boolean }>>({});
-  const wgDetailKey = (name: string): string => `${rq}:${name}`;
+  const wgDetailKey = (name: string): string => `${account.id}:${rq}:${name}`;
   function workgroupLabel(w: AthenaWorkgroup): string {
     const d = wgDetails[wgDetailKey(w.name)];
     const loaded = d?.loaded ?? Boolean(w.details_loaded || w.output_location);
@@ -112,13 +112,13 @@
   }
   async function loadWorkgroupDetail(name: string, targetRegion: string): Promise<void> {
     if (!name) return;
-    const key = `${targetRegion}:${name}`;
+    const targetAcct = account.id, key = `${targetAcct}:${targetRegion}:${name}`;
     if (wgDetails[key]?.loaded) return;
     try {
       const r = await api.get<AthenaWorkgroup>(
-        `/aws/accounts/${encodeURIComponent(account.id)}/athena/workgroups/${encodeURIComponent(name)}${targetRegion ? `?region=${encodeURIComponent(targetRegion)}` : ''}`,
+        `/aws/accounts/${encodeURIComponent(targetAcct)}/athena/workgroups/${encodeURIComponent(name)}${targetRegion ? `?region=${encodeURIComponent(targetRegion)}` : ''}`,
       );
-      wgDetails = { ...wgDetails, [key]: { output_location: r.output_location ?? null, loaded: true } };
+      if (account.id === targetAcct) wgDetails = { ...wgDetails, [key]: { output_location: r.output_location ?? null, loaded: true } };
     } catch {
       /* best-effort metadata; start_query validates server-side */
     }

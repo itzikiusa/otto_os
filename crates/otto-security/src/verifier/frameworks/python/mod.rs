@@ -32,7 +32,7 @@ use super::super::eval::{
     AbstractValue, CWE_MASK_CMDI, CWE_MASK_CODE, CWE_MASK_DESER, CWE_MASK_LDAPI, CWE_MASK_PATH,
     CWE_MASK_REDIRECT, CWE_MASK_SQLI, CWE_MASK_XSS, CWE_MASK_XXE,
 };
-use super::{contains_any, FrameworkSinkHit, SinkArgScope};
+use super::{FrameworkSinkHit, SinkArgScope};
 
 pub(crate) use sanitizers::{
     is_fixed_host_url_expr, is_py_safe_response_call, py_framework_sanitizer_mask,
@@ -710,5 +710,6 @@ pub(crate) fn might_contain_py_framework_sink(src: &str) -> bool {
         "algorithms.IDEA",
         "modes.ECB",
     ];
-    contains_any(src, TOKENS)
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| super::build_ac(TOKENS)).is_match(src)
 }

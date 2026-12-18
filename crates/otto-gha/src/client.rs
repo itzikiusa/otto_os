@@ -48,7 +48,7 @@ pub struct Rate {
 pub const NOT_RELEASED: &str = "GitHub has not released this file yet: try again in a moment.";
 
 static RATES: LazyLock<Mutex<HashMap<String, Rate>>> = LazyLock::new(Mutex::default);
-type Etag = (String, Value);
+type Etag = (String, std::sync::Arc<Value>);
 static ETAGS: LazyLock<Mutex<HashMap<String, Etag>>> = LazyLock::new(Mutex::default);
 
 fn lock<T>(m: &'static LazyLock<Mutex<T>>) -> std::sync::MutexGuard<'static, T> {
@@ -193,7 +193,7 @@ impl Gh {
         let reset_at = chrono::DateTime::from_timestamp(reset as i64, 0)
             .unwrap_or_default()
             .to_rfc3339();
-        let low = remaining < 100 || remaining * 10 < limit;
+        let low = remaining < 100 || remaining.saturating_mul(10) < limit;
         lock(&RATES).insert(
             self.key.clone(),
             Rate {
@@ -220,15 +220,17 @@ impl Gh {
     pub async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
         let url = self.url(path, query);
         let key = format!("{}\n{url}", self.key);
-        let cached = lock(&ETAGS).get(&key).cloned();
+        let cached = lock(&ETAGS)
+            .get(&key)
+            .map(|(tag, body)| (tag.clone(), std::sync::Arc::clone(body)));
         let mut rb = self.request(Method::GET, url);
         if let Some((tag, _)) = &cached {
             rb = rb.header("If-None-Match", tag);
         }
         let resp = self.send_raw(rb, path).await?;
         if resp.status() == StatusCode::NOT_MODIFIED {
-            if let Some((_, body)) = cached {
-                return Ok(body);
+            if let Some((_, body_arc)) = cached {
+                return Ok((*body_arc).clone());
             }
         }
         let tag = resp
@@ -244,11 +246,12 @@ impl Gh {
         let body: Value = serde_json::from_slice(&bytes)
             .map_err(|e| Error::Upstream(format!("GitHub answered {path} with bad JSON ({e}).")))?;
         if let Some(tag) = tag {
+            let shared = std::sync::Arc::new(body.clone());
             let mut map = lock(&ETAGS);
             if map.len() >= ETAGS_MAX {
                 map.clear();
             }
-            map.insert(key, (tag, body.clone()));
+            map.insert(key, (tag, shared));
         }
         Ok(body)
     }
@@ -388,4 +391,67 @@ async fn read_capped(mut resp: reqwest::Response) -> Result<Vec<u8>> {
         out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::HeaderValue;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn note_rate_does_not_overflow_on_u64_max_remaining() {
+        let gh = Gh::new("http://127.0.0.1:9/", "tok", "rate-overflow-test", "test").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-ratelimit-remaining",
+            HeaderValue::from_str(&u64::MAX.to_string()).unwrap(),
+        );
+        headers.insert("x-ratelimit-limit", HeaderValue::from_static("5000"));
+        headers.insert("x-ratelimit-reset", HeaderValue::from_static("1700000000"));
+        gh.note_rate(&headers);
+        let rate = gh.rate().expect("rate recorded");
+        assert_eq!(rate.remaining, u64::MAX);
+        assert!(!rate.low);
+    }
+
+    #[tokio::test]
+    async fn get_304_resolves_from_held_arc_even_if_etags_cleared_mid_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Request 1: 200 OK with ETag.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf).await;
+            let body = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s1.write_all(resp.as_bytes()).await.unwrap();
+
+            // Request 2: clear ETAGS while the request is in flight, then reply 304.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await;
+            lock(&ETAGS).clear();
+            let resp =
+                "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            s2.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let gh = Gh::new(
+            &format!("http://{addr}/"),
+            "tok",
+            "etag-clear-mid-request-test",
+            "test",
+        )
+        .unwrap();
+        let first = gh.get("repos/a/b", &[]).await.unwrap();
+        assert_eq!(first["ok"], true);
+        let second = gh.get("repos/a/b", &[]).await.unwrap();
+        assert_eq!(second["ok"], true);
+        server.await.unwrap();
+    }
 }

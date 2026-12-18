@@ -400,22 +400,16 @@ fn spawn_idle_session_suspender(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> 
     })
 }
 
-/// Nested-agent capture: every ~30s, look inside every LIVE plain `shell`
-/// session for an agent CLI the user launched by hand (`claude`, `codex`,
-/// `agy`) and record that conversation's id on the session row. A terminal
-/// running an agent is no longer stateless — reopening it after a daemon
-/// restart respawns the shell and types the provider's resume command, so
-/// the conversation comes back instead of dead-ending.
+/// Nested-agent & child-usage capture: every ~5s, link live/child provider
+/// conversations into `session_usage_links`, and every ~30s capture nested
+/// agents inside plain `shell` sessions so reopened shells resume them.
 fn spawn_nested_agent_capture(ctx: &ServerCtx) -> tokio::task::JoinHandle<()> {
     let manager = Arc::clone(&ctx.manager);
-    let interval = Duration::from_secs(30);
+    let interval = Duration::from_secs(5);
     supervise::spawn("nested-agent-capture", manager, move |manager| async move {
-        loop {
+        for tick in 1u64..=u64::MAX {
             tokio::time::sleep(interval).await;
-            let n = manager.capture_nested_agents().await;
-            if n > 0 {
-                tracing::info!("captured {n} nested agent conversation(s) in shell session(s)");
-            }
+            manager.run_nested_and_child_capture_tick(tick).await;
         }
     })
 }

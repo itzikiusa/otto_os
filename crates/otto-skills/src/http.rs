@@ -58,7 +58,7 @@ impl IntoResponse for ApiErr {
         };
         let body = Problem {
             code: self.0.code().to_string(),
-            message: self.0.to_string(),
+            message: self.0.public_message(),
         };
         (status, Json(body)).into_response()
     }
@@ -504,16 +504,21 @@ fn install_one_into_dirs(
     })
 }
 
-/// Recursively copy a directory tree from `src` to `dest`.
+/// Recursively copy a directory tree from `src` to `dest`, skipping symlinks
+/// so links inside a skill folder can never copy host files outside the tree.
 fn copy_tree(src: &FsPath, dest: &FsPath) -> std::io::Result<()> {
     std::fs::create_dir_all(dest)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let from = entry.path();
         let to = dest.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        if ft.is_dir() {
             copy_tree(&from, &to)?;
-        } else {
+        } else if ft.is_file() {
             std::fs::copy(&from, &to)?;
         }
     }
@@ -768,5 +773,33 @@ mod tests {
         );
         assert!(r.skipped.contains(&first.name), "{r:?}");
         assert!(r.installed.is_empty() && r.backed_up.is_empty() && r.failed.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_skips_file_and_directory_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let secret = outside_dir.join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("SKILL.md"), "ok").unwrap();
+        std::os::unix::fs::symlink(&secret, src.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, src.join("link_dir")).unwrap();
+
+        copy_tree(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("SKILL.md")).unwrap(), "ok");
+        assert!(
+            !dst.join("link.txt").exists(),
+            "file symlink must be skipped"
+        );
+        assert!(
+            !dst.join("link_dir").exists(),
+            "dir symlink must be skipped"
+        );
     }
 }

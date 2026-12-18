@@ -22,13 +22,13 @@
 
   let removedOpen = $state(false);
   const activity = $derived(workspaceActivity([...ws.foregroundActive, ...ws.otherWsSessions], ws.statusMap, ws.needsYou));
-  const cur = $derived(ws.workspaces.find((w) => w.id === ws.currentId) ?? null);
+  const cur = $derived((ws.currentId ? ws.workspaceById.get(ws.currentId) : null) ?? null);
 
   const elsewhereList = $derived.by(() => {
     const out: { name: string; needs: number }[] = [];
     for (const [id, a] of activity) {
       if (id === ws.currentId || a.needs <= 0) continue;
-      const w = ws.workspaces.find((x) => x.id === id);
+      const w = ws.workspaceById.get(id);
       out.push({ name: w?.name ?? 'Workspace', needs: a.needs });
     }
     return out;

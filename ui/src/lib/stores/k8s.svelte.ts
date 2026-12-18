@@ -164,7 +164,7 @@ class K8sStore {
   }
 
   // --- tool status -------------------------------------------------------------
-  status: K8sStatus | null = $state(null);
+  status: K8sStatus | null = $state.raw(null);
   /** Non-empty when `/k8s/status` failed for a reason other than "backend
    *  route missing" (which sets `unavailable`). */
   statusError = $state('');

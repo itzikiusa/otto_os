@@ -89,7 +89,7 @@ function waitingLabel(name: string, prod: boolean): string {
 class IdeDbWatchController {
   root = $state('');
   watch = $state<IdeDbWatch | null>(null);
-  read = $state<IdeDbWatchReadResp | null>(null);
+  read = $state.raw<IdeDbWatchReadResp | null>(null);
   compare = $state<IdeDbWatchCompare>('previous_stop');
   /** A start / first read with nothing on screen yet. */
   loading = $state(false);

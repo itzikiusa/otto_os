@@ -221,9 +221,10 @@
     }
     return { value: d, draft: true };
   }
+  const columnNameSet = $derived(new Set(result.columns.map((c) => c.name)));
   /** New top-level fields parked as `$set` (phantom rows after the columns). */
   function phantomFields(idx: number): [string, unknown][] {
-    return flow.pendingSetUnder(idx, '').filter(([k]) => !result.columns.some((c) => c.name === k));
+    return flow.pendingSetUnder(idx, '').filter(([k]) => !columnNameSet.has(k));
   }
   /** The record's `_id` (or 1-based position) for file names. */
   function recordId(obj: Record<string, unknown>, ri: number): string {

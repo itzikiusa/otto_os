@@ -31,7 +31,7 @@ export class JenkinsBuildStore {
   }
 
   number = $state<number | null>(null);
-  view = $state<JenkinsBuildViewExt | null>(null);
+  view = $state.raw<JenkinsBuildViewExt | null>(null);
   viewError = $state('');
   /** Jenkins no longer has the build (404): the console falls back to the newest. */
   missing = $state(false);

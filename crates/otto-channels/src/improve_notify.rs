@@ -239,10 +239,13 @@ async fn deliver(
         }
     };
 
-    let mut sent_any = false;
-    for integ in all.iter().filter(|i| i.workspace_id == workspace_id) {
-        sent_any |= send_one(secrets, integ, text, workspace_id).await;
-    }
+    let results = futures_util::future::join_all(
+        all.iter()
+            .filter(|i| i.workspace_id == workspace_id)
+            .map(|integ| send_one(secrets, integ, text, workspace_id)),
+    )
+    .await;
+    let sent_any = results.into_iter().any(|ok| ok);
 
     if !sent_any {
         debug!(workspace = %workspace_id, "improve notifier: no deliverable target for event");
@@ -259,9 +262,11 @@ async fn deliver_all(integrations: &IntegrationsRepo, secrets: &Arc<dyn SecretSt
             return;
         }
     };
-    for integ in &all {
-        send_one(secrets, integ, text, &integ.workspace_id).await;
-    }
+    futures_util::future::join_all(
+        all.iter()
+            .map(|integ| send_one(secrets, integ, text, &integ.workspace_id)),
+    )
+    .await;
 }
 
 /// Send `text` to `integ`'s default chat. Returns `true` on success.

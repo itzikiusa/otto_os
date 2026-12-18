@@ -502,6 +502,30 @@ impl<'a> ProcessIndex<'a> {
         }
         best
     }
+
+    /// Return EVERY descendant process under `root` running a recognized agent
+    /// CLI (`claude`, `codex`, `agy`), ordered oldest-first. Used for durable
+    /// child-agent usage attribution (e.g. a Claude session running 20 parallel
+    /// `codex exec` review workers).
+    pub fn find_all_nested_agents(&self, root: u32) -> Vec<(ProcInfo, &'static str)> {
+        let mut found = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut stack: Vec<usize> = self.children.get(&root).cloned().unwrap_or_default();
+        while let Some(i) = stack.pop() {
+            let p = &self.table[i];
+            if !seen.insert(p.pid) {
+                continue;
+            }
+            if let Some(provider) = agent_from_args(&p.args) {
+                found.push((p.clone(), provider));
+            }
+            if let Some(kids) = self.children.get(&p.pid) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        found.sort_by_key(|(p, _)| p.started);
+        found
+    }
 }
 
 /// Find the agent CLI running underneath `root` (the session's PTY process).

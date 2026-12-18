@@ -12,6 +12,8 @@ import { toastError } from '../../toastError';
 import { saveFlag } from '../dbPrefs.svelte';
 import type { DatabaseStore } from '../database.svelte';
 
+const SCHEMA_COLLATOR = new Intl.Collator();
+
 /** The DatabaseStore members this part reads and calls (its whole contract with the façade). */
 export type SchemaTreeHost = Pick<
   DatabaseStore,
@@ -378,7 +380,7 @@ export class DbSchemaTreeStore {
     const cur = this.loadPins();
     const next = cur.some((p) => p.id === node.id)
       ? cur.filter((p) => p.id !== node.id)
-      : [...cur, { id: node.id, label: node.label, kind: node.kind, has_children: node.has_children }].sort((a, b) => a.label.localeCompare(b.label));
+      : [...cur, { id: node.id, label: node.label, kind: node.kind, has_children: node.has_children }].sort((a, b) => SCHEMA_COLLATOR.compare(a.label, b.label));
     const key = this.pinKey();
     try {
       if (key) localStorage.setItem(key, JSON.stringify(next));
@@ -498,23 +500,25 @@ export class DbSchemaTreeStore {
     const first = await api.post<SchemaNode[]>(`${this.db.connBase(id)}/schema/children`, {
       path: dbPath,
     });
-    for (const node of first) {
-      if (node.kind === 'folder') {
-        const kids = await api.post<SchemaNode[]>(`${this.db.connBase(id)}/schema/children`, {
-          path: node.id,
-        });
-        for (const k of kids) {
-          if ((k.kind === 'table' || k.kind === 'view') && !seen.has(k.id)) {
-            seen.add(k.id);
-            out.push({ label: k.label, path: k.id, kind: k.kind });
-          }
-        }
-      } else if ((node.kind === 'table' || node.kind === 'view') && !seen.has(node.id)) {
-        seen.add(node.id);
-        out.push({ label: node.label, path: node.id, kind: node.kind });
+    const folders = first.filter((n) => n.kind === 'folder');
+    const folderKids = await Promise.all(
+      folders.map((folder) =>
+        api.post<SchemaNode[]>(`${this.db.connBase(id)}/schema/children`, { path: folder.id }),
+      ),
+    );
+    const pushNode = (n: SchemaNode) => {
+      if ((n.kind === 'table' || n.kind === 'view') && !seen.has(n.id)) {
+        seen.add(n.id);
+        out.push({ label: n.label, path: n.id, kind: n.kind });
       }
+    };
+    for (const node of first) {
+      if (node.kind !== 'folder') pushNode(node);
     }
-    out.sort((a, b) => a.label.localeCompare(b.label));
+    for (const kids of folderKids) {
+      for (const k of kids) pushNode(k);
+    }
+    out.sort((a, b) => SCHEMA_COLLATOR.compare(a.label, b.label));
     this.db.builderTablesCache.set(dbPath, out);
     this.db.builderTablesCache = new Map(this.db.builderTablesCache);
     return out;

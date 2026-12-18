@@ -124,16 +124,17 @@
 
   /** Start an enabled plugin's stopped service again (re-runs enable). */
   async function startAgain(p: PluginRecord): Promise<void> {
+    if (busy || !alive) return;
     busy = p.slug;
     try {
       await api.post(`/plugin-admin/${encodeURIComponent(p.slug)}/enable`);
-      toasts.success(`${p.name} is running again`);
+      if (alive) toasts.success(`${p.name} is running again`);
       await Promise.all([load(), plugins.load()]);
     } catch (e) {
-      toasts.error(`Couldn’t start ${p.name}`, errText(e));
+      if (alive) toasts.error(`Couldn’t start ${p.name}`, errText(e));
       await load();
     } finally {
-      busy = null;
+      if (alive) busy = null;
     }
   }
 
@@ -177,44 +178,48 @@
   }
 
   async function toggle(p: PluginRecord): Promise<void> {
+    if (busy || !alive) return;
     // Enabling starts the plugin's helper process (its code runs as you) and
     // puts its UI in every user's sidebar — ask first. Disabling needs no ask.
-    if (
-      !p.enabled &&
-      !(await confirmer.ask(
-        `Enable “${p.name}”? Its helper process starts and runs with your permissions, and its page appears in every user’s sidebar.${p.exec.length ? ` Command: ${p.exec.join(' ')}.` : ''} Only enable plugins you trust.`,
-        { title: 'Enable plugin?', confirmLabel: 'Enable plugin', danger: true },
-      ))
-    )
-      return;
     busy = p.slug;
     try {
+      if (
+        !p.enabled &&
+        !(await confirmer.ask(
+          `Enable “${p.name}”? Its helper process starts and runs with your permissions, and its page appears in every user’s sidebar.${p.exec.length ? ` Command: ${p.exec.join(' ')}.` : ''} Only enable plugins you trust.`,
+          { title: 'Enable plugin?', confirmLabel: 'Enable plugin', danger: true },
+        ))
+      )
+        return;
+      if (!alive) return;
       await api.post(`/plugin-admin/${encodeURIComponent(p.slug)}/${p.enabled ? 'disable' : 'enable'}`);
       await Promise.all([load(), plugins.load()]);
     } catch (e) {
-      toasts.error(`Couldn’t ${p.enabled ? 'disable' : 'enable'} ${p.name}`, errText(e));
+      if (alive) toasts.error(`Couldn’t ${p.enabled ? 'disable' : 'enable'} ${p.name}`, errText(e));
     } finally {
-      busy = null;
+      if (alive) busy = null;
     }
   }
 
   async function remove(p: PluginRecord): Promise<void> {
-    if (
-      !(await confirmer.ask(
-        `Remove the plugin “${p.name}”? Its helper process stops and it leaves every user’s sidebar. Its files under ~/otto-plugins are kept, so you can install it again.`,
-        { title: 'Remove plugin', confirmLabel: 'Remove', danger: true },
-      ))
-    )
-      return;
+    if (busy || !alive) return;
     busy = p.slug;
     try {
+      if (
+        !(await confirmer.ask(
+          `Remove the plugin “${p.name}”? Its helper process stops and it leaves every user’s sidebar. Its files under ~/otto-plugins are kept, so you can install it again.`,
+          { title: 'Remove plugin', confirmLabel: 'Remove', danger: true },
+        ))
+      )
+        return;
+      if (!alive) return;
       await api.del(`/plugin-admin/${encodeURIComponent(p.slug)}`);
-      toasts.success(`Removed ${p.name}`, `Its files are kept — install it again any time.`);
+      if (alive) toasts.success(`Removed ${p.name}`, `Its files are kept — install it again any time.`);
       await Promise.all([load(), plugins.load()]);
     } catch (e) {
-      toasts.error(`Couldn’t remove ${p.name}`, errText(e));
+      if (alive) toasts.error(`Couldn’t remove ${p.name}`, errText(e));
     } finally {
-      busy = null;
+      if (alive) busy = null;
     }
   }
 

@@ -141,14 +141,19 @@
     }
     const nonce = ++resolveNonce;
     let url = raw;
+    let cacheable = !isGithub;
     if (isGithub) {
       try {
-        url = (await api.get<ResolveWalkthroughResp>(`/walkthroughs/resolve?url=${encodeURIComponent(raw)}`)).url || raw;
+        const resolved = (await api.get<ResolveWalkthroughResp>(`/walkthroughs/resolve?url=${encodeURIComponent(raw)}`)).url;
+        if (resolved) {
+          url = resolved;
+          cacheable = true;
+        }
       } catch {
         url = raw;
       }
     }
-    resolvedUrlCache.set(raw, url);
+    if (cacheable) resolvedUrlCache.set(raw, url);
     if (nonce === resolveNonce) src = url;
   }
 

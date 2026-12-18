@@ -1,6 +1,6 @@
 <script lang="ts">
   import { announce } from '../../lib/announce.svelte';
-  import { plural } from '../../lib/plural';
+  import { plural } from '../../lib/plural'; import { INT_FMT } from '../../lib/dateFmt';
   import { pullToRefresh } from '../../lib/pullToRefresh';
   // The working tree, shared by History, Threads and the Git side panel.
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -597,11 +597,11 @@
   let amendSubject = $state('');
   $effect(() => {
     if (!amend) return;
-    const id = repoId;
-    amendSubject = '';
+    const id = repoId; void status.branch; void status.ahead; let live = true; amendSubject = '';
     void api.get<CommitInfo[]>(`/repos/${encodeURIComponent(id)}/log?limit=1&skip=0`).then((commits) => {
-      if (amend && id === repoId) amendSubject = commits[0]?.subject ?? '';
+      if (live && amend && id === repoId) amendSubject = commits[0]?.subject ?? '';
     }).catch(() => {});
+    return () => { live = false; };
   });
   // Run the costly --contains walk only while amending, then only if HEAD may have moved.
   let headRemotes = $state.raw<string[] | null>(null);
@@ -818,7 +818,7 @@
     <p class="wp-untracked-cap" role="note">
       <Icon name="info" size={12} />
       <span
-        >{hiddenUntracked.toLocaleString()} more untracked {hiddenUntracked === 1 ? 'file' : 'files'} not shown{virtualAll ? ' and not included' : ''}. If they’re
+        >{INT_FMT.format(hiddenUntracked)} more untracked {hiddenUntracked === 1 ? 'file' : 'files'} not shown{virtualAll ? ' and not included' : ''}. If they’re
         build output or dependencies, add them to <code>.gitignore</code>.</span
       >
     </p>
@@ -841,9 +841,9 @@
     {#if totals?.incomplete}
       <span class="wp-count">Incomplete line count</span>
     {:else if totals}
-      <span class="wp-totals" title="{totals.added.toLocaleString()} lines added, {totals.deleted.toLocaleString()} deleted">
-        <span class="wp-add">+{totals.added.toLocaleString()}</span>
-        <span class="wp-del">−{totals.deleted.toLocaleString()}</span>
+      <span class="wp-totals" title="{INT_FMT.format(totals.added)} lines added, {INT_FMT.format(totals.deleted)} deleted">
+        <span class="wp-add">+{INT_FMT.format(totals.added)}</span>
+        <span class="wp-del">−{INT_FMT.format(totals.deleted)}</span>
       </span>
     {/if}
     {#if showFilter}<ChangedFileFilter bind:filter hiddenIncluded={inStaged.length - vStaged.length} />{/if}

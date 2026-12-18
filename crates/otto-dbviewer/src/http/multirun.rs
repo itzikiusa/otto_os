@@ -13,14 +13,18 @@ async fn check_targets(
     user: &User,
     spec: &MultiRunSpec,
 ) -> Result<Vec<Connection>, Error> {
-    let mut conns: Vec<Connection> = Vec::new();
+    let mut unique_ids: Vec<&Id> = Vec::with_capacity(spec.targets.len());
     for t in &spec.targets {
-        if conns.iter().any(|c| c.id == t.connection_id) {
-            continue;
+        if !unique_ids.contains(&&t.connection_id) {
+            unique_ids.push(&t.connection_id);
         }
-        let conn = ctx.db().get_connection(&t.connection_id).await?;
-        check_conn_role(ctx, user, &conn, WorkspaceRole::Editor).await?;
-        conns.push(conn);
+    }
+    let db = ctx.db();
+    let conns =
+        futures_util::future::try_join_all(unique_ids.into_iter().map(|id| db.get_connection(id)))
+            .await?;
+    for conn in &conns {
+        check_conn_role(ctx, user, conn, WorkspaceRole::Editor).await?;
     }
     Ok(conns)
 }

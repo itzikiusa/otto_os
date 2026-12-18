@@ -11,7 +11,7 @@ const PAGE_SIZE = 100;
 const MAX_PAGE = 500;
 
 export class JenkinsStatusStore {
-  status = $state<JenkinsStatusExt | null>(null);
+  status = $state.raw<JenkinsStatusExt | null>(null);
   loading = $state(false);
   loadingMore = $state(false);
   error = $state('');

@@ -14,6 +14,7 @@
   import type { ListWindow } from '../../../lib/listWindow.svelte';
   import { rowMenu } from '../../../lib/rowMenu';
   import { plural } from '../../../lib/plural';
+  import { INT_FMT } from '../../../lib/dateFmt';
   import Icon from '../../../lib/components/Icon.svelte';
   import Badge from '../../../lib/components/Badge.svelte';
   import { sumLines, KIND_LETTER, KIND_WORD, type LineCounts, type Row, type TFile, type TFolder, type WipSection } from './wipTree';
@@ -105,7 +106,7 @@
     }))];
   }
 
-  const fmt = (n: number): string => n.toLocaleString();
+  const fmt = (n: number): string => INT_FMT.format(n);
   const lineTotals = $derived(included && counts ? sumLines(included.map(c => c.path), counts) : null);
 </script>
 

@@ -244,6 +244,21 @@ impl Drop for ActiveOutputsGuard<'_> {
     }
 }
 
+struct ExecGuard<'a> {
+    core: &'a Core,
+    pending_input: &'a StdMutex<Option<Header>>,
+    msg_id: String,
+}
+
+impl Drop for ExecGuard<'_> {
+    fn drop(&mut self) {
+        self.core.unregister(&self.msg_id);
+        if lock(self.pending_input).take().is_some() {
+            let _ = self.core.events.send(json!({ "kind": "input_done" }));
+        }
+    }
+}
+
 struct Outputs {
     run_id: String,
     events: broadcast::Sender<Value>,
@@ -980,10 +995,14 @@ impl JupyterKernel {
         .into();
         let id = msg.header.msg_id.clone();
         let mut rx = self.core.register(&id);
+        let exec_guard = ExecGuard {
+            core: &self.core,
+            pending_input: &self.pending_input,
+            msg_id: id,
+        };
         let mut status_rx = self.core.status.subscribe();
         let sent = self.shell.lock().await.send(msg).await;
         if let Err(e) = sent {
-            self.core.unregister(&id);
             return Err(Error::Upstream(format!("send execute_request: {e}")));
         }
         *lock(&self.core.active_outputs) = Some(ActiveOutputs {
@@ -1065,8 +1084,7 @@ impl JupyterKernel {
             }
         };
         out.flush_stream();
-        self.core.unregister(&id);
-        self.cancel_input();
+        drop(exec_guard);
         let status = match result {
             Ok(()) => reply
                 .as_ref()
@@ -1319,5 +1337,50 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("Output too large to show"));
+    }
+
+    #[tokio::test]
+    async fn dropping_exec_guard_unregisters_waiter_and_clears_pending_input() {
+        let (events_tx, mut events_rx) = broadcast::channel(8);
+        let (status_tx, _) = watch::channel(KernelStatus {
+            state: "idle".into(),
+            exit_code: None,
+        });
+        let core = Arc::new(Core {
+            kernel_id: "k1".into(),
+            waiters: StdMutex::new(HashMap::new()),
+            status: status_tx,
+            events: events_tx,
+            debugger: AtomicBool::new(false),
+            stderr: StdMutex::new(String::new()),
+            stopping: AtomicBool::new(false),
+            active_outputs: Arc::new(StdMutex::new(None)),
+        });
+        let pending_input: StdMutex<Option<Header>> = StdMutex::new(None);
+        let hdr = JupyterMessage::from(ExecuteRequest {
+            code: "input()".into(),
+            silent: false,
+            store_history: false,
+            user_expressions: None,
+            allow_stdin: true,
+            stop_on_error: true,
+        })
+        .header;
+        let msg_id = hdr.msg_id.clone();
+        {
+            let _rx = core.register(&msg_id);
+            let _guard = ExecGuard {
+                core: &core,
+                pending_input: &pending_input,
+                msg_id: msg_id.clone(),
+            };
+            *lock(&pending_input) = Some(hdr);
+            assert!(lock(&core.waiters).contains_key(&msg_id));
+            // Simulate dropping an in-flight execute() future awaiting stdin.
+        }
+        assert!(lock(&core.waiters).is_empty());
+        assert!(lock(&pending_input).is_none());
+        let ev = events_rx.try_recv().expect("input_done event emitted");
+        assert_eq!(ev["kind"], "input_done");
     }
 }

@@ -30,7 +30,8 @@ function diff(before: string, after: string, contextLines: number | undefined = 
     return declaration?.initializer?.getText(file) ?? name;
   });
   const downloads: Blob[] = [];
-  Object.assign(context, { Blob, URL: { createObjectURL: (blob: Blob) => { downloads.push(blob); return 'blob:fixture'; }, revokeObjectURL() {} },
+  Object.assign(context, { Blob, downloadBlob: (blob: Blob) => { downloads.push(blob); },
+    URL: { createObjectURL: (blob: Blob) => { downloads.push(blob); return 'blob:fixture'; }, revokeObjectURL() {} },
     document: { createElement: () => ({ href: '', download: '', click() {} }) }, setTimeout: (fn: () => void) => fn() });
   const executable = file.statements.filter(node => !ts.isImportDeclaration(node)).map(node => node.getText(file)).join('\n');
   const code = `${executable}\nglobalThis.result = { ${names.join(',')}, ${functionNames.join(',')}, before, after,

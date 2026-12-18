@@ -232,11 +232,24 @@ impl BrokerOpsRepo {
         evidence: serde_json::Value,
         status: &str,
     ) -> Result<()> {
+        self.update_replay_json(id, count, &evidence.to_string(), status)
+            .await
+    }
+
+    /// Like [`Self::update_replay`], accepting pre-serialized JSON directly so
+    /// incremental callers avoid re-serializing the entire evidence array.
+    pub async fn update_replay_json(
+        &self,
+        id: &Id,
+        count: i64,
+        evidence_json: &str,
+        status: &str,
+    ) -> Result<()> {
         let n = sqlx::query(
             "UPDATE broker_replays SET count = ?, evidence_json = ?, status = ? WHERE id = ?",
         )
         .bind(count)
-        .bind(evidence.to_string())
+        .bind(evidence_json)
         .bind(status)
         .bind(id)
         .execute(&self.pool)

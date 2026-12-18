@@ -61,6 +61,8 @@ pub(super) fn shared_http_client() -> Option<&'static reqwest::Client> {
         .as_ref()
 }
 
+const MAX_REGISTRY_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
 pub(crate) async fn guarded_get_status_and_text(
     url: &str,
     per_req_timeout: Duration,
@@ -81,7 +83,9 @@ pub(crate) async fn guarded_get_status_and_text(
     if status.is_redirection() || resp.url().scheme() != "https" {
         return None;
     }
-    let body = resp.text().await.ok()?;
+    let body = otto_netguard::read_text_capped(resp, MAX_REGISTRY_RESPONSE_BYTES)
+        .await
+        .ok()?;
     Some((status, body))
 }
 
@@ -106,7 +110,10 @@ pub(super) async fn guarded_post_json(
     if !resp.status().is_success() {
         return None;
     }
-    resp.json::<Value>().await.ok()
+    let bytes = otto_netguard::read_bytes_capped(resp, MAX_REGISTRY_RESPONSE_BYTES)
+        .await
+        .ok()?;
+    serde_json::from_slice::<Value>(&bytes).ok()
 }
 
 pub(super) fn cache_get(ecosystem: &str, name: &str, now: Instant) -> Option<CachedRegistryMeta> {
@@ -363,5 +370,48 @@ pub(super) async fn enrich_crates_updates(items: &mut [IdeDepItem]) {
         )
         .await;
         apply_all_cached("cargo", items);
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::MAX_REGISTRY_RESPONSE_BYTES;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn registry_response_cap_rejects_oversized_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await;
+                let chunk = vec![b'a'; 64 * 1024];
+                let hdr = format!("{:x}\r\n", chunk.len());
+                for _ in 0..((MAX_REGISTRY_RESPONSE_BYTES / chunk.len()) + 4) {
+                    if sock.write_all(hdr.as_bytes()).await.is_err()
+                        || sock.write_all(&chunk).await.is_err()
+                        || sock.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            otto_netguard::read_text_capped(resp, MAX_REGISTRY_RESPONSE_BYTES)
+                .await
+                .is_err()
+        );
+        server.abort();
     }
 }

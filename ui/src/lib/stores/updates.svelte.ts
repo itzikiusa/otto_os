@@ -201,6 +201,8 @@ class UpdatesStore {
   checkingBeforeRestart = $state(false);
   #started = false;
   #toasts = false;
+  #impactSeq = 0;
+  #restartPending = false;
 
   /** Read the shell's state once and follow its broadcasts (idempotent).
    *  `toasts`: this window announces how the last update went (main only). */
@@ -224,7 +226,7 @@ class UpdatesStore {
       } else this.failed = r;
     }
     this.state = s;
-    if (s.phase !== 'staged') this.impact = null;
+    if (s.phase !== 'staged') { this.#impactSeq++; this.impact = null; }
   }
 
   get row(): string | null {
@@ -279,12 +281,16 @@ class UpdatesStore {
   }
 
   async loadImpact(): Promise<void> {
+    const seq = ++this.#impactSeq;
     this.impactError = null;
     try {
-      this.impact = await api.get<RestartImpact>('/system/restart-impact');
+      const next = await api.get<RestartImpact>('/system/restart-impact');
+      if (seq === this.#impactSeq) this.impact = next;
     } catch (e) {
-      this.impact = null;
-      this.impactError = loadErrorText(e);
+      if (seq === this.#impactSeq) {
+        this.impact = null;
+        this.impactError = loadErrorText(e);
+      }
     }
   }
 
@@ -302,10 +308,16 @@ class UpdatesStore {
 
   /** `shown`: the dialog lists what keeps running (see `restartAsk`). */
   async restart(shown = true, expectedVersion?: string): Promise<void> {
-    const staged = expectedVersion ?? this.state?.version ?? undefined;
-    const ask = restartAsk(this.impact, staged, shown);
-    if (ask && !(await confirmer.ask(ask.message, { title: ask.title, confirmLabel: ask.confirmLabel, danger: ask.danger }))) return;
-    await this.#execRestart(staged);
+    if (this.restarting || this.#restartPending) return;
+    this.#restartPending = true;
+    try {
+      const staged = expectedVersion ?? this.state?.version ?? undefined;
+      const ask = restartAsk(this.impact, staged, shown);
+      if (ask && !(await confirmer.ask(ask.message, { title: ask.title, confirmLabel: ask.confirmLabel, danger: ask.danger }))) return;
+      await this.#execRestart(staged);
+    } finally {
+      this.#restartPending = false;
+    }
   }
 
   /** The footer button and Otto ▸ Restart to Update to …: count what keeps

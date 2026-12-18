@@ -220,9 +220,7 @@ impl CollabHub {
             return;
         };
         if let Some(removed) = guard.remove(room_id) {
-            let _ = removed.events_tx.send(IdeCollabEvent::RoomClosed {
-                room_id: room_id.to_string(),
-            });
+            super::RoomState::broadcast_removed_closed(removed, room_id.to_string());
         }
     }
 

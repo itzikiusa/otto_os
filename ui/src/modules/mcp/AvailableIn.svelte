@@ -23,7 +23,7 @@
   const uid = $props.id();
   const others = $derived(ws.workspaces.filter((w) => w.id !== home && w.id !== SCRATCH_WORKSPACE_ID && !w.archived));
   // Opened from a workspace the server was shared into: name its home.
-  const homeName = $derived(home === ws.currentId ? null : (ws.workspaces.find((w) => w.id === home)?.name ?? 'its home workspace'));
+  const homeName = $derived(home === ws.currentId ? null : (ws.workspaceById.get(home)?.name ?? 'its home workspace'));
 
   function setMode(m: ScopeMode): void {
     mode = m;

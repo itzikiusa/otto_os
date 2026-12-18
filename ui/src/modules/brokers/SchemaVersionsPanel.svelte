@@ -25,8 +25,8 @@
   /** Failed load — inline with Retry (it used to toast AND claim "No versions found."). */
   let loadError = $state<string | null>(null);
   // The two versions selected for the diff.
-  let diffA = $state<SchemaVersionDetail | null>(null);
-  let diffB = $state<SchemaVersionDetail | null>(null);
+  let diffA = $state.raw<SchemaVersionDetail | null>(null);
+  let diffB = $state.raw<SchemaVersionDetail | null>(null);
   let showDiff = $state(false);
   const cache = new SchemaVersionCache();
   let generation = 0;

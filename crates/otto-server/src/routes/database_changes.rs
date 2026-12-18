@@ -132,13 +132,12 @@ async fn detail(
         .chain(change.approved_real_by.iter())
         .chain(attempts.iter().map(|a| &a.executor_id))
         .chain(history.iter().flat_map(|e| [&e.actor_id, &e.real_actor_id]));
-    let mut people = std::collections::BTreeMap::new();
-    let users = UsersRepo::new(ctx.pool.clone());
-    for id in ids.collect::<std::collections::BTreeSet<_>>() {
-        if let Ok(user) = users.get(id).await {
-            people.insert(id.to_string(), user.display_name);
-        }
-    }
+    let unique_ids: Vec<String> = ids.map(ToString::to_string).collect();
+    let people: std::collections::BTreeMap<String, String> = UsersRepo::new(ctx.pool.clone())
+        .display_names_by_ids(&unique_ids)
+        .await?
+        .into_iter()
+        .collect();
     Ok(Json(Detail {
         change,
         attempts,

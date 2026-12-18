@@ -253,7 +253,7 @@ class ThreadsStore {
           entries.push(list[j]);
         }
       }
-      entries.sort((a, b) => a.ts.localeCompare(b.ts));
+      entries.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
       for (let i = 0; i < entries.length; i++) {
         this.ingestTrailEntry(entries[i]);
       }

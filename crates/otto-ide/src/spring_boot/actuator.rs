@@ -99,6 +99,16 @@ pub(crate) fn build_actuator_http_client() -> Result<reqwest::Client> {
         .map_err(|e| Error::Internal(format!("build actuator http client: {e}")))
 }
 
+/// Shared loopback-only Actuator HTTP client cached for process lifetime so
+/// Actuator polls reuse TLS roots and localhost keep-alive sockets.
+fn shared_actuator_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| build_actuator_http_client().ok())
+        .as_ref()
+        .ok_or_else(|| Error::Internal("build actuator http client failed".into()))
+}
+
 /// Query a locally running Spring Boot Actuator server (`127.0.0.1` / `localhost` / `[::1]` only)
 /// for Health, HTTP Mappings/Endpoints, Beans, and redacted Environment properties.
 pub async fn inspect_actuator(req: &IdeSpringActuatorReq) -> Result<IdeSpringActuatorResp> {
@@ -126,18 +136,18 @@ pub async fn inspect_actuator(req: &IdeSpringActuatorReq) -> Result<IdeSpringAct
 
     let base_url = validate_loopback_actuator_url(&raw_base)?;
 
-    let client = build_actuator_http_client()?;
+    let client = shared_actuator_http_client()?;
 
     let health_url = format!("{base_url}/health");
     let mappings_url = format!("{base_url}/mappings");
     let beans_url = format!("{base_url}/beans");
     let env_url = format!("{base_url}/env");
     let (root_v, health_v, mappings_v, beans_v, env_v) = tokio::join!(
-        fetch_json_bounded(&client, &base_url, false),
-        fetch_json_bounded(&client, &health_url, true),
-        fetch_json_bounded(&client, &mappings_url, false),
-        fetch_json_bounded(&client, &beans_url, false),
-        fetch_json_bounded(&client, &env_url, false),
+        fetch_json_bounded(client, &base_url, false),
+        fetch_json_bounded(client, &health_url, true),
+        fetch_json_bounded(client, &mappings_url, false),
+        fetch_json_bounded(client, &beans_url, false),
+        fetch_json_bounded(client, &env_url, false),
     );
 
     let reachable = root_v.is_some()

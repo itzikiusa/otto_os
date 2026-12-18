@@ -1536,6 +1536,35 @@ fn is_lexically_under_library_skills(library_root: &Path, path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// True when an improvement edit targets Otto's global shared Library skills
+/// (lexically or after canonicalizing `library_root` / `target_path`), which
+/// requires root authority rather than workspace-level `Editor`.
+pub(crate) async fn is_library_skill_edit(library_root: &Path, edit: &ImprovementEdit) -> bool {
+    if edit.target != ImprovementTarget::Skill {
+        return false;
+    }
+    let target = Path::new(&edit.target_path);
+    let lib_skills = library_root.join("skills");
+    if target.starts_with(library_root) || target.starts_with(&lib_skills) {
+        return true;
+    }
+    let canon_lib = tokio::fs::canonicalize(library_root).await.ok();
+    let canon_skills = tokio::fs::canonicalize(&lib_skills).await.ok();
+    let canon_target = tokio::fs::canonicalize(target).await.ok();
+    let candidates = [Some(target), canon_target.as_deref()];
+    for cand in candidates.into_iter().flatten() {
+        if cand.starts_with(library_root) || cand.starts_with(&lib_skills) {
+            return true;
+        }
+        if canon_lib.as_deref().is_some_and(|c| cand.starts_with(c))
+            || canon_skills.as_deref().is_some_and(|c| cand.starts_with(c))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Pin the allowed root directory for an edit target to the actual guarded
 /// root (`<library>/skills`, `<workspace>/.claude/skills`, or
 /// `<project_dir>/memory`) — never `path.parent()`.

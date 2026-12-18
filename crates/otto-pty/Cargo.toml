@@ -17,6 +17,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # Linear-time bounded regex engine for scrollback search (ring.rs).
 regex = "1.13"
+memchr = "2"
 
 [dev-dependencies]
 tempfile = { workspace = true }

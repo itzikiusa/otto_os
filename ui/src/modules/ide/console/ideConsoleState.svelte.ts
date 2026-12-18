@@ -61,6 +61,7 @@ class IdePythonConsole {
   history = $state.raw<string[]>([]);
   private target: IdeTargetSpec | null = null;
   private seq = 0;
+  private varsSeq = 0;
   private liveRunId: string | null = null;
   private stream: AbortController | null = null;
   private trusted = new Set<string>();
@@ -163,6 +164,7 @@ class IdePythonConsole {
       const resp = await api.post<IdeNotebookExecuteResp>('/ide/notebooks/execute', { ...this.body(), code: src, run_id: runId } satisfies IdeNotebookExecuteReq);
       if (target !== this.target) return false;
       this.patch(id, () => ({ count: resp.execution_count, outputs: (resp.outputs ?? []) as unknown as NotebookOutput[] }));
+      this.varsSeq++;
       this.variables = ownVariables(resp.variables);
       return true;
     } catch (e) {
@@ -201,6 +203,7 @@ class IdePythonConsole {
     this.error = null;
     try {
       await api.post<IdeNotebookOkResp>('/ide/notebooks/restart', this.body());
+      this.varsSeq++;
       this.variables = [];
       toasts.success('Kernel restarted');
     } catch (e) {
@@ -212,6 +215,7 @@ class IdePythonConsole {
   async shutdown(): Promise<void> {
     if (!this.target) return;
     const body = this.body();
+    this.varsSeq++;
     this.variables = [];
     this.status = null;
     try {
@@ -224,15 +228,17 @@ class IdePythonConsole {
   async refreshVariables(): Promise<void> {
     const target = this.target;
     if (!target) return;
+    const seq = ++this.varsSeq;
     try {
       const resp = await api.post<IdeNotebookVariablesResp>('/ide/notebooks/variables', this.body());
-      if (target === this.target) this.variables = ownVariables(resp.variables);
+      if (seq === this.varsSeq && target === this.target) this.variables = ownVariables(resp.variables);
     } catch {
       /* keep the last known variables */
     }
   }
 
   chooseKernel(id: string): void {
+    this.varsSeq++;
     this.kernelId = id;
     this.error = null;
   }

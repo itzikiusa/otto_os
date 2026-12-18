@@ -72,7 +72,7 @@
   $effect(() => { if (router.parts !== openedAt) onclose(); });
 
   const rows = $derived(repos ? resolve(branches, repos, corrections) : []);
-  const wsName = (id: string) => ws.workspaces.find((w) => w.id === id)?.name ?? 'another workspace';
+  const wsName = (id: string) => ws.workspaceById.get(id)?.name ?? 'another workspace';
   const repoLabel = (r: RepoRef) => r.name + ' · ' + wsName(r.workspace_id) + ' · ' + r.path;
 
   function startChoice(row: LinkRow): void {

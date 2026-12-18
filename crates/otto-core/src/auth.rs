@@ -318,7 +318,7 @@ impl OwnedCredential for IssueAccount {
 ///
 /// Returns `Forbidden` when `user` is neither the owner nor root.
 pub fn authorize_owner<C: OwnedCredential>(account: &C, user: &User) -> Result<()> {
-    if account.owner_id() != &user.id && !user.is_root {
+    if account.owner_id() != &user.id && !root_authority(user) {
         return Err(Error::Forbidden("not the account owner".into()));
     }
     Ok(())
@@ -820,5 +820,24 @@ mod owner_tests {
             Error::Forbidden(_)
         ));
         assert!(authorize_owner(&acct, &user("root", true)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn authorize_owner_respects_root_withheld() {
+        let root = user("root", true);
+        let others = git_account_owned_by("alice");
+        let own = git_account_owned_by("root");
+        let cred = RequestCredential {
+            agent: true,
+            root_withheld: true,
+        };
+        with_request_credential(cred, async {
+            assert!(matches!(
+                authorize_owner(&others, &root).unwrap_err(),
+                Error::Forbidden(_)
+            ));
+            assert!(authorize_owner(&own, &root).is_ok());
+        })
+        .await;
     }
 }

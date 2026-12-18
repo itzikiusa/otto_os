@@ -11,6 +11,7 @@ import type {
 import { loadErrorText } from '../../lib/loadError';
 import { plural } from '../../lib/plural';
 import { pollWhileVisible } from '../../lib/poll';
+import { syncPollerWithPageActive, type PageActiveGetter } from '../../lib/pageActive.svelte';
 import { telemetrySettingsChanged } from '../../lib/telemetryBoot';
 
 export interface TelemetryScope {
@@ -136,7 +137,7 @@ class OttoTelemetryStore {
     }
   }
 
-  mount(opts?: { getScope?: () => TelemetryScope }): () => void {
+  mount(opts?: { getScope?: () => TelemetryScope; isActive?: PageActiveGetter }): () => void {
     if (opts?.getScope) this.scopeGetter = opts.getScope;
     if (!this.analyzing && !this.togglingEnabled && !this.savingRetention) {
       void this.load(false);
@@ -149,7 +150,9 @@ class OttoTelemetryStore {
       },
       { ms: 15_000, immediate: false },
     );
+    const stopSync = opts?.isActive ? syncPollerWithPageActive(poller, opts.isActive) : null;
     return () => {
+      stopSync?.();
       poller.stop();
     };
   }

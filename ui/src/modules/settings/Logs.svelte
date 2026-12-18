@@ -59,7 +59,7 @@
   let activeReadAbort: AbortController | null = null;
   // True when older lines were dropped — by the ring cap, byte cap, or daemon cap.
   let clipped = $state(false);
-  let payload = $state<DaemonLogs | null>(null);
+  let payload = $state.raw<DaemonLogs | null>(null);
   const logDir = $derived.by(() => payload?.log_dir || '~/Library/Logs/Otto');
   let logEl: HTMLDivElement | null = $state(null);
   let loadError = $state('');

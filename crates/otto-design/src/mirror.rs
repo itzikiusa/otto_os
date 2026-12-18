@@ -78,7 +78,7 @@ pub fn problem(e: &Error) -> Problem {
     }
     Problem {
         code: e.code().to_string(),
-        message: e.to_string(),
+        message: e.public_message(),
     }
 }
 

@@ -78,7 +78,7 @@ impl IntoResponse for ApiErr {
         };
         let body = Problem {
             code: self.0.code().to_string(),
-            message: self.0.to_string(),
+            message: self.0.public_message(),
         };
         (status, Json(body)).into_response()
     }
@@ -757,39 +757,46 @@ async fn activity(
     let (api, me) = identity(&s, &ws_id, &user, &auth, true, q(&p, "team")).await?;
     let me_id = me.as_ref().map(|m| m.user_id.clone()).unwrap_or_default();
     let after = slack_api::search_after(&since);
-    // Both searches are paged. A single page contains at most 100 hits,
-    // but callers can request up to 300 mentions.
+    // Both searches are paged and independent — run them concurrently.
     let query = format!("<@{me_id}> {after}");
-    let mut mentions = Vec::new();
-    let mut all_mentions = false;
-    for page in 1..=3 {
-        let res = api.search(&query, 100, page, "timestamp").await?;
-        mentions.extend(res.matches);
-        if page >= res.pages {
-            all_mentions = true;
-            break;
+    let mentions_fut = async {
+        let mut mentions = Vec::new();
+        let mut all_mentions = false;
+        for page in 1..=3 {
+            let res = api.search(&query, 100, page, "timestamp").await?;
+            mentions.extend(res.matches);
+            if page >= res.pages {
+                all_mentions = true;
+                break;
+            }
+            if mentions.len() >= limit {
+                break;
+            }
         }
-        if mentions.len() >= limit {
-            break;
-        }
-    }
+        Ok::<_, slack_api::SlackError>((mentions, all_mentions))
+    };
     // Every message the caller can see since `since`, kept to DMs / group
     // DMs: Slack search has no "DMs only" modifier, so filter by kind (up to
     // three pages, newest first).
-    let mut direct = Vec::new();
-    let mut scanned_all = false;
-    for page in 1..=3 {
-        let res = api.search(&after, 100, page, "timestamp").await?;
-        direct.extend(
-            res.matches
-                .into_iter()
-                .filter(|h| matches!(h.kind, "im" | "mpim")),
-        );
-        if page >= res.pages {
-            scanned_all = true;
-            break;
+    let direct_fut = async {
+        let mut direct = Vec::new();
+        let mut scanned_all = false;
+        for page in 1..=3 {
+            let res = api.search(&after, 100, page, "timestamp").await?;
+            direct.extend(
+                res.matches
+                    .into_iter()
+                    .filter(|h| matches!(h.kind, "im" | "mpim")),
+            );
+            if page >= res.pages {
+                scanned_all = true;
+                break;
+            }
         }
-    }
+        Ok::<_, slack_api::SlackError>((direct, scanned_all))
+    };
+    let ((mentions, all_mentions), (direct, scanned_all)) =
+        tokio::try_join!(mentions_fut, direct_fut)?;
     let digest = build_digest(&since, &me_id, mentions, direct, limit);
     Ok(Json(with_actor(
         json!({

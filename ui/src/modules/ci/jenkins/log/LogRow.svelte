@@ -10,6 +10,14 @@
     /** The line of the current search hit. */
     hitLine: number;
   }
+
+  const TAGS: Record<string, string> = {
+    shell: 'SH', command: 'SH', http: 'HTTP', json: 'JSON', yaml: 'YAML', file: 'FILE', docker_build: 'DOCKER', docker_push: 'DOCKER',
+    tests: 'TEST', frontend: 'BUILD', stack: 'TRACE', fields: 'INFO', app_log: 'LOG', git: 'GIT', input: 'INPUT', k8s: 'K8S',
+    loop: 'LOOP', setup: 'SETUP', echo: 'ECHO', sleep: 'SLEEP', step: 'STEPS', marker: 'STEP', group: 'GROUP', table: 'TABLE', plain: 'LOG',
+  };
+
+  const LOG_TIME_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 </script>
 
 <script lang="ts">
@@ -28,6 +36,7 @@
   import { openExternal } from '../../../../lib/external';
   import { router } from '../../../../lib/router.svelte';
   import { pluralNoun } from '../../../../lib/plural';
+  import { INT_FMT } from '../../../../lib/dateFmt';
   import type { JenkinsLogBlock, JenkinsLogStage } from '../../../../lib/api/types';
   import { durationText } from '../jenkinsModel';
   import { lineSpans, markSpans, type Span } from './ansi';
@@ -43,20 +52,12 @@
   }
   let { row, model, ctx, ontoggle, inputCard }: Props = $props();
 
-  const TAGS: Record<string, string> = {
-    shell: 'SH', command: 'SH', http: 'HTTP', json: 'JSON', yaml: 'YAML', file: 'FILE', docker_build: 'DOCKER', docker_push: 'DOCKER',
-    tests: 'TEST', frontend: 'BUILD', stack: 'TRACE', fields: 'INFO', app_log: 'LOG', git: 'GIT', input: 'INPUT', k8s: 'K8S',
-    loop: 'LOOP', setup: 'SETUP', echo: 'ECHO', sleep: 'SLEEP', step: 'STEPS', marker: 'STEP', group: 'GROUP', table: 'TABLE', plain: 'LOG',
-  };
-
   function stageGlyph(s: JenkinsLogStage): GlyphStatus {
     return s.status === 'failed' ? 'failed' : s.status === 'running' ? 'running' : s.status === 'waiting' ? 'approval' : s.status === 'unstable' ? 'needs' : s.status === 'skipped' || s.status === 'aborted' ? 'idle' : 'success';
   }
   const badgeTone = (t: string | undefined): BadgeTone => (t === 'danger' ? 'bad' : t === 'warning' ? 'warn' : t === 'success' ? 'ok' : t === 'info' ? 'info' : 'neutral');
   const blockTone = (b: JenkinsLogBlock) => (b.status === 'failed' ? 'danger' : b.status === 'warning' ? 'warning' : b.status === 'running' ? 'info' : b.status === 'waiting' ? 'warning' : '');
 
-  const LOG_TIME_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
-  const LOG_INT_FMT = new Intl.NumberFormat();
   function clock(ms: number | undefined): string {
     if (ms === undefined || !Number.isFinite(ms)) return '';
     if (ctx.time === 'elapsed' && ctx.start !== undefined) {
@@ -142,7 +143,7 @@
         {#if b.errors}<span class="count danger">{b.errors} err</span>{/if}
         {#if b.warnings}<span class="count warning">{b.warnings} warn</span>{/if}
         {#if b.summary}<span class="summary mono tone-{blockTone(b)}">{b.summary}</span>{/if}
-        <span class="dur">{LOG_INT_FMT.format(b.lines[1] - b.lines[0])} {pluralNoun(b.lines[1] - b.lines[0], 'line')}{b.duration_ms ? ` · ${durationText(b.duration_ms)}` : ''}</span>
+        <span class="dur">{INT_FMT.format(b.lines[1] - b.lines[0])} {pluralNoun(b.lines[1] - b.lines[0], 'line')}{b.duration_ms ? ` · ${durationText(b.duration_ms)}` : ''}</span>
       </span>
     </button>
     {#if b.oversize && !model.forced.has(b.id)}

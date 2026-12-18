@@ -413,3 +413,40 @@ async fn a_plain_http_server_off_loopback_cannot_sign_in() {
     let e = start("http://10.1.2.3/mcp", None).await.err().unwrap();
     assert!(e.contains("https"), "{e}");
 }
+
+#[tokio::test]
+async fn callback_handles_request_line_split_across_tcp_chunks() {
+    let (base, st, task) = fake_as().await;
+    let (auth_url, pending) = start(&format!("{base}/mcp"), None).await.unwrap();
+    let u = reqwest::Url::parse(&auth_url).unwrap();
+    let q: std::collections::HashMap<String, String> = u.query_pairs().into_owned().collect();
+    st.lock()
+        .unwrap()
+        .challenge
+        .replace(q["code_challenge"].clone());
+    let redirect = reqwest::Url::parse(&q["redirect_uri"]).unwrap();
+    let addr = format!(
+        "{}:{}",
+        redirect.host_str().unwrap(),
+        redirect.port().unwrap()
+    );
+    let state = q["state"].clone();
+
+    let sender = tokio::spawn(async move {
+        let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        s.write_all(b"GET /callback?code=good-code").await.unwrap();
+        s.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        s.write_all(format!("&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        s.flush().await.unwrap();
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp).await;
+    });
+
+    let tokens = finish(pending, || 1_000).await.unwrap();
+    assert_eq!(tokens.access_token, "at-1");
+    let _ = sender.await;
+    task.abort();
+}

@@ -42,40 +42,46 @@ fn parse_env(content: &str) -> std::collections::HashMap<String, String> {
     map
 }
 
-/// Locate the `.loom.env` file: `$OTTO_LOOM_ENV` env var first, then
-/// `$HOME/claude_ade/.loom.env`. Returns `None` if not found.
-fn find_loom_env() -> Option<std::path::PathBuf> {
+/// Candidate `.loom.env` locations: `$OTTO_LOOM_ENV` first, then
+/// `$HOME/claude_ade/.loom.env`.
+fn loom_env_candidates() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::with_capacity(2);
     if let Ok(p) = std::env::var("OTTO_LOOM_ENV") {
-        let path = std::path::PathBuf::from(p);
-        if path.exists() {
-            return Some(path);
-        }
+        out.push(std::path::PathBuf::from(p));
     }
     if let Some(home) = std::env::var_os("HOME") {
-        let path = std::path::PathBuf::from(home)
-            .join("claude_ade")
-            .join(".loom.env");
-        if path.exists() {
-            return Some(path);
+        out.push(
+            std::path::PathBuf::from(home)
+                .join("claude_ade")
+                .join(".loom.env"),
+        );
+    }
+    out
+}
+
+/// Probe candidate `.loom.env` paths asynchronously, skipping `NotFound`.
+async fn read_loom_env() -> Result<Option<String>> {
+    for path in loom_env_candidates() {
+        match tokio::fs::read_to_string(&path).await {
+            Ok(content) => return Ok(Some(content)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::Internal(format!("read {}: {e}", path.display()))),
         }
     }
-    None
+    Ok(None)
 }
 
 /// Seed the given workspace's Slack/Telegram integrations from the loom env file.
 /// Returns the list of integrations that were created/updated (may be empty).
 pub async fn seed_from_loom(ctx: &dyn ChannelsCtx, ws_id: &Id) -> Result<Vec<Integration>> {
-    // Find the file; silently return empty if missing.
-    let path = match find_loom_env() {
-        Some(p) => p,
+    // Find and read the file asynchronously; silently return empty if missing.
+    let content = match read_loom_env().await? {
+        Some(c) => c,
         None => {
             tracing::debug!("seed_from_loom: no .loom.env file found, skipping");
             return Ok(vec![]);
         }
     };
-
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| Error::Internal(format!("read {}: {e}", path.display())))?;
 
     let env = parse_env(&content);
 

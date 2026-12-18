@@ -141,22 +141,37 @@ pub fn parse_agy_trajectory_metadata(trajectory_blobs: &[Vec<u8>]) -> AgyTraject
                         }
                     }
                 }
+                (6, proto::WireValue::Bytes(sub)) => {
+                    if let Ok(s) = std::str::from_utf8(sub) {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty()
+                            && trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                        {
+                            out.root_conversation_id = Some(trimmed.to_string());
+                        }
+                    }
+                }
                 (7, proto::WireValue::Bytes(sub)) => {
                     if out.workspace_cwd.is_none() {
-                        if let Some(path) = std::str::from_utf8(sub)
-                            .ok()
-                            .and_then(|s| s.trim().strip_prefix("file://"))
+                        if let Some(path) = std::str::from_utf8(sub).ok().and_then(decode_file_uri)
                         {
                             if !path.is_empty() {
-                                out.workspace_cwd = Some(path.to_string());
+                                out.workspace_cwd = Some(path);
                             }
                         }
                     }
                 }
-                (10, proto::WireValue::Bytes(sub)) => {
+                // Legacy/synthetic fallback: real Antigravity DBs store root conversation ID
+                // in field 6 and a binary protobuf submessage in field 10. Only accept field
+                // 10 when field 6 was absent and the bytes look like a plain single-token ID.
+                (10, proto::WireValue::Bytes(sub))
+                    if out.root_conversation_id.is_none() && sub.len() <= 128 =>
+                {
                     if let Ok(s) = std::str::from_utf8(sub) {
                         let trimmed = s.trim();
-                        if !trimmed.is_empty() {
+                        if !trimmed.is_empty()
+                            && trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                        {
                             out.root_conversation_id = Some(trimmed.to_string());
                         }
                     }
@@ -166,6 +181,51 @@ pub fn parse_agy_trajectory_metadata(trajectory_blobs: &[Vec<u8>]) -> AgyTraject
         }
     }
     out
+}
+
+/// Decode a `file://` URI into a local filesystem path: strips optional
+/// `localhost` authority and percent-decodes UTF-8 byte sequences (e.g. `%20`).
+fn decode_file_uri(raw: &str) -> Option<String> {
+    let rest = raw.trim().strip_prefix("file://")?;
+    let path_part = if rest.len() >= "localhost/".len()
+        && rest[.."localhost/".len()].eq_ignore_ascii_case("localhost/")
+    {
+        &rest["localhost".len()..]
+    } else {
+        rest
+    };
+    // Strip any query or fragment suffix.
+    let path_part = path_part.split(['?', '#']).next().unwrap_or(path_part);
+    if path_part.is_empty() {
+        return None;
+    }
+    let bytes = path_part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Some(
+        String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    )
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Extract `(parent_session_id, root_session_id)` from `trajectory_metadata_blob`
@@ -1310,6 +1370,15 @@ mod tests {
         let (parent, root) = parse_agy_trajectory_lineage(&[traj]);
         assert_eq!(parent.as_deref(), Some("parent-uuid"));
         assert_eq!(root.as_deref(), Some("root-uuid"));
+
+        // Real Antigravity DB layout: field 5 = parent, field 6 = root, field 10 = binary submessage.
+        let mut real_traj = Vec::new();
+        encode_bytes_field(5, b"swarm-worker-parent", &mut real_traj);
+        encode_bytes_field(6, b"coordinator-root-uuid", &mut real_traj);
+        encode_bytes_field(10, &[0x0a, 0x04, 0xff, 0xfe, 0x00, 0x01], &mut real_traj);
+        let (parent, root) = parse_agy_trajectory_lineage(&[real_traj]);
+        assert_eq!(parent.as_deref(), Some("swarm-worker-parent"));
+        assert_eq!(root.as_deref(), Some("coordinator-root-uuid"));
     }
 
     #[test]
@@ -1321,5 +1390,36 @@ mod tests {
         assert_eq!(parsed.usage.output, 400);
         assert_eq!(parsed.usage.cache_read, 5100);
         assert_eq!(parsed.timestamp.as_deref(), Some("2026-10-18T12:34:56Z"));
+    }
+
+    #[test]
+    fn decodes_file_uris_with_percent_encoding_and_localhost() {
+        let mut t1 = Vec::new();
+        encode_bytes_field(7, b"file:///Users/me/My%20Project", &mut t1);
+        assert_eq!(
+            parse_agy_trajectory_metadata(&[t1])
+                .workspace_cwd
+                .as_deref(),
+            Some("/Users/me/My Project")
+        );
+
+        let mut t2 = Vec::new();
+        encode_bytes_field(7, b"file://localhost/Users/me/app", &mut t2);
+        assert_eq!(
+            parse_agy_trajectory_metadata(&[t2])
+                .workspace_cwd
+                .as_deref(),
+            Some("/Users/me/app")
+        );
+
+        let mut t3 = Vec::new();
+        // UTF-8 percent-encoded "שלום"
+        encode_bytes_field(7, b"file:///Users/me/%D7%A9%D7%9C%D7%95%D7%9D", &mut t3);
+        assert_eq!(
+            parse_agy_trajectory_metadata(&[t3])
+                .workspace_cwd
+                .as_deref(),
+            Some("/Users/me/\u{05e9}\u{05dc}\u{05d5}\u{05dd}")
+        );
     }
 }

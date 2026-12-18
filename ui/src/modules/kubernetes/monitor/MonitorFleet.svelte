@@ -217,12 +217,13 @@
       dir = k === 'cluster' || k === 'namespace' || k === 'workload' || k === 'pod' ? 'asc' : 'desc';
     }
   }
+  const rowHay = new WeakMap<(typeof rows)[number], string>();
   const visibleRows = $derived.by(() => {
     const q = quick.trim().toLowerCase();
     // Server filters before pagination when `unfilteredTotal !== null`; filter
     // locally during debounce or against an older daemon without `?q=`.
     if (!q || (unfilteredTotal !== null && q === quickQuery.toLowerCase())) return rows;
-    return rows.filter((r) => `${r.cluster.name} ${r.namespace} ${r.workload} ${r.pod}`.toLowerCase().includes(q));
+    return rows.filter((r) => { let h = rowHay.get(r); if (h === undefined) { h = `${r.cluster.name} ${r.namespace} ${r.workload} ${r.pod}`.toLowerCase(); rowHay.set(r, h); } return h.includes(q); });
   });
   const kpi = $derived(computeFleetKpis(summary, rows));
   const ageOf = (ts: number | null): string => (ts ? `${formatAge(Math.max(0, Math.floor((now() - ts) / 1000)))} ago` : '');

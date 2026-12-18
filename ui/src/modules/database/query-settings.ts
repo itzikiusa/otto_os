@@ -142,7 +142,7 @@ export function refreshTick(): void {
     return;
   }
   const t = database.tab;
-  const hidden = document.hidden || router.module !== 'database';
+  const hidden = (typeof document !== 'undefined' && (document.hidden || document.visibilityState === 'hidden')) || router.module !== 'database';
   const step = refreshStep(t, { hidden, pendingEdits: database.livePendingEdits, sinceMs: Date.now() - (lastRefresh.get(t) ?? 0) });
   if (step === 'stop' && t.refreshEvery) {
     t.refreshEvery = null;
@@ -156,9 +156,36 @@ export function refreshTick(): void {
   }
 }
 
+function nextRefreshDelayMs(): number {
+  if (router.module !== 'database') return 15_000;
+  const now = Date.now();
+  const active = database.tab;
+  if (active?.refreshEvery) {
+    return Math.max(1000, active.refreshEvery * 1000 - (now - (lastRefresh.get(active) ?? 0)));
+  }
+  let soonest = 15_000;
+  for (const tab of database.tabs) {
+    if (!tab.refreshEvery) continue;
+    const due = tab.refreshEvery * 1000 - (now - (lastRefresh.get(tab) ?? 0));
+    if (due < soonest) soonest = due;
+  }
+  return Math.max(1000, soonest);
+}
+
 export function setRefresh(sec: number): void {
   database.tab.refreshEvery = sec || null;
   lastRefresh.set(database.tab, Date.now());
-  if (sec && !refreshPoll) refreshPoll = pollWhileVisible(refreshTick, { ms: 1000, jitter: 0, immediate: false });
-  else if (!sec) stopRefreshIfUnused();
+  if (sec) {
+    if (!refreshPoll) {
+      refreshPoll = pollWhileVisible(refreshTick, {
+        get ms() {
+          return nextRefreshDelayMs();
+        },
+        jitter: 0,
+        immediate: false,
+      });
+    } else {
+      refreshPoll.reschedule?.();
+    }
+  } else stopRefreshIfUnused();
 }

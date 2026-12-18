@@ -2,8 +2,6 @@
 //!
 //! A source file that contains none of [`SINK_TOKENS`] provably contains no modeled C/C++ sink.
 
-use crate::verifier::frameworks::contains_any;
-
 /// Fast prefilter tokens: a file without any of these has no modeled C/C++ sink.
 const SINK_TOKENS: &[&str] = &[
     // POSIX / Win32 / libuv / GLib / APR / process / memory / FS
@@ -480,7 +478,16 @@ const SINK_TOKENS: &[&str] = &[
     "H5::H5File",
 ];
 
+fn c_sink_ac() -> &'static aho_corasick::AhoCorasick {
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| crate::verifier::frameworks::build_ac(SINK_TOKENS))
+}
+
 /// Cheap prefilter: false means the source provably contains no modeled C/C++ sink token.
 pub(crate) fn might_contain_c_sink(src: &str) -> bool {
-    contains_any(src, SINK_TOKENS)
+    c_sink_ac().is_match(src)
+}
+
+pub(crate) fn c_sink_lines(src: &str) -> Vec<u64> {
+    crate::verifier::frameworks::sink_lines_for_ac(src, c_sink_ac())
 }

@@ -12,6 +12,15 @@ use std::path::{Path, PathBuf};
 use otto_channels::adapter::InboundAttachment;
 use otto_core::workflows::{AttachmentRef, AttachmentSource};
 
+/// Lock serializing concurrent `copy_into` calls so read-modify-write of
+/// `attachments.json` never drops entries (sync `Mutex` so calling `copy_into`
+/// from any thread — including a Tokio test/worker — never panics).
+static MANIFEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Maximum sanitised filename length (ASCII bytes), leaving headroom for `-N`
+/// dedup suffixes well under the 255-byte filesystem component limit.
+const MAX_SAFE_NAME_BYTES: usize = 120;
+
 /// Under the run's context dir.
 pub const ATTACHMENTS_DIR: &str = "attachments";
 pub const ATTACHMENTS_FILE: &str = "attachments.json";
@@ -41,6 +50,8 @@ pub fn copy_into(
     if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
         return Err(std::io::Error::other("attachments dir is a symlink"));
     }
+    let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let tmp = std::env::temp_dir().canonicalize()?;
     let mut all = read(context);
     let mut used: u64 = all.iter().filter_map(|a| a.size_bytes).sum();
@@ -69,9 +80,12 @@ pub fn copy_into(
     }
     all.extend(out.iter().cloned());
     let json = serde_json::to_vec_pretty(&all).map_err(std::io::Error::other)?;
-    let part = context.join(format!("{ATTACHMENTS_FILE}.part"));
+    let part = context.join(format!("{ATTACHMENTS_FILE}.{}.part", otto_core::new_id()));
     std::fs::write(&part, json)?;
-    std::fs::rename(&part, context.join(ATTACHMENTS_FILE))?;
+    if let Err(e) = std::fs::rename(&part, context.join(ATTACHMENTS_FILE)) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
     Ok(out)
 }
 
@@ -112,10 +126,21 @@ fn copy_one(
             .open(&dest)
         {
             Ok(mut out) => {
-                let mut input = std::fs::File::open(&src).map_err(|e| e.to_string())?;
-                let size = std::io::copy(&mut input, &mut out).map_err(|e| e.to_string())?;
-                *used += size;
-                return Ok((name, size));
+                let copied_res = (|| -> std::io::Result<u64> {
+                    let mut input = std::fs::File::open(&src)?;
+                    std::io::copy(&mut input, &mut out)
+                })();
+                match copied_res {
+                    Ok(size) => {
+                        *used += size;
+                        return Ok((name, size));
+                    }
+                    Err(e) => {
+                        drop(out);
+                        let _ = std::fs::remove_file(&dest);
+                        return Err(e.to_string());
+                    }
+                }
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("could not copy: {e}")),
@@ -151,6 +176,7 @@ pub fn brief_lines(refs: &[AttachmentRef]) -> Vec<String> {
 }
 
 /// `[A-Za-z0-9._-]` only; anything else becomes `_`; empty or dots-only → `file`.
+/// Capped at [`MAX_SAFE_NAME_BYTES`] ASCII bytes while preserving the extension.
 fn safe_name(name: &str) -> String {
     let s: String = name
         .chars()
@@ -163,9 +189,27 @@ fn safe_name(name: &str) -> String {
         })
         .collect();
     if s.chars().all(|c| c == '.') {
-        "file".into()
+        return "file".into();
+    }
+    if s.len() <= MAX_SAFE_NAME_BYTES {
+        return s;
+    }
+    let (stem, ext) = split_ext(&s);
+    if !ext.is_empty() && ext.len() < MAX_SAFE_NAME_BYTES {
+        let keep = MAX_SAFE_NAME_BYTES - ext.len();
+        let truncated = &stem[..keep];
+        if truncated.chars().all(|c| c == '.') {
+            format!("file{ext}")
+        } else {
+            format!("{truncated}{ext}")
+        }
     } else {
-        s
+        let truncated = &s[..MAX_SAFE_NAME_BYTES];
+        if truncated.chars().all(|c| c == '.') {
+            "file".into()
+        } else {
+            truncated.to_string()
+        }
     }
 }
 

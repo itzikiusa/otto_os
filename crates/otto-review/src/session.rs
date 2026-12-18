@@ -90,6 +90,47 @@ pub fn remove_lens_findings_files(review_id: &str, agent_index: usize) {
     remove_lens_findings_files_in(&findings_dir(), review_id, agent_index);
 }
 
+/// Async single-scan cleanup of ALL per-lens files for a review across all
+/// agents (`otto-review-{review_id}-*.json`), offloaded to `spawn_blocking`.
+#[allow(clippy::disallowed_methods)] // runs inside spawn_blocking
+pub async fn remove_all_lens_findings_files_async(review_id: String) {
+    let dir = findings_dir();
+    let _ = tokio::task::spawn_blocking(move || {
+        let prefix = format!("otto-review-{review_id}-");
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&prefix) && name.ends_with(".json") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    })
+    .await;
+}
+
+/// Async cleanup of one agent's per-lens files offloaded to `spawn_blocking`.
+pub async fn remove_lens_findings_files_async(review_id: String, agent_index: usize) {
+    let _ = tokio::task::spawn_blocking(move || {
+        remove_lens_findings_files(&review_id, agent_index);
+    })
+    .await;
+}
+
+/// Async cleanup of one agent's primary findings file and all per-lens files
+/// in a single `spawn_blocking` call.
+#[allow(clippy::disallowed_methods)] // runs inside spawn_blocking
+pub async fn clear_agent_findings_async(review_id: String, agent_index: usize) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let path = findings_path(&review_id, agent_index);
+        let _ = std::fs::remove_file(&path);
+        remove_lens_findings_files(&review_id, agent_index);
+    })
+    .await;
+}
+
 /// [`remove_lens_findings_files`] rooted at an explicit directory.
 #[allow(clippy::disallowed_methods)] // pre-existing sync fs reached from async code without offload (perf2 N3 follow-up)
 pub fn remove_lens_findings_files_in(dir: &Path, review_id: &str, agent_index: usize) {
@@ -622,10 +663,9 @@ pub async fn run_agent_session(
 ) -> RunOutcome {
     prompt_refused.store(false, std::sync::atomic::Ordering::Relaxed);
     let path = findings_path(review_id, agent_index);
-    let _ = std::fs::remove_file(&path); // clear any stale file
-                                         // …and any per-lens file a previous attempt left behind: the orchestrator
-                                         // merges every file it finds, so a stale one would re-import dead findings.
-    remove_lens_findings_files(review_id, agent_index);
+    // Clear any stale primary file and per-lens files a previous attempt left
+    // behind (the orchestrator merges every file it finds) off the async worker.
+    clear_agent_findings_async(review_id.to_string(), agent_index).await;
     let prompt = typed_reviewer_prompt(base_prompt, &path.to_string_lossy(), prompt_file);
 
     let mut meta = review_session_meta(review_id, agent_index, !lens_slugs.is_empty());

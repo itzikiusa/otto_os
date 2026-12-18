@@ -66,6 +66,7 @@ class IdeDevicesStore {
   #selectedDeviceId = $state<string | null>(readSelectedDevice());
   #refreshInflight: Promise<void> | null = null;
   #refreshSeq = 0;
+  #portsSeq = new Map<string, number>();
 
   get selectedDeviceId(): string | null {
     return this.#selectedDeviceId;
@@ -299,9 +300,13 @@ class IdeDevicesStore {
   }
 
   async loadPorts(deviceId: string): Promise<void> {
+    const seq = (this.#portsSeq.get(deviceId) ?? 0) + 1;
+    this.#portsSeq.set(deviceId, seq);
     try {
       const res = await simulatorsApi.listPorts(deviceId);
-      this.portsByDevice = { ...this.portsByDevice, [deviceId]: res.ports ?? [] };
+      if (this.#portsSeq.get(deviceId) === seq) {
+        this.portsByDevice = { ...this.portsByDevice, [deviceId]: res.ports ?? [] };
+      }
     } catch {
       /* ignore when unsupported or device stopped */
     }

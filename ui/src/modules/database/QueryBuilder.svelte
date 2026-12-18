@@ -502,17 +502,16 @@
   // ── Columns on cards ↔ SELECT items ─────────────────────────────────────────
   /** `alias.column` (a GROUP BY ordinal: the number as written) — option keys and chip labels. */
   const refKey = (r: GroupItem): string => ('kind' in r ? String(r.n) : `${r.alias}.${r.column}`);
-  function isSelected(alias: string, column: string): boolean {
-    return clauses.select.some((s) => s.kind === 'column' && s.ref.alias === alias && s.ref.column === column);
-  }
+  const selState = $derived.by(() => {
+    const keys = new Set<string>(), counts = new Map<string, number>();
+    for (const s of clauses.select) if (s.kind === 'column') { keys.add(`${s.ref.alias}\0${s.ref.column}`); counts.set(s.ref.alias, (counts.get(s.ref.alias) ?? 0) + 1); }
+    return { keys, counts };
+  });
+  const isSelected = (alias: string, column: string): boolean => selState.keys.has(`${alias}\0${column}`);
   function toggleCol(alias: string, column: string): void {
-    if (isSelected(alias, column)) {
-      clauses.select = clauses.select.filter(
-        (s) => !(s.kind === 'column' && s.ref.alias === alias && s.ref.column === column),
-      );
-    } else {
-      clauses.select = [...clauses.select, { kind: 'column', id: nid('s'), ref: { alias, column } }];
-    }
+    clauses.select = isSelected(alias, column)
+      ? clauses.select.filter((s) => !(s.kind === 'column' && s.ref.alias === alias && s.ref.column === column))
+      : [...clauses.select, { kind: 'column', id: nid('s'), ref: { alias, column } }];
   }
   function selectAllOf(t: CardTable, on: boolean): void {
     const rest = clauses.select.filter((s) => !(s.kind === 'column' && s.ref.alias === t.alias));
@@ -1059,8 +1058,8 @@
             {/each}
 
             {#each tables as t, ti (t.uid)}
-              {@const nSel = clauses.select.filter((s) => s.kind === 'column' && s.ref.alias === t.alias).length}
               {#if !culled.has(t.uid)}
+              {@const nSel = selState.counts.get(t.alias) ?? 0}
               <div class="node" id="qb-card-{t.uid}" role="group" aria-label="{t.table}{t.alias !== t.table ? ` ${t.alias}` : ''}" class:base={ti === 0} class:kb={kb?.uid === t.uid && kb.col === null} class:join-src={kbJoin?.uid === t.uid} style="left:{cardX(t)}px; top:{cardY(t)}px; width:{CARD_W}px">
                 <!-- Pointer-only move handle (the canvas lays cards out on its own;
                      moving is cosmetic), so the head stays presentational. -->
@@ -1096,9 +1095,10 @@
                   {#if !t.columns}
                     <div class="node-loading"><Skeleton rows={3} height={16} label="columns" /></div>
                   {:else}
+                    {@const pkSet = new Set(t.pk)}{@const fkSet = new Set(t.fks.flatMap((f) => f.columns))}
                     {#each shownCols(t) as c, ci (c.name)}
-                      {@const pk = t.pk.includes(c.name)}
-                      {@const fk = t.fks.some((f) => f.columns.includes(c.name))}
+                      {@const pk = pkSet.has(c.name)}
+                      {@const fk = fkSet.has(c.name)}
                       <div class="col-row" id="qb-col-{t.uid}-{ci}" class:kb={kb?.uid === t.uid && kb.col === c.name} class:join-src={kbJoin?.uid === t.uid && kbJoin.col === c.name} data-uid={t.uid} data-col={c.name} style="height:{ROW_H}px">
                         <!-- Drag-to-join dots are a pointer shortcut; the keyboard path is
                              the "Add join" designer and the FK suggestions. -->

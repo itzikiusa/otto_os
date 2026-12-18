@@ -412,6 +412,7 @@ export class ApiClientStore {
   /** What this workspace's history + automation runs occupy (History list). */
   storage: ApiClientStorage | null = $state.raw(null);
   private storageAt: { wid: Id; at: number } | null = null;
+  private storageSeq = 0;
 
   /** Load the gauge (at most once a minute per workspace; the daemon caches
    *  it too). Best-effort: no gauge just hides the line. */
@@ -420,12 +421,13 @@ export class ApiClientStore {
     const base = this.base();
     if (!wid || !base) return;
     if (!opts.force && this.storageAt?.wid === wid && Date.now() - this.storageAt.at < RELOAD_FRESH_MS) return;
+    const seq = ++this.storageSeq;
     this.storageAt = { wid, at: Date.now() };
     try {
       const s = await api.get<ApiClientStorage>(`${base}/storage`);
-      if (this.wsId() === wid) this.storage = s;
+      if (seq === this.storageSeq && this.wsId() === wid) this.storage = s;
     } catch {
-      if (this.wsId() === wid) this.storage = null;
+      if (seq === this.storageSeq && this.wsId() === wid) this.storage = null;
     }
   }
 
@@ -435,9 +437,11 @@ export class ApiClientStore {
     const wid = this.wsId();
     const base = this.base();
     if (!wid || !base) return false;
+    ++this.storageSeq;
     try {
       const s = await api.post<ApiClientStorage>(`${base}/storage/prune`, {});
       if (this.wsId() !== wid) return true;
+      ++this.storageSeq;
       this.storage = s;
       this.storageAt = { wid, at: Date.now() };
       void this.historyRefresh.request();

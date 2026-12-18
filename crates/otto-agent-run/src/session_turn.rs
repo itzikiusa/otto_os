@@ -410,7 +410,8 @@ async fn prepare_session_turn(
 
     // 2. Canonicalize cwd — claude symlink-resolves it for the transcript dir, so
     //    the spawn cwd and the JSONL path we poll MUST be the same resolved path.
-    let cwd_canon = std::fs::canonicalize(cwd)
+    let cwd_canon = tokio::fs::canonicalize(cwd)
+        .await
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| cwd.to_string());
 

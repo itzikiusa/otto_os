@@ -82,7 +82,7 @@
     type ArtifactKind,
   } from '../../../lib/design/format';
   import { blankSource, type DesignTemplate } from '../../../lib/design/templates';
-  import { withExt } from './exporters';
+  import { withExt } from './exporters'; import { pollBlenderJob } from './blenderPoll';
   import {
     buildArenaAiMenuItems,
     buildArenaExportMenuItems,
@@ -209,7 +209,7 @@
   let blenderProbeError = $state<string | null>(null); // a failed probe ≠ "not installed"
   let blenderChecked = $state(false);
   let renderJob = $state<BlenderJob | null>(null);
-  let rendering = $state(false);
+  let rendering = $state(false), renderAc: AbortController | null = null;
 
   // ── Save status line ───────────────────────────────────────────────────────
   const saveState = $derived(att ? product.saveState[att.id] ?? 'saved' : 'saved');
@@ -233,7 +233,7 @@
         mockupAssist.close();
         assistMode = null;
       }
-      childFilter = '';
+      childFilter = ''; renderAc?.abort(); renderAc = null; renderJob = null; rendering = false;
       // Drop the previous story's artifacts NOW: until this story's list
       // lands they would show (and autosave / delete) under the new story.
       // Clearing the selection flushes its pending edit (the selection effect).
@@ -260,7 +260,7 @@
   let { keepStory = false }: { keepStory?: boolean } = $props();
   onDestroy(() => {
     if (listReloadTimer) { clearTimeout(listReloadTimer); listReloadTimer = null; }
-    loadSeq++; childSeq++; mockupAssist.close();
+    loadSeq++; childSeq++; renderAc?.abort(); mockupAssist.close();
     const id = selectedId;
     // Flush the pending edit first, THEN release every cached blob URL + base (leaving the story).
     void (id ? product.flushAttachmentContent(id).catch(() => null) : Promise.resolve()).finally(() => keepStory || product.teardown());
@@ -758,25 +758,25 @@
   }
   async function renderInBlender(): Promise<void> {
     if (!att || rendering) return;
-    rendering = true;
+    const ac = new AbortController(), ownerStory = product.selectedId, attId = att.id, attStory = att.story_id;
+    renderAc = ac; rendering = true;
     try {
-      await product.flushAttachmentContent(att.id);
-      const { id } = await product.blenderRender(att.story_id, att.id);
-      renderJob = await product.blenderJob(id);
-      while (renderJob.status === 'queued' || renderJob.status === 'running') {
-        await new Promise((r) => setTimeout(r, 1500));
-        renderJob = await product.blenderJob(id);
-      }
-      if (renderJob.status === 'done') {
-        toasts.success('Blender render finished', `${plural(renderJob.outputs.length, 'file')} attached`);
+      await product.flushAttachmentContent(attId);
+      if (ac.signal.aborted) return;
+      const { id } = await product.blenderRender(attStory, attId);
+      const job = await pollBlenderJob(id, (jid) => product.blenderJob(jid), (j) => { renderJob = j; }, ac.signal);
+      if (!job || ac.signal.aborted || product.selectedId !== ownerStory) return;
+      if (job.status === 'done') {
+        toasts.success('Blender render finished', `${plural(job.outputs.length, 'file')} attached`);
         await loadAll(true);
       } else {
-        toasts.error('Couldn’t render with Blender', renderJob.error ?? 'The job ended without a reason. Check the Blender log.');
+        const timedOut = job.status === 'queued' || job.status === 'running';
+        toasts.error(timedOut ? 'Blender render timed out' : 'Couldn’t render with Blender', timedOut ? 'The job is still running in the background.' : (job.error ?? 'The job ended without a reason. Check the Blender log.'));
       }
     } catch (e) {
-      toastError('Couldn’t render with Blender', e);
+      if (!ac.signal.aborted && product.selectedId === ownerStory) toastError('Couldn’t render with Blender', e);
     } finally {
-      rendering = false;
+      if (renderAc === ac) { renderAc = null; rendering = false; }
     }
   }
 

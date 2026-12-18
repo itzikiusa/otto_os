@@ -28,53 +28,10 @@ use otto_core::api::{CapabilitiesResp, GrantEntry, UserGrantsReq, UserGrantsResp
 use otto_core::domain::{Capability, Feature};
 use otto_core::{Error, Id, Result as OttoResult};
 use otto_state::{AuditRepo, GrantsRepo, NewAuditEntry, PluginsRepo, UsersRepo};
-use std::collections::HashMap;
 
 use crate::auth::{require_root, CurrentUser};
 use crate::error::ApiResult;
 use crate::state::ServerCtx;
-
-/// All 30 product features in a stable iteration order (matches `Feature` enum).
-///
-/// Any future `Feature` variant belongs here too — this is the single
-/// grantable-features list, not just documentation of what existed when it was
-/// written.
-const ALL_FEATURES: &[Feature] = &[
-    Feature::Agents,
-    Feature::Connections,
-    Feature::Database,
-    Feature::Git,
-    Feature::Issues,
-    Feature::Product,
-    Feature::ApiClient,
-    Feature::Workflows,
-    Feature::Channels,
-    Feature::SkillEval,
-    Feature::Skills,
-    Feature::Insights,
-    Feature::Usage,
-    Feature::SelfImprovement,
-    Feature::Context,
-    Feature::Settings,
-    Feature::Users,
-    Feature::Canvas,
-    // Design Hall (the artifact graph); granted wherever Canvas was — see the
-    // `design_graph` migration's additive grant copy.
-    Feature::Design,
-    Feature::Mcp,
-    Feature::ScheduledTasks,
-    Feature::Browser,
-    Feature::Aws,
-    Feature::AwsS3,
-    Feature::AwsSqs,
-    Feature::AwsEc2,
-    Feature::AwsAthena,
-    Feature::AwsEks,
-    Feature::AwsRds,
-    Feature::Kubernetes,
-    Feature::Containers,
-    Feature::Ci,
-];
 
 // ---------------------------------------------------------------------------
 // GrantsCtx trait — allows the handlers to run against a minimal test state
@@ -101,6 +58,7 @@ impl GrantsCtx for ServerCtx {
             self.pool.clone(),
             std::sync::Arc::new(self.auth_cache.clone()),
         )
+        .with_opt_cache(self.auth_cache.grant_cache())
     }
     fn audit_repo(&self) -> AuditRepo {
         AuditRepo::new(self.pool.clone())
@@ -226,23 +184,11 @@ pub async fn capabilities<C: GrantsCtx>(
     State(ctx): State<C>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<CapabilitiesResp>> {
-    let repo = ctx.grants_repo();
-    let mut caps: HashMap<String, String> = HashMap::with_capacity(ALL_FEATURES.len());
-
-    for &feature in ALL_FEATURES {
-        let cap = repo.capability_of(&user, feature).await?;
-        caps.insert(feature.as_str().to_string(), cap.as_str().to_string());
-    }
-
-    // Custom plugins: the closed `ALL_FEATURES` loop can't surface them, so add
-    // each installed runtime plugin's slug-keyed capability explicitly (the DTO is
-    // a String→String map, so arbitrary slug keys are fine). The UI's `canPlugin`
-    // reads these. Plugin count is small ⇒ a handful of extra point lookups.
-    for slug in ctx.plugins_repo().list_slugs().await? {
-        let cap = repo.capability_of_plugin(&user, &slug).await?;
-        caps.insert(slug, cap.as_str().to_string());
-    }
-
+    let slugs = ctx.plugins_repo().list_slugs().await?;
+    let caps = ctx
+        .grants_repo()
+        .capabilities_for_user(&user, &slugs)
+        .await?;
     Ok(Json(CapabilitiesResp { capabilities: caps }))
 }
 

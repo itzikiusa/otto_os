@@ -2,7 +2,8 @@
 //! `otto-ci-redesign` §3, §7, §10) over the build-facts cache (`facts.rs`).
 //! All `ci:View`: nothing here writes to Jenkins.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -36,15 +37,104 @@ pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
         )
 }
 
-/// `result` filter: Jenkins' result in lower case, or `running`.
-fn result_matches(f: &BuildFacts, want: Option<&str>) -> bool {
-    match want.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("") => true,
-        Some("running") => f.building,
-        Some(w) => f
-            .result
-            .as_deref()
-            .is_some_and(|r| r.eq_ignore_ascii_case(w)),
+/// Precompiled `result` filter: Jenkins' result in lower case, or `running`.
+enum WantResult {
+    Any,
+    Running,
+    Exact(String),
+}
+
+impl WantResult {
+    fn parse(want: Option<&str>) -> Self {
+        match want.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("") => Self::Any,
+            Some("running") => Self::Running,
+            Some(w) => Self::Exact(w.to_string()),
+        }
+    }
+
+    fn matches(&self, f: &BuildFacts) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Running => f.building,
+            Self::Exact(w) => f
+                .result
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(w)),
+        }
+    }
+}
+
+/// Precompiled text query reused across all rows in a history/search scan.
+struct CompiledQuery {
+    ql: String,
+    ascii_q: bool,
+    is_hex_prefix: bool,
+    tag: Option<(String, u64)>,
+}
+
+impl CompiledQuery {
+    fn new(q: &str) -> Self {
+        let ql = q.trim().to_lowercase();
+        let ascii_q = ql.is_ascii();
+        let is_hex_prefix = ql.len() >= 4 && ql.bytes().all(|b| b.is_ascii_hexdigit());
+        let tag = (!ql.is_empty()).then(|| image_tag(&ql)).flatten();
+        Self {
+            ql,
+            ascii_q,
+            is_hex_prefix,
+            tag,
+        }
+    }
+
+    fn matches(&self, f: &BuildFacts) -> Vec<&'static str> {
+        if self.ql.is_empty() {
+            return Vec::new();
+        }
+        let has = |s: Option<&str>| {
+            s.is_some_and(|s| {
+                if self.ascii_q {
+                    crate::reads::contains_ascii_ci(s, &self.ql)
+                } else {
+                    s.to_lowercase().contains(&self.ql)
+                }
+            })
+        };
+        let mut out = Vec::new();
+        if has(f.version.as_deref())
+            || self
+                .tag
+                .as_ref()
+                .is_some_and(|(v, n)| f.version.as_deref() == Some(v) && *n == f.number)
+        {
+            out.push("version");
+        }
+        if has(f.branch.as_deref()) {
+            out.push("branch");
+        }
+        if self.is_hex_prefix
+            && f.commit.as_deref().is_some_and(|c| {
+                c.len() >= self.ql.len()
+                    && c.as_bytes()[..self.ql.len()].eq_ignore_ascii_case(self.ql.as_bytes())
+            })
+        {
+            out.push("commit");
+        }
+        if f.parameters.iter().any(|p| {
+            !p.secret
+                && p.value
+                    .as_ref()
+                    .is_some_and(|v| has(Some(value_text(v).as_ref())))
+        }) {
+            out.push("parameter");
+        }
+        if has(f.started_by.as_deref()) {
+            out.push("person");
+        }
+        if has(Some(&f.display_name)) {
+            out.push("name");
+        }
+        out
     }
 }
 
@@ -52,59 +142,13 @@ fn result_matches(f: &BuildFacts, want: Option<&str>) -> bool {
 /// matched case-insensitively as a substring; a commit by prefix (4+ hex
 /// characters); an image tag `<version>-<number>-<sha>` matches that build.
 pub fn matches(f: &BuildFacts, q: &str) -> Vec<&'static str> {
-    let ql = q.trim().to_lowercase();
-    if ql.is_empty() {
-        return Vec::new();
-    }
-    let ascii_q = ql.is_ascii();
-    let has = |s: Option<&str>| {
-        s.is_some_and(|s| {
-            if ascii_q {
-                crate::reads::contains_ascii_ci(s, &ql)
-            } else {
-                s.to_lowercase().contains(&ql)
-            }
-        })
-    };
-    let mut out = Vec::new();
-    let tag = image_tag(&ql);
-    if has(f.version.as_deref())
-        || tag
-            .as_ref()
-            .is_some_and(|(v, n)| f.version.as_deref() == Some(v) && *n == f.number)
-    {
-        out.push("version");
-    }
-    if has(f.branch.as_deref()) {
-        out.push("branch");
-    }
-    if ql.len() >= 4
-        && ql.bytes().all(|b| b.is_ascii_hexdigit())
-        && f.commit.as_deref().is_some_and(|c| {
-            c.len() >= ql.len() && c.as_bytes()[..ql.len()].eq_ignore_ascii_case(ql.as_bytes())
-        })
-    {
-        out.push("commit");
-    }
-    if f.parameters
-        .iter()
-        .any(|p| !p.secret && p.value.as_ref().is_some_and(|v| has(Some(&value_text(v)))))
-    {
-        out.push("parameter");
-    }
-    if has(f.started_by.as_deref()) {
-        out.push("person");
-    }
-    if has(Some(&f.display_name)) {
-        out.push("name");
-    }
-    out
+    CompiledQuery::new(q).matches(f)
 }
 
-fn value_text(v: &Value) -> String {
+fn value_text(v: &Value) -> Cow<'_, str> {
     match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        other => Cow::Owned(other.to_string()),
     }
 }
 
@@ -360,26 +404,37 @@ async fn history(
         }
         rows = facts::job_rows(&pool, &ctl.id, &q.job).await?;
     }
+    let want_result = WantResult::parse(q.result.as_deref());
+    let compiled_q = text.map(CompiledQuery::new);
+    let mut prefiltered_mask: Option<Vec<bool>> = None;
     if q.stages == Some(true) {
         // The page's rows and the failed builds the summary looks at that
         // have no ticks yet, and the running ones (theirs move).
-        let page: Vec<u64> = rows
+        let mask: Vec<bool> = rows
             .iter()
-            .filter(|f| {
-                result_matches(f, q.result.as_deref())
-                    && text.is_none_or(|t| !matches(f, t).is_empty())
+            .map(|f| {
+                want_result.matches(f)
+                    && compiled_q
+                        .as_ref()
+                        .is_none_or(|cq| !cq.matches(f).is_empty())
             })
+            .collect();
+        let page: HashSet<u64> = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask[*i])
             .skip(offset)
             .take(limit)
-            .map(|f| f.number)
+            .map(|(_, f)| f.number)
             .collect();
-        let wanted: Vec<u64> = rows
+        let wanted: HashSet<u64> = rows
             .iter()
             .enumerate()
             .filter(|(i, f)| page.contains(&f.number) || (*i < PAGE && failed(f)))
             .filter(|(_, f)| f.stages.is_none() || f.building)
             .map(|(_, f)| f.number)
             .collect();
+        prefiltered_mask = Some(mask);
         if !wanted.is_empty() {
             let (ctx, ctl, job) = (ctx.clone(), ctl.clone(), q.job.clone());
             work.push(behind((ctl.id.clone(), job.clone(), "ticks"), async move {
@@ -402,15 +457,25 @@ async fn history(
             }
         }
         rows = facts::job_rows(&pool, &ctl.id, &q.job).await?;
+        prefiltered_mask = None;
     }
     let summary = summary(&rows);
     let more_in_jenkins = facts::more_in_jenkins(&pool, &ctl.id, &q.job).await?;
-    let hits: Vec<BuildFacts> = rows
-        .into_iter()
-        .filter(|f| {
-            result_matches(f, q.result.as_deref()) && text.is_none_or(|t| !matches(f, t).is_empty())
-        })
-        .collect();
+    let hits: Vec<BuildFacts> = if let Some(mask) = prefiltered_mask {
+        rows.into_iter()
+            .zip(mask)
+            .filter_map(|(f, keep)| keep.then_some(f))
+            .collect()
+    } else {
+        rows.into_iter()
+            .filter(|f| {
+                want_result.matches(f)
+                    && compiled_q
+                        .as_ref()
+                        .is_none_or(|cq| !cq.matches(f).is_empty())
+            })
+            .collect()
+    };
     let total = hits.len();
     let page: Vec<BuildFacts> = hits.into_iter().skip(offset).take(limit).collect();
     let next = offset + page.len();
@@ -477,49 +542,92 @@ async fn search(
         Some(c) => Some(controllers::get(&pool, &c.to_string()).await?.id),
         None => None,
     };
-    let ql = text.to_lowercase();
-    let tag = image_tag(&ql);
-    // A coarse pre-filter in SQLite; `matches` decides.
-    let rows = sqlx::query(concat!(
-        "SELECT f.controller_id, f.job, f.number, f.result, f.building, f.timestamp, f.duration_ms, f.display_name, \
-         f.description, f.version, f.branch, f.commit_sha, f.parameters, f.started_by, f.stages, c.name AS controller_name \
-         FROM jenkins_build_facts f JOIN jenkins_controllers c ON c.id = f.controller_id \
-         WHERE (?1 IS NULL OR f.controller_id = ?1) AND ",
-        facts::mine!(),
-        " AND (instr(lower(coalesce(f.version, '') || char(10) || \
-         coalesce(f.branch, '') || char(10) || coalesce(f.commit_sha, '') || char(10) || f.parameters || char(10) || \
-         coalesce(f.started_by, '') || char(10) || f.display_name), ?2) > 0 OR (f.version = ?3 AND f.number = ?4)) \
-         ORDER BY f.timestamp DESC, f.number DESC",
-    ))
-    .bind(&scope)
-    .bind(&ql)
-    .bind(tag.as_ref().map(|(v, _)| v.clone()))
-    .bind(tag.as_ref().map(|(_, n)| *n as i64))
-    .fetch_all(&pool)
-    .await
-    .map_err(dberr("search jenkins build facts"))?;
+    let compiled = CompiledQuery::new(text);
+    let want_result = WantResult::parse(q.result.as_deref());
+    let tag_ver = compiled.tag.as_ref().map(|(v, _)| v.clone());
+    let tag_num = compiled.tag.as_ref().map(|(_, n)| *n as i64);
+    // Split scoped vs unscoped queries so SQLite uses `idx_jenkins_build_facts_time`
+    // without `(?1 IS NULL OR ...)` defeating the index; run build fetch and
+    // per-job count concurrently.
+    let rows_fut = async {
+        match &scope {
+            Some(cid) => sqlx::query(concat!(
+                "SELECT f.controller_id, f.job, f.number, f.result, f.building, f.timestamp, f.duration_ms, f.display_name, \
+                 f.description, f.version, f.branch, f.commit_sha, f.parameters, f.started_by, f.stages, c.name AS controller_name \
+                 FROM jenkins_build_facts f JOIN jenkins_controllers c ON c.id = f.controller_id \
+                 WHERE f.controller_id = ?1 AND ",
+                facts::mine!(),
+                " AND (instr(lower(coalesce(f.version, '') || char(10) || \
+                 coalesce(f.branch, '') || char(10) || coalesce(f.commit_sha, '') || char(10) || f.parameters || char(10) || \
+                 coalesce(f.started_by, '') || char(10) || f.display_name), ?2) > 0 OR (f.version = ?3 AND f.number = ?4)) \
+                 ORDER BY f.timestamp DESC, f.number DESC",
+            ))
+            .bind(cid)
+            .bind(&compiled.ql)
+            .bind(&tag_ver)
+            .bind(tag_num)
+            .fetch_all(&pool)
+            .await,
+            None => sqlx::query(concat!(
+                "SELECT f.controller_id, f.job, f.number, f.result, f.building, f.timestamp, f.duration_ms, f.display_name, \
+                 f.description, f.version, f.branch, f.commit_sha, f.parameters, f.started_by, f.stages, c.name AS controller_name \
+                 FROM jenkins_build_facts f JOIN jenkins_controllers c ON c.id = f.controller_id \
+                 WHERE ",
+                facts::mine!(),
+                " AND (instr(lower(coalesce(f.version, '') || char(10) || \
+                 coalesce(f.branch, '') || char(10) || coalesce(f.commit_sha, '') || char(10) || f.parameters || char(10) || \
+                 coalesce(f.started_by, '') || char(10) || f.display_name), ?1) > 0 OR (f.version = ?2 AND f.number = ?3)) \
+                 ORDER BY f.timestamp DESC, f.number DESC",
+            ))
+            .bind(&compiled.ql)
+            .bind(&tag_ver)
+            .bind(tag_num)
+            .fetch_all(&pool)
+            .await,
+        }
+        .map_err(dberr("search jenkins build facts"))
+    };
+    let jobs_fut = async {
+        let count: i64 = match &scope {
+            Some(cid) => sqlx::query_scalar(
+                "SELECT COUNT(*) FROM jenkins_job_facts s \
+                 JOIN jenkins_controllers c ON c.id = s.controller_id \
+                 WHERE s.controller_id = ?1 \
+                   AND s.reader = c.url || char(10) || c.username \
+                   AND EXISTS (SELECT 1 FROM jenkins_build_facts f WHERE f.controller_id = s.controller_id AND f.job = s.job)",
+            )
+            .bind(cid)
+            .fetch_one(&pool)
+            .await,
+            None => sqlx::query_scalar(
+                "SELECT COUNT(*) FROM jenkins_job_facts s \
+                 JOIN jenkins_controllers c ON c.id = s.controller_id \
+                 WHERE s.reader = c.url || char(10) || c.username \
+                   AND EXISTS (SELECT 1 FROM jenkins_build_facts f WHERE f.controller_id = s.controller_id AND f.job = s.job)",
+            )
+            .fetch_one(&pool)
+            .await,
+        }
+        .map_err(dberr("count jenkins jobs"))?;
+        Ok::<i64, Error>(count)
+    };
+    let (rows, jobs_searched) = tokio::try_join!(rows_fut, jobs_fut)?;
     use sqlx::Row;
     let hits: Vec<BuildHit> = rows
         .iter()
         .filter_map(|r| {
             let f = facts::from_row(r);
-            let matched = matches(&f, text);
-            (!matched.is_empty() && result_matches(&f, q.result.as_deref())).then(|| BuildHit {
+            if !want_result.matches(&f) {
+                return None;
+            }
+            let matched = compiled.matches(&f);
+            (!matched.is_empty()).then(|| BuildHit {
                 controller_name: r.get("controller_name"),
                 facts: f,
                 matched,
             })
         })
         .collect();
-    let jobs_searched: i64 = sqlx::query_scalar(concat!(
-        "SELECT COUNT(*) FROM (SELECT DISTINCT controller_id, job FROM jenkins_build_facts f WHERE (?1 IS NULL OR controller_id = ?1) AND ",
-        facts::mine!(),
-        ")"
-    ))
-    .bind(&scope)
-    .fetch_one(&pool)
-    .await
-    .map_err(dberr("count jenkins jobs"))?;
     let total = hits.len();
     let offset = q.offset.unwrap_or(0).min(total);
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
@@ -786,9 +894,15 @@ mod tests {
     fn results_filter_by_word_or_running() {
         let ok = build(1, Some("SUCCESS"), 1);
         let run = build(2, None, 1);
-        assert!(result_matches(&ok, Some("success")) && !result_matches(&ok, Some("failure")));
-        assert!(result_matches(&run, Some("running")) && !result_matches(&ok, Some("running")));
-        assert!(result_matches(&run, None) && result_matches(&run, Some("")));
+        assert!(
+            WantResult::parse(Some("success")).matches(&ok)
+                && !WantResult::parse(Some("failure")).matches(&ok)
+        );
+        assert!(
+            WantResult::parse(Some("running")).matches(&run)
+                && !WantResult::parse(Some("running")).matches(&ok)
+        );
+        assert!(WantResult::parse(None).matches(&run) && WantResult::parse(Some("")).matches(&run));
     }
 
     #[test]

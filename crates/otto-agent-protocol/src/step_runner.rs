@@ -163,10 +163,8 @@ impl StepHost for DaemonStepHost {
         let mut reported: Vec<otto_state::McpApproval> = Vec::new();
         loop {
             let mut rx = bus.subscribe();
-            let mut pending = Vec::new();
-            for id in rt.family(thread).await {
-                pending.extend(repo.pending_for_session(&id).await.unwrap_or_default());
-            }
+            let family = rt.family(thread).await;
+            let pending = repo.pending_for_sessions(&family).await.unwrap_or_default();
             let reported_ids: std::collections::HashSet<&str> =
                 reported.iter().map(|r| r.id.as_str()).collect();
             for a in pending

@@ -80,6 +80,7 @@ class BrowserLiveStore {
    *  never persisted, so the saved preference survives turning them off. */
   override: LiveRenderer | null = $state(null);
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private loadSeq = 0;
 
   /** The renderer a live tab uses right now on this device. */
   get renderer(): LiveRenderer {
@@ -117,13 +118,17 @@ class BrowserLiveStore {
   }
 
   async load(): Promise<void> {
+    const seq = ++this.loadSeq;
     this.loading = true;
     try {
-      this.status = await liveApi.liveStatus();
+      const next = await liveApi.liveStatus();
+      if (seq !== this.loadSeq) return;
+      this.status = next;
       this.supported = true;
       this.loadError = '';
       if (this.engineState === 'installing') this.schedulePoll();
     } catch (e) {
+      if (seq !== this.loadSeq) return;
       if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
         this.supported = false;
         this.loadError = '';
@@ -131,7 +136,7 @@ class BrowserLiveStore {
         this.loadError = loadErrorText(e);
       }
     } finally {
-      this.loading = false;
+      if (seq === this.loadSeq) this.loading = false;
     }
   }
 

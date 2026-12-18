@@ -47,9 +47,9 @@
   const MAX_REVIEW_PROBES = 6;
   const PR_PAGE_SIZE = 10;
 
-  let repos = $state<Repo[]>([]);
-  let prs = $state<PrQueueRawItem[]>([]);
-  let localReviews = $state<LocalReviewRawItem[]>([]);
+  let repos = $state.raw<Repo[]>([]);
+  let prs = $state.raw<PrQueueRawItem[]>([]);
+  let localReviews = $state.raw<LocalReviewRawItem[]>([]);
   let cappedRepos = $state(0);
   let missingRepos = $state(true);
   let missingReviews = $state(true);

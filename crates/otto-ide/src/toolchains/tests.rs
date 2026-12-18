@@ -248,7 +248,7 @@ fn finished_install_jobs_are_bounded_to_prevent_memory_leak() {
                 target_arch: "aarch64".into(),
                 status: IdeInstallJobStatus::Running,
                 progress_pct: 50,
-                log_lines: vec!["working".into()],
+                log_lines: std::collections::VecDeque::from(["working".into()]),
                 installed_path: None,
                 error: None,
             },

@@ -117,10 +117,12 @@
    *  (`checked={…}`), so a failed save must put the clicked box back itself —
    *  otherwise it keeps showing a state the daemon never stored. */
   async function patch(body: Parameters<typeof mcpCpApi.cpUpdateOttoServer>[0]): Promise<boolean> {
+    const request = ++catalogRequest;
+    loading = false;
     saving = true;
     try {
       const next = await mcpCpApi.cpUpdateOttoServer(body);
-      status = { ...next, token: null };
+      if (request === catalogRequest) status = { ...next, token: null };
       return true;
     } catch (e) {
       toastError('Couldn’t update the setting', e);

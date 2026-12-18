@@ -159,7 +159,7 @@ impl WebhookAdapter {
                 otto_netguard::guarded_client_builder()
                     .timeout(CALLBACK_TIMEOUT)
                     .build()
-                    .unwrap_or_default()
+                    .expect("build webhook HTTP client")
             })
             .clone();
         Self {

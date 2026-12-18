@@ -20,7 +20,7 @@ use crate::types::{
 use super::containers::{validate_id, validate_image_ref};
 use super::parse::{
     parse_image_inspect, parse_image_summary, parse_network_summary, parse_volume_summary,
-    string_array, u64_field,
+    string_array, u64_field, RawImageSummary, RawNetworkSummary, RawVolumeList,
 };
 use super::transport::{
     check_status, encode_query_component, DEFAULT_TIMEOUT, MAX_JSON_BODY, PULL_TIMEOUT,
@@ -142,7 +142,7 @@ impl DockerClient {
     pub async fn list_images(&self) -> Result<ImagesListResp> {
         let images_path = format!("{API_PREFIX}/images/json");
         let (raw_res, usage_res) = tokio::join!(
-            self.get_json::<Vec<Value>>(&images_path, true, DEFAULT_TIMEOUT),
+            self.get_json::<Vec<RawImageSummary>>(&images_path, true, DEFAULT_TIMEOUT),
             self.resolve_usage_index(),
         );
         let raw = raw_res?;
@@ -159,7 +159,7 @@ impl DockerClient {
         };
 
         let mut images = Vec::with_capacity(raw.len());
-        for item in &raw {
+        for item in raw {
             images.push(parse_image_summary(item, used_images.as_deref()));
         }
         images.sort_by_key(|a| std::cmp::Reverse(a.created));
@@ -454,19 +454,16 @@ impl DockerClient {
 
     /// List volumes (`GET /containers/volumes`).
     pub async fn list_volumes(&self) -> Result<VolumesListResp> {
-        let v: Value = self
+        let raw: RawVolumeList = self
             .get_json(&format!("{API_PREFIX}/volumes"), true, DEFAULT_TIMEOUT)
             .await?;
-        let raw_volumes = v
-            .get("Volumes")
-            .and_then(|a| a.as_array())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let raw_volumes = raw.volumes;
 
         let needs_ref_resolution = raw_volumes.iter().any(|item| {
             !item
-                .pointer("/UsageData/RefCount")
-                .and_then(|n| n.as_i64())
+                .usage_data
+                .as_ref()
+                .and_then(|u| u.ref_count)
                 .is_some_and(|n| n >= 0)
         });
         let mounted_counts = if needs_ref_resolution {
@@ -544,10 +541,11 @@ impl DockerClient {
 
     /// List networks (`GET /containers/networks`).
     pub async fn list_networks(&self) -> Result<NetworksListResp> {
-        let raw: Vec<Value> = self
+        let raw: Vec<RawNetworkSummary> = self
             .get_json(&format!("{API_PREFIX}/networks"), true, DEFAULT_TIMEOUT)
             .await?;
-        let mut networks: Vec<NetworkSummary> = raw.iter().map(parse_network_summary).collect();
+        let mut networks: Vec<NetworkSummary> =
+            raw.into_iter().map(parse_network_summary).collect();
         networks.sort_by(|a, b| {
             a.built_in
                 .cmp(&b.built_in)

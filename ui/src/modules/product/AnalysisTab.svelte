@@ -2,7 +2,7 @@
   // Analysis tab — multi-provider per-lens config, summarizer select, live polling.
   const ANALYSIS_COLLATOR = new Intl.Collator(); import { rel } from '../../lib/stores/now.svelte';
   import type { Poller } from '../../lib/poll';
-  import { liveQuery } from '../../lib/live';
+  import { pageLiveQuery } from '../../lib/pagePoll.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import { untrack } from 'svelte';
   import { product } from '../../lib/stores/product.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -89,7 +89,7 @@
   let running = $state(false);
   let loadingHistory = $state(false);
   let historyLoaded = $state(false);
-  let activeDetail = $state<ProductAnalysisDetail | null>(null);
+  let activeDetail = $state.raw<ProductAnalysisDetail | null>(null);
   let activeId = $state<string | null>(null);
   // Loading / failure of the picked past run's detail, shown inline in the run
   // area (a failure used to toast and leave the "start a new run" invitation).
@@ -182,7 +182,7 @@
     // Immediate first poll, then a settle-then-schedule chain: `product_changed`
     // (onSectionChange, below) settles it; 15 s safety net while events flow,
     // POLL_INTERVAL_MS while the event socket is down.
-    pollTimer = liveQuery({ run: () => pollOnce(), on: [], fallbackMs: POLL_INTERVAL_MS, safetyMs: 15_000, jitter: 0 });
+    pollTimer = pageLiveQuery({ run: () => pollOnce(), on: [], fallbackMs: POLL_INTERVAL_MS, safetyMs: 15_000, jitter: 0 }, isPageActive);
   }
 
   // Subscribe to `product_changed { section: 'analysis' }` WS events so we can

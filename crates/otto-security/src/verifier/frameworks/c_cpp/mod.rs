@@ -51,7 +51,7 @@ pub(crate) use self::sanitizers::{
     c_sanitizer_input_index, c_sanitizer_mask, is_c_path_normalizer,
 };
 pub(crate) use self::sources::is_c_source_call;
-pub(crate) use self::tokens::might_contain_c_sink;
+pub(crate) use self::tokens::{c_sink_lines, might_contain_c_sink};
 
 /// Matches a C / C++ library or framework security sink.
 pub(crate) fn match_c_sink(

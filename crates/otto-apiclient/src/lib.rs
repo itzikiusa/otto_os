@@ -10,6 +10,7 @@
 
 pub mod engine;
 pub mod grpc;
+pub mod postman;
 pub mod rest;
 pub mod scripts;
 pub mod secrets;

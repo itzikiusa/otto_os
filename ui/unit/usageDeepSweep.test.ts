@@ -250,6 +250,7 @@ test('OttoTelemetryStore.toggleEnabled submits last saved config and preserves u
     '../../lib/loadError': { loadErrorText: String },
     '../../lib/plural': { plural: (n: number, s: string) => `${n} ${s}` },
     '../../lib/poll': { pollWhileVisible: () => ({ stop() {} }) },
+    '../../lib/pageActive.svelte': { syncPollerWithPageActive: () => () => {} },
     '../../lib/telemetryBoot': { telemetrySettingsChanged() {} },
   });
 

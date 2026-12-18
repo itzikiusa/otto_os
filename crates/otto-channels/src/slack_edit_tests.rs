@@ -159,7 +159,9 @@ async fn attachments_come_back_as_data_beside_the_note() {
         edited: false,
         attachments: vec![],
     };
-    let got = with_attachments(&event, inbound, "xoxb-t").await.unwrap();
+    let got = super::with_attachments_for_fixture(&event, inbound, "xoxb-t")
+        .await
+        .unwrap();
     assert!(got.text.contains("• ../ok.txt (text/plain) — saved to: "));
     let [ok, gone] = got.attachments.as_slice() else {
         panic!("two files: {:?}", got.attachments)
@@ -178,4 +180,30 @@ async fn attachments_come_back_as_data_beside_the_note() {
         .as_deref()
         .unwrap()
         .contains("could not download"));
+
+    // Production path rejects non-HTTPS / loopback / off-Slack download URLs before connecting.
+    let bad_event = json!({
+        "type": "message", "channel": "C1", "user": "U1", "ts": "1.2",
+        "text": "check",
+        "files": [
+            {"id": "F-loop", "name": "a.txt", "mimetype": "text/plain", "size": 1,
+             "url_private_download": format!("{base}/files/ok.txt")},
+            {"id": "F-evil", "name": "b.txt", "mimetype": "text/plain", "size": 1,
+             "url_private_download": "https://evil.example/secret"},
+        ],
+    });
+    let inbound2 = Inbound {
+        workspace_id: "w".into(),
+        chat: "C1".into(),
+        thread: None,
+        user: "U1".into(),
+        user_name: None,
+        text: "check".into(),
+        edited: false,
+        attachments: vec![],
+    };
+    let rejected = with_attachments(&bad_event, inbound2, "xoxb-t")
+        .await
+        .unwrap();
+    assert!(rejected.attachments.iter().all(|a| a.path.is_none()));
 }

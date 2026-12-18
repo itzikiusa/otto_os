@@ -155,27 +155,57 @@ pub(crate) fn build_http_client() -> reqwest::Client {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(REQUEST_TIMEOUT)
                 .build()
-                .unwrap_or_default()
+                .expect("build Slack HTTP client")
         })
         .clone()
 }
 
-/// The process-wide HTTP client for downloading attachment files (larger
-/// overall budget); shared like [`build_http_client`].
+/// The process-wide SSRF-guarded HTTP client for downloading Slack attachment
+/// files; redirects are handled manually so `Authorization` is never forwarded
+/// off `*.slack.com`.
 fn build_download_client() -> reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
+            otto_netguard::guarded_client_builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(DOWNLOAD_TIMEOUT)
                 .build()
-                .unwrap_or_default()
+                .expect("build Slack download client")
         })
         .clone()
+}
+
+fn is_slack_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "slack.com" || h.ends_with(".slack.com")
+}
+
+async fn validate_slack_download_url(
+    raw: &str,
+    require_slack_host: bool,
+) -> anyhow::Result<reqwest::Url> {
+    let parsed =
+        reqwest::Url::parse(raw).map_err(|e| anyhow::anyhow!("invalid Slack download URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!("Slack download URL must use https://");
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("Slack download URL missing host"))?;
+    if require_slack_host && !is_slack_host(host) {
+        anyhow::bail!("Slack download URL host '{host}' is not *.slack.com");
+    }
+    otto_netguard::check_url(parsed.as_str())
+        .await
+        .map_err(|e| anyhow::anyhow!("Slack download URL blocked: {e}"))?;
+    Ok(parsed)
 }
 
 /// The process-wide HTTP client for attachment uploads ([`UPLOAD_TIMEOUT`]);
@@ -185,10 +215,11 @@ fn build_upload_client() -> reqwest::Client {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(UPLOAD_TIMEOUT)
                 .build()
-                .unwrap_or_default()
+                .expect("build Slack upload client")
         })
         .clone()
 }
@@ -242,6 +273,9 @@ fn sweep_stale_attachments(dir: &std::path::Path, max_age: Duration) -> usize {
 /// `ratelimited` and reads the delay back with `mirror::retry_after_hint`, so a
 /// rate-limited final reply is re-posted instead of silently lost. (It used to
 /// surface as reqwest's generic "429 Too Many Requests" with no delay.)
+/// Hard cap on Slack/channel JSON response bodies (16 MiB).
+pub(crate) const CHANNEL_BODY_CAP: usize = 16 * 1024 * 1024;
+
 pub(crate) async fn api_json(
     resp: reqwest::Response,
     method: &str,
@@ -254,7 +288,11 @@ pub(crate) async fn api_json(
         );
         anyhow::bail!("slack {method}: ratelimited (retry after {secs}s)");
     }
-    let val: serde_json::Value = resp.error_for_status()?.json().await?;
+    let resp = resp.error_for_status()?;
+    let bytes = otto_netguard::read_bytes_capped(resp, CHANNEL_BODY_CAP)
+        .await
+        .map_err(|e| anyhow::anyhow!("slack {method}: {e}"))?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes)?;
     if !val["ok"].as_bool().unwrap_or(false) {
         let err = val["error"].as_str().unwrap_or("unknown");
         anyhow::bail!("slack {method}: {err}");
@@ -558,8 +596,10 @@ impl SlackAdapter {
         }
     }
 
-    fn api(&self, method: &str) -> String {
-        format!("{}/{method}", self.api_base)
+    fn api(&self, method: &str) -> anyhow::Result<String> {
+        otto_netguard::require_tls_or_loopback(&self.api_base)
+            .map_err(|e| anyhow::anyhow!("Slack API base URL rejected: {e}"))?;
+        Ok(format!("{}/{method}", self.api_base))
     }
 
     /// The adapter for one inbound message (its `ts`), so a fresh agent's
@@ -601,7 +641,7 @@ impl Adapter for SlackAdapter {
 
         let resp = self
             .http
-            .post(self.api("chat.postMessage"))
+            .post(self.api("chat.postMessage")?)
             .header("Authorization", format!("Bearer {}", self.bot_token))
             .json(&body)
             .send()
@@ -631,7 +671,7 @@ impl Adapter for SlackAdapter {
         }
         let resp = self
             .http
-            .post(self.api("chat.postMessage"))
+            .post(self.api("chat.postMessage")?)
             .header("Authorization", format!("Bearer {}", self.bot_token))
             .json(&body)
             .send()
@@ -712,7 +752,7 @@ impl SlackAdapter {
     async fn update(&self, body: serde_json::Value) -> anyhow::Result<()> {
         let resp = self
             .http
-            .post(self.api("chat.update"))
+            .post(self.api("chat.update")?)
             .header("Authorization", format!("Bearer {}", self.bot_token))
             .json(&body)
             .send()
@@ -750,7 +790,7 @@ impl SlackAdapter {
     ) -> anyhow::Result<(String, String)> {
         let resp = self
             .http
-            .post(self.api("files.getUploadURLExternal"))
+            .post(self.api("files.getUploadURLExternal")?)
             .header("Authorization", format!("Bearer {}", self.bot_token))
             .form(&[
                 ("filename", filename.to_string()),
@@ -780,6 +820,8 @@ impl SlackAdapter {
     ///
     /// The bytes are sent verbatim so binary files are not corrupted.
     async fn put_bytes_to_upload_url(&self, upload_url: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        otto_netguard::require_tls_or_loopback(upload_url)
+            .map_err(|e| anyhow::anyhow!("slack upload PUT: {e}"))?;
         let response = build_upload_client()
             .post(upload_url)
             .body(bytes.to_vec())
@@ -827,7 +869,7 @@ impl SlackAdapter {
 
         let resp = self
             .http
-            .post(self.api("files.completeUploadExternal"))
+            .post(self.api("files.completeUploadExternal")?)
             .header("Authorization", format!("Bearer {}", self.bot_token))
             .form(&params)
             .send()
@@ -1363,7 +1405,15 @@ async fn open_socket_mode_connection(
             "Slack rate-limited the Socket Mode connect (apps.connections.open)".into(),
         ));
     }
-    let val: serde_json::Value = resp.json().await.map_err(|e| {
+    let bytes = otto_netguard::read_bytes_capped(resp, CHANNEL_BODY_CAP)
+        .await
+        .map_err(|e| {
+            error!("slack: apps.connections.open read failed: {e}");
+            transient(format!(
+                "Unreadable reply from Slack (apps.connections.open): {e}"
+            ))
+        })?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
         error!("slack: apps.connections.open parse failed: {e}");
         transient(format!(
             "Unreadable reply from Slack (apps.connections.open): {e}"
@@ -1586,15 +1636,39 @@ async fn handle_event(
 /// attachments); everything else is forwarded.
 pub(crate) async fn with_attachments(
     event: &serde_json::Value,
+    inbound: Inbound,
+    bot_token: &str,
+) -> Option<Inbound> {
+    with_attachments_with(event, inbound, bot_token, build_download_client(), true).await
+}
+
+pub(crate) async fn with_attachments_for_fixture(
+    event: &serde_json::Value,
+    inbound: Inbound,
+    bot_token: &str,
+) -> Option<Inbound> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    with_attachments_with(event, inbound, bot_token, client, false).await
+}
+
+async fn with_attachments_with(
+    event: &serde_json::Value,
     mut inbound: Inbound,
     bot_token: &str,
+    client: reqwest::Client,
+    validate_url: bool,
 ) -> Option<Inbound> {
     let content = if inbound.edited {
         &event["message"]
     } else {
         event
     };
-    let (files_note, attachments) = collect_attachments(content, bot_token).await;
+    let (files_note, attachments) =
+        collect_attachments(content, bot_token, client, validate_url).await;
     inbound.attachments = attachments;
     let text = std::mem::take(&mut inbound.text);
     inbound.text = match (text.is_empty(), files_note.is_empty()) {
@@ -1616,12 +1690,13 @@ pub(crate) async fn with_attachments(
 async fn collect_attachments(
     content: &serde_json::Value,
     bot_token: &str,
+    client: reqwest::Client,
+    validate_url: bool,
 ) -> (String, Vec<InboundAttachment>) {
     let files = match content["files"].as_array() {
         Some(f) if !f.is_empty() => f,
         _ => return (String::new(), vec![]),
     };
-    let client = build_download_client();
     // Up to ATTACHMENT_PARALLELISM downloads at once (a multi-file message
     // used to fetch them strictly one after another); notes keep the
     // message's file order.
@@ -1629,7 +1704,9 @@ async fn collect_attachments(
     let mut attachments = Vec::with_capacity(files.len());
     for batch in files.chunks(ATTACHMENT_PARALLELISM) {
         for (note, file) in futures_util::future::join_all(
-            batch.iter().map(|f| attachment_note(&client, f, bot_token)),
+            batch
+                .iter()
+                .map(|f| attachment_note(&client, f, bot_token, validate_url)),
         )
         .await
         {
@@ -1650,6 +1727,7 @@ async fn attachment_note(
     client: &reqwest::Client,
     f: &serde_json::Value,
     bot_token: &str,
+    validate_url: bool,
 ) -> (String, InboundAttachment) {
     let name = f["name"].as_str().unwrap_or("file");
     let id = f["id"].as_str().unwrap_or("nofileid");
@@ -1665,7 +1743,7 @@ async fn attachment_note(
         error: None,
     };
     let note = match url {
-        Some(u) => match download_slack_file(client, u, bot_token, id, name).await {
+        Some(u) => match download_slack_file(client, u, bot_token, id, name, validate_url).await {
             Ok((path, written)) => {
                 let note = format!("• {name} ({mimetype}) — saved to: {}", path.display());
                 file.path = Some(path);
@@ -1696,12 +1774,44 @@ async fn download_slack_file(
     bot_token: &str,
     id: &str,
     name: &str,
+    validate_url: bool,
 ) -> anyhow::Result<(std::path::PathBuf, u64)> {
-    let mut resp = client
-        .get(url)
-        .header("Authorization", format!("Bearer {bot_token}"))
-        .send()
-        .await?;
+    let mut current = if validate_url {
+        validate_slack_download_url(url, true).await?
+    } else {
+        reqwest::Url::parse(url)?
+    };
+    let mut resp = {
+        let mut hops = 0usize;
+        loop {
+            let mut req = client.get(current.clone());
+            if !validate_url || current.host_str().is_some_and(is_slack_host) {
+                req = req.header("Authorization", format!("Bearer {bot_token}"));
+            }
+            let r = req.send().await?;
+            if r.status().is_redirection() {
+                hops += 1;
+                if hops > 3 {
+                    anyhow::bail!("too many redirects downloading Slack file");
+                }
+                let loc = r
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| anyhow::anyhow!("redirect missing Location header"))?;
+                let next = current
+                    .join(loc)
+                    .map_err(|e| anyhow::anyhow!("invalid redirect URL: {e}"))?;
+                current = if validate_url {
+                    validate_slack_download_url(next.as_str(), false).await?
+                } else {
+                    next
+                };
+                continue;
+            }
+            break r;
+        }
+    };
     if !resp.status().is_success() {
         anyhow::bail!("http {}", resp.status());
     }
@@ -1717,24 +1827,11 @@ async fn download_slack_file(
             MAX_DOWNLOAD_BYTES >> 20
         );
     }
-    let sanitize = |s: &str| -> String {
-        s.chars()
-            .map(|c| {
-                if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
-    };
-    let safe_name = sanitize(name);
-    let safe_id = sanitize(id);
-    let path = std::env::temp_dir().join(format!("{ATTACHMENT_PREFIX}{safe_id}-{safe_name}"));
-    // Stream chunks straight to disk (a ≤50 MB upload is never buffered whole
-    // in daemon memory); a partial file from an oversize/failed stream is
-    // removed.
-    let mut file = tokio::fs::File::create(&path).await?;
+    let path = build_attachment_path(&std::env::temp_dir(), id, name);
+    // Stream chunks straight to disk with exclusive 0o600 creation (never
+    // following symlinks or exposing attachments to other local users); a
+    // partial file from an oversize/failed stream is removed.
+    let mut file = open_attachment_file(&path).await?;
     let mut written: u64 = 0;
     let streamed: anyhow::Result<()> = async {
         use tokio::io::AsyncWriteExt;
@@ -1758,6 +1855,59 @@ async fn download_slack_file(
         return Err(e);
     }
     Ok((path, written))
+}
+
+/// Sanitize and truncate a Slack attachment filename to `<= 120` bytes while
+/// preserving its file extension, and prefix with a random nonce so temp files
+/// are unpredictable and never exceed filesystem `NAME_MAX`.
+fn build_attachment_path(dir: &std::path::Path, id: &str, name: &str) -> std::path::PathBuf {
+    let sanitize = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let safe_id_full = sanitize(id);
+    let safe_id = &safe_id_full[..safe_id_full.len().min(32)];
+    let safe_name_full = sanitize(name);
+    let safe_name = truncate_attachment_name(&safe_name_full, 120);
+    let nonce_full = otto_core::new_id();
+    let nonce = &nonce_full[..nonce_full.len().min(16)];
+    dir.join(format!("{ATTACHMENT_PREFIX}{safe_id}-{nonce}-{safe_name}"))
+}
+
+fn truncate_attachment_name(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_string();
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if !ext.is_empty() && ext.len() <= 20 && ext.len() + 1 < max_bytes {
+            let keep = max_bytes - ext.len() - 1;
+            let mut cut = keep.min(stem.len());
+            while cut > 0 && !stem.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            return format!("{}.{ext}", &stem[..cut]);
+        }
+    }
+    let mut cut = max_bytes.min(name.len());
+    while cut > 0 && !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    name[..cut].to_string()
+}
+
+async fn open_attachment_file(path: &std::path::Path) -> std::io::Result<tokio::fs::File> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(path).await
 }
 
 #[cfg(test)]
@@ -2436,5 +2586,110 @@ mod tests {
             "message": { "edited": { "ts": "1700000005.000100" } }
         });
         assert!(is_human_edit(&valid_edit));
+    }
+
+    #[tokio::test]
+    async fn api_json_rejects_oversized_response_body_without_full_buffering() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let declared = CHANNEL_BODY_CAP + 1024;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+            }
+        });
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/api/chat.postMessage"))
+            .send()
+            .await
+            .unwrap();
+        let err = api_json(resp, "chat.postMessage").await.unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn slack_client_does_not_follow_302_and_rejects_non_loopback_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Non-loopback http:// base URL must be rejected before any request is sent.
+        let bad = SlackAdapter::with_base("xoxb-test", "http://slack.example.com/api");
+        let err = bad.send("C1", None, "hi").await.unwrap_err();
+        assert!(
+            err.to_string().contains("HTTPS") || err.to_string().contains("https"),
+            "{err}"
+        );
+
+        // 302 redirect on loopback must NOT be followed by build_http_client().
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let hit_c = Arc::clone(&target_hit);
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/leaked") {
+                        hit_c.store(true, Ordering::SeqCst);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .await;
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/leaked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                }
+            }
+        });
+        let resp = build_http_client()
+            .get(format!("http://{addr}/start"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert!(!target_hit.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn attachment_file_is_0600_truncates_long_names_and_refuses_symlinks() {
+        let dir = std::env::temp_dir().join(format!("otto-slack-test-{}", otto_core::new_id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        // 300-char filename succeeds, stays under 220 bytes, and preserves `.png`.
+        let long_name = format!("{}.png", "a".repeat(300));
+        let path = build_attachment_path(&dir, "F123", &long_name);
+        let fname = path.file_name().unwrap().to_string_lossy();
+        assert!(fname.ends_with(".png"), "{fname}");
+        assert!(fname.len() <= 220, "len={}", fname.len());
+        let file = open_attachment_file(&path).await.unwrap();
+        drop(file);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0o600, got {mode:o}");
+
+            // Pre-existing symlink must never be followed (`create_new` -> AlreadyExists).
+            let victim = dir.join("victim.txt");
+            tokio::fs::write(&victim, b"secret").await.unwrap();
+            let link = dir.join("symlink-target");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            let err = open_attachment_file(&link).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(tokio::fs::read(&victim).await.unwrap(), b"secret");
+        }
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

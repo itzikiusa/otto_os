@@ -270,7 +270,9 @@ pub(crate) fn resolve_go_package_dirs_with_ctx(
     for info in &ctx.mod_infos {
         let mut best_rep: Option<(&str, &PathBuf)> = None;
         for (rep_mod, rep_dir) in &info.local_replaces {
-            if (import_path == rep_mod || import_path.starts_with(&format!("{rep_mod}/")))
+            if import_path
+                .strip_prefix(rep_mod.as_str())
+                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
                 && best_rep.is_none_or(|(prev, _)| rep_mod.len() > prev.len())
             {
                 best_rep = Some((rep_mod.as_str(), rep_dir));
@@ -325,7 +327,10 @@ pub(crate) fn resolve_go_package_dirs_with_ctx(
     for cache in &ctx.mod_caches {
         for info in &ctx.mod_infos {
             for (req_mod, ver) in &info.requires {
-                if import_path == req_mod || import_path.starts_with(&format!("{req_mod}/")) {
+                if import_path
+                    .strip_prefix(req_mod.as_str())
+                    .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+                {
                     let escaped = escape_go_module_path(req_mod);
                     let mod_dir = cache.join(format!("{escaped}@{ver}"));
                     let target_dir = if import_path == req_mod {

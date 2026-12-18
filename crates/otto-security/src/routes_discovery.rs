@@ -330,17 +330,13 @@ fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -
         push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
     }
 
-    for (pkg_dir, mut files) in acc.go_route_packages {
-        if let Some(siblings) = acc.go_sibling_paths.remove(&pkg_dir) {
-            for (rel_str, abs_path) in siblings {
-                if let Ok(content) = std::fs::read_to_string(&abs_path) {
-                    files.push(GoPackageFile { rel_str, content });
-                }
-            }
-        }
-        files.sort_by(|a, b| a.rel_str.cmp(&b.rel_str));
-        let pkg_endpoints = extract_go_package_routes(&files, &root_str, &repo);
-        for ep in collapse_any_middleware(pkg_endpoints) {
+    for batch in scan_go_route_packages(
+        acc.go_route_packages,
+        &mut acc.go_sibling_paths,
+        &root_str,
+        &repo,
+    ) {
+        for ep in batch {
             push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
         }
     }
@@ -352,6 +348,87 @@ fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -
         endpoints,
         truncated,
     }
+}
+
+struct GoPkgWork {
+    idx: usize,
+    dir: PathBuf,
+    files: Vec<GoPackageFile>,
+    siblings: Vec<(String, PathBuf)>,
+}
+
+fn scan_go_route_packages(
+    go_route_packages: BTreeMap<PathBuf, Vec<GoPackageFile>>,
+    go_sibling_paths: &mut BTreeMap<PathBuf, Vec<(String, PathBuf)>>,
+    root_str: &str,
+    repo: &str,
+) -> Vec<Vec<DiscoveredEndpoint>> {
+    let mut work: Vec<GoPkgWork> = go_route_packages
+        .into_iter()
+        .map(|(dir, files)| {
+            let siblings = go_sibling_paths.remove(&dir).unwrap_or_default();
+            GoPkgWork {
+                idx: 0,
+                dir,
+                files,
+                siblings,
+            }
+        })
+        .collect();
+    work.sort_by(|a, b| a.dir.cmp(&b.dir));
+    for (i, w) in work.iter_mut().enumerate() {
+        w.idx = i;
+    }
+
+    if work.len() <= 1 {
+        return work
+            .into_iter()
+            .map(|mut w| {
+                for (rel_str, abs_path) in w.siblings {
+                    if let Ok(content) = std::fs::read_to_string(&abs_path) {
+                        w.files.push(GoPackageFile { rel_str, content });
+                    }
+                }
+                w.files.sort_by(|a, b| a.rel_str.cmp(&b.rel_str));
+                collapse_any_middleware(extract_go_package_routes(&w.files, root_str, repo))
+            })
+            .collect();
+    }
+
+    let workers = work.len().min(4);
+    let chunk_size = work.len().div_ceil(workers);
+    let mut results: Vec<(usize, Vec<DiscoveredEndpoint>)> = Vec::with_capacity(work.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in work.chunks_mut(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut local_out = Vec::with_capacity(chunk.len());
+                for w in chunk {
+                    let mut merged = std::mem::take(&mut w.files);
+                    let siblings = std::mem::take(&mut w.siblings);
+                    merged.reserve(siblings.len());
+                    for (rel_str, abs_path) in siblings {
+                        if let Ok(content) = std::fs::read_to_string(&abs_path) {
+                            merged.push(GoPackageFile { rel_str, content });
+                        }
+                    }
+                    merged.sort_by(|a, b| a.rel_str.cmp(&b.rel_str));
+                    local_out.push((
+                        w.idx,
+                        collapse_any_middleware(extract_go_package_routes(&merged, root_str, repo)),
+                    ));
+                }
+                local_out
+            }));
+        }
+        for h in handles {
+            if let Ok(part) = h.join() {
+                results.extend(part);
+            }
+        }
+    });
+    results.sort_by_key(|(idx, _)| *idx);
+    results.into_iter().map(|(_, eps)| eps).collect()
 }
 
 /// Fast single-pass byte pre-filters to skip full multi-pass parsing on files/packages
@@ -1410,9 +1487,8 @@ fn collect_go_route_helpers(files: &[GoPackageFile]) -> Vec<GoRouteHelper> {
                                 depth += count_braces(bl);
                                 j += 1;
                             }
-                            let body_text = body_lines.join("\n");
-                            let auth_hint = detect_auth_hint_from_text(&body_text);
-
+                            // Defer `body_lines.join("\n")` + `detect_auth_hint_from_text`
+                            // until a route helper actually matches (99%+ of functions do not).
                             // Check for `<router>.Add(methodParam, pathParam, ...)`
                             let mut found = false;
                             for bl in &body_lines {
@@ -1422,13 +1498,15 @@ fn collect_go_route_helpers(files: &[GoPackageFile]) -> Vec<GoRouteHelper> {
                                         let m_idx = params.iter().position(|p| p == args[0].trim());
                                         let p_idx = params.iter().position(|p| p == args[1].trim());
                                         if let (Some(mi), Some(pi)) = (m_idx, p_idx) {
+                                            let body_text = body_lines.join("\n");
+                                            let auth_hint = detect_auth_hint_from_text(&body_text);
                                             helpers.push(GoRouteHelper {
                                                 name: name.to_owned(),
                                                 method_param: Some(mi),
                                                 fixed_method: None,
                                                 path_param: pi,
                                                 framework: "go-fiber",
-                                                auth_hint: auth_hint.clone(),
+                                                auth_hint,
                                             });
                                             found = true;
                                             break;
@@ -1449,13 +1527,16 @@ fn collect_go_route_helpers(files: &[GoPackageFile]) -> Vec<GoRouteHelper> {
                                                     .iter()
                                                     .position(|p| p == first_arg.trim())
                                                 {
+                                                    let body_text = body_lines.join("\n");
+                                                    let auth_hint =
+                                                        detect_auth_hint_from_text(&body_text);
                                                     helpers.push(GoRouteHelper {
                                                         name: name.to_owned(),
                                                         method_param: None,
                                                         fixed_method: Some(method),
                                                         path_param: pi,
                                                         framework,
-                                                        auth_hint: auth_hint.clone(),
+                                                        auth_hint,
                                                     });
                                                     found = true;
                                                     break;

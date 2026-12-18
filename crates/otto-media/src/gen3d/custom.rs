@@ -295,21 +295,63 @@ fn kept_inputs_dir(path: &str) -> Option<std::path::PathBuf> {
     ok.then_some(p)
 }
 
-/// Copy the folder `from` (and everything in it) to `to`.
+/// Copy the folder `from` (and everything in it) to `to`, skipping symlinks so
+/// links inside an output tree never copy arbitrary host files or fail on dir links.
 async fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut dirs = vec![(from.to_path_buf(), to.to_path_buf())];
     while let Some((src, dst)) = dirs.pop() {
         tokio::fs::create_dir_all(&dst).await?;
         let mut entries = tokio::fs::read_dir(&src).await?;
         while let Some(e) = entries.next_entry().await? {
+            let ft = e.file_type().await?;
+            if ft.is_symlink() {
+                continue;
+            }
             let target = dst.join(e.file_name());
-            match e.file_type().await?.is_dir() {
-                true => dirs.push((e.path(), target)),
-                false => {
-                    tokio::fs::copy(e.path(), target).await?;
-                }
+            if ft.is_dir() {
+                dirs.push((e.path(), target));
+            } else if ft.is_file() {
+                tokio::fs::copy(e.path(), target).await?;
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_dir_skips_file_and_directory_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside_dir = dir.path().join("outside");
+        tokio::fs::create_dir_all(&outside_dir).await.unwrap();
+        let secret = outside_dir.join("secret.txt");
+        tokio::fs::write(&secret, "secret").await.unwrap();
+
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        tokio::fs::create_dir_all(&src).await.unwrap();
+        tokio::fs::write(src.join("mesh.glb"), "glb").await.unwrap();
+        std::os::unix::fs::symlink(&secret, src.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, src.join("link_dir")).unwrap();
+
+        copy_dir(&src, &dst).await.unwrap();
+        assert_eq!(
+            tokio::fs::read_to_string(dst.join("mesh.glb"))
+                .await
+                .unwrap(),
+            "glb"
+        );
+        assert!(
+            !dst.join("link.txt").exists(),
+            "file symlink must be skipped"
+        );
+        assert!(
+            !dst.join("link_dir").exists(),
+            "dir symlink must be skipped"
+        );
+    }
 }

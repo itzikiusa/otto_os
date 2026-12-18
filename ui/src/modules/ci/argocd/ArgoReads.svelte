@@ -43,24 +43,39 @@
   const logPodKey = $derived(logPod ? podId(logPod) : null);
   const loaded = $derived(kind === 'diff' ? diff : kind === 'events' ? events : kind === 'logs' ? logs : manifests);
 
+  let loadSeq = 0;
+
   async function load(): Promise<void> {
+    const seq = ++loadSeq;
+    const curKind = kind;
+    const curPod = logPod;
     loading = true;
     error = '';
     try {
-      if (kind === 'diff') diff = await argocdApi.diff(r);
-      else if (kind === 'events') events = await argocdApi.events(r);
-      else if (kind === 'manifest') manifests = await argocdApi.manifests(r);
-      else if (logPod) logs = await argocdApi.logs(r, logPod.name, logPod.namespace);
+      if (curKind === 'diff') {
+        const res = await argocdApi.diff(r);
+        if (seq === loadSeq) diff = res;
+      } else if (curKind === 'events') {
+        const res = await argocdApi.events(r);
+        if (seq === loadSeq) events = res;
+      } else if (curKind === 'manifest') {
+        const res = await argocdApi.manifests(r);
+        if (seq === loadSeq) manifests = res;
+      } else if (curPod) {
+        const res = await argocdApi.logs(r, curPod.name, curPod.namespace);
+        if (seq === loadSeq) logs = res;
+      }
     } catch (e) {
-      error = loadErrorText(e);
+      if (seq === loadSeq) error = loadErrorText(e);
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
   // Once when the tab opens, again when the Logs tab's pod changes.
   $effect(() => {
     if (kind === 'logs') void logPodKey;
     untrack(() => void load());
+    return () => { loadSeq++; };
   });
 
   function pretty(s: string | undefined): string {

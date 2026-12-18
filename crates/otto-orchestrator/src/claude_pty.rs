@@ -396,7 +396,9 @@ impl ReplyTail {
         let done = std::mem::replace(&mut self.partial, rest);
         for line in String::from_utf8_lossy(&done).lines() {
             let line = line.trim();
-            if line.is_empty() {
+            if line.is_empty()
+                || (!line.contains("\"end_turn\"") && !line.contains("\"isApiErrorMessage\""))
+            {
                 continue;
             }
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -499,20 +501,19 @@ pub fn project_dir(cwd: &str) -> PathBuf {
 ///   "stop_reason":"end_turn"}}` — metadata lines with other shapes are
 /// skipped, as are mid-turn entries (stop_reason "tool_use" / null).
 pub fn completed_turn_text(jsonl: &str) -> Option<String> {
-    let mut result = None;
-    for line in jsonl.lines() {
+    for line in jsonl.lines().rev() {
         let line = line.trim();
-        if line.is_empty() {
+        if line.is_empty() || !line.contains("\"end_turn\"") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue; // metadata lines with differing shapes — skip
         };
         if let Some(t) = line_end_turn_text(&v) {
-            result = Some(t);
+            return Some(t);
         }
     }
-    result
+    None
 }
 
 /// One parsed JSONL line's contribution to [`completed_turn_text`]: the
@@ -560,7 +561,11 @@ fn line_end_turn_text(v: &serde_json::Value) -> Option<String> {
 pub fn completed_turn_count(jsonl: &str) -> usize {
     let mut n = 0;
     for line in jsonl.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        let line = line.trim();
+        if line.is_empty() || !line.contains("\"end_turn\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
         let Some(msg) = v.get("message") else {
@@ -602,9 +607,12 @@ pub fn completed_turn_count(jsonl: &str) -> usize {
 /// text and are skipped, so this returns the last *typed* prompt, never a tool
 /// result. `None` while no user text is present yet.
 pub fn last_user_text(jsonl: &str) -> Option<String> {
-    let mut result = None;
-    for line in jsonl.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+    for line in jsonl.lines().rev() {
+        let line = line.trim();
+        if line.is_empty() || !line.contains("\"user\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
         // Injected, not typed: a skill body / command caveat (`isMeta`) or the
@@ -644,10 +652,10 @@ pub fn last_user_text(jsonl: &str) -> Option<String> {
             _ => continue,
         };
         if !text.is_empty() {
-            result = Some(text);
+            return Some(text);
         }
     }
-    result
+    None
 }
 
 /// The text of an assistant message claude flagged with `isApiErrorMessage:
@@ -659,7 +667,11 @@ pub fn last_user_text(jsonl: &str) -> Option<String> {
 /// message instead of a generic "stuck" timeout.
 pub fn transcript_api_error(jsonl: &str) -> Option<String> {
     jsonl.lines().find_map(|line| {
-        serde_json::from_str::<serde_json::Value>(line.trim())
+        let line = line.trim();
+        if line.is_empty() || !line.contains("\"isApiErrorMessage\"") {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(line)
             .ok()
             .and_then(|v| line_api_error(&v))
     })

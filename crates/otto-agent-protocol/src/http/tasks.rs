@@ -9,7 +9,7 @@ use axum::{Extension, Json};
 use otto_core::auth::{AuthContext, AuthUser};
 use otto_core::Id;
 
-use super::{authorized, require_human, ApiResult};
+use super::{authorized_edit, require_human, ApiResult};
 use crate::runtime::{TaskStopAllResp, TaskStopResp};
 use crate::RuntimeCtx;
 
@@ -21,7 +21,7 @@ pub(super) async fn stop_one(
     Path((id, task_id)): Path<(Id, String)>,
 ) -> ApiResult<Json<TaskStopResp>> {
     require_human(&ctx, &auth)?;
-    authorized(&ctx, &user, &id).await?;
+    authorized_edit(&ctx, &user, &id).await?;
     Ok(Json(ctx.agent_runtime().stop_task(&id, &task_id).await?))
 }
 
@@ -33,6 +33,6 @@ pub(super) async fn stop_all(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<TaskStopAllResp>> {
     require_human(&ctx, &auth)?;
-    authorized(&ctx, &user, &id).await?;
+    authorized_edit(&ctx, &user, &id).await?;
     Ok(Json(ctx.agent_runtime().stop_all_tasks(&id).await?))
 }

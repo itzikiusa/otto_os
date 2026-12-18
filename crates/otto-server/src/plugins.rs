@@ -385,6 +385,9 @@ impl PluginManager {
         if !valid_slug(&p.slug) {
             return Err(format!("invalid slug '{}'", p.slug));
         }
+        let [prog, args @ ..] = p.exec.as_slice() else {
+            return Err(format!("plugin '{}' has empty exec command", p.slug));
+        };
         self.stop(&p.slug).await;
         let port = free_port().ok_or("no free loopback port")?;
         otto_netguard::register_daemon_port(port); // allow-local API calls can't reach it
@@ -392,8 +395,8 @@ impl PluginManager {
         let _ = std::fs::create_dir_all(&data_dir);
 
         let runtime_token = mint_plugin_token();
-        let mut cmd = Command::new(&p.exec[0]);
-        cmd.args(&p.exec[1..]);
+        let mut cmd = Command::new(prog);
+        cmd.args(args);
         cmd.current_dir(&p.source);
         cmd.env("OTTO_PLUGIN_SLUG", &p.slug);
         cmd.env("OTTO_PLUGIN_PORT", port.to_string());

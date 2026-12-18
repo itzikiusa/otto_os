@@ -273,7 +273,7 @@ async fn create_matrix(
         for skill in &req.skills {
             for prompt in &req.prompts {
                 let mut cell = cell_req(&req, provider, skill, prompt);
-                crate::skill_eval::validate_eval_request(&ctx, &ws_id, &mut cell)
+                crate::skill_eval::validate_eval_request(&ctx, &ws_id, &user, &mut cell)
                     .await
                     .map_err(ApiError)?;
             }

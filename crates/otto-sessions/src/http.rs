@@ -21,17 +21,20 @@ use otto_state::WorkspacesRepo;
 use crate::manager::SessionManager;
 use crate::screen::SessionScreen;
 
-/// Owner-or-admin gate for a single session: `Ok` iff the canonical
-/// [`session_owner_or_admin`] helper allows the caller (root, the session's
-/// creator, or a workspace Admin of the session's workspace). Returns a
-/// `Forbidden` [`ApiErr`] otherwise. This is the chokepoint that stops one user
-/// reading or controlling another user's session (#L1–#L7) — the single source
-/// of truth lives in `otto_core::auth`, shared with `otto-server`.
+/// Owner-or-admin gate for a single session: first verifies `min_role` on the
+/// session's workspace (so a creator removed from a workspace or demoted to
+/// `Viewer` cannot bypass workspace membership/role checks), then checks
+/// resource access and the canonical [`session_owner_or_admin`] rule (root, the
+/// session's creator, or a workspace Admin of the session's workspace).
 async fn ensure_session_owner_or_admin(
     ctx: &dyn SessionsCtx,
     user: &User,
     session: &Session,
+    min_role: WorkspaceRole,
 ) -> ApiResult<()> {
+    ctx.roles()
+        .check(user, &session.workspace_id, min_role)
+        .await?;
     ctx.check_resource(user, session).await?;
     if session_owner_or_admin(ctx.roles().as_ref(), user, session).await {
         Ok(())
@@ -114,7 +117,7 @@ impl IntoResponse for ApiErr {
         };
         let problem = Problem {
             code: self.0.code().to_string(),
-            message: self.0.to_string(),
+            message: self.0.public_message(),
         };
         (status, Json(problem)).into_response()
     }
@@ -517,7 +520,7 @@ async fn get_session(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<SessionOut>> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Viewer).await?;
     let mgr = ctx.manager();
     let (live, in_holder) = mgr.live_and_holder(&session.id);
     let held = in_holder && mgr.persistence_enabled().await;
@@ -540,10 +543,7 @@ async fn session_screen(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<SessionScreen>> {
     let session = ctx.manager().get(&id).await?;
-    ctx.roles()
-        .check(&user, &session.workspace_id, WorkspaceRole::Viewer)
-        .await?;
-    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Viewer).await?;
     let Some(handle) = ctx.manager().live_handle(&id) else {
         return Ok(Json(SessionScreen::offline()));
     };
@@ -708,7 +708,7 @@ async fn patch_session(
     Json(mut req): Json<UpdateSessionReq>,
 ) -> ApiResult<Json<Session>> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Editor).await?;
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     if let Some(meta) = &req.meta {
         // These fields bind a terminal to its originating protected resource.
@@ -777,7 +777,7 @@ async fn delete_session(
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Editor).await?;
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     ctx.manager().remove(&id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -791,7 +791,7 @@ async fn resume_session(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Session>> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Editor).await?;
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     if session.archived {
         return Err(Error::Conflict("session is archived — unarchive it first".into()).into());
@@ -814,7 +814,7 @@ async fn restart_session(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Session>> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Editor).await?;
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     Ok(Json(ctx.manager().restart(&id, None).await?))
 }
@@ -827,7 +827,7 @@ async fn archive_session(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Session>> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Editor).await?;
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     Ok(Json(ctx.manager().archive(&id).await?))
 }
@@ -840,7 +840,7 @@ async fn unarchive_session(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Session>> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Editor).await?;
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     Ok(Json(ctx.manager().unarchive(&id).await?))
 }
@@ -856,7 +856,7 @@ async fn kill_session(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Session>> {
     let session = ctx.manager().get(&id).await?;
-    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Editor).await?;
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     ctx.manager().kill_session(&id).await?;
     Ok(Json(ctx.manager().get(&id).await?))
@@ -907,6 +907,9 @@ async fn bulk_sessions(
     for id in req.ids {
         let outcome = async {
             let session = ctx.manager().get(&id).await?;
+            ctx.roles()
+                .check(&user, &session.workspace_id, WorkspaceRole::Editor)
+                .await?;
             ctx.check_resource(&user, &session).await?;
             if !session_owner_or_admin(ctx.roles().as_ref(), &user, &session).await {
                 return Err(Error::Forbidden("forbidden".into()));
@@ -930,11 +933,16 @@ async fn bulk_sessions(
                 ok: true,
                 error: None,
             },
-            Err(e) => BulkSessionResult {
-                id,
-                ok: false,
-                error: Some(e.to_string()),
-            },
+            Err(e) => {
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(session_id = %id, "bulk session action failed: {e}");
+                }
+                BulkSessionResult {
+                    id,
+                    ok: false,
+                    error: Some(e.public_message()),
+                }
+            }
         });
     }
     Ok(Json(out))
@@ -1004,5 +1012,126 @@ mod list_query_tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn bulk_error_scrubs_internal_detail_and_strips_public_sentinel() {
+        let secret = Error::Internal("/private/keychain/secret".into());
+        assert!(!secret.public_message().contains("/private/keychain"));
+        let public = Error::internal_public("safe message");
+        assert_eq!(public.public_message(), "safe message");
+        assert!(!public.public_message().contains('\0'));
+    }
+
+    #[tokio::test]
+    async fn creator_removed_or_demoted_to_viewer_is_blocked_by_workspace_role_check() {
+        use chrono::Utc;
+        use otto_core::auth::BoxFuture;
+        use otto_core::domain::{SessionKind, SessionStatus};
+
+        struct FixedRole(Option<WorkspaceRole>);
+        impl RoleChecker for FixedRole {
+            fn check<'a>(
+                &'a self,
+                _user: &'a User,
+                _ws: &'a Id,
+                min_role: WorkspaceRole,
+            ) -> BoxFuture<'a, otto_core::Result<()>> {
+                let allowed = match (self.0, min_role) {
+                    (None, _) => false,
+                    (Some(WorkspaceRole::Viewer), WorkspaceRole::Viewer) => true,
+                    (Some(WorkspaceRole::Viewer), _) => false,
+                    (Some(WorkspaceRole::Editor), WorkspaceRole::Admin) => false,
+                    (Some(WorkspaceRole::Editor), _) => true,
+                    (Some(WorkspaceRole::Admin), _) => true,
+                };
+                Box::pin(async move {
+                    if allowed {
+                        Ok(())
+                    } else {
+                        Err(Error::Forbidden("workspace role".into()))
+                    }
+                })
+            }
+        }
+
+        struct StubCtx {
+            mgr: Arc<SessionManager>,
+            roles: Arc<dyn RoleChecker>,
+            workspaces: WorkspacesRepo,
+        }
+        impl SessionsCtx for StubCtx {
+            fn manager(&self) -> &Arc<SessionManager> {
+                &self.mgr
+            }
+            fn roles(&self) -> &Arc<dyn RoleChecker> {
+                &self.roles
+            }
+            fn workspaces(&self) -> &WorkspacesRepo {
+                &self.workspaces
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("t.db")).await.unwrap();
+        let (events, _rx) = tokio::sync::broadcast::channel(16);
+        let mgr = Arc::new(SessionManager::new(
+            otto_state::SessionsRepo::new(pool.clone()),
+            events,
+            crate::providers::ProviderRegistry::new(None),
+        ));
+        let user = User {
+            id: "u1".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            is_root: false,
+            disabled: false,
+            created_at: Utc::now(),
+        };
+        let session = Session {
+            id: "s1".into(),
+            workspace_id: "ws1".into(),
+            kind: SessionKind::Agent,
+            provider: "claude".into(),
+            title: "t".into(),
+            status: SessionStatus::Exited,
+            cwd: "/tmp".into(),
+            provider_session_id: None,
+            connection_id: None,
+            created_by: "u1".into(),
+            created_at: Utc::now(),
+            last_active_at: Utc::now(),
+            archived: false,
+            meta: serde_json::json!({}),
+        };
+
+        // Removed creator (no workspace role) is rejected even for Viewer reads.
+        let removed_ctx = StubCtx {
+            mgr: mgr.clone(),
+            roles: Arc::new(FixedRole(None)),
+            workspaces: WorkspacesRepo::new(pool.clone()),
+        };
+        let err =
+            ensure_session_owner_or_admin(&removed_ctx, &user, &session, WorkspaceRole::Viewer)
+                .await
+                .unwrap_err();
+        assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+
+        // Creator demoted to Viewer keeps read-only Viewer access, rejected on Editor mutations.
+        let viewer_ctx = StubCtx {
+            mgr,
+            roles: Arc::new(FixedRole(Some(WorkspaceRole::Viewer))),
+            workspaces: WorkspacesRepo::new(pool),
+        };
+        assert!(
+            ensure_session_owner_or_admin(&viewer_ctx, &user, &session, WorkspaceRole::Viewer)
+                .await
+                .is_ok()
+        );
+        let err =
+            ensure_session_owner_or_admin(&viewer_ctx, &user, &session, WorkspaceRole::Editor)
+                .await
+                .unwrap_err();
+        assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
     }
 }

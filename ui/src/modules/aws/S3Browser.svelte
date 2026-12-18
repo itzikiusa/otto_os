@@ -333,7 +333,7 @@
       { label: 'Copy presigned link', icon: 'link', disabled: !canRead, action: () => void presign(account.id, p.bucket, p.obj.key) },
     ];
   }
-  let preview = $state<{ scope: string; bucket: string; obj: S3Object; data: S3PreviewResp | null; loading: boolean; error: string } | null>(null);
+  let preview = $state.raw<{ scope: string; bucket: string; obj: S3Object; data: S3PreviewResp | null; loading: boolean; error: string } | null>(null);
   let previewCtrl: AbortController | null = null;
   const selKey = $derived(preview?.scope === scopeKey ? preview.obj.key : '');
   async function openPreview(o: S3Object): Promise<void> {

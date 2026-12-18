@@ -22,6 +22,7 @@
   import { followLogs } from '../../lib/api/k8s';
   import { k8s } from '../../lib/stores/k8s.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { clusterLabel, safeName, type PodContainer } from './k8s-util';
   import { buildK8sLogsPacket } from './podHttp';
   import { clusterContext, kubectlLogsCmd } from './cliSnippet';
@@ -226,7 +227,11 @@
     });
   });
 
-  // (Re)start whenever an option changes; abort on unmount.
+  const isPageActive = usePageActive();
+
+  // (Re)start whenever an option changes; pause live follow while the kept-alive
+  // Kubernetes page is hidden off-screen so `kubectl logs -f` doesn't hold an
+  // HTTP/1.1 connection open in the background; abort on unmount.
   $effect(() => {
     void clusterId;
     void ns;
@@ -238,6 +243,12 @@
     void previous;
     void follow;
     void timestamps;
+    if (follow && !isPageActive()) {
+      abort?.abort();
+      abort = null;
+      streaming = false;
+      return;
+    }
     untrack(() => void start());
     return () => {
       abort?.abort();

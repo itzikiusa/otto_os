@@ -189,22 +189,20 @@ class ProductStore {
    *  is missing from the list (filtered out / not loaded) is shown at top level
    *  rather than vanishing. */
   tree: TreeNode[] = $derived.by(() => buildTree(this.stories));
-
-  /** Children of a story (from the flat list), or `[]`. */
-  childrenOf(id: string): ProductStory[] {
-    return this.stories.filter((s) => s.parent_id === id);
-  }
-
-  /** The parent epic row of a story, when it's loaded. */
-  parentOf(s: ProductStory | null | undefined): ProductStory | null {
-    if (!s?.parent_id) return null;
-    return this.stories.find((x) => x.id === s.parent_id) ?? null;
-  }
+  storyById: Map<string, ProductStory> = $derived(new Map(this.stories.map((s) => [s.id, s])));
+  private readonly childrenByParent: Map<string, ProductStory[]> = $derived.by(() => {
+    const m = new Map<string, ProductStory[]>();
+    for (const s of this.stories) if (s.parent_id) { const l = m.get(s.parent_id); if (l) l.push(s); else m.set(s.parent_id, [s]); }
+    return m;
+  });
+  childrenOf(id: string): ProductStory[] { return this.childrenByParent.get(id) ?? []; }
+  parentOf(s: ProductStory | null | undefined): ProductStory | null { return s?.parent_id ? (this.storyById.get(s.parent_id) ?? null) : null; }
 
   // ── Story detail + sub-collections ────────────────────────────────────────
   detail: ProductStoryDetail | null = $state.raw(null);
   versions: ProductStoryVersion[] = $state.raw([]);
   analyses: ProductAnalysis[] = $state.raw([]);
+  analysisById: Map<string, ProductAnalysis> = $derived(new Map(this.analyses.map((a) => [a.id, a])));
   questions: ProductQuestion[] = $state.raw([]);
   notes: ProductNote[] = $state.raw([]);
   events: ProductEvent[] = $state.raw([]);

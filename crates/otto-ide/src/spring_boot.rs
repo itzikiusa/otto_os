@@ -207,16 +207,17 @@ fn scan_single_spring_module(
         };
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort_by(|a, b| {
-            let rank = |p: &Path| {
-                let name = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let is_props = name.ends_with(".properties");
-                (is_props, name)
+            let name_a = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let name_b = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let is_props = |s: &str| {
+                s.len() >= 11 && s.as_bytes()[s.len() - 11..].eq_ignore_ascii_case(b".properties")
             };
-            rank(a).cmp(&rank(b))
+            is_props(name_a).cmp(&is_props(name_b)).then_with(|| {
+                name_a
+                    .bytes()
+                    .map(|c| c.to_ascii_lowercase())
+                    .cmp(name_b.bytes().map(|c| c.to_ascii_lowercase()))
+            })
         });
         for path in entries {
             let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {

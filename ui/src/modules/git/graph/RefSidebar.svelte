@@ -19,6 +19,7 @@
   import { planSection } from '../ref-budget';
   import { groupBranches, recentBranches, type BranchFolder, type BranchLeaf } from '../ref-menus';
   import { rel } from '../../../lib/stores/now.svelte';
+  import { fmtLocalDateTime } from '../../../lib/dateFmt';
   import RefSideLists from './RefSideLists.svelte';
   import RefDialogs from './RefDialogs.svelte';
   import { createRefDrag } from './refDrag.svelte';
@@ -286,7 +287,7 @@
         {#if recent && b.tip_time}
           {@const when = new Date(b.tip_time * 1000)}
           {#if !Number.isNaN(when.getTime())}
-            <span class="ref-age dim" title="Last commit {when.toLocaleString()}{b.tip_author ? ` by ${b.tip_author}` : ''}">{rel(when.toISOString(), { compact: true })}</span>
+            <span class="ref-age dim" title="Last commit {fmtLocalDateTime(when)}{b.tip_author ? ` by ${b.tip_author}` : ''}">{rel(when.toISOString(), { compact: true })}</span>
           {/if}
         {/if}
         {#if into.length > 0}{@render mergedMark(b, into)}{/if}

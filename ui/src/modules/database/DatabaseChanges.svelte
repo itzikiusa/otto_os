@@ -4,8 +4,8 @@
   import Badge from '../../lib/components/Badge.svelte';
   import { onMount, untrack } from 'svelte';
   import { sentenceCase, runStateLabel } from '../../lib/labels';
-  import { pollWhileVisible } from '../../lib/poll';
-  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
   import { databaseChangesApi as changesApi, type DatabaseChange, type ChangeDetail, type ChangeInput, type ChangeTarget } from '../../lib/api/database-changes';
   import { database } from '../../lib/stores/database.svelte';
@@ -14,6 +14,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { plural } from '../../lib/plural';
+  import { fmtLocalDateTime } from '../../lib/dateFmt';
   import { loadErrorText } from '../../lib/loadError';
   import { confirmer } from '../../lib/confirm.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
@@ -151,9 +152,8 @@
   });
   // Hidden-paused, jittered, backed-off polling (lib/poll.ts) instead of a raw 5 s interval.
   onMount(()=>{
-    const poller=pollWhileVisible(async()=>{if(!busy&&!editing)await refresh();},{ms:5000,immediate:false,maxBackoff:8});
-    const stopSync=syncPollerWithPageActive(poller,isPageActive);
-    return()=>{generation++;stopSync();poller.stop();};
+    const poller=pagePollWhileVisible(async()=>{if(!busy&&!editing)await refresh();},{ms:5000,immediate:false,maxBackoff:8},isPageActive);
+    return()=>{generation++;poller.stop();};
   });
   // Spoken at the state edge through the shell's always-mounted announcer: a
   // live region inserted together with its text is not read (WebKit/VoiceOver).
@@ -284,7 +284,7 @@
         <details>
           <summary>History ({detail.history.length})</summary>
           {#each detail.history as event, hi (`${event.created_at}:${event.action}:${event.actor_id}:${hi}`)}
-            <p>{new Date(event.created_at).toLocaleString()} · {sentenceCase(event.action)} · {who(event.actor_id)}{event.real_actor_id!==event.actor_id ? ` (via ${who(event.real_actor_id)})` : ''}</p>
+            <p>{fmtLocalDateTime(event.created_at)} · {sentenceCase(event.action)} · {who(event.actor_id)}{event.real_actor_id!==event.actor_id ? ` (via ${who(event.real_actor_id)})` : ''}</p>
           {/each}
         </details>
       {:else if !loading && !loadError}

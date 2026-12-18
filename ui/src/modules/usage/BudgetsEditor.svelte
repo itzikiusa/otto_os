@@ -84,7 +84,7 @@
 
   // Workspace name for a budget row's id; the hidden scratch workspace is not
   // in `ws.workspaces`, so name it explicitly.
-  const wsName = (id: string): string => ws.workspaces.find((w) => w.id === id)?.name ?? (id === SCRATCH_WORKSPACE_ID ? (ws.scratch?.name ?? 'Scratch') : id);
+  const wsName = (id: string): string => ws.workspaceById.get(id)?.name ?? (id === SCRATCH_WORKSPACE_ID ? (ws.scratch?.name ?? 'Scratch') : id);
   // Provider choices: installed CLIs + any already used.
   const providerChoices = $derived.by(() => {
     const set = new Set<string>((usage.summary?.providers ?? []).map((p) => p.provider));

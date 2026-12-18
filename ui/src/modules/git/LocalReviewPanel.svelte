@@ -30,6 +30,7 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { reviewBus } from '../../lib/events.svelte';
   import { appLive } from '../../lib/live';
+  import { usePageActive } from '../../lib/pageActive.svelte'; import { watchPageActive } from '../../lib/pagePoll.svelte'; const isPageActive = usePageActive();
   import { routeReviewId } from './deepLink';
   import { summaryFallback, summaryFallbackSentence, summaryFallbackTitle } from './reviewFallback';
   import { buildBranchOptions, pickDefaultBase } from './localReviewRefs';
@@ -37,7 +38,7 @@
   interface Props { repoId: string; }
   let { repoId }: Props = $props();
 
-  let refs: RefsResp | null = $state(null);
+  let refs: RefsResp | null = $state.raw(null);
   let refsLoading = $state(true);
   let selectedBase = $state('');
   let review: Review | null = $state(null);
@@ -93,7 +94,7 @@
       const r = await api.get<Review>(`/reviews/${encodeURIComponent(id)}`);
       if (gen !== pinnedGen || focusId !== id || disposed) return;
       pinned = r;
-      if (r.status === 'running') {
+      if (r.status === 'running' && isPageActive()) {
         pinnedTimer = setTimeout(() => { if (!disposed && gen === pinnedGen && focusId === id) void loadPinned(id, true); }, appLive.connected() ? 10_000 : 2500);
       }
     } catch (e) {
@@ -136,15 +137,10 @@
     };
   });
 
-  // A hidden window never polls; it reads once when it is shown again.
-  function onVisibility(): void {
-    if (document.hidden) {
-      if (pollTimer !== null) clearTimeout(pollTimer);
-      pollTimer = null;
-    } else if (review?.status === 'running') {
-      void poll(true);
-    }
-  }
+  function pausePolls(): void { if (pollTimer !== null) clearTimeout(pollTimer); pollTimer = null; clearPinnedTimer(); }
+  function resumePolls(): void { if (review?.status === 'running') void poll(true); if (pinned?.status === 'running' && focusId === pinned.id) void loadPinned(pinned.id, true); }
+  function onVisibility(): void { if (document.hidden || !isPageActive()) pausePolls(); else resumePolls(); }
+  watchPageActive(isPageActive, pausePolls, resumePolls);
 
   // `review_changed` for the running local review re-reads it at once (the
   // shared review runner emits it per agent step), so the timer chain below
@@ -228,7 +224,7 @@
     if (!alive || disposed) return;
     if (pollTimer !== null) clearTimeout(pollTimer);
     pollTimer = null;
-    if (typeof document !== 'undefined' && document.hidden) return;
+    if ((typeof document !== 'undefined' && document.hidden) || !isPageActive()) return;
     pollTimer = setTimeout(() => void poll(), appLive.connected() ? 10_000 : 2000);
   }
 

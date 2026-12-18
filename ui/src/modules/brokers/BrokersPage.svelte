@@ -188,16 +188,19 @@
   $effect(() => {
     const c = brokers.selected;
     tunnelReady = false;
+    warmingId = null;
     if (!c?.ssh) return;
-    warmingId = c.id;
     const id = c.id;
+    warmingId = id;
+    let stale = false;
     void api.post<TestClusterResp>(`/brokers/clusters/${encodeURIComponent(id)}/test`, {})
       .then((r) => {
-        if (warmingId === id) tunnelReady = r.ok;
+        if (!stale && warmingId === id) tunnelReady = r.ok;
       })
       .catch(() => {
         // silent — tunnel pill stays grey until a real op succeeds
       });
+    return () => { stale = true; };
   });
 
   function clusterActions(): MenuItem[] {

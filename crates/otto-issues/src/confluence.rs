@@ -220,10 +220,8 @@ impl ConfluenceClient {
                 .header("Authorization", &self.t.auth_header)
                 .header("Accept", "application/json");
             let resp = self.t.send(req, &format!("confluence {what}")).await?;
-            let mut body: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| Error::Upstream(format!("confluence {what} parse: {e}")))?;
+            let mut body: serde_json::Value =
+                crate::atlassian::read_json_capped(resp, &format!("confluence {what}")).await?;
             next = self.next_link(&body);
             let page = body
                 .get_mut("results")
@@ -612,10 +610,8 @@ impl ConfluenceClient {
                 ]);
             let resp = self.t.send(req, "confluence search_pages").await?;
 
-            let mut body: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| Error::Upstream(format!("confluence search_pages parse: {e}")))?;
+            let mut body: serde_json::Value =
+                crate::atlassian::read_json_capped(resp, "confluence search_pages").await?;
             body.get_mut("results")
                 .and_then(|v| v.as_array_mut())
                 .map(std::mem::take)

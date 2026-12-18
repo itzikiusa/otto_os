@@ -356,14 +356,14 @@
   /** A failed runs load is shown inline with Retry — never as "No runs yet". */
   const runsErr = $derived(personalAgents.runsError[agentId] ?? null);
 
+  const myRole = $derived((agent?.workspace_id ? ws.workspaceById.get(agent.workspace_id)?.my_role : undefined) ?? 'viewer');
   const canEditDocuments = $derived(auth.can('scheduled_tasks', 'edit') &&
-    (auth.isRoot || ['editor', 'admin'].includes(ws.workspaces.find((w) => w.id === agent?.workspace_id)?.my_role ?? 'viewer')));
+    (auth.isRoot || ['editor', 'admin'].includes(myRole)));
   /** The agent runs AS its owner, so what it runs — memory and context
    *  documents, memory items, standing-goal texts and rules — is the owner's
    *  (or a ws admin's / root's) call; the server refuses everyone else 403
    *  (PC-3, access-control-4-04). An ownerless preset is adopted on the first
    *  write. Toggles, budget, primary and "Run now" stay `canEditDocuments`. */
-  const myRole = $derived(ws.workspaces.find((w) => w.id === agent?.workspace_id)?.my_role ?? 'viewer');
   const canEditOwnerFields = $derived(canEditDocuments && (auth.isRoot || myRole === 'admin' ||
     !agent?.created_by || agent.created_by === auth.me?.id));
   const ownerNote = $derived(canEditDocuments && !canEditOwnerFields

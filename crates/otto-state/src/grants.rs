@@ -77,6 +77,8 @@ pub struct GrantCache {
     gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
+type GrantSnapshot = (HashMap<String, String>, Option<HashMap<String, String>>);
+
 impl GrantCache {
     pub fn new() -> Self {
         Self::default()
@@ -121,6 +123,19 @@ impl GrantCache {
             &hit.features
         };
         Some(rows.get(key).cloned())
+    }
+
+    fn lookup_all(&self, user_id: &str, need_plugins: bool) -> Option<GrantSnapshot> {
+        let mut m = self.inner.lock().ok()?;
+        let hit = m.get(user_id)?;
+        if hit.at.elapsed() > GRANT_CACHE_TTL {
+            m.remove(user_id);
+            return None;
+        }
+        if need_plugins && hit.plugins.is_none() {
+            return None;
+        }
+        Some((hit.features.clone(), hit.plugins.clone()))
     }
 
     /// Replace `user_id`'s entry (a whole fill: both row sets share one age).
@@ -197,6 +212,11 @@ impl GrantsRepo {
         self
     }
 
+    pub fn with_opt_cache(mut self, cache: Option<GrantCache>) -> Self {
+        self.cache = cache;
+        self
+    }
+
     /// Fill the cache with every feature grant row of `user_id` (one query).
     async fn load_features(&self, user_id: &str) -> Result<HashMap<String, String>> {
         use sqlx::Row;
@@ -266,6 +286,70 @@ impl GrantsRepo {
         }
         let rows = self.load_features(&user.id).await?;
         Self::parse_cap(rows.get(feature.as_str()).cloned())
+    }
+
+    /// Return the effective `{feature/plugin_slug: capability}` map for `user`
+    /// in a single pass (at most 2 SQLite queries cold, 0 warm in
+    /// [`GrantCache`]).
+    ///
+    /// Root receives `"admin"` for every feature and plugin slug. Non-root
+    /// users receive their stored capability or `"none"` when absent.
+    pub async fn capabilities_for_user(
+        &self,
+        user: &User,
+        plugin_slugs: &[String],
+    ) -> Result<HashMap<String, String>> {
+        let mut caps = HashMap::with_capacity(Feature::ALL.len() + plugin_slugs.len());
+        if user.is_root {
+            for &feature in Feature::ALL {
+                caps.insert(
+                    feature.as_str().to_string(),
+                    Capability::Admin.as_str().to_string(),
+                );
+            }
+            for slug in plugin_slugs {
+                caps.insert(slug.clone(), Capability::Admin.as_str().to_string());
+            }
+            return Ok(caps);
+        }
+
+        let need_plugins = !plugin_slugs.is_empty();
+        let (features, plugins) = if let Some(cache) = &self.cache {
+            if let Some(hit) = cache.lookup_all(&user.id, need_plugins) {
+                hit
+            } else {
+                let started = cache.generation();
+                let features = self.load_features(&user.id).await?;
+                let plugins = if need_plugins {
+                    Some(self.load_plugins(&user.id).await?)
+                } else {
+                    None
+                };
+                cache.store(&user.id, started, features.clone(), plugins.clone());
+                (features, plugins)
+            }
+        } else {
+            let features = self.load_features(&user.id).await?;
+            let plugins = if need_plugins {
+                Some(self.load_plugins(&user.id).await?)
+            } else {
+                None
+            };
+            (features, plugins)
+        };
+
+        for &feature in Feature::ALL {
+            let cap = Self::parse_cap(features.get(feature.as_str()).cloned())?;
+            caps.insert(feature.as_str().to_string(), cap.as_str().to_string());
+        }
+        for slug in plugin_slugs {
+            let stored = plugins
+                .as_ref()
+                .and_then(|map| map.get(slug.as_str()).cloned());
+            let cap = Self::parse_cap(stored)?;
+            caps.insert(slug.clone(), cap.as_str().to_string());
+        }
+        Ok(caps)
     }
 
     /// Gate a **global** (workspace-less) resource on the feature axis.
@@ -819,5 +903,47 @@ mod tests {
             plain.capability_of(&user, Feature::Git).await.unwrap(),
             Capability::View
         );
+    }
+
+    #[tokio::test]
+    async fn capabilities_for_user_batches_and_uses_cache() {
+        let pool = mem_pool().await;
+        let cache = GrantCache::new();
+        let repo = GrantsRepo::new(pool.clone()).with_cache(cache.clone());
+        let root = seed_user(&pool, "root_caps", true).await;
+        let user = seed_user(&pool, "alice_caps", false).await;
+
+        repo.set_grants(
+            &user.id,
+            &[
+                (Feature::Git, Capability::Edit),
+                (Feature::Ci, Capability::View),
+            ],
+        )
+        .await
+        .unwrap();
+        repo.set_plugin_grants(&user.id, &[("deploy".into(), Capability::Admin)])
+            .await
+            .unwrap();
+
+        let slugs = vec!["deploy".to_string(), "other".to_string()];
+        let caps = repo.capabilities_for_user(&user, &slugs).await.unwrap();
+        assert_eq!(caps.get("git").map(String::as_str), Some("edit"));
+        assert_eq!(caps.get("ci").map(String::as_str), Some("view"));
+        assert_eq!(caps.get("database").map(String::as_str), Some("none"));
+        assert_eq!(caps.get("deploy").map(String::as_str), Some("admin"));
+        assert_eq!(caps.get("other").map(String::as_str), Some("none"));
+        assert_eq!(caps.len(), Feature::ALL.len() + slugs.len());
+        assert_eq!(cache.loads(), 1);
+
+        // Second call hits the cache with zero DB loads.
+        let caps2 = repo.capabilities_for_user(&user, &slugs).await.unwrap();
+        assert_eq!(caps, caps2);
+        assert_eq!(cache.loads(), 1);
+
+        // Root gets admin for everything without touching the cache.
+        let root_caps = repo.capabilities_for_user(&root, &slugs).await.unwrap();
+        assert!(root_caps.values().all(|v| v == "admin"));
+        assert_eq!(cache.loads(), 1);
     }
 }

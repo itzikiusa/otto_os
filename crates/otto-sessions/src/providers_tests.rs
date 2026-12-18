@@ -567,3 +567,23 @@ fn provider_registry_recovers_from_poisoned_rwlocks() {
     reg.set_disabled(&["gemini"]);
     assert!(!reg.resume_flags().contains_key("gemini"));
 }
+
+#[test]
+fn muse_update_command_quotes_shell_metacharacters() {
+    assert_eq!(
+        muse_update_command("muse"),
+        "MUSE_NO_AUTO_UPDATE=0 MUSE_SYNC_UPDATE=1 MUSE_UPDATE_INTERVAL_SECONDS=0 muse --version"
+    );
+    assert_eq!(
+        muse_update_command("muse;id"),
+        "MUSE_NO_AUTO_UPDATE=0 MUSE_SYNC_UPDATE=1 MUSE_UPDATE_INTERVAL_SECONDS=0 'muse;id' --version"
+    );
+    assert_eq!(
+        muse_update_command("muse$(id)"),
+        "MUSE_NO_AUTO_UPDATE=0 MUSE_SYNC_UPDATE=1 MUSE_UPDATE_INTERVAL_SECONDS=0 'muse$(id)' --version"
+    );
+    assert_eq!(
+        muse_update_command("muse'x"),
+        "MUSE_NO_AUTO_UPDATE=0 MUSE_SYNC_UPDATE=1 MUSE_UPDATE_INTERVAL_SECONDS=0 'muse'\\''x' --version"
+    );
+}

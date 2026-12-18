@@ -148,6 +148,7 @@ impl SystemCli {
             }
         }
         let client = reqwest::Client::builder()
+            .no_proxy()
             .resolve(name, std::net::SocketAddr::new(addr, port))
             .timeout(Duration::from_secs(25))
             .redirect(reqwest::redirect::Policy::none())

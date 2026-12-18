@@ -6,7 +6,7 @@
 //! mutates refs, index, or config; write operations keep going through
 //! hardened system `git` under `repo_lock`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1921,9 +1921,9 @@ struct CachedLogWalk {
     complete: bool,
 }
 
-fn log_walk_cache() -> &'static Mutex<Vec<CachedLogWalk>> {
-    static C: OnceLock<Mutex<Vec<CachedLogWalk>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(Vec::new()))
+fn log_walk_cache() -> &'static Mutex<VecDeque<CachedLogWalk>> {
+    static C: OnceLock<Mutex<VecDeque<CachedLogWalk>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
 fn commit_info_from(
@@ -2088,12 +2088,12 @@ pub(crate) async fn log_fast(
                                 || (limit > 0
                                     && e.oids.len() >= skip_n.saturating_add(max_records)))
                     })
-                    .map(|idx| {
-                        let entry = cache.remove(idx);
+                    .and_then(|idx| {
+                        let entry = cache.remove(idx)?;
                         let decos_arc = Arc::clone(&entry.decos);
                         let oids_arc = Arc::clone(&entry.oids);
-                        cache.push(entry);
-                        (decos_arc, oids_arc)
+                        cache.push_back(entry);
+                        Some((decos_arc, oids_arc))
                     })
             };
             if let Some((cached_decos, cached_oids)) = hit {
@@ -2182,9 +2182,9 @@ pub(crate) async fn log_fast(
                 let mut cache = log_walk_cache().lock().unwrap_or_else(|p| p.into_inner());
                 cache.retain(|e| e.key != cache_key);
                 if cache.len() >= 8 {
-                    cache.remove(0);
+                    cache.pop_front();
                 }
-                cache.push(CachedLogWalk {
+                cache.push_back(CachedLogWalk {
                     key: cache_key,
                     decos: Arc::new(decos),
                     oids: Arc::new(collected),

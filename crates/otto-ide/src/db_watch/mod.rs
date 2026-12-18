@@ -333,10 +333,11 @@ pub fn build_default_watch_query(
             if trimmed.is_empty() || trimmed.len() > 160 || trimmed.chars().any(char::is_control) {
                 return Err(Error::Invalid("invalid Redis key pattern".into()));
             }
+            let escaped = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
             let pattern = if trimmed.contains('*') || trimmed.contains('?') {
-                trimmed.replace('"', "\\\"")
+                escaped
             } else {
-                format!("{}*", trimmed.replace('"', "\\\""))
+                format!("{escaped}*")
             };
             Ok(format!("SCAN 0 MATCH \"{pattern}\" COUNT {capped}"))
         }
@@ -670,7 +671,9 @@ pub fn build_watch_query(
         IdeDbEngine::Mysql | IdeDbEngine::Clickhouse | IdeDbEngine::Postgres => {
             // Postgres: `database` is the schema; qualify a bare table with it.
             let object = match (engine, database) {
-                (IdeDbEngine::Postgres, Some(schema)) if !object.contains('.') => {
+                (IdeDbEngine::Postgres, Some(schema))
+                    if !schema.trim().is_empty() && !object.contains('.') =>
+                {
                     format!("{}.{object}", schema.trim())
                 }
                 _ => object.to_string(),
@@ -798,5 +801,20 @@ mod query_tests {
             build_watch_query(IdeDbEngine::Redis, None, "s:", &[], Some(&f("k", json!(1))))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn redis_escapes_trailing_backslash_and_postgres_ignores_blank_schema() {
+        let redis = build_default_watch_query(IdeDbEngine::Redis, None, r"foo\", 25).unwrap();
+        assert_eq!(redis, r#"SCAN 0 MATCH "foo\\*" COUNT 25"#);
+
+        let redis_glob =
+            build_default_watch_query(IdeDbEngine::Redis, None, r#"a\"*"#, 10).unwrap();
+        assert_eq!(redis_glob, r#"SCAN 0 MATCH "a\\\"*" COUNT 10"#);
+
+        for blank in [Some(""), Some("   ")] {
+            let pg = build_watch_query(IdeDbEngine::Postgres, blank, "users", &[], None).unwrap();
+            assert_eq!(pg, "SELECT * FROM \"users\" LIMIT 150");
+        }
     }
 }

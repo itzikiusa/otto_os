@@ -23,7 +23,7 @@ use crate::verifier::eval::{
     CWE_MASK_CMDI, CWE_MASK_CODE, CWE_MASK_PATH, CWE_MASK_REDIRECT, CWE_MASK_SQLI, CWE_MASK_XPATHI,
     CWE_MASK_XSS,
 };
-use crate::verifier::frameworks::{contains_any, FrameworkSinkHit, SinkArgScope};
+use crate::verifier::frameworks::{FrameworkSinkHit, SinkArgScope};
 
 pub(crate) use sanitizers::go_sanitizer_mask;
 pub(crate) use sources::{is_go_source_call, is_go_source_member};
@@ -653,9 +653,18 @@ pub(super) fn is_response_writer(txt: &str) -> bool {
         || t.ends_with(".Response()")
 }
 
+fn go_sink_ac() -> &'static aho_corasick::AhoCorasick {
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| super::build_ac(GO_SINK_TOKENS))
+}
+
 /// Cheap substring prefilter for files that may contain a modeled Go sink.
 pub(crate) fn might_contain_go_sink(src: &str) -> bool {
-    contains_any(src, GO_SINK_TOKENS)
+    go_sink_ac().is_match(src)
+}
+
+pub(crate) fn go_sink_lines(src: &str) -> Vec<u64> {
+    super::sink_lines_for_ac(src, go_sink_ac())
 }
 
 /// Matches a Go framework security sink. `args_txt` holds the source text of each positional

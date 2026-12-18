@@ -27,7 +27,7 @@
   const MAX_POINTS = 30;
   const session = untrack(() => diagnosticsFor(contextKey, containerId));
 
-  let latest = $state<ContainerStatsResp | null>(null);
+  let latest = $state.raw<ContainerStatsResp | null>(null);
   let cpuHistory = $state.raw<number[]>([]);
   let memHistory = $state.raw<number[]>([]);
   let netRxRate = $state<number | null>(null);

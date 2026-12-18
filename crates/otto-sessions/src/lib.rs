@@ -18,6 +18,7 @@ pub mod mcp;
 mod muse;
 pub mod names;
 pub mod nested;
+pub mod nested_open_fds;
 pub mod prompt_guard;
 pub mod provider_models;
 pub mod providers;

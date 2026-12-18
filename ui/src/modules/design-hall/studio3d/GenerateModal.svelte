@@ -14,7 +14,9 @@
   import { ApiError } from '../../../lib/api/client';
   import * as mapi from '../../../lib/api/media';
   import { loadErrorText } from '../../../lib/loadError';
-  import { pollWhileVisible, type Poller } from '../../../lib/poll';
+  import type { Poller } from '../../../lib/poll';
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
@@ -75,6 +77,7 @@
     onartifactready,
   }: Props = $props();
 
+  const isPageActive = usePageActive();
   const LOCAL_ID = 'local-blender';
   const canAdmin = $derived(auth.can('design', 'admin'));
 
@@ -206,8 +209,9 @@
     }
   });
 
+  let destroyed = false, pollSeq = 0;
   onDestroy(() => {
-    poller?.stop();
+    destroyed = true; pollSeq++; poller?.stop(); poller = null;
     if (imageUrl) URL.revokeObjectURL(imageUrl);
   });
 
@@ -238,65 +242,64 @@
   }
 
   function startJobPoll(jobId: string): void {
+    const seq = ++pollSeq;
     poller?.stop();
-    poller = pollWhileVisible(
-      async () => {
+    if (destroyed) return;
+    poller = pagePollWhileVisible(
+      async (sig) => {
         try {
           const j = await mapi.get3dJob(jobId);
+          if (destroyed || seq !== pollSeq || sig.aborted) return;
           activeJob = j;
           if (j.status === 'succeeded') {
-            poller?.stop();
-            poller = null;
+            poller?.stop(); poller = null;
             toasts.success('3D model generated', j.title);
             if (j.artifact_id) onartifactready?.(j.artifact_id);
             onclose();
           } else if (j.status === 'failed' || j.status === 'cancelled') {
-            poller?.stop();
-            poller = null;
+            poller?.stop(); poller = null;
             if (j.status === 'failed') error = j.error || '3D generation job failed.';
             else toasts.info('Generation canceled');
             activeJob = null;
           }
         } catch (e) {
+          if (destroyed || seq !== pollSeq || sig.aborted) return;
           error = loadErrorText(e);
-          if (e instanceof ApiError && (e.status === 401 || e.status === 403 || e.status === 404)) {
-            poller?.stop();
-            poller = null;
-            activeJob = null;
-          }
+          if (e instanceof ApiError && (e.status === 401 || e.status === 403 || e.status === 404)) { poller?.stop(); poller = null; activeJob = null; }
           return false;
         }
       },
       { ms: 1500, immediate: false },
+      isPageActive,
     );
   }
 
   async function cancelActive(): Promise<void> {
     if (!activeJob) return;
+    const jobId = activeJob.id;
+    pollSeq++; poller?.stop(); poller = null;
     try {
-      await createStore.stop(activeJob.id);
-      poller?.stop();
-      poller = null;
-      activeJob = null;
-      toasts.info('Generation canceled');
+      await createStore.stop(jobId);
+      if (destroyed) return;
+      activeJob = null; toasts.info('Generation canceled');
     } catch (e) {
+      if (destroyed) return;
       toastError('Couldn’t cancel the job', e);
+      if (activeJob?.id === jobId) startJobPoll(jobId);
     }
   }
 
   async function generate(): Promise<void> {
     if (!canSubmit) return;
-    busy = true;
-    error = null;
+    busy = true; error = null;
     try {
       if (isLocal) {
         const runner = isLocalForma ? runLocalFormaAssist : runLocalBlenderAssist;
         const { turn, label } = await runner({ artifact, kind, prompt, quality, image });
-        onstarted(turn, label);
-        onclose();
+        if (destroyed) return;
+        onstarted(turn, label); onclose();
         return;
       }
-
       const req = await buildNative3dJobRequest({
         provider: selectedBackend!,
         artifact, stage, isStageTransform, sourceVersionId, updateCurrentArtifact,
@@ -304,24 +307,20 @@
         steps, guidance, controlType, controlFile, bbox: [bboxW, bboxH, bboxD],
         useEma, flashvdm, trellisRes, trellisTex, trellisPbr, trellisRemesh,
       });
+      if (destroyed) return;
       const job = await mapi.start3dJob(req);
       createStore.track(job);
+      if (destroyed) return;
       activeJob = job;
       if (job.status === 'succeeded') {
         toasts.success('3D model generated', job.title);
         if (job.artifact_id) onartifactready?.(job.artifact_id);
         onclose();
-      } else {
-        startJobPoll(job.id);
-      }
+      } else startJobPoll(job.id);
     } catch (e) {
-      error =
-        e instanceof ApiError && e.status === 409
-          ? 'Another generation is already running on this design.'
-          : loadErrorText(e);
-    } finally {
-      busy = false;
-    }
+      if (destroyed) return;
+      error = e instanceof ApiError && e.status === 409 ? 'Another generation is already running on this design.' : loadErrorText(e);
+    } finally { if (!destroyed) busy = false; }
   }
 </script>
 

@@ -453,15 +453,17 @@ async fn client_for_inner(
         token,
         allow_private: controller.allow_private,
     };
-    let mut cache = HTTP.lock().unwrap_or_else(|p| p.into_inner());
-    let kept = cache
-        .get(&controller.id)
-        .filter(|(at, _)| *at == controller.updated_at)
-        .map(|(_, h)| h.clone());
+    let kept = {
+        let cache = HTTP.lock().unwrap_or_else(|p| p.into_inner());
+        cache
+            .get(&controller.id)
+            .filter(|(at, _)| *at == controller.updated_at)
+            .map(|(_, h)| h.clone())
+    };
     let fresh = kept.is_none();
     let client = JenkinsClient::with_http(&target, kept)?;
     if fresh {
-        cache.insert(
+        HTTP.lock().unwrap_or_else(|p| p.into_inner()).insert(
             controller.id.clone(),
             (controller.updated_at, client.http().clone()),
         );

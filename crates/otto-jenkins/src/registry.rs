@@ -9,7 +9,7 @@
 //! The digest is the registry's `Docker-Content-Digest` (for a multi-arch
 //! image, its index).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::extract::Query;
@@ -26,6 +26,19 @@ use crate::JenkinsCtx;
 /// Largest anonymous-token answer read from a registry's token service (its
 /// address comes from the registry's challenge, so from whoever named it).
 const MAX_TOKEN_BODY: usize = 64 * 1024;
+
+fn registry_client() -> Result<&'static reqwest::Client, Error> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            otto_netguard::guarded_client_builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .map_err(|e| format!("registry client: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| Error::Internal(e.clone()))
+}
 
 /// The body of `resp`, refused past `cap` bytes.
 async fn capped_body(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
@@ -135,10 +148,7 @@ pub async fn digest(image: &str, registry: Option<&str>) -> Result<PinnedImage, 
     );
     let refused = |e: String| Error::Invalid(format!("Otto does not look up {}: {e}", r.registry));
     otto_netguard::check_url(&url).await.map_err(refused)?;
-    let client = otto_netguard::guarded_client_builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| Error::Internal(format!("registry client: {e}")))?;
+    let client = registry_client()?;
     let unreachable =
         |e: reqwest::Error| Error::Upstream(format!("{} did not answer: {e}", r.registry));
     let mut resp = client

@@ -75,6 +75,8 @@ pub(super) fn build_cli_command(
     if trimmed.contains('/') && !trimmed.contains('=') && std::path::Path::new(trimmed).is_file() {
         let mut cmd = tokio::process::Command::new(trimmed);
         cmd.args(tail_args);
+        #[cfg(unix)]
+        cmd.process_group(0);
         return cmd;
     }
     let tokens = otto_transcript::claude_config::split_command_tokens(trimmed);
@@ -147,6 +149,8 @@ pub(super) fn build_cli_command(
         if !has_tail {
             cmd.args(tail_args);
         }
+        #[cfg(unix)]
+        cmd.process_group(0);
         return cmd;
     }
     // Login-shell fallback for `~/.zshrc` aliases/functions (e.g. `claude-work`).
@@ -169,7 +173,51 @@ pub(super) fn build_cli_command(
     if !has_tail {
         cmd.args(tail_args);
     }
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd
+}
+
+#[cfg(unix)]
+pub(super) struct KillGroup(Option<u32>);
+
+#[cfg(unix)]
+impl KillGroup {
+    pub(super) fn new(pid: Option<u32>) -> Self {
+        Self(pid)
+    }
+
+    pub(super) fn kill_now(&mut self) {
+        if let Some(pid) = self.0.take() {
+            if let Ok(pgid) = i32::try_from(pid) {
+                if pgid > 0 {
+                    // SAFETY: child was spawned with `process_group(0)` so `pgid == child_pid`.
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) struct KillGroup;
+
+#[cfg(not(unix))]
+impl KillGroup {
+    pub(super) fn new(_pid: Option<u32>) -> Self {
+        Self
+    }
+
+    pub(super) fn kill_now(&mut self) {}
 }
 
 /// Run one `get_usage` exchange. `Err` carries a sentence the page shows.
@@ -213,7 +261,9 @@ pub(crate) async fn query_usage(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Couldn’t start the Claude CLI ({program}): {e}"))?;
+    let mut pg = KillGroup::new(child.id());
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        pg.kill_now();
         let _ = child.start_kill();
         return Err("Couldn’t talk to the Claude CLI.".into());
     };
@@ -238,6 +288,7 @@ pub(crate) async fn query_usage(
         await_response(&mut lines, USAGE_ID).await
     };
     let out = tokio::time::timeout(timeout, exchange).await;
+    pg.kill_now();
     let _ = child.start_kill();
     let _ = child.wait().await;
     match out {
@@ -654,5 +705,49 @@ read line
         let b = check(Some(program.as_str()), &cfg, false, CHECK_TIMEOUT, || now);
         tokio::join!(a, b);
         assert_eq!(runs(dir.path()), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn usage_probe_kills_grandchild_process_group_on_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let script = dir.path().join("fake-probe.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $! > {}\nexec sleep 30\n",
+                shell_quote(&pid_file.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = query_usage(
+            script.to_str().unwrap(),
+            dir.path(),
+            false,
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(res.is_err());
+
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid recorded")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        // Give the kernel a short moment to reap SIGKILLed grandchild.
+        let mut dead = false;
+        for _ in 0..40 {
+            // SAFETY: signal 0 only probes process existence.
+            if unsafe { libc::kill(child_pid, 0) } == -1 {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(dead, "grandchild pid {child_pid} survived probe timeout");
     }
 }

@@ -748,6 +748,56 @@ fn download_name(path: &str) -> String {
         .collect()
 }
 
+/// Build a valid RFC 5987 `Content-Disposition` header value for an artifact
+/// filename. Sanitizes the ASCII `filename="..."` fallback to visible ASCII
+/// (`0x20..=0x7E`, excluding `"`, `\`, `;`) and appends `filename*=UTF-8''...`
+/// when non-ASCII characters are present.
+fn content_disposition_attachment(path: &str) -> String {
+    let raw = download_name(path);
+    let ascii: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii()
+                && (0x20..=0x7e).contains(&(ch as u8))
+                && !matches!(ch, '"' | '\\' | ';')
+            {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if raw.is_ascii() {
+        format!("attachment; filename=\"{ascii}\"")
+    } else {
+        let mut encoded = String::with_capacity(raw.len() * 3);
+        for b in raw.as_bytes() {
+            if b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'&'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+            {
+                encoded.push(*b as char);
+            } else {
+                use std::fmt::Write;
+                let _ = write!(&mut encoded, "%{b:02X}");
+            }
+        }
+        format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+    }
+}
+
 async fn artifact(
     State(ctx): State<Arc<dyn JenkinsCtx>>,
     Path(id): Path<Id>,
@@ -761,7 +811,7 @@ async fn artifact(
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{}\"", download_name(&q.path)),
+                content_disposition_attachment(&q.path),
             ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CACHE_CONTROL, "no-store".to_string()),
@@ -1019,6 +1069,21 @@ mod tests {
     fn a_download_name_is_the_last_segment_without_quotes() {
         assert_eq!(download_name("out/app.txt"), "app.txt");
         assert_eq!(download_name("a/b\"c\n.txt"), "b_c_.txt");
+    }
+
+    #[test]
+    fn content_disposition_handles_macos_narrow_nbsp_and_unicode_filenames() {
+        for raw in [
+            "dir/Screenshot 2026-12-18 at 10.00.00\u{202f}AM.png",
+            "dir/עברית.pdf",
+        ] {
+            let val = content_disposition_attachment(raw);
+            assert!(
+                axum::http::HeaderValue::try_from(val.as_str()).is_ok(),
+                "invalid HeaderValue: {val}"
+            );
+            assert!(val.contains("filename*=UTF-8''"), "{val}");
+        }
     }
 
     /// Decision 8: a person's confirm with the job's name passes; a missing or

@@ -1,6 +1,6 @@
 //! Outward catalog projections and switches shared by v1 and Code Mode.
 use super::{
-    merge_enabled, otto_tool_specs_cached, tool_is_dangerous, tool_is_irreversible,
+    merge_enabled, otto_tool_specs_cached, tool_category, tool_is_dangerous, tool_is_irreversible,
     tool_is_mutating,
 };
 use crate::auto_approve as aa;
@@ -8,6 +8,7 @@ use otto_core::{auth::McpScope, Error, Result};
 use otto_rbac::AuthRepo;
 use otto_state::{DbPool, SettingsRepo};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 /// Settings key recording which `ui_*` tools existed when the operator last
@@ -110,12 +111,13 @@ pub async fn enforce_invoke_profile(
 /// (so clients can introspect); execution still honours it in `governed_invoke`.
 pub async fn mcp_tools_list(pool: &DbPool, scope: Option<&McpScope>) -> Vec<Value> {
     let enabled = enabled_tools(pool).await;
+    let enabled_set: HashSet<&str> = enabled.iter().map(String::as_str).collect();
     otto_tool_specs_cached()
         .iter()
         .filter(|s| {
             let name = s.get("name").and_then(Value::as_str).unwrap_or("");
             let bare = name.strip_prefix("otto.").unwrap_or(name);
-            if !enabled.iter().any(|e| e == bare) {
+            if !enabled_set.contains(bare) {
                 return false;
             }
             match scope {
@@ -131,38 +133,85 @@ pub async fn mcp_tools_list(pool: &DbPool, scope: Option<&McpScope>) -> Vec<Valu
 pub async fn status(pool: &DbPool, user_id: &otto_core::Id) -> Result<Value> {
     let enabled = outward_enabled(pool).await;
     let on = enabled_tools(pool).await;
+    let on_set: HashSet<&str> = on.iter().map(String::as_str).collect();
     let rules = otto_state::McpAutoApproveRepo::new(pool.clone())
         .cached_list()
         .await?;
     let exempt = aa::approval_exempt_tools(&rules);
+    let exempt_set: HashSet<&str> = exempt.iter().map(String::as_str).collect();
+    // Pre-bucket enabled auto-approve rules by target tool / category so each
+    // gated tool does O(matching rules) lookups instead of scanning all rules.
+    let mut tool_rules: HashMap<&str, Vec<(usize, bool, Value)>> = HashMap::new();
+    let mut cat_rules: HashMap<&str, Vec<(usize, Value)>> = HashMap::new();
+    for (idx, r) in rules.iter().enumerate() {
+        if !r.enabled {
+            continue;
+        }
+        match r.target_kind.as_str() {
+            aa::TARGET_TOOL => {
+                tool_rules.entry(r.target.as_str()).or_default().push((
+                    idx,
+                    r.allow_irreversible,
+                    aa::envelope_ref(r),
+                ));
+            }
+            aa::TARGET_CATEGORY => {
+                cat_rules
+                    .entry(r.target.as_str())
+                    .or_default()
+                    .push((idx, aa::envelope_ref(r)));
+            }
+            _ => {}
+        }
+    }
     let tools: Vec<Value> = otto_tool_specs_cached()
         .iter()
         .map(|t| {
-            let name = t["name"].as_str().unwrap_or("").to_string();
-            let short = name.strip_prefix("otto.").unwrap_or(&name).to_string();
-            let gated = tool_is_dangerous(&short);
+            let name = t["name"].as_str().unwrap_or("");
+            let short = name.strip_prefix("otto.").unwrap_or(name);
+            let gated = tool_is_dangerous(short);
+            let irreversible = tool_is_irreversible(short);
+            let auto_approved_by = if gated {
+                let mut matched: Vec<(usize, Value)> = Vec::new();
+                if let Some(tr) = tool_rules.get(short) {
+                    for (idx, allow_irrev, env_ref) in tr {
+                        if !irreversible || *allow_irrev {
+                            matched.push((*idx, env_ref.clone()));
+                        }
+                    }
+                }
+                if !irreversible && short != "update_workflow" {
+                    if let Some(cat) = tool_category(short) {
+                        if let Some(cr) = cat_rules.get(cat) {
+                            for (idx, env_ref) in cr {
+                                matched.push((*idx, env_ref.clone()));
+                            }
+                        }
+                    }
+                }
+                matched.sort_unstable_by_key(|(idx, _)| *idx);
+                matched.into_iter().map(|(_, v)| v).collect()
+            } else {
+                Vec::new()
+            };
             json!({
                 "name": name,
                 "description": t["description"],
                 "mutating": t["mutating"],
                 "category": t["category"],
-                "enabled": on.contains(&short),
+                "enabled": on_set.contains(short),
                 // Auto-approved EVERYWHERE (an enabled global per-tool rule —
                 // the catalog's Auto-approve switch): calls skip the approval
                 // gate and are audited `auto_approved`.
-                "approval_exempt": exempt.contains(&short),
+                "approval_exempt": exempt_set.contains(short),
                 // The guardrail tier: no category rule reaches it; a per-tool
                 // rule needs the second toggle (`allow_irreversible`).
-                "irreversible": tool_is_irreversible(&short),
+                "irreversible": irreversible,
                 // Even an argument-free agent call requires a human decision.
-                "person_only": super::call_is_person_only(&short, &Value::Null),
+                "person_only": super::call_is_person_only(short, &Value::Null),
                 // Every enabled rule (any scope) that auto-approves this tool
                 // somewhere — what the catalog shows as badges.
-                "auto_approved_by": if gated {
-                    aa::rules_covering_tool(&rules, &short)
-                } else {
-                    Vec::new()
-                },
+                "auto_approved_by": auto_approved_by,
             })
         })
         .collect();

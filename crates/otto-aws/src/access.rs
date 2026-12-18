@@ -161,6 +161,7 @@ pub async fn check(
 /// Creator rules cannot exceed that creator's current feature authority.
 pub async fn initialize(pool: &DbPool, user: &User, id: &Id) -> Result<()> {
     let grants = GrantsRepo::new(pool.clone());
+    let mut cap_cache: Vec<(Feature, Capability)> = Vec::with_capacity(7);
     let mut operations = Vec::new();
     for op in otto_core::access::operations_for(ResourceKind::AwsAccount) {
         let (feature, needed) = match *op {
@@ -185,7 +186,14 @@ pub async fn initialize(pool: &DbPool, user: &User, id: &Id) -> Result<()> {
             "rds_view" => (Feature::AwsRds, Capability::View),
             _ => continue,
         };
-        if grants.capability_of(user, feature).await? >= needed {
+        let cap = if let Some(&(_, cached)) = cap_cache.iter().find(|(f, _)| *f == feature) {
+            cached
+        } else {
+            let fetched = grants.capability_of(user, feature).await?;
+            cap_cache.push((feature, fetched));
+            fetched
+        };
+        if cap >= needed {
             operations.push((*op).to_string());
         }
     }

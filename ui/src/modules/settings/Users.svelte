@@ -217,9 +217,9 @@
 
   $effect(() => {
     if (membershipAxis === 'workspace') {
-      if (matrixWs) void loadMatrix(matrixWs);
-    } else if (ws.workspaces.some(w => !allMembers[w.id])) {
-      void loadAllMembers();
+      if (matrixWs) void loadMatrix(matrixWs); else matrixLoading = false;
+    } else {
+      matrixLoading = false; if (ws.workspaces.some(w => !allMembers[w.id])) void loadAllMembers();
     }
     return () => { membershipRead++; };
   });
@@ -262,7 +262,7 @@
   // Reload the grant map whenever the selected grant user changes.
   $effect(() => {
     const id = grantUserId;
-    if (id === '') return;
+    if (id === '') { grantRead++; grantLoading = false; grantMap = {}; return; }
     void loadGrants(id);
   });
 

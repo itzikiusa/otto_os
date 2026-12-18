@@ -358,3 +358,9 @@ export function readHostMsg(data: unknown): HostMsg | null {
 export function targetOrigin(origin: string | null | undefined): string {
   return origin && origin !== 'null' ? origin : '*';
 }
+
+/** True when a `MessageEvent.origin` matches this window's own origin. */
+export function isSameOrigin(origin: string): boolean {
+  const own = window.location.origin;
+  return own === 'null' ? origin === 'null' : origin === own;
+}

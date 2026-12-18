@@ -11,6 +11,7 @@
   import { loadErrorText } from '../../../lib/loadError';
   import { router } from '../../../lib/router.svelte';
   import { rel } from '../../../lib/stores/now.svelte';
+  import { fmtLocalDateTime } from '../../../lib/dateFmt';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { workflowRuns } from '../../../lib/stores/workflowRuns.svelte';
   import type { Workflow } from '../../../lib/api/types';
@@ -28,7 +29,7 @@
 
   const POLL_MS = 60_000;
 
-  let workflows = $state<Workflow[]>([]);
+  let workflows = $state.raw<Workflow[]>([]);
   let loading = $state(true);
   let loaded = $state(false);
   let error = $state('');
@@ -155,7 +156,7 @@
             </span>
             <Badge tone={row.badgeTone} label={row.badgeLabel} live={row.live} />
             {#if row.at}
-              <span class="ago" title={new Date(row.at).toLocaleString()}>{rel(row.at, { compact: true })}</span>
+              <span class="ago" title={fmtLocalDateTime(row.at)}>{rel(row.at, { compact: true })}</span>
             {/if}
             <span class="go" aria-hidden="true"><Icon name="chevronRight" size={12} /></span>
           </button>

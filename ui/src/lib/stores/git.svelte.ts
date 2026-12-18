@@ -61,7 +61,10 @@ class GitStore {
   // A→B used to let A's slower status / repo list land last and show repo
   // A's branch under repo B's name.
   private reposGen = latestOnly();
+  private allReposGen = latestOnly();
   private detectGen = latestOnly();
+  private reposLoading = false;
+  private allReposLoading = false;
 
   // ── Git page top-level repo tabs (GitKraken-style, workspace-independent) ──
   // The set of repos the user has OPEN as tabs, the active one, and each repo's
@@ -142,9 +145,12 @@ class GitStore {
   /** All repos across every workspace the caller may view (root → all). */
   async loadAllRepos(force = false): Promise<void> {
     if (this.allReposLoaded && !force) return;
+    this.allReposLoading = true;
     this.loading = true;
+    const t = this.allReposGen.begin();
     try {
       const fetched = (await api.get<Repo[]>('/git/repos')).filter((r) => !isBroadRepo(r));
+      if (!t.current) return;
       const byId = new Map(fetched.map((r) => [r.id, r]));
       for (const id of this.openRepoIds) {
         const mem = this.allRepos.find((r) => r.id === id);
@@ -154,9 +160,13 @@ class GitStore {
       this.allReposLoaded = true;
       this.allReposError = null;
     } catch (e) {
+      if (!t.current) return;
       this.allReposError = loadErrorText(e);
     } finally {
-      this.loading = false;
+      if (t.current) {
+        this.allReposLoading = false;
+        this.loading = this.reposLoading;
+      }
     }
   }
 
@@ -296,6 +306,7 @@ class GitStore {
   ): Promise<void> {
     if (!force && this.loadedFor === workspaceId) return;
     this.loadedFor = workspaceId;
+    this.reposLoading = true;
     this.loading = true;
     const t = this.reposGen.begin();
     try {
@@ -324,7 +335,10 @@ class GitStore {
       this.loadedFor = null;
       this.reposError = loadErrorText(e);
     } finally {
-      if (t.current) this.loading = false;
+      if (t.current) {
+        this.reposLoading = false;
+        this.loading = this.allReposLoading;
+      }
     }
   }
 
@@ -464,7 +478,7 @@ class GitStore {
   /** Index writes have no worktree paths. Forced reads also invalidate the staged summary. */
   indexRev: Record<string, number> = $state({});
   /** Repo-relative paths covered by the latest `liveRev` bump (`null` = unknown). */
-  liveChanged: Record<string, string[] | null> = $state({});
+  liveChanged: Record<string, string[] | null> = $state.raw({});
   private readonly liveCtrl = new GitLiveController({
     isTracked: (repoId) => this.openRepoIds.includes(repoId) || this.primary?.id === repoId,
     runRefresh: async (repoId, had, taken, movedRefs) => {

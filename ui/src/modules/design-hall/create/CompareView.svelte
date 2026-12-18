@@ -21,9 +21,12 @@
   $effect(() => {
     const aid = id;
     const b = before;
+    same = false;
+    let stale = false;
     void getArtifact(aid)
-      .then((d) => (same = (d.artifact.head_seq ?? 0) <= b))
+      .then((d) => { if (!stale) same = (d.artifact.head_seq ?? 0) <= b; })
       .catch(() => {});
+    return () => { stale = true; };
   });
 
   async function closeNotes(): Promise<void> {

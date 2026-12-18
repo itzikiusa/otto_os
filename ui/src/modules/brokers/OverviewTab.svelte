@@ -2,6 +2,7 @@
   import { announce } from '../../lib/announce.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { formatBytes } from '../../lib/metric-format';
+  import { HMS_TIME_FMT, INT_FMT } from '../../lib/dateFmt';
   import { pluralNoun } from '../../lib/plural';
   import { api } from '../../lib/api/client';
   import Icon from '../../lib/components/Icon.svelte';
@@ -24,8 +25,8 @@
   let { clusterId, onselecttab }: Props = $props();
   const unreachable = $derived(metricsUnreachable(brokers.clusters.find((c) => c.id === clusterId)?.metrics_url));
 
-  let overview = $state<ClusterOverview | null>(null);
-  let metrics = $state<ClusterMetrics | null>(null);
+  let overview = $state.raw<ClusterOverview | null>(null);
+  let metrics = $state.raw<ClusterMetrics | null>(null);
   /** Last metrics poll failed (the figure reads "—", not "measuring…"). */
   let metricsError = $state<string | null>(null);
   let loading = $state(true);
@@ -39,15 +40,13 @@
   const METRICS_MIN_MS = 4000;
   const METRICS_MAX_MS = 10_000;
 
-  const NUM_FMT = new Intl.NumberFormat();
-  const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
   function fmtNum(n: number): string {
-    return NUM_FMT.format(n);
+    return INT_FMT.format(n);
   }
   function fmtTime(ms: number): string {
     if (!Number.isFinite(ms)) return '';
     const d = new Date(ms);
-    return Number.isNaN(d.getTime()) ? '' : TIME_FMT.format(d);
+    return Number.isNaN(d.getTime()) ? '' : HMS_TIME_FMT.format(d);
   }
   const brokerMetricsByKey = $derived.by(() => {
     const map = new Map<string, NonNullable<typeof metrics>['brokers'][number]>();

@@ -263,18 +263,19 @@ impl serde::Serialize for MergedLabels<'_> {
     }
 }
 
-/// One NDJSON line per sample for `k8s_samples`.
-pub fn samples_ndjson<'a>(
+/// Append one NDJSON line per sample for `k8s_samples` directly into `buf`.
+pub fn samples_ndjson_into<'a>(
+    buf: &mut Vec<u8>,
     cluster_id: &str,
     at: DateTime<Utc>,
     pod: &PodSnap,
     container: &str,
     samples: impl IntoIterator<Item = &'a Sample>,
     extra_labels: &BTreeMap<String, String>,
-) -> String {
+) {
     let iter = samples.into_iter();
     let (lower, _) = iter.size_hint();
-    let mut buf: Vec<u8> = Vec::with_capacity(lower.saturating_mul(180));
+    buf.reserve(lower.saturating_mul(180));
     let at = ts(at);
     for smp in iter {
         let row = SampleRow {
@@ -292,10 +293,31 @@ pub fn samples_ndjson<'a>(
             },
             value: smp.value,
         };
-        if serde_json::to_writer(&mut buf, &row).is_ok() {
+        if serde_json::to_writer(&mut *buf, &row).is_ok() {
             buf.push(b'\n');
         }
     }
+}
+
+/// One NDJSON line per sample for `k8s_samples`.
+pub fn samples_ndjson<'a>(
+    cluster_id: &str,
+    at: DateTime<Utc>,
+    pod: &PodSnap,
+    container: &str,
+    samples: impl IntoIterator<Item = &'a Sample>,
+    extra_labels: &BTreeMap<String, String>,
+) -> String {
+    let mut buf = Vec::new();
+    samples_ndjson_into(
+        &mut buf,
+        cluster_id,
+        at,
+        pod,
+        container,
+        samples,
+        extra_labels,
+    );
     String::from_utf8(buf).unwrap_or_default()
 }
 
@@ -610,16 +632,36 @@ async fn scrape_pod(
     let mut any_ok = false;
     let mut parse_errors = unresolved.len() as u32;
     let mut capped = 0u32;
-    let mut ndjson = String::new();
+    let mut ndjson_buf = Vec::new();
     let mut pod_labels: BTreeMap<String, String> = BTreeMap::new();
     let mut per_probe: Vec<(String, Parsed)> = Vec::new();
-    for (port, probes) in by_port {
-        let target = ScrapeTarget {
-            namespace: pod.namespace.clone(),
-            pod: pod.name.clone(),
-            port,
-        };
-        let results = scrape::fetch_pooled(k, gw, Some(pool), transport, &target, &probes).await;
+    let port_batches = if by_port.len() <= 1 {
+        let mut batches = Vec::with_capacity(by_port.len());
+        for (port, probes) in by_port {
+            let target = ScrapeTarget {
+                namespace: pod.namespace.clone(),
+                pod: pod.name.clone(),
+                port,
+            };
+            let results =
+                scrape::fetch_pooled(k, gw, Some(pool), transport, &target, &probes).await;
+            batches.push((probes, results));
+        }
+        batches
+    } else {
+        futures_util::future::join_all(by_port.into_iter().map(|(port, probes)| async move {
+            let target = ScrapeTarget {
+                namespace: pod.namespace.clone(),
+                pod: pod.name.clone(),
+                port,
+            };
+            let results =
+                scrape::fetch_pooled(k, gw, Some(pool), transport, &target, &probes).await;
+            (probes, results)
+        }))
+        .await
+    };
+    for (probes, results) in port_batches {
         for (probe, res) in probes.iter().zip(results) {
             match res {
                 Ok(r) => {
@@ -706,7 +748,8 @@ async fn scrape_pod(
     // one row per `le` per label set, they were ~84 % of every raw and
     // per-series tier row, and nothing reads them there.
     for (_, parsed) in &per_probe {
-        ndjson.push_str(&samples_ndjson(
+        samples_ndjson_into(
+            &mut ndjson_buf,
             cluster_id,
             now,
             pod,
@@ -716,19 +759,27 @@ async fn scrape_pod(
                 .iter()
                 .filter(|s| !s.metric.ends_with("_bucket")),
             &pod_labels,
-        ));
+        );
     }
+    let ndjson = String::from_utf8(ndjson_buf).unwrap_or_default();
     let version = pod_labels.get("version").cloned().unwrap_or_default();
-    let samples = per_probe
-        .into_iter()
-        .flat_map(|(_, parsed)| parsed.samples)
-        .map(|mut smp| {
-            let mut labels = pod_labels.clone();
-            labels.append(&mut smp.labels);
-            smp.labels = labels;
-            smp
-        })
-        .collect();
+    let samples = if pod_labels.is_empty() {
+        per_probe
+            .into_iter()
+            .flat_map(|(_, parsed)| parsed.samples)
+            .collect()
+    } else {
+        per_probe
+            .into_iter()
+            .flat_map(|(_, parsed)| parsed.samples)
+            .map(|mut smp| {
+                for (k, v) in &pod_labels {
+                    smp.labels.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                smp
+            })
+            .collect()
+    };
     Scraped {
         ok: any_ok,
         parse_errors,

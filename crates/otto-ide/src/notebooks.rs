@@ -657,15 +657,35 @@ impl NotebookManager {
         proc.last_used = Instant::now();
 
         let payload = json!({ "cmd": "exec", "code": code });
-        let resp = send_kernel_rpc(proc, &payload, timeout).await;
-        let val = match resp {
-            Ok(v) => v,
-            Err(e) => {
-                // Evict broken kernel so the next run spawns cleanly.
-                clear_slot_kernel(&slot, &mut slot_guard);
-                return Err(e);
+        let val = {
+            struct EvictOnDrop<'a> {
+                slot: &'a KernelSlot,
+                guard: &'a mut Option<KernelProc>,
+                armed: bool,
             }
+            impl Drop for EvictOnDrop<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        clear_slot_kernel(self.slot, self.guard);
+                    }
+                }
+            }
+            let mut evict = EvictOnDrop {
+                slot: &slot,
+                guard: &mut slot_guard,
+                armed: true,
+            };
+            let proc = evict
+                .guard
+                .as_mut()
+                .ok_or_else(|| Error::Internal("notebook kernel missing after spawn".into()))?;
+            let v = send_kernel_rpc(proc, &payload, timeout).await?;
+            evict.armed = false;
+            v
         };
+        let proc = slot_guard
+            .as_mut()
+            .ok_or_else(|| Error::Internal("notebook kernel missing after exec".into()))?;
 
         let exec_count = val
             .get("execution_count")
@@ -721,10 +741,39 @@ impl NotebookManager {
             });
         }
         let mut slot_guard = slot.proc.lock().await;
-        let Some(proc) = slot_guard.as_mut() else {
+        if slot_guard.is_none() {
+            return Ok(empty);
+        }
+        let val = {
+            struct EvictOnDrop<'a> {
+                slot: &'a KernelSlot,
+                guard: &'a mut Option<KernelProc>,
+                armed: bool,
+            }
+            impl Drop for EvictOnDrop<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        clear_slot_kernel(self.slot, self.guard);
+                    }
+                }
+            }
+            let mut evict = EvictOnDrop {
+                slot: &slot,
+                guard: &mut slot_guard,
+                armed: true,
+            };
+            let proc = evict
+                .guard
+                .as_mut()
+                .ok_or_else(|| Error::Internal("notebook kernel missing".into()))?;
+            let v =
+                send_kernel_rpc(proc, &json!({ "cmd": "vars" }), Duration::from_secs(5)).await?;
+            evict.armed = false;
+            v
+        };
+        let Some(proc) = slot_guard.as_ref() else {
             return Ok(empty);
         };
-        let val = send_kernel_rpc(proc, &json!({ "cmd": "vars" }), Duration::from_secs(5)).await?;
         let variables: Vec<IdeNotebookVariable> = val
             .get("variables")
             .and_then(|v| serde_json::from_value(v.clone()).ok())

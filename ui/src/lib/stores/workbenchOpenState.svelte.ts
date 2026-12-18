@@ -50,8 +50,13 @@ export class WorkbenchOpenState {
   hydratePersistedDbIds(validIds: readonly Id[]): void {
     if (typeof localStorage === 'undefined') return;
     if (this.dbStoreLoaded || this.openConnIds.length > 0 || this.hydratedOnly) return;
-    const legacy = legacyOpenKey();
-    const rawStr = localStorage.getItem(openKey()) ?? (legacy ? localStorage.getItem(legacy) : null);
+    let rawStr: string | null = null;
+    try {
+      const legacy = legacyOpenKey();
+      rawStr = localStorage.getItem(openKey()) ?? (legacy ? localStorage.getItem(legacy) : null);
+    } catch {
+      return;
+    }
     if (!rawStr) return;
     let open: Id[] = [];
     try {

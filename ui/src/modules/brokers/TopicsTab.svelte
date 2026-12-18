@@ -43,14 +43,24 @@
   let topics = $state.raw<TopicSummary[]>([]);
   // Lazily-filled per-topic stats (count + cleanup policy), keyed by name.
   // null = in-flight, 'err' = failed (retry available), TopicStats = loaded.
-  let stats = $state<Record<string, TopicStats | null | 'err'>>({});
+  let stats = $state.raw<Record<string, TopicStats | null | 'err'>>({});
   // Cleanup-policy metadata fetched across the candidate set independently of the
   // visible page so policy filtering never misses unvisited pages.
-  let policies = $state<Record<string, string | null>>({});
+  let policies = $state.raw<Record<string, string | null>>({});
   let loading = $state(true);
   /** Failed topic-list load — inline with Retry, never "No topics.". */
   let loadError = $state<string | null>(null);
   let query = $state('');
+  let activeQuery = $state('');
+  $effect(() => {
+    const q = query;
+    if (!q || untrack(() => topics.length) <= 200) {
+      activeQuery = q;
+      return;
+    }
+    const t = setTimeout(() => { activeQuery = q; }, 120);
+    return () => clearTimeout(t);
+  });
   let showInternal = $state(false);
   let cleanupFilter = $state('');
   let page = $state(1);
@@ -99,10 +109,21 @@
 
   const guarded = $derived(cluster.read_only || cluster.environment === 'prod');
 
+  const topicNameLower = new WeakMap<TopicSummary, string>();
+  function lowerTopicName(t: TopicSummary): string {
+    let l = topicNameLower.get(t);
+    if (l === undefined) {
+      l = t.name.toLowerCase();
+      topicNameLower.set(t, l);
+    }
+    return l;
+  }
+
   // Topics matching the text/internal filters before applying cleanupFilter.
   const baseTopics = $derived.by(() => {
-    const q = query.toLowerCase();
-    return topics.filter((t) => (showInternal || !t.internal) && t.name.toLowerCase().includes(q));
+    const q = activeQuery.toLowerCase();
+    if (!q) return showInternal ? topics : topics.filter((t) => !t.internal);
+    return topics.filter((t) => (showInternal || !t.internal) && lowerTopicName(t).includes(q));
   });
   const loadedPolicyCount = $derived(
     baseTopics.reduce((acc, t) => (topicPolicyOf(t.name, policies, stats) !== undefined ? acc + 1 : acc), 0),
@@ -284,7 +305,7 @@
 
   // Reset to page 1 when the filters change.
   $effect(() => {
-    void query;
+    void activeQuery;
     void showInternal;
     void cleanupFilter;
     page = 1;

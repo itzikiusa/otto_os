@@ -50,6 +50,11 @@ static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 static QUITTING: AtomicBool = AtomicBool::new(false);
 /// Generation counter for debounced frame saves (drag emits Moved storms).
 static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+/// Monotonic generation assigned under `REGISTRY` for every disk persist so
+/// out-of-order async writes can never overwrite a newer state or a quit save.
+static PERSIST_GEN: AtomicU64 = AtomicU64::new(0);
+/// Serializes disk writes and tracks the newest generation already persisted.
+static PERSIST_LOCK: Mutex<u64> = Mutex::new(0);
 
 pub fn registry_path() -> PathBuf {
     dirs::home_dir()
@@ -125,11 +130,34 @@ fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     f(reg)
 }
 
-fn persist() {
-    let snapshot = with_registry(|r| r.clone());
-    if let Err(e) = save(&registry_path(), &snapshot) {
-        eprintln!("windows.json save failed: {e}");
+fn persist_snapshot(gen: u64, snapshot: &Registry, coalesce: bool) {
+    let mut last = PERSIST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if gen <= *last || (coalesce && PERSIST_GEN.load(Ordering::SeqCst) > gen) {
+        return;
     }
+    if let Err(e) = save(&registry_path(), snapshot) {
+        eprintln!("windows.json save failed: {e}");
+    } else {
+        *last = gen;
+    }
+}
+
+/// Synchronous persist — reserved for app quit so the final state is flushed
+/// before process exit.
+fn persist() {
+    let (gen, snapshot) =
+        with_registry(|r| (PERSIST_GEN.fetch_add(1, Ordering::SeqCst) + 1, r.clone()));
+    persist_snapshot(gen, &snapshot, false);
+}
+
+/// Non-blocking persist for live main-thread callers (window move/resize, open,
+/// close) so AppKit UI events never stall on disk I/O.
+fn persist_async() {
+    let (gen, snapshot) =
+        with_registry(|r| (PERSIST_GEN.fetch_add(1, Ordering::SeqCst) + 1, r.clone()));
+    tauri::async_runtime::spawn_blocking(move || {
+        persist_snapshot(gen, &snapshot, true);
+    });
 }
 
 pub fn mark_quitting() {
@@ -232,9 +260,7 @@ fn remember_frame(reg: &mut Registry, frame: WinFrame) {
     }
 }
 
-/// Write every live window's frame into the registry (+ disk). Used on quit and
-/// as the debounced Moved/Resized handler.
-pub fn snapshot_all(app: &tauri::AppHandle) {
+fn record_live_frames(app: &tauri::AppHandle) {
     let frames: Vec<WinFrame> = app
         .windows()
         .values()
@@ -246,7 +272,19 @@ pub fn snapshot_all(app: &tauri::AppHandle) {
             remember_frame(reg, frame);
         }
     });
+}
+
+/// Write every live window's frame into the registry (+ disk synchronously).
+/// Used on quit.
+pub fn snapshot_all(app: &tauri::AppHandle) {
+    record_live_frames(app);
     persist();
+}
+
+/// Snapshot every live window's frame and flush to disk off the main thread.
+fn snapshot_all_async(app: &tauri::AppHandle) {
+    record_live_frames(app);
+    persist_async();
 }
 
 /// Debounced snapshot: coalesce the Moved/Resized event storm into one save
@@ -262,7 +300,7 @@ pub fn schedule_snapshot(app: &tauri::AppHandle) {
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || {
                 if SAVE_GEN.load(Ordering::SeqCst) == gen && !is_quitting() {
-                    snapshot_all(&handle);
+                    snapshot_all_async(&handle);
                 }
             });
         }
@@ -313,7 +351,7 @@ pub fn on_destroyed(label: &str, remaining: usize) -> bool {
     match with_registry(|reg| after_destroy(reg, label, remaining, is_quitting())) {
         AfterDestroy::Quit => true,
         AfterDestroy::Forgotten => {
-            persist();
+            persist_async();
             false
         }
         AfterDestroy::Ignore => false,
@@ -410,7 +448,7 @@ pub fn restore(app: &tauri::AppHandle) {
             });
         }
     }
-    persist();
+    persist_async();
     if !secondary.is_empty() {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -432,7 +470,7 @@ pub fn restore(app: &tauri::AppHandle) {
                     }
                 }
                 if dropped {
-                    persist();
+                    persist_async();
                 }
             });
         });
@@ -470,7 +508,7 @@ pub fn create_new_window(app: &tauri::AppHandle) {
     match build_window(app, &frame) {
         Ok(_) => {
             with_registry(|reg| reg.windows.push(frame));
-            persist();
+            persist_async();
         }
         Err(e) => eprintln!("could not create window: {e}"),
     }
@@ -512,7 +550,7 @@ pub fn create_snip_window(app: &tauri::AppHandle, snip_id: &str) -> Result<(), S
     match build_window_with_init(app, &frame, Some(&init)) {
         Ok(win) => {
             with_registry(|reg| reg.windows.push(frame));
-            persist();
+            persist_async();
             // The capture usually starts while another app (Chrome, …) is
             // frontmost — the global shortcut works app-unfocused — so the
             // editor must claim the foreground itself or it opens buried.

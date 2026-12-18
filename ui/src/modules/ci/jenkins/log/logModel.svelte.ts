@@ -123,6 +123,7 @@ export class LogModel {
   private quiet = 0;
   /** The build waits for an input step: its log is read at most once a minute. */
   private slow = false;
+  private pagePaused = false;
 
   constructor(source: Pick<LogSource, 'key' | 'api' | 'remote'>) {
     this.key = source.key;
@@ -130,11 +131,18 @@ export class LogModel {
     this.remote = source.remote;
   }
 
+  /** Pause/resume polling when the kept-alive CI page leaves/returns to view. */
+  setPaused(paused: boolean): void {
+    this.pagePaused = paused;
+    this.poller?.setPaused?.(paused);
+  }
+
   /** Read the outline; again every second while it grows (paused while hidden) until it is final. */
   start(): void {
     if (this.poller || this.ac.signal.aborted || this.outline?.complete) return;
     const delay = (): number => this.delay();
     this.poller = pollWhileVisible((signal) => this.tick(signal), { get ms() { return delay(); }, jitter: 0, signal: this.ac.signal, immediate: !this.outline && !this.priming });
+    if (this.pagePaused) this.poller.setPaused?.(true);
   }
 
   /** One outline read, no polling (`primeJenkinsLog`): what the daemon has now (`kept=1`); the polls after it are plain. */

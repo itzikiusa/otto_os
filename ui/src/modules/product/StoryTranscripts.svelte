@@ -18,6 +18,7 @@
   import { registerFindProvider } from '../../lib/findProviders';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
+  import { downloadBlob } from '../../lib/downloadBlob';
   import type { ProductTranscriptSummary } from './types';
 
   // ── Transcript state ──────────────────────────────────────────────────────
@@ -79,10 +80,7 @@
   async function downloadTranscript(t: ProductTranscriptSummary): Promise<void> {
     try {
       const full = await product.getTranscript(t.id);
-      const url = URL.createObjectURL(new Blob([full.body], { type: 'text/plain;charset=utf-8' }));
-      const anchor = document.createElement('a');
-      anchor.href = url; anchor.download = `${t.title || 'transcript'}.txt`; anchor.click();
-      setTimeout(() => URL.revokeObjectURL(url), 0);
+      downloadBlob(new Blob([full.body], { type: 'text/plain;charset=utf-8' }), `${t.title || 'transcript'}.txt`);
     } catch (e) { toasts.error('Couldn’t download transcript', product.errMsg(e)); }
   }
 

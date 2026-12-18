@@ -7,6 +7,8 @@
   import { loadErrorText } from '../../lib/loadError';
   import { api, ApiError, baseUrl } from '../../lib/api/client';
   import { liveQuery, type LiveEvent } from '../../lib/live';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  const isPageActive = usePageActive();
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -301,7 +303,8 @@
         ontriggers?.(ts);
       },
     });
-    return () => poller.stop();
+    const stopPauseSync = syncPollerWithPageActive(poller, isPageActive);
+    return () => { stopPauseSync(); poller.stop(); };
   });
 
   function buildSpec(): Record<string, unknown> { return buildTriggerSpec(form, originalSpec); }

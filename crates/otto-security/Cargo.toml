@@ -6,6 +6,8 @@ license.workspace = true
 description = "Confined, resource-governed security scans for local IDE projects"
 
 [dependencies]
+aho-corasick = "1.1"
+memchr = "2"
 base64 = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = "0.10.4"
@@ -46,5 +48,5 @@ zip = { version = "9.2.0", default-features = false, features = ["deflate"] }
 # otto-server's end-to-end test.
 fixture = []
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

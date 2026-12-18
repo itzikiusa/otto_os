@@ -88,6 +88,7 @@ pub enum ClientOp {
         content: String,
     },
     TerminalCreate {
+        root: String,
         terminal_id: String,
         program: String,
         args: Vec<String>,

@@ -309,6 +309,26 @@ async fn load_scene(
     Ok((att, scene))
 }
 
+fn blender_script_disposition(filename: &str) -> String {
+    let base = filename
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(filename);
+    let raw: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| {
+            if matches!(c, '"' | '/' | '\\') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let full = format!("{}.blender.py", if raw.is_empty() { "scene" } else { &raw });
+    otto_product::media::content_disposition("attachment", &full)
+}
+
 /// `GET /product/stories/{sid}/design/{aid}/blender-script` — Viewer. The
 /// generated `.py` as an attachment download.
 pub async fn blender_script(
@@ -318,18 +338,12 @@ pub async fn blender_script(
 ) -> ApiResult<Response> {
     let (att, scene) = load_scene(&ctx, &user, &sid, &aid, WorkspaceRole::Viewer).await?;
     let py = design_scene3d::to_blender_script(&scene);
-    let stem = att
-        .filename
-        .rsplit_once('.')
-        .map(|(s, _)| s.to_string())
-        .unwrap_or(att.filename.clone())
-        .replace(['"', '\r', '\n', '/', '\\'], "_");
     let resp = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/x-python; charset=utf-8")
         .header(
             header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{stem}.blender.py\""),
+            blender_script_disposition(&att.filename),
         )
         .header("x-content-type-options", "nosniff")
         .body(Body::from(py))
@@ -729,6 +743,16 @@ mod tests {
         } else {
             assert!(status.path.is_some());
             assert!(status.version.is_some());
+        }
+    }
+
+    #[test]
+    fn blender_script_disposition_handles_non_ascii_filenames() {
+        for name in ["Screenshot 2026\u{202f}AM.png", "דוח.pdf"] {
+            let hdr = blender_script_disposition(name);
+            assert!(hdr.starts_with("attachment; filename=\""), "{hdr}");
+            assert!(hdr.contains("filename*=UTF-8''"), "{hdr}");
+            assert!(axum::http::HeaderValue::from_str(&hdr).is_ok(), "{hdr}");
         }
     }
 }

@@ -35,7 +35,7 @@
   // One promise per chunk, so re-renders never re-import.
   function once<T>(load: () => Promise<T>) {
     let pending: Promise<T> | undefined;
-    return () => pending ??= load();
+    return () => (pending ??= load().catch((e) => { pending = undefined; throw e; }));
   }
   let Remote = $state.raw<typeof import('./modules/settings/RemoteComputers.svelte').default | null>(null);
   async function openRemote(event: MouseEvent): Promise<void> {
@@ -97,7 +97,7 @@
   // A responding port can still belong to the daemon being replaced. Let
   // the local supervisor choose when to start the parallel HTTP batch.
   const supervised = isTauri && !['bar', 'tray', 'clipboard', 's', 'room', 'pair'].includes(router.module) && !initialIdeGuest;
-  let daemonReport = $state<DaemonStateMod.DaemonReport | null>(null);
+  let daemonReport = $state.raw<DaemonStateMod.DaemonReport | null>(null);
   let waitingForDaemon = $state(supervised);
   const starting = $derived(auth.phase === 'loading' || auth.phase === 'offline');
   let slowStart = $state(false);

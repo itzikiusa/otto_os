@@ -29,6 +29,10 @@ impl DbViewerService {
         let repo = otto_state::resource_access::ResourceAccessRepo::new(self.connections.pool());
         let checker = otto_rbac::resource_access::ResourceAccess::new(self.connections.pool());
         let mut checked = std::collections::HashSet::new();
+        let mut grants_cache: std::collections::HashMap<
+            Id,
+            Vec<crate::native_access::NativeGrant>,
+        > = std::collections::HashMap::new();
         for rule in &candidate.rules {
             if rule.effect != RuleEffect::Allow
                 || !rule.operations.iter().any(|op| {
@@ -85,10 +89,14 @@ impl DbViewerService {
                         "restricted script execution is unsupported for this engine",
                     ));
                 }
-                let resolved = self
-                    .resolve(source, actor_user_id, None, "configure")
-                    .await?;
-                for grant in resolved.driver.native_grants(&resolved.config).await? {
+                if !grants_cache.contains_key(source) {
+                    let resolved = self
+                        .resolve(source, actor_user_id, None, "configure")
+                        .await?;
+                    let grants = resolved.driver.native_grants(&resolved.config).await?;
+                    grants_cache.insert(source.clone(), grants);
+                }
+                for grant in &grants_cache[source] {
                     let resource = crate::access::target(&logical.id, Some(&grant.child));
                     let permission = checker
                         .preview(&user, candidate, &resource, grant.operation)

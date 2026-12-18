@@ -469,7 +469,7 @@ fn match_datastore_sql_sink(c: &Call<'_>) -> Option<FrameworkSinkHit> {
     if c.m_in(&["createQuery", "createQueryWithParams"])
         && (c.recv_is(&["Sql2o", "Connection"])
             || c.low.contains("sql2o")
-            || matches!(c.low.as_str(), "con" | "conn" | "connection"))
+            || matches!(c.low.as_ref(), "con" | "conn" | "connection"))
     {
         return hit("CWE-89", "otto.verifier.java.sql2o-sqli", SQL_MSG, Index(0));
     }

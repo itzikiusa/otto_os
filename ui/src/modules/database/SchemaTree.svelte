@@ -14,7 +14,7 @@
   import { api } from '../../lib/api/client';
   import type { DbNodeKind, ObjectHit, SchemaNode } from '../../lib/api/types';
   import { copyWithToast } from '../../lib/clipboard';
-  import { quoteIdent } from '../../lib/database/sql-dialect';
+  import { quoteIdent } from '../../lib/database/sql-dialect'; import { INT_FMT } from '../../lib/dateFmt';
   import { confirmer } from '../../lib/confirm.svelte';
   import { newKeyCommand } from './edit-redis';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -217,7 +217,7 @@
   }
 
   // Pretty number for the "Select Rows (Limit N)" label.
-  const fmtNum = (n: number): string => n.toLocaleString();
+  const fmtNum = (n: number): string => INT_FMT.format(n);
 
   // The filter the TREE applies. The box (and the debounced server search)
   // follow every keystroke, but walking every cached subtree per key is what
@@ -804,7 +804,7 @@
           </div>
         {:else if row.t === 'more'}
           <div class="node-more" role="group" class:fixed-h={windowed} style="padding-inline-start: {(row.depth + 1) * 13 + 18}px">
-            showing {CHILD_CAP.toLocaleString()} of {row.shown.toLocaleString()} — refine filter
+            showing {INT_FMT.format(CHILD_CAP)} of {INT_FMT.format(row.shown)} — refine filter
           </div>
         {/if}
       {/each}

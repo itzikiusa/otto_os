@@ -130,7 +130,10 @@ fn verify_pin(
 ) -> Option<bool> {
     let Some(pin) = view else {
         let room = pins()
-            .get(&format!("{}:{port}", host.to_ascii_lowercase()))
+            .get(&format!(
+                "{}:{port}",
+                host.trim_matches(['[', ']']).to_ascii_lowercase()
+            ))
             .copied()?;
         return Some(leaf() == Some(room));
     };
@@ -170,7 +173,13 @@ pub fn parse_fingerprint(hex: &str) -> Option<[u8; 32]> {
 
 /// Accept `fingerprint` for `host:port` from now on (this app run only).
 pub fn pin(host: &str, port: u16, fingerprint: [u8; 32]) {
-    pins().insert(format!("{}:{port}", host.to_ascii_lowercase()), fingerprint);
+    pins().insert(
+        format!(
+            "{}:{port}",
+            host.trim_matches(['[', ']']).to_ascii_lowercase()
+        ),
+        fingerprint,
+    );
 }
 
 /// Add the challenge handler to the class of `webview`'s navigation delegate
@@ -343,6 +352,14 @@ mod tests {
         assert_eq!(verify_pin(Some(&system), host, 443, || Some([9; 32])), None);
         assert_eq!(verify_pin(Some(&system), host, 443, || None), None);
         assert_eq!(verify_pin(None, host, 443, || Some([9; 32])), Some(true));
+    }
+
+    #[test]
+    fn ipv6_pin_matches_unbracketed_webkit_host() {
+        let fp = [0x42; 32];
+        pin("[fd00::1]", 7701, fp);
+        assert_eq!(verify_pin(None, "fd00::1", 7701, || Some(fp)), Some(true));
+        assert_eq!(verify_pin(None, "[fd00::1]", 7701, || Some(fp)), Some(true));
     }
 
     #[test]

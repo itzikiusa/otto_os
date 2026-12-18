@@ -24,7 +24,7 @@ function fuzzyMatchLower(n: string, h: string): FuzzyResult | null {
 
 // Rank without allocating an index array per candidate, then replay the
 // identical match for the visible rows that need highlights.
-function fuzzyScoreLower(n: string, h: string, indices?: number[]): number | null {
+export function fuzzyScoreLower(n: string, h: string, indices?: number[]): number | null {
   if (n.length === 0) return 0;
   // A subsequence's final character must be at or beyond its own index.
   // Reject long near-misses before walking a shared prefix.

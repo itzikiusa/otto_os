@@ -22,6 +22,7 @@ mod homes;
 mod native;
 mod oversized;
 mod owner;
+use owner::extract_claude_scratchpad_session_id;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -142,6 +143,13 @@ pub struct UsageTailer {
     codex_meta_removed: HashSet<PathBuf>,
     /// Derived from cached rollout headers. Never use a shared cwd for ownership.
     codex_parents: HashMap<String, String>,
+    /// Transitive Antigravity conversation lineage (`child -> [parent, root]`)
+    /// so subagents, grandchildren, and swarm workers of any depth resolve to
+    /// their Otto root session.
+    agy_parents: HashMap<String, Vec<String>>,
+    /// Raw provider session IDs already checked for late external->workspace
+    /// re-attribution in ClickHouse during this daemon lifetime.
+    reattributed_ids: HashSet<String>,
     /// Response-level dedup for claude lines (see module docs).
     seen: SeenKeys,
     /// Folds a streamed response's lines into its FINAL usage.
@@ -256,6 +264,8 @@ impl UsageTailer {
             codex_meta_dirty: HashSet::new(),
             codex_meta_removed: HashSet::new(),
             codex_parents: HashMap::new(),
+            agy_parents: HashMap::new(),
+            reattributed_ids: HashSet::new(),
             seen,
             folder: ResponseFolder::new(RECENT_RESPONSES_CAP),
             held: HashMap::new(),
@@ -1108,21 +1118,32 @@ impl UsageTailer {
         self.refresh_roots().await;
         let roots = self.roots.clone();
         match tokio::task::spawn_blocking(move || {
-            let mut seen = HashSet::new();
-            let mut unique = |files: Vec<(PathBuf, u64)>, out: &mut Vec<(PathBuf, u64)>| {
-                for (path, size) in files {
+            #[cfg(unix)]
+            let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+            let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+            let mut unique = |files: Vec<ScannedFile>, out: &mut Vec<(PathBuf, u64)>| {
+                for (path, size, ino) in files {
+                    #[cfg(unix)]
+                    if let Some(dev_ino) = ino {
+                        if seen_inodes.insert(dev_ino) {
+                            out.push((path, size));
+                        }
+                        continue;
+                    }
+                    #[cfg(not(unix))]
+                    let _ = ino;
                     let identity = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                    if seen.insert(identity) {
+                    if seen_paths.insert(identity) {
                         out.push((path, size));
                     }
                 }
             };
             let (mut claude, mut codex) = (Vec::new(), Vec::new());
             for root in roots.claude_dirs() {
-                unique(list_claude_files_under(root), &mut claude);
+                unique(list_claude_files_under_with_ino(root), &mut claude);
             }
             for root in roots.codex_dirs() {
-                unique(list_codex_files_under(root), &mut codex);
+                unique(list_codex_files_under_with_ino(root), &mut codex);
             }
             (claude, codex)
         })
@@ -1237,6 +1258,40 @@ impl UsageTailer {
             return found;
         }
         self.codex_owner(session_id)
+    }
+
+    pub(super) async fn maybe_reattribute_external(
+        &mut self,
+        raw_session_id: &str,
+        workspace_id: &str,
+    ) {
+        if raw_session_id.is_empty()
+            || workspace_id.is_empty()
+            || workspace_id == EXTERNAL_WORKSPACE
+        {
+            return;
+        }
+        if self.reattributed_ids.contains(raw_session_id) {
+            return;
+        }
+        if let Some(n) = self
+            .usage
+            .reattribute_external_workspace(raw_session_id, workspace_id)
+            .await
+        {
+            if self.reattributed_ids.len() >= 10_000 {
+                self.reattributed_ids.clear();
+            }
+            self.reattributed_ids.insert(raw_session_id.to_string());
+            if n > 0 {
+                tracing::info!(
+                    session_id = raw_session_id,
+                    workspace_id,
+                    days = n,
+                    "usage tailer: re-attributed late external rows to Otto workspace"
+                );
+            }
+        }
     }
 
     /// Rebuild exact provider-session attribution from the current session rows.
@@ -1443,7 +1498,19 @@ impl UsageTailer {
             else {
                 return Ok(());
             };
-            let sref = self.lookup_codex(&codex_session_id).await;
+            let mut sref = self.lookup_codex(&codex_session_id).await;
+            if sref.is_none() {
+                if let Some(claude_sid) = meta
+                    .as_ref()
+                    .and_then(|m| m.cwd.as_deref())
+                    .and_then(extract_claude_scratchpad_session_id)
+                {
+                    if let Some(mut claude_owner) = self.lookup_claude(&claude_sid).await {
+                        claude_owner.provider = "codex".into();
+                        sref = Some(claude_owner);
+                    }
+                }
+            }
             // The manager learns a codex id from this very rollout, after the
             // CLI wrote it: a young rollout nobody owns yet stays unread (no
             // baseline, cursor or event moves) and is retried next pass.
@@ -1452,6 +1519,14 @@ impl UsageTailer {
                 return Ok(());
             }
             self.owner_wait.remove(file);
+            if let Some(ref s) = sref {
+                self.maybe_reattribute_external(&thread_uuid, &s.workspace_id)
+                    .await;
+                if codex_session_id != thread_uuid {
+                    self.maybe_reattribute_external(&codex_session_id, &s.workspace_id)
+                        .await;
+                }
+            }
             let provider = sref
                 .as_ref()
                 .map(|s| s.provider.as_str())
@@ -1828,10 +1903,15 @@ fn blocking_io<R>(f: impl FnOnce() -> R) -> R {
 /// runtime.
 #[cfg(test)]
 fn list_claude_files(home: &Path) -> Vec<(PathBuf, u64)> {
-    list_claude_files_under(&home.join(".claude/projects"))
+    list_claude_files_under_with_ino(&home.join(".claude/projects"))
+        .into_iter()
+        .map(|(p, sz, _)| (p, sz))
+        .collect()
 }
 
-fn list_claude_files_under(root: &Path) -> Vec<(PathBuf, u64)> {
+type ScannedFile = (PathBuf, u64, Option<(u64, u64)>);
+
+fn list_claude_files_under_with_ino(root: &Path) -> Vec<ScannedFile> {
     let mut out = Vec::new();
     for project in read_subdirs(root) {
         out.extend(read_files_with_ext(&project, "jsonl", |_| true));
@@ -1860,9 +1940,18 @@ fn claude_session_stem(file: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// All codex rollout files under one sessions root, with their sizes:
-/// `<root>/*/*/*/rollout-*.jsonl`. Blocking — call off the runtime.
+#[cfg(test)]
 fn list_codex_files_under(root: &Path) -> Vec<(PathBuf, u64)> {
+    list_codex_files_under_with_ino(root)
+        .into_iter()
+        .map(|(p, sz, _)| (p, sz))
+        .collect()
+}
+
+/// All codex rollout files under one sessions root, with their sizes and unix
+/// `(dev, ino)` identity: `<root>/*/*/*/rollout-*.jsonl`. Blocking — call off
+/// the runtime.
+fn list_codex_files_under_with_ino(root: &Path) -> Vec<ScannedFile> {
     let mut out = Vec::new();
     for y in read_subdirs(root) {
         for m in read_subdirs(&y) {
@@ -1892,11 +1981,7 @@ fn read_subdirs(dir: &Path) -> Vec<PathBuf> {
 /// Files in `dir` with the given extension whose name passes `name_ok`, with
 /// their sizes (non-recursive; empty on any error; unstat-able files skipped).
 #[allow(clippy::disallowed_methods)] // sync helper: list_claude_files/list_codex_files only run inside spawn_blocking
-fn read_files_with_ext(
-    dir: &Path,
-    ext: &str,
-    name_ok: impl Fn(&str) -> bool,
-) -> Vec<(PathBuf, u64)> {
+fn read_files_with_ext(dir: &Path, ext: &str, name_ok: impl Fn(&str) -> bool) -> Vec<ScannedFile> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -1915,9 +2000,19 @@ fn read_files_with_ext(
             {
                 return None;
             }
-            // `metadata` follows symlinks like the old `tokio::fs::metadata`.
-            let len = std::fs::metadata(&p).ok()?.len();
-            Some((p, len))
+            // `metadata` follows symlinks like the old `tokio::fs::metadata`,
+            // and extracts `(dev, ino)` in the same syscall so `unique` skips a
+            // second stat per file.
+            let meta = std::fs::metadata(&p).ok()?;
+            let len = meta.len();
+            #[cfg(unix)]
+            let ino = {
+                use std::os::unix::fs::MetadataExt;
+                Some((meta.dev(), meta.ino()))
+            };
+            #[cfg(not(unix))]
+            let ino = None;
+            Some((p, len, ino))
         })
         .collect()
 }

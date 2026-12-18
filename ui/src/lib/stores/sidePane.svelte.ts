@@ -28,6 +28,7 @@ import { ui, isTauri } from './ui.svelte';
 import type { MenuItem } from '../contextmenu.svelte';
 import {
   SIDE_NS,
+  isSameOrigin,
   SIDE_PANE_KEY,
   SPLIT_DEFAULT,
   clampShare,
@@ -586,7 +587,7 @@ class SidePaneStore {
     };
 
     const onMessage = (e: MessageEvent): void => {
-      if (!nativePaneAvailable && this.frame && e.source === this.frame.contentWindow) receive(e.data);
+      if (!nativePaneAvailable && this.frame && e.source === this.frame.contentWindow && isSameOrigin(e.origin)) receive(e.data);
     };
     let stopped = false;
     let unlisten: (() => void) | undefined;

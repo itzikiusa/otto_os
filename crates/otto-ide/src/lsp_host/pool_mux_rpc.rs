@@ -150,6 +150,62 @@ fn scan_top_level_rpc(text: &str) -> Option<TopLevelRpc<'_>> {
     }
 }
 
+/// Extract top-level `"params"."uri"` from a `textDocument/publishDiagnostics`
+/// JSON-RPC notification without constructing a full `serde_json::Value` DOM.
+/// Returns `None` on escaped URI strings or malformed JSON so callers fall back
+/// cleanly to `serde_json::from_str::<Value>`.
+fn scan_publish_diagnostics_uri(text: &str) -> Option<&str> {
+    let b = text.as_bytes();
+    let mut i = skip_ws(b, 0);
+    if b.get(i).copied() != Some(b'{') {
+        return None;
+    }
+    i = skip_ws(b, i + 1);
+    while b.get(i).copied() != Some(b'}') {
+        let key_start = i;
+        let key_end = skip_json_string(b, key_start)?;
+        let key = &text[key_start + 1..key_end - 1];
+        i = skip_ws(b, key_end);
+        if b.get(i).copied() != Some(b':') {
+            return None;
+        }
+        let val_start = skip_ws(b, i + 1);
+        if key == "params" && b.get(val_start).copied() == Some(b'{') {
+            let mut j = skip_ws(b, val_start + 1);
+            while b.get(j).copied() != Some(b'}') {
+                let pk_start = j;
+                let pk_end = skip_json_string(b, pk_start)?;
+                let pk = &text[pk_start + 1..pk_end - 1];
+                j = skip_ws(b, pk_end);
+                if b.get(j).copied() != Some(b':') {
+                    return None;
+                }
+                let pv_start = skip_ws(b, j + 1);
+                let pv_end = skip_json_value(b, pv_start)?;
+                if pk == "uri" && b.get(pv_start).copied() == Some(b'"') && pv_end >= pv_start + 2 {
+                    let inner = &text[pv_start + 1..pv_end - 1];
+                    return (!inner.as_bytes().contains(&b'\\')).then_some(inner);
+                }
+                j = skip_ws(b, pv_end);
+                match b.get(j).copied()? {
+                    b',' => j = skip_ws(b, j + 1),
+                    b'}' => return None,
+                    _ => return None,
+                }
+            }
+            return None;
+        }
+        let val_end = skip_json_value(b, val_start)?;
+        i = skip_ws(b, val_end);
+        match b.get(i).copied()? {
+            b',' => i = skip_ws(b, i + 1),
+            b'}' => return None,
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Extract `"params"."textDocument"."uri"` from a JSON-RPC `didChange` notification
 /// without constructing a full `serde_json::Value` DOM. Returns `None` if escaped or
 /// malformed so callers fall back safely.
@@ -1089,7 +1145,32 @@ impl Mux {
         // (avoids allocating a full `serde_json::Value` DOM on 100KB+ semanticTokens/completion/inlayHint replies).
         if let Some(rpc) = scan_top_level_rpc(text) {
             match (rpc.method, rpc.id_span) {
-                (Some(m), None) if m != "textDocument/publishDiagnostics" => {
+                (Some("textDocument/publishDiagnostics"), None) => {
+                    // Zero-copy fast path for publishDiagnostics: extract unescaped
+                    // `params.uri` without building a full JSON DOM, drop when no client
+                    // has the file open, and broadcast raw bytes directly for non-Go
+                    // servers (or Go servers without build-tag diagnostics).
+                    if let Some(uri) = scan_publish_diagnostics_uri(text) {
+                        let targets: Vec<u64> = self
+                            .clients
+                            .iter()
+                            .filter(|(_, c)| c.open.contains(uri))
+                            .map(|(id, _)| *id)
+                            .collect();
+                        if targets.is_empty() {
+                            return true;
+                        }
+                        let needs_go_rewrite = self.key.ssh.is_none()
+                            && servers::normalize_lsp_lang(&self.key.lang) == "go"
+                            && is_gopls_build_tag_exclusion_msg(text);
+                        if !needs_go_rewrite {
+                            let shared = Utf8Bytes::from(text);
+                            self.broadcast_shared(&targets, shared);
+                            return true;
+                        }
+                    }
+                }
+                (Some(_), None) => {
                     let all: Vec<u64> = self.clients.keys().copied().collect();
                     if !all.is_empty() {
                         let shared = Utf8Bytes::from(text);

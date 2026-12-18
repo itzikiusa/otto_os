@@ -24,6 +24,7 @@ pub mod forma;
 pub mod http;
 pub mod product;
 pub mod review_static;
+pub mod source;
 
 pub use blender::{
     blender_skills_prompt_section, bundled_blender_skill_names, stage_blender_skills,

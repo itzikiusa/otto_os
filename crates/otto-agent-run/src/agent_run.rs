@@ -401,9 +401,12 @@ where
                     .map(|s| s.tail_is_assistant_end_turn && s.pending.is_empty())
                     .unwrap_or(true);
                 if settled {
-                    // `completed_turn_text` of the file as of now: the scan's
-                    // last turn text (O(new bytes) since the guard's read).
-                    let scan = turn_oracle::poll_claude_tail(&mut tail).await;
+                    // Reuse the tick's already-polled `scan` when guarded; only
+                    // poll here when unguarded (where `scan` is `None`).
+                    let scan = match scan {
+                        Some(s) => Some(s),
+                        None => turn_oracle::poll_claude_tail(&mut tail).await,
+                    };
                     if let Some(turn) = scan.and_then(|s| s.last_turn_text) {
                         if transcript_ok(&turn) {
                             return RunOutcome::ok(turn, sid.clone());

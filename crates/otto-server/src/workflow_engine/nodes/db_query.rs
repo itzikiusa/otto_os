@@ -27,6 +27,15 @@ pub(in crate::workflow_engine) async fn execute(
         ..
     } = call;
     let kind = node.kind.as_str();
+    let need = if kind == "db_execute" {
+        otto_core::domain::Capability::Edit
+    } else {
+        otto_core::domain::Capability::View
+    };
+    otto_state::GrantsRepo::new(ctx.pool.clone())
+        .with_opt_cache(ctx.auth_cache.grant_cache())
+        .check_global(user, otto_core::domain::Feature::Database, need, kind)
+        .await?;
     let p = &node.params;
     let conn_id: Id = p
         .get("connection_id")

@@ -28,7 +28,6 @@ mod tests;
 use std::collections::HashSet;
 
 use super::super::eval::AbstractValue;
-use super::contains_any;
 
 pub(crate) use sanitizers::{is_svelte_safe_call, svelte_sanitizer_mask};
 #[allow(unused_imports)]
@@ -287,7 +286,8 @@ pub(crate) fn might_contain_svelte_sink(src: &str) -> bool {
         "sendCommand(",
         ".call(",
     ];
-    contains_any(src, TOKENS)
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| super::build_ac(TOKENS)).is_match(src)
 }
 
 /// Normalized dotted callee helper shared across Svelte submodules.

@@ -1,16 +1,18 @@
 //! Daemon-side spawn, attach, and reconnect client for detached `runtime-holder` processes.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedReadHalf;
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::holder::paths::HolderLauncher;
@@ -45,13 +47,15 @@ enum ClientCmd {
     Shutdown { grace_ms: u64 },
 }
 
+type PendingStdinAcks = Arc<Mutex<HashMap<u64, oneshot::Sender<bool>>>>;
+
 /// Handle to an attached `runtime-holder` Unix domain socket.
 pub struct HolderClient {
     cmd_tx: mpsc::UnboundedSender<ClientCmd>,
     cp_tx: watch::Sender<Option<HolderCheckpoint>>,
     writer_task: JoinHandle<()>,
     socket_path: PathBuf,
-    stdin_acks: Option<watch::Receiver<Option<(u64, bool)>>>,
+    stdin_acks: Option<PendingStdinAcks>,
     next_stdin_id: AtomicU64,
 }
 
@@ -72,17 +76,25 @@ impl HolderClient {
         &self,
         line: String,
     ) -> Option<impl std::future::Future<Output = bool> + use<>> {
-        let mut receipts = self.stdin_acks.clone()?;
+        let pending = self.stdin_acks.as_ref()?.clone();
         let id = self.next_stdin_id.fetch_add(1, Ordering::Relaxed);
-        self.cmd_tx
+        let (tx, rx) = oneshot::channel();
+        pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+        if self
+            .cmd_tx
             .send(ClientCmd::StdinConfirmed { id, line })
-            .ok()?;
-        Some(async move {
-            receipts
-                .wait_for(|ack| ack.is_some_and(|(got, _)| got >= id))
-                .await
-                .is_ok_and(|ack| *ack == Some((id, true)))
-        })
+            .is_err()
+        {
+            pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            return None;
+        }
+        Some(async move { rx.await.unwrap_or(false) })
     }
 
     pub fn close_stdin(&self) {
@@ -162,6 +174,26 @@ pub async fn spawn_held(
     socket_path: &Path,
     spec: &HolderSpawnSpec,
 ) -> io::Result<HeldChild> {
+    spawn_held_with_timeout(launcher, socket_path, spec, STARTUP_TIMEOUT).await
+}
+
+async fn kill_and_reap_holder(mut child: tokio::process::Child, pid: Option<u32>) {
+    if let Some(p) = pid.filter(|&p| p > 1 && p != std::process::id()) {
+        // SAFETY: `runtime-holder` ran `setsid()` so `-pid` is its own process group.
+        unsafe {
+            let _ = libc::kill(-(p as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
+async fn spawn_held_with_timeout(
+    launcher: &HolderLauncher,
+    socket_path: &Path,
+    spec: &HolderSpawnSpec,
+    startup_timeout: Duration,
+) -> io::Result<HeldChild> {
     if tokio::fs::symlink_metadata(socket_path).await.is_ok() {
         best_effort_shutdown_socket(socket_path).await;
         let _ = tokio::fs::remove_file(socket_path).await;
@@ -187,20 +219,59 @@ pub async fn spawn_held(
     }
 
     let mut holder = cmd.spawn()?;
+    let holder_os_pid = holder.id();
     let mut stdin = holder.stdin.take().expect("piped holder stdin");
     let stdout = holder.stdout.take().expect("piped holder stdout");
     let mut stderr = holder.stderr.take().expect("piped holder stderr");
 
-    let payload = serde_json::to_vec(spec)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    stdin.write_all(&payload).await?;
+    let payload = match serde_json::to_vec(spec) {
+        Ok(p) => p,
+        Err(e) => {
+            kill_and_reap_holder(holder, holder_os_pid).await;
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, e.to_string()));
+        }
+    };
+    if let Err(e) = stdin.write_all(&payload).await {
+        drop(stdin);
+        kill_and_reap_holder(holder, holder_os_pid).await;
+        let _ = tokio::fs::remove_file(socket_path).await;
+        return Err(e);
+    }
     drop(stdin);
 
-    let ready = tokio::time::timeout(STARTUP_TIMEOUT, read_ready_line(stdout, &mut stderr))
-        .await
-        .map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "runtime-holder startup timed out")
-        })??;
+    let ready =
+        match tokio::time::timeout(startup_timeout, read_ready_line(stdout, &mut stderr)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                kill_and_reap_holder(holder, holder_os_pid).await;
+                let _ = tokio::fs::remove_file(socket_path).await;
+                return Err(e);
+            }
+            Err(_) => {
+                kill_and_reap_holder(holder, holder_os_pid).await;
+                let _ = tokio::fs::remove_file(socket_path).await;
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "runtime-holder startup timed out",
+                ));
+            }
+        };
+
+    let adopted = match adopt_socket_inner(socket_path, true).await {
+        Ok(a) => a,
+        Err(e) => {
+            best_effort_shutdown_socket(socket_path).await;
+            if ready.holder_pid > 1 && ready.holder_pid != std::process::id() {
+                // SAFETY: `runtime-holder` ran `setsid()` so `-pid` is its own process group.
+                unsafe {
+                    let _ = libc::kill(-(ready.holder_pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+            kill_and_reap_holder(holder, holder_os_pid).await;
+            let _ = tokio::fs::remove_file(socket_path).await;
+            return Err(e);
+        }
+    };
 
     // Reap the holder process asynchronously if it ever exits during our lifetime;
     // dropping the JoinHandle on daemon exit leaves the holder running (`kill_on_drop(false)`).
@@ -208,7 +279,6 @@ pub async fn spawn_held(
         let _ = holder.wait().await;
     });
 
-    let adopted = adopt_socket_inner(socket_path, true).await?;
     Ok(HeldChild {
         holder_pid: ready.holder_pid,
         child_pid: adopted.child_pid.max(ready.child_pid),
@@ -397,6 +467,8 @@ async fn adopt_socket_inner(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "holder handshake timed out"))??;
 
+    let pending_acks: PendingStdinAcks = Arc::new(Mutex::new(HashMap::new()));
+    let writer_acks = Arc::clone(&pending_acks);
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ClientCmd>();
     let (cp_tx, mut cp_rx) = watch::channel::<Option<HolderCheckpoint>>(None);
     let writer_task = tokio::spawn(async move {
@@ -412,6 +484,7 @@ async fn adopt_socket_inner(
                         }
                         Some(ClientCmd::StdinConfirmed { id, line }) => {
                             if write_frame(&mut write_half, &DaemonFrame::StdinConfirmed { id, line }).await.is_err() {
+                                writer_acks.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                                 break;
                             }
                         }
@@ -459,6 +532,10 @@ async fn adopt_socket_inner(
                 }
             }
         }
+        writer_acks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     });
 
     let (ev_tx, ev_rx) = mpsc::channel::<HolderEvent>(EVENT_CHANNEL_DEPTH);
@@ -467,12 +544,12 @@ async fn adopt_socket_inner(
     } else {
         ((Vec::new(), None), replay_lines)
     };
-    let (ack_tx, ack_rx) = watch::channel(None);
+    let reader_acks = Arc::clone(&pending_acks);
     tokio::spawn(stream_holder_events(
         reader,
         ev_tx,
         initial_for_stream,
-        ack_tx,
+        reader_acks,
     ));
 
     let client = HolderClient {
@@ -480,7 +557,7 @@ async fn adopt_socket_inner(
         cp_tx,
         writer_task,
         socket_path: socket_path.to_path_buf(),
-        stdin_acks: stdin_ack.then_some(ack_rx),
+        stdin_acks: stdin_ack.then_some(pending_acks),
         next_stdin_id: AtomicU64::new(0),
     };
     Ok(AdoptedHolder {
@@ -499,10 +576,14 @@ async fn stream_holder_events(
     mut reader: BufReader<OwnedReadHalf>,
     ev_tx: mpsc::Sender<HolderEvent>,
     initial: (Vec<SequencedLine>, Option<HolderExitStatus>),
-    ack_tx: watch::Sender<Option<(u64, bool)>>,
+    pending_acks: PendingStdinAcks,
 ) {
     for entry in initial.0 {
         if ev_tx.send(HolderEvent::Line(entry)).await.is_err() {
+            pending_acks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             return;
         }
     }
@@ -513,6 +594,10 @@ async fn stream_holder_events(
                 stderr_tail: st.stderr_tail,
             })
             .await;
+        pending_acks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         return;
     }
     let mut exited = false;
@@ -526,6 +611,10 @@ async fn stream_holder_events(
         match frame {
             HolderFrame::Line { entry } | HolderFrame::ReplayLine { entry } => {
                 if ev_tx.send(HolderEvent::Line(entry)).await.is_err() {
+                    pending_acks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
                     return;
                 }
             }
@@ -540,15 +629,29 @@ async fn stream_holder_events(
                     .await;
             }
             HolderFrame::Superseded => {
+                pending_acks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
                 let _ = ev_tx.send(HolderEvent::Disconnected).await;
                 return;
             }
             HolderFrame::StdinAck { id, written } => {
-                ack_tx.send_replace(Some((id, written)));
+                if let Some(tx) = pending_acks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id)
+                {
+                    let _ = tx.send(written);
+                }
             }
             HolderFrame::Hello { .. } | HolderFrame::ReplayDone => {}
         }
     }
+    pending_acks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     if !exited {
         let _ = ev_tx.send(HolderEvent::Disconnected).await;
     }
@@ -582,4 +685,133 @@ async fn read_ready_line(
         io::ErrorKind::UnexpectedEof,
         format!("runtime-holder exited before READY: {}", err_buf.trim()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_send_stdin_confirmed_both_resolve_true() {
+        let pending: PendingStdinAcks = Arc::new(Mutex::new(HashMap::new()));
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ClientCmd>();
+        let (cp_tx, _cp_rx) = watch::channel::<Option<HolderCheckpoint>>(None);
+        let ack_map = Arc::clone(&pending);
+        let writer_task = tokio::spawn(async move {
+            let mut ids = Vec::new();
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let ClientCmd::StdinConfirmed { id, .. } = cmd {
+                    ids.push(id);
+                    if ids.len() == 2 {
+                        // Ack out of order (id 1 before id 0) before either caller polls.
+                        let mut m = ack_map.lock().unwrap();
+                        if let Some(tx) = m.remove(&ids[1]) {
+                            let _ = tx.send(true);
+                        }
+                        if let Some(tx) = m.remove(&ids[0]) {
+                            let _ = tx.send(true);
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+        let client = HolderClient {
+            cmd_tx,
+            cp_tx,
+            writer_task,
+            socket_path: PathBuf::from("/tmp/test-conc-ack.sock"),
+            stdin_acks: Some(pending),
+            next_stdin_id: AtomicU64::new(0),
+        };
+        let f1 = client.send_stdin_confirmed("first".into()).unwrap();
+        let f2 = client.send_stdin_confirmed("second".into()).unwrap();
+        // Give writer_task a chance to ack both before either future is polled.
+        tokio::task::yield_now().await;
+        assert!(f1.await, "first confirmed stdin must resolve true");
+        assert!(f2.await, "second confirmed stdin must resolve true");
+    }
+
+    #[tokio::test]
+    async fn spawn_held_kills_holder_on_ready_timeout_and_missing_socket() {
+        use crate::holder::protocol::HolderChildCommand;
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("holder.pid");
+        let spec = HolderSpawnSpec {
+            command: HolderChildCommand {
+                program: "/usr/bin/true".into(),
+                args: vec![],
+                cwd: dir.path().to_string_lossy().into_owned(),
+                env: vec![],
+            },
+            initial_checkpoint: serde_json::json!({}),
+            exit_linger_ms: None,
+            orphan_ttl_ms: None,
+        };
+
+        // 1. Stalled holder (records its own PID, never prints READY).
+        let stall_sock = dir.path().join("stall.sock");
+        let stall_launcher = HolderLauncher {
+            program: PathBuf::from("/bin/sh"),
+            prefix_args: vec![
+                "-c".into(),
+                format!("echo $$ > '{}'; sleep 30", pid_file.display()),
+                "--".into(),
+            ],
+        };
+        let err = match spawn_held_with_timeout(
+            &stall_launcher,
+            &stall_sock,
+            &spec,
+            Duration::from_millis(250),
+        )
+        .await
+        {
+            Ok(_) => panic!("stalling holder must time out"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid_str.trim().parse::<i32>() {
+                // SAFETY: signal 0 only checks process existence.
+                assert_ne!(
+                    unsafe { libc::kill(pid, 0) },
+                    0,
+                    "timed-out holder pid {pid} must be killed and reaped"
+                );
+            }
+        }
+
+        // 2. Holder prints READY with its own PID but never binds the socket.
+        let pid_file2 = dir.path().join("holder2.pid");
+        let nosock = dir.path().join("missing.sock");
+        let nosock_launcher = HolderLauncher {
+            program: PathBuf::from("/bin/sh"),
+            prefix_args: vec![
+                "-c".into(),
+                format!(
+                    "echo $$ > '{}'; printf '{READY_PREFIX}{{\"holder_pid\":%d,\"child_pid\":0}}\\n' $$; sleep 30",
+                    pid_file2.display()
+                ),
+                "--".into(),
+            ],
+        };
+        let err2 =
+            match spawn_held_with_timeout(&nosock_launcher, &nosock, &spec, Duration::from_secs(2))
+                .await
+            {
+                Ok(_) => panic!("holder without socket must fail"),
+                Err(e) => e,
+            };
+        assert!(err2.kind() != io::ErrorKind::WouldBlock);
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file2) {
+            if let Ok(pid) = pid_str.trim().parse::<i32>() {
+                assert_ne!(
+                    unsafe { libc::kill(pid, 0) },
+                    0,
+                    "unadoptable holder pid {pid} must be killed and reaped"
+                );
+            }
+        }
+    }
 }

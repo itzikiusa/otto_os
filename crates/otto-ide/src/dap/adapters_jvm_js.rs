@@ -873,7 +873,7 @@ pub(super) async fn resolve_java_adapter(
         // A test selector (`com.acme.CalcTest#adds`) runs through a JUnit launcher on the
         // test classpath, unless the class is an app with its own `main` (the gutter's main
         // item also names its class as the filter): that launches on main sources (BUG2-6).
-        let has_main = std::fs::read_to_string(&program).is_ok_and(|src| {
+        let has_main = tokio::fs::read_to_string(&program).await.is_ok_and(|src| {
             src.contains("static void main(")
                 || (is_kotlin_file && (src.contains("fun main(") || src.contains("fun main ()")))
         });

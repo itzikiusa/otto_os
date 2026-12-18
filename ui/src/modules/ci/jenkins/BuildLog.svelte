@@ -16,6 +16,7 @@
   import { toastError } from '../../../lib/toastError';
   import { toasts } from '../../../lib/toast.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
   import type { JenkinsLogStage } from '../../../lib/api/types';
   import { formatBytes, streamArtifactDownload } from './artifactDownload';
   import LogList, { type ScrollTarget } from './log/LogList.svelte';
@@ -68,13 +69,18 @@
       }
     });
   });
+  const isPageActive = usePageActive();
   $effect(() => {
     const m = model;
     // Untracked: the first tick reads the model's outline synchronously, and a
     // tracked read would dispose the model (and stop its poller) when it lands.
     untrack(() => m.start());
-    return () => releaseLog(m);
+    return () => {
+      m.setPaused(false);
+      releaseLog(m);
+    };
   });
+  $effect(() => model.setPaused(!isPageActive()));
   $effect(() => model.setSlow(paused));
 
   function patch(p: Partial<LogViewState>): void {

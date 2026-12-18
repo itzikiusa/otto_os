@@ -151,10 +151,18 @@ export function parseSelectedJson(
   }
 }
 
+/** Strip ASCII whitespace and normalize URL-safe base64 (`-`/`_`) to standard (`+`/`/`). */
+function normalizeBase64(b64: string): string {
+  return b64.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+}
+
 /** Count decoded bytes without allocating a second copy of a large payload. */
 export function base64ByteLength(b64: string): number {
-  const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
-  return Math.max(0, Math.floor((b64.length * 3) / 4) - pad);
+  const clean = normalizeBase64(b64);
+  if (!clean) return 0;
+  const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
+  const unpadded = clean.length - pad;
+  return Math.max(0, Math.floor((unpadded * 3) / 4));
 }
 
 /** Recover bytes from a hex display when the daemon omits raw_base64. */
@@ -179,8 +187,12 @@ export function formatHexDump(m: KafkaMessage): string {
   const b64 = val.raw_base64 ?? (val.format === 'base64' ? val.text : undefined);
   if (b64) {
     try {
-      totalBytes = base64ByteLength(b64);
-      const slice = b64.length > MAX_B64_CHARS ? b64.slice(0, MAX_B64_CHARS) : b64;
+      const clean = normalizeBase64(b64);
+      totalBytes = base64ByteLength(clean);
+      let slice = clean.length > MAX_B64_CHARS ? clean.slice(0, MAX_B64_CHARS) : clean;
+      const rem = slice.length % 4;
+      if (rem === 2) slice += '==';
+      else if (rem === 3) slice += '=';
       const bin = atob(slice);
       const take = Math.min(bin.length, MAX_HEX_BYTES);
       bytes = new Uint8Array(take);
