@@ -12,6 +12,7 @@
   import { focusFirstField } from '../../lib/inlineEdit';
   import { loadErrorText } from '../../lib/loadError';
   import { rel } from '../../lib/stores/now.svelte';
+  import { fmtLocalDateTime } from '../../lib/dateFmt';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import PrReactions from './PrReactions.svelte';
@@ -154,7 +155,7 @@
       <span class="chip ok cmt-status" title="This thread is resolved on the provider">Resolved</span>
     {/if}
     {#if chip}<span class="cmt-review tone-{chip.tone}" title="GitHub review">{chip.label}</span>{/if}
-    <span class="cmt-date dim" title={new Date(comment.created_at).toLocaleString()}>{rel(comment.created_at)}</span>
+    <span class="cmt-date dim" title={fmtLocalDateTime(comment.created_at)}>{rel(comment.created_at)}</span>
     {#if canEdit && !editing}
       <button class="btn small ghost cmt-more" aria-haspopup="menu" aria-label="Comment actions" title="Edit or delete your comment" onclick={ownMenu}>
         <Icon name="more" size={14} />

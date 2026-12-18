@@ -479,7 +479,7 @@ impl SessionManager {
         let unconfined =
             !read_only && !sandbox_cfg.as_ref().is_some_and(SandboxSetting::is_enabled);
         self.check_session_cwd(ws, &session.cwd, unconfined)?;
-        let _ = std::fs::create_dir_all(&session.cwd);
+        let _ = tokio::fs::create_dir_all(&session.cwd).await;
         let cli_family = self.cli_family(&session.provider);
         let custom_spec = self.providers.get(&session.provider);
         let shell_fallback =

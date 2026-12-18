@@ -3392,3 +3392,80 @@ async fn tag_push_and_delete_refuse_an_unconfigured_remote() {
     let _ = tokio::fs::remove_dir_all(&dir).await;
     let _ = tokio::fs::remove_dir_all(&bare).await;
 }
+
+#[tokio::test]
+async fn root_withheld_blocks_updating_or_deleting_another_users_account() {
+    use otto_core::auth::{with_request_credential, RequestCredential};
+
+    let (pool, ctx, alice, _ws) = fixture().await;
+    let alice_acct = seed_account(&ctx, &alice, GitProviderKind::Github, "alice-gh").await;
+    let root_user = otto_state::UsersRepo::new(pool)
+        .create("root-user", "Root", "pw", true)
+        .await
+        .unwrap();
+    let root_id = root_user.id;
+    let root_acct = seed_account(&ctx, &root_id, GitProviderKind::Github, "root-gh").await;
+    let root_auth = auth(&root_id, true);
+    let cred = RequestCredential {
+        agent: true,
+        root_withheld: true,
+    };
+
+    with_request_credential(cred, async {
+        let upd_req = UpdateGitAccountReq {
+            label: Some("hijacked".into()),
+            username: None,
+            token: None,
+            namespace: None,
+            api_base_url: None,
+            token_expires_at: None,
+        };
+        assert!(update_account(
+            State(dyn_ctx(&ctx)),
+            Extension(root_auth.clone()),
+            Path(alice_acct.id.clone()),
+            Json(upd_req),
+        )
+        .await
+        .is_err());
+
+        assert!(delete_account(
+            State(dyn_ctx(&ctx)),
+            Extension(root_auth.clone()),
+            Path(alice_acct.id.clone()),
+        )
+        .await
+        .is_err());
+
+        // Root's own account remains accessible even when root_withheld = true.
+        let own_upd = UpdateGitAccountReq {
+            label: Some("root-renamed".into()),
+            username: None,
+            token: None,
+            namespace: None,
+            api_base_url: None,
+            token_expires_at: None,
+        };
+        assert!(update_account(
+            State(dyn_ctx(&ctx)),
+            Extension(root_auth.clone()),
+            Path(root_acct.id.clone()),
+            Json(own_upd),
+        )
+        .await
+        .is_ok());
+    })
+    .await;
+}
+
+#[test]
+fn test_resp_scrubs_internal_errors_and_strips_public_sentinel() {
+    let internal = test_resp(Err(Error::Internal("/secret/internal/path".into())));
+    assert!(!internal.ok);
+    let msg = internal.error.unwrap();
+    assert!(!msg.contains("/secret/internal/path"), "leaked: {msg}");
+
+    let public = test_resp(Err(Error::internal_public("safe operator hint")));
+    assert!(!public.ok);
+    assert_eq!(public.error.as_deref(), Some("safe operator hint"));
+}

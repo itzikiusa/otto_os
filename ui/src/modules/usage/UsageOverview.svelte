@@ -65,7 +65,7 @@
   const sessions = $derived(summary?.session_count ?? summary?.sessions?.length ?? 0);
   const activeDays = $derived(summary?.daily.filter(d => d.total_tokens > 0 || d.cost_usd > 0).length ?? 0);
   const outlook = $derived(summary ? monthOutlook(summary.daily, summary.days, new Date()) : null);
-  const wsName = (id: string): string => ws.workspaces.find((w) => w.id === id)?.name ?? (id === SCRATCH_WORKSPACE_ID ? (ws.scratch?.name ?? 'Scratch') : id);
+  const wsName = (id: string): string => ws.workspaceById.get(id)?.name ?? (id === SCRATCH_WORKSPACE_ID ? (ws.scratch?.name ?? 'Scratch') : id);
   const headsUp = $derived(admin && usage.budgets && !usage.budgetsError && !usage.budgets.spend_unavailable ? budgetHeadsUp(usage.budgets.rows, (r) => (r.scope === 'workspace' ? wsName(r.key) : (r.label ?? r.key))) : []);
   const paceText = $derived(summary && summary.days > 0 ? formatUsd(summary.total_cost_usd / summary.days) : '');
 </script>

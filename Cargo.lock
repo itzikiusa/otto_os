@@ -4877,6 +4877,7 @@ name = "otto-orchestrator"
 version = "0.7.0"
 dependencies = [
  "chrono",
+ "libc",
  "otto-core",
  "otto-pty",
  "otto-sandbox",
@@ -5342,6 +5343,7 @@ dependencies = [
  "chrono-tz",
  "dirs",
  "futures-util",
+ "libc",
  "notify",
  "otto-core",
  "otto-netguard",

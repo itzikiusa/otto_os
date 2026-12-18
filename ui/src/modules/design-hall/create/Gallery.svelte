@@ -33,8 +33,9 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   const making = $derived(Object.values(createStore.jobs).filter((j) => j.status === 'queued' || j.status === 'running'));
+  const entryKeySet = $derived(new Set(entries.map((e) => e.key)));
   /** Creations started in this window that the last load hadn't seen yet (they always show). */
-  const started = $derived(createStore.inProgress().filter((p) => !entries.some((e) => e.key === `p:${p.id}`)));
+  const started = $derived(createStore.inProgress().filter((p) => !entryKeySet.has(`p:${p.id}`)));
   // Ones still being worked on come first.
   const active = (e: Entry) => e.type === 'scene' && ['running', 'planning', 'ready'].includes((createStore.productions[e.p.id] ?? e.p).status);
   const shown = $derived.by<Entry[]>(() => {
@@ -42,7 +43,8 @@
     return [...all.filter(active), ...all.filter((e) => !active(e))];
   });
   const projects = $derived(projectsOf(summaries));
-  const projectOf = (e: Entry): ProjectChoice | null => (e.type === 'scene' ? (projects.find((x) => x.id === (e.p.project_id ?? e.p.id)) ?? null) : null);
+  const projectById = $derived(new Map(projects.map((x) => [x.id, x])));
+  const projectOf = (e: Entry): ProjectChoice | null => (e.type === 'scene' ? (projectById.get(e.p.project_id ?? e.p.id) ?? null) : null);
   const rows = $derived(groupByProject(shown, projectOf));
 
   const isPageActive = usePageActive();

@@ -47,9 +47,13 @@ pub async fn provision_entry(
             Ok(None)
         };
     };
-    let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
-    let root = canon(&repo.path);
-    let provisioned = if canon(worktree) != root {
+    let root = tokio::fs::canonicalize(&repo.path)
+        .await
+        .unwrap_or_else(|_| PathBuf::from(&repo.path));
+    let wt_canon = tokio::fs::canonicalize(worktree)
+        .await
+        .unwrap_or_else(|_| PathBuf::from(worktree));
+    let provisioned = if wt_canon != root {
         if let Some(row) = snapshot {
             let head = otto_git::LocalGit::new(worktree).rev_parse("HEAD").await;
             if !head.is_ok_and(|head| head == row.head) {

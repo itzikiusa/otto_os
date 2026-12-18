@@ -706,8 +706,20 @@ const SOURCE_TOKENS: &[&str] = &[
 /// Cheap textual prefilter: false only when the file cannot contain a framework sink reached
 /// by an untrusted source (or an unconditional configuration sink).
 pub(crate) fn might_contain_framework_sink(src: &str) -> bool {
-    if super::contains_any_static(src, UNCONDITIONAL_TOKENS) {
+    static UNCONDITIONAL_AC: std::sync::OnceLock<aho_corasick::AhoCorasick> =
+        std::sync::OnceLock::new();
+    static SINK_AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    static SOURCE_AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    if UNCONDITIONAL_AC
+        .get_or_init(|| super::build_ac(UNCONDITIONAL_TOKENS))
+        .is_match(src)
+    {
         return true;
     }
-    super::contains_any_static(src, SINK_TOKENS) && super::contains_any_static(src, SOURCE_TOKENS)
+    SINK_AC
+        .get_or_init(|| super::build_ac(SINK_TOKENS))
+        .is_match(src)
+        && SOURCE_AC
+            .get_or_init(|| super::build_ac(SOURCE_TOKENS))
+            .is_match(src)
 }

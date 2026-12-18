@@ -365,8 +365,13 @@ fn validate_download_url(raw: &str) -> Result<String> {
             }
             Ok(trimmed.to_string())
         }
-        // Allow http:// only for loopback (used by local staging servers & unit tests).
-        "http" if is_loopback_http(&parsed) => Ok(trimmed.to_string()),
+        // Allow http:// only for loopback (used by local staging servers & unit tests),
+        // still enforcing daemon-port and host safety via otto_netguard.
+        "http" if is_loopback_http(&parsed) => {
+            otto_netguard::precheck_url_allow_local(trimmed)
+                .map_err(|e| Error::Invalid(format!("download_url blocked: {e}")))?;
+            Ok(trimmed.to_string())
+        }
         other => Err(Error::Invalid(format!(
             "download_url must use https:// (got {other}://)"
         ))),
@@ -377,7 +382,11 @@ async fn build_download_client(url: &str, timeout: Duration) -> Result<reqwest::
     let parsed = reqwest::Url::parse(url)
         .map_err(|e| Error::Invalid(format!("invalid download_url: {e}")))?;
     let builder = if is_loopback_http(&parsed) {
-        reqwest::Client::builder()
+        otto_netguard::precheck_url_allow_local(url)
+            .map_err(|e| Error::Invalid(format!("download_url blocked: {e}")))?;
+        otto_netguard::pinned_client_builder_for(url, true)
+            .await
+            .map_err(|e| Error::Invalid(format!("download_url blocked: {e}")))?
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
     } else {
@@ -1309,5 +1318,12 @@ mod signature_tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("codesign timed out"), "{err}");
+    }
+
+    #[test]
+    fn validate_download_url_blocks_daemon_port_but_allows_ephemeral_loopback() {
+        let err = validate_download_url("http://127.0.0.1:7700/api/v1/meta").unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "{err:?}");
+        assert!(validate_download_url("http://127.0.0.1:49152/kiri.tar.gz").is_ok());
     }
 }

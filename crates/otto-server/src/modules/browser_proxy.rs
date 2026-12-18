@@ -126,14 +126,7 @@ pub fn browser_proxy_router() -> Router {
         .with_state(BrowserProxyState { http })
 }
 
-/// Escape text for an HTML attribute value / text node.
-pub(crate) fn proxy_html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
+pub(crate) use otto_browser::proxy_html_escape;
 
 pub(crate) fn proxy_error_page(
     status: axum::http::StatusCode,

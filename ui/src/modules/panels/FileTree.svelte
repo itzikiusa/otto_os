@@ -86,6 +86,7 @@
   let pathInput = $state<HTMLInputElement | null>(null);
   let crumbsEl = $state<HTMLElement | null>(null);
   let filterQuery = $state('');
+  let activeFilter = $state('');
 
   function navigate(path: string, index?: number): void {
     if (path === loadedRoot && !rootError) {
@@ -339,10 +340,21 @@
   }
 
   const allFlat = $derived(flatten(rootNodes, showHidden || !navigation));
+  $effect(() => {
+    const q = filterQuery;
+    if (!q.trim() || untrack(() => allFlat.length) <= 500) { activeFilter = q; return; }
+    const t = setTimeout(() => { activeFilter = q; }, 120);
+    return () => clearTimeout(t);
+  });
+  const nodeNameLower = new WeakMap<FsEntry, string>();
   const visibleNodes = $derived.by(() => {
-    const q = filterQuery.trim().toLowerCase();
+    const q = activeFilter.trim().toLowerCase();
     if (!q) return allFlat;
-    return allFlat.filter((n) => n.entry.name.toLowerCase().includes(q));
+    return allFlat.filter((n) => {
+      let l = nodeNameLower.get(n.entry);
+      if (l === undefined) { l = n.entry.name.toLowerCase(); nodeNameLower.set(n.entry, l); }
+      return l.includes(q);
+    });
   });
 
   function treePositions(nodes: TreeNode[]): Map<string, { pos: number; size: number }> {

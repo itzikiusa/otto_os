@@ -69,7 +69,9 @@ impl ConfluenceClient {
                 text.chars().take(300).collect::<String>()
             ));
         }
-        let text = resp.text().await.unwrap_or_default();
+        let text = otto_netguard::read_text_capped(resp, crate::atlassian::JSON_BODY_CAP)
+            .await
+            .map_err(|e| format!("response unreadable or too large: {e}"))?;
         serde_json::from_str(&text).map_err(|e| format!("unreadable JSON: {e}"))
     }
 
@@ -270,5 +272,43 @@ mod tests {
         assert!(checks.iter().all(|c| c.ok), "{checks:?}");
         let checks = compare_comment("8", "<p>hi</p>", &body);
         assert!(!checks[0].ok && checks[0].detail == "expected page 8, got 7");
+    }
+
+    #[tokio::test]
+    async fn read_back_rejects_oversized_response_without_unbounded_read() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                let total = crate::atlassian::JSON_BODY_CAP + 4096;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let chunk = vec![b'a'; 64 * 1024];
+                let mut sent = 0;
+                while sent < total {
+                    let n = (total - sent).min(chunk.len());
+                    if sock.write_all(&chunk[..n]).await.is_err() {
+                        break;
+                    }
+                    sent += n;
+                }
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let err = otto_netguard::read_text_capped(resp, crate::atlassian::JSON_BODY_CAP)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("limit") || err.contains("cap") || err.contains("exceed"),
+            "{err}"
+        );
+        let _ = server.await;
     }
 }

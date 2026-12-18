@@ -1,3 +1,7 @@
+<script lang="ts" module>
+  const K8S_SORT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+</script>
+
 <script lang="ts">
   import { announce } from '../../lib/announce.svelte';
   import { rowMenu } from '../../lib/rowMenu';
@@ -116,7 +120,6 @@
       }
     }
   }
-  const K8S_SORT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
   const sortedRows = $derived.by(() => {
     if (!sortKey) return rows;
     const col = cols.find((c) => c.key === sortKey);

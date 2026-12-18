@@ -16,6 +16,8 @@
 
 import type { PrState, PrSummary } from '../../lib/api/types';
 
+const PR_TITLE_COLLATOR = new Intl.Collator();
+
 export type CiFilter = 'passing' | 'failing' | 'pending';
 
 export interface PrQuery {
@@ -192,7 +194,7 @@ export function sortPrs(
       out.sort(byNum);
       break;
     case 'title':
-      out.sort((a, b) => a.title.localeCompare(b.title) || byNum(a, b));
+      out.sort((a, b) => PR_TITLE_COLLATOR.compare(a.title, b.title) || byNum(a, b));
       break;
   }
   return out;

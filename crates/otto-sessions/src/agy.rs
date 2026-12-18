@@ -106,12 +106,7 @@ fn scan_agy_conversations_dir_fallback(
 /// inside `spawn_blocking`! Instead, return `false` unless we inspect safely via
 /// `tokio::runtime::Handle::try_current()`.
 fn agy_db_matches_root_cwd(path: &std::path::Path, cwd: &str) -> bool {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return false;
-    };
-    let path = path.to_path_buf();
-    let cwd = cwd.to_string();
-    handle.block_on(async move {
+    async fn query(path: std::path::PathBuf, cwd: String) -> bool {
         use sqlx::Connection;
         let opts = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(&path)
@@ -146,7 +141,31 @@ fn agy_db_matches_root_cwd(path: &std::path::Path, cwd: &str) -> bool {
             return false;
         }
         meta.workspace_cwd.as_deref() == Some(cwd.as_str())
-    })
+    }
+
+    let path = path.to_path_buf();
+    let cwd = cwd.to_string();
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(query(path, cwd)))
+        }
+        Ok(_) => std::thread::scope(|s| {
+            s.spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map(|rt| rt.block_on(query(path, cwd)))
+                    .unwrap_or(false)
+            })
+            .join()
+            .unwrap_or(false)
+        }),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map(|rt| rt.block_on(query(path, cwd)))
+            .unwrap_or(false),
+    }
 }
 
 /// True when agy's conversation file `conversations/<id>.db|.pb` exists and was
@@ -168,4 +187,22 @@ fn agy_conversation_fresh(
     // SQLite can leave the main file untouched until it checkpoints.
     // Never let an orphan WAL establish a conversation on its own.
     fresh("db") || fresh("pb") || (fresh("db-wal") && dir.join(format!("{id}.db")).is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scan_agy_conversation_does_not_panic_on_tokio_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let convs = dir.path().join("conversations");
+        std::fs::create_dir_all(&convs).unwrap();
+        let uuid = "12345678-1234-1234-1234-1234567890ab";
+        std::fs::write(convs.join(format!("{uuid}.db")), b"not-a-real-db").unwrap();
+        let floor = std::time::SystemTime::UNIX_EPOCH;
+        let claimed = std::collections::HashSet::new();
+        let res = scan_agy_conversation(dir.path(), "/tmp/ws", floor, &claimed);
+        assert!(res.is_none());
+    }
 }

@@ -1,3 +1,7 @@
+<script lang="ts" module>
+  const AUTHOR_COLLATOR = new Intl.Collator();
+</script>
+
 <script lang="ts">
   // PR list — the PR workspace's list pane (ListPane: "Pull requests" count,
   // + New, ⋯ = Sort / Refresh). Search takes free text + qualifiers
@@ -431,7 +435,7 @@
 
   function filterMenu(e: MouseEvent): void {
     const trigger = e.currentTarget as HTMLElement;
-    const authors = [...new Set(prs.map((p) => p.author).filter(Boolean))].sort((x, y) => x.localeCompare(y));
+    const authors = [...new Set(prs.map((p) => p.author).filter(Boolean))].sort(AUTHOR_COLLATOR.compare);
     const pickAuthor = () =>
       ctxMenu.showAt(trigger, authorItems(prefs, authors, setPrefs), {
         filter: authors.length > 8,

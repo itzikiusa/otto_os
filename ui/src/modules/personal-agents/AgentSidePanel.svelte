@@ -107,7 +107,7 @@
   });
 
   // --- Instruction proposals & permissions ------------------------------------
-  const myRole = $derived(ws.workspaces.find((w) => w.id === agent.workspace_id)?.my_role ?? 'viewer');
+  const myRole = $derived(ws.workspaceById.get(agent.workspace_id)?.my_role ?? 'viewer');
   const canEdit = $derived(auth.can('scheduled_tasks', 'edit') && (auth.isRoot || ['editor', 'admin'].includes(myRole)));
   const isOwner = $derived(canEdit && (auth.isRoot || myRole === 'admin' || !agent.created_by || agent.created_by === auth.me?.id));
   let prop = $state<PersonalAgentInstructionsProposal | null>(null);

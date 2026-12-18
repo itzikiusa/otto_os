@@ -128,6 +128,7 @@ the agent works IN GENERAL so the gains hold on unseen tasks.\n\
 // Skill source resolution
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct ResolvedSkill {
     name: String,
     body: String,
@@ -171,76 +172,21 @@ fn short_id(id: &Id) -> String {
         .to_lowercase()
 }
 
-/// Locate a `SKILL.md` (or the only `*.md`) under a directory tree.
-#[allow(clippy::disallowed_methods)] // sync helper: resolve_skill_source runs via spawn_blocking
-fn find_skill_file(dir: &Path) -> Option<PathBuf> {
-    // Prefer a SKILL.md anywhere in the tree (shallow-first).
-    let mut stack = vec![dir.to_path_buf()];
-    let mut md_fallback: Option<PathBuf> = None;
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
-                return Some(p);
-            } else if p.extension().and_then(|x| x.to_str()) == Some("md") && md_fallback.is_none()
-            {
-                md_fallback = Some(p);
-            }
-        }
-    }
-    md_fallback
-}
-
-/// Extract an archive into `dest` using system tools (macOS ships unzip + tar).
-#[allow(clippy::disallowed_methods)] // sync helper: resolve_skill_source runs via spawn_blocking
-fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
-    std::fs::create_dir_all(dest)
-        .map_err(|e| Error::Internal(format!("create extract dir: {e}")))?;
-    let name = archive.to_string_lossy().to_lowercase();
-    let status = if name.ends_with(".zip") {
-        std::process::Command::new("unzip")
-            .args(["-o", "-P", ""])
-            .arg(archive)
-            .arg("-d")
-            .arg(dest)
-            .stdin(std::process::Stdio::null())
-            .status()
-    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".gz") {
-        // `tar -xzf` handles .tar.gz/.tgz; for a bare .gz tar still unwraps a
-        // single-file gzip stream when it is a tarball, which skill archives are.
-        std::process::Command::new("tar")
-            .arg("-xzf")
-            .arg(archive)
-            .arg("-C")
-            .arg(dest)
-            .stdin(std::process::Stdio::null())
-            .status()
-    } else {
-        return Err(Error::Invalid(format!(
-            "unsupported archive type: {}",
-            archive.display()
-        )));
-    };
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(Error::Upstream(format!("extract failed (exit {s})"))),
-        Err(e) => Err(Error::Internal(format!("spawn extractor: {e}"))),
-    }
-}
+use otto_skills::source::{
+    confine_non_root_path, extract_archive, find_skill_file, read_skill_file_capped,
+};
 
 /// [`resolve_skill_source`] off the runtime worker: it reads skill files and
 /// may shell out to `unzip`/`tar` for an uploaded archive.
 async fn resolve_skill_source_async(
     library: &otto_context::Library,
     src: &SkillSourceReq,
+    ws: &Workspace,
+    user: &User,
 ) -> Result<ResolvedSkill> {
-    let (library, src) = (library.clone(), src.clone());
-    tokio::task::spawn_blocking(move || resolve_skill_source(&library, &src))
+    let is_root = otto_core::auth::root_authority(user);
+    let (library, src, ws_root) = (library.clone(), src.clone(), PathBuf::from(&ws.root_path));
+    tokio::task::spawn_blocking(move || resolve_skill_source(&library, &src, &ws_root, is_root))
         .await
         .map_err(|e| Error::Internal(format!("skill source task: {e}")))?
 }
@@ -249,6 +195,8 @@ async fn resolve_skill_source_async(
 fn resolve_skill_source(
     library: &otto_context::Library,
     src: &SkillSourceReq,
+    ws_root: &Path,
+    is_root: bool,
 ) -> Result<ResolvedSkill> {
     match src.kind.as_str() {
         "library" => {
@@ -262,6 +210,11 @@ fn resolve_skill_source(
         }
         "provider" => {
             let provider = src.provider.as_deref().unwrap_or("claude");
+            if !otto_context::provider_skills::PROVIDERS.contains(&provider) {
+                return Err(Error::Invalid(format!(
+                    "unknown skill provider '{provider}'"
+                )));
+            }
             if !is_safe_name(&src.reference) {
                 return Err(Error::Invalid("unsafe skill name".into()));
             }
@@ -271,43 +224,61 @@ fn resolve_skill_source(
                 .join("skills")
                 .join(&src.reference)
                 .join("SKILL.md");
-            let body = std::fs::read_to_string(&path).map_err(|e| {
-                Error::NotFound(format!("{provider} skill '{}': {e}", src.reference))
-            })?;
+            if !path.is_file() {
+                return Err(Error::NotFound(format!(
+                    "{provider} skill '{}' not found",
+                    src.reference
+                )));
+            }
             Ok(ResolvedSkill {
                 name: src.reference.clone(),
-                body,
+                body: read_skill_file_capped(&path)?,
             })
         }
         "path" => {
-            let p = PathBuf::from(&src.reference);
-            if !p.exists() {
-                return Err(Error::NotFound(format!("path '{}'", src.reference)));
-            }
+            let p = if is_root {
+                let raw = PathBuf::from(&src.reference);
+                if !raw.exists() {
+                    return Err(Error::NotFound(format!("path '{}'", src.reference)));
+                }
+                raw
+            } else {
+                confine_non_root_path(ws_root, &ws_root.join(&src.reference))?
+            };
             let lower = src.reference.to_lowercase();
             let is_archive = lower.ends_with(".zip")
                 || lower.ends_with(".gz")
                 || lower.ends_with(".tgz")
                 || lower.ends_with(".tar.gz");
+            let mut _extract_guard: Option<tempfile::TempDir> = None;
             let (skill_file, derived_name): (PathBuf, String) = if is_archive {
-                let tmp = std::env::temp_dir().join(format!(
-                    "otto-skill-extract-{}",
-                    short_id(&otto_core::new_id())
-                ));
-                extract_archive(&p, &tmp)?;
-                let file = find_skill_file(&tmp)
+                let tmp = tempfile::Builder::new()
+                    .prefix("otto-skill-extract-")
+                    .tempdir()
+                    .map_err(|e| Error::Internal(format!("create extract dir: {e}")))?;
+                extract_archive(&p, tmp.path())?;
+                let found = find_skill_file(tmp.path())
                     .ok_or_else(|| Error::NotFound("no SKILL.md / .md inside archive".into()))?;
-                // Name from the archive file stem (minus any .tar).
+                let confined =
+                    otto_core::paths::resolves_under(tmp.path(), &found).ok_or_else(|| {
+                        Error::Forbidden("archive skill file escapes extraction directory".into())
+                    })?;
                 let stem = p
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("skill")
                     .trim_end_matches(".tar")
                     .to_string();
-                (file, stem)
+                _extract_guard = Some(tmp);
+                (confined, stem)
             } else if p.is_dir() {
-                let file = find_skill_file(&p)
+                let found = find_skill_file(&p)
                     .ok_or_else(|| Error::NotFound("no SKILL.md / .md in folder".into()))?;
+                let file = if is_root {
+                    found
+                } else {
+                    confine_non_root_path(ws_root, &found)?
+                };
                 let name = p
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -315,7 +286,6 @@ fn resolve_skill_source(
                     .to_string();
                 (file, name)
             } else {
-                // A file. Name from its parent dir (for SKILL.md) or its stem.
                 let name = if p.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
                     p.parent()
                         .and_then(|d| d.file_name())
@@ -328,13 +298,11 @@ fn resolve_skill_source(
                         .unwrap_or("skill")
                         .to_string()
                 };
-                (p.clone(), name)
+                (p, name)
             };
-            let body = std::fs::read_to_string(&skill_file)
-                .map_err(|e| Error::Internal(format!("read skill file: {e}")))?;
             Ok(ResolvedSkill {
                 name: sanitize_name(&derived_name),
-                body,
+                body: read_skill_file_capped(&skill_file)?,
             })
         }
         other => Err(Error::Invalid(format!(
@@ -1276,7 +1244,7 @@ async fn run_skill_eval_core(
     if req.mode == "score_only" {
         return run_score_only_core(ctx, eval_id, ws, req, cancel).await;
     }
-    let resolved = resolve_skill_source_async(&ctx.context_library, &req.source).await?;
+    let resolved = resolve_skill_source_async(&ctx.context_library, &req.source, ws, user).await?;
     // Use the workspace repo when it's a git repo with commits; otherwise fall
     // back to a scratch repo (~/Otto/SkillsEvaluator), created + git-init'd on
     // demand, so the evaluator works even without a git workspace.
@@ -2155,6 +2123,7 @@ pub(crate) fn eval_work_units(req: &StartSkillEvalReq) -> Result<usize> {
 pub(crate) async fn validate_eval_request(
     ctx: &ServerCtx,
     ws_id: &Id,
+    user: &User,
     req: &mut StartSkillEvalReq,
 ) -> Result<(String, String)> {
     req.mode = match req.mode.trim() {
@@ -2194,7 +2163,9 @@ pub(crate) async fn validate_eval_request(
         if req.task.trim().is_empty() {
             return Err(Error::Invalid("task is required".into()));
         }
-        let resolved = resolve_skill_source_async(&ctx.context_library, &req.source).await?;
+        let ws = ctx.workspaces.get(ws_id).await?;
+        let resolved =
+            resolve_skill_source_async(&ctx.context_library, &req.source, &ws, user).await?;
         (resolved.name, req.task.trim().to_string())
     };
 
@@ -2208,7 +2179,7 @@ pub(crate) async fn launch_eval(
     mut req: StartSkillEvalReq,
     matrix_cell: Option<(String, String, String, String)>,
 ) -> Result<SkillEval> {
-    let (source_name, task) = validate_eval_request(ctx, ws_id, &mut req).await?;
+    let (source_name, task) = validate_eval_request(ctx, ws_id, user, &mut req).await?;
     let mode = req.mode.clone();
     let ws = ctx.workspaces.get(ws_id).await?;
     let config = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
@@ -3564,6 +3535,87 @@ mod tests {
         let win_b = b.iter().copied().max_by(|x, y| cmp_finite_score(x.1, y.1));
         assert_eq!(win_a, Some((1, 0.85)));
         assert_eq!(win_b, Some((2, 0.85)));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn resolve_skill_source_enforces_provider_workspace_secret_and_archive_hygiene() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let lib = otto_context::Library::new(ws.path().join("lib"));
+
+        // 1. Unknown / traversal provider rejected.
+        let bad_prov = SkillSourceReq {
+            kind: "provider".into(),
+            reference: "my-skill".into(),
+            provider: Some("../etc".into()),
+        };
+        let err = resolve_skill_source(&lib, &bad_prov, ws.path(), false).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "{err:?}");
+
+        // 2. Non-root path outside workspace -> 403 Forbidden.
+        let secret = outside.path().join("secret.md");
+        std::fs::write(&secret, "top-secret").unwrap();
+        let outside_req = SkillSourceReq {
+            kind: "path".into(),
+            reference: secret.to_string_lossy().into_owned(),
+            provider: None,
+        };
+        let err = resolve_skill_source(&lib, &outside_req, ws.path(), false).unwrap_err();
+        assert!(matches!(err, Error::Forbidden(_)), "{err:?}");
+
+        // 3. Non-root .env inside workspace -> 403 Forbidden.
+        std::fs::write(ws.path().join(".env"), "API_KEY=secret").unwrap();
+        let env_req = SkillSourceReq {
+            kind: "path".into(),
+            reference: ".env".into(),
+            provider: None,
+        };
+        let err = resolve_skill_source(&lib, &env_req, ws.path(), false).unwrap_err();
+        assert!(matches!(err, Error::Forbidden(_)), "{err:?}");
+
+        // 4. Archive containing symlinked SKILL.md -> /etc/hosts is rejected and temp dir cleaned up.
+        #[cfg(unix)]
+        {
+            let before: std::collections::HashSet<_> = std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .filter(|n| n.to_string_lossy().starts_with("otto-skill-extract-"))
+                .collect();
+
+            let stage = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink("/etc/hosts", stage.path().join("SKILL.md")).unwrap();
+            let archive = ws.path().join("evil.tar.gz");
+            let st = std::process::Command::new("tar")
+                .args(["-czf"])
+                .arg(&archive)
+                .arg("-C")
+                .arg(stage.path())
+                .arg("SKILL.md")
+                .status()
+                .unwrap();
+            assert!(st.success());
+
+            let arch_req = SkillSourceReq {
+                kind: "path".into(),
+                reference: "evil.tar.gz".into(),
+                provider: None,
+            };
+            let err = resolve_skill_source(&lib, &arch_req, ws.path(), false).unwrap_err();
+            assert!(
+                matches!(err, Error::NotFound(_) | Error::Forbidden(_)),
+                "{err:?}"
+            );
+
+            let after: std::collections::HashSet<_> = std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .filter(|n| n.to_string_lossy().starts_with("otto-skill-extract-"))
+                .collect();
+            assert_eq!(before, after, "otto-skill-extract-* temp dir leaked");
+        }
     }
 }
 

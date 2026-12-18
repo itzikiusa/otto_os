@@ -41,6 +41,8 @@ enum ClientOpRepr {
         content: String,
     },
     Create {
+        #[serde(default)]
+        root: String,
         terminal_id: String,
         program: String,
         args: Vec<String>,
@@ -273,6 +275,7 @@ impl AcpDriver {
                 let terminal_id = format!("term-{}", self.state.terminals);
                 self.bind_terminal(&terminal_id, &line);
                 let op = ClientOpRepr::Create {
+                    root: root.clone(),
                     terminal_id,
                     program,
                     args,
@@ -447,27 +450,36 @@ impl AcpDriver {
                 },
             ),
             ClientOpRepr::Create {
+                root,
                 terminal_id,
                 program,
                 args,
                 env,
                 cwd,
                 byte_limit,
-            } => self.call(
-                step,
-                ClientWait::Create {
-                    rpc_id,
-                    terminal_id: terminal_id.clone(),
-                },
-                ClientOp::TerminalCreate {
-                    terminal_id,
-                    program,
-                    args,
-                    env,
-                    cwd,
-                    byte_limit,
-                },
-            ),
+            } => {
+                let root = if root.is_empty() {
+                    self.state.cwd.clone()
+                } else {
+                    root
+                };
+                self.call(
+                    step,
+                    ClientWait::Create {
+                        rpc_id,
+                        terminal_id: terminal_id.clone(),
+                    },
+                    ClientOp::TerminalCreate {
+                        root,
+                        terminal_id,
+                        program,
+                        args,
+                        env,
+                        cwd,
+                        byte_limit,
+                    },
+                )
+            }
         }
     }
 

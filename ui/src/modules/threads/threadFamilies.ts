@@ -29,7 +29,12 @@ export function inboxOrder(
   // the row's whole state, and a sort calls its comparator ~n·log n times.
   const scoreOf = new Map(list.map((s) => [s.id, score(s)] as const));
   const atOf = new Map(list.map((s) => [s.id, at(s)] as const));
-  const sorted = [...list].sort((a, b) => scoreOf.get(a.id)! - scoreOf.get(b.id)! || atOf.get(b.id)!.localeCompare(atOf.get(a.id)!));
+  const sorted = [...list].sort((a, b) => {
+    const d = scoreOf.get(a.id)! - scoreOf.get(b.id)!;
+    if (d !== 0) return d;
+    const av = atOf.get(a.id)!, bv = atOf.get(b.id)!;
+    return bv > av ? 1 : bv < av ? -1 : 0;
+  });
   const present = new Set(sorted.map((s) => s.id));
   const childrenOf = new Map<string, Session[]>();
   const roots: { s: Session; detached: boolean }[] = [];

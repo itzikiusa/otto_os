@@ -334,11 +334,12 @@ async fn fetch_append_lines(
 ) -> (Option<SidebandPayload>, bool) {
     let mut resolved_override: Option<PathBuf> = None;
     let open_nonsymlink = |p: &Path| {
-        let ok = std::fs::symlink_metadata(p)
-            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
-            && !is_forbidden_tail_target(p);
         let p = p.to_path_buf();
         async move {
+            let ok = !is_forbidden_tail_target(&p)
+                && tokio::fs::symlink_metadata(&p)
+                    .await
+                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
             if !ok {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,

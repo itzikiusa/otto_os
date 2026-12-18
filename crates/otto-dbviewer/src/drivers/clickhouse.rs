@@ -559,8 +559,8 @@ impl ClickhouseDriver {
                     .body("SELECT count() FROM system.settings WHERE name = 'output_format_json_map_as_array_of_tuples' FORMAT TSV")
                     .send().await.map_err(req_err)?;
                 if !response.status().is_success() { return Ok(false); }
-                let bytes = response.bytes().await.map_err(req_err)?;
-                Ok(bytes.as_ref() == b"1\n")
+                let bytes = settings::read_probe_bytes_capped(response, 64).await?;
+                Ok(bytes.as_slice() == b"1\n")
             }).await?;
         }
         Ok(conn)
@@ -4084,5 +4084,32 @@ mod perf_bench {
             t.elapsed(),
             raw.data.len()
         );
+    }
+
+    #[tokio::test]
+    async fn read_probe_bytes_capped_rejects_oversized_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let body = "x".repeat(256);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let err = settings::read_probe_bytes_capped(resp, 64)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, otto_core::Error::Upstream(_)), "{err:?}");
+        let _ = server.await;
     }
 }

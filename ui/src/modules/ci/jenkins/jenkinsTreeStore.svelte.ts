@@ -133,7 +133,7 @@ export class JenkinsTreeStore {
         this.folderErrors = { ...this.folderErrors, [j.full_name]: loadErrorText(e) };
       }
     } finally {
-      this.folderLoading.delete(j.full_name);
+      if (isCurrent()) this.folderLoading.delete(j.full_name);
     }
   }
 
@@ -165,7 +165,7 @@ export class JenkinsTreeStore {
         this.folderErrors = { ...this.folderErrors, [j.full_name]: loadErrorText(e) };
       }
     } finally {
-      this.folderLoading.delete(j.full_name);
+      if (isCurrent()) this.folderLoading.delete(j.full_name);
     }
   }
 

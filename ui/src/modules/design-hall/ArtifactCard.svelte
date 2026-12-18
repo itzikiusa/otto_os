@@ -11,6 +11,7 @@
   import { router } from '../../lib/router.svelte';
   import { canPopout, popoutItems } from '../../lib/popoutMenu';
   import { rel } from '../../lib/stores/now.svelte';
+  import { fmtLocalDateTime } from '../../lib/dateFmt';
   import type { DesignArtifact } from '../../lib/api/types';
   import ArtifactThumb from './ArtifactThumb.svelte';
   import StudioBadge from './StudioBadge.svelte';
@@ -54,7 +55,7 @@
       <StudioBadge studio={artifact.studio} showName />
       {#if !archived}<StatusPill status={artifact.status} />{/if}
     </div>
-    <div class="meta" title={new Date(artifact.updated_at).toLocaleString()}>
+    <div class="meta" title={fmtLocalDateTime(artifact.updated_at)}>
       edited {rel(artifact.updated_at)}{by}
     </div>
     {#if archived || mirror || stories.length || referenceCount}

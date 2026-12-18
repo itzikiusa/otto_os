@@ -19,7 +19,7 @@ export async function listVersionsPage(id: string, offset: number, limit = VERSI
 }
 
 export class VersionList {
-  items = $state<DesignVersion[]>([]);
+  items = $state.raw<DesignVersion[]>([]);
   total = $state<number | null>(null);
   loading = $state(false);
   loadingOlder = $state(false);

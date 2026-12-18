@@ -422,3 +422,37 @@ async fn asset_route_hardens_active_content_headers() {
         }
     }
 }
+
+#[tokio::test]
+async fn create_vault_refuses_home_when_root_authority_withheld() {
+    use otto_core::auth::{with_request_credential, RequestCredential};
+
+    let pool = otto_state::db::test_pool().await;
+    let vault = Arc::new(VaultEngine::new(pool));
+    let ctx = TestCtx {
+        vault,
+        roles: Arc::new(FixedRoles(WorkspaceRole::Admin)),
+    };
+    let mut root_user = user();
+    root_user.is_root = true;
+    let app = otto_vault::router(Arc::new(ctx)).layer(Extension(AuthUser(root_user)));
+
+    let home = dirs::home_dir().expect("home dir");
+    let cred = RequestCredential {
+        agent: true,
+        root_withheld: true,
+    };
+    for target in [home.clone(), home.join(".ssh")] {
+        let (status, body) = with_request_credential(
+            cred,
+            send(
+                &app,
+                Method::POST,
+                format!("/workspaces/{WS}/vault/vaults"),
+                Some(json!({ "name": "Denied", "root_path": target })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{target:?}: {body}");
+    }
+}

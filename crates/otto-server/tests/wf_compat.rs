@@ -288,7 +288,21 @@ async fn inbound(h: &Harness, text: &str, files: bool) -> (Inbound, Option<wirem
     let msg = otto_channels::test_util::slack_inbound(&event, &integ, "compat-token")
         .await
         .expect("a message with text");
-    let saved = std::fs::read(std::env::temp_dir().join("otto-slack-F1-lorem.txt")).unwrap();
+    let saved_path = msg
+        .attachments
+        .iter()
+        .find(|a| a.name == "lorem.txt")
+        .and_then(|a| a.path.as_ref())
+        .expect("lorem.txt attachment saved");
+    let saved_name = saved_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    assert!(
+        saved_name.starts_with("otto-slack-F1-") && saved_name.ends_with("-lorem.txt"),
+        "unexpected slack attachment filename: {saved_name}"
+    );
+    let saved = std::fs::read(saved_path).unwrap();
     assert_eq!(
         saved, b"lorem ipsum\n",
         "the listener saved the file's bytes"
@@ -559,7 +573,7 @@ impl Normalizer {
                 .replace_all(&out, format!("short-{}", i + 1).as_str())
                 .into_owned();
         }
-        let rules: [(&str, &str); 4] = [
+        let rules: [(&str, &str); 5] = [
             (
                 r"\b\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)?",
                 "<time>",
@@ -567,6 +581,10 @@ impl Normalizer {
             (r"\b[0-9a-f]{40}\b", "<sha>"),
             (r"\b\d+(\.\d+)?(ms|s)\b", "<dur>"),
             (r"\b\d+m \d+s\b", "<dur>"),
+            (
+                r"otto-slack-F1-[0-9A-HJKMNP-TV-Z]+-lorem\.txt",
+                "otto-slack-F1-lorem.txt",
+            ),
         ];
         for (re, to) in rules {
             out = regex::Regex::new(re)

@@ -158,7 +158,7 @@ impl GrokDelta {
 /// against other lines; the file readers do.
 pub fn parse_turn_completed_line(line: &str, fallback: &GrokFallback) -> Vec<GrokDelta> {
     let line = line.trim();
-    if line.is_empty() {
+    if line.is_empty() || !line.contains("\"turn_completed\"") {
         return Vec::new();
     }
     let Ok(root) = serde_json::from_str::<Value>(line) else {

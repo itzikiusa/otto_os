@@ -647,20 +647,67 @@ pub fn parse_container_stats(container_id: &str, v: &Value) -> ContainerStatsRes
     }
 }
 
+fn non_empty_trimmed(s: Option<String>) -> Option<String> {
+    s.and_then(|v| {
+        let t = v.trim();
+        if t.is_empty() {
+            None
+        } else if t.len() == v.len() {
+            Some(v)
+        } else {
+            Some(t.to_string())
+        }
+    })
+}
+
+#[derive(Deserialize)]
+pub(super) struct RawImageSummary {
+    #[serde(rename = "Id", default, deserialize_with = "deserialize_null_default")]
+    id: String,
+    #[serde(
+        rename = "RepoTags",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    repo_tags: Vec<String>,
+    #[serde(
+        rename = "RepoDigests",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    repo_digests: Vec<String>,
+    #[serde(
+        rename = "Created",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    created: i64,
+    #[serde(
+        rename = "Size",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    size: i64,
+    #[serde(rename = "Containers", default)]
+    containers: Option<i64>,
+}
+
 pub(super) fn parse_image_summary(
-    v: &Value,
+    v: RawImageSummary,
     used_images: Option<&BTreeSet<String>>,
 ) -> ImageSummary {
-    let id = str_field(v, "Id").unwrap_or_default();
-    let repo_tags: Vec<String> = string_array(v, "RepoTags")
+    let id = non_empty_trimmed(Some(v.id)).unwrap_or_default();
+    let repo_tags: Vec<String> = v
+        .repo_tags
         .into_iter()
         .filter(|t| t != "<none>:<none>")
         .collect();
-    let repo_digests: Vec<String> = string_array(v, "RepoDigests")
+    let repo_digests: Vec<String> = v
+        .repo_digests
         .into_iter()
         .filter(|d| d != "<none>@<none>")
         .collect();
-    let containers = v.get("Containers").and_then(|c| c.as_i64()).unwrap_or(-1);
+    let containers = v.containers.unwrap_or(-1);
     let (in_use, usage_unknown) = if containers > 0 {
         (true, false)
     } else if let Some(used) = used_images {
@@ -674,8 +721,8 @@ pub(super) fn parse_image_summary(
         id,
         repo_tags,
         repo_digests,
-        created: v.get("Created").and_then(|c| c.as_i64()).unwrap_or(0),
-        size_bytes: u64_field(v, "Size"),
+        created: v.created,
+        size_bytes: u64::try_from(v.size).unwrap_or(0),
         containers,
         dangling,
         in_use,
@@ -701,13 +748,61 @@ pub(super) fn parse_image_inspect(v: &Value) -> ImageInspectResp {
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct RawVolumeList {
+    #[serde(
+        rename = "Volumes",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub(super) volumes: Vec<RawVolume>,
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct RawVolumeUsageData {
+    #[serde(rename = "RefCount", default)]
+    pub(super) ref_count: Option<i64>,
+    #[serde(rename = "Size", default)]
+    pub(super) size: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RawVolume {
+    #[serde(
+        rename = "Name",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    name: String,
+    #[serde(rename = "Driver", default)]
+    driver: Option<String>,
+    #[serde(
+        rename = "Mountpoint",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    mountpoint: String,
+    #[serde(rename = "CreatedAt", default)]
+    created_at: Option<String>,
+    #[serde(rename = "Scope", default)]
+    scope: Option<String>,
+    #[serde(
+        rename = "Labels",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    labels: BTreeMap<String, String>,
+    #[serde(rename = "UsageData", default)]
+    pub(super) usage_data: Option<RawVolumeUsageData>,
+}
+
 pub(super) fn parse_volume_summary(
-    v: &Value,
+    v: RawVolume,
     mounted_counts: Option<&HashMap<String, usize>>,
 ) -> VolumeSummary {
-    let name = str_field(v, "Name").unwrap_or_default();
-    let raw_ref_count = v.pointer("/UsageData/RefCount").and_then(|n| n.as_i64());
-    let size_bytes = v.pointer("/UsageData/Size").and_then(|n| n.as_i64());
+    let name = non_empty_trimmed(Some(v.name)).unwrap_or_default();
+    let raw_ref_count = v.usage_data.as_ref().and_then(|u| u.ref_count);
+    let size_bytes = v.usage_data.as_ref().and_then(|u| u.size);
     let (ref_count, in_use, usage_unknown) = match raw_ref_count {
         Some(n) if n >= 0 => (Some(n), n > 0, false),
         _ => match mounted_counts {
@@ -720,11 +815,11 @@ pub(super) fn parse_volume_summary(
     };
     VolumeSummary {
         name,
-        driver: str_field(v, "Driver").unwrap_or_else(|| "local".into()),
-        mountpoint: str_field(v, "Mountpoint").unwrap_or_default(),
-        created_at: str_field(v, "CreatedAt"),
-        scope: str_field(v, "Scope").unwrap_or_else(|| "local".into()),
-        labels: parse_labels(v.get("Labels")),
+        driver: non_empty_trimmed(v.driver).unwrap_or_else(|| "local".into()),
+        mountpoint: non_empty_trimmed(Some(v.mountpoint)).unwrap_or_default(),
+        created_at: non_empty_trimmed(v.created_at),
+        scope: non_empty_trimmed(v.scope).unwrap_or_else(|| "local".into()),
+        labels: v.labels,
         size_bytes,
         ref_count,
         in_use,
@@ -732,26 +827,105 @@ pub(super) fn parse_volume_summary(
     }
 }
 
-pub(super) fn parse_network_summary(v: &Value) -> NetworkSummary {
-    let id = str_field(v, "Id").unwrap_or_default();
-    let name = str_field(v, "Name").unwrap_or_default();
-    let built_in = matches!(name.as_str(), "bridge" | "host" | "none");
-    let ipam_cfg = v
-        .pointer("/IPAM/Config")
-        .and_then(|a| a.as_array())
-        .and_then(|a| a.first());
-    let subnet = ipam_cfg.and_then(|c| str_field(c, "Subnet"));
-    let gateway = ipam_cfg.and_then(|c| str_field(c, "Gateway"));
+#[derive(Default, Deserialize)]
+struct RawIpamConfig {
+    #[serde(rename = "Subnet", default)]
+    subnet: Option<String>,
+    #[serde(rename = "Gateway", default)]
+    gateway: Option<String>,
+}
 
-    let mut containers = Vec::new();
-    if let Some(obj) = v.get("Containers").and_then(|c| c.as_object()) {
-        for (cid, entry) in obj {
-            containers.push(NetworkContainerRef {
-                id: short_id(cid),
-                name: str_field(entry, "Name").unwrap_or_default(),
-                ipv4_address: str_field(entry, "IPv4Address").unwrap_or_default(),
-            });
-        }
+#[derive(Default, Deserialize)]
+struct RawIpam {
+    #[serde(
+        rename = "Config",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    config: Vec<RawIpamConfig>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawNetworkContainer {
+    #[serde(
+        rename = "Name",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    name: String,
+    #[serde(
+        rename = "IPv4Address",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    ipv4_address: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RawNetworkSummary {
+    #[serde(rename = "Id", default, deserialize_with = "deserialize_null_default")]
+    id: String,
+    #[serde(
+        rename = "Name",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    name: String,
+    #[serde(
+        rename = "Driver",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    driver: String,
+    #[serde(rename = "Scope", default)]
+    scope: Option<String>,
+    #[serde(
+        rename = "Internal",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    internal: bool,
+    #[serde(
+        rename = "Attachable",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    attachable: bool,
+    #[serde(rename = "Created", default)]
+    created: Option<String>,
+    #[serde(rename = "IPAM", default)]
+    ipam: Option<RawIpam>,
+    #[serde(
+        rename = "Containers",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    containers: HashMap<String, RawNetworkContainer>,
+    #[serde(
+        rename = "Labels",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    labels: BTreeMap<String, String>,
+}
+
+pub(super) fn parse_network_summary(v: RawNetworkSummary) -> NetworkSummary {
+    let id = non_empty_trimmed(Some(v.id)).unwrap_or_default();
+    let name = non_empty_trimmed(Some(v.name)).unwrap_or_default();
+    let built_in = matches!(name.as_str(), "bridge" | "host" | "none");
+    let first_cfg = v.ipam.and_then(|ipam| ipam.config.into_iter().next());
+    let (subnet, gateway) = match first_cfg {
+        Some(c) => (non_empty_trimmed(c.subnet), non_empty_trimmed(c.gateway)),
+        None => (None, None),
+    };
+
+    let mut containers = Vec::with_capacity(v.containers.len());
+    for (cid, entry) in v.containers {
+        containers.push(NetworkContainerRef {
+            id: short_id(&cid),
+            name: non_empty_trimmed(Some(entry.name)).unwrap_or_default(),
+            ipv4_address: non_empty_trimmed(Some(entry.ipv4_address)).unwrap_or_default(),
+        });
     }
     containers.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -759,19 +933,16 @@ pub(super) fn parse_network_summary(v: &Value) -> NetworkSummary {
         short_id: short_id(&id),
         id,
         name,
-        driver: str_field(v, "Driver").unwrap_or_default(),
-        scope: str_field(v, "Scope").unwrap_or_else(|| "local".into()),
-        internal: v.get("Internal").and_then(|b| b.as_bool()).unwrap_or(false),
-        attachable: v
-            .get("Attachable")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false),
+        driver: non_empty_trimmed(Some(v.driver)).unwrap_or_default(),
+        scope: non_empty_trimmed(v.scope).unwrap_or_else(|| "local".into()),
+        internal: v.internal,
+        attachable: v.attachable,
         built_in,
         subnet,
         gateway,
-        created: str_field(v, "Created"),
+        created: non_empty_trimmed(v.created),
         containers,
-        labels: parse_labels(v.get("Labels")),
+        labels: v.labels,
     }
 }
 

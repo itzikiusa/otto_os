@@ -26,7 +26,7 @@
   const unreachable = $derived(metricsUnreachable(brokers.clusters.find((c) => c.id === clusterId)?.metrics_url));
 
   let overview = $state.raw<ClusterOverview | null>(null);
-  let metrics = $state<ClusterMetrics | null>(null);
+  let metrics = $state.raw<ClusterMetrics | null>(null);
   /** Last metrics poll failed (the figure reads "—", not "measuring…"). */
   let metricsError = $state<string | null>(null);
   let loading = $state(true);

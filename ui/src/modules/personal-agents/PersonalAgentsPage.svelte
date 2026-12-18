@@ -131,7 +131,7 @@
   const STATUS = { needs_you: 'Needs you', working: 'Working…', idle: 'Active' };
 
   function canEdit(agent: PersonalAgent): boolean {
-    const role = ws.workspaces.find((w) => w.id === agent.workspace_id)?.my_role ?? 'viewer';
+    const role = ws.workspaceById.get(agent.workspace_id)?.my_role ?? 'viewer';
     return auth.can('scheduled_tasks', 'edit') && (auth.isRoot || ['editor', 'admin'].includes(role));
   }
 

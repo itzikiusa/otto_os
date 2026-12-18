@@ -653,13 +653,18 @@ pub(super) fn is_response_writer(txt: &str) -> bool {
         || t.ends_with(".Response()")
 }
 
+fn go_sink_ac() -> &'static aho_corasick::AhoCorasick {
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| super::build_ac(GO_SINK_TOKENS))
+}
+
 /// Cheap substring prefilter for files that may contain a modeled Go sink.
 pub(crate) fn might_contain_go_sink(src: &str) -> bool {
-    super::contains_any_static(src, GO_SINK_TOKENS)
+    go_sink_ac().is_match(src)
 }
 
 pub(crate) fn go_sink_lines(src: &str) -> Vec<u64> {
-    super::sink_lines_for_ac(src, super::cached_ac(GO_SINK_TOKENS))
+    super::sink_lines_for_ac(src, go_sink_ac())
 }
 
 /// Matches a Go framework security sink. `args_txt` holds the source text of each positional

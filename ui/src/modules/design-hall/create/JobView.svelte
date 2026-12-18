@@ -7,7 +7,8 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { announce } from '../../../lib/announce.svelte';
-  import { pollWhileVisible } from '../../../lib/poll';
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
   import { router } from '../../../lib/router.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { createStore } from './createStore.svelte';
@@ -18,6 +19,7 @@
     id: string;
   }
   let { id }: Props = $props();
+  const isPageActive = usePageActive();
 
   let missing = $state(false);
   let stopping = $state(false);
@@ -40,7 +42,7 @@
       meta = createStore.meta(jid);
       void createStore.refreshJob(jid).catch(() => (missing = true));
     });
-    const clock = pollWhileVisible(() => void (now = Date.now()), { ms: 5000, immediate: false });
+    const clock = pagePollWhileVisible(() => void (now = Date.now()), { ms: 5000, immediate: false }, isPageActive);
     return () => clock.stop();
   });
 

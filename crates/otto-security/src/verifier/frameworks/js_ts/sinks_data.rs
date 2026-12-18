@@ -118,7 +118,7 @@ pub(super) fn sql_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHi
 }
 
 fn is_query_builder(c: &Callee) -> bool {
-    let recv_l = c.recv().to_ascii_lowercase();
+    let recv_l = c.recv_lower();
     c.lower.contains("createquerybuilder(")
         || recv_l.ends_with("qb")
         || recv_l.contains("querybuilder")
@@ -132,9 +132,7 @@ fn orm_raw_sink(
     if m == "raw" && c.root() == "Prisma" {
         return sql("Tainted SQL fragment reaches Prisma.raw.");
     }
-    if m == "literal"
-        && (c.root() == "Sequelize" || c.recv().to_ascii_lowercase().contains("sequelize"))
-    {
+    if m == "literal" && (c.root() == "Sequelize" || c.recv_lower().contains("sequelize")) {
         return sql("Tainted SQL reaches Sequelize.literal.");
     }
     if KNEX_RAW_METHODS.contains(&m) {
@@ -155,20 +153,20 @@ fn driver_sql_sink(
     m: &str,
     sql: impl Fn(&'static str) -> Option<FrameworkSinkHit>,
 ) -> Option<FrameworkSinkHit> {
-    let recv_l = c.recv().to_ascii_lowercase();
+    let recv_l = c.recv_lower();
     let sqlite_exec = m == "exec"
-        && contains_any(&recv_l, &["db", "sqlite", "database", "sql", "duckdb"])
+        && contains_any(recv_l, &["db", "sqlite", "database", "sql", "duckdb"])
         && !recv_l.contains("ssh");
     // `sqlite3` `db.get(sql, params, cb)` — strictly scoped to SQLite/DB receivers, never generic
     // `client.get`, `redis.get`, `cache.get`, or `env.BUCKET.get`.
     let sqlite_get = m == "get"
-        && (matches!(recv_l.as_str(), "db" | "sqlite" | "sqlitedb" | "database")
+        && (matches!(recv_l, "db" | "sqlite" | "sqlitedb" | "database")
             || recv_l.contains("sqlite"))
         && is_db_receiver(c);
     // `@clickhouse/client` `clickhouse.command(sql)` / `chClient.command(sql)`.
     let clickhouse_cmd = m == "command" && recv_l.contains("clickhouse");
     // Cloudflare Workers D1 `env.DB.exec` / `env.D1.prepare`.
-    let d1_exec = m == "exec" && c.root() == "env" && matches!(recv_l.as_str(), "db" | "d1");
+    let d1_exec = m == "exec" && c.root() == "env" && matches!(recv_l, "db" | "d1");
     let db_method = sqlite_exec
         || sqlite_get
         || clickhouse_cmd
@@ -209,7 +207,7 @@ fn driver_sql_sink(
 ///   (mask 0), checking only the query string (`Index(0)`), so parameterized queries are safe.
 pub(super) fn nosql_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
     const RULE: &str = "otto.verifier.js.nosql-injection";
-    let recv_l = c.recv().to_ascii_lowercase();
+    let recv_l = c.recv_lower();
     if let Some(h) = mongo_sink(m, raw, RULE) {
         return Some(h);
     }
@@ -238,7 +236,7 @@ pub(super) fn nosql_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSink
     if m == "search"
         && (recv_l.contains("elastic")
             || recv_l.contains("opensearch")
-            || matches!(recv_l.as_str(), "es" | "esclient" | "osclient"))
+            || matches!(recv_l, "es" | "esclient" | "osclient"))
     {
         let sq = squash_ws(raw);
         let risky = raw.contains("script")
@@ -276,7 +274,7 @@ pub(super) fn nosql_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSink
     // `couchbase`: `cluster.query(n1ql, opts)` / `scope.query(n1ql, opts)` (arg 0 only).
     if m == "query"
         && c.n() >= 2
-        && (recv_l.contains("couchbase") || matches!(recv_l.as_str(), "cluster" | "scope"))
+        && (recv_l.contains("couchbase") || matches!(recv_l, "cluster" | "scope"))
     {
         if arg_text(raw, 0)
             .is_some_and(|a| is_tagged_template(&a) || is_object_or_array_literal(&a))

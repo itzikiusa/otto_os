@@ -27,7 +27,9 @@
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import { api, ApiError } from '../../lib/api/client';
   import { mergeMultiRunJob } from '../../lib/api/db-multirun-types';
-  import { pollWhileVisible, type Poller } from '../../lib/poll';
+  import type { Poller } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { runStatus } from '../../lib/status';
   import { toasts } from '../../lib/toast.svelte';
   import { database } from '../../lib/stores/database.svelte';
@@ -64,6 +66,7 @@
     onclose: () => void;
   }
   let { statement, onclose }: Props = $props();
+  const isPageActive = usePageActive();
 
   type Stage = 'setup' | 'preview' | 'confirm' | 'results';
   let stage = $state<Stage>('setup');
@@ -283,7 +286,7 @@
     // Fast while a run is young (most finish in seconds), then 2 s: a long
     // 200-target run no longer pulls the whole job ~75×/min for its lifetime.
     const since = Date.now();
-    poller = pollWhileVisible(
+    poller = pagePollWhileVisible(
       async (signal) => {
         // Only the runs that changed since the last answer (`?since=`), merged
         // by index — not all ≤200 items + targets every tick.
@@ -292,13 +295,8 @@
         job = j;
         if (j.status !== 'running') poller?.stop();
       },
-      {
-        get ms() {
-          return Date.now() - since > 30_000 ? 2000 : 800;
-        },
-        floorMs: 500,
-        immediate: false,
-      },
+      { get ms() { return Date.now() - since > 30_000 ? 2000 : 800; }, floorMs: 500, immediate: false },
+      isPageActive,
     );
   }
 
@@ -313,7 +311,7 @@
   }
 
   let openItem = $state<number | null>(null);
-  let detail = $state<DbMultiRunItemDetail | null>(null);
+  let detail = $state.raw<DbMultiRunItemDetail | null>(null);
   let detailError = $state<string | null>(null);
   async function showItem(index: number): Promise<void> {
     if (!job) return;

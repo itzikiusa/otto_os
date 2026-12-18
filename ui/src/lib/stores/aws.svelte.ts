@@ -113,7 +113,7 @@ class AwsStore {
     this.permLoading = {};
   }
 
-  status: AwsStatus | null = $state(null);
+  status: AwsStatus | null = $state.raw(null);
   /** Set when `/aws/status` itself fails (404 = daemon predates the module). */
   statusError = $state('');
   statusLoaded = $state(false);

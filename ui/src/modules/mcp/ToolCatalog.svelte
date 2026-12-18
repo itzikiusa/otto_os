@@ -235,7 +235,6 @@
     {#if win.top}<div style:height="{win.top}px" aria-hidden="true"></div>{/if}
     {#each rows.slice(win.start, win.end) as r (r.key)}
       {#if r.kind === 'cat'}
-        {@const subset = matchingTools(r.tools, filter)}
         <div class="tc-row tc-cat" data-testid="mcp-cat-{r.cat}">
           <button class="tc-fold" aria-expanded={r.open} disabled={!!filter.trim()} onclick={() => toggleOpen(r.cat)}>
             <Icon name={r.open ? 'chevronDown' : 'chevronRight'} size={12} />
@@ -243,8 +242,8 @@
             <span class="dim small">{r.on} of {r.total} on</span>
           </button>
           {#if r.open}
-            <ToolSelection scope={r.cat} compact count={subset.filter(t => t.enabled).length} total={subset.length}
-              disabled={off || pendingSearch} change={all => void setSelection(subset, all, filter ? `${r.cat} matching “${filter}”` : r.cat)} />
+            <ToolSelection scope={r.cat} compact count={r.subsetOn} total={r.subset.length}
+              disabled={off || pendingSearch} change={all => void setSelection(r.subset, all, filter ? `${r.cat} matching “${filter}”` : r.cat)} />
           {/if}
           <button class="icon-btn" aria-label="{r.cat}: turn on, off or auto-approve" title="{r.cat}: turn on, off or auto-approve" onclick={(e) => catMenu(e, r.cat, r.tools)}>
             <Icon name="more" size={14} />

@@ -34,6 +34,7 @@ export interface ParsedContextBadge {
   label: string; path?: string; line?: number;
 }
 
+const MENTION_COLLATOR = new Intl.Collator();
 const trimSlash = (p: string): string => (p === '/' ? '/' : p.replace(/\/+$/, ''));
 
 function baseName(p: string): string {
@@ -257,7 +258,7 @@ export function rankFileMentionItems(
   const targetLeaf = leafQuery || qLower;
   const cleanDirQ = dirQuery ? dirQuery.replace(/^(?:~\/|\.\.?\/)+/, '') : '';
 
-  const byKey = new Map<string, RankedFileMention>();
+  const byKey = new Map<string, Omit<RankedFileMention, 'nameParts'>>();
 
   for (let i = 0; i < items.length; i++) {
     const raw = items[i];
@@ -323,7 +324,7 @@ export function rankFileMentionItems(
     const dirSlash = displayBase.lastIndexOf('/');
     const dirHint = dirSlash > 0 ? displayBase.slice(0, dirSlash) : isDir ? 'Folder' : '';
     const key = `${isDir ? 'd' : 'f'}:${cleanPath}`;
-    const candidate: RankedFileMention = {
+    const candidate: Omit<RankedFileMention, 'nameParts'> = {
       key,
       path: cleanPath,
       name: isDir ? `${name}/` : name,
@@ -333,16 +334,17 @@ export function rankFileMentionItems(
       isDir,
       openTab: Boolean(raw.openTab),
       score,
-      nameParts: highlightSegments(isDir ? `${name}/` : name, leafQuery || qClean),
     };
 
     const prev = byKey.get(key);
     if (!prev || candidate.score > prev.score) byKey.set(key, candidate);
   }
 
+  const hlQuery = leafQuery || qClean;
   return [...byKey.values()]
-    .sort((a, b) => b.score - a.score || a.display.localeCompare(b.display))
-    .slice(0, limit);
+    .sort((a, b) => b.score - a.score || MENTION_COLLATOR.compare(a.display, b.display))
+    .slice(0, limit)
+    .map((c) => ({ ...c, nameParts: highlightSegments(c.name, hlQuery) }));
 }
 
 export function buildUnifiedMentionResults(opts: {

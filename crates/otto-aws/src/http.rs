@@ -637,6 +637,56 @@ fn attachment_name(key: &str) -> String {
     }
 }
 
+/// Build a valid RFC 5987 `Content-Disposition` header value for an S3 object
+/// key, preserving `inline` vs `attachment` even when the filename contains
+/// non-ASCII characters (e.g. macOS screenshot `\u{202f}` or Hebrew/CJK names).
+fn s3_content_disposition(inline: bool, key: &str) -> String {
+    let kind = if inline { "inline" } else { "attachment" };
+    let raw = attachment_name(key);
+    let ascii: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii()
+                && (0x20..=0x7e).contains(&(ch as u8))
+                && !matches!(ch, '"' | '\\' | ';')
+            {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if raw.is_ascii() {
+        format!("{kind}; filename=\"{ascii}\"")
+    } else {
+        let mut encoded = String::with_capacity(raw.len() * 3);
+        for b in raw.as_bytes() {
+            if b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'&'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+            {
+                encoded.push(*b as char);
+            } else {
+                use std::fmt::Write;
+                let _ = write!(&mut encoded, "%{b:02X}");
+            }
+        }
+        format!("{kind}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+    }
+}
+
 /// GET /aws/accounts/{id}/s3/buckets/{bucket}/download?key= — AwsS3:View.
 /// Streams `aws s3 cp s3://… -`; the child dies with the response body.
 async fn s3_download(
@@ -668,11 +718,7 @@ async fn s3_download(
             .clone()
             .unwrap_or_else(|| "application/octet-stream".into())
     };
-    let disposition = format!(
-        "{}; filename=\"{}\"",
-        if inline { "inline" } else { "attachment" },
-        attachment_name(&q.key)
-    );
+    let disposition = s3_content_disposition(inline, &q.key);
     let mut resp = Response::new(dl.body);
     let h = resp.headers_mut();
     h.insert(
@@ -681,7 +727,11 @@ async fn s3_download(
     );
     h.insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&disposition).unwrap_or(HeaderValue::from_static("attachment")),
+        HeaderValue::from_str(&disposition).unwrap_or(HeaderValue::from_static(if inline {
+            "inline"
+        } else {
+            "attachment"
+        })),
     );
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(dl.head.size));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -818,9 +868,10 @@ async fn spool_and_upload(
         }
     }
     let _cleanup = Cleanup(tmp.clone());
-    let mut file = tokio::fs::File::create(&tmp)
+    let file = tokio::fs::File::create(&tmp)
         .await
         .map_err(|e| Error::Internal(format!("create upload spool file: {e}")))?;
+    let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut size: u64 = 0;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
@@ -832,14 +883,16 @@ async fn spool_and_upload(
                 s3::UPLOAD_CAP / (1024 * 1024 * 1024)
             )));
         }
-        file.write_all(&chunk)
+        writer
+            .write_all(&chunk)
             .await
             .map_err(|e| Error::Internal(format!("write upload spool file: {e}")))?;
     }
-    file.flush()
+    writer
+        .flush()
         .await
         .map_err(|e| Error::Internal(format!("flush upload spool file: {e}")))?;
-    drop(file);
+    drop(writer);
     s3::upload_file(svc, a, bucket, key, &tmp, content_type, region).await?;
     Ok(size)
 }
@@ -1682,6 +1735,19 @@ mod tests {
         assert_eq!(attachment_name("weird\"name\n.txt"), "weirdname.txt");
         assert_eq!(attachment_name("dir/"), "dir");
         assert_eq!(attachment_name("\"\""), "download");
+    }
+
+    #[test]
+    fn s3_content_disposition_encodes_non_ascii_and_preserves_inline() {
+        let mac = s3_content_disposition(true, "shots/Screenshot 2026\u{202f}AM.png");
+        assert!(mac.starts_with("inline; filename=\""), "{mac}");
+        assert!(mac.contains("filename*=UTF-8''"), "{mac}");
+        assert!(HeaderValue::from_str(&mac).is_ok(), "{mac}");
+
+        let heb = s3_content_disposition(false, "docs/דוח.pdf");
+        assert!(heb.starts_with("attachment; filename=\""), "{heb}");
+        assert!(heb.contains("filename*=UTF-8''"), "{heb}");
+        assert!(HeaderValue::from_str(&heb).is_ok(), "{heb}");
     }
 
     #[test]

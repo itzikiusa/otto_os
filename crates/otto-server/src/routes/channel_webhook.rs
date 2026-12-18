@@ -113,7 +113,7 @@ fn extract_key(headers: &HeaderMap) -> Option<String> {
 /// Constant-time byte equality that does not early-return on length mismatch:
 /// hashes both inputs with SHA-256 and compares all 32 digest bytes in a
 /// fixed-length loop so key validation does not leak key length via timing.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     let da = Sha256::digest(a);
     let db = Sha256::digest(b);
     let mut diff = 0u8;
@@ -126,7 +126,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// Resolve the rate-limit client key from the host guard's verified
 /// [`ClientIp`] extension (never raw `X-Forwarded-For` / `X-Real-Ip` headers,
 /// which an unauthenticated caller can spoof to evade or flood throttles).
-fn client_ip_key(client: Option<&ClientIp>) -> String {
+pub(crate) fn client_ip_key(client: Option<&ClientIp>) -> String {
     client
         .map(|c| c.ip.to_string())
         .unwrap_or_else(|| "unknown".to_string())
@@ -172,11 +172,12 @@ pub(crate) async fn webhook_key_guard(
             )))
         }
         Err(e) => {
+            tracing::error!(workspace_id = %ws_id, "webhook lookup failed: {e}");
             return Err(Box::new(problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                &e.to_string(),
-            )))
+                &e.public_message(),
+            )));
         }
     };
     // Per-webhook keychain read: cached, and a miss runs off the async worker
@@ -354,5 +355,28 @@ mod tests {
         };
         assert_eq!(client_ip_key(Some(&verified)), "203.0.113.9");
         assert_eq!(client_ip_key(None), "unknown");
+    }
+
+    #[tokio::test]
+    async fn webhook_key_guard_scrubs_internal_store_errors_on_500() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = crate::test_support::mem_pool().await;
+        // Drop integrations table so ctx.integrations_store.get returns Error::Internal with SQLite details.
+        sqlx::query("DROP TABLE workspace_integrations")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let ctx = ServerCtx::for_tests(&pool, tmp.path().join("data")).await;
+        let resp = webhook_key_guard(&ctx, &"ws-err-test".into(), &HeaderMap::new(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains("internal server error"), "{body}");
+        assert!(
+            !body.contains("no such table"),
+            "internal error leaked: {body}"
+        );
     }
 }

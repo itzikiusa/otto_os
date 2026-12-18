@@ -13,7 +13,7 @@ use tokio::process::Command;
 
 use crate::toolchains_catalog::{CatalogSdkEntry, TargetOs, TargetPlatform};
 
-use super::installer::download_https_to_file_capped;
+use super::installer::{download_https_to_file_capped, swap_staging_into_dest};
 use super::llvm_manifest::{llvm_for, Compression, LlvmAsset};
 use super::ToolchainManager;
 
@@ -41,7 +41,9 @@ pub(super) async fn install_llvm_local(
             )
         })?;
     let sdkroot = preflight(asset, root).await?;
-    let archive = root.join(".downloads").join(asset.asset);
+    let archive = root
+        .join(".downloads")
+        .join(format!("{job_id}-{}", asset.asset));
     let staging = root.join("cpp").join(format!(".staging-{job_id}"));
     let res = install_steps(
         mgr, job_id, root, asset, &entry.url, &archive, &staging, sdkroot,
@@ -136,8 +138,7 @@ async fn install_steps(
     tokio::fs::create_dir_all(root.join("cpp/sdks"))
         .await
         .map_err(|e| e.to_string())?;
-    let _ = tokio::fs::remove_dir_all(&dest).await;
-    tokio::fs::rename(&home, &dest)
+    swap_staging_into_dest(&home, &dest)
         .await
         .map_err(|e| format!("move LLVM into {}: {e}", dest.display()))?;
     mgr.log_progress(job_id, 99, format!("LLVM {} installed", asset.version));

@@ -79,7 +79,7 @@
     router.go(monitorPath(clusterId));
   }
 
-  let metrics = $state<K8sPodMetrics | null>(null);
+  let metrics = $state.raw<K8sPodMetrics | null>(null);
   let available = $state(true);
   let loading = $state(true);
   let error = $state('');

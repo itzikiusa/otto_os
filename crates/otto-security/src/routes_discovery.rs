@@ -400,23 +400,16 @@ fn scan_go_route_packages(
     let mut results: Vec<(usize, Vec<DiscoveredEndpoint>)> = Vec::with_capacity(work.len());
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
-        for chunk in work.chunks(chunk_size) {
+        for chunk in work.chunks_mut(chunk_size) {
             handles.push(scope.spawn(move || {
                 let mut local_out = Vec::with_capacity(chunk.len());
                 for w in chunk {
-                    let mut merged = Vec::with_capacity(w.files.len() + w.siblings.len());
-                    for f in &w.files {
-                        merged.push(GoPackageFile {
-                            rel_str: f.rel_str.clone(),
-                            content: f.content.clone(),
-                        });
-                    }
-                    for (rel_str, abs_path) in &w.siblings {
-                        if let Ok(content) = std::fs::read_to_string(abs_path) {
-                            merged.push(GoPackageFile {
-                                rel_str: rel_str.clone(),
-                                content,
-                            });
+                    let mut merged = std::mem::take(&mut w.files);
+                    let siblings = std::mem::take(&mut w.siblings);
+                    merged.reserve(siblings.len());
+                    for (rel_str, abs_path) in siblings {
+                        if let Ok(content) = std::fs::read_to_string(&abs_path) {
+                            merged.push(GoPackageFile { rel_str, content });
                         }
                     }
                     merged.sort_by(|a, b| a.rel_str.cmp(&b.rel_str));

@@ -384,10 +384,21 @@ impl Installer {
         let tmp = data_dir.join("tmp").join("aws-install");
         std::fs::create_dir_all(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
         let pkg = tmp.join("AWSCLIV2.pkg");
-        self.append_log(&format!("$ curl -fsSL -o {} {PKG_URL}", pkg.display()));
+        self.append_log(&format!(
+            "$ curl --proto =https --tlsv1.2 -fsSL -o {} {PKG_URL}",
+            pkg.display()
+        ));
         self.step(
             Path::new("curl"),
-            &["-fsSL", "-o", &pkg.to_string_lossy(), PKG_URL],
+            &[
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "-fsSL",
+                "-o",
+                &pkg.to_string_lossy(),
+                PKG_URL,
+            ],
             None,
         )
         .await?;

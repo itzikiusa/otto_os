@@ -1,3 +1,14 @@
+<script lang="ts" module>
+  const CHART_FULL_FMT = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+</script>
+
 <script lang="ts">
   // Generic time-series chart — hand-rolled inline SVG, no charting dependency
   // (sibling of modules/database/Chart.svelte, which stays QueryResult-bound).
@@ -46,14 +57,6 @@
   const PAD = { l: 44, r: 10, t: 10, b: 22 };
 
   // ── formatting ─────────────────────────────────────────────────────────────
-  const CHART_FULL_FMT = new Intl.DateTimeFormat(undefined, {
-    year: 'numeric',
-    month: 'numeric',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-    second: '2-digit',
-  });
   const fmt = (v: number) => formatMetric(v, unit);
   const fmtTick = formatTimeTick;
   function fmtFull(t: number): string {

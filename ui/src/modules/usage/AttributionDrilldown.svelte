@@ -16,6 +16,7 @@
   import type { AttributionQuery, AttributionRow, AttributionDim } from './types';
   import { DIM_LABELS } from './types';
   import { formatCount, formatUsd } from '../../lib/metric-format';
+  import { INT_FMT } from '../../lib/dateFmt';
   import { TableWindow } from '../../lib/tableWindow.svelte';
 
   // The current look-back window; `onrows` hands the rows and dimension shown
@@ -204,7 +205,7 @@
               </td>
               {#if estimate}<td class="col-cost">{formatUsd(r.cost_usd)}</td>{/if}
               <td class="col-pct dim-pct">{share}%</td>
-              <td class="col-tokens" title="{r.tokens.toLocaleString()} tokens">{formatCount(r.tokens)}</td>
+              <td class="col-tokens" title="{INT_FMT.format(r.tokens)} tokens">{formatCount(r.tokens)}</td>
               <td class="col-sessions">{r.sessions}</td>
               <td class="col-copy">
                 <button

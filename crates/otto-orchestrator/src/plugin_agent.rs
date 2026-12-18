@@ -114,6 +114,66 @@ impl Orchestrator {
     }
 }
 
+const MAX_CODEX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(unix)]
+struct KillGroup(Option<u32>);
+
+#[cfg(unix)]
+impl KillGroup {
+    fn new(pid: Option<u32>) -> Self {
+        Self(pid)
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.0.take() {
+            if let Ok(pgid) = i32::try_from(pid) {
+                if pgid > 0 {
+                    // SAFETY: child was spawned with `process_group(0)` so `pgid == child_pid`.
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+#[cfg(not(unix))]
+struct KillGroup;
+
+#[cfg(not(unix))]
+impl KillGroup {
+    fn new(_pid: Option<u32>) -> Self {
+        Self
+    }
+
+    fn kill_now(&mut self) {}
+}
+
+async fn read_file_capped(path: &Path, cap: usize) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await?;
+    let mut buf = Vec::new();
+    file.take(cap as u64).read_to_end(&mut buf).await?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// One-shot headless codex run: `codex exec` with a read-only sandbox and
 /// `--output-last-message` so the reply is read from a file instead of parsing
 /// the streamed TUI output. 10-minute hard cap.
@@ -127,6 +187,7 @@ async fn run_codex_exec(prompt: &str, cwd: &str, model: Option<&str>) -> otto_co
         .unwrap_or_else(|| "codex".to_string());
     let out_file =
         std::env::temp_dir().join(format!("otto-plugin-codex-{}.txt", uuid::Uuid::new_v4()));
+    let _tmp_guard = TempFileGuard(out_file.clone());
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.arg("exec")
         .arg("--skip-git-repo-check")
@@ -141,6 +202,8 @@ async fn run_codex_exec(prompt: &str, cwd: &str, model: Option<&str>) -> otto_co
         // The timeout below drops the wait future: without this the timed-out
         // `codex exec` ran on unsupervised (and kept burning tokens).
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
         cmd.arg("--model").arg(m);
     }
@@ -150,17 +213,20 @@ async fn run_codex_exec(prompt: &str, cwd: &str, model: Option<&str>) -> otto_co
     let child = cmd
         .spawn()
         .map_err(|e| otto_core::Error::Upstream(format!("spawn {bin}: {e}")))?;
+    let mut pg = KillGroup::new(child.id());
     let out = match tokio::time::timeout(Duration::from_secs(600), child.wait_with_output()).await {
-        Ok(r) => r.map_err(|e| otto_core::Error::Upstream(format!("codex exec: {e}")))?,
+        Ok(r) => {
+            pg.kill_now();
+            r.map_err(|e| otto_core::Error::Upstream(format!("codex exec: {e}")))?
+        }
         Err(_) => {
-            let _ = tokio::fs::remove_file(&out_file).await;
+            pg.kill_now();
             return Err(otto_core::Error::Upstream("codex exec timed out".into()));
         }
     };
-    let text = tokio::fs::read_to_string(&out_file)
+    let text = read_file_capped(&out_file, MAX_CODEX_OUTPUT_BYTES)
         .await
         .unwrap_or_default();
-    let _ = tokio::fs::remove_file(&out_file).await;
     if !out.status.success() && text.trim().is_empty() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(otto_core::Error::Upstream(format!(
@@ -279,5 +345,19 @@ mod tests {
         let p = std::env::temp_dir().join(format!("otto-plugin-agent-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[tokio::test]
+    async fn temp_file_guard_and_capped_read_enforce_cleanup_and_limit() {
+        let dir = tempfile_dir();
+        let f = dir.join("big.txt");
+        {
+            let _guard = TempFileGuard(f.clone());
+            std::fs::write(&f, "a".repeat(256)).unwrap();
+            let capped = read_file_capped(&f, 64).await.unwrap();
+            assert_eq!(capped.len(), 64);
+        }
+        assert!(!f.exists(), "TempFileGuard must unlink on drop");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

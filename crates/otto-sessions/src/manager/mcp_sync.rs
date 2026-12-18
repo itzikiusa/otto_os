@@ -233,7 +233,7 @@ impl SessionManager {
             // the browser only.
             // pi 0.x has no `registerMcpServer`: give it nothing and say so.
             "pi" if self.pi_major().await == Some(0) => {
-                let _ = std::fs::remove_file(pi_mcp_extension_path(&session.id));
+                let _ = tokio::fs::remove_file(pi_mcp_extension_path(&session.id)).await;
                 Vec::new()
             }
             "pi" => {
@@ -256,7 +256,7 @@ impl SessionManager {
                         }
                     },
                     None => {
-                        let _ = std::fs::remove_file(&path);
+                        let _ = tokio::fs::remove_file(&path).await;
                         Vec::new()
                     }
                 }

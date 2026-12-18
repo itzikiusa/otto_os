@@ -2869,6 +2869,42 @@ pub enum Feature {
 }
 
 impl Feature {
+    /// All product features in a stable iteration order.
+    pub const ALL: &'static [Self] = &[
+        Self::Agents,
+        Self::Connections,
+        Self::Database,
+        Self::Git,
+        Self::Issues,
+        Self::Product,
+        Self::ApiClient,
+        Self::Workflows,
+        Self::Channels,
+        Self::SkillEval,
+        Self::Skills,
+        Self::Insights,
+        Self::Usage,
+        Self::SelfImprovement,
+        Self::Context,
+        Self::Settings,
+        Self::Users,
+        Self::Canvas,
+        Self::Design,
+        Self::Mcp,
+        Self::ScheduledTasks,
+        Self::Browser,
+        Self::Aws,
+        Self::AwsS3,
+        Self::AwsSqs,
+        Self::AwsEc2,
+        Self::AwsAthena,
+        Self::AwsEks,
+        Self::AwsRds,
+        Self::Kubernetes,
+        Self::Containers,
+        Self::Ci,
+    ];
+
     /// Parse from the snake_case string stored in SQLite / JSON.
     pub fn parse(s: &str) -> Option<Self> {
         match s {

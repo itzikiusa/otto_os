@@ -597,11 +597,11 @@
   let amendSubject = $state('');
   $effect(() => {
     if (!amend) return;
-    const id = repoId;
-    amendSubject = '';
+    const id = repoId; void status.branch; void status.ahead; let live = true; amendSubject = '';
     void api.get<CommitInfo[]>(`/repos/${encodeURIComponent(id)}/log?limit=1&skip=0`).then((commits) => {
-      if (amend && id === repoId) amendSubject = commits[0]?.subject ?? '';
+      if (live && amend && id === repoId) amendSubject = commits[0]?.subject ?? '';
     }).catch(() => {});
+    return () => { live = false; };
   });
   // Run the costly --contains walk only while amending, then only if HEAD may have moved.
   let headRemotes = $state.raw<string[] | null>(null);

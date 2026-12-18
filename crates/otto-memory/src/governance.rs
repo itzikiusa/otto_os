@@ -189,14 +189,24 @@ impl MemoryService {
         if let Some(r) = self.remote_client() {
             return r.merge(ws, &req).await.map(|resp| resp.memory);
         }
-        // Load the first source to inherit metadata.
-        let first = self.repo().get(ws, &req.ids[0]).await?;
+        // Batch-load all source memories once to inherit metadata and validate
+        // visibility/existence without N point queries.
         // A merge must not widen the visibility of any source, including a
-        // private row appearing after a shared first row. Validate every source
-        // before creating the destination or recording provenance.
+        // private row appearing after a shared first row.
+        let sources = self.repo().get_many(ws, &req.ids).await?;
+        let by_id: std::collections::HashMap<&str, &Memory> =
+            sources.iter().map(|m| (m.id.as_str(), m)).collect();
+        let first = by_id
+            .get(req.ids[0].as_str())
+            .copied()
+            .ok_or_else(|| Error::NotFound("memory".into()))?;
         let mut visibility = first.visibility.clone();
         for id in &req.ids[1..] {
-            if self.repo().get(ws, id).await?.visibility != "shared" {
+            let src = by_id
+                .get(id.as_str())
+                .copied()
+                .ok_or_else(|| Error::NotFound("memory".into()))?;
+            if src.visibility != "shared" {
                 visibility = "private".into();
             }
         }
@@ -316,10 +326,18 @@ impl MemoryService {
             .record_split(ws, mid, &child_ids, &prov_str)
             .await?;
 
-        // Re-fetch to get updated provenance columns.
-        let mut refreshed = Vec::with_capacity(children.len());
+        // Re-fetch in one batched query to get updated provenance columns,
+        // preserving child_ids order.
+        let fetched = self.repo().get_many(ws, &child_ids).await?;
+        let mut by_id: std::collections::HashMap<String, Memory> =
+            fetched.into_iter().map(|m| (m.id.clone(), m)).collect();
+        let mut refreshed = Vec::with_capacity(child_ids.len());
         for id in &child_ids {
-            refreshed.push(self.repo().get(ws, id).await?);
+            refreshed.push(
+                by_id
+                    .remove(id)
+                    .ok_or_else(|| Error::NotFound("memory".into()))?,
+            );
         }
         Ok(SplitResp {
             memories: refreshed,

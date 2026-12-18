@@ -6,8 +6,7 @@
   // usage recorded → no token pieces.
   import { fmtDuration, fmtTokens, usageParts } from './format';
   import type { TurnUsage } from '../../../lib/api/types';
-
-  const USAGE_INT_FMT = new Intl.NumberFormat();
+  import { INT_FMT } from '../../../lib/dateFmt';
 
   interface Props {
     usage: TurnUsage | null;
@@ -30,7 +29,7 @@
     {#if dur}<span class="u-dur" title="How long the agent worked on this response">{dur}</span>{/if}
     {#if model}<span class="u-model mono" title="Model">{model}</span>{/if}
     {#each parts as p (p.key)}
-      <span class="u-part u-{p.key}" title={`${p.title}: ${USAGE_INT_FMT.format(p.value)}${p.key === 'cache_read' && cacheHitPct != null ? ` (${cacheHitPct}% cache hit)` : ''}`} data-part={p.key}>
+      <span class="u-part u-{p.key}" title={`${p.title}: ${INT_FMT.format(p.value)}${p.key === 'cache_read' && cacheHitPct != null ? ` (${cacheHitPct}% cache hit)` : ''}`} data-part={p.key}>
         <span class="u-dot" aria-hidden="true"></span>{fmtTokens(p.value) || '0'} <span class="u-lbl">{p.label}{#if p.key === 'cache_read' && cacheHitPct != null} ({cacheHitPct}%){/if}</span>
       </span>
     {/each}

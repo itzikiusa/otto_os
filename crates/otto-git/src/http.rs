@@ -897,9 +897,7 @@ async fn update_account(
     Json(req): Json<UpdateGitAccountReq>,
 ) -> ApiResult<Json<GitAccount>> {
     let account = s.store().get_account(&id).await?;
-    if account.user_id != user.0.id && !user.0.is_root {
-        return Err(Error::Forbidden("not the account owner".into()).into());
-    }
+    authorize_owner(&account, &user.0)?;
 
     // Merge: absent field keeps current value; present field overwrites.
     let label = req.label.as_deref().unwrap_or(&account.label);
@@ -976,9 +974,7 @@ async fn delete_account(
     Path(id): Path<Id>,
 ) -> ApiResult<StatusCode> {
     let account = s.store().get_account(&id).await?;
-    if account.user_id != user.0.id && !user.0.is_root {
-        return Err(Error::Forbidden("not the account owner".into()).into());
-    }
+    authorize_owner(&account, &user.0)?;
     let _ = otto_core::secrets::delete_async(s.secrets(), &account.token_ref).await;
     s.store().delete_account(&id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -999,11 +995,16 @@ fn test_resp(r: Result<crate::providers::TokenCheck>) -> GitAccountTestResp {
             error: None,
             warning: t.warning,
         },
-        Err(e) => GitAccountTestResp {
-            ok: false,
-            error: Some(e.to_string()),
-            ..Default::default()
-        },
+        Err(e) => {
+            if matches!(e, Error::Internal(_)) {
+                tracing::error!(error = %e, "git account token verification internal error");
+            }
+            GitAccountTestResp {
+                ok: false,
+                error: Some(e.public_message()),
+                ..Default::default()
+            }
+        }
     }
 }
 
@@ -1074,9 +1075,7 @@ async fn remote_repos(
     Query(q): Query<RemoteReposQuery>,
 ) -> ApiResult<Json<Vec<RemoteRepoSummary>>> {
     let account = s.store().get_account(&id).await?;
-    if account.user_id != user.0.id && !user.0.is_root {
-        return Err(Error::Forbidden("not the account owner".into()).into());
-    }
+    authorize_owner(&account, &user.0)?;
     let namespace = account
         .namespace
         .as_deref()

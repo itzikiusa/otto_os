@@ -3,6 +3,8 @@
 // so the renderer stays focused on the windowed row model.
 import type { FileDiff } from '../../lib/api/types';
 
+const DIFF_PATH_COLLATOR = new Intl.Collator();
+
 /** Persisted PR diff preference keys. */
 export const PREF_TREE = 'otto_pr_tree';
 export const PREF_HIDE_TESTS = 'otto_pr_hide_tests';
@@ -81,9 +83,9 @@ export function buildNavTree(files: readonly FileDiff[]): NavDir {
       n = child;
     }
     const dirs = [...n.dirs.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
+      .sort(([a], [b]) => DIFF_PATH_COLLATOR.compare(a, b))
       .map(([k, child]) => emit(child, k, pth === '' ? k : `${pth}/${k}`));
-    const fs = [...n.files].sort((a, b) => a.path.localeCompare(b.path));
+    const fs = [...n.files].sort((a, b) => DIFF_PATH_COLLATOR.compare(a.path, b.path));
     return { label: lbl, path: pth, dirs, files: fs };
   };
   return emit(root, '', '');

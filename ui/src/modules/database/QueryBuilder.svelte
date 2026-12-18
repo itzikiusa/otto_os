@@ -502,16 +502,16 @@
   // ── Columns on cards ↔ SELECT items ─────────────────────────────────────────
   /** `alias.column` (a GROUP BY ordinal: the number as written) — option keys and chip labels. */
   const refKey = (r: GroupItem): string => ('kind' in r ? String(r.n) : `${r.alias}.${r.column}`);
-  const selectedColKeys = $derived(new Set(clauses.select.flatMap((s) => (s.kind === 'column' ? [`${s.ref.alias}\0${s.ref.column}`] : []))));
-  const isSelected = (alias: string, column: string): boolean => selectedColKeys.has(`${alias}\0${column}`);
+  const selState = $derived.by(() => {
+    const keys = new Set<string>(), counts = new Map<string, number>();
+    for (const s of clauses.select) if (s.kind === 'column') { keys.add(`${s.ref.alias}\0${s.ref.column}`); counts.set(s.ref.alias, (counts.get(s.ref.alias) ?? 0) + 1); }
+    return { keys, counts };
+  });
+  const isSelected = (alias: string, column: string): boolean => selState.keys.has(`${alias}\0${column}`);
   function toggleCol(alias: string, column: string): void {
-    if (isSelected(alias, column)) {
-      clauses.select = clauses.select.filter(
-        (s) => !(s.kind === 'column' && s.ref.alias === alias && s.ref.column === column),
-      );
-    } else {
-      clauses.select = [...clauses.select, { kind: 'column', id: nid('s'), ref: { alias, column } }];
-    }
+    clauses.select = isSelected(alias, column)
+      ? clauses.select.filter((s) => !(s.kind === 'column' && s.ref.alias === alias && s.ref.column === column))
+      : [...clauses.select, { kind: 'column', id: nid('s'), ref: { alias, column } }];
   }
   function selectAllOf(t: CardTable, on: boolean): void {
     const rest = clauses.select.filter((s) => !(s.kind === 'column' && s.ref.alias === t.alias));
@@ -1058,8 +1058,8 @@
             {/each}
 
             {#each tables as t, ti (t.uid)}
-              {@const nSel = clauses.select.filter((s) => s.kind === 'column' && s.ref.alias === t.alias).length}
               {#if !culled.has(t.uid)}
+              {@const nSel = selState.counts.get(t.alias) ?? 0}
               <div class="node" id="qb-card-{t.uid}" role="group" aria-label="{t.table}{t.alias !== t.table ? ` ${t.alias}` : ''}" class:base={ti === 0} class:kb={kb?.uid === t.uid && kb.col === null} class:join-src={kbJoin?.uid === t.uid} style="left:{cardX(t)}px; top:{cardY(t)}px; width:{CARD_W}px">
                 <!-- Pointer-only move handle (the canvas lays cards out on its own;
                      moving is cosmetic), so the head stays presentational. -->

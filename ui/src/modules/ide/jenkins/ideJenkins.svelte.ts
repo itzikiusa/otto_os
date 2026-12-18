@@ -41,6 +41,7 @@ class IdeJenkins {
   catalogBusy = $state(false);
   private catalogFor: string | null | undefined = undefined;
   private catalogAt = 0;
+  private catalogSeq = 0;
   private loading: Promise<void> | null = null;
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private latest = new Map<string, string>();
@@ -87,22 +88,23 @@ class IdeJenkins {
     await this.load();
     const id = this.controller?.id ?? null;
     if (!refresh && id === this.catalogFor && Date.now() - this.catalogAt < CATALOG_CHECK_MS) return;
+    const seq = ++this.catalogSeq;
     this.catalogFor = id;
     this.catalogAt = Date.now();
     setJenkinsLspController(id);
-    if (!id) { this.catalog = null; return; }
+    if (!id) { this.catalog = null; this.catalogBusy = false; return; }
     this.catalogBusy = true;
     try {
       const meta = await jenkinsApi.catalog(id, refresh);
-      if (this.catalogFor !== id) return;
+      if (seq !== this.catalogSeq || this.catalogFor !== id) return;
       this.catalog = meta;
       setJenkinsLspController(id); // the server re-reads the (possibly new) file
       if (refresh && meta.error) toasts.error('Couldn’t refresh the step catalogue', meta.error);
       else if (refresh) toasts.success('Step catalogue refreshed', `${meta.steps} steps${meta.changed ? ' — the plugins changed it' : ', unchanged'}`);
     } catch (e) {
-      if (this.catalogFor === id) this.catalog = { source: 'baseline', jenkins_version: '', steps: 0, changed: false, error: errorText(e) };
+      if (seq === this.catalogSeq && this.catalogFor === id) this.catalog = { source: 'baseline', jenkins_version: '', steps: 0, changed: false, error: errorText(e) };
     } finally {
-      this.catalogBusy = false;
+      if (seq === this.catalogSeq && this.catalogFor === id) this.catalogBusy = false;
     }
   }
 

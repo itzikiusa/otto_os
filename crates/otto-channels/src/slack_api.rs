@@ -419,6 +419,8 @@ impl SlackApi {
         method: &str,
         params: &[(&str, String)],
     ) -> SlackResult<(Value, Option<String>)> {
+        otto_netguard::require_tls_or_loopback(&self.base)
+            .map_err(|e| SlackError::new(method, e))?;
         let url = format!("{}/{method}", self.base);
         for attempt in 0..2 {
             let resp = self

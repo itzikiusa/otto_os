@@ -145,11 +145,11 @@ pub(crate) fn jsts_sanitizer_mask(
 ) -> Option<u16> {
     let c = Callee::parse(func_txt);
     let m = method_or(&c, mname);
-    let recv_l = c.recv().to_ascii_lowercase();
-    if is_xss_sanitizer(&c, m, &recv_l, imports) {
+    let recv_l = c.recv_lower();
+    if is_xss_sanitizer(&c, m, recv_l, imports) {
         return Some(CWE_MASK_XSS);
     }
-    if is_sqli_sanitizer(&c, m, &recv_l, imports) {
+    if is_sqli_sanitizer(&c, m, recv_l, imports) {
         return Some(CWE_MASK_SQLI);
     }
     // --- Shell argument quoting ----------------------------------------------------------

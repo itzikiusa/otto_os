@@ -1616,6 +1616,38 @@ impl McpApprovalRepo {
         Ok(rows.iter().map(row_to_approval).collect())
     }
 
+    /// Pending approvals across multiple sessions in one batched query
+    /// (ordered oldest first by `created_at`).
+    pub async fn pending_for_sessions(&self, session_ids: &[Id]) -> Result<Vec<McpApproval>> {
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = fmt(Utc::now());
+        let mut out = Vec::new();
+        for chunk in session_ids.chunks(400) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT * FROM mcp_approvals WHERE status = 'pending' AND requested_by_session_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id.as_str());
+            }
+            qb.push(") AND (expires_at IS NULL OR expires_at > ")
+                .push_bind(&now)
+                .push(") ORDER BY created_at");
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("pending approvals"))?;
+            out.extend(rows.iter().map(row_to_approval));
+        }
+        if session_ids.len() > 400 {
+            out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        }
+        Ok(out)
+    }
+
     /// Read recent card statuses together with outstanding cards aged out of
     /// the activity ring. Both collections fit in one bounded statement.
     pub async fn personal_agent_activity_approvals(

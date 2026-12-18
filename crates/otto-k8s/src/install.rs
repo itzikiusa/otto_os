@@ -288,10 +288,16 @@ impl Installer {
         let tmp_dir = tempdir_in(&bin_dir)?;
         let result = match tool {
             Tool::Kubectl => {
-                self.append_log(tool, "$ curl -fsSL https://dl.k8s.io/release/stable.txt");
+                self.append_log(
+                    tool,
+                    "$ curl --proto =https --tlsv1.2 -fsSL https://dl.k8s.io/release/stable.txt",
+                );
                 let stable = cli::run(
                     "curl",
                     &[
+                        "--proto".into(),
+                        "=https".into(),
+                        "--tlsv1.2".into(),
                         "-fsSL".into(),
                         "https://dl.k8s.io/release/stable.txt".into(),
                     ],
@@ -304,16 +310,30 @@ impl Installer {
                 .stdout
                 .trim()
                 .to_string();
-                if stable.is_empty() || !stable.starts_with('v') {
+                if !is_valid_k8s_stable_version(&stable) {
                     return Err(format!("unexpected stable version marker {stable:?}"));
                 }
                 let url = format!("https://dl.k8s.io/release/{stable}/bin/darwin/{arch}/kubectl");
                 let tmp = tmp_dir.join("kubectl");
-                self.append_log(tool, &format!("$ curl -fsSL -o {} {url}", tmp.display()));
+                self.append_log(
+                    tool,
+                    &format!(
+                        "$ curl --proto =https --tlsv1.2 -fsSL -o {} {url}",
+                        tmp.display()
+                    ),
+                );
                 self.run_logged(
                     tool,
                     "curl",
-                    &["-fsSL", "-o", &tmp.to_string_lossy(), &url],
+                    &[
+                        "--proto",
+                        "=https",
+                        "--tlsv1.2",
+                        "-fsSL",
+                        "-o",
+                        &tmp.to_string_lossy(),
+                        &url,
+                    ],
                     Duration::from_secs(600),
                 )
                 .await?;
@@ -329,12 +349,23 @@ impl Installer {
                 let tarball = tmp_dir.join("k9s.tar.gz");
                 self.append_log(
                     tool,
-                    &format!("$ curl -fsSL -o {} {url}", tarball.display()),
+                    &format!(
+                        "$ curl --proto =https --tlsv1.2 -fsSL -o {} {url}",
+                        tarball.display()
+                    ),
                 );
                 self.run_logged(
                     tool,
                     "curl",
-                    &["-fsSL", "-o", &tarball.to_string_lossy(), &url],
+                    &[
+                        "--proto",
+                        "=https",
+                        "--tlsv1.2",
+                        "-fsSL",
+                        "-o",
+                        &tarball.to_string_lossy(),
+                        &url,
+                    ],
                     Duration::from_secs(600),
                 )
                 .await?;
@@ -432,11 +463,54 @@ fn tempdir_in(dir: &Path) -> std::result::Result<PathBuf, String> {
     Ok(p)
 }
 
+/// Validate `dl.k8s.io/release/stable.txt` before interpolating it into a URL:
+/// must be `v<digits>.<digits>.<digits>` with an optional `-[A-Za-z0-9.]+`
+/// pre-release suffix and no path/query/fragment/whitespace characters.
+fn is_valid_k8s_stable_version(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('v') else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains("..") {
+        return false;
+    }
+    let (core, pre) = match rest.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (rest, None),
+    };
+    let mut nums = core.split('.');
+    let valid_num = |part: Option<&str>| {
+        part.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if !valid_num(nums.next())
+        || !valid_num(nums.next())
+        || !valid_num(nums.next())
+        || nums.next().is_some()
+    {
+        return false;
+    }
+    if let Some(p) = pre {
+        if p.is_empty()
+            || !p
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// GET a small text file (a checksum list) over HTTPS.
 async fn fetch_text(url: &str) -> std::result::Result<String, String> {
     cli::run(
         "curl",
-        &["-fsSL".into(), url.to_string()],
+        &[
+            "--proto".into(),
+            "=https".into(),
+            "--tlsv1.2".into(),
+            "-fsSL".into(),
+            url.to_string(),
+        ],
         &[],
         Duration::from_secs(60),
         None,
@@ -912,5 +986,19 @@ mod tests {
         }));
         inst.append_log(Tool::Kubectl, "recovered");
         assert!(inst.job(Tool::Kubectl).log_tail.contains("recovered"));
+    }
+
+    #[test]
+    fn k8s_stable_version_rejects_traversal_and_query_injection() {
+        assert!(is_valid_k8s_stable_version("v1.31.2"));
+        assert!(is_valid_k8s_stable_version("v1.32.0-rc.1"));
+        assert!(!is_valid_k8s_stable_version(""));
+        assert!(!is_valid_k8s_stable_version("1.31.2"));
+        assert!(!is_valid_k8s_stable_version("v1.31"));
+        assert!(!is_valid_k8s_stable_version("v1/../evil"));
+        assert!(!is_valid_k8s_stable_version("v1.31.0?x"));
+        assert!(!is_valid_k8s_stable_version("v1.31.0#frag"));
+        assert!(!is_valid_k8s_stable_version("v1.31.0-rc..1"));
+        assert!(!is_valid_k8s_stable_version("v1.31.0\n"));
     }
 }

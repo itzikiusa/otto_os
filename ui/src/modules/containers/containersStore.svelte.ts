@@ -65,11 +65,11 @@ if (typeof window !== 'undefined') {
 }
 
 export class ContainersController {
-  status = $state<ContainersStatusResp | null>(null);
+  status = $state.raw<ContainersStatusResp | null>(null);
   statusError = $state<string | null>(null);
   unavailable = $state(false);
   contexts = $state.raw<DockerContextInfo[]>([]);
-  runtime = $state<RuntimeStatusResp | null>(null);
+  runtime = $state.raw<RuntimeStatusResp | null>(null);
   runtimeBusy = $state<'install' | 'start' | 'stop' | 'restart' | null>(null);
   runtimeError = $state<string | null>(null);
 

@@ -68,7 +68,7 @@
   // A direct server is never shared; "Selected" needs a pick.
   const shareable = $derived(runs === 'governed');
   const scopeIncomplete = $derived(shareable && scopeMode === 'selected' && scope.shared.length === 0);
-  const wsName = (id: string) => ws.workspaces.find((w) => w.id === id)?.name ?? id;
+  const wsName = (id: string) => ws.workspaceById.get(id)?.name ?? id;
 
   let saving = $state(false);
 

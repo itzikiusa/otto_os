@@ -156,8 +156,8 @@
   let hoveredAnchor = $state<Pin3dAnchor | null>(null);
   let draftAnchor = $state<Pin3dAnchor | null>(null);
   let projectedPins = $state.raw<ProjectedPin3d[]>([]);
-  let subMeshes = $state<SubMeshInfo[]>([]);
-  let topologyStats = $state<MeshTopologyStats>({ triangles: 0, vertices: 0, subMeshes: 0, materials: 0, bounds: null });
+  let subMeshes = $state.raw<SubMeshInfo[]>([]);
+  let topologyStats = $state.raw<MeshTopologyStats>({ triangles: 0, vertices: 0, subMeshes: 0, materials: 0, bounds: null });
   let activeMeshUid = $state<string | null>(null);
   let providersOpen = $state(false);
   let exportWsOpen = $state(false);
@@ -167,7 +167,7 @@
   let showSkeleton = $state(false);
   let animClipIndex = $state(0);
   let animPlaying = $state(false);
-  let mediaProviders = $state<Media3dProvider[]>([]);
+  let mediaProviders = $state.raw<Media3dProvider[]>([]);
   const stageProviders = $derived(
     mediaProviders.filter(
       (p) => p.enabled && p.ready && p.capabilities?.supported_stages?.some((s) => s !== 'generate'),

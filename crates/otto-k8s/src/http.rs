@@ -252,10 +252,69 @@ async fn list_clusters(
     State(ctx): State<Arc<dyn K8sCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
 ) -> ApiResult<Json<Vec<otto_state::K8sCluster>>> {
-    let mut visible = Vec::new();
-    for mut cluster in Clusters::new(&ctx).list().await? {
-        if crate::access::allowed(&ctx.pool(), &user, &cluster.id, "discover", None).await? {
-            if !crate::access::can_configure(&ctx.pool(), &user, &cluster.id).await? {
+    let pool = ctx.pool();
+    let k8s_cap = otto_state::GrantsRepo::new(pool.clone())
+        .capability_of(&user, otto_core::domain::Feature::Kubernetes)
+        .await?;
+    if k8s_cap < otto_core::domain::Capability::View {
+        return Ok(Json(Vec::new()));
+    }
+    let clusters = Clusters::new(&ctx).list().await?;
+    if clusters.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    // Load every enforced K8s cluster policy once (1 SQLite query instead of 2×N).
+    let ra = otto_state::resource_access::ResourceAccessRepo::new(pool);
+    let enforced = ra
+        .enforced_policies(otto_core::access::ResourceKind::K8sCluster)
+        .await?;
+    let groups = if !user.disabled && !user.is_root && !enforced.is_empty() {
+        ra.groups_for_user(&user.id).await?
+    } else {
+        Vec::new()
+    };
+    let mut visible = Vec::with_capacity(clusters.len());
+    for mut cluster in clusters {
+        let legacy;
+        let policy = match enforced.get(&cluster.id) {
+            Some(p) => p,
+            None => {
+                legacy = otto_core::access::AccessPolicy::legacy(
+                    otto_core::access::ResourceKind::K8sCluster,
+                    cluster.id.clone(),
+                );
+                &legacy
+            }
+        };
+        let resource = otto_core::access::ResourceRef {
+            kind: otto_core::access::ResourceKind::K8sCluster,
+            id: cluster.id.clone(),
+            child: None,
+        };
+        let can_discover = otto_rbac::resource_access::ResourceAccess::evaluate_policy(
+            &user.id,
+            user.is_root,
+            user.disabled,
+            &groups,
+            policy,
+            &resource,
+            "discover",
+        )?
+        .allowed;
+        if can_discover {
+            let can_cfg = otto_rbac::resource_access::ResourceAccess::evaluate_policy(
+                &user.id,
+                user.is_root,
+                user.disabled,
+                &groups,
+                policy,
+                &resource,
+                "configure",
+            )?
+            .allowed
+                && (policy.mode != otto_core::access::AccessMode::Legacy
+                    || k8s_cap >= otto_core::domain::Capability::Admin);
+            if !can_cfg {
                 redact_configuration(&mut cluster);
             }
             visible.push(cluster);

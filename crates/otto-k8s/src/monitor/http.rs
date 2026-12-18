@@ -437,13 +437,36 @@ async fn test_probes(
     for name in unresolved {
         out.push(json!({"name": name, "ok": false, "error": "no port: the probe has none and the container declares none"}));
     }
-    for (port, probes) in by_port {
-        let target = ScrapeTarget {
-            namespace: pod.namespace.clone(),
-            pod: pod.name.clone(),
-            port,
-        };
-        let results = scrape::fetch(&k, transport, &target, &probes).await;
+    let port_batches = if by_port.len() <= 1 {
+        let mut batches = Vec::with_capacity(by_port.len());
+        for (port, probes) in by_port {
+            let target = ScrapeTarget {
+                namespace: pod.namespace.clone(),
+                pod: pod.name.clone(),
+                port,
+            };
+            let results = scrape::fetch(&k, transport, &target, &probes).await;
+            batches.push((port, probes, results));
+        }
+        batches
+    } else {
+        let k_ref = &k;
+        futures_util::future::join_all(by_port.into_iter().map(|(port, probes)| {
+            let namespace = pod.namespace.clone();
+            let pod_name = pod.name.clone();
+            async move {
+                let target = ScrapeTarget {
+                    namespace,
+                    pod: pod_name,
+                    port,
+                };
+                let results = scrape::fetch(k_ref, transport, &target, &probes).await;
+                (port, probes, results)
+            }
+        }))
+        .await
+    };
+    for (port, probes, results) in port_batches {
         for (probe, res) in probes.iter().zip(results) {
             match res {
                 Ok(r) => {

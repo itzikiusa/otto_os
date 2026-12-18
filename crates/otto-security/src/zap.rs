@@ -722,6 +722,80 @@ async fn run_via_docker(
     }
 }
 
+fn yaml_double_quoted(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+#[cfg(unix)]
+struct KillGroup(Option<u32>);
+
+#[cfg(unix)]
+impl KillGroup {
+    fn new(pid: Option<u32>) -> Self {
+        Self(pid)
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.0.take() {
+            if let Ok(pgid) = i32::try_from(pid) {
+                if pgid > 0 {
+                    // SAFETY: child was spawned with `process_group(0)` so `pgid == child_pid`.
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+#[cfg(not(unix))]
+struct KillGroup;
+
+#[cfg(not(unix))]
+impl KillGroup {
+    fn new(_pid: Option<u32>) -> Self {
+        Self
+    }
+
+    fn kill_now(&mut self) {}
+}
+
+fn build_local_zap_plan(url: &Url, scratch: &Path, spec_path: Option<&Path>) -> String {
+    let mut jobs = String::new();
+    if let Some(spec_path) = spec_path {
+        jobs.push_str(&format!(
+            "  - type: openapi\n    parameters:\n      apiFile: {}\n      targetUrl: {}\n",
+            yaml_double_quoted(&spec_path.to_string_lossy()),
+            yaml_double_quoted(url.as_str())
+        ));
+    } else {
+        jobs.push_str(
+            "  - type: spider\n    parameters:\n      maxDuration: 1\n      maxDepth: 2\n",
+        );
+    }
+    jobs.push_str("  - type: passiveScan-wait\n    parameters:\n      maxDuration: 2\n");
+    jobs.push_str(&format!(
+        "  - type: report\n    parameters:\n      template: traditional-json\n      reportDir: {}\n      reportFile: {}\n",
+        yaml_double_quoted(&scratch.to_string_lossy()),
+        yaml_double_quoted(ZAP_REPORT_FILENAME)
+    ));
+
+    // Strictly passive Automation Framework plan (no activeScan job).
+    format!(
+        "env:\n  contexts:\n    - name: target\n      urls:\n        - {}\n  parameters:\n    failOnError: false\n    failOnWarning: false\njobs:\n{}",
+        yaml_double_quoted(url.as_str()),
+        jobs
+    )
+}
+
 async fn run_via_local_zap(
     zap_bin: &Path,
     url: &Url,
@@ -731,58 +805,46 @@ async fn run_via_local_zap(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let mut jobs = String::new();
-    if let Some(spec) = openapi_spec.and_then(|s| prepare_openapi_for_zap(s, url)) {
+    let spec_path = if let Some(spec) = openapi_spec.and_then(|s| prepare_openapi_for_zap(s, url)) {
         let spec_path = scratch.join("openapi.json");
         let spec_bytes = serde_json::to_vec_pretty(&spec)
             .map_err(|e| Error::Internal(format!("serialize OpenAPI spec for ZAP: {e}")))?;
         tokio::fs::write(&spec_path, spec_bytes)
             .await
             .map_err(io_error)?;
-        jobs.push_str(&format!(
-            "  - type: openapi\n    parameters:\n      apiFile: \"{}\"\n      targetUrl: \"{}\"\n",
-            spec_path.to_string_lossy().replace('"', "\\\""),
-            url.as_str().replace('"', "\\\"")
-        ));
+        Some(spec_path)
     } else {
-        jobs.push_str(
-            "  - type: spider\n    parameters:\n      maxDuration: 1\n      maxDepth: 2\n",
-        );
-    }
-    jobs.push_str("  - type: passiveScan-wait\n    parameters:\n      maxDuration: 2\n");
-    jobs.push_str(&format!(
-        "  - type: report\n    parameters:\n      template: traditional-json\n      reportDir: \"{}\"\n      reportFile: \"{}\"\n",
-        scratch.to_string_lossy().replace('"', "\\\""),
-        ZAP_REPORT_FILENAME
-    ));
+        None
+    };
 
-    // Strictly passive Automation Framework plan (no activeScan job).
-    let plan = format!(
-        "env:\n  contexts:\n    - name: target\n      urls:\n        - \"{}\"\n  parameters:\n    failOnError: false\n    failOnWarning: false\njobs:\n{}",
-        url.as_str().replace('"', "\\\""),
-        jobs
-    );
+    let plan = build_local_zap_plan(url, scratch, spec_path.as_deref());
     let plan_path = scratch.join("plan.yaml");
     tokio::fs::write(&plan_path, plan).await.map_err(io_error)?;
 
-    let child = Command::new(zap_bin)
-        .args(["-cmd", "-autorun", &plan_path.to_string_lossy()])
+    let mut cmd = Command::new(zap_bin);
+    cmd.args(["-cmd", "-autorun", &plan_path.to_string_lossy()])
         .args(&launch.zap_args)
         .envs(launch.env.iter().map(|(k, v)| (*k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let child = cmd
         .spawn()
         .map_err(|e| Error::Upstream(format!("Could not start local OWASP ZAP: {e}")))?;
+    let mut pg = KillGroup::new(child.id());
 
     let wait_result = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
+            pg.kill_now();
             return Err(cancelled());
         }
         res = tokio::time::timeout(timeout, child.wait_with_output()) => res,
     };
+    pg.kill_now();
 
     match wait_result {
         Ok(Ok(output)) => {
@@ -1254,5 +1316,88 @@ mod tests {
         );
         assert!(!findings[0].description.contains("<p>"));
         assert_eq!(findings[1].severity, Severity::Low);
+    }
+
+    #[test]
+    fn zap_plan_escapes_backslashes_quotes_and_newlines_as_valid_yaml() {
+        let url = Url::parse("http://localhost:8080/a%22b").unwrap();
+        let scratch = Path::new("/tmp/dir\\with\"quote\nand_newline");
+        let spec = scratch.join("open\\api\"1.json");
+        let plan = build_local_zap_plan(&url, scratch, Some(&spec));
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&plan).expect("plan.yaml must remain valid YAML");
+        let report_dir = parsed["jobs"][2]["parameters"]["reportDir"]
+            .as_str()
+            .expect("reportDir string");
+        assert_eq!(report_dir, scratch.to_string_lossy());
+        let api_file = parsed["jobs"][0]["parameters"]["apiFile"]
+            .as_str()
+            .expect("apiFile string");
+        assert_eq!(api_file, spec.to_string_lossy());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_local_zap_kills_grandchild_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("jvm.pid");
+        let fake_zap = dir.path().join("zap.sh");
+        std::fs::write(
+            &fake_zap,
+            format!(
+                "#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $! > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_zap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let url = Url::parse("http://127.0.0.1:8080/").unwrap();
+        let launch = Launch {
+            env: Vec::new(),
+            add_hosts: Vec::new(),
+            zap_args: Vec::new(),
+        };
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        let pf = pid_file.clone();
+        tokio::spawn(async move {
+            for _ in 0..40 {
+                if pf.is_file() && std::fs::metadata(&pf).is_ok_and(|m| m.len() > 0) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            c2.cancel();
+        });
+
+        let res = run_via_local_zap(
+            &fake_zap,
+            &url,
+            dir.path(),
+            None,
+            &launch,
+            Duration::from_secs(10),
+            &cancel,
+        )
+        .await;
+        assert!(res.is_err());
+
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid written")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let mut dead = false;
+        for _ in 0..40 {
+            // SAFETY: signal 0 only checks whether the process still exists.
+            if unsafe { libc::kill(child_pid, 0) } == -1 {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(dead, "ZAP grandchild pid {child_pid} survived cancellation");
     }
 }

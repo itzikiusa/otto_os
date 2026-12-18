@@ -10,12 +10,12 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use otto_channels::adapter::InboundAttachment;
-use otto_core::keyed_lock::KeyedLocks;
 use otto_core::workflows::{AttachmentRef, AttachmentSource};
 
-/// Per-context-directory lock serializing concurrent `copy_into` calls so
-/// read-modify-write of `attachments.json` never drops entries.
-static CONTEXT_LOCKS: KeyedLocks<PathBuf> = KeyedLocks::new();
+/// Lock serializing concurrent `copy_into` calls so read-modify-write of
+/// `attachments.json` never drops entries (sync `Mutex` so calling `copy_into`
+/// from any thread — including a Tokio test/worker — never panics).
+static MANIFEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Maximum sanitised filename length (ASCII bytes), leaving headroom for `-N`
 /// dedup suffixes well under the 255-byte filesystem component limit.
@@ -50,11 +50,7 @@ pub fn copy_into(
     if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
         return Err(std::io::Error::other("attachments dir is a symlink"));
     }
-    let lock_key = context
-        .canonicalize()
-        .unwrap_or_else(|_| context.to_path_buf());
-    let lock = CONTEXT_LOCKS.handle(&lock_key);
-    let _guard = lock.blocking_lock();
+    let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let tmp = std::env::temp_dir().canonicalize()?;
     let mut all = read(context);

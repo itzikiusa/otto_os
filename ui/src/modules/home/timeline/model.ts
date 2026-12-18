@@ -124,8 +124,12 @@ function parseMs(iso: string | number | null | undefined): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+const TIMELINE_COLLATOR = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function' ? new Intl.Collator() : null;
+const compareTimelineText = (a: string, b: string): number =>
+  TIMELINE_COLLATOR ? TIMELINE_COLLATOR.compare(a, b) : a < b ? -1 : a > b ? 1 : 0;
+
 function uniq(list: readonly string[]): string[] {
-  return [...new Set(list.filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  return [...new Set(list.filter(Boolean))].sort(compareTimelineText);
 }
 
 function mergeEvent(map: Map<string, TimelineEvent>, ev: TimelineEvent): void {
@@ -451,7 +455,7 @@ export function buildTimeline(input: TimelineInput): TimelineBuildResult {
     });
   }
 
-  const events = [...map.values()].sort((a, b) => b.at - a.at || a.id.localeCompare(b.id));
+  const events = [...map.values()].sort((a, b) => b.at - a.at || compareTimelineText(a.id, b.id));
   const facets: TimelineFacets = {
     tasks: uniq(events.flatMap((e) => e.tasks)),
     repos: uniq(events.map((e) => e.repo ?? '')),

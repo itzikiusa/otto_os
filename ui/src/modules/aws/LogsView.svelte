@@ -159,7 +159,7 @@
   let tailError = $state('');
   let tailFails = 0;
   let pinnedToBottom = $state(true);
-  let detail = $state<AwsLogEvent | null>(null);
+  let detail = $state.raw<AwsLogEvent | null>(null);
   let eventsAbort: AbortController | null = null;
   const seen = new Set<string>();
 

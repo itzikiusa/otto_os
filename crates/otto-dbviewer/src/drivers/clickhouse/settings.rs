@@ -170,3 +170,25 @@ pub(super) fn build_client(cfg: &ResolvedConfig) -> Result<reqwest::Client> {
     }
     builder.build().map_err(types::upstream)
 }
+
+/// Read a tiny ClickHouse HTTP probe response (`SELECT count() ... FORMAT TSV`)
+/// with a strict byte cap so a rogue/misconfigured server cannot trigger an
+/// unbounded allocation.
+pub(super) async fn read_probe_bytes_capped(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > cap as u64 {
+            return Err(super::response_cap_error());
+        }
+    }
+    let mut buf = Vec::with_capacity(cap.min(64));
+    while let Some(chunk) = resp.chunk().await.map_err(super::req_err)? {
+        if buf.len().saturating_add(chunk.len()) > cap {
+            return Err(super::response_cap_error());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}

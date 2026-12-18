@@ -21,6 +21,8 @@ import type {
 } from '../../lib/api/types';
 import { plural } from '../../lib/plural.ts';
 
+const DH_COLLATOR = new Intl.Collator();
+
 // ── Studios ─────────────────────────────────────────────────────────────────
 
 export interface StudioInfo {
@@ -365,8 +367,8 @@ export function splitLinks(
     }
   }
   const order = (r: LinkRow) => LINEAGE_RANK.get(r.link.rel as DesignLinkRel) ?? -1;
-  uses.sort((a, b) => order(a) - order(b) || a.label.localeCompare(b.label));
-  usedIn.sort((a, b) => order(a) - order(b) || a.label.localeCompare(b.label));
+  uses.sort((a, b) => order(a) - order(b) || DH_COLLATOR.compare(a.label, b.label));
+  usedIn.sort((a, b) => order(a) - order(b) || DH_COLLATOR.compare(a.label, b.label));
   return { uses, usedIn };
 }
 
@@ -511,7 +513,7 @@ export function filterProjects(
       return live.filter((p) => p.created_by === meId || myProjects.has(p.id));
     }
     case 'epic':
-      return live.filter((p) => !!p.epic_story_id).sort((a, b) => (a.epic_story_id ?? '').localeCompare(b.epic_story_id ?? ''));
+      return live.filter((p) => !!p.epic_story_id).sort((a, b) => DH_COLLATOR.compare(a.epic_story_id ?? '', b.epic_story_id ?? ''));
     case 'shipped': {
       const shippedProjects = new Set<string>();
       for (const a of artifacts) if (a.project_id && a.status === 'shipped') shippedProjects.add(a.project_id);
@@ -582,10 +584,12 @@ export function epicTree(hits: DesignSearchHit[], stories: StoryRef[]): EpicRow[
     else rowFor(s).own = c;
   }
   const out = [...rows.values()];
-  for (const r of out) r.children.sort((a, b) => a.story.source_key.localeCompare(b.story.source_key));
+  for (const r of out) r.children.sort((a, b) => DH_COLLATOR.compare(a.story.source_key, b.story.source_key));
   // Busiest epics first (the strip opens the first one), then by key.
-  const total = (r: EpicRow) => countTotal(r.own) + r.children.reduce((s, c) => s + countTotal(c.counts), 0);
-  out.sort((a, b) => total(b) - total(a) || a.story.source_key.localeCompare(b.story.source_key));
+  const totals = new Map<EpicRow, number>(
+    out.map((r) => [r, countTotal(r.own) + r.children.reduce((s, c) => s + countTotal(c.counts), 0)]),
+  );
+  out.sort((a, b) => (totals.get(b) ?? 0) - (totals.get(a) ?? 0) || DH_COLLATOR.compare(a.story.source_key, b.story.source_key));
   return out;
 }
 

@@ -180,13 +180,20 @@ impl TriggersRepo {
 
     /// Look up a webhook trigger by its token (stored in spec_json.token).
     /// Returns the first match (tokens should be globally unique).
+    /// Uses constant-time SHA-256 digest equality and rejects empty tokens.
     pub async fn find_webhook(&self, workflow_id: &Id, token: &str) -> Result<WorkflowTrigger> {
+        if token.is_empty() {
+            return Err(Error::NotFound("webhook trigger".into()));
+        }
         let rows = self.list(workflow_id).await?;
         rows.into_iter()
             .find(|t| {
                 t.kind == "webhook"
                     && t.enabled
-                    && t.spec.get("token").and_then(Value::as_str) == Some(token)
+                    && t.spec
+                        .get("token")
+                        .and_then(Value::as_str)
+                        .is_some_and(|stored| !stored.is_empty() && ct_eq_secret(stored, token))
             })
             .ok_or_else(|| Error::NotFound("webhook trigger".into()))
     }
@@ -471,6 +478,17 @@ impl TriggersRepo {
             .map_err(dberr("delete trigger"))?;
         Ok(())
     }
+}
+
+fn ct_eq_secret(a: &str, b: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let da = Sha256::digest(a.as_bytes());
+    let db = Sha256::digest(b.as_bytes());
+    let mut diff = 0u8;
+    for (&x, &y) in da.iter().zip(db.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]
@@ -869,5 +887,47 @@ mod tests {
         assert!(!rearms(true, false, &a, &a));
         assert!(rearms(false, true, &a, &a));
         assert!(rearms(true, true, &a, &c));
+    }
+
+    #[tokio::test]
+    async fn find_webhook_matches_constant_time_and_rejects_empty_tokens() {
+        let pool = mem_pool().await;
+        let workflows = WorkflowsRepo::new(pool.clone());
+        let repo = TriggersRepo::new(pool);
+        let wf = workflows
+            .create(
+                &"ws1".into(),
+                "WF",
+                "",
+                "",
+                &WorkflowGraph::default(),
+                &"u1".into(),
+            )
+            .await
+            .unwrap();
+        let valid_token = "a".repeat(32);
+        let good = repo
+            .create(NewWorkflowTrigger {
+                workflow_id: wf.id.clone(),
+                kind: "webhook".into(),
+                spec: serde_json::json!({"token": valid_token}),
+                enabled: true,
+            })
+            .await
+            .unwrap();
+        let _empty = repo
+            .create(NewWorkflowTrigger {
+                workflow_id: wf.id.clone(),
+                kind: "webhook".into(),
+                spec: serde_json::json!({"token": ""}),
+                enabled: true,
+            })
+            .await
+            .unwrap();
+
+        let matched = repo.find_webhook(&wf.id, &valid_token).await.unwrap();
+        assert_eq!(matched.id, good.id);
+        assert!(repo.find_webhook(&wf.id, "").await.is_err());
+        assert!(repo.find_webhook(&wf.id, &"b".repeat(32)).await.is_err());
     }
 }

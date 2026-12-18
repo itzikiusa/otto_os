@@ -180,7 +180,7 @@
     { id: 'raw', label: 'Raw JSON' },
   ];
   let drawerTab = $state<DrawerTab>('overview');
-  let detail = $state<{ inst: Ec2Instance; full: Ec2InstanceDetail | null; error: string } | null>(null);
+  let detail = $state.raw<{ inst: Ec2Instance; full: Ec2InstanceDetail | null; error: string } | null>(null);
   const drawerInst = $derived.by(() => {
     const d = detail;
     if (!d) return null;

@@ -310,11 +310,12 @@ pub async fn sync(
     };
     let total: Option<u64> = header("x-text-size").and_then(|v| v.parse().ok());
     let more = header("x-more-data").as_deref() == Some("true");
-    let mut file = tokio::fs::OpenOptions::new()
+    let file = tokio::fs::OpenOptions::new()
         .append(true)
         .open(&e.log)
         .await
         .map_err(|err| JenkinsError::Upstream(format!("Jenkins log cache: {err}")))?;
+    let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
     let started = Instant::now();
     let start = e.fetched;
     let mut ended = false;
@@ -326,14 +327,15 @@ pub async fn sync(
                 break;
             }
             Err(err) => {
+                let _ = writer.flush().await;
                 return Err(JenkinsError::Unreachable(format!(
                     "Reading the console from Jenkins failed ({err})."
-                )))
+                )));
             }
         };
         e.carry.extend_from_slice(&chunk);
         let (used, clean) = clean_prefix(&e.carry, false);
-        append(e, &mut file, used, &clean).await?;
+        append(e, &mut writer, used, &clean).await?;
         if e.fetched - start >= SYNC_MAX_BYTES || started.elapsed() >= SYNC_MAX_TIME {
             break;
         }
@@ -351,9 +353,13 @@ pub async fn sync(
         if !more {
             // The console is complete: whatever was held back is text.
             let (used, clean) = clean_prefix(&e.carry, true);
-            append(e, &mut file, used, &clean).await?;
-            file.flush().await.ok();
+            append(e, &mut writer, used, &clean).await?;
         }
+        writer
+            .flush()
+            .await
+            .map_err(|err| JenkinsError::Upstream(format!("Jenkins log cache: {err}")))?;
+        drop(writer);
         // Read to its end: Jenkins' own offset is exact (the count above
         // assumes every CRLF was Jenkins' LF, which a Windows agent's own
         // CRLF is not), less what was held back.
@@ -363,6 +369,11 @@ pub async fn sync(
         if !more {
             finish(e, root).await;
         }
+    } else {
+        writer
+            .flush()
+            .await
+            .map_err(|err| JenkinsError::Upstream(format!("Jenkins log cache: {err}")))?;
     }
     Ok(())
 }
@@ -376,7 +387,7 @@ fn crlfs(raw: &[u8]) -> u64 {
 
 async fn append(
     e: &mut Entry,
-    file: &mut tokio::fs::File,
+    file: &mut tokio::io::BufWriter<tokio::fs::File>,
     used: usize,
     clean: &[u8],
 ) -> JResult<()> {

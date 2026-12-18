@@ -635,13 +635,33 @@ async fn scrape_pod(
     let mut ndjson_buf = Vec::new();
     let mut pod_labels: BTreeMap<String, String> = BTreeMap::new();
     let mut per_probe: Vec<(String, Parsed)> = Vec::new();
-    for (port, probes) in by_port {
-        let target = ScrapeTarget {
-            namespace: pod.namespace.clone(),
-            pod: pod.name.clone(),
-            port,
-        };
-        let results = scrape::fetch_pooled(k, gw, Some(pool), transport, &target, &probes).await;
+    let port_batches = if by_port.len() <= 1 {
+        let mut batches = Vec::with_capacity(by_port.len());
+        for (port, probes) in by_port {
+            let target = ScrapeTarget {
+                namespace: pod.namespace.clone(),
+                pod: pod.name.clone(),
+                port,
+            };
+            let results =
+                scrape::fetch_pooled(k, gw, Some(pool), transport, &target, &probes).await;
+            batches.push((probes, results));
+        }
+        batches
+    } else {
+        futures_util::future::join_all(by_port.into_iter().map(|(port, probes)| async move {
+            let target = ScrapeTarget {
+                namespace: pod.namespace.clone(),
+                pod: pod.name.clone(),
+                port,
+            };
+            let results =
+                scrape::fetch_pooled(k, gw, Some(pool), transport, &target, &probes).await;
+            (probes, results)
+        }))
+        .await
+    };
+    for (probes, results) in port_batches {
         for (probe, res) in probes.iter().zip(results) {
             match res {
                 Ok(r) => {

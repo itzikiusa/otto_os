@@ -136,9 +136,11 @@ export class JiraIssueEditor {
     this.transitions = [];
     this.transitionsLoaded = false;
     this.transitionsLoading = false;
+    this.transitionWorking = false;
     this.assignables = [];
     this.assignablesLoaded = false;
     this.assignablesLoading = false;
+    this.assigneeWorking = false;
     this.editmeta = null;
     this.editmetaLoading = false;
     this.editmetaError = null;
@@ -159,7 +161,7 @@ export class JiraIssueEditor {
 
   async loadTransitions(): Promise<void> {
     const s = this.host.issue();
-    if (this.transitionsLoaded || !s) return;
+    if (this.transitionsLoaded || this.transitionsLoading || !s) return;
     this.transitionsLoading = true;
     try {
       const rows = await issues.transitions(s.account_id, s.source_key);
@@ -177,8 +179,10 @@ export class JiraIssueEditor {
 
   async openTransitionMenu(e: MouseEvent): Promise<void> {
     const el = e.currentTarget as HTMLElement;
+    const s = this.host.issue();
+    if (!s) return;
     await this.loadTransitions();
-    if (!this.transitionsLoaded) return;
+    if (!this.transitionsLoaded || !this.host.isCurrent(s) || !el.isConnected) return;
     const items: MenuItem[] =
       this.transitions.length === 0
         ? [{ label: 'No transitions available', disabled: true }]
@@ -191,18 +195,18 @@ export class JiraIssueEditor {
 
   async applyTransition(t: JiraTransition): Promise<void> {
     const s = this.host.issue();
-    if (!s) return;
+    if (!s || this.transitionWorking) return;
     const key = s.source_key;
-    const ok = await confirmOutward({
-      verb: `Move to ${t.to_status}`,
-      title: `Move ${key} to ${t.to_status}?`,
-      where: this.where(),
-      what: `Status: ${this.host.full()?.status ?? 'current'} → ${t.to_status}${t.name !== t.to_status ? ` (transition “${t.name}”)` : ''}`,
-      who: `Everyone with access to ${key} sees the change; watchers are notified and Jira workflow rules may run.`,
-    });
-    if (!ok || !this.host.isCurrent(s)) return;
     this.transitionWorking = true;
     try {
+      const ok = await confirmOutward({
+        verb: `Move to ${t.to_status}`,
+        title: `Move ${key} to ${t.to_status}?`,
+        where: this.where(),
+        what: `Status: ${this.host.full()?.status ?? 'current'} → ${t.to_status}${t.name !== t.to_status ? ` (transition “${t.name}”)` : ''}`,
+        who: `Everyone with access to ${key} sees the change; watchers are notified and Jira workflow rules may run.`,
+      });
+      if (!ok || !this.host.isCurrent(s)) return;
       await issues.applyTransition(s.account_id, s.source_key, t.id);
       if (!this.host.isCurrent(s)) return;
       // Available transitions depend on the status — refetch on next open, or
@@ -223,7 +227,7 @@ export class JiraIssueEditor {
 
   async loadAssignables(): Promise<void> {
     const s = this.host.issue();
-    if (this.assignablesLoaded || !s) return;
+    if (this.assignablesLoaded || this.assignablesLoading || !s) return;
     this.assignablesLoading = true;
     try {
       const rows = await issues.assignableUsers(s.account_id, s.source_key);
@@ -239,8 +243,10 @@ export class JiraIssueEditor {
 
   async openAssigneeMenu(e: MouseEvent): Promise<void> {
     const el = e.currentTarget as HTMLElement;
+    const s = this.host.issue();
+    if (!s) return;
     await this.loadAssignables();
-    if (!this.assignablesLoaded) return;
+    if (!this.assignablesLoaded || !this.host.isCurrent(s) || !el.isConnected) return;
     const items: MenuItem[] = [
       { label: 'Unassign…', icon: 'x', pinned: true, disabled: !this.host.full()?.assignee, action: () => void this.assignUser(null) },
       ...(this.assignables.length === 0
@@ -253,19 +259,19 @@ export class JiraIssueEditor {
   /** Assign `u`, or unassign when null — confirmed first. */
   async assignUser(u: JiraUser | null): Promise<void> {
     const s = this.host.issue();
-    if (!s) return;
+    if (!s || this.assigneeWorking) return;
     const key = s.source_key;
     const cur = this.host.full()?.assignee?.display_name ?? 'Unassigned';
-    const ok = await confirmOutward({
-      verb: u ? `Assign to ${u.display_name}` : 'Unassign',
-      title: u ? `Assign ${key}?` : `Unassign ${key}?`,
-      where: this.where(),
-      what: `Assignee: ${cur} → ${u ? u.display_name : 'Unassigned'}`,
-      who: `Jira notifies the old and new assignee and ${key}'s watchers.`,
-    });
-    if (!ok || !this.host.isCurrent(s)) return;
     this.assigneeWorking = true;
     try {
+      const ok = await confirmOutward({
+        verb: u ? `Assign to ${u.display_name}` : 'Unassign',
+        title: u ? `Assign ${key}?` : `Unassign ${key}?`,
+        where: this.where(),
+        what: `Assignee: ${cur} → ${u ? u.display_name : 'Unassigned'}`,
+        who: `Jira notifies the old and new assignee and ${key}'s watchers.`,
+      });
+      if (!ok || !this.host.isCurrent(s)) return;
       await issues.setAssignee(s.account_id, s.source_key, u ? u.account_id : '');
       if (!this.host.isCurrent(s)) return;
       toasts.info('Assignee updated');

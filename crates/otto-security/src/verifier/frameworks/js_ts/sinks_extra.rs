@@ -110,9 +110,9 @@ pub(super) fn command_sink(c: &Callee, m: &str) -> Option<FrameworkSinkHit> {
         || c.lower.starts_with("require(\"child_process\")")
         || c.lower.starts_with("require('node:child_process')")
         || c.lower.starts_with("require(\"node:child_process\")");
-    let recv_l = c.recv().to_ascii_lowercase();
+    let recv_l = c.recv_lower();
     let ssh_receiver =
-        !c.bare() && (recv_l.contains("ssh") || matches!(recv_l.as_str(), "conn" | "connection"));
+        !c.bare() && (recv_l.contains("ssh") || matches!(recv_l, "conn" | "connection"));
     match m {
         "exec" | "execSync" if c.bare() || (cp_receiver && c.n() == 2) => hit(
             "CWE-78",
@@ -204,7 +204,7 @@ pub(super) fn command_sink(c: &Callee, m: &str) -> Option<FrameworkSinkHit> {
 pub(super) fn code_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
     const RULE: &str = "otto.verifier.js.code-injection";
     let global = c.bare() || (c.n() == 2 && c.root_in(&["window", "globalThis", "global", "self"]));
-    let recv_l = c.recv().to_ascii_lowercase();
+    let recv_l = c.recv_lower();
     let vm_receiver = c.root_in(&["vm", "vm2"])
         || c.lower.starts_with("require('vm')")
         || c.lower.starts_with("require(\"vm\")")
@@ -283,9 +283,7 @@ pub(super) fn code_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkH
 /// Server-side template injection: the TEMPLATE SOURCE (arg 0) is checked, never the data /
 /// context object (which these engines escape on `<%= %>` / `#{}` / `{{ }}`).
 fn template_source_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
-    let recv_l = c.recv().to_ascii_lowercase();
-    let raw_l = squash_ws(raw).to_ascii_lowercase();
-    let first = arg_text(raw, 0).unwrap_or_default();
+    let recv_l = c.recv_lower();
     let engine = match (c.root(), m) {
         ("ejs", "render" | "compile") => true,
         ("pug" | "jade", "render" | "compile" | "compileClient") => true,
@@ -296,7 +294,10 @@ fn template_source_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkH
         ("eta", "compile" | "renderString" | "renderStringAsync") => true,
         ("swig", "render" | "compile") => true,
         ("marko" | "markoCompiler", "compile") => true,
-        ("Twig" | "twig", "twig") => raw_l.contains("data:") || !is_object_or_array_literal(&first),
+        ("Twig" | "twig", "twig") => {
+            squash_ws(raw).to_ascii_lowercase().contains("data:")
+                || !is_object_or_array_literal(&arg_text(raw, 0).unwrap_or_default())
+        }
         (_, "parseAndRender" | "parseAndRenderSync" | "parse") if recv_l.contains("liquid") => true,
         (_, "renderString" | "renderStringAsync") => c.n() == 2,
         // AdonisJS Edge `view.renderRaw(src)` / `edge.renderRaw(src)`.
@@ -322,7 +323,7 @@ fn template_source_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkH
 pub(super) fn path_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
     const RULE: &str = "otto.verifier.js.path-traversal";
     let path = |msg: &'static str, scope| hit("CWE-22", CWE_MASK_PATH, RULE, msg, scope);
-    let recv_l = c.recv().to_ascii_lowercase();
+    let recv_l = c.recv_lower();
     let fs_receiver = c.root_in(&["fs", "fsp", "fsPromises", "fse", "fsExtra", "fs_extra"])
         || recv_l.contains("fs")
         || recv_l == "promises"
@@ -342,11 +343,10 @@ pub(super) fn path_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkH
             SinkArgScope::FirstN(2),
         );
     }
-    let squashed = squash_ws(raw);
     match m {
         // Express `send` blocks `..` escapes when a `root` option is supplied.
         "sendFile" | "download" | "attachment" if c.root_in(RES_ROOTS) => {
-            if squashed.contains("root:") {
+            if squash_ws(raw).contains("root:") {
                 return None;
             }
             path(
@@ -364,7 +364,9 @@ pub(super) fn path_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkH
             SinkArgScope::Index(0),
         ),
         // `@angular/ssr` `CommonEngine.render({ documentFilePath: tainted })`.
-        "render" if recv_l.contains("commonengine") && squashed.contains("documentFilePath") => {
+        "render"
+            if recv_l.contains("commonengine") && squash_ws(raw).contains("documentFilePath") =>
+        {
             path(
                 "Tainted template file path reaches Angular SSR CommonEngine.render.",
                 SinkArgScope::Index(0),
@@ -495,8 +497,7 @@ fn cryptojs_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
 /// CWE-502 (`node-serialize`, `js-yaml` unsafe schema), CWE-643 (`xpath`), CWE-611 (`libxmljs`
 /// with `noent: true`), CWE-90 (`ldapjs` search filter/base injection).
 pub(super) fn misc_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
-    let recv_l = c.recv().to_ascii_lowercase();
-    let sq = squash_ws(raw);
+    let recv_l = c.recv_lower();
     match m {
         "unserialize" if c.bare() || c.root_in(&["serialize", "nodeSerialize", "serializer"]) => {
             hit(
@@ -510,8 +511,10 @@ pub(super) fn misc_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkH
         // `js-yaml`: v4 `yaml.load` uses `DEFAULT_SCHEMA` (safe); ONLY explicit unsafe schemas
         // (`DEFAULT_FULL_SCHEMA` / `FULL_SCHEMA`) allow JS function/RegExp deserialization.
         "load" | "loadAll"
-            if (c.root_in(&["yaml", "jsYaml", "YAML"]) || recv_l.contains("yaml"))
-                && (sq.contains("DEFAULT_FULL_SCHEMA") || sq.contains("FULL_SCHEMA")) =>
+            if (c.root_in(&["yaml", "jsYaml", "YAML"]) || recv_l.contains("yaml")) && {
+                let sq = squash_ws(raw);
+                sq.contains("DEFAULT_FULL_SCHEMA") || sq.contains("FULL_SCHEMA")
+            } =>
         {
             hit(
                 "CWE-502",
@@ -532,13 +535,17 @@ pub(super) fn misc_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkH
                 SinkArgScope::Index(0),
             )
         }
-        "parseXml" | "parseXmlString" | "parseXmlAsync" if sq.contains("noent:true") => hit(
-            "CWE-611",
-            CWE_MASK_XXE,
-            "otto.verifier.js.xxe",
-            "Tainted XML parsed with external entity expansion (noent: true).",
-            SinkArgScope::Index(0),
-        ),
+        "parseXml" | "parseXmlString" | "parseXmlAsync"
+            if squash_ws(raw).contains("noent:true") =>
+        {
+            hit(
+                "CWE-611",
+                CWE_MASK_XXE,
+                "otto.verifier.js.xxe",
+                "Tainted XML parsed with external entity expansion (noent: true).",
+                SinkArgScope::Index(0),
+            )
+        }
         // `ldapjs`: `client.search(base, { filter }, cb)` checks base DN and options (FirstN(2)).
         "search" if recv_l.contains("ldap") => hit(
             "CWE-90",

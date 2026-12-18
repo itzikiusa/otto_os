@@ -1305,7 +1305,7 @@ impl WorkflowsRepo {
              SET status = 'error', error = ?, finished_at = COALESCE(finished_at, ?),
                  resume_scope_json = NULL, attention = 0, overview_json = NULL,
                  hold_json = NULL, rev = rev + 1
-             WHERE status = 'running' OR (status = 'pending' AND nodes_json != '[]')",
+             WHERE status IN ('pending', 'running') AND (status = 'running' OR nodes_json != '[]')",
         )
         .bind(error)
         .bind(fmt(Utc::now()))

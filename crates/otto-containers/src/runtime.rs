@@ -105,42 +105,49 @@ pub async fn locate_kiri_binary(
         }
     }
 
-    // Otto-managed binary under `<data_dir>/bin/kiri`.
+    // Otto-managed binary under `<data_dir>/bin/kiri`, then $PATH + Homebrew
+    // probed in one blocking-pool hop instead of serial per-entry tokio::fs calls.
     let managed = data_dir.join("bin").join("kiri");
-    if is_file(&managed).await {
-        return Some(LocatedKiri {
-            path: managed,
-            source: "data_dir",
-        });
-    }
-
-    if !allow_env_and_system {
-        return None;
-    }
-
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("kiri");
-            if is_file(&candidate).await {
+    let path_var = if allow_env_and_system {
+        std::env::var_os("PATH")
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || {
+        if managed.is_file() {
+            return Some(LocatedKiri {
+                path: managed,
+                source: "data_dir",
+            });
+        }
+        if !allow_env_and_system {
+            return None;
+        }
+        if let Some(pv) = path_var {
+            for dir in std::env::split_paths(&pv) {
+                let candidate = dir.join("kiri");
+                if candidate.is_file() {
+                    return Some(LocatedKiri {
+                        path: candidate,
+                        source: "path",
+                    });
+                }
+            }
+        }
+        for extra in ["/opt/homebrew/bin/kiri", "/usr/local/bin/kiri"] {
+            let candidate = PathBuf::from(extra);
+            if candidate.is_file() {
                 return Some(LocatedKiri {
                     path: candidate,
-                    source: "path",
+                    source: "homebrew",
                 });
             }
         }
-    }
-
-    for extra in ["/opt/homebrew/bin/kiri", "/usr/local/bin/kiri"] {
-        let candidate = PathBuf::from(extra);
-        if is_file(&candidate).await {
-            return Some(LocatedKiri {
-                path: candidate,
-                source: "homebrew",
-            });
-        }
-    }
-
-    None
+        None
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Resolve the Unix socket path Kiri listens on (`KIRI_SOCKET` or `~/.kiri/run/docker.sock`).

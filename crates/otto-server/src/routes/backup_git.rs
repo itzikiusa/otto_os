@@ -290,10 +290,13 @@ async fn git(repo: &Path, args: &[&str]) -> ApiResult<String> {
         .map_err(|error| conflict(otto_core::redact::redact_text(&error.to_string()).value))
 }
 async fn canonical_repo(path: &str) -> ApiResult<PathBuf> {
-    let path = std::fs::canonicalize(path)
+    let path = tokio::fs::canonicalize(path)
+        .await
         .map_err(|_| invalid("Select an existing local Git repository"))?;
     let root = git(&path, &["rev-parse", "--show-toplevel"]).await?;
-    std::fs::canonicalize(root.strip_suffix("\n").unwrap_or(&root)).map_err(internal)
+    tokio::fs::canonicalize(root.strip_suffix('\n').unwrap_or(&root))
+        .await
+        .map_err(internal)
 }
 pub type GitStatus = otto_git::BackupRepoStatus;
 async fn status(repo: &Path) -> ApiResult<GitStatus> {

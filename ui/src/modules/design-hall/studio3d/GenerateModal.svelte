@@ -14,7 +14,9 @@
   import { ApiError } from '../../../lib/api/client';
   import * as mapi from '../../../lib/api/media';
   import { loadErrorText } from '../../../lib/loadError';
-  import { pollWhileVisible, type Poller } from '../../../lib/poll';
+  import type { Poller } from '../../../lib/poll';
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
@@ -75,6 +77,7 @@
     onartifactready,
   }: Props = $props();
 
+  const isPageActive = usePageActive();
   const LOCAL_ID = 'local-blender';
   const canAdmin = $derived(auth.can('design', 'admin'));
 
@@ -242,7 +245,7 @@
     const seq = ++pollSeq;
     poller?.stop();
     if (destroyed) return;
-    poller = pollWhileVisible(
+    poller = pagePollWhileVisible(
       async (sig) => {
         try {
           const j = await mapi.get3dJob(jobId);
@@ -267,6 +270,7 @@
         }
       },
       { ms: 1500, immediate: false },
+      isPageActive,
     );
   }
 

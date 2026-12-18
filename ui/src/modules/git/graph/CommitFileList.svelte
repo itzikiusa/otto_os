@@ -13,6 +13,7 @@
   import type { FileChange, FileDiff } from '../../../lib/api/types';
   import { ListWindow } from '../../../lib/listWindow.svelte';
   import { plural } from '../../../lib/plural';
+  import { INT_FMT } from '../../../lib/dateFmt';
   import Icon from '../../../lib/components/Icon.svelte';
   import {
     AUTO_COLLAPSE_FILES, KIND_LETTER, KIND_WORD, buildTree, folderPaths, kindOfStatus, listRows, treeRows,
@@ -105,7 +106,7 @@
     el.addEventListener('keydown', onKey);
     return () => el.removeEventListener('keydown', onKey);
   };
-  const fmt = (n: number): string => n.toLocaleString();
+  const fmt = (n: number): string => INT_FMT.format(n);
 </script>
 
 <div class="cf">

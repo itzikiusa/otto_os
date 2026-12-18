@@ -759,20 +759,23 @@ pub(crate) async fn tree(cwd: &Path) -> Result<String> {
     // An untracked file over 10 MB (a dump, a capture) stays out: it would be
     // hashed into the person's object store and copied into every agent
     // checkout, and can push the snapshot past its time budget (G-306).
-    let mut big = Vec::new();
-    for rel in git(cwd, &["ls-files", "-o", "--exclude-standard", "-z"])
-        .await?
-        .split(|b| *b == 0)
-    {
-        let rel = String::from_utf8_lossy(rel);
-        if !rel.is_empty()
-            && tokio::fs::symlink_metadata(cwd.join(&*rel))
-                .await
-                .is_ok_and(|m| m.len() > 10 << 20)
-        {
-            big.push(format!(":(exclude,literal){rel}"));
+    let untracked = git(cwd, &["ls-files", "-o", "--exclude-standard", "-z"]).await?;
+    let cwd_owned = cwd.to_path_buf();
+    let big = tokio::task::spawn_blocking(move || {
+        let mut big = Vec::new();
+        for rel in untracked.split(|b| *b == 0) {
+            let rel = String::from_utf8_lossy(rel);
+            if !rel.is_empty()
+                && std::fs::symlink_metadata(cwd_owned.join(&*rel))
+                    .is_ok_and(|m| m.len() > 10 << 20)
+            {
+                big.push(format!(":(exclude,literal){rel}"));
+            }
         }
-    }
+        big
+    })
+    .await
+    .map_err(|e| Error::Internal(e.to_string()))?;
     checked(
         output(
             command(cwd)
@@ -795,7 +798,7 @@ pub(crate) async fn prepare_worktree(cwd: &Path, target: &Path, base: &str) -> R
             .await
             .map_err(|e| Error::Internal(e.to_string()))?;
     }
-    if !target.is_dir() {
+    if !tokio::fs::metadata(target).await.is_ok_and(|m| m.is_dir()) {
         let start = match head_commit(cwd).await? {
             Some(commit) => commit,
             // An unborn branch has no commit to check out: root the worktree

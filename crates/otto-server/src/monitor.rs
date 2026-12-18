@@ -99,8 +99,16 @@ impl CredentialMonitor {
                 return;
             }
         };
-        for account in accounts {
-            let expiry = self.resolve_git_expiry(&account).await;
+        use futures_util::StreamExt as _;
+        let resolved: Vec<_> = futures_util::stream::iter(accounts)
+            .map(|account| async move {
+                let expiry = self.resolve_git_expiry(&account).await;
+                (account, expiry)
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+        for (account, expiry) in resolved {
             let Some(expiry) = expiry else { continue };
             self.emit_expiry_notice(
                 &format!("git_account:{}:expiry", account.id),

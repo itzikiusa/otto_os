@@ -710,5 +710,6 @@ pub(crate) fn might_contain_py_framework_sink(src: &str) -> bool {
         "algorithms.IDEA",
         "modes.ECB",
     ];
-    super::contains_any_static(src, TOKENS)
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| super::build_ac(TOKENS)).is_match(src)
 }

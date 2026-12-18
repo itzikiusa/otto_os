@@ -48,5 +48,5 @@ zip = { version = "9.2.0", default-features = false, features = ["deflate"] }
 # otto-server's end-to-end test.
 fixture = []
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

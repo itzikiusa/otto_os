@@ -235,7 +235,8 @@ impl EnvironmentManager {
         if raw_trimmed.is_empty() {
             return Err(Error::Invalid("folder path must not be empty".into()));
         }
-        let canon_opt = std::fs::canonicalize(raw_trimmed)
+        let canon_opt = tokio::fs::canonicalize(raw_trimmed)
+            .await
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
         let project_key = target.project_key();

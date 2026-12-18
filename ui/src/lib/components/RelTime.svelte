@@ -3,15 +3,7 @@
   // local time on hover and the machine value in `datetime`. Ticks with the
   // shared clock (stores/now.svelte.ts). Never render a raw ISO string.
   import { rel } from '../stores/now.svelte';
-
-  const REL_FULL_FMT = new Intl.DateTimeFormat(undefined, {
-    year: 'numeric',
-    month: 'numeric',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-    second: '2-digit',
-  });
+  import { fmtLocalDateTime } from '../dateFmt';
 
   interface Props {
     iso: string | number | null | undefined;
@@ -25,7 +17,7 @@
   const valid = $derived(Number.isFinite(ms) && ms > 0);
   const dt = $derived(valid ? new Date(ms) : null);
   const isoAttr = $derived(dt && !Number.isNaN(dt.getTime()) ? dt.toISOString() : '');
-  const fullTitle = $derived(dt && !Number.isNaN(dt.getTime()) ? REL_FULL_FMT.format(dt) : '');
+  const fullTitle = $derived(dt && !Number.isNaN(dt.getTime()) ? fmtLocalDateTime(dt) : '');
 </script>
 
 {#if valid && isoAttr}

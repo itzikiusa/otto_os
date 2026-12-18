@@ -117,8 +117,6 @@ impl VaultEngine {
                         .rsplit_once('/')
                         .map(|(d, _)| d.to_string())
                         .unwrap_or_default();
-                    let fm: serde_json::Value =
-                        serde_json::from_str(&r.frontmatter_json).unwrap_or(serde_json::Value::Null);
                     let base = r
                         .path
                         .rsplit('/')
@@ -131,9 +129,16 @@ impl VaultEngine {
                             b_index_dirs.insert(dir);
                             if r.has_frontmatter {
                                 let root_index = !r.path.contains('/');
-                                let only_okf_version = fm
-                                    .as_object()
-                                    .map(|o| o.keys().all(|k| k == "okf_version"))
+                                let only_okf_version = root_index
+                                    && !r.parse_error
+                                    && serde_json::from_str::<serde_json::Value>(
+                                        &r.frontmatter_json,
+                                    )
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.as_object()
+                                            .map(|o| o.keys().all(|k| k == "okf_version"))
+                                    })
                                     .unwrap_or(false);
                                 if !root_index || !only_okf_version || r.parse_error {
                                     b_err.push(OkfFinding {
@@ -203,6 +208,8 @@ impl VaultEngine {
                         });
                     }
                     // W1 — recommended title/description (never `resource`).
+                    let fm: serde_json::Value =
+                        serde_json::from_str(&r.frontmatter_json).unwrap_or(serde_json::Value::Null);
                     let has = |k: &str| {
                         fm.get(k)
                             .and_then(|v| v.as_str())

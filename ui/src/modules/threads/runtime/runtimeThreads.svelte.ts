@@ -652,7 +652,7 @@ class RuntimeThreads {
       (r) => !r.parent_id && (r.id === rememberedId || (r.meta?.source === source && originOf(r) === originId)),
     );
     const closed = (r: RuntimeSession): number => (r.status === 'closed' ? 1 : 0);
-    mine.sort((a, b) => closed(a) - closed(b) || (b.last_active_at ?? '').localeCompare(a.last_active_at ?? ''));
+    mine.sort((a, b) => { const d = closed(a) - closed(b); if (d !== 0) return d; const av = a.last_active_at ?? '', bv = b.last_active_at ?? ''; return bv > av ? 1 : bv < av ? -1 : 0; });
     const hit = mine[0] ?? null;
     if (hit) this.setRow(hit);
     return hit;

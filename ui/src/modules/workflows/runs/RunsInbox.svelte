@@ -82,7 +82,7 @@
   ];
 
   let q = $state(untrack(() => query.trim()));
-  let recent = $state<InboxRun[]>(saved?.recent ?? []);
+  let recent = $state.raw<InboxRun[]>(saved?.recent ?? []);
   let recentKey = $state(saved?.recentKey ?? '');
   let next = $state<string | null>(saved?.next ?? null);
   let loading = $state(true);

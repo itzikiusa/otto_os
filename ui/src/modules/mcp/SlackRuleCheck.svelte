@@ -27,7 +27,7 @@
     catch { return {}; }
   });
   const workspace = $derived(source?.workspace_id || ws.currentId || '');
-  const label = $derived(ws.workspaces.find((w) => w.id === workspace)?.name || workspace);
+  const label = $derived(ws.workspaceById.get(workspace)?.name || workspace);
   const sessions = $derived(ws.agentSessions.filter((s) => s.workspace_id === workspace));
   let open = $state(false);
   let threads = $state.raw<RuntimeSession[]>([]);

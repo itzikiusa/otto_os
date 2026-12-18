@@ -3073,29 +3073,34 @@ impl<'a> MethodEvaluator<'a> {
         // 5. SQL Injection (CWE-89): Statement / Connection / JdbcTemplate SQL execution (arg 0 is SQL).
         //    Guard generic `.execute(...)` so HTTP clients (`httpClient.execute(...)`) are not
         //    misclassified as SQL sinks.
-        let low_obj = obj_txt.to_ascii_lowercase();
-        let is_http_or_executor = recv_class
-            .is_some_and(|c| c.contains("Http") || c.contains("Client") || c.contains("Executor"))
-            || low_obj.contains("http")
-            || low_obj.contains("client")
-            || low_obj.contains("executor");
+        let low_obj_cell = std::cell::OnceCell::<String>::new();
+        let low_obj = || {
+            low_obj_cell
+                .get_or_init(|| obj_txt.to_ascii_lowercase())
+                .as_str()
+        };
         let is_sql_call = matches!(
             mname,
             "executeQuery" | "executeUpdate" | "addBatch" | "prepareStatement" | "prepareCall"
-        ) || (mname == "execute"
-            && !is_http_or_executor
-            && (recv_class.is_some_and(|c| {
-                c.contains("Statement") || c.contains("Jdbc") || c.contains("Connection")
-            }) || low_obj.contains("stmt")
-                || low_obj.contains("statement")
-                || low_obj.contains("jdbc")
-                || low_obj == "st"
-                || low_obj == "s"))
-            || (matches!(
-                mname,
-                "query" | "queryForObject" | "queryForList" | "queryForRowSet" | "update"
-            ) && !low_obj.contains(".sql(")
-                && (low_obj.contains("jdbc") || recv_class.is_some_and(|c| c.contains("Jdbc"))));
+        ) || (mname == "execute" && {
+            let is_http_or_executor = recv_class.is_some_and(|c| {
+                c.contains("Http") || c.contains("Client") || c.contains("Executor")
+            }) || low_obj().contains("http")
+                || low_obj().contains("client")
+                || low_obj().contains("executor");
+            !is_http_or_executor
+                && (recv_class.is_some_and(|c| {
+                    c.contains("Statement") || c.contains("Jdbc") || c.contains("Connection")
+                }) || low_obj().contains("stmt")
+                    || low_obj().contains("statement")
+                    || low_obj().contains("jdbc")
+                    || low_obj() == "st"
+                    || low_obj() == "s")
+        }) || (matches!(
+            mname,
+            "query" | "queryForObject" | "queryForList" | "queryForRowSet" | "update"
+        ) && !low_obj().contains(".sql(")
+            && (low_obj().contains("jdbc") || recv_class.is_some_and(|c| c.contains("Jdbc"))));
         if is_sql_call {
             if let Some(sql_arg) = args.first() {
                 self.record_sink_args(line, CWE_MASK_SQLI, std::slice::from_ref(sql_arg));
@@ -3139,8 +3144,8 @@ impl<'a> MethodEvaluator<'a> {
                     c,
                     "DirContext" | "InitialDirContext" | "LdapContext" | "InitialLdapContext"
                 )
-            }) || obj_txt.to_ascii_lowercase().contains("dircontext")
-                || obj_txt.to_ascii_lowercase().contains("ldap"))
+            }) || low_obj().contains("dircontext")
+                || low_obj().contains("ldap"))
         {
             let relevant: Vec<AbstractValue> = args.iter().take(2).cloned().collect();
             self.record_sink_args(line, CWE_MASK_LDAPI, &relevant);
@@ -3157,7 +3162,7 @@ impl<'a> MethodEvaluator<'a> {
 
         // 8. XPath Injection (CWE-643): XPath.compile / evaluate (arg 0 is the XPath expression).
         if matches!(mname, "compile" | "evaluate")
-            && (recv_class == Some("XPath") || obj_txt.to_ascii_lowercase().contains("xpath"))
+            && (recv_class == Some("XPath") || low_obj().contains("xpath"))
         {
             if let Some(expr_arg) = args.first() {
                 self.record_sink_args(line, CWE_MASK_XPATHI, std::slice::from_ref(expr_arg));
@@ -3176,8 +3181,8 @@ impl<'a> MethodEvaluator<'a> {
         // 9. XSS via HttpServletResponse.sendError(statusCode, msg) (CWE-79 / CWE-81).
         if mname == "sendError"
             && (recv_class == Some("HttpServletResponse")
-                || obj_txt.to_ascii_lowercase().contains("response")
-                || obj_txt.to_ascii_lowercase().contains("resp"))
+                || low_obj().contains("response")
+                || low_obj().contains("resp"))
         {
             if let Some(msg_arg) = args.get(1) {
                 self.record_sink_args(line, CWE_MASK_XSS, std::slice::from_ref(msg_arg));
@@ -3196,8 +3201,8 @@ impl<'a> MethodEvaluator<'a> {
         // 10. HTTP Response Splitting / CRLF Injection (CWE-113): addHeader, setHeader, addCookie.
         if matches!(mname, "addHeader" | "setHeader" | "addCookie")
             && (recv_class == Some("HttpServletResponse")
-                || obj_txt.to_ascii_lowercase().contains("response")
-                || obj_txt.to_ascii_lowercase().contains("resp"))
+                || low_obj().contains("response")
+                || low_obj().contains("resp"))
         {
             let relevant: Vec<AbstractValue> = if mname == "addCookie" {
                 args.iter().take(1).cloned().collect()
@@ -3219,8 +3224,8 @@ impl<'a> MethodEvaluator<'a> {
         // 11. Open Redirect (CWE-601): HttpServletResponse.sendRedirect(location).
         if mname == "sendRedirect"
             && (recv_class == Some("HttpServletResponse")
-                || obj_txt.to_ascii_lowercase().contains("response")
-                || obj_txt.to_ascii_lowercase().contains("resp"))
+                || low_obj().contains("response")
+                || low_obj().contains("resp"))
         {
             if let Some(loc_arg) = args.first() {
                 self.record_sink_args(line, CWE_MASK_REDIRECT, std::slice::from_ref(loc_arg));
@@ -3294,7 +3299,7 @@ impl<'a> MethodEvaluator<'a> {
         // 11c. SnakeYAML safe-constructor tracking: `new Yaml(new SafeConstructor(...))`
         //      is provably safe for `load`/`loadAll`/`loadAs` (never CWE-502).
         if matches!(mname, "load" | "loadAll" | "loadAs")
-            && (recv_class == Some("Yaml") || obj_txt.to_ascii_lowercase().ends_with("yaml"))
+            && (recv_class == Some("Yaml") || low_obj().ends_with("yaml"))
         {
             let root = obj_txt.split(['.', '(']).next().unwrap_or(obj_txt).trim();
             if !root.is_empty() && self.xxe_factories.is_safe_yaml(root) {

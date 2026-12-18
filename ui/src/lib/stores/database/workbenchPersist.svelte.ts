@@ -383,11 +383,11 @@ export class DbWorkbenchPersistStore {
     connId: Id,
   ): { main: DbMainTab; side: DbSideTab; view: ViewMode | null } | null {
     if (typeof localStorage === 'undefined') return null;
-    const legacy = this.legacyViewKey(connId);
-    const raw =
-      localStorage.getItem(this.viewKey(connId)) ?? (legacy ? localStorage.getItem(legacy) : null);
-    if (!raw) return null;
     try {
+      const legacy = this.legacyViewKey(connId);
+      const raw =
+        localStorage.getItem(this.viewKey(connId)) ?? (legacy ? localStorage.getItem(legacy) : null);
+      if (!raw) return null;
       const p = JSON.parse(raw) as { main?: string; side?: string; view?: unknown };
       const mains: DbMainTab[] = ['query', 'structure', 'diagram', 'dashboards'];
       const sides: DbSideTab[] = ['schema', 'saved', 'history'];
@@ -402,11 +402,11 @@ export class DbWorkbenchPersistStore {
   /** Read the persisted open-connection ids + selection without mutating state. */
   readPersistedOpen(): { open: Id[]; selected: Id | null } | null {
     if (typeof localStorage === 'undefined') return null;
-    const legacy = this.legacyOpenKey();
-    const raw =
-      localStorage.getItem(this.openKey()) ?? (legacy ? localStorage.getItem(legacy) : null);
-    if (!raw) return null;
     try {
+      const legacy = this.legacyOpenKey();
+      const raw =
+        localStorage.getItem(this.openKey()) ?? (legacy ? localStorage.getItem(legacy) : null);
+      if (!raw) return null;
       const parsed = JSON.parse(raw) as { open?: unknown; selected?: unknown };
       const open = Array.isArray(parsed.open)
         ? parsed.open.filter((id): id is Id => typeof id === 'string')

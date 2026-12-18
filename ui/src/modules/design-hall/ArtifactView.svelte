@@ -73,7 +73,7 @@
     if (!m) return null; try { return decodeURIComponent(m[1]); } catch { return m[1]; }
   });
 
-  let detail = $state<DesignArtifactDetail | null>(null);
+  let detail = $state.raw<DesignArtifactDetail | null>(null);
   let phase = $state<'loading' | 'ready' | 'error' | 'gone'>('loading');
   let loadError = $state<string | null>(null);
   /** Working copy (text formats) and what it was loaded from. */
@@ -93,7 +93,7 @@
   const vlist = new VersionList();
   const comments = $derived(commentsFor(id)); // review comments: the stage's pins + the Comments tab
   const versions = $derived(vlist.items);
-  let links = $state<DesignLinksResp | null>(null);
+  let links = $state.raw<DesignLinksResp | null>(null);
   let linksLoading = $state(false);
   let linksError = $state<string | null>(null);
 

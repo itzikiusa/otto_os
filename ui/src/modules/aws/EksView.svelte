@@ -164,7 +164,7 @@
     });
   });
 
-  let detail = $state<{ c: EksClusterSummary; d: EksClusterDetail | null; error: string } | null>(null);
+  let detail = $state.raw<{ c: EksClusterSummary; d: EksClusterDetail | null; error: string } | null>(null);
   let detailRequest = 0;
   function dispose(): void {
     disposed = true;
@@ -201,20 +201,22 @@
 
   let importing = $state<string | null>(null);
   async function openInK8s(c: EksClusterSummary): Promise<void> {
-    if (!canImport) return;
-    const ok = await confirmer.ask(
-      `Import “${c.name}” into the Kubernetes console? Otto writes an Otto-owned kubeconfig (your ~/.kube/config is untouched) and links it to this AWS account for credentials.`,
-      { title: 'Open in Kubernetes', confirmLabel: 'Import', danger: false },
-    );
-    if (!ok) return;
+    const isGone = () => typeof disposed === 'boolean' && disposed;
+    if (!canImport || importing || isGone()) return;
+    const acctId = account.id, reg = rowRegion(c);
     importing = c.name;
     try {
-      const k = await awsApi.eksImport(account.id, c.name, {}, rowRegion(c));
+      const ok = await confirmer.ask(
+        `Import “${c.name}” into the Kubernetes console? Otto writes an Otto-owned kubeconfig (your ~/.kube/config is untouched) and links it to this AWS account for credentials.`,
+        { title: 'Open in Kubernetes', confirmLabel: 'Import', danger: false },
+      );
+      if (!ok || isGone() || account.id !== acctId) return;
+      const k = await awsApi.eksImport(acctId, c.name, {}, reg);
       void k8s.loadClusters(true);
-      toasts.success('Cluster imported', k.name);
-      jumpToK8s(k.id);
+      if (!isGone()) toasts.success('Cluster imported', k.name);
+      if (!isGone() && account.id === acctId) jumpToK8s(k.id);
     } catch (e) {
-      toastError('Couldn’t import', e);
+      if (!isGone()) toastError('Couldn’t import', e);
     } finally {
       importing = null;
     }

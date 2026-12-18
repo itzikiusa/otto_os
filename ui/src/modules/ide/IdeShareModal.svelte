@@ -14,7 +14,8 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { confirmer } from '../../lib/confirm.svelte';
   import { plural } from '../../lib/plural';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { radioKey } from '../../lib/radioKey';
   import { toasts } from '../../lib/toast.svelte';
   import {
@@ -31,6 +32,7 @@
   }
 
   let { open, onclose = () => (ide.shareOpen = false) }: Props = $props();
+  const isPageActive = usePageActive();
   type ShareTab = 'host' | 'join';
 
   const isOpen = $derived(open === undefined ? ide.shareOpen : open);
@@ -65,13 +67,14 @@
   $effect(() => {
     if (!isOpen || !ide.collabRoom || ide.collabIsGuest) return;
     const roomId = ide.collabRoom.id;
-    const poller = pollWhileVisible(
+    const poller = pagePollWhileVisible(
       async (signal) => {
         const resp = await api.bg.get<{ rooms: IdeCollabRoom[] }>('/ide/collab/rooms', signal);
         const updated = (resp.rooms ?? []).find((r) => r.id === roomId);
         if (updated) ide.collabRoom = updated;
       },
       { ms: 2000, immediate: true },
+      isPageActive,
     );
     return () => poller.stop();
   });

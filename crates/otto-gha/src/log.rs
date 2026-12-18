@@ -520,9 +520,10 @@ async fn fetch(
     )
     .await
     .map_err(|_| Error::Upstream("GitHub took too long to start sending the log.".into()))??;
-    let mut file = tokio::fs::File::create(&log).await.map_err(io)?;
+    let file = tokio::fs::File::create(&log).await.map_err(io)?;
+    let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
     let mut p = GhParser::new(StepInfo::of(job));
-    let (mut buf, mut first, mut total) = (Vec::new(), true, 0u64);
+    let (mut buf, mut out, mut first, mut total) = (Vec::new(), Vec::new(), true, 0u64);
     let started = Instant::now();
     loop {
         let chunk = resp
@@ -533,7 +534,7 @@ async fn fetch(
         if let Some(c) = chunk {
             total += c.len() as u64;
             if total > MAX_LOG {
-                drop(file);
+                drop(writer);
                 let _ = tokio::fs::remove_file(&log).await;
                 return Err(Error::PayloadTooLarge(format!(
                     "This job's log is over {} MiB: open it on GitHub.",
@@ -543,12 +544,13 @@ async fn fetch(
             buf.extend_from_slice(&c);
         }
         if started.elapsed() > DOWNLOAD_TIME {
+            drop(writer);
             let _ = tokio::fs::remove_file(&log).await;
             return Err(Error::Upstream(
                 "Downloading the log from GitHub took too long: try again.".into(),
             ));
         }
-        let mut out = Vec::with_capacity(buf.len());
+        out.clear();
         take_lines(&mut buf, &mut first, |line, nl| {
             out.extend_from_slice(line);
             out.push(b'\n');
@@ -565,12 +567,15 @@ async fn fetch(
             out.extend_from_slice(&rest);
             p.line(&rest, false);
         }
-        file.write_all(&out).await.map_err(io)?;
+        if !out.is_empty() {
+            writer.write_all(&out).await.map_err(io)?;
+        }
         if last {
             break;
         }
     }
-    file.flush().await.map_err(io)?;
+    writer.flush().await.map_err(io)?;
+    drop(writer);
     let outline = p.finish(job.conclusion.as_deref());
     let saved = Saved {
         fetched: outline.bytes,

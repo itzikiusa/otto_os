@@ -9,6 +9,7 @@
   // mode: 'line' (unified, line granularity) | 'word' (unified, intra-line word
   // highlights on replaced lines) | 'split' (two columns). ignoreWhitespace
   // affects equality only (rendering always shows the original text).
+  import { downloadBlob } from '../downloadBlob';
   import { plural } from '../plural';
 
   interface Props {
@@ -34,12 +35,7 @@
 
   function downloadSource(side: 'before' | 'after'): void {
     const blob = new Blob([side === 'before' ? before : after], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `${side}.txt`;
-    anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 0);
+    downloadBlob(blob, `${side}.txt`);
   }
 
   type Tag = 'eq' | 'del' | 'add';

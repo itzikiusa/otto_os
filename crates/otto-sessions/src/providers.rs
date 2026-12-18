@@ -99,7 +99,11 @@ struct ProviderOverride {
 /// `muse`, or a Muse-family custom provider's binary), shell-quoted when it
 /// is a path.
 pub fn muse_update_command(program: &str) -> String {
-    let program = if program.contains('/') || program.contains(char::is_whitespace) {
+    let program = if program.is_empty()
+        || !program
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
         format!("'{}'", program.replace('\'', "'\\''"))
     } else {
         program.to_string()

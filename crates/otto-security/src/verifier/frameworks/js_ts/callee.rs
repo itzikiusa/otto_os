@@ -23,6 +23,8 @@ pub(super) struct Callee {
     pub(super) bases: Vec<String>,
     /// Lower-cased normalized text, for content-type / option inspection.
     pub(super) lower: String,
+    /// Lower-cased receiver base name (`recv()`), precomputed once per callee.
+    pub(super) recv_lower: String,
     /// The original expression started with `this.` (e.g. Angular `this.http.get`).
     pub(super) had_this: bool,
 }
@@ -48,12 +50,17 @@ impl Callee {
             s.replace_range(..5, "");
         }
         let segs = split_top_level(&s, '.');
-        let bases = segs.iter().map(|g| seg_base(g).to_owned()).collect();
+        let bases: Vec<String> = segs.iter().map(|g| seg_base(g).to_owned()).collect();
+        let recv_lower = match bases.len() {
+            0 | 1 => String::new(),
+            n => bases[n - 2].to_ascii_lowercase(),
+        };
         let lower = s.to_ascii_lowercase();
         Self {
             segs,
             bases,
             lower,
+            recv_lower,
             had_this,
         }
     }
@@ -80,6 +87,11 @@ impl Callee {
             0 | 1 => "",
             n => self.bases[n - 2].as_str(),
         }
+    }
+
+    /// Lower-cased base name of `recv()`, precomputed during [`Self::parse`].
+    pub(super) fn recv_lower(&self) -> &str {
+        self.recv_lower.as_str()
     }
 
     /// Raw text of the receiver segment (`cookies()` in `cookies().get`).
@@ -266,11 +278,11 @@ pub(super) fn hit(
 /// bun:sqlite, Cloudflare D1, Sequelize, TypeORM, Knex, Objection, Bookshelf, MikroORM, Drizzle,
 /// Kysely, Slonik, Lucid (AdonisJS), LoopBack.
 pub(super) fn is_db_receiver(c: &Callee) -> bool {
-    let r = c.recv().to_ascii_lowercase();
+    let r = c.recv_lower();
     // Non-SQL clients whose names contain `client`/`db`/`conn` (Apollo/GraphQL/tRPC `query`,
     // Redis/Mongo/Elasticsearch/OpenSearch/Neo4j/Couchbase/S3/gRPC/HTTP/WebSocket/OAuth/LDAP).
     if contains_any(
-        &r,
+        r,
         &[
             "http",
             "api",
@@ -298,7 +310,7 @@ pub(super) fn is_db_receiver(c: &Callee) -> bool {
         return false;
     }
     contains_any(
-        &r,
+        r,
         &[
             "db",
             "pool",
@@ -321,5 +333,5 @@ pub(super) fn is_db_receiver(c: &Callee) -> bool {
             "cassandra",
             "clickhouse",
         ],
-    ) || matches!(r.as_str(), "em" | "tx" | "orm" | "d1")
+    ) || matches!(r, "em" | "tx" | "orm" | "d1")
 }

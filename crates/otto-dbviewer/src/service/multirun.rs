@@ -230,6 +230,23 @@ fn needs_confirm(conn: &Connection, engine: Engine, statement: &str) -> bool {
 }
 
 impl DbViewerService {
+    async fn load_target_connections(
+        &self,
+        targets: &[crate::multirun::MultiRunTarget],
+    ) -> Result<std::collections::HashMap<Id, Connection>> {
+        let mut unique_ids: Vec<&Id> = Vec::with_capacity(targets.len());
+        for t in targets {
+            if !unique_ids.contains(&&t.connection_id) {
+                unique_ids.push(&t.connection_id);
+            }
+        }
+        let loaded = futures_util::future::try_join_all(
+            unique_ids.iter().map(|id| self.connections.get(id)),
+        )
+        .await?;
+        Ok(loaded.into_iter().map(|c| (c.id.clone(), c)).collect())
+    }
+
     /// Build the preview: validate the spec, resolve every target, render the
     /// placeholders, detect ClickHouse clusters where the script has DDL, and
     /// produce the FINAL statement of every run. Runs nothing but the
@@ -250,13 +267,17 @@ impl DbViewerService {
             )));
         }
 
-        // Resolve every target's connection; one engine for the whole run.
+        // Resolve every target's connection (deduplicated & fetched concurrently); one engine for the whole run.
+        let conn_by_id = self.load_target_connections(&spec.targets).await?;
         let mut conns: Vec<Connection> = Vec::with_capacity(spec.targets.len());
         let mut engine: Option<Engine> = None;
         let mut seen: std::collections::HashSet<(Id, Option<String>)> =
             std::collections::HashSet::with_capacity(spec.targets.len());
         for t in &spec.targets {
-            let conn = self.connections.get(&t.connection_id).await?;
+            let conn = conn_by_id
+                .get(&t.connection_id)
+                .cloned()
+                .ok_or_else(|| Error::NotFound("connection".into()))?;
             let e = Engine::from_kind(conn.kind).ok_or_else(|| {
                 Error::Invalid(format!(
                     "connection '{}' is not a queryable database",
@@ -690,12 +711,16 @@ impl DbViewerService {
                 spec.targets.len()
             )));
         }
+        let conn_by_id = self.load_target_connections(&spec.targets).await?;
         let mut conns: Vec<Connection> = Vec::with_capacity(spec.targets.len());
         let mut engine: Option<Engine> = None;
         let mut seen: std::collections::HashSet<(Id, Option<String>)> =
             std::collections::HashSet::with_capacity(spec.targets.len());
         for t in &spec.targets {
-            let conn = self.connections.get(&t.connection_id).await?;
+            let conn = conn_by_id
+                .get(&t.connection_id)
+                .cloned()
+                .ok_or_else(|| Error::NotFound("connection".into()))?;
             let e = Engine::from_kind(conn.kind).ok_or_else(|| {
                 Error::Invalid(format!(
                     "connection '{}' is not a queryable database",

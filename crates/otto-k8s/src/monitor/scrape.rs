@@ -619,6 +619,48 @@ impl ForwardPool {
     }
 }
 
+async fn get_one_probe(
+    client: &reqwest::Client,
+    local: u16,
+    p: &Probe,
+) -> (Result<ProbeResult>, bool) {
+    let started = Instant::now();
+    let url = format!("http://127.0.0.1:{local}{}", p.path);
+    let res = client
+        .get(&url)
+        .timeout(Duration::from_millis(p.timeout_ms))
+        .send()
+        .await;
+    match res {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let r = match read_body_capped(resp, MAX_BODY).await {
+                Ok(body) => Ok(ProbeResult {
+                    probe: p.name.clone(),
+                    status,
+                    body,
+                    ms: started.elapsed().as_millis() as u64,
+                }),
+                Err(e) => Err(Error::Upstream(format!("{}: read body: {e}", p.name))),
+            };
+            (r, false)
+        }
+        Err(e) => {
+            let is_conn = e.is_connect() || e.is_request();
+            let r = Err(Error::Upstream(format!(
+                "{}: {}",
+                p.name,
+                if e.is_timeout() {
+                    "timeout".to_string()
+                } else {
+                    e.to_string()
+                }
+            )));
+            (r, is_conn)
+        }
+    }
+}
+
 /// GET every probe on `127.0.0.1:{local}`. The flag is true when every probe
 /// failed to CONNECT (the forward itself is broken, not the app).
 async fn get_probes(
@@ -626,44 +668,21 @@ async fn get_probes(
     local: u16,
     probes: &[Probe],
 ) -> (Vec<Result<ProbeResult>>, bool) {
-    let mut out = Vec::with_capacity(probes.len());
+    let pairs = if probes.len() <= 1 {
+        let mut v = Vec::with_capacity(probes.len());
+        for p in probes {
+            v.push(get_one_probe(client, local, p).await);
+        }
+        v
+    } else {
+        futures_util::future::join_all(probes.iter().map(|p| get_one_probe(client, local, p))).await
+    };
+    let mut out = Vec::with_capacity(pairs.len());
     let mut connect_failures = 0usize;
-    for p in probes {
-        let started = Instant::now();
-        let url = format!("http://127.0.0.1:{local}{}", p.path);
-        let res = client
-            .get(&url)
-            .timeout(Duration::from_millis(p.timeout_ms))
-            .send()
-            .await;
-        let r = match res {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                match read_body_capped(resp, MAX_BODY).await {
-                    Ok(body) => Ok(ProbeResult {
-                        probe: p.name.clone(),
-                        status,
-                        body,
-                        ms: started.elapsed().as_millis() as u64,
-                    }),
-                    Err(e) => Err(Error::Upstream(format!("{}: read body: {e}", p.name))),
-                }
-            }
-            Err(e) => {
-                if e.is_connect() || e.is_request() {
-                    connect_failures += 1;
-                }
-                Err(Error::Upstream(format!(
-                    "{}: {}",
-                    p.name,
-                    if e.is_timeout() {
-                        "timeout".to_string()
-                    } else {
-                        e.to_string()
-                    }
-                )))
-            }
-        };
+    for (r, is_conn) in pairs {
+        if is_conn {
+            connect_failures += 1;
+        }
         out.push(r);
     }
     let broken = !probes.is_empty() && connect_failures == probes.len();

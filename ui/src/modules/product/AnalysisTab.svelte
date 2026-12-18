@@ -89,7 +89,7 @@
   let running = $state(false);
   let loadingHistory = $state(false);
   let historyLoaded = $state(false);
-  let activeDetail = $state<ProductAnalysisDetail | null>(null);
+  let activeDetail = $state.raw<ProductAnalysisDetail | null>(null);
   let activeId = $state<string | null>(null);
   // Loading / failure of the picked past run's detail, shown inline in the run
   // area (a failure used to toast and leave the "start a new run" invitation).

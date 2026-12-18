@@ -535,13 +535,18 @@ pub(super) fn resolve<'a>(f: &'a str, mname: &'a str) -> &'a str {
     }
 }
 
+fn rust_sink_ac() -> &'static aho_corasick::AhoCorasick {
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| super::build_ac(RUST_SINK_TOKENS))
+}
+
 /// Cheap substring prefilter for files that may contain a modeled Rust sink.
 pub(crate) fn might_contain_rust_sink(src: &str) -> bool {
-    super::contains_any_static(src, RUST_SINK_TOKENS)
+    rust_sink_ac().is_match(src)
 }
 
 pub(crate) fn rust_sink_lines(src: &str) -> Vec<u64> {
-    super::sink_lines_for_ac(src, super::cached_ac(RUST_SINK_TOKENS))
+    super::sink_lines_for_ac(src, rust_sink_ac())
 }
 
 /// Matches a Rust framework security sink. Macro invocations (`sqlx::query!`,

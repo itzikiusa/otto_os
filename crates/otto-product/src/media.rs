@@ -461,10 +461,10 @@ pub async fn serve_attachment(
     Ok(resp)
 }
 
-/// Build a valid RFC 5987 `inline` Content-Disposition header value so
-/// non-ASCII filenames (including macOS screenshots with U+202F) never fail
-/// `HeaderValue::try_from`.
-fn inline_content_disposition(filename: &str) -> String {
+/// Build a valid RFC 5987 Content-Disposition header value (`inline` or
+/// `attachment`) so non-ASCII filenames (including macOS screenshots with
+/// U+202F) never fail `HeaderValue::try_from`.
+pub fn content_disposition(kind: &str, filename: &str) -> String {
     let cleaned: String = filename.chars().filter(|ch| !ch.is_control()).collect();
     let ascii: String = cleaned
         .chars()
@@ -480,7 +480,7 @@ fn inline_content_disposition(filename: &str) -> String {
         })
         .collect();
     if cleaned.is_ascii() {
-        format!("inline; filename=\"{ascii}\"")
+        format!("{kind}; filename=\"{ascii}\"")
     } else {
         let mut encoded = String::with_capacity(cleaned.len() * 3);
         for b in cleaned.as_bytes() {
@@ -506,8 +506,12 @@ fn inline_content_disposition(filename: &str) -> String {
                 let _ = write!(&mut encoded, "%{b:02X}");
             }
         }
-        format!("inline; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+        format!("{kind}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
     }
+}
+
+fn inline_content_disposition(filename: &str) -> String {
+    content_disposition("inline", filename)
 }
 
 /// CSP for an attachment that could run script when rendered inline.

@@ -1,3 +1,14 @@
+<script lang="ts" module>
+  const MONITOR_TS_FMT = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+</script>
+
 <script lang="ts">
   import { plural } from '../../../lib/plural';
   import { ListWindow } from '../../../lib/listWindow.svelte';
@@ -19,14 +30,6 @@
   }
   let { events, onopenworkload, onopenpod }: Props = $props();
 
-  const MONITOR_TS_FMT = new Intl.DateTimeFormat(undefined, {
-    year: 'numeric',
-    month: 'numeric',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-    second: '2-digit',
-  });
   const evLw = new ListWindow('li:not(.lw-spacer)', { min: 40, overscan: 12, rowH: 34 });
   const evWin = $derived(evLw.range(events.length));
 

@@ -270,7 +270,7 @@
     const list = rows.filter((r) => !q || r.workload.toLowerCase().includes(q) || r.namespace.toLowerCase().includes(q));
     const key = sortKey;
     const dir = sortDir;
-    return [...list].sort((a, b) => {
+    return list.sort((a, b) => {
       const av = key === 'restarts_total' ? restartsTotal(a) : (a[key] as number | string);
       const bv = key === 'restarts_total' ? restartsTotal(b) : (b[key] as number | string);
       if (typeof av === 'string' && typeof bv === 'string') return dir * MON_COLLATOR.compare(av, bv);

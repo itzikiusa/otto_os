@@ -8,6 +8,7 @@
   import * as mapi from '../../../lib/api/media';
   import type { AudioJob, TtsClip } from '../../../lib/api/types';
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
+  import { syncPollerWithPageActive, usePageActive } from '../../../lib/pageActive.svelte';
   import { router } from '../../../lib/router.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { toasts } from '../../../lib/toast.svelte';
@@ -15,6 +16,7 @@
   import { createStore } from './createStore.svelte';
   import { createHref, timeText } from './plan';
 
+  const isPageActive = usePageActive();
   const PLACES = ['A windy cave', 'A busy market', 'A quiet forest at night'];
   const SOUNDS = ['Footsteps on stones', 'Swords clashing', 'Birds singing'];
 
@@ -83,7 +85,7 @@
       job = started;
       stopPoller();
       const jobId = started.id;
-      const poller = pollWhileVisible(async () => {
+      const rawPoller = pollWhileVisible(async () => {
         if (destroyed || ws.currentId !== wsId || activePoller !== poller) {
           poller.stop();
           return;
@@ -102,6 +104,10 @@
           }
         }
       }, { ms: 2000, immediate: false });
+      const stopSync = typeof syncPollerWithPageActive === 'function' ? syncPollerWithPageActive(rawPoller, isPageActive) : null;
+      const poller: Poller = stopSync
+        ? { ...rawPoller, stop: () => { stopSync(); rawPoller.stop(); } }
+        : rawPoller;
       activePoller = poller;
     } catch {
       if (!destroyed && ws.currentId === wsId) {

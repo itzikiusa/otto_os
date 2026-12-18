@@ -503,15 +503,7 @@ impl SecurityClient {
                     jwt,
                 }
             }
-            Err(e) => LoginTest {
-                ok: false,
-                detail: e.to_string(),
-                status,
-                token_found_in: None,
-                token_kind: None,
-                length: 0,
-                jwt: None,
-            },
+            Err(e) => login_test_err(e, status),
         })
     }
 
@@ -908,4 +900,39 @@ pub(crate) fn base64url(s: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::URL_SAFE_NO_PAD_INDIFFERENT
         .decode(s)
         .ok()
+}
+
+fn login_test_err(e: Error, status: Option<u16>) -> LoginTest {
+    if matches!(e, Error::Internal(_)) {
+        tracing::error!(error = %e, "security review test_login internal error");
+    }
+    LoginTest {
+        ok: false,
+        detail: e.public_message(),
+        status,
+        token_found_in: None,
+        token_kind: None,
+        length: 0,
+        jwt: None,
+    }
+}
+
+#[cfg(test)]
+mod login_err_tests {
+    use super::*;
+
+    #[test]
+    fn login_test_err_scrubs_internal_errors_and_strips_public_sentinel() {
+        let internal = login_test_err(Error::Internal("/secret/path".into()), Some(500));
+        assert!(!internal.ok);
+        assert!(
+            !internal.detail.contains("/secret/path"),
+            "leaked: {}",
+            internal.detail
+        );
+
+        let public = login_test_err(Error::internal_public("safe detail"), Some(502));
+        assert!(!public.ok);
+        assert_eq!(public.detail, "safe detail");
+    }
 }

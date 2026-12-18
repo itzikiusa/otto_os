@@ -117,40 +117,21 @@ pub(crate) async fn resolve_for_call(
     aa::resolve_explained(&rules, &call)
 }
 
-/// Whether a rule can reach a production-tagged connection, for the tools
-/// that act on one (`argocd_action`): the connection it names is prod, or it
-/// names none and some connection is. `None` for every other rule.
-async fn includes_production(ctx: &ServerCtx, rule: &McpAutoApproveRule) -> Option<bool> {
-    if rule.target_kind == TARGET_TOOL && rule.target.starts_with("jenkins_") {
-        return jenkins_includes_production(ctx, rule).await;
-    }
-    if rule.target_kind != TARGET_TOOL || rule.target != "argocd_action" {
-        return None;
-    }
-    let named = rule
-        .args_match
-        .as_ref()
-        .and_then(|m| m.get("connection_id"));
-    let conns = otto_argocd::connections::list(&ctx.pool).await.ok()?;
-    Some(conns.iter().any(|c| {
-        c.environment == otto_core::domain::Environment::Prod && named.is_none_or(|id| *id == c.id)
-    }))
-}
-
 /// For a rule on a Jenkins action: can it auto-approve a production target?
 /// Yes unless narrowed to a controller that is not tagged `prod` and whose
-/// production pattern cannot match (empty; or, for `jenkins_build` narrowed
-/// to a job, the job's name has none of its words — an input step's own
-/// message and stage are only known when it waits). `None` = not Jenkins.
-async fn jenkins_includes_production(ctx: &ServerCtx, rule: &McpAutoApproveRule) -> Option<bool> {
+/// production pattern cannot match. `None` = not Jenkins.
+fn jenkins_prod_for_controller(
+    rule: &McpAutoApproveRule,
+    c: Option<&otto_jenkins::controllers::JenkinsController>,
+) -> Option<bool> {
     if !otto_mcp::outward::GOVERNED_AS_PERSON.contains(&rule.target.as_str()) {
         return None;
     }
     let arg = |k: &str| rule.args_match.as_ref()?.get(k).cloned();
-    let Some(id) = arg("controller_id") else {
+    if arg("controller_id").is_none() {
         return Some(true);
-    };
-    let Ok(c) = otto_jenkins::controllers::get(&ctx.pool, &id).await else {
+    }
+    let Some(c) = c else {
         return Some(true);
     };
     if c.environment == otto_core::domain::Environment::Prod {
@@ -184,26 +165,106 @@ async fn session_labels(ctx: &ServerCtx, sid: &otto_core::Id) -> Result<(String,
     }
 }
 
+/// Format a batch of rules with display labels (workspace name, session title,
+/// production reachability), preloading every referenced table once.
+async fn rule_views(ctx: &ServerCtx, rules: &[McpAutoApproveRule]) -> Vec<Value> {
+    use std::collections::HashMap;
+    let ws_ids: Vec<String> = rules
+        .iter()
+        .filter_map(|r| r.workspace_id.clone())
+        .collect();
+    let ws_names = if ws_ids.is_empty() {
+        HashMap::new()
+    } else {
+        ctx.workspaces
+            .names_by_ids(&ws_ids)
+            .await
+            .unwrap_or_default()
+    };
+    let sids: Vec<otto_core::Id> = rules.iter().filter_map(|r| r.session_id.clone()).collect();
+    let mut sess_labels: HashMap<String, (String, String)> = if sids.is_empty() {
+        HashMap::new()
+    } else {
+        otto_state::SessionsRepo::new(ctx.pool.clone())
+            .get_many(&sids)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, s)| (id, (s.title, s.workspace_id)))
+            .collect()
+    };
+    let runtime_repo = otto_state::AgentRuntimeRepo::new(ctx.pool.clone());
+    for sid in &sids {
+        if !sess_labels.contains_key(sid) {
+            if let Ok(rt) = runtime_repo.get(sid).await {
+                sess_labels.insert(sid.clone(), (rt.session.title, rt.session.workspace_id));
+            }
+        }
+    }
+    let need_jenkins = rules
+        .iter()
+        .any(|r| r.target_kind == TARGET_TOOL && r.target.starts_with("jenkins_"));
+    let jenkins_ctrls: HashMap<String, otto_jenkins::controllers::JenkinsController> =
+        if need_jenkins {
+            otto_jenkins::controllers::list(&ctx.pool)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| (c.id.clone(), c))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+    let need_argocd = rules
+        .iter()
+        .any(|r| r.target_kind == TARGET_TOOL && r.target == "argocd_action");
+    let argocd_conns = if need_argocd {
+        otto_argocd::connections::list(&ctx.pool).await.ok()
+    } else {
+        None
+    };
+
+    rules
+        .iter()
+        .map(|r| {
+            let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
+            if let Some(name) = r.workspace_id.as_ref().and_then(|id| ws_names.get(id)) {
+                v["workspace_name"] = json!(name);
+            }
+            if let Some((title, ws)) = r.session_id.as_ref().and_then(|id| sess_labels.get(id)) {
+                v["session_title"] = json!(title);
+                v["workspace_id_of_session"] = json!(ws);
+            }
+            v["irreversible"] =
+                json!(r.target_kind == TARGET_TOOL && tool_is_irreversible(&r.target));
+            let prod = if r.target_kind == TARGET_TOOL && r.target.starts_with("jenkins_") {
+                let cid = r.args_match.as_ref().and_then(|m| m.get("controller_id"));
+                jenkins_prod_for_controller(r, cid.and_then(|id| jenkins_ctrls.get(id)))
+            } else if r.target_kind == TARGET_TOOL && r.target == "argocd_action" {
+                let named = r.args_match.as_ref().and_then(|m| m.get("connection_id"));
+                argocd_conns.as_ref().map(|conns| {
+                    conns.iter().any(|c| {
+                        c.environment == otto_core::domain::Environment::Prod
+                            && named.is_none_or(|id| *id == c.id)
+                    })
+                })
+            } else {
+                None
+            };
+            if let Some(prod) = prod {
+                v["includes_production"] = json!(prod);
+            }
+            v
+        })
+        .collect()
+}
+
 /// A rule plus display labels (workspace name / session title) for the UI.
 async fn rule_view(ctx: &ServerCtx, rule: &McpAutoApproveRule) -> Value {
-    let mut v = serde_json::to_value(rule).unwrap_or_else(|_| json!({}));
-    if let Some(ws) = &rule.workspace_id {
-        if let Ok(w) = ctx.workspaces.get(ws).await {
-            v["workspace_name"] = json!(w.name);
-        }
-    }
-    if let Some(sid) = &rule.session_id {
-        if let Ok((title, workspace_id)) = session_labels(ctx, sid).await {
-            v["session_title"] = json!(title);
-            v["workspace_id_of_session"] = json!(workspace_id);
-        }
-    }
-    v["irreversible"] =
-        json!(rule.target_kind == TARGET_TOOL && tool_is_irreversible(&rule.target));
-    if let Some(prod) = includes_production(ctx, rule).await {
-        v["includes_production"] = json!(prod);
-    }
-    v
+    rule_views(ctx, std::slice::from_ref(rule))
+        .await
+        .pop()
+        .unwrap_or_else(|| json!({}))
 }
 
 /// `GET /mcp/auto-approve` — every rule (with display labels) + the catalog a
@@ -214,10 +275,7 @@ pub async fn list_rules(
     CurrentUser(_user): CurrentUser,
 ) -> ApiResult<Json<Value>> {
     let rules = repo(&ctx).list().await.map_err(ApiError)?;
-    let mut views = Vec::with_capacity(rules.len());
-    for r in &rules {
-        views.push(rule_view(&ctx, r).await);
-    }
+    let views = rule_views(&ctx, &rules).await;
     let categories = aa::requests::catalog(crate::mcp_outward::workspace_rules_never_apply);
     Ok(Json(json!({ "rules": views, "categories": categories })))
 }

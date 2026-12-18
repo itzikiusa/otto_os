@@ -10,6 +10,7 @@
   import { downloadJson } from '../../../lib/components/exporters';
   import { confirmer, type ConfirmationDetail } from '../../../lib/confirm.svelte';
   import { loadErrorText } from '../../../lib/loadError';
+  import { fmtLocalDateTime } from '../../../lib/dateFmt';
   import { ide } from '../ideStore.svelte';
   import { blankLimits, decidePolicy, limits } from './previewPolicy';
   import { projectSecurityPath } from './projectSecurityData';
@@ -63,7 +64,11 @@
   const defaultVersion = $derived(collection?.versions.find(v => v.id === collection?.default_id));
   const applied = $derived(compare(effective));
   const candidate = $derived(selected ? compare(selected) : proposal);
-  const events = $derived([...(collection?.history ?? [])].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)));
+  const events = $derived.by(() => {
+    const dec = (collection?.history ?? []).map((ev) => ({ ev, ts: Date.parse(ev.created_at) || 0 }));
+    dec.sort((a, b) => b.ts - a.ts);
+    return dec.map((d) => d.ev);
+  });
   const labels = {
     propose: 'Propose limits', promote: 'Promote to default', restore: 'Restore default',
     pin: 'Pin to project', unpin: 'Follow default',
@@ -284,7 +289,7 @@
             {#each events.slice(0, visibleEvents) as event}
               <li dir="auto">
                 <strong dir="auto">{actions[event.action]} · Version {event.version_id}</strong>
-                <p dir="auto"><time dir="auto" datetime={event.created_at}>{new Date(event.created_at).toLocaleString()}</time>
+                <p dir="auto"><time dir="auto" datetime={event.created_at}>{fmtLocalDateTime(event.created_at)}</time>
                   {#if event.actor_id} · Actor ID <bdi>{event.actor_id}</bdi>{/if}
                 </p>
                 {#if event.action === 'propose' && event.rationale && (collection.can_promote || collection.versions.some(v => v.mine && v.id === event.version_id))}

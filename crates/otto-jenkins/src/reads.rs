@@ -396,7 +396,7 @@ async fn workspace_file(
         bases.insert(0, PathBuf::from(s.cwd));
     }
     let path_owned = path.to_string();
-    let is_root = auth.effective_user.is_root;
+    let is_root = otto_core::auth::root_authority(&auth.effective_user);
     let found = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
         let found = bases
             .iter()
@@ -704,5 +704,24 @@ mod tests {
             .unwrap();
         assert_eq!(text, "pipeline {}");
         assert!(found.ends_with("Jenkinsfile"));
+
+        // Root-owned managed agent with root_withheld=true must NOT bypass secret_paths.
+        let root_user = otto_core::domain::User {
+            is_root: true,
+            ..user
+        };
+        let mut root_auth = AuthContext::automation(&root_user, "test");
+        root_auth.managed_session_id = Some("s1".into());
+        let withheld = otto_core::auth::RequestCredential {
+            agent: true,
+            root_withheld: true,
+        };
+        let err = otto_core::auth::with_request_credential(
+            withheld,
+            workspace_file(&pool, &root_auth, ".env", Some(&Id::from("w1"))),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Forbidden(_)), "{err:?}");
     }
 }

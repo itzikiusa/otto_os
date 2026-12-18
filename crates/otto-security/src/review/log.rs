@@ -87,6 +87,7 @@ pub async fn find(
     };
     Ok(text
         .lines()
+        .filter(|l| l.contains(request_id))
         .filter_map(|l| serde_json::from_str::<RequestRecord>(l).ok())
         .find(|r| r.request_id == request_id))
 }

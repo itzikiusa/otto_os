@@ -7,7 +7,22 @@ use super::NodeCall;
 pub(in crate::workflow_engine) async fn execute(
     call: NodeCall<'_>,
 ) -> Result<(Value, Vec<String>)> {
-    let NodeCall { ctx, ws, node, .. } = call;
+    let NodeCall {
+        ctx,
+        ws,
+        user,
+        node,
+        ..
+    } = call;
+    otto_state::GrantsRepo::new(ctx.pool.clone())
+        .with_opt_cache(ctx.auth_cache.grant_cache())
+        .check_global(
+            user,
+            otto_core::domain::Feature::Database,
+            otto_core::domain::Capability::View,
+            "broker_peek",
+        )
+        .await?;
     let p = &node.params;
     let cluster_id: Id = p
         .get("cluster_id")

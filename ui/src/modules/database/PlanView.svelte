@@ -4,6 +4,7 @@
   // patterns (full scans, filesort, temp tables), plus a raw-JSON toggle.
   import Icon from '../../lib/components/Icon.svelte';
   import { copyWithToast } from '../../lib/clipboard';
+  import { INT_FMT } from '../../lib/dateFmt';
   import { SvelteSet } from 'svelte/reactivity';
   import type { DbQueryPlan, DbPlanNode } from '../../lib/api/types';
 
@@ -106,11 +107,11 @@
     <span class="plan-op">{n.op}</span>
     {#if n.object}<span class="plan-object mono">{n.object}</span>{/if}
     {#if n.est_rows != null}
-      <span class="plan-cost" title={`~${Math.round(n.est_rows).toLocaleString()} estimated rows (${pct}% of max)`}>
+      <span class="plan-cost" title={`~${INT_FMT.format(Math.round(n.est_rows))} estimated rows (${pct}% of max)`}>
         <span class="plan-bar-track" aria-hidden="true">
           <span class="plan-bar-fill" class:high={pct >= 75} class:warn={pct >= 40 && pct < 75} style="width:{pct}%"></span>
         </span>
-        <span class="plan-rows">~{Math.round(n.est_rows).toLocaleString()} rows</span>
+        <span class="plan-rows">~{INT_FMT.format(Math.round(n.est_rows))} rows</span>
       </span>
     {/if}
     {#if n.detail}

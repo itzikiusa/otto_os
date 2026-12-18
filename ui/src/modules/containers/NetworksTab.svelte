@@ -46,7 +46,7 @@
   let page = $state(1);
   let busyId = $state<string | null>(null);
   let pruning = $state(false);
-  let inspected = $state<NetworkSummary | null>(null);
+  let inspected = $state.raw<NetworkSummary | null>(null);
 
   $effect(() => {
     void contextKey;

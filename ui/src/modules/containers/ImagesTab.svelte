@@ -68,7 +68,7 @@
   let page = $state(1);
   let busyId = $state<string | null>(null);
   let pruning = $state(false);
-  let inspected = $state<ImageSummary | null>(null);
+  let inspected = $state.raw<ImageSummary | null>(null);
 
   $effect(() => {
     void contextKey;

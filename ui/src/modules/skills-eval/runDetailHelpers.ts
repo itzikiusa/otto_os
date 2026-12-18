@@ -1,4 +1,5 @@
 import type { EvalFinding, EvalIteration, EvalValidationState, SkillEval } from '../../lib/api/types';
+import { downloadBlob } from '../../lib/downloadBlob.ts';
 import { runStatus, sentenceCase, type BadgeTone, type StatusInfo } from '../../lib/status.ts';
 
 const EVAL_PHASES = new Set(['implementing', 'validating', 'improving']);
@@ -83,11 +84,6 @@ export function skillContent(it: EvalIteration, source: 'tested' | 'improved'): 
 
 export function triggerSkillDownload(it: EvalIteration, source: 'tested' | 'improved'): void {
   const blob = new Blob([skillContent(it, source)], { type: 'text/markdown' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${it.skill_name}${source === 'improved' ? '-improved' : ''}.SKILL.md`;
-  a.click();
-  URL.revokeObjectURL(url);
+  downloadBlob(blob, `${it.skill_name}${source === 'improved' ? '-improved' : ''}.SKILL.md`);
 }
 

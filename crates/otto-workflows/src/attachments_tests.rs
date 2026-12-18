@@ -291,3 +291,13 @@ fn failed_copy_unlinks_orphan_dest_file() {
         );
     }
 }
+
+#[tokio::test]
+async fn copy_into_does_not_panic_inside_tokio_runtime() {
+    let l = Listener::default();
+    let ctx = tempfile::tempdir().unwrap();
+    let f = l.downloaded("inside-async.txt", b"hello");
+    let refs = copy_into(ctx.path(), &[f], AttachmentSource::Start).unwrap();
+    assert_eq!(refs.len(), 1);
+    assert!(refs[0].path.is_some(), "{refs:?}");
+}

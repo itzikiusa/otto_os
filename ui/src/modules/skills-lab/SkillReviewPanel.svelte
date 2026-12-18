@@ -28,6 +28,7 @@
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import { runStatus, type BadgeTone } from '../../lib/status';
   import { severityLabel } from '../../lib/labels';
+  import { fmtLocalDateTime } from '../../lib/dateFmt';
   import Badge from '../../lib/components/Badge.svelte';
   import { rel } from '../../lib/stores/now.svelte';
   import { agentProviders, defaultAgentProvider } from '../../lib/providers';
@@ -486,7 +487,7 @@
               <span class="side-row-meta lr-item-meta">
                 <span>{sourceLabel(r.skill_source)}{r.static_report ? ` · ${r.static_report.verdict}` : ''}</span>
                 <span class="grow"></span>
-                <span title={new Date(r.created_at).toLocaleString()}>{rel(r.created_at)}</span>
+                <span title={fmtLocalDateTime(r.created_at)}>{rel(r.created_at)}</span>
               </span>
             </span>
           </button>

@@ -13,7 +13,10 @@ export interface FocusPrsResp {
 }
 
 function sortRows(rows: FocusPrRow[]): FocusPrRow[] {
-  return [...rows].sort((a, b) => (b.pr.updated_at ?? '').localeCompare(a.pr.updated_at ?? ''));
+  return [...rows].sort((a, b) => {
+    const av = a.pr.updated_at ?? '', bv = b.pr.updated_at ?? '';
+    return bv > av ? 1 : bv < av ? -1 : 0;
+  });
 }
 
 async function runPool<T>(items: readonly T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {

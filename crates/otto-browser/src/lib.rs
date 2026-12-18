@@ -22,6 +22,22 @@ pub use engine::{BrowserEngine, EngineError, MatchedNode, Page, PAGE_BYTE_CAP, P
 pub use extract::{html_to_markdown, page_markdown, readability};
 pub use lightpanda::Lightpanda;
 
+/// Escape text for an HTML attribute value / text node in a single pass.
+pub fn proxy_html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Rewrite proxied HTML in one pass: inject `<base href="...">` inside `<head>`
 /// (or at the start if absent) and `picker_script` before `</body>` (or at the
 /// end if absent), without allocating lowercase copies of the full document.

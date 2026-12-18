@@ -121,6 +121,7 @@ test('an oversized body stays out of the cache and remains downloadable in full'
   let download: Blob | undefined;
   const overview = componentFunctions(new URL('../src/modules/product/StoryTranscripts.svelte', import.meta.url), ['downloadTranscript'], {
     product: f.product, Blob,
+    downloadBlob: (blob: Blob) => { download = blob; },
     URL: { createObjectURL: (blob: Blob) => { download = blob; return 'blob:transcript'; }, revokeObjectURL() {} },
     document: { createElement: () => ({ href: '', download: '', click() {} }) },
     toasts: { error: (title: string) => assert.fail(title) },

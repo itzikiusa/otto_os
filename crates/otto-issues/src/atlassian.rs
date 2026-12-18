@@ -222,7 +222,7 @@ fn build_client_for(https_only: bool, allow_loopback: bool) -> reqwest::Client {
         .https_only(https_only)
         .redirect(atlassian_redirect_policy(allow_loopback))
         .build()
-        .unwrap_or_default()
+        .expect("build hardened Atlassian reqwest client")
 }
 
 static ATTACHMENT_HOP_CLIENTS: [OnceLock<reqwest::Client>; 4] = [
@@ -252,7 +252,7 @@ pub(crate) fn build_attachment_hop_client(
                 .https_only(https_only)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .unwrap_or_default()
+                .expect("build hardened Atlassian attachment hop reqwest client")
         })
         .clone()
 }

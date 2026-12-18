@@ -1771,14 +1771,12 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
     })
 }
 
-/// Case-insensitive free-text filter over the visible columns.
-pub fn matches_query(row: &K8sRow, q: &str) -> bool {
-    let q = q.trim();
-    if q.is_empty() {
+/// Case-insensitive free-text filter over the visible columns with a
+/// pre-trimmed, pre-lowercased ASCII `needle`.
+pub fn matches_query_lower(row: &K8sRow, needle: &[u8]) -> bool {
+    if needle.is_empty() {
         return true;
     }
-    let q_lower = q.to_ascii_lowercase();
-    let needle = q_lower.as_bytes();
     let hay = |s: &str| contains_ascii_icase(s, needle);
     hay(&row.name)
         || hay(&row.namespace)
@@ -1788,6 +1786,16 @@ pub fn matches_query(row: &K8sRow, q: &str) -> bool {
         || row.images.iter().flatten().any(|s| hay(s))
         || row.extra.values().any(|v| hay(v))
         || row.labels.iter().any(|(k, v)| hay(k) || hay(v))
+}
+
+/// Case-insensitive free-text filter over the visible columns.
+pub fn matches_query(row: &K8sRow, q: &str) -> bool {
+    let q = q.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let q_lower = q.to_ascii_lowercase();
+    matches_query_lower(row, q_lower.as_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -2003,16 +2011,20 @@ async fn list_via_gateway(
                 if r.truncated { " (truncated)" } else { "" }
             )));
         }
-        let q_owned = q.map(str::to_string);
+        let q_lower = q
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
         let body = r.body;
         let (page, next) = tokio::task::spawn_blocking(move || -> Result<(Vec<K8sRow>, String)> {
             let list: Value = serde_json::from_slice(&body)
                 .map_err(|e| Error::Upstream(format!("list gateway: bad JSON: {e}")))?;
             let now = Utc::now();
+            let needle = q_lower.as_deref().map(str::as_bytes);
             let page = arr(&list, "/items")
                 .iter()
                 .map(|item| normalize(kind, item, now))
-                .filter(|r| q_owned.as_deref().is_none_or(|q| matches_query(r, q)))
+                .filter(|r| needle.is_none_or(|n| matches_query_lower(r, n)))
                 .collect();
             Ok((
                 page,
@@ -2321,14 +2333,18 @@ async fn list_via_kubectl(
     // Parse + normalize off the async runtime: 5k pods is ~42 MB of JSON and
     // ~120 ms into a `Value` (every 10 s with auto-refresh on).
     let out = k.run_timeout(args, INVENTORY_DEADLINE).await?;
-    let q_owned = q.map(str::to_string);
+    let q_lower = q
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
     tokio::task::spawn_blocking(move || -> Result<(Vec<K8sRow>, bool)> {
         let list = crate::cli::parse_json(&out.stdout)?;
         let now = Utc::now();
+        let needle = q_lower.as_deref().map(str::as_bytes);
         let mut rows: Vec<K8sRow> = arr(&list, "/items")
             .iter()
             .map(|item| normalize(kind, item, now))
-            .filter(|r| q_owned.as_deref().is_none_or(|q| matches_query(r, q)))
+            .filter(|r| needle.is_none_or(|n| matches_query_lower(r, n)))
             .collect();
         let truncated = rows.len() > row_cap;
         if truncated {

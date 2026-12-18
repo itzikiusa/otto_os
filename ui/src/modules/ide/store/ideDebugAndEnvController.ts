@@ -274,30 +274,45 @@ export function startJobsPoller(host: DebugAndEnvHost, prev: Poller | null, onDo
     if (stale()) { poller.stop(); return; }
     const running = host.installJobs.filter((j) => j.status === 'running');
     if (running.length === 0) { poller.stop(); return; }
+    const settled = await Promise.allSettled(
+      running.map((job) =>
+        api.bg.get<{ job: IdeInstallJob }>(`/ide/toolchains/jobs/${encodeURIComponent(job.id)}`, signal)
+          .then((resp) => ({ id: job.id, job: resp.job, notFound: false as const }))
+          .catch((e: unknown) => {
+            if (e instanceof ApiError && e.status === 404) {
+              return { id: job.id, job: null, notFound: true as const };
+            }
+            throw e;
+          }),
+      ),
+    );
+    if (signal.aborted || stale()) { if (stale()) poller.stop(); return; }
+    const updates = new Map<string, IdeInstallJob>();
     let finishedAny = false;
-    for (const job of running) {
-      try {
-        const resp = await api.bg.get<{ job: IdeInstallJob }>(`/ide/toolchains/jobs/${encodeURIComponent(job.id)}`, signal);
-        if (stale()) { poller.stop(); return; }
-        host.installJobs = host.installJobs.map((j) => (j.id === resp.job.id ? resp.job : j));
-        if (resp.job.status !== 'running') {
+    const errorToasts: string[] = [];
+    for (const res of settled) {
+      if (res.status !== 'fulfilled') continue;
+      const item = res.value;
+      if (item.notFound) {
+        const msg = 'Install job is no longer available on the daemon';
+        const cur = host.installJobs.find((j) => j.id === item.id);
+        if (cur) updates.set(item.id, { ...cur, status: 'error', error: msg });
+        finishedAny = true;
+        errorToasts.push(msg);
+      } else {
+        updates.set(item.job.id, item.job);
+        if (item.job.status !== 'running') {
           finishedAny = true;
-          if (resp.job.status === 'error') {
-            toasts.error('Couldn’t install toolchain', resp.job.error || 'Installation exited with an error');
+          if (item.job.status === 'error') {
+            errorToasts.push(item.job.error || 'Installation exited with an error');
           }
-        }
-      } catch (e) {
-        if (signal.aborted || stale()) { if (stale()) poller.stop(); return; }
-        if (e instanceof ApiError && e.status === 404) {
-          const msg = 'Install job is no longer available on the daemon';
-          host.installJobs = host.installJobs.map((j) =>
-            j.id === job.id ? { ...j, status: 'error', error: msg } : j,
-          );
-          finishedAny = true;
-          toasts.error('Couldn’t install toolchain', msg);
         }
       }
     }
+    if (updates.size > 0) {
+      host.installJobs = host.installJobs.map((j) => updates.get(j.id) ?? j);
+    }
+    for (const msg of errorToasts) toasts.error('Couldn’t install toolchain', msg);
     if (finishedAny && !stale()) onDone();
   }, { ms: 1200, immediate: false });
   return poller;

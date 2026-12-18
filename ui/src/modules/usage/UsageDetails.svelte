@@ -26,7 +26,7 @@
   const StorageSettings = lazyComponent(() => import('./StorageSettings.svelte'));
   const SystemLoad = lazyComponent(() => import('./SystemLoad.svelte'));
 
-  const wsName = (id: string): string => ws.workspaces.find((w) => w.id === id)?.name ?? (id === SCRATCH_WORKSPACE_ID ? (ws.scratch?.name ?? 'Scratch') : id);
+  const wsName = (id: string): string => ws.workspaceById.get(id)?.name ?? (id === SCRATCH_WORKSPACE_ID ? (ws.scratch?.name ?? 'Scratch') : id);
   const budgets = $derived(usage.budgets);
   // Spend couldn't be read: rows carry 0, not a reading.
   const spendUnavailable = $derived(budgets?.spend_unavailable === true);

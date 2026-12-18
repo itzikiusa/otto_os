@@ -120,6 +120,13 @@ fn http_client() -> Result<Client> {
         .map_err(|_| Error::Internal("could not build Cloudflare HTTP client".into()))
 }
 
+const MAX_CF_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+async fn read_json_capped(resp: reqwest::Response) -> std::result::Result<Value, String> {
+    let bytes = otto_netguard::read_bytes_capped(resp, MAX_CF_RESPONSE_BYTES).await?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
 async fn send_cancellable<F>(cancel: &CancellationToken, future: F) -> Result<reqwest::Response>
 where
     F: Future<Output = std::result::Result<reqwest::Response, reqwest::Error>>,
@@ -227,7 +234,7 @@ pub async fn run_audit_with_base(
         }
         _ => {}
     }
-    let settings_json: Value = resp.json().await.map_err(|_| {
+    let settings_json: Value = read_json_capped(resp).await.map_err(|_| {
         Error::Upstream("Cloudflare returned unreadable zone settings JSON.".into())
     })?;
     if settings_json["success"].as_bool() == Some(false) {
@@ -241,7 +248,7 @@ pub async fn run_audit_with_base(
     let dns_url = format!("{base}/zones/{zone_id}/dns_records?per_page=100");
     match send_cancellable(cancel, client.get(&dns_url).bearer_auth(token).send()).await {
         Ok(resp) if resp.status().is_success() => {
-            if let Ok(dns_json) = resp.json::<Value>().await {
+            if let Ok(dns_json) = read_json_capped(resp).await {
                 if dns_json["success"].as_bool() != Some(false) {
                     evaluate_dns_records(&dns_json, &root_str, &zone_label, &mut findings);
                 }
@@ -284,7 +291,7 @@ pub async fn run_audit_with_base(
     let rulesets_url = format!("{base}/zones/{zone_id}/rulesets");
     match send_cancellable(cancel, client.get(&rulesets_url).bearer_auth(token).send()).await {
         Ok(resp) if resp.status().is_success() => {
-            if let Ok(rulesets_json) = resp.json::<Value>().await {
+            if let Ok(rulesets_json) = read_json_capped(resp).await {
                 if rulesets_json["success"].as_bool() != Some(false) {
                     evaluate_rulesets(&rulesets_json, &root_str, &zone_label, &mut findings);
                 }
@@ -344,7 +351,7 @@ pub async fn run_audit_with_base(
     .await
     {
         Ok(resp) if resp.status().is_success() => {
-            match resp.json::<Value>().await {
+            match read_json_capped(resp).await {
                 Ok(gql) => {
                     let has_errors = gql["errors"]
                         .as_array()
@@ -1148,5 +1155,52 @@ mod tests {
         assert_eq!(output.skipped.len(), 1);
         assert_eq!(output.skipped[0].engine, "cloudflare-analytics");
         assert!(!output.skipped[0].failed);
+    }
+
+    #[tokio::test]
+    async fn oversized_cloudflare_response_is_rejected() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await;
+                let chunk = vec![b' '; 64 * 1024];
+                let hdr = format!("{:x}\r\n", chunk.len());
+                for _ in 0..((MAX_CF_RESPONSE_BYTES / chunk.len()) + 4) {
+                    if sock.write_all(hdr.as_bytes()).await.is_err()
+                        || sock.write_all(&chunk).await.is_err()
+                        || sock.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+        let input = EdgeAuditInput {
+            resource_id: "abcdef0123456789abcdef0123456789".into(),
+            label: "app.example.com".into(),
+            account_id: String::new(),
+            extra_json: "{}".into(),
+            api_token: "cf_readonly_token".into(),
+        };
+        let err = match run_audit_with_base(
+            &format!("http://{addr}"),
+            &input,
+            Path::new("/ws/project"),
+            &CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("oversized cloudflare response must fail"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, Error::Upstream(_)), "got {err:?}");
+        server.abort();
     }
 }

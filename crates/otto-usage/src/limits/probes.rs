@@ -181,10 +181,23 @@ pub(crate) async fn query_agy(program: &str, timeout: Duration) -> Result<Value,
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let out = match tokio::time::timeout(timeout, cmd.output()).await {
-        Err(_) => return Err(format!("agy didn’t answer within {} s.", timeout.as_secs())),
-        Ok(Err(e)) => return Err(format!("Couldn’t start agy ({program}): {e}")),
-        Ok(Ok(out)) => out,
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Couldn’t start agy ({program}): {e}"))?;
+    let mut pg = super::cli::KillGroup::new(child.id());
+    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Err(_) => {
+            pg.kill_now();
+            return Err(format!("agy didn’t answer within {} s.", timeout.as_secs()));
+        }
+        Ok(Err(e)) => {
+            pg.kill_now();
+            return Err(format!("Couldn’t start agy ({program}): {e}"));
+        }
+        Ok(Ok(out)) => {
+            pg.kill_now();
+            out
+        }
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let v: Value = serde_json::from_str(stdout.trim()).map_err(|_| {
@@ -212,15 +225,26 @@ pub(crate) async fn query_muse(program: &str, timeout: Duration) -> Result<Value
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let out = match tokio::time::timeout(timeout, cmd.output()).await {
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Couldn’t start muse ({program}): {e}"))?;
+    let mut pg = super::cli::KillGroup::new(child.id());
+    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Err(_) => {
+            pg.kill_now();
             return Err(format!(
                 "muse didn’t answer within {} s.",
                 timeout.as_secs()
-            ))
+            ));
         }
-        Ok(Err(e)) => return Err(format!("Couldn’t start muse ({program}): {e}")),
-        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            pg.kill_now();
+            return Err(format!("Couldn’t start muse ({program}): {e}"));
+        }
+        Ok(Ok(out)) => {
+            pg.kill_now();
+            out
+        }
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     match serde_json::from_str::<Value>(stdout.trim()) {
@@ -249,7 +273,9 @@ pub(crate) async fn query_grok(program: &str, timeout: Duration) -> Result<Value
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("Couldn’t start grok ({program}): {e}"))?;
+    let mut pg = super::cli::KillGroup::new(child.id());
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        pg.kill_now();
         let _ = child.start_kill();
         return Err("Couldn’t talk to grok.".into());
     };
@@ -268,6 +294,7 @@ pub(crate) async fn query_grok(program: &str, timeout: Duration) -> Result<Value
         .await
     };
     let out = tokio::time::timeout(timeout, exchange).await;
+    pg.kill_now();
     let _ = child.start_kill();
     let _ = child.wait().await;
     out.unwrap_or_else(|_| {

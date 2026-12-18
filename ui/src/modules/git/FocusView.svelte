@@ -133,7 +133,7 @@
     const id = issueAccountId;
     untrack(closeQuick);
     work = [];
-    if (id) void loadWork(id);
+    if (id) void loadWork(id); else { workLoading = false; workError = null; }
     return () => { workRevision++; };
   });
 

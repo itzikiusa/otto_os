@@ -150,6 +150,7 @@ pub async fn start_run(
     };
     let mut secrets_loaded: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(unique_rids.len());
+    let mut secret_rids: Vec<String> = Vec::new();
     let mut requests = Vec::with_capacity(steps.len());
     let mut snapshot = Vec::with_capacity(steps.len());
     for step in &steps {
@@ -169,15 +170,21 @@ pub async fn start_run(
             }
         };
         if auth_has_secret_marker(&request.auth) && secrets_loaded.insert(rid.to_string()) {
-            secret_values.extend(
-                api_secrets::load_blob_async(ctx.secrets(), &api_secrets::request_ref(rid))
-                    .await
-                    .into_values(),
-            );
+            secret_rids.push(rid.to_string());
         }
         snapshot.push(json!({"request_id":rid,"name":request.name,"method":request.method,"url":request.url,"updated_at":request.updated_at,
             "assertions":step.get("assertions"),"extract":step.get("extract")}));
         requests.push(request);
+    }
+    if !secret_rids.is_empty() {
+        let secrets = ctx.secrets();
+        let blobs = futures_util::future::join_all(secret_rids.into_iter().map(|rid| async move {
+            api_secrets::load_blob_async(secrets, &api_secrets::request_ref(&rid)).await
+        }))
+        .await;
+        for blob in blobs {
+            secret_values.extend(blob.into_values());
+        }
     }
     for row in &options.dataset {
         secret_values.extend(row.values().filter_map(Value::as_str).map(str::to_string));
@@ -401,6 +408,10 @@ pub async fn run_planned(
         }
     };
     let saved = api.list_requests(wid, Some(&collection_id)).await?;
+    let mut saved_by_name: HashMap<&str, &ApiRequest> = HashMap::with_capacity(saved.len());
+    for req in &saved {
+        saved_by_name.entry(req.name.as_str()).or_insert(req);
+    }
     let mut steps = Vec::with_capacity(requests.len());
     for (i, planned) in requests.iter().enumerate() {
         let name = format!("{automation} · {}. {}", i + 1, planned.name);
@@ -432,7 +443,7 @@ pub async fn run_planned(
             extras: Some(json!({"settings": {"follow_redirects": false}})),
             position: i as i64,
         };
-        let request = match saved.iter().find(|r| r.name == name) {
+        let request = match saved_by_name.get(name.as_str()) {
             Some(existing) => api.update_request(&existing.id, row).await?,
             None => api.create_request(row).await?,
         };

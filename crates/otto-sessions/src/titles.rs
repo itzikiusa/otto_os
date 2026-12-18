@@ -64,7 +64,7 @@ pub(crate) fn is_wrapper_prompt(text: &str) -> bool {
 pub(crate) fn parse_claude_first_prompt(contents: &str) -> Option<String> {
     for line in contents.lines().take(PROVIDER_TITLE_SCAN_LINES) {
         let line = line.trim();
-        if line.is_empty() {
+        if line.is_empty() || !line.contains("\"user\"") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -123,7 +123,10 @@ pub(crate) fn parse_codex_first_prompt(contents: &str) -> Option<String> {
     let mut fallback: Option<String> = None;
     for line in contents.lines().take(PROVIDER_TITLE_SCAN_LINES) {
         let line = line.trim();
-        if line.is_empty() {
+        if line.is_empty()
+            || (!line.contains("\"user_message\"")
+                && !(fallback.is_none() && line.contains("\"input_text\"")))
+        {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {

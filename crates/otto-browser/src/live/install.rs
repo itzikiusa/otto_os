@@ -539,9 +539,10 @@ async fn install_inner(
             return Err(format!("unexpected archive size {n} (pinned {})", pin.size));
         }
     }
-    let mut file = tokio::fs::File::create(part)
+    let file = tokio::fs::File::create(part)
         .await
         .map_err(|e| format!("create {}: {e}", part.display()))?;
+    let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut hasher = Sha256::new();
     let mut last_tick = Instant::now();
     loop {
@@ -555,7 +556,8 @@ async fn install_inner(
             return Err("archive is larger than the pinned size".into());
         }
         hasher.update(&chunk);
-        file.write_all(&chunk)
+        writer
+            .write_all(&chunk)
             .await
             .map_err(|e| format!("write archive: {e}"))?;
         if last_tick.elapsed() >= PROGRESS_EVERY {
@@ -563,10 +565,11 @@ async fn install_inner(
             progress(job);
         }
     }
-    file.flush()
+    writer
+        .flush()
         .await
         .map_err(|e| format!("flush archive: {e}"))?;
-    drop(file);
+    drop(writer);
     progress(job);
 
     job.state = InstallState::Verifying;

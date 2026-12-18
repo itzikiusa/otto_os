@@ -564,11 +564,22 @@ pub async fn finish(pending: Pending, now: impl Fn() -> i64) -> Result<Tokens, S
         loop {
             let (mut s, _) = pending.listener.accept().await.map_err(|e| e.to_string())?;
             let mut buf = vec![0u8; 8192];
-            let n = match tokio::time::timeout(CALLBACK_READ, s.read(&mut buf)).await {
-                Ok(Ok(n)) => n,
-                _ => continue,
+            let deadline = tokio::time::Instant::now() + CALLBACK_READ;
+            let mut filled = 0usize;
+            let read_ok = loop {
+                if filled == buf.len() || buf[..filled].contains(&b'\n') {
+                    break true;
+                }
+                match tokio::time::timeout_at(deadline, s.read(&mut buf[filled..])).await {
+                    Ok(Ok(0)) => break true,
+                    Ok(Ok(n)) => filled += n,
+                    _ => break false,
+                }
             };
-            let text = String::from_utf8_lossy(&buf[..n]).to_string();
+            if !read_ok {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&buf[..filled]).to_string();
             let line = text.lines().next().unwrap_or_default().to_string();
             // A favicon or a stray probe: not the answer, keep waiting.
             if !line.contains("/callback") {

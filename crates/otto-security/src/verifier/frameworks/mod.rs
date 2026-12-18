@@ -177,35 +177,11 @@ pub(crate) fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
 
-/// Cached Aho-Corasick automaton keyed by `('static slice ptr, len)` so large
-/// language sink tables (118–463 tokens) scan in one O(N) linear pass instead
-/// of K separate `str::contains` scans. Returns `&'static AhoCorasick` to avoid
-/// per-file `Arc::clone` atomic traffic across parallel scanner threads.
-pub(crate) fn cached_ac(needles: &'static [&'static str]) -> &'static aho_corasick::AhoCorasick {
-    use std::collections::HashMap;
-    use std::sync::{OnceLock, RwLock};
-    type AcCache = HashMap<(usize, usize), &'static aho_corasick::AhoCorasick>;
-    static CACHE: OnceLock<RwLock<AcCache>> = OnceLock::new();
-    let map = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    let key = (needles.as_ptr() as usize, needles.len());
-    if let Ok(guard) = map.read() {
-        if let Some(&ac) = guard.get(&key) {
-            return ac;
-        }
-    }
-    let built: &'static aho_corasick::AhoCorasick = Box::leak(Box::new(
-        aho_corasick::AhoCorasick::new(needles).expect("static framework sink tokens build"),
-    ));
-    if let Ok(mut guard) = map.write() {
-        return guard.entry(key).or_insert(built);
-    }
-    built
-}
-
-/// O(N) single-pass multi-pattern check over a `'static` token table.
-#[inline]
-pub(crate) fn contains_any_static(haystack: &str, needles: &'static [&'static str]) -> bool {
-    cached_ac(needles).is_match(haystack)
+/// Build an Aho-Corasick automaton for a static language token table (used
+/// inside each language module's own `OnceLock<AhoCorasick>` so parallel
+/// verifier threads never contend on a shared cache lock).
+pub(crate) fn build_ac(needles: &'static [&'static str]) -> aho_corasick::AhoCorasick {
+    aho_corasick::AhoCorasick::new(needles).expect("static framework sink tokens build")
 }
 
 /// Collect sorted, deduplicated 1-based line numbers in `source` containing any

@@ -200,7 +200,10 @@ fn job_staging_dir(dest: &Path, job_id: &str) -> PathBuf {
 
 /// Atomically replace `dest` with verified `staging`, restoring any previous
 /// `dest` on rename failure.
-async fn swap_staging_into_dest(staging: &Path, dest: &Path) -> std::result::Result<(), String> {
+pub(super) async fn swap_staging_into_dest(
+    staging: &Path,
+    dest: &Path,
+) -> std::result::Result<(), String> {
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -691,26 +694,26 @@ pub(super) async fn install_local_sdk(
             Ok(interp_dir.to_string_lossy().into_owned())
         }
         EcosystemKind::Shell => {
-            let bin_dir = root.join("shell/bin");
-            tokio::fs::create_dir_all(&bin_dir)
-                .await
-                .map_err(|e| e.to_string())?;
-            let shfmt = bin_dir.join("shfmt");
-            download_https_to_file(mgr, job_id, &entry.url, &shfmt, exp_sha, 15).await?;
-            make_executable(&shfmt)?;
-            run_local_cmd(mgr, job_id, 58, &shfmt, &["--version"], &[]).await?;
-            Ok(shfmt.to_string_lossy().into_owned())
+            install_single_binary(
+                mgr,
+                job_id,
+                &root.join("shell/bin"),
+                "shfmt",
+                &entry.url,
+                exp_sha,
+            )
+            .await
         }
         EcosystemKind::Json => {
-            let bin_dir = root.join("json/bin");
-            tokio::fs::create_dir_all(&bin_dir)
-                .await
-                .map_err(|e| e.to_string())?;
-            let jq = bin_dir.join("jq");
-            download_https_to_file(mgr, job_id, &entry.url, &jq, exp_sha, 15).await?;
-            make_executable(&jq)?;
-            run_local_cmd(mgr, job_id, 58, &jq, &["--version"], &[]).await?;
-            Ok(jq.to_string_lossy().into_owned())
+            install_single_binary(
+                mgr,
+                job_id,
+                &root.join("json/bin"),
+                "jq",
+                &entry.url,
+                exp_sha,
+            )
+            .await
         }
         EcosystemKind::Ios => {
             Err("Install Xcode from the Mac App Store, then run `xcode-select --install` and `xcodebuild -downloadPlatform iOS`.".into())
@@ -722,6 +725,35 @@ pub(super) async fn install_local_sdk(
             Err("Install Flutter SDK from https://docs.flutter.dev or `brew install --cask flutter`, then register its path here.".into())
         }
     }
+}
+
+async fn install_single_binary(
+    mgr: &ToolchainManager,
+    job_id: &str,
+    bin_dir: &Path,
+    name: &str,
+    url: &str,
+    exp_sha: Option<&str>,
+) -> std::result::Result<String, String> {
+    tokio::fs::create_dir_all(bin_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    let dest = bin_dir.join(name);
+    let tmp = bin_dir.join(format!(".{name}.tmp-{job_id}"));
+    let res = async {
+        download_https_to_file(mgr, job_id, url, &tmp, exp_sha, 15).await?;
+        make_executable(&tmp)?;
+        run_local_cmd(mgr, job_id, 58, &tmp, &["--version"], &[]).await?;
+        tokio::fs::rename(&tmp, &dest)
+            .await
+            .map_err(|e| format!("install {name} into {}: {e}", dest.display()))?;
+        Ok(dest.to_string_lossy().into_owned())
+    }
+    .await;
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    res
 }
 
 pub(super) async fn fetch_companion_sha256(
@@ -898,5 +930,35 @@ mod tests {
             b"new-sdk"
         );
         assert!(!ok_staging.exists());
+    }
+
+    #[tokio::test]
+    async fn failed_single_binary_reinstall_preserves_existing_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = ToolchainManager::new(dir.path().to_path_buf());
+        let bin_dir = dir.path().join("json/bin");
+        tokio::fs::create_dir_all(&bin_dir).await.unwrap();
+        let jq = bin_dir.join("jq");
+        tokio::fs::write(&jq, b"#!/bin/sh\necho jq-1.7\n")
+            .await
+            .unwrap();
+
+        let err = install_single_binary(
+            &mgr,
+            "job-fail-1",
+            &bin_dir,
+            "jq",
+            "http://127.0.0.1:1/bad-jq",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(
+            tokio::fs::read(&jq).await.unwrap(),
+            b"#!/bin/sh\necho jq-1.7\n",
+            "existing working binary must survive failed reinstall"
+        );
+        assert!(!bin_dir.join(".jq.tmp-job-fail-1").exists());
     }
 }

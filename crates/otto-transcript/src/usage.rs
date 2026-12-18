@@ -919,7 +919,7 @@ pub fn parse_codex_line(line: &str, fallback_model: &str) -> Option<ParsedUsage>
 /// fallbacks are also tried since the shape has drifted between CLI versions).
 pub fn parse_codex_session_meta(line: &str) -> Option<CodexMeta> {
     let line = line.trim();
-    if line.is_empty() {
+    if line.is_empty() || !line.contains("\"session_meta\"") {
         return None;
     }
     let v: Value = serde_json::from_str(line).ok()?;

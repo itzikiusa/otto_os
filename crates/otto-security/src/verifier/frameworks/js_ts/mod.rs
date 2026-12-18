@@ -421,11 +421,16 @@ const JSTS_SINK_TOKENS: &[&str] = &[
     "parseXml",
 ];
 
+fn jsts_sink_ac() -> &'static aho_corasick::AhoCorasick {
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| super::build_ac(JSTS_SINK_TOKENS))
+}
+
 /// Fast prefilter: false only when `src` cannot contain any sink modeled in this catalog.
 pub(crate) fn might_contain_jsts_sink(src: &str) -> bool {
-    super::contains_any_static(src, JSTS_SINK_TOKENS)
+    jsts_sink_ac().is_match(src)
 }
 
 pub(crate) fn jsts_sink_lines(src: &str) -> Vec<u64> {
-    super::sink_lines_for_ac(src, super::cached_ac(JSTS_SINK_TOKENS))
+    super::sink_lines_for_ac(src, jsts_sink_ac())
 }

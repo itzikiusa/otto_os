@@ -65,7 +65,7 @@
   let resultsEl = $state<HTMLDivElement | undefined>(undefined);
   let inputEl = $state<HTMLInputElement | undefined>(undefined);
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  let downOnBackdrop = false;
+  let downOnBackdrop = false, destroyed = false;
   let wasOpen = false;
   let syncedInitTab: QuickOpenTab = 'all';
   let syncedReplaceMode = false;
@@ -218,6 +218,7 @@
   });
 
   onDestroy(() => {
+    destroyed = true;
     if (debounceTimer) clearTimeout(debounceTimer);
     cancelWorkspaceSearch();
   });
@@ -422,24 +423,24 @@
   }
 
   async function replaceSingleFile(filePath: string): Promise<void> {
-    if (query.length === 0) return;
+    if (query.length === 0 || replaceMode !== null) return;
     const s = snapshotReplace();
     replaceMode = 'apply';
     try {
       await ide.replaceInWorkspace(s.q, s.repl, false, { caseSensitive: s.opts.caseSensitive, regex: s.opts.regex, wholeWord: s.opts.wholeWord, paths: [filePath] });
-      if (s.epoch === replaceCriteriaEpoch) { await previewReplace(); triggerSearch(0); }
+      if (!(typeof destroyed === 'boolean' && destroyed) && s.epoch === replaceCriteriaEpoch) { await previewReplace(); triggerSearch(0); }
     } finally { replaceMode = null; }
   }
 
   async function confirmAndReplaceAll(): Promise<void> {
-    if (query.length === 0) return;
+    if (query.length === 0 || replaceMode !== null) return;
     // Codex UX #51: immutable criteria snapshot across dry-run, confirmation, and apply.
     const s = snapshotReplace();
     replaceMode = 'apply';
     replaceError = null;
     try {
       const preview = await ide.replaceInWorkspace(s.q, s.repl, true, s.opts);
-      if (s.epoch !== replaceCriteriaEpoch || !preview || preview.replacements === 0) {
+      if ((typeof destroyed === 'boolean' && destroyed) || s.epoch !== replaceCriteriaEpoch || !preview || preview.replacements === 0) {
         if (s.epoch !== replaceCriteriaEpoch) ide.replacePreview = null;
         return;
       }
@@ -447,11 +448,12 @@
         `Replace ${plural(preview.replacements, 'occurrence')} across ${plural(preview.files_changed, 'file')}?`,
         { title: 'Replace in path', confirmLabel: 'Replace all', danger: true },
       );
-      if (!ok || s.target !== ide.target || s.epoch !== replaceCriteriaEpoch) {
+      if (!ok || (typeof destroyed === 'boolean' && destroyed) || s.target !== ide.target || s.epoch !== replaceCriteriaEpoch) {
         if (s.epoch !== replaceCriteriaEpoch) ide.replacePreview = null;
         return;
       }
       const applied = await ide.replaceInWorkspace(s.q, s.repl, false, { ...s.opts, paths: preview.previews.map((p) => p.path) });
+      if (typeof destroyed === 'boolean' && destroyed) return;
       if (!applied) {
         replaceError = 'Replace all was canceled or failed. Preview kept so you can retry.';
         return;
