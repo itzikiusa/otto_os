@@ -9,7 +9,7 @@ name: CI (Full Regression)
 #      in <= 10m queue-to-end and cached builds finish in < 5m, with ZERO
 #      overlap and ZERO double-compiles (`ottod` + fake CLIs are built directly
 #      by the `daemon` nextest archive pass).
-#   3. Playwright E2E runs inside `mcr.microsoft.com/playwright:v1.64.1-noble`
+#   3. Playwright E2E runs inside `mcr.microsoft.com/playwright:v1.66.1-noble`
 #      (Chromium + WebKit + system libs pre-baked, SHELL=/bin/bash) — zero
 #      `apt-get` / `playwright install-deps` timeout flakes.
 #   4. `workflow_dispatch` accepts `no_cache: true` to verify true cold builds.
