@@ -1708,8 +1708,7 @@ mod tests {
         // `grpcs://` builds a TLS config, which needs the process-level rustls
         // provider that `ottod`'s main installs at startup; a test binary must
         // install it itself (idempotent — `Err` just means it's already set).
-        #[allow(deprecated)] // Workspace pins rustls's `ring` provider.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         // Guarded: a loopback target is refused (reflection included).
         assert!(grpc_endpoint("grpc://127.0.0.1:50051", false)
             .await
