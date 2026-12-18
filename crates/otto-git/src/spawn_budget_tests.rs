@@ -634,10 +634,14 @@ async fn large_tree_status_timing() {
             std::fs::write(dir.join(format!("f{f}.txt")), "x\n").unwrap();
         }
     }
-    sh(repo, &["add", "-A"]);
-    sh(repo, &["commit", "-q", "-m", "big"]);
+    // Track a sentinel file inside `untracked/` so `--untracked-files=normal`
+    // descends into the directory and enumerates all 10k untracked files
+    // (an entirely-untracked directory collapses to 1 entry under `normal`).
     let un = repo.join("untracked");
     std::fs::create_dir_all(&un).unwrap();
+    std::fs::write(un.join(".keep"), "").unwrap();
+    sh(repo, &["add", "-A"]);
+    sh(repo, &["commit", "-q", "-m", "big"]);
     for f in 0..10_000 {
         std::fs::write(un.join(format!("u{f}.txt")), "u\n").unwrap();
     }
