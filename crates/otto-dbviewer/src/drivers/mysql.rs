@@ -1471,6 +1471,18 @@ impl MysqlDriver {
     /// is an `Arc` bump, so callers get a cheap handle to a shared pool and the
     /// expensive handshake is paid once. Initializers serialize only their own
     /// key; unrelated warm pools never wait for this handshake.
+    /// Test-only helper: wait until `sqlx`'s background on-release `COM_PING`
+    /// has completed and the warm connection is actually back in the idle queue.
+    #[cfg(test)]
+    pub(crate) async fn wait_until_idle(&self, cfg: &ResolvedConfig) {
+        if let Ok(pool) = self.pool(cfg).await {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while pool.num_idle() == 0 && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+
     async fn pool(&self, cfg: &ResolvedConfig) -> Result<sqlx::MySqlPool> {
         let key = cfg.cache_key();
         let nbe_cache = std::sync::Arc::clone(&self.no_backslash_escapes);
