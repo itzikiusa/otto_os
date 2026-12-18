@@ -529,7 +529,8 @@ pub struct Minisign {
 impl Minisign {
     pub fn new() -> Minisign {
         Minisign {
-            kp: minisign::KeyPair::generate_unencrypted_keypair().unwrap(),
+            kp: minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+                .unwrap(),
         }
     }
     /// `plugins.updater.pubkey`: base64 of the public key box.

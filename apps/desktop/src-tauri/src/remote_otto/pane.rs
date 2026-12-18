@@ -106,7 +106,7 @@ pub async fn open_remote_pane(
             }
         });
     let builder = match store {
-        Some(id) => builder.data_store_identifier(id),
+        Some(id) => builder.profile_identifier(id),
         None => builder.incognito(true),
     };
     let view = webview

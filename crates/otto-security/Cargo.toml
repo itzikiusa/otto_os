@@ -6,30 +6,30 @@ license.workspace = true
 description = "Confined, resource-governed security scans for local IDE projects"
 
 [dependencies]
-aho-corasick = "1.1"
-memchr = "2"
+aho-corasick = "1.1.5"
+memchr = "2.8.4"
 base64 = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = "0.10.4"
 flate2 = { workspace = true }
-globset = "0.4"
+globset = "0.4.22"
 ignore = { workspace = true }
 hex = { workspace = true }
 otto-core = { workspace = true }
 otto-netguard = { workspace = true }
 otto-sandbox = { workspace = true }
 otto-state = { workspace = true }
-percent-encoding = "2.3"
+percent-encoding = "2.3.2"
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
 sqlx = { workspace = true }
-tar = "0.4"
+tar = "0.4.47"
 tempfile = { workspace = true }
 tokio = { workspace = true }
-tokio-util = "0.7"
+tokio-util = "0.7.20"
 tracing = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-c = { workspace = true }
@@ -41,7 +41,7 @@ tree-sitter-javascript = { workspace = true }
 tree-sitter-python = { workspace = true }
 tree-sitter-rust = { workspace = true }
 tree-sitter-typescript = { workspace = true }
-zip = { version = "9.2.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 
 [features]
 # The Security Review two-origin test fixture (review::fixture), for
@@ -49,4 +49,4 @@ zip = { version = "9.2.0", default-features = false, features = ["deflate"] }
 fixture = []
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = "0.2.191"

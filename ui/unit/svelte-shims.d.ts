@@ -9,5 +9,8 @@ declare module '*/components/Icon.svelte' {
 // pattern above and wins, so `IconName` vanishes. Merge the name into that
 // wildcard too; it's type-only and `string`, like the shim above.
 declare module '*.svelte' {
+  import type { Component } from 'svelte';
   export type IconName = string;
+  const component: Component<Record<string, any>, Record<string, any>, string>;
+  export default component;
 }

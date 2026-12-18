@@ -29,18 +29,17 @@ pub(super) fn connector(tls: &TlsConfig) -> otto_core::Result<tokio_rustls::TlsC
             return Err(types::upstream("redis: no system TLS roots available"));
         }
     }
-    let builder =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| types::invalid(e.to_string()))?;
+    #[allow(deprecated)] // Workspace pins rustls's `ring` provider.
+    let provider = rustls::crypto::ring::default_provider();
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider.clone()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| types::invalid(e.to_string()))?;
     let builder = if tls.verify {
         builder.with_root_certificates(roots)
     } else {
         builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Unverified(
-                rustls::crypto::ring::default_provider(),
-            )))
+            .with_custom_certificate_verifier(Arc::new(Unverified(provider)))
     };
     let cert = tls.client_cert.as_deref().filter(|s| !s.trim().is_empty());
     let key = tls.client_key.as_deref().filter(|s| !s.trim().is_empty());

@@ -8,14 +8,14 @@ license = "MIT"
 [workspace]
 
 [build-dependencies]
-tauri-build = { version = "2.7.4", features = [] }
+tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
-sha2 = "0.10.9"
-uuid = "1"
-tauri = { version = "2.12.5", features = ["macos-private-api", "tray-icon", "unstable", "devtools"] }
-tauri-plugin-notification = "2.8.0"
-tauri-plugin-opener = "2.7.2"
+sha2 = "0.11.3"
+uuid = "1.29.3"
+tauri = { version = "2.13.1", features = ["macos-private-api", "tray-icon", "unstable", "devtools"] }
+tauri-plugin-notification = "2.8.1"
+tauri-plugin-opener = "2.7.3"
 tauri-plugin-global-shortcut = "2.4.1"
 # Check + download + minisign verify only (Otto installs the bundle itself).
 # No default features: TLS comes from this crate's own reqwest (rustls), no
@@ -26,8 +26,8 @@ window-vibrancy = "0.8.1"
 # `_inspector` API, and (with `exception`) catches AppKit's Objective-C
 # exceptions in appkit_guard.rs — same objc2 version wry uses.
 objc2 = { version = "0.6.5", features = ["exception"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 # Decodes the updater pubkey to refuse the TEST key (updater/mod.rs); already
 # in the tree through tauri-plugin-updater.
 base64 = "0.23.1"
@@ -35,7 +35,7 @@ base64 = "0.23.1"
 # already in the tree through tauri-plugin-updater.
 semver = "1.0.28"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "time"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process", "time"] }
 dirs = "7.0.0"
 # Clipboard history (clipboard/mac.rs): typed NSPasteboard / NSWorkspace —
 # the same objc2 0.6 family tao and wry already build.
@@ -46,15 +46,15 @@ signal-hook = { version = "0.4.6", default-features = false, features = ["iterat
 # Updates (updater/): unpack the verified .app.tar.gz into the 0700 staging
 # dir (the same tar/flate2 the updater plugin already builds), statfs for the
 # free-disk check.
-tar = "0.4.46"
-flate2 = "1.1.10"
+tar = "0.4.47"
+flate2 = "1.1.11"
 libc = "0.2.191"
 
 [dev-dependencies]
 # updater tests: a mock Tauri app hosting the updater plugin, and TEST
 # minisign signatures made in the test itself.
-tauri = { version = "2.12.5", features = ["test"] }
-minisign = "0.10.0"
+tauri = { version = "2.13.1", features = ["test"] }
+minisign = "0.11.0"
 # Isolated native probes compare child bounds to actual AppKit content bounds.
 objc2-foundation = "0.3.2"
 

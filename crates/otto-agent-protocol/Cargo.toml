@@ -36,7 +36,7 @@ uuid = { workspace = true }
 base64 = { workspace = true }
 # ACP wire types (the official SDK's schema; protocol v1). Only the types: the
 # runtime owns the process and the JSON-RPC framing (see src/acp.rs).
-agent-client-protocol = { version = "5.0.0", default-features = false }
+agent-client-protocol = { version = "5.9.0", default-features = false }
 # killpg: interrupt / kill the child's whole process group.
 libc = "0.2.191"
 sqlx = { workspace = true }

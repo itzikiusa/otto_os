@@ -70,7 +70,7 @@ fn check(view: &Webview, expected: &str, write: Option<&str>) {
 fn child(host: &Webview, label: &str, id: Option<[u8; 16]>) -> Webview {
     let builder = WebviewBuilder::new(label, url());
     let builder = match id {
-        Some(id) => builder.data_store_identifier(id),
+        Some(id) => builder.profile_identifier(id),
         None => builder.incognito(true),
     };
     let view = host
@@ -90,7 +90,7 @@ fn phase(app: &AppHandle, seed: &str, step: &str) {
     let b = store(seed, b'b');
     assert_ne!(a, b);
     if step == "cleanup" || step == "forget" {
-        let remove = |id| tauri::async_runtime::block_on(app.remove_data_store(id));
+        let remove = |id| tauri::async_runtime::block_on(app.remove_profile(id));
         let result = remove(a);
         if step == "cleanup" {
             remove(b).expect("remove alternate fixture");
@@ -106,7 +106,7 @@ fn phase(app: &AppHandle, seed: &str, step: &str) {
     let seed_data = step == "seed";
     let primary = if seed_data {
         WebviewWindowBuilder::new(app, "primary", url())
-            .data_store_identifier(a)
+            .profile_identifier(a)
             .visible(false)
             .focused(false)
             .build()
