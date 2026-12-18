@@ -36,6 +36,8 @@ otto-rbac = { workspace = true }
 toml_edit = "0.25.17"
 # Nested-agent capture: `proc_listchildpids` gates the whole-box `ps` (S9-10).
 libc = "0.2.191"
+# Read-only inspection of Antigravity conversation DBs during cwd fallback.
+sqlx = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

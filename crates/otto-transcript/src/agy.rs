@@ -141,6 +141,15 @@ pub fn parse_agy_trajectory_metadata(trajectory_blobs: &[Vec<u8>]) -> AgyTraject
                         }
                     }
                 }
+                (6, proto::WireValue::Bytes(sub)) => {
+                    if let Ok(s) = std::str::from_utf8(sub) {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                        {
+                            out.root_conversation_id = Some(trimmed.to_string());
+                        }
+                    }
+                }
                 (7, proto::WireValue::Bytes(sub)) => {
                     if out.workspace_cwd.is_none() {
                         if let Some(path) = std::str::from_utf8(sub)
@@ -153,10 +162,17 @@ pub fn parse_agy_trajectory_metadata(trajectory_blobs: &[Vec<u8>]) -> AgyTraject
                         }
                     }
                 }
-                (10, proto::WireValue::Bytes(sub)) => {
+                // Legacy/synthetic fallback: real Antigravity DBs store root conversation ID
+                // in field 6 and a binary protobuf submessage in field 10. Only accept field
+                // 10 when field 6 was absent and the bytes look like a plain single-token ID.
+                (10, proto::WireValue::Bytes(sub))
+                    if out.root_conversation_id.is_none() && sub.len() <= 128 =>
+                {
                     if let Ok(s) = std::str::from_utf8(sub) {
                         let trimmed = s.trim();
-                        if !trimmed.is_empty() {
+                        if !trimmed.is_empty()
+                            && trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                        {
                             out.root_conversation_id = Some(trimmed.to_string());
                         }
                     }
@@ -1310,6 +1326,15 @@ mod tests {
         let (parent, root) = parse_agy_trajectory_lineage(&[traj]);
         assert_eq!(parent.as_deref(), Some("parent-uuid"));
         assert_eq!(root.as_deref(), Some("root-uuid"));
+
+        // Real Antigravity DB layout: field 5 = parent, field 6 = root, field 10 = binary submessage.
+        let mut real_traj = Vec::new();
+        encode_bytes_field(5, b"swarm-worker-parent", &mut real_traj);
+        encode_bytes_field(6, b"coordinator-root-uuid", &mut real_traj);
+        encode_bytes_field(10, &[0x0a, 0x04, 0xff, 0xfe, 0x00, 0x01], &mut real_traj);
+        let (parent, root) = parse_agy_trajectory_lineage(&[real_traj]);
+        assert_eq!(parent.as_deref(), Some("swarm-worker-parent"));
+        assert_eq!(root.as_deref(), Some("coordinator-root-uuid"));
     }
 
     #[test]

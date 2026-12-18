@@ -22,6 +22,7 @@ mod homes;
 mod native;
 mod oversized;
 mod owner;
+use owner::extract_claude_scratchpad_session_id;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -142,6 +143,13 @@ pub struct UsageTailer {
     codex_meta_removed: HashSet<PathBuf>,
     /// Derived from cached rollout headers. Never use a shared cwd for ownership.
     codex_parents: HashMap<String, String>,
+    /// Transitive Antigravity conversation lineage (`child -> [parent, root]`)
+    /// so subagents, grandchildren, and swarm workers of any depth resolve to
+    /// their Otto root session.
+    agy_parents: HashMap<String, Vec<String>>,
+    /// Raw provider session IDs already checked for late external->workspace
+    /// re-attribution in ClickHouse during this daemon lifetime.
+    reattributed_ids: HashSet<String>,
     /// Response-level dedup for claude lines (see module docs).
     seen: SeenKeys,
     /// Folds a streamed response's lines into its FINAL usage.
@@ -256,6 +264,8 @@ impl UsageTailer {
             codex_meta_dirty: HashSet::new(),
             codex_meta_removed: HashSet::new(),
             codex_parents: HashMap::new(),
+            agy_parents: HashMap::new(),
+            reattributed_ids: HashSet::new(),
             seen,
             folder: ResponseFolder::new(RECENT_RESPONSES_CAP),
             held: HashMap::new(),
@@ -1239,6 +1249,37 @@ impl UsageTailer {
         self.codex_owner(session_id)
     }
 
+    pub(super) async fn maybe_reattribute_external(
+        &mut self,
+        raw_session_id: &str,
+        workspace_id: &str,
+    ) {
+        if raw_session_id.is_empty()
+            || workspace_id.is_empty()
+            || workspace_id == EXTERNAL_WORKSPACE
+        {
+            return;
+        }
+        if self.reattributed_ids.len() >= 10_000 {
+            self.reattributed_ids.clear();
+        }
+        if !self.reattributed_ids.insert(raw_session_id.to_string()) {
+            return;
+        }
+        let n = self
+            .usage
+            .reattribute_external_workspace(raw_session_id, workspace_id)
+            .await;
+        if n > 0 {
+            tracing::info!(
+                session_id = raw_session_id,
+                workspace_id,
+                days = n,
+                "usage tailer: re-attributed late external rows to Otto workspace"
+            );
+        }
+    }
+
     /// Rebuild exact provider-session attribution from the current session rows.
     async fn build_attribution(&mut self) -> Attribution {
         self.stats.attribution_builds += 1;
@@ -1443,7 +1484,19 @@ impl UsageTailer {
             else {
                 return Ok(());
             };
-            let sref = self.lookup_codex(&codex_session_id).await;
+            let mut sref = self.lookup_codex(&codex_session_id).await;
+            if sref.is_none() {
+                if let Some(claude_sid) = meta
+                    .as_ref()
+                    .and_then(|m| m.cwd.as_deref())
+                    .and_then(extract_claude_scratchpad_session_id)
+                {
+                    if let Some(mut claude_owner) = self.lookup_claude(&claude_sid).await {
+                        claude_owner.provider = "codex".into();
+                        sref = Some(claude_owner);
+                    }
+                }
+            }
             // The manager learns a codex id from this very rollout, after the
             // CLI wrote it: a young rollout nobody owns yet stays unread (no
             // baseline, cursor or event moves) and is retried next pass.
@@ -1452,6 +1505,14 @@ impl UsageTailer {
                 return Ok(());
             }
             self.owner_wait.remove(file);
+            if let Some(ref s) = sref {
+                self.maybe_reattribute_external(&thread_uuid, &s.workspace_id)
+                    .await;
+                if codex_session_id != thread_uuid {
+                    self.maybe_reattribute_external(&codex_session_id, &s.workspace_id)
+                        .await;
+                }
+            }
             let provider = sref
                 .as_ref()
                 .map(|s| s.provider.as_str())

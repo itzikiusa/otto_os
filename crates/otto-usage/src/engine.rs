@@ -26,6 +26,8 @@ use crate::types::{
 
 #[path = "engine/health.rs"]
 mod health;
+#[path = "engine/reattribute.rs"]
+mod reattribute;
 #[path = "engine/recovery.rs"]
 mod recovery;
 #[path = "engine/rollup.rs"]
