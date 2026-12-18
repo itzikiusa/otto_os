@@ -676,132 +676,130 @@ impl ProviderRegistry {
         );
 
         if let Some(value) = overrides {
-            if let Ok(parsed) =
-                serde_json::from_value::<HashMap<String, ProviderOverride>>(value.clone())
-            {
-                for (name, o) in parsed {
-                    let (cmd, inline_args, base_args, env) =
-                        normalize_override_command(&o.cmd, o.args, o.env);
-                    let model_family = infer_model_family(o.model_family.as_deref(), &cmd, &name);
-                    // Only keep a non-empty update_command string; a Muse-family
-                    // provider without one refreshes ITS binary the Muse way.
-                    let update_command =
-                        o.update_command
-                            .filter(|s| !s.trim().is_empty())
-                            .or_else(|| {
-                                (model_family.as_deref() == Some("muse"))
-                                    .then(|| muse_update_command(&cmd))
-                            });
-                    // An explicit EMPTY template means "no model flag"; an
-                    // unset one defaults to `--model {model}` for a provider of
-                    // a known family (every one of them takes it — grok too).
-                    let model_args = match o.model_args {
-                        Some(v) if v.is_empty() => None,
-                        Some(v) => Some(v),
-                        None => model_family
-                            .as_ref()
-                            .map(|_| vec!["--model".into(), "{model}".into()]),
-                    };
-                    let has_session_flag = has_session_selector(&base_args);
-                    let mut args = base_args.clone();
-                    if matches!(
-                        model_family.as_deref(),
-                        Some("claude" | "gemini" | "grok" | "pi")
-                    ) && !has_session_flag
-                    {
-                        args.push("--session-id".into());
-                        args.push("{sid}".into());
-                    }
-                    let explicit_resume = o
-                        .resume_args
-                        .map(|r| prepend_missing_inline(&inline_args, r));
-                    let resume_args = match (explicit_resume, model_family.as_deref()) {
-                        (Some(r), _) => Some(r),
-                        (None, Some("claude" | "gemini" | "grok")) => {
-                            if !has_session_flag {
-                                let mut r = base_args;
-                                r.push("--resume".into());
-                                r.push("{sid}".into());
-                                Some(r)
-                            } else if base_args.iter().any(|a| a.contains("{sid}")) {
-                                Some(
-                                    base_args
-                                        .into_iter()
-                                        .map(|a| {
-                                            if a == "--session-id" {
-                                                "--resume".to_string()
-                                            } else if let Some(rest) =
-                                                a.strip_prefix("--session-id=")
-                                            {
-                                                format!("--resume={rest}")
-                                            } else {
-                                                a
-                                            }
-                                        })
-                                        .collect(),
-                                )
-                            } else {
-                                None
-                            }
-                        }
-                        (None, Some("pi")) => {
-                            if !has_session_flag || args.iter().any(|a| a.contains("{sid}")) {
-                                Some(args.clone())
-                            } else {
-                                None
-                            }
-                        }
-                        (None, Some("codex")) => {
-                            if !base_args.iter().any(|a| a.contains("{sid}")) {
-                                let mut r = vec!["resume".into()];
-                                r.extend(base_args);
-                                r.push("{sid}".into());
-                                Some(r)
-                            } else {
-                                None
-                            }
-                        }
-                        (None, Some("agy")) => {
-                            if !has_session_flag && !base_args.iter().any(|a| a.contains("{sid}")) {
-                                let mut r = vec!["--conversation".into(), "{sid}".into()];
-                                r.extend(base_args);
-                                Some(r)
-                            } else {
-                                None
-                            }
-                        }
-                        (None, _) => None,
-                    };
-                    let captures_session_id =
-                        matches!(model_family.as_deref(), Some("codex" | "agy"))
-                            && !args.iter().any(|a| a.contains("{sid}"))
-                            && resume_args
-                                .as_ref()
-                                .is_some_and(|r| r.iter().any(|a| a.contains("{sid}")));
-                    let as_account =
-                        o.as_account && model_family.as_deref().is_some_and(|fam| fam != name);
-                    map.insert(
-                        name,
-                        ProviderSpec {
-                            cmd,
-                            args,
-                            resume_args,
-                            env,
-                            update_command,
-                            model_args,
-                            model_family,
-                            captures_session_id,
-                            shell_fallback: true,
-                            as_account,
-                        },
-                    );
-                }
-            } else {
-                tracing::warn!("ignoring malformed provider registry override");
-            }
+            Self::apply_overrides(&mut map, value);
         }
 
         map
+    }
+
+    fn apply_overrides(map: &mut HashMap<String, ProviderSpec>, value: &serde_json::Value) {
+        let Ok(parsed) = serde_json::from_value::<HashMap<String, ProviderOverride>>(value.clone())
+        else {
+            tracing::warn!("ignoring malformed provider registry override");
+            return;
+        };
+        for (name, o) in parsed {
+            let (cmd, inline_args, base_args, env) =
+                normalize_override_command(&o.cmd, o.args, o.env);
+            let model_family = infer_model_family(o.model_family.as_deref(), &cmd, &name);
+            // Only keep a non-empty update_command string; a Muse-family
+            // provider without one refreshes ITS binary the Muse way.
+            let update_command = o
+                .update_command
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    (model_family.as_deref() == Some("muse")).then(|| muse_update_command(&cmd))
+                });
+            // An explicit EMPTY template means "no model flag"; an
+            // unset one defaults to `--model {model}` for a provider of
+            // a known family (every one of them takes it — grok too).
+            let model_args = match o.model_args {
+                Some(v) if v.is_empty() => None,
+                Some(v) => Some(v),
+                None => model_family
+                    .as_ref()
+                    .map(|_| vec!["--model".into(), "{model}".into()]),
+            };
+            let has_session_flag = has_session_selector(&base_args);
+            let mut args = base_args.clone();
+            if matches!(
+                model_family.as_deref(),
+                Some("claude" | "gemini" | "grok" | "pi")
+            ) && !has_session_flag
+            {
+                args.push("--session-id".into());
+                args.push("{sid}".into());
+            }
+            let explicit_resume = o
+                .resume_args
+                .map(|r| prepend_missing_inline(&inline_args, r));
+            let resume_args = match (explicit_resume, model_family.as_deref()) {
+                (Some(r), _) => Some(r),
+                (None, Some("claude" | "gemini" | "grok")) => {
+                    if !has_session_flag {
+                        let mut r = base_args;
+                        r.push("--resume".into());
+                        r.push("{sid}".into());
+                        Some(r)
+                    } else if base_args.iter().any(|a| a.contains("{sid}")) {
+                        Some(
+                            base_args
+                                .into_iter()
+                                .map(|a| {
+                                    if a == "--session-id" {
+                                        "--resume".to_string()
+                                    } else if let Some(rest) = a.strip_prefix("--session-id=") {
+                                        format!("--resume={rest}")
+                                    } else {
+                                        a
+                                    }
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    }
+                }
+                (None, Some("pi")) => {
+                    if !has_session_flag || args.iter().any(|a| a.contains("{sid}")) {
+                        Some(args.clone())
+                    } else {
+                        None
+                    }
+                }
+                (None, Some("codex")) => {
+                    if !base_args.iter().any(|a| a.contains("{sid}")) {
+                        let mut r = vec!["resume".into()];
+                        r.extend(base_args);
+                        r.push("{sid}".into());
+                        Some(r)
+                    } else {
+                        None
+                    }
+                }
+                (None, Some("agy")) => {
+                    if !has_session_flag && !base_args.iter().any(|a| a.contains("{sid}")) {
+                        let mut r = vec!["--conversation".into(), "{sid}".into()];
+                        r.extend(base_args);
+                        Some(r)
+                    } else {
+                        None
+                    }
+                }
+                (None, _) => None,
+            };
+            let captures_session_id = matches!(model_family.as_deref(), Some("codex" | "agy"))
+                && !args.iter().any(|a| a.contains("{sid}"))
+                && resume_args
+                    .as_ref()
+                    .is_some_and(|r| r.iter().any(|a| a.contains("{sid}")));
+            let as_account = o.as_account && model_family.as_deref().is_some_and(|fam| fam != name);
+            map.insert(
+                name,
+                ProviderSpec {
+                    cmd,
+                    args,
+                    resume_args,
+                    env,
+                    update_command,
+                    model_args,
+                    model_family,
+                    captures_session_id,
+                    shell_fallback: true,
+                    as_account,
+                },
+            );
+        }
     }
 
     /// All `(provider_name, update_command)` pairs for enabled providers that
