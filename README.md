@@ -32,15 +32,14 @@ restart. To try preview builds, turn on **Settings → Updates → Include relea
 candidates**. See the [update guide](docs/features/updates.md) for what happens
 to running sessions.
 
-### What's new in 0.8.2
+### What's new in 0.8.3
 
-- **Git** can discard a collapsed folder of untracked files. Ignored files and tracked edits stay in place. If Otto made a backup, [undo the discard](#undo-a-discard) from the notification or Recovery.
-- **Threads and Agents** keep unsent text and attachments when a send fails, including edits made while the first message was on its way.
-- **The IDE** respects the selected folder and file list during Replace. Clearing the selection leaves every file untouched.
-- **API and Database Explorer** keep drafts and results with the request or connection that started them when you switch tabs.
-- **Workspace notes** save the last character you typed, even when you leave the page immediately.
+- **Accurate "Only Otto" usage tracking.** Antigravity subagent/swarm sessions and nested Codex runs launched from Otto sessions (such as Claude-initiated Codex reviews or shell runs) are now durably linked to their parent Otto session and counted under **Only Otto** usage.
+- **MCP Code Mode & task-based tool search.** Sessions can discover tools on demand with everyday wording, abbreviations, or `|` alternatives and run bounded multi-call programs under per-operation permissions and window-control consent.
+- **IDE Security across 1,288 frameworks.** Local zero-AI static verification now covers 10 language ecosystems with 110+ framework definitions per language in `GET /ide/projects/{id}/security` and the IDE Security panel.
+- **Broad performance & reliability hardening.** Hundreds of verified optimizations and fixes across the Rust daemon, SQLite indexes, macOS desktop shell, and Svelte 5 UI — faster capability and cluster loads, non-blocking window persistence, tighter RBAC/path/webhook/TLS confinement, and cleaner async UI state handling.
 
-Read the [0.8.2 release notes](CHANGELOG.md#whats-new-in-082) or browse the [review and test results](docs/reviews/2026-12-16-reliability/README.md).
+Read the [0.8.3 release notes](CHANGELOG.md#whats-new-in-083) or browse the [full changelog](CHANGELOG.md).
 
 ## Your first workspace
 
