@@ -5,6 +5,12 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.8.5
+
+- **Switch accounts mid-thread in Threads.** Active threads now render a dedicated clickable account chip beside the model selector (matching the new-thread composer) instead of folding `"Default login"` into the model button. Pick any Codex or Claude subscription login mid-thread — either on the same provider or when switching to another provider — and Otto hands off the thread history onto the new account (`POST /runtime-sessions/{id}/prompt` `account_id`, live `provider_session.updated` sync, and recoverable composer drafts).
+- **Group custom providers as accounts under a parent provider.** In **Settings › Providers**, custom providers can now opt into **"Show as an account under `<Family>`"** (`as_account: true`), folding entries like `claude-work` into Claude Code's account menu across new and active threads instead of cluttering the top-level provider rail.
+- **Faster macOS release builds.** Tuned `[profile.dist]` to selectively optimize CPU-hot runtime crates (`otto-pty`, `vt100`, SQLite, crypto, compression, JSON, regex, Tokio, Jenkins log parser, and Tree-sitter SAST) at `-O2`/`-O3` with `strip = "symbols"` while skipping unnecessary LLVM optimization passes on heavy HTTP/glue crates and external dependencies, significantly cutting cold Apple Silicon release build times with zero cache-poisoning trade-offs.
+
 ### What's new in 0.8.4
 
 - **5-iteration full-application performance overhaul (2,655 verified improvements across Rust, SQLite, Tauri, and Svelte 5 UI).** Eliminated quadratic hotspots and hot-path allocations across all 57 workspace crates and 38 UI modules — including iterative dual-wildcard glob matching (31,850x speedup), 190 `LazyLock<Regex>` hoists (1,552x), UI `storyLinkModel` map indexing (1,139x), policy-isolated HTTP client pooling (359x–380x), streaming preview/label/compile-DB/transcript parsers (18x–142x), 114 targeted SQLite indexes (`0307`–`0310`) with 50 redundant B-trees removed to cut write amplification, 300+ `SELECT *` query prunings, boot-time query batching & parallelization, unified `Intl` & `RegExp` caches (35x), zero `.localeCompare()` sort comparators left, and 315 audited `$state.raw` UI collections.
