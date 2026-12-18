@@ -237,32 +237,9 @@ pub(crate) async fn run_review_core(
         return Err(Error::Invalid("The PR revision could not be checked out; review cannot verify claims against a different revision. Retry after fetching the branch.".into()));
     }
     let (causal_base, causal_head) = if pr_number != LOCAL_REVIEW_PR_NUMBER {
-        let destination = branches
-            .map(|b| b.dest.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                Error::Invalid(
-                    "PR target branch is unavailable; causal scope cannot be established".into(),
-                )
-            })?;
-        let git = otto_git::LocalGit::new(repo_path);
-        let remote_target = format!("origin/{destination}");
-        let target = if git.rev_parse(&remote_target).await.is_ok() {
-            remote_target
-        } else {
-            destination.to_string()
-        };
-        let causal = git.causal_review_diff(&target).await?;
-        {
-            use std::fmt::Write as _;
-            let _ = write!(
-                user_ctx,
-                "\nCausal PR scope is immutable merge-base {} to reviewed HEAD {}. The complete diff is in the supplied file; read in chunks as needed. Target-tip commits and worktree dirt are excluded.\n",
-                causal.base_sha, causal.head_sha
-            );
-        }
-        diff_text = causal.text;
-        (Some(causal.base_sha), Some(causal.head_sha))
+        let (text, base, head) = resolve_causal_pr_diff(repo_path, branches, &mut user_ctx).await?;
+        diff_text = text;
+        (Some(base), Some(head))
     } else {
         (None, None)
     };
@@ -568,6 +545,40 @@ pub(crate) async fn run_review_core(
         t.finished(&rows).await;
     }
     result
+}
+
+/// Resolve the immutable merge-base..HEAD diff for a PR review and append the
+/// scope notice to `user_ctx`.
+async fn resolve_causal_pr_diff(
+    repo_path: &str,
+    branches: Option<&ReviewBranches>,
+    user_ctx: &mut String,
+) -> Result<(String, String, String)> {
+    let destination = branches
+        .map(|b| b.dest.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::Invalid(
+                "PR target branch is unavailable; causal scope cannot be established".into(),
+            )
+        })?;
+    let git = otto_git::LocalGit::new(repo_path);
+    let remote_target = format!("origin/{destination}");
+    let target = if git.rev_parse(&remote_target).await.is_ok() {
+        remote_target
+    } else {
+        destination.to_string()
+    };
+    let causal = git.causal_review_diff(&target).await?;
+    {
+        use std::fmt::Write as _;
+        let _ = write!(
+            user_ctx,
+            "\nCausal PR scope is immutable merge-base {} to reviewed HEAD {}. The complete diff is in the supplied file; read in chunks as needed. Target-tip commits and worktree dirt are excluded.\n",
+            causal.base_sha, causal.head_sha
+        );
+    }
+    Ok((causal.text, causal.base_sha, causal.head_sha))
 }
 
 /// Flags stop work immediately; the durable status covers daemon/retry paths

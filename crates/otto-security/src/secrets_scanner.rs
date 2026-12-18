@@ -609,7 +609,7 @@ fn check_db_uri(
     })
 }
 
-fn check_prefix_match(
+fn check_cloud_and_vcs_prefix(
     content: &str,
     kind: PrefixKind,
     match_start: usize,
@@ -617,10 +617,7 @@ fn check_prefix_match(
     line_no: u64,
 ) -> Option<SecretHit> {
     let bytes = content.as_bytes();
-    let prefix_len = match_end - match_start;
-
     match kind {
-        PrefixKind::PemBegin => check_pem_private_key(content, match_start, line_no),
         PrefixKind::AwsKey => {
             if !has_left_boundary(bytes, match_start) {
                 return None;
@@ -704,6 +701,137 @@ fn check_prefix_match(
                 fix: DEFAULT_SECRET_FIX,
             })
         }
+        PrefixKind::GoogleApiKey => {
+            if !has_left_boundary(bytes, match_start) {
+                return None;
+            }
+            let end = take_while(bytes, match_end, |&b| {
+                b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+            });
+            let body = &content[match_end..end];
+            if body.len() != 35 || !has_right_boundary(bytes, end) {
+                return None;
+            }
+            if is_placeholder_value(body) || shannon_entropy(body) < 3.0 {
+                return None;
+            }
+            Some(SecretHit {
+                rule: "otto-secret-google-api-key",
+                title: "Hardcoded Google / GCP API key",
+                severity: Severity::High,
+                line: line_no,
+                end_line: Some(line_no),
+                cwe_ids: &["CWE-798"],
+                fix: DEFAULT_SECRET_FIX,
+            })
+        }
+        PrefixKind::GoogleOAuth => {
+            if !has_left_boundary(bytes, match_start) {
+                return None;
+            }
+            let end = take_while(bytes, match_end, |&b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+            });
+            let body = &content[match_end..end];
+            if body.len() < 30 || is_placeholder_value(body) || shannon_entropy(body) < 3.5 {
+                return None;
+            }
+            Some(SecretHit {
+                rule: "otto-secret-google-api-key",
+                title: "Hardcoded Google OAuth2 access token",
+                severity: Severity::High,
+                line: line_no,
+                end_line: Some(line_no),
+                cwe_ids: &["CWE-798"],
+                fix: DEFAULT_SECRET_FIX,
+            })
+        }
+        PrefixKind::GitLabToken => {
+            if !has_left_boundary(bytes, match_start) {
+                return None;
+            }
+            let end = take_while(bytes, match_end, |&b| {
+                b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+            });
+            let body = &content[match_end..end];
+            if body.len() < 20
+                || !has_right_boundary(bytes, end)
+                || is_placeholder_value(body)
+                || shannon_entropy(body) < 3.0
+            {
+                return None;
+            }
+            Some(SecretHit {
+                rule: "otto-secret-gitlab-token",
+                title: "Hardcoded GitLab personal access token",
+                severity: Severity::Critical,
+                line: line_no,
+                end_line: Some(line_no),
+                cwe_ids: &["CWE-798"],
+                fix: DEFAULT_SECRET_FIX,
+            })
+        }
+        PrefixKind::DigitalOcean => {
+            if !has_left_boundary(bytes, match_start) {
+                return None;
+            }
+            let end = take_while(bytes, match_end, u8::is_ascii_hexdigit);
+            let body = &content[match_end..end];
+            if body.len() != 64
+                || !has_right_boundary(bytes, end)
+                || is_placeholder_value(body)
+                || shannon_entropy(body) < 3.0
+            {
+                return None;
+            }
+            Some(SecretHit {
+                rule: "otto-secret-digitalocean-token",
+                title: "Hardcoded DigitalOcean API token",
+                severity: Severity::Critical,
+                line: line_no,
+                end_line: Some(line_no),
+                cwe_ids: &["CWE-798"],
+                fix: DEFAULT_SECRET_FIX,
+            })
+        }
+        PrefixKind::VaultToken => {
+            if !has_left_boundary(bytes, match_start) {
+                return None;
+            }
+            let end = take_while(bytes, match_end, |&b| {
+                b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+            });
+            let body = &content[match_end..end];
+            if body.len() < 24
+                || !has_right_boundary(bytes, end)
+                || is_placeholder_value(body)
+                || shannon_entropy(body) < 3.5
+            {
+                return None;
+            }
+            Some(SecretHit {
+                rule: "otto-secret-vault-token",
+                title: "Hardcoded HashiCorp Vault service token",
+                severity: Severity::Critical,
+                line: line_no,
+                end_line: Some(line_no),
+                cwe_ids: &["CWE-798"],
+                fix: DEFAULT_SECRET_FIX,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn check_saas_prefix(
+    content: &str,
+    kind: PrefixKind,
+    match_start: usize,
+    match_end: usize,
+    line_no: u64,
+) -> Option<SecretHit> {
+    let bytes = content.as_bytes();
+    match kind {
         PrefixKind::StripeLive => {
             if !has_left_boundary(bytes, match_start) {
                 return None;
@@ -900,51 +1028,6 @@ fn check_prefix_match(
                 fix: DEFAULT_SECRET_FIX,
             })
         }
-        PrefixKind::GoogleApiKey => {
-            if !has_left_boundary(bytes, match_start) {
-                return None;
-            }
-            let end = take_while(bytes, match_end, |&b| {
-                b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-            });
-            let body = &content[match_end..end];
-            if body.len() != 35 || !has_right_boundary(bytes, end) {
-                return None;
-            }
-            if is_placeholder_value(body) || shannon_entropy(body) < 3.0 {
-                return None;
-            }
-            Some(SecretHit {
-                rule: "otto-secret-google-api-key",
-                title: "Hardcoded Google / GCP API key",
-                severity: Severity::High,
-                line: line_no,
-                end_line: Some(line_no),
-                cwe_ids: &["CWE-798"],
-                fix: DEFAULT_SECRET_FIX,
-            })
-        }
-        PrefixKind::GoogleOAuth => {
-            if !has_left_boundary(bytes, match_start) {
-                return None;
-            }
-            let end = take_while(bytes, match_end, |&b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
-            });
-            let body = &content[match_end..end];
-            if body.len() < 30 || is_placeholder_value(body) || shannon_entropy(body) < 3.5 {
-                return None;
-            }
-            Some(SecretHit {
-                rule: "otto-secret-google-api-key",
-                title: "Hardcoded Google OAuth2 access token",
-                severity: Severity::High,
-                line: line_no,
-                end_line: Some(line_no),
-                cwe_ids: &["CWE-798"],
-                fix: DEFAULT_SECRET_FIX,
-            })
-        }
         PrefixKind::SendGrid => {
             if !has_left_boundary(bytes, match_start) {
                 return None;
@@ -972,40 +1055,19 @@ fn check_prefix_match(
                 fix: DEFAULT_SECRET_FIX,
             })
         }
-        PrefixKind::JwtCompact => {
-            if !has_left_boundary(bytes, match_start) {
-                return None;
-            }
-            let end = take_while(bytes, match_start, |&b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
-            });
-            let token = &content[match_start..end];
-            let mut segs = token.split('.');
-            let hdr = segs.next()?;
-            let payload = segs.next()?;
-            let sig = segs.next()?;
-            if segs.next().is_some()
-                || hdr.len() < 12
-                || !payload.starts_with("eyJ")
-                || payload.len() < 12
-                || sig.len() < 16
-                || is_placeholder_value(sig)
-                || shannon_entropy(sig) < 3.0
-                || !is_valid_jwt_header(hdr)
-            {
-                return None;
-            }
-            Some(SecretHit {
-                rule: "otto-secret-jwt-token",
-                title: "Hardcoded JWT / Bearer token",
-                severity: Severity::High,
-                line: line_no,
-                end_line: Some(line_no),
-                cwe_ids: &["CWE-798"],
-                fix: DEFAULT_SECRET_FIX,
-            })
-        }
-        PrefixKind::DbUri => check_db_uri(content, match_start, prefix_len, line_no),
+        _ => None,
+    }
+}
+
+fn check_registry_and_commerce_prefix(
+    content: &str,
+    kind: PrefixKind,
+    match_start: usize,
+    match_end: usize,
+    line_no: u64,
+) -> Option<SecretHit> {
+    let bytes = content.as_bytes();
+    match kind {
         PrefixKind::NpmToken => {
             if !has_left_boundary(bytes, match_start) {
                 return None;
@@ -1054,54 +1116,6 @@ fn check_prefix_match(
                 fix: DEFAULT_SECRET_FIX,
             })
         }
-        PrefixKind::GitLabToken => {
-            if !has_left_boundary(bytes, match_start) {
-                return None;
-            }
-            let end = take_while(bytes, match_end, |&b| {
-                b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-            });
-            let body = &content[match_end..end];
-            if body.len() < 20
-                || !has_right_boundary(bytes, end)
-                || is_placeholder_value(body)
-                || shannon_entropy(body) < 3.0
-            {
-                return None;
-            }
-            Some(SecretHit {
-                rule: "otto-secret-gitlab-token",
-                title: "Hardcoded GitLab personal access token",
-                severity: Severity::Critical,
-                line: line_no,
-                end_line: Some(line_no),
-                cwe_ids: &["CWE-798"],
-                fix: DEFAULT_SECRET_FIX,
-            })
-        }
-        PrefixKind::DigitalOcean => {
-            if !has_left_boundary(bytes, match_start) {
-                return None;
-            }
-            let end = take_while(bytes, match_end, u8::is_ascii_hexdigit);
-            let body = &content[match_end..end];
-            if body.len() != 64
-                || !has_right_boundary(bytes, end)
-                || is_placeholder_value(body)
-                || shannon_entropy(body) < 3.0
-            {
-                return None;
-            }
-            Some(SecretHit {
-                rule: "otto-secret-digitalocean-token",
-                title: "Hardcoded DigitalOcean API token",
-                severity: Severity::Critical,
-                line: line_no,
-                end_line: Some(line_no),
-                cwe_ids: &["CWE-798"],
-                fix: DEFAULT_SECRET_FIX,
-            })
-        }
         PrefixKind::HuggingFace => {
             if !has_left_boundary(bytes, match_start) {
                 return None;
@@ -1119,31 +1133,6 @@ fn check_prefix_match(
                 rule: "otto-secret-huggingface-token",
                 title: "Hardcoded Hugging Face access token",
                 severity: Severity::High,
-                line: line_no,
-                end_line: Some(line_no),
-                cwe_ids: &["CWE-798"],
-                fix: DEFAULT_SECRET_FIX,
-            })
-        }
-        PrefixKind::VaultToken => {
-            if !has_left_boundary(bytes, match_start) {
-                return None;
-            }
-            let end = take_while(bytes, match_end, |&b| {
-                b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-            });
-            let body = &content[match_end..end];
-            if body.len() < 24
-                || !has_right_boundary(bytes, end)
-                || is_placeholder_value(body)
-                || shannon_entropy(body) < 3.5
-            {
-                return None;
-            }
-            Some(SecretHit {
-                rule: "otto-secret-vault-token",
-                title: "Hardcoded HashiCorp Vault service token",
-                severity: Severity::Critical,
                 line: line_no,
                 end_line: Some(line_no),
                 cwe_ids: &["CWE-798"],
@@ -1197,6 +1186,96 @@ fn check_prefix_match(
                 cwe_ids: &["CWE-798"],
                 fix: DEFAULT_SECRET_FIX,
             })
+        }
+        _ => None,
+    }
+}
+
+fn check_uri_and_jwt_prefix(
+    content: &str,
+    kind: PrefixKind,
+    match_start: usize,
+    match_end: usize,
+    line_no: u64,
+) -> Option<SecretHit> {
+    let bytes = content.as_bytes();
+    let prefix_len = match_end - match_start;
+    match kind {
+        PrefixKind::PemBegin => check_pem_private_key(content, match_start, line_no),
+        PrefixKind::JwtCompact => {
+            if !has_left_boundary(bytes, match_start) {
+                return None;
+            }
+            let end = take_while(bytes, match_start, |&b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+            });
+            let token = &content[match_start..end];
+            let mut segs = token.split('.');
+            let hdr = segs.next()?;
+            let payload = segs.next()?;
+            let sig = segs.next()?;
+            if segs.next().is_some()
+                || hdr.len() < 12
+                || !payload.starts_with("eyJ")
+                || payload.len() < 12
+                || sig.len() < 16
+                || is_placeholder_value(sig)
+                || shannon_entropy(sig) < 3.0
+                || !is_valid_jwt_header(hdr)
+            {
+                return None;
+            }
+            Some(SecretHit {
+                rule: "otto-secret-jwt-token",
+                title: "Hardcoded JWT / Bearer token",
+                severity: Severity::High,
+                line: line_no,
+                end_line: Some(line_no),
+                cwe_ids: &["CWE-798"],
+                fix: DEFAULT_SECRET_FIX,
+            })
+        }
+        PrefixKind::DbUri => check_db_uri(content, match_start, prefix_len, line_no),
+        _ => None,
+    }
+}
+
+fn check_prefix_match(
+    content: &str,
+    kind: PrefixKind,
+    match_start: usize,
+    match_end: usize,
+    line_no: u64,
+) -> Option<SecretHit> {
+    match kind {
+        PrefixKind::PemBegin | PrefixKind::JwtCompact | PrefixKind::DbUri => {
+            check_uri_and_jwt_prefix(content, kind, match_start, match_end, line_no)
+        }
+        PrefixKind::AwsKey
+        | PrefixKind::GitHubClassic
+        | PrefixKind::GitHubFineGrained
+        | PrefixKind::GoogleApiKey
+        | PrefixKind::GoogleOAuth
+        | PrefixKind::GitLabToken
+        | PrefixKind::DigitalOcean
+        | PrefixKind::VaultToken => {
+            check_cloud_and_vcs_prefix(content, kind, match_start, match_end, line_no)
+        }
+        PrefixKind::StripeLive
+        | PrefixKind::StripeWebhook
+        | PrefixKind::StripeTest
+        | PrefixKind::OpenAiModern
+        | PrefixKind::Anthropic
+        | PrefixKind::OpenAiLegacy
+        | PrefixKind::SlackToken
+        | PrefixKind::SlackWebhook
+        | PrefixKind::SendGrid => check_saas_prefix(content, kind, match_start, match_end, line_no),
+        PrefixKind::NpmToken
+        | PrefixKind::PyPiToken
+        | PrefixKind::HuggingFace
+        | PrefixKind::ShopifyToken
+        | PrefixKind::SquareToken => {
+            check_registry_and_commerce_prefix(content, kind, match_start, match_end, line_no)
         }
     }
 }

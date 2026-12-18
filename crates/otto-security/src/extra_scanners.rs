@@ -1591,6 +1591,535 @@ pub(crate) fn parse_grype_report(
 // Orchestration
 // ---------------------------------------------------------------------------
 
+struct ExtraScannerCtx<'a> {
+    settings: &'a ScanSettings,
+    hints: &'a RuntimeHints,
+    timeout: Duration,
+    findings: &'a mut Vec<Finding>,
+    skipped: &'a mut Vec<EngineNote>,
+    progress: Option<&'a ProgressTracker>,
+    cancel: &'a CancellationToken,
+    truncated: bool,
+}
+
+#[derive(Default)]
+struct ToolRunStats {
+    wall_ms: u64,
+    any_ok: bool,
+}
+
+async fn run_gosec_for_root(
+    bin: &Path,
+    scan_root: &Path,
+    mod_dir: &Path,
+    ctx: &mut ExtraScannerCtx<'_>,
+    stats: &mut ToolRunStats,
+) -> Result<()> {
+    if ctx.cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let root_str = scan_root.to_string_lossy().into_owned();
+    let label = repo_label(mod_dir);
+    if let Some(tracker) = ctx.progress {
+        tracker.set_stage(
+            ScanStage::Scanning,
+            format!("Scanning {label} with gosec"),
+            Some("gosec"),
+            Some(&root_str),
+        );
+    }
+    let effective_excludes = ctx.settings.effective_excludes_for_root(scan_root);
+    let mut args = vec![
+        "-fmt=json".to_owned(),
+        "-quiet".to_owned(),
+        "-severity=medium".to_owned(),
+        "-confidence=high".to_owned(),
+    ];
+    if !ctx.settings.include_tests {
+        args.push("-tests=false".to_owned());
+    }
+    for dir in gosec_exclude_dirs(&effective_excludes) {
+        args.push(format!("-exclude-dir={dir}"));
+    }
+    args.push("./...".to_owned());
+
+    let path_env = build_tool_path_env(mod_dir, ctx.hints);
+    match run_command_bounded(
+        bin,
+        &args,
+        mod_dir,
+        path_env.as_deref(),
+        ctx.timeout,
+        ctx.cancel,
+    )
+    .await?
+    {
+        Ok(out) => {
+            stats.wall_ms += out.wall_ms;
+            match parse_gosec_report(&out.stdout, scan_root) {
+                Ok(mut parsed) => {
+                    stats.any_ok = true;
+                    if let Ok(exclude_set) =
+                        crate::incremental::exclude_globs_for_patterns(&effective_excludes)
+                    {
+                        parsed.retain(|f| !exclude_set.is_match(Path::new(&f.path)));
+                    }
+                    crate::relevance::evaluate_relevance(&mut parsed, ctx.hints);
+                    ctx.findings.append(&mut parsed);
+                    if ctx.findings.len() > MAX_FINDINGS * 2 {
+                        ctx.truncated |=
+                            crate::report::sort_and_truncate_findings(ctx.findings, MAX_FINDINGS);
+                    }
+                }
+                Err(err) => {
+                    if out.status_code != Some(0) {
+                        ctx.skipped.push(EngineNote {
+                            engine: "gosec".into(),
+                            reason: format!("gosec failed on {label}: {err}"),
+                            failed: true,
+                        });
+                    }
+                }
+            }
+        }
+        Err(reason) => {
+            ctx.skipped.push(EngineNote {
+                engine: "gosec".into(),
+                reason: format!("gosec on {label}: {reason}"),
+                failed: true,
+            });
+        }
+    }
+    if let Some(tracker) = ctx.progress {
+        tracker.record_extra_step_complete(ctx.findings);
+    }
+    Ok(())
+}
+
+async fn run_gitleaks_for_root(
+    bin: &Path,
+    root: &Path,
+    ctx: &mut ExtraScannerCtx<'_>,
+    stats: &mut ToolRunStats,
+) -> Result<()> {
+    if ctx.cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let root_str = root.to_string_lossy().into_owned();
+    let label = repo_label(root);
+    if let Some(tracker) = ctx.progress {
+        tracker.set_stage(
+            ScanStage::Scanning,
+            format!("Scanning {label} with gitleaks"),
+            Some("gitleaks"),
+            Some(&root_str),
+        );
+    }
+    let Ok(tmp) = tempfile::tempdir() else {
+        ctx.skipped.push(EngineNote {
+            engine: "gitleaks".into(),
+            reason: format!("gitleaks on {label}: could not create temporary report dir."),
+            failed: true,
+        });
+        if let Some(tracker) = ctx.progress {
+            tracker.record_extra_step_complete(ctx.findings);
+        }
+        return Ok(());
+    };
+    let report_path = tmp.path().join("gitleaks-report.json");
+    let mut args = vec![
+        "detect".to_owned(),
+        "--source".to_owned(),
+        root_str.clone(),
+        "--report-format".to_owned(),
+        "json".to_owned(),
+        "--report-path".to_owned(),
+        report_path.to_string_lossy().into_owned(),
+        "--redact=100".to_owned(),
+        "--no-banner".to_owned(),
+        "--exit-code".to_owned(),
+        "0".to_owned(),
+    ];
+    if !root.join(".git").exists() {
+        args.push("--no-git".to_owned());
+    }
+
+    let path_env = build_tool_path_env(root, ctx.hints);
+    match run_command_bounded(
+        bin,
+        &args,
+        root,
+        path_env.as_deref(),
+        ctx.timeout,
+        ctx.cancel,
+    )
+    .await?
+    {
+        Ok(out) => {
+            stats.wall_ms += out.wall_ms;
+            let report_bytes = tokio::fs::read(&report_path).await.unwrap_or_default();
+            match parse_gitleaks_report(&report_bytes, root) {
+                Ok(mut parsed) => {
+                    stats.any_ok = true;
+                    let effective_excludes = ctx.settings.effective_excludes_for_root(root);
+                    let mut all_excludes: Vec<String> = BASE_EXCLUDED_DIRS
+                        .iter()
+                        .map(|d| format!("**/{d}/**"))
+                        .collect();
+                    all_excludes.extend(effective_excludes);
+                    if let Ok(exclude_set) =
+                        crate::incremental::exclude_globs_for_patterns(&all_excludes)
+                    {
+                        parsed.retain(|f| !exclude_set.is_match(Path::new(&f.path)));
+                    }
+                    crate::relevance::evaluate_relevance(&mut parsed, ctx.hints);
+                    ctx.findings.append(&mut parsed);
+                    if ctx.findings.len() > MAX_FINDINGS * 2 {
+                        ctx.truncated |=
+                            crate::report::sort_and_truncate_findings(ctx.findings, MAX_FINDINGS);
+                    }
+                }
+                Err(err) => {
+                    ctx.skipped.push(EngineNote {
+                        engine: "gitleaks".into(),
+                        reason: format!("gitleaks failed on {label}: {err}"),
+                        failed: true,
+                    });
+                }
+            }
+        }
+        Err(reason) => {
+            ctx.skipped.push(EngineNote {
+                engine: "gitleaks".into(),
+                reason: format!("gitleaks on {label}: {reason}"),
+                failed: true,
+            });
+        }
+    }
+    if let Some(tracker) = ctx.progress {
+        tracker.record_extra_step_complete(ctx.findings);
+    }
+    Ok(())
+}
+
+async fn run_osv_scanner_for_root(
+    bin: &Path,
+    root: &Path,
+    ctx: &mut ExtraScannerCtx<'_>,
+    stats: &mut ToolRunStats,
+) -> Result<()> {
+    if ctx.cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let root_str = root.to_string_lossy().into_owned();
+    let label = repo_label(root);
+    if let Some(tracker) = ctx.progress {
+        tracker.set_stage(
+            ScanStage::Scanning,
+            format!("Scanning {label} dependencies with osv-scanner"),
+            Some("osv-scanner"),
+            Some(&root_str),
+        );
+    }
+    let args = vec![
+        "scan".to_owned(),
+        "--format".to_owned(),
+        "json".to_owned(),
+        "-r".to_owned(),
+        root_str.clone(),
+    ];
+    let path_env = build_tool_path_env(root, ctx.hints);
+    match run_command_bounded(
+        bin,
+        &args,
+        root,
+        path_env.as_deref(),
+        ctx.timeout,
+        ctx.cancel,
+    )
+    .await?
+    {
+        Ok(out) => {
+            stats.wall_ms += out.wall_ms;
+            if out.status_code == Some(128) && out.stdout.is_empty() {
+                // Exit 128 in osv-scanner means no supported lockfiles were found.
+                stats.any_ok = true;
+            } else {
+                match parse_osv_scanner_report(&out.stdout, root) {
+                    Ok(mut parsed) => {
+                        stats.any_ok = true;
+                        let effective_excludes = ctx.settings.effective_excludes_for_root(root);
+                        if let Ok(exclude_set) =
+                            crate::incremental::exclude_globs_for_patterns(&effective_excludes)
+                        {
+                            parsed.retain(|f| !exclude_set.is_match(Path::new(&f.path)));
+                        }
+                        crate::relevance::evaluate_relevance(&mut parsed, ctx.hints);
+                        ctx.findings.append(&mut parsed);
+                        if ctx.findings.len() > MAX_FINDINGS * 2 {
+                            ctx.truncated |= crate::report::sort_and_truncate_findings(
+                                ctx.findings,
+                                MAX_FINDINGS,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if !matches!(out.status_code, Some(0) | Some(128)) {
+                            ctx.skipped.push(EngineNote {
+                                engine: "osv-scanner".into(),
+                                reason: format!("osv-scanner failed on {label}: {err}"),
+                                failed: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Err(reason) => {
+            ctx.skipped.push(EngineNote {
+                engine: "osv-scanner".into(),
+                reason: format!("osv-scanner on {label}: {reason}"),
+                failed: true,
+            });
+        }
+    }
+    if let Some(tracker) = ctx.progress {
+        tracker.record_extra_step_complete(ctx.findings);
+    }
+    Ok(())
+}
+
+async fn run_cargo_audit_for_root(
+    bin: &Path,
+    root: &Path,
+    ctx: &mut ExtraScannerCtx<'_>,
+    stats: &mut ToolRunStats,
+) -> Result<()> {
+    if ctx.cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let root_str = root.to_string_lossy().into_owned();
+    let label = repo_label(root);
+    if let Some(tracker) = ctx.progress {
+        tracker.set_stage(
+            ScanStage::Scanning,
+            format!("Auditing {label} Cargo.lock with cargo-audit"),
+            Some("cargo-audit"),
+            Some(&root_str),
+        );
+    }
+    let lockfile = root.join("Cargo.lock");
+    let args = vec![
+        "audit".to_owned(),
+        "--json".to_owned(),
+        "-f".to_owned(),
+        lockfile.to_string_lossy().into_owned(),
+    ];
+    let path_env = build_tool_path_env(root, ctx.hints);
+    match run_command_bounded(
+        bin,
+        &args,
+        root,
+        path_env.as_deref(),
+        ctx.timeout,
+        ctx.cancel,
+    )
+    .await?
+    {
+        Ok(out) => {
+            stats.wall_ms += out.wall_ms;
+            match parse_cargo_audit_report(&out.stdout, root, "Cargo.lock") {
+                Ok(mut parsed) => {
+                    stats.any_ok = true;
+                    crate::relevance::evaluate_relevance(&mut parsed, ctx.hints);
+                    ctx.findings.append(&mut parsed);
+                    if ctx.findings.len() > MAX_FINDINGS * 2 {
+                        ctx.truncated |=
+                            crate::report::sort_and_truncate_findings(ctx.findings, MAX_FINDINGS);
+                    }
+                }
+                Err(err) => {
+                    if out.status_code != Some(0) {
+                        ctx.skipped.push(EngineNote {
+                            engine: "cargo-audit".into(),
+                            reason: format!("cargo-audit failed on {label}: {err}"),
+                            failed: true,
+                        });
+                    }
+                }
+            }
+        }
+        Err(reason) => {
+            ctx.skipped.push(EngineNote {
+                engine: "cargo-audit".into(),
+                reason: format!("cargo-audit on {label}: {reason}"),
+                failed: true,
+            });
+        }
+    }
+    if let Some(tracker) = ctx.progress {
+        tracker.record_extra_step_complete(ctx.findings);
+    }
+    Ok(())
+}
+
+async fn run_grype_for_root(
+    bin: &Path,
+    root: &Path,
+    ctx: &mut ExtraScannerCtx<'_>,
+    stats: &mut ToolRunStats,
+) -> Result<()> {
+    if ctx.cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let root_str = root.to_string_lossy().into_owned();
+    let label = repo_label(root);
+    if let Some(tracker) = ctx.progress {
+        tracker.set_stage(
+            ScanStage::Scanning,
+            format!("Scanning {label} dependencies with grype"),
+            Some("grype"),
+            Some(&root_str),
+        );
+    }
+    let args = vec![
+        format!("dir:{root_str}"),
+        "-o".to_owned(),
+        "json".to_owned(),
+    ];
+    let path_env = build_tool_path_env(root, ctx.hints);
+    match run_command_bounded(
+        bin,
+        &args,
+        root,
+        path_env.as_deref(),
+        ctx.timeout,
+        ctx.cancel,
+    )
+    .await?
+    {
+        Ok(out) => {
+            stats.wall_ms += out.wall_ms;
+            match parse_grype_report(&out.stdout, root) {
+                Ok(mut parsed) => {
+                    stats.any_ok = true;
+                    let effective_excludes = ctx.settings.effective_excludes_for_root(root);
+                    if let Ok(exclude_set) =
+                        crate::incremental::exclude_globs_for_patterns(&effective_excludes)
+                    {
+                        parsed.retain(|f| !exclude_set.is_match(Path::new(&f.path)));
+                    }
+                    crate::relevance::evaluate_relevance(&mut parsed, ctx.hints);
+                    ctx.findings.append(&mut parsed);
+                    if ctx.findings.len() > MAX_FINDINGS * 2 {
+                        ctx.truncated |=
+                            crate::report::sort_and_truncate_findings(ctx.findings, MAX_FINDINGS);
+                    }
+                }
+                Err(err) => {
+                    if out.status_code != Some(0) {
+                        ctx.skipped.push(EngineNote {
+                            engine: "grype".into(),
+                            reason: format!("grype failed on {label}: {err}"),
+                            failed: true,
+                        });
+                    }
+                }
+            }
+        }
+        Err(reason) => {
+            ctx.skipped.push(EngineNote {
+                engine: "grype".into(),
+                reason: format!("grype on {label}: {reason}"),
+                failed: true,
+            });
+        }
+    }
+    if let Some(tracker) = ctx.progress {
+        tracker.record_extra_step_complete(ctx.findings);
+    }
+    Ok(())
+}
+
+async fn run_govulncheck_for_root(
+    bin: &Path,
+    args: &[String],
+    scan_root: &Path,
+    mod_dir: &Path,
+    ctx: &mut ExtraScannerCtx<'_>,
+    stats: &mut ToolRunStats,
+) -> Result<()> {
+    if ctx.cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let root_str = scan_root.to_string_lossy().into_owned();
+    let label = repo_label(mod_dir);
+    if let Some(tracker) = ctx.progress {
+        tracker.set_stage(
+            ScanStage::Scanning,
+            format!("Checking Go reachability in {label} with govulncheck"),
+            Some("govulncheck"),
+            Some(&root_str),
+        );
+    }
+    let path_env = build_tool_path_env(mod_dir, ctx.hints);
+    match run_command_bounded(
+        bin,
+        args,
+        mod_dir,
+        path_env.as_deref(),
+        ctx.timeout,
+        ctx.cancel,
+    )
+    .await?
+    {
+        Ok(out) => {
+            stats.wall_ms += out.wall_ms;
+            let report = parse_govulncheck_stream(&out.stdout);
+            if out.status_code == Some(0) && report.complete {
+                stats.any_ok = true;
+                let downgraded = apply_govulncheck_reachability_for_module(
+                    ctx.findings,
+                    scan_root,
+                    mod_dir,
+                    &report,
+                );
+                tracing::debug!(
+                    root = %root_str,
+                    module = %mod_dir.display(),
+                    downgraded,
+                    "govulncheck reachability enrichment finished"
+                );
+            } else {
+                let stderr_msg = text(String::from_utf8_lossy(&out.stderr).trim(), 200);
+                ctx.skipped.push(EngineNote {
+                    engine: "govulncheck".into(),
+                    reason: if stderr_msg.is_empty() {
+                        format!(
+                            "govulncheck failed on {label} (exit {:?}).",
+                            out.status_code
+                        )
+                    } else {
+                        format!("govulncheck failed on {label}: {stderr_msg}")
+                    },
+                    failed: true,
+                });
+            }
+        }
+        Err(reason) => {
+            ctx.skipped.push(EngineNote {
+                engine: "govulncheck".into(),
+                reason: format!("govulncheck on {label}: {reason}"),
+                failed: true,
+            });
+        }
+    }
+    if let Some(tracker) = ctx.progress {
+        tracker.record_extra_step_complete(ctx.findings);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_extra_scanners(
     engines: &ExtraScannerEngines<'_>,
@@ -1728,443 +2257,89 @@ pub(crate) async fn run_extra_scanners(
         }
     }
 
-    let mut truncated = false;
+    let mut ctx = ExtraScannerCtx {
+        settings,
+        hints,
+        timeout,
+        findings,
+        skipped,
+        progress,
+        cancel,
+        truncated: false,
+    };
 
     // 1. gosec Go AST security scanner (govulncheck runs AFTER osv-scanner & grype so
     //    it enriches Go findings from Trivy, OSV-Scanner, Grype, and govulncheck alike)
     if let Some(tool) = gosec_tool {
-        let bin = tool.binary;
-        let version = tool.version;
-        let mut total_wall_ms = 0u64;
-        let mut any_ok = false;
-
+        let mut stats = ToolRunStats::default();
         for (scan_root, mod_dir) in &discovered_go_modules {
-            if cancel.is_cancelled() {
-                return Err(cancelled());
-            }
-            let root_str = scan_root.to_string_lossy().into_owned();
-            let label = repo_label(mod_dir);
-            if let Some(tracker) = progress {
-                tracker.set_stage(
-                    ScanStage::Scanning,
-                    format!("Scanning {label} with gosec"),
-                    Some("gosec"),
-                    Some(&root_str),
-                );
-            }
-            let effective_excludes = settings.effective_excludes_for_root(scan_root);
-            let mut args = vec![
-                "-fmt=json".to_owned(),
-                "-quiet".to_owned(),
-                "-severity=medium".to_owned(),
-                "-confidence=high".to_owned(),
-            ];
-            if !settings.include_tests {
-                args.push("-tests=false".to_owned());
-            }
-            for dir in gosec_exclude_dirs(&effective_excludes) {
-                args.push(format!("-exclude-dir={dir}"));
-            }
-            args.push("./...".to_owned());
-
-            let path_env = build_tool_path_env(mod_dir, hints);
-            match run_command_bounded(&bin, &args, mod_dir, path_env.as_deref(), timeout, cancel)
-                .await?
-            {
-                Ok(out) => {
-                    total_wall_ms += out.wall_ms;
-                    match parse_gosec_report(&out.stdout, scan_root) {
-                        Ok(mut parsed) => {
-                            any_ok = true;
-                            if let Ok(exclude_set) =
-                                crate::incremental::exclude_globs_for_patterns(&effective_excludes)
-                            {
-                                parsed.retain(|f| !exclude_set.is_match(Path::new(&f.path)));
-                            }
-                            crate::relevance::evaluate_relevance(&mut parsed, hints);
-                            findings.append(&mut parsed);
-                            if findings.len() > MAX_FINDINGS * 2 {
-                                truncated |= crate::report::sort_and_truncate_findings(
-                                    findings,
-                                    MAX_FINDINGS,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            if out.status_code != Some(0) {
-                                skipped.push(EngineNote {
-                                    engine: "gosec".into(),
-                                    reason: format!("gosec failed on {label}: {err}"),
-                                    failed: true,
-                                });
-                            }
-                        }
-                    }
-                }
-                Err(reason) => {
-                    skipped.push(EngineNote {
-                        engine: "gosec".into(),
-                        reason: format!("gosec on {label}: {reason}"),
-                        failed: true,
-                    });
-                }
-            }
-            if let Some(tracker) = progress {
-                tracker.record_extra_step_complete(findings);
-            }
+            run_gosec_for_root(&tool.binary, scan_root, mod_dir, &mut ctx, &mut stats).await?;
         }
-        if any_ok {
-            runs.push(engine_run_with_version("gosec", version, total_wall_ms));
+        if stats.any_ok {
+            runs.push(engine_run_with_version(
+                "gosec",
+                tool.version,
+                stats.wall_ms,
+            ));
         }
     }
 
     // 3. gitleaks secrets + git history scanner
     if let Some(tool) = gitleaks_tool {
-        let bin = tool.binary;
-        let version = tool.version;
-        let mut total_wall_ms = 0u64;
-        let mut any_ok = false;
-
+        let mut stats = ToolRunStats::default();
         for root in roots {
-            if cancel.is_cancelled() {
-                return Err(cancelled());
-            }
-            let root_str = root.to_string_lossy().into_owned();
-            let label = repo_label(root);
-            if let Some(tracker) = progress {
-                tracker.set_stage(
-                    ScanStage::Scanning,
-                    format!("Scanning {label} with gitleaks"),
-                    Some("gitleaks"),
-                    Some(&root_str),
-                );
-            }
-            let Ok(tmp) = tempfile::tempdir() else {
-                skipped.push(EngineNote {
-                    engine: "gitleaks".into(),
-                    reason: format!("gitleaks on {label}: could not create temporary report dir."),
-                    failed: true,
-                });
-                if let Some(tracker) = progress {
-                    tracker.record_extra_step_complete(findings);
-                }
-                continue;
-            };
-            let report_path = tmp.path().join("gitleaks-report.json");
-            let mut args = vec![
-                "detect".to_owned(),
-                "--source".to_owned(),
-                root_str.clone(),
-                "--report-format".to_owned(),
-                "json".to_owned(),
-                "--report-path".to_owned(),
-                report_path.to_string_lossy().into_owned(),
-                "--redact=100".to_owned(),
-                "--no-banner".to_owned(),
-                "--exit-code".to_owned(),
-                "0".to_owned(),
-            ];
-            if !root.join(".git").exists() {
-                args.push("--no-git".to_owned());
-            }
-
-            let path_env = build_tool_path_env(root, hints);
-            match run_command_bounded(&bin, &args, root, path_env.as_deref(), timeout, cancel)
-                .await?
-            {
-                Ok(out) => {
-                    total_wall_ms += out.wall_ms;
-                    let report_bytes = tokio::fs::read(&report_path).await.unwrap_or_default();
-                    match parse_gitleaks_report(&report_bytes, root) {
-                        Ok(mut parsed) => {
-                            any_ok = true;
-                            let effective_excludes = settings.effective_excludes_for_root(root);
-                            let mut all_excludes: Vec<String> = BASE_EXCLUDED_DIRS
-                                .iter()
-                                .map(|d| format!("**/{d}/**"))
-                                .collect();
-                            all_excludes.extend(effective_excludes);
-                            if let Ok(exclude_set) =
-                                crate::incremental::exclude_globs_for_patterns(&all_excludes)
-                            {
-                                parsed.retain(|f| !exclude_set.is_match(Path::new(&f.path)));
-                            }
-                            crate::relevance::evaluate_relevance(&mut parsed, hints);
-                            findings.append(&mut parsed);
-                            if findings.len() > MAX_FINDINGS * 2 {
-                                truncated |= crate::report::sort_and_truncate_findings(
-                                    findings,
-                                    MAX_FINDINGS,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            skipped.push(EngineNote {
-                                engine: "gitleaks".into(),
-                                reason: format!("gitleaks failed on {label}: {err}"),
-                                failed: true,
-                            });
-                        }
-                    }
-                }
-                Err(reason) => {
-                    skipped.push(EngineNote {
-                        engine: "gitleaks".into(),
-                        reason: format!("gitleaks on {label}: {reason}"),
-                        failed: true,
-                    });
-                }
-            }
-            if let Some(tracker) = progress {
-                tracker.record_extra_step_complete(findings);
-            }
+            run_gitleaks_for_root(&tool.binary, root, &mut ctx, &mut stats).await?;
         }
-        if any_ok {
-            runs.push(engine_run_with_version("gitleaks", version, total_wall_ms));
+        if stats.any_ok {
+            runs.push(engine_run_with_version(
+                "gitleaks",
+                tool.version,
+                stats.wall_ms,
+            ));
         }
     }
 
     // 4. osv-scanner (optional local SCA binary)
     if let Some(bin) = osv_scanner_bin {
-        let mut total_wall_ms = 0u64;
-        let mut any_ok = false;
-
+        let mut stats = ToolRunStats::default();
         for root in roots {
-            if cancel.is_cancelled() {
-                return Err(cancelled());
-            }
-            let root_str = root.to_string_lossy().into_owned();
-            let label = repo_label(root);
-            if let Some(tracker) = progress {
-                tracker.set_stage(
-                    ScanStage::Scanning,
-                    format!("Scanning {label} dependencies with osv-scanner"),
-                    Some("osv-scanner"),
-                    Some(&root_str),
-                );
-            }
-            let args = vec![
-                "scan".to_owned(),
-                "--format".to_owned(),
-                "json".to_owned(),
-                "-r".to_owned(),
-                root_str.clone(),
-            ];
-            let path_env = build_tool_path_env(root, hints);
-            match run_command_bounded(&bin, &args, root, path_env.as_deref(), timeout, cancel)
-                .await?
-            {
-                Ok(out) => {
-                    total_wall_ms += out.wall_ms;
-                    if out.status_code == Some(128) && out.stdout.is_empty() {
-                        // Exit 128 in osv-scanner means no supported lockfiles were found.
-                        any_ok = true;
-                    } else {
-                        match parse_osv_scanner_report(&out.stdout, root) {
-                            Ok(mut parsed) => {
-                                any_ok = true;
-                                let effective_excludes = settings.effective_excludes_for_root(root);
-                                if let Ok(exclude_set) =
-                                    crate::incremental::exclude_globs_for_patterns(
-                                        &effective_excludes,
-                                    )
-                                {
-                                    parsed.retain(|f| !exclude_set.is_match(Path::new(&f.path)));
-                                }
-                                crate::relevance::evaluate_relevance(&mut parsed, hints);
-                                findings.append(&mut parsed);
-                                if findings.len() > MAX_FINDINGS * 2 {
-                                    truncated |= crate::report::sort_and_truncate_findings(
-                                        findings,
-                                        MAX_FINDINGS,
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                if !matches!(out.status_code, Some(0) | Some(128)) {
-                                    skipped.push(EngineNote {
-                                        engine: "osv-scanner".into(),
-                                        reason: format!("osv-scanner failed on {label}: {err}"),
-                                        failed: true,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(reason) => {
-                    skipped.push(EngineNote {
-                        engine: "osv-scanner".into(),
-                        reason: format!("osv-scanner on {label}: {reason}"),
-                        failed: true,
-                    });
-                }
-            }
-            if let Some(tracker) = progress {
-                tracker.record_extra_step_complete(findings);
-            }
+            run_osv_scanner_for_root(&bin, root, &mut ctx, &mut stats).await?;
         }
-        if any_ok {
+        if stats.any_ok {
             runs.push(engine_run_with_version(
                 "osv-scanner",
                 local_engine_version("local"),
-                total_wall_ms,
+                stats.wall_ms,
             ));
         }
     }
 
     // 5. cargo-audit (optional local RustSec scanner, only when Cargo.lock exists)
     if let Some(bin) = cargo_audit_bin {
-        let mut total_wall_ms = 0u64;
-        let mut any_ok = false;
-
+        let mut stats = ToolRunStats::default();
         for root in &cargo_audit_roots {
-            if cancel.is_cancelled() {
-                return Err(cancelled());
-            }
-            let root_str = root.to_string_lossy().into_owned();
-            let label = repo_label(root);
-            if let Some(tracker) = progress {
-                tracker.set_stage(
-                    ScanStage::Scanning,
-                    format!("Auditing {label} Cargo.lock with cargo-audit"),
-                    Some("cargo-audit"),
-                    Some(&root_str),
-                );
-            }
-            let lockfile = root.join("Cargo.lock");
-            let args = vec![
-                "audit".to_owned(),
-                "--json".to_owned(),
-                "-f".to_owned(),
-                lockfile.to_string_lossy().into_owned(),
-            ];
-            let path_env = build_tool_path_env(root, hints);
-            match run_command_bounded(&bin, &args, root, path_env.as_deref(), timeout, cancel)
-                .await?
-            {
-                Ok(out) => {
-                    total_wall_ms += out.wall_ms;
-                    match parse_cargo_audit_report(&out.stdout, root, "Cargo.lock") {
-                        Ok(mut parsed) => {
-                            any_ok = true;
-                            crate::relevance::evaluate_relevance(&mut parsed, hints);
-                            findings.append(&mut parsed);
-                            if findings.len() > MAX_FINDINGS * 2 {
-                                truncated |= crate::report::sort_and_truncate_findings(
-                                    findings,
-                                    MAX_FINDINGS,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            if out.status_code != Some(0) {
-                                skipped.push(EngineNote {
-                                    engine: "cargo-audit".into(),
-                                    reason: format!("cargo-audit failed on {label}: {err}"),
-                                    failed: true,
-                                });
-                            }
-                        }
-                    }
-                }
-                Err(reason) => {
-                    skipped.push(EngineNote {
-                        engine: "cargo-audit".into(),
-                        reason: format!("cargo-audit on {label}: {reason}"),
-                        failed: true,
-                    });
-                }
-            }
-            if let Some(tracker) = progress {
-                tracker.record_extra_step_complete(findings);
-            }
+            run_cargo_audit_for_root(&bin, root, &mut ctx, &mut stats).await?;
         }
-        if any_ok {
+        if stats.any_ok {
             runs.push(engine_run_with_version(
                 "cargo-audit",
                 local_engine_version("local"),
-                total_wall_ms,
+                stats.wall_ms,
             ));
         }
     }
 
     // 6. grype (optional local Anchore Grype SCA scanner)
     if let Some(bin) = grype_bin {
-        let mut total_wall_ms = 0u64;
-        let mut any_ok = false;
-
+        let mut stats = ToolRunStats::default();
         for root in roots {
-            if cancel.is_cancelled() {
-                return Err(cancelled());
-            }
-            let root_str = root.to_string_lossy().into_owned();
-            let label = repo_label(root);
-            if let Some(tracker) = progress {
-                tracker.set_stage(
-                    ScanStage::Scanning,
-                    format!("Scanning {label} dependencies with grype"),
-                    Some("grype"),
-                    Some(&root_str),
-                );
-            }
-            let args = vec![
-                format!("dir:{root_str}"),
-                "-o".to_owned(),
-                "json".to_owned(),
-            ];
-            let path_env = build_tool_path_env(root, hints);
-            match run_command_bounded(&bin, &args, root, path_env.as_deref(), timeout, cancel)
-                .await?
-            {
-                Ok(out) => {
-                    total_wall_ms += out.wall_ms;
-                    match parse_grype_report(&out.stdout, root) {
-                        Ok(mut parsed) => {
-                            any_ok = true;
-                            let effective_excludes = settings.effective_excludes_for_root(root);
-                            if let Ok(exclude_set) =
-                                crate::incremental::exclude_globs_for_patterns(&effective_excludes)
-                            {
-                                parsed.retain(|f| !exclude_set.is_match(Path::new(&f.path)));
-                            }
-                            crate::relevance::evaluate_relevance(&mut parsed, hints);
-                            findings.append(&mut parsed);
-                            if findings.len() > MAX_FINDINGS * 2 {
-                                truncated |= crate::report::sort_and_truncate_findings(
-                                    findings,
-                                    MAX_FINDINGS,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            if out.status_code != Some(0) {
-                                skipped.push(EngineNote {
-                                    engine: "grype".into(),
-                                    reason: format!("grype failed on {label}: {err}"),
-                                    failed: true,
-                                });
-                            }
-                        }
-                    }
-                }
-                Err(reason) => {
-                    skipped.push(EngineNote {
-                        engine: "grype".into(),
-                        reason: format!("grype on {label}: {reason}"),
-                        failed: true,
-                    });
-                }
-            }
-            if let Some(tracker) = progress {
-                tracker.record_extra_step_complete(findings);
-            }
+            run_grype_for_root(&bin, root, &mut ctx, &mut stats).await?;
         }
-        if any_ok {
+        if stats.any_ok {
             runs.push(engine_run_with_version(
                 "grype",
                 local_engine_version("local"),
-                total_wall_ms,
+                stats.wall_ms,
             ));
         }
     }
@@ -2172,86 +2347,34 @@ pub(crate) async fn run_extra_scanners(
     // 7. govulncheck reachability enrichment (top-level + nested monorepo `**/go.mod`,
     //    enriching findings from Trivy, OSV-Scanner, Grype, and govulncheck alike)
     if let Some(tool) = govulncheck_tool {
-        let bin = tool.binary;
-        let version = tool.version;
-        let mut total_wall_ms = 0u64;
-        let mut any_ok = false;
+        let mut stats = ToolRunStats::default();
         let mut args = vec!["-json".to_owned()];
-        if settings.include_tests {
+        if ctx.settings.include_tests {
             args.push("-test".to_owned());
         }
         args.push("./...".to_owned());
 
         for (scan_root, mod_dir) in &discovered_go_modules {
-            if cancel.is_cancelled() {
-                return Err(cancelled());
-            }
-            let root_str = scan_root.to_string_lossy().into_owned();
-            let label = repo_label(mod_dir);
-            if let Some(tracker) = progress {
-                tracker.set_stage(
-                    ScanStage::Scanning,
-                    format!("Checking Go reachability in {label} with govulncheck"),
-                    Some("govulncheck"),
-                    Some(&root_str),
-                );
-            }
-            let path_env = build_tool_path_env(mod_dir, hints);
-            match run_command_bounded(&bin, &args, mod_dir, path_env.as_deref(), timeout, cancel)
-                .await?
-            {
-                Ok(out) => {
-                    total_wall_ms += out.wall_ms;
-                    let report = parse_govulncheck_stream(&out.stdout);
-                    if out.status_code == Some(0) && report.complete {
-                        any_ok = true;
-                        let downgraded = apply_govulncheck_reachability_for_module(
-                            findings, scan_root, mod_dir, &report,
-                        );
-                        tracing::debug!(
-                            root = %root_str,
-                            module = %mod_dir.display(),
-                            downgraded,
-                            "govulncheck reachability enrichment finished"
-                        );
-                    } else {
-                        let stderr_msg = text(String::from_utf8_lossy(&out.stderr).trim(), 200);
-                        skipped.push(EngineNote {
-                            engine: "govulncheck".into(),
-                            reason: if stderr_msg.is_empty() {
-                                format!(
-                                    "govulncheck failed on {label} (exit {:?}).",
-                                    out.status_code
-                                )
-                            } else {
-                                format!("govulncheck failed on {label}: {stderr_msg}")
-                            },
-                            failed: true,
-                        });
-                    }
-                }
-                Err(reason) => {
-                    skipped.push(EngineNote {
-                        engine: "govulncheck".into(),
-                        reason: format!("govulncheck on {label}: {reason}"),
-                        failed: true,
-                    });
-                }
-            }
-            if let Some(tracker) = progress {
-                tracker.record_extra_step_complete(findings);
-            }
+            run_govulncheck_for_root(
+                &tool.binary,
+                &args,
+                scan_root,
+                mod_dir,
+                &mut ctx,
+                &mut stats,
+            )
+            .await?;
         }
-        if any_ok {
+        if stats.any_ok {
             runs.push(engine_run_with_version(
                 "govulncheck",
-                version,
-                total_wall_ms,
+                tool.version,
+                stats.wall_ms,
             ));
         }
     }
 
-    Ok(truncated)
+    Ok(ctx.truncated)
 }
 
 #[cfg(test)]

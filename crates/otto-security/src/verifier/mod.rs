@@ -16,6 +16,7 @@ mod corpus_bench_tests;
 pub(crate) mod eval;
 pub(crate) mod frameworks;
 pub(crate) mod polyglot;
+mod polyglot_detectors;
 pub(crate) mod python;
 
 pub use frameworks::{framework_catalog_summary, FrameworkCatalogSummary, LanguageCatalogSummary};
