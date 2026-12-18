@@ -6309,6 +6309,77 @@ async fn after_a_provider_switch_subagents_stay_linked_and_the_rules_are_sent_ag
 }
 
 #[tokio::test]
+async fn an_account_switch_hands_the_history_over_same_and_cross_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let pool = pool().await;
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool, &host, RuntimeConfig::default());
+    let s = create_as(&rt, cwd, RuntimeProvider::Codex).await;
+    rt.prompt(&s.id, "first").await.unwrap();
+    host.wait_n(is_terminal, 1).await;
+
+    // Same-provider account switch: Codex Default login → Codex named account.
+    let mut req = RuntimePromptReq {
+        text: "second".into(),
+        account_id: Some("acct-work".into()),
+        ..Default::default()
+    };
+    let t2 = rt.prompt_with(&s.id, &req).await.unwrap();
+    host.wait_n(is_terminal, 2).await;
+    let after = rt.get(&s.id).await.unwrap();
+    assert_eq!(after.provider, RuntimeProvider::Codex);
+    assert_eq!(after.account_id(), Some("acct-work"));
+    let a2 = answer_of(&host, &t2.turn_id);
+    assert!(a2.contains("[Context handoff from Codex]"), "{a2}");
+    assert!(a2.contains("Person: first"), "{a2}");
+
+    // Same-provider account switch back to Default login ("").
+    req = RuntimePromptReq {
+        text: "third".into(),
+        account_id: Some(String::new()),
+        ..Default::default()
+    };
+    rt.prompt_with(&s.id, &req).await.unwrap();
+    host.wait_n(is_terminal, 3).await;
+    let back = rt.get(&s.id).await.unwrap();
+    assert_eq!(back.provider, RuntimeProvider::Codex);
+    assert_eq!(back.account_id(), None);
+
+    // Cross-provider switch directly into a named Claude account.
+    req = RuntimePromptReq {
+        text: "fourth".into(),
+        provider: Some("claude".into()),
+        account_id: Some("claude-work-id".into()),
+        ..Default::default()
+    };
+    rt.prompt_with(&s.id, &req).await.unwrap();
+    host.wait_n(is_terminal, 4).await;
+    let moved = rt.get(&s.id).await.unwrap();
+    assert_eq!(moved.provider, RuntimeProvider::Claude);
+    assert_eq!(moved.account_id(), Some("claude-work-id"));
+
+    // Unsupported provider rejects a non-empty account_id.
+    let bad = RuntimePromptReq {
+        text: "nope".into(),
+        provider: Some("gemini".into()),
+        account_id: Some("acct-x".into()),
+        ..Default::default()
+    };
+    assert!(rt.prompt_with(&s.id, &bad).await.is_err());
+
+    let h = handoffs(&host);
+    assert_eq!(h.len(), 3);
+    assert_eq!(h[0].from_account_id, None);
+    assert_eq!(h[0].to_account_id.as_deref(), Some("acct-work"));
+    assert_eq!(h[1].from_account_id.as_deref(), Some("acct-work"));
+    assert_eq!(h[1].to_account_id, None);
+    assert_eq!(h[2].from_provider, "codex");
+    assert_eq!(h[2].to_provider, "claude");
+    assert_eq!(h[2].to_account_id.as_deref(), Some("claude-work-id"));
+}
+
+#[tokio::test]
 async fn a_provider_switch_hands_the_history_over_in_both_directions() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_str().unwrap();

@@ -1,23 +1,24 @@
 <script lang="ts">
-  // The composer's model chip ("Opus 5.5 · Medium" with the provider glyph)
-  // and the model / effort picker it opens (lazy). Below the thread's own
+  // The composer's model chip ("Opus 5.5 · Medium" with the provider glyph),
+  // its sibling account chip ("Default login" / named login / grouped custom
+  // provider), and the model / effort picker (lazy). Below the thread's own
   // provider the picker lists the others ("Continue with another provider"):
-  // a model picked there arms a switch for the next message (providerSwitch.ts).
+  // picking a model or account arms a switch for the next message (providerSwitch.ts).
   import { untrack } from 'svelte';
   import { runtimeDrafts } from '../../../lib/stores/runtimeDrafts.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { whenIdle } from '../../../lib/lazy-component.svelte';
   import { formatEffortShort, formatModelLabel, normalizeEffort } from '../../../lib/providerModels';
-  import { agentProviders, harnessLabel, isRuntimeProvider, orderThreadHarnesses, providerReadiness } from '../../../lib/providers';
+  import { agentProviders, displayProvider, harnessLabel, isRuntimeProvider, orderThreadHarnesses, providerReadiness, topLevelProviders } from '../../../lib/providers';
   import { auth } from '../../../lib/stores/auth.svelte';
-  import { providerAccounts } from '../../../lib/stores/providerAccounts.svelte';
   import type { RuntimeSession } from '../../../lib/api/types';
   import type { ParsedSlashIntent } from '../../../lib/slashActions';
   import { runtimeBaselineCaps } from '../../../lib/providerRegistry';
   import { modelCommand } from './modelCommand';
   import { resolveEffectiveDraftModel } from './runtimeComposer';
-  import { armSwitch, switchTargets } from './providerSwitch';
+  import { armSwitch, hasArmedSwitch, switchTargets } from './providerSwitch';
   import { runtimeViews } from './runtimeView.svelte';
+  import RuntimeAccountChip from './RuntimeAccountChip.svelte';
   import RuntimeModelChip from './RuntimeModelChip.svelte';
 
   const ModelPicker = lazyComponent(() => import('../../../lib/components/ModelPickerPopover.svelte'));
@@ -40,27 +41,52 @@
   const view = $derived(session ? runtimeViews.projections[session.id] : null);
   let open = $state(false);
   let el = $state<HTMLButtonElement | null>(null);
+  const homeAccountId = $derived(typeof session?.meta?.account_id === 'string' ? session.meta.account_id : '');
   const armed = $derived(draft.provider && draft.provider !== provider ? draft.provider : null);
+  const switched = $derived(hasArmedSwitch(draft, provider, homeAccountId));
   const shown = $derived(armed ?? provider);
-  const chosen = $derived(armed ? (draft.model ?? null) : resolveEffectiveDraftModel(draft.model, session?.model));
-  const targets = $derived(
-    switchTargets(provider, orderThreadHarnesses(agentProviders()), (p) => isRuntimeProvider(p, auth.meta) && providerReadiness(p).available),
+  const shownParent = $derived(displayProvider(shown, auth.meta));
+  const homeParent = $derived(displayProvider(provider, auth.meta));
+  const effectiveAccountId = $derived(
+    armed
+      ? (draft.accountId ?? '')
+      : draft.accountId !== null
+        ? draft.accountId
+        : homeAccountId,
   );
-  // The named account the thread signs in with (none on the default login).
-  const account = $derived(session?.meta?.account_id && !armed ? providerAccounts().find((a) => a.id === session.meta?.account_id)?.label ?? 'Named account' : armed === 'codex' || armed === 'claude' ? 'Default login' : undefined);
-  const effort = $derived(normalizeEffort(draft.effort ?? (armed ? null : session?.effort)));
+  const chosen = $derived(switched ? (draft.model ?? null) : resolveEffectiveDraftModel(draft.model, session?.model));
+  const targets = $derived(
+    switchTargets(
+      homeParent,
+      topLevelProviders(orderThreadHarnesses(agentProviders()), auth.meta),
+      (p) => isRuntimeProvider(p, auth.meta) && providerReadiness(p).available,
+    ),
+  );
+  const effort = $derived(normalizeEffort(draft.effort ?? (switched ? null : session?.effort)));
+  const levels = $derived(switched ? runtimeBaselineCaps(shown, auth.meta)?.efforts : efforts);
   const label = $derived.by(() => {
-    const name = chosen ? formatModelLabel(shown, chosen, auth.meta) : harnessLabel(shown);
-    return [name, effort ? formatEffortShort(effort) : levels?.length ? 'Default effort' : '', account].filter(Boolean).join(' · ');
+    const name = chosen ? formatModelLabel(shown, chosen, auth.meta) : harnessLabel(shownParent);
+    return [name, effort ? formatEffortShort(effort) : levels?.length ? 'Default effort' : ''].filter(Boolean).join(' · ');
   });
   // The context meter waits for the thread's first paint (whenIdle).
   let meterIdle = $state(false);
   $effect(() => whenIdle(() => (meterIdle = true), 300));
+
   function pickProvider(p: string): void {
-    armSwitch(draft, provider, p);
+    // Picking back the thread's own parent family restores its home provider/account.
+    if (p === homeParent) armSwitch(draft, provider, provider, { homeAccountId, toAccountId: homeAccountId });
+    else armSwitch(draft, provider, p, { homeAccountId, toAccountId: '' });
   }
-  const levels = $derived(armed ? runtimeBaselineCaps(shown, auth.meta)?.efforts : efforts);
-  const profile = $derived(armed ? undefined : session?.meta?.account_id);
+
+  function pickAccount(accountId: string): void {
+    armSwitch(draft, provider, shownParent, { homeAccountId, toAccountId: accountId });
+  }
+
+  function pickCustomAccount(slug: string): void {
+    armSwitch(draft, provider, slug, { homeAccountId, toAccountId: '' });
+  }
+
+  const profile = $derived(effectiveAccountId || undefined);
 
   function showPicker(): void {
     if (ModelPicker.error) ModelPicker.retry();
@@ -75,7 +101,7 @@
       if (draft.text !== text || profile !== id || shown !== target || chosen !== model || effort !== previous) return;
       if (pick) {
         if (intent.kind === 'set-model') draft.model = pick.model;
-        if (intent.kind === 'set-effort' || previous !== pick.effort) draft.effort = pick.effort ?? (armed ? null : '');
+        if (intent.kind === 'set-effort' || previous !== pick.effort) draft.effort = pick.effort ?? (switched ? null : '');
         draft.text = '';
         return;
       }
@@ -88,7 +114,7 @@
 {#if meterIdle && view?.thread?.context_usage?.max_tokens && ContextMeter.component}<ContextMeter.component usage={view.thread.context_usage} compact={view.commands.some((c) => c.name === 'compact') ? 'compact' : null} {oncompact} />{/if}
 <RuntimeModelChip
   bind:el
-  provider={shown}
+  provider={shownParent}
   {label}
   expanded={open}
   {disabled}
@@ -97,19 +123,29 @@
   onprefetch={() => ModelPicker.prefetch()}
   onopen={showPicker}
 />
+{#if session}
+  <RuntimeAccountChip
+    parent={shownParent}
+    effectiveProvider={shown}
+    {effectiveAccountId}
+    {disabled}
+    onpickAccount={pickAccount}
+    onpickCustom={pickCustomAccount}
+  />
+{/if}
 {#if open && el && ModelPicker.component}
   <ModelPicker.component
     anchor={el}
     providers={targets}
-    provider={shown}
-    home={provider}
+    provider={shownParent}
+    home={homeParent}
     accountId={profile}
     model={chosen}
     {effort}
     mode="full"
     onprovider={pickProvider}
-    onmodel={(m) => { draft.model = m; if (armed) open = false; }}
-    oneffort={efforts.length || armed ? (e) => (draft.effort = e ?? (armed ? null : '')) : undefined}
+    onmodel={(m) => { draft.model = m; if (switched) open = false; }}
+    oneffort={efforts.length || switched ? (e) => (draft.effort = e ?? (switched ? null : '')) : undefined}
     effortLevels={levels}
     onclose={() => (open = false)}
   />

@@ -302,6 +302,9 @@ export interface RuntimePromptReq {
    *  account): a fresh conversation there, handed the thread's history
    *  (`session_boundary.handoff`). Implies `fresh_context`. */
   provider?: string;
+  /** Switch to another subscription account (or `""` for the default login):
+   *  a fresh conversation under that login, handed the thread's history. */
+  account_id?: string;
   /** With `fresh_context`: stop the thread's background tasks first instead
    *  of refusing (an older daemon ignores it and still answers 409). */
   stop_background?: boolean;
@@ -381,6 +384,9 @@ export interface RuntimeDraftContent {
   fresh_context: boolean;
   /** An armed provider switch (`RuntimePromptReq.provider` of the next send). */
   provider?: string | null;
+  /** An armed account switch (`RuntimePromptReq.account_id`: `""` = default
+   *  login, non-empty = named account, null/undefined = unchanged). */
+  account_id?: string | null;
   context: RuntimeComposerContext[];
 }
 export interface RuntimeDraftRecord { revision: number; draft: RuntimeDraftContent | null }

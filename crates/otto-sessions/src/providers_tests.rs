@@ -587,3 +587,31 @@ fn muse_update_command_quotes_shell_metacharacters() {
         "MUSE_NO_AUTO_UPDATE=0 MUSE_SYNC_UPDATE=1 MUSE_UPDATE_INTERVAL_SECONDS=0 'muse'\\''x' --version"
     );
 }
+
+#[test]
+fn account_parents_maps_custom_providers_grouped_under_enabled_families() {
+    let overrides = serde_json::json!({
+        "claude-work": { "cmd": "claude-work", "as_account": true },
+        "claude-standalone": { "cmd": "claude-standalone" },
+        "codex-team": { "cmd": "codex", "model_family": "codex", "as_account": true },
+        "claude": { "cmd": "claude", "as_account": true },
+    });
+    let reg = ProviderRegistry::new(Some(&overrides));
+    let parents = reg.account_parents();
+    assert_eq!(
+        parents.get("claude-work").map(String::as_str),
+        Some("claude")
+    );
+    assert_eq!(parents.get("codex-team").map(String::as_str), Some("codex"));
+    assert!(!parents.contains_key("claude-standalone"));
+    assert!(
+        !parents.contains_key("claude"),
+        "a built-in cannot group under itself"
+    );
+
+    // Disabling the parent family drops the grouping so the custom provider stays reachable.
+    reg.set_disabled(&["claude"]);
+    let after = reg.account_parents();
+    assert!(!after.contains_key("claude-work"));
+    assert_eq!(after.get("codex-team").map(String::as_str), Some("codex"));
+}

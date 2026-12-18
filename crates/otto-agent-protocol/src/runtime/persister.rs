@@ -39,8 +39,9 @@ pub(super) enum PersistOp {
     /// The agent's own name for the conversation (the title stays auto).
     Title(String),
     ClearNativeThreadId,
-    /// A provider switch took effect: the provider and its account slug.
-    Provider(RuntimeProvider, Option<String>),
+    /// A provider or account switch took effect: the provider, its custom
+    /// slug (`meta.provider_slug`), and its subscription account (`meta.account_id`).
+    Provider(RuntimeProvider, Option<String>, Option<String>),
     /// The thread's model / effort / access, in the order they took effect.
     Model(Option<String>),
     Effort(Option<String>),
@@ -516,8 +517,9 @@ pub(super) async fn persister(repo: AgentRuntimeRepo, id: Id, rx: PersistReceive
                     PersistOp::NativeThreadId(n) => repo.set_native_thread_id(&id, &n).await,
                     PersistOp::Title(t) => repo.set_title(&id, &t, true).await,
                     PersistOp::ClearNativeThreadId => repo.clear_native_thread_id(&id).await,
-                    PersistOp::Provider(p, slug) => {
-                        repo.set_provider(&id, p, slug.as_deref()).await
+                    PersistOp::Provider(p, slug, account_id) => {
+                        repo.set_provider(&id, p, slug.as_deref(), account_id.as_deref())
+                            .await
                     }
                     PersistOp::Model(Some(m)) => repo.set_model(&id, &m).await,
                     PersistOp::Model(None) => repo.clear_model(&id).await,

@@ -66,7 +66,7 @@ export const BUILTIN_PROVIDER_UPDATES: readonly { name: string; updateCmd: strin
 ];
 
 export type ProviderFamilyMeta = Pick<MetaResp, 'provider_models'> &
-  Partial<Pick<MetaResp, 'provider_families' | 'providers' | 'runtime_capabilities'>>;
+  Partial<Pick<MetaResp, 'provider_families' | 'provider_account_parents' | 'providers' | 'runtime_capabilities'>>;
 
 /** Infer the canonical agent CLI family (`'claude'`, `'codex'`, `'agy'`, `'gemini'`,
  *  `'grok'`, `'opencode'`, `'pi'`, `'muse'`, `'shell'`) for any built-in or custom provider slug
@@ -153,6 +153,55 @@ export function isRuntimeProvider(
   if (meta?.providers && !meta.providers.includes(clean)) return false;
   const fam = inferProviderFamily(clean, meta);
   return (RUNTIME_PROVIDERS as readonly string[]).includes(fam);
+}
+
+/** If custom provider `slug` is configured with `as_account: true` under an
+ *  enabled parent family (e.g. `"claude-work"` → `"claude"`), returns that
+ *  parent family; otherwise `null`. Keeps `slug` top-level if its parent is
+ *  missing/disabled so it never becomes unreachable. */
+export function providerAccountParent(
+  slug: string,
+  meta?: ProviderFamilyMeta | null,
+): string | null {
+  const parent = meta?.provider_account_parents?.[slug]?.trim();
+  if (!parent || parent === slug) return null;
+  if (meta?.providers && !meta.providers.includes(parent)) return null;
+  return parent;
+}
+
+/** Custom provider slugs grouped as accounts under `parent` (sorted). */
+export function accountProvidersFor(
+  parent: string,
+  meta?: ProviderFamilyMeta | null,
+): string[] {
+  const map = meta?.provider_account_parents;
+  if (!map) return [];
+  const enabled = meta?.providers;
+  const out: string[] = [];
+  for (const [slug, fam] of Object.entries(map)) {
+    if (fam === parent && slug !== parent && (!enabled || enabled.includes(slug))) {
+      out.push(slug);
+    }
+  }
+  return out.sort();
+}
+
+/** Filter a provider list to top-level entries, hiding custom providers that
+ *  are grouped as accounts under an enabled parent family. */
+export function topLevelProviders(
+  list: readonly string[],
+  meta?: ProviderFamilyMeta | null,
+): string[] {
+  return list.filter((p) => providerAccountParent(p, meta) === null);
+}
+
+/** The top-level provider family for display (e.g. `"claude-work"` → `"claude"`
+ *  when grouped as an account; otherwise `slug` unchanged). */
+export function displayProvider(
+  slug: string,
+  meta?: ProviderFamilyMeta | null,
+): string {
+  return providerAccountParent(slug, meta) ?? slug;
 }
 
 /** Return the effective provider slug for a runtime or PTY session:

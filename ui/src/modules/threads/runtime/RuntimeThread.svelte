@@ -57,7 +57,9 @@
   import { dropAttachments, fileDrop } from './composerDrop';
   import { OPEN_CHILD_CTX, READ_ONLY_CTX } from './childNav';
   import RuntimeModelControl from './RuntimeModelControl.svelte';
-  import { armSwitch, switchPromptFields } from './providerSwitch';
+  import { armedSwitchLabel, armSwitch, hasArmedSwitch, switchPromptFields } from './providerSwitch';
+  import { displayProvider } from '../../../lib/providers';
+  import { providerAccounts } from '../../../lib/stores/providerAccounts.svelte';
   import RuntimeNextLine from './RuntimeNextLine.svelte';
   import RuntimeBannerStack from './RuntimeBannerStack.svelte';
   import {
@@ -234,6 +236,9 @@
   });
 
   const provider = $derived(session ? sessionProviderSlug(session) : '');
+  const homeAccountId = $derived(typeof session?.meta?.account_id === 'string' ? session.meta.account_id : '');
+  const switchArmed = $derived(hasArmedSwitch(draft, provider, homeAccountId));
+  const switchInfo = $derived(switchArmed ? armedSwitchLabel(draft, provider, homeAccountId, (s) => displayProvider(s, auth.meta), (id) => providerAccounts().find((a) => a.id === id)?.label) : null);
   const agentName = $derived(harnessLabel(provider).replace(/ Code$/, ''));
 
   // A failed turn is ONE block (RuntimeTurnStatus): its error row and the dormant "Agent stopped" line would only repeat it.
@@ -243,7 +248,7 @@
   const failedQuiet = $derived(!!failure && dormant);
   const queueShown = $derived((background.length > 0 && !closed) || (p?.queued.length ?? 0) > 0 || (needsRevive && !failedQuiet));
   const banners = $derived(buildRuntimeBanners({
-    sessionError, uiAsk, queueShown, needsRevive, freshContext: draft.freshContext, switchTo: draft.provider, limited: failure?.cause === 'usage_limit' && !closed, readOnly,
+    sessionError, uiAsk, queueShown, needsRevive, freshContext: draft.freshContext, switchTo: switchInfo?.targetProvider ?? null, limited: failure?.cause === 'usage_limit' && !closed, readOnly,
     hasQuestions: Boolean(p?.requests.some((r) => r.kind === 'question' && r.status !== 'pending')),
     hasPlan: Boolean(plan),
   }));
@@ -254,9 +259,7 @@
   const pickAccess = (m: RuntimeAccessMode): void => { draft.pickedMode = m; onaccessmodechange?.(m); };
   // What the agent takes, as the daemon reports it (live first).
   const caps = $derived(capsOf(p?.session?.capabilities ?? session?.capabilities, runtimeBaselineCaps(provider, auth.meta)));
-  $effect(() => {
-    if (p?.session?.capabilities && confirmsEffort(session?.provider) && !draft.provider && draft.effort && !caps.efforts?.includes(draft.effort)) draft.effort = null;
-  });
+  $effect(() => { if (p?.session?.capabilities && confirmsEffort(session?.provider) && !switchArmed && draft.effort && !caps.efforts?.includes(draft.effort)) draft.effort = null; });
   const canSteer = $derived(canSteerTurn(!!caps.steer, session?.provider, ownTurn));
   const canImages = $derived(attachmentSupport(caps).images);
   const planOn = $derived(!!caps.plan && !!runtimeThreads.planIds[ownerId]); // every prompt, until turned off
@@ -294,7 +297,7 @@
           ...(docs.length ? { files: docs } : {}),
           ...(effectiveAccess ? { access_mode: effectiveAccess } : {}),
           ...(sent.fresh_context ? { fresh_context: true, ...(typeof freshStopBg !== 'undefined' && freshStopBg === 'next' ? { stop_background: true } : {}) } : {}),
-          ...(typeof switchPromptFields === 'function' ? switchPromptFields(sent, typeof provider === 'string' ? provider : '') : {}),
+          ...(typeof switchPromptFields === 'function' ? switchPromptFields(sent, typeof provider === 'string' ? provider : '', typeof homeAccountId === 'string' ? homeAccountId : '') : {}),
           ...(delivery ? { delivery } : {}),
       }, sent.images);
       draft.awaitSeq = resp.queued_id ? null : resp.sequence;
@@ -302,7 +305,7 @@
       if (resp.queued_id && typeof optimisticMessage !== 'undefined') optimisticMessage = null;
       if (!runtimeDrafts.owns(ownerId, draft)) return;
       if (source !== 'history') acknowledgeComposer(draft, sent);
-      if (source !== 'history' && sent.effort != null && draft.effort === sent.effort && !draft.provider && !resp.queued_id && confirmsEffort(session?.provider)) draft.effort = null;
+      if (source !== 'history' && sent.effort != null && draft.effort === sent.effort && !(typeof switchArmed === 'boolean' ? switchArmed : Boolean(draft.provider || draft.accountId != null)) && !resp.queued_id && confirmsEffort(session?.provider)) draft.effort = null;
       if (usedExternal && typeof onExternalContextConsumed === 'function' && build() === finalPrompt) onExternalContextConsumed();
       draft.flushSave();
       draft.startError = null;
@@ -386,10 +389,9 @@
       return void askFromComposer(ownerId, draft, finalPrompt, effectiveAccess, extCtx ? () => { if (build() === finalPrompt) onExternalContextConsumed?.(); } : undefined);
     }
     const submitted = snapshotDraft(draft);
-    // A provider switch is a fresh start on another provider: never queued.
-    const fresh =
-      submitted.fresh_context ||
-      (typeof switchPromptFields === 'function' && !!switchPromptFields(submitted, typeof provider === 'string' ? provider : '').provider);
+    // A provider or account switch is a fresh start on another target: never queued.
+    const sw = typeof switchPromptFields === 'function' ? switchPromptFields(submitted, typeof provider === 'string' ? provider : '', typeof homeAccountId === 'string' ? homeAccountId : '') : {};
+    const fresh = submitted.fresh_context || !!sw.provider || sw.account_id !== undefined;
     const delivery: PromptDelivery | undefined = !fresh ? (chosen ?? 'queue') : undefined;
     acknowledgeComposer(draft, submitted);
     if (typeof composerEl !== 'undefined' && composerEl) composerEl.style.height = '';
@@ -443,7 +445,7 @@
 
   /** While a turn runs: the person's mid-turn delivery, or (`alt`, ⌘↵) the other one (composerSend.ts). */
   function midTurn(alt: boolean): PromptDelivery | undefined {
-    if (!running || draft.freshContext || draft.provider) return undefined;
+    if (!running || draft.freshContext || (typeof switchArmed === 'boolean' ? switchArmed : Boolean(draft.provider || draft.accountId != null))) return undefined;
     const d = midTurnDelivery(threadPrefs.midTurn, alt, canSteer);
     if (d.refused && alt) toasts.info(`${agentName} can’t take a message mid-turn`, 'Queued — it goes when this turn ends.');
     return d.delivery;
@@ -653,12 +655,8 @@
               restorePoppedQueuedMessageToDraft({ activeSessionId: sessionId, editedSessionId, text, restoredAtts, settings, transformText: transformRestoredQueuedText, focusComposer });
             }}
           />
-        {:else if (key === 'switch' && draft.provider) || key === 'fresh'}
-          <RuntimeNextLine provider={key === 'switch' ? draft.provider : null} oncancel={() => {
-            if (key === 'switch') armSwitch(draft, provider, provider);
-            else draft.freshContext = false;
-            focusComposer();
-          }} />
+        {:else if (key === 'switch' && switchInfo) || key === 'fresh'}
+          <RuntimeNextLine provider={key === 'switch' ? switchInfo!.parent : null} accountLabel={key === 'switch' ? switchInfo!.accountLabel : null} oncancel={() => { if (key === 'switch') armSwitch(draft, provider, provider, { homeAccountId, toAccountId: homeAccountId }); else draft.freshContext = false; focusComposer(); }} />
         {/if}
       {/snippet}
     </RuntimeBannerStack>
@@ -748,7 +746,7 @@
         <span class="rt-grow"></span>
         {#if !agentChat}<RuntimeModelControl bind:this={modelControl} {provider} {session} {ownerId} efforts={caps.efforts ?? []} disabled={closed || !session} testId={testIds?.model ?? 'runtime-model'} oncompact={handleCompact} />{/if}
         <RuntimeComposerActions
-          action={canSendOrQueue && (draft.freshContext || draft.provider) ? 'send' : primaryAction({ running, canSend: canSendOrQueue || draft.sending, pref: threadPrefs.midTurn, canSteer })}
+          action={canSendOrQueue && (draft.freshContext || switchArmed) ? 'send' : primaryAction({ running, canSend: canSendOrQueue || draft.sending, pref: threadPrefs.midTurn, canSteer })}
           pending={draft.sending}
           {canSteer} agent={agentName} {running}
           sendDisabled={!draft.recovered || draft.reopening || draft.sending || !!draft.pendingAttachments || !!draft.restoringTurn || !canSendOrQueue}

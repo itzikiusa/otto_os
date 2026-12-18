@@ -30,6 +30,9 @@ export interface ProviderSession {
    *  own): a provider switch changes them. */
   provider?: RuntimeProvider;
   provider_slug?: string;
+  /** Active subscription account (`meta.account_id`), or `null` for the
+   *  default login. Omitted on older daemons. */
+  account_id?: string | null;
   /** The client-owned thread meta (`ThreadMetaPatch` keys) and an armed
    *  `resume_at`; absent = none set. */
   thread?: ThreadMetaPatch & { resume_at?: string };
@@ -41,6 +44,8 @@ export interface ProviderSession {
 export interface ContextHandoff {
   from_provider: string;
   to_provider: string;
+  from_account_id?: string;
+  to_account_id?: string;
   from_model?: string;
   to_model?: string;
   turns: number;

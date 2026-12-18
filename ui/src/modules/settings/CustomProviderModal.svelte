@@ -2,7 +2,10 @@
   import { announceShown } from '../../lib/announce.svelte';
   import Modal from '../../lib/components/Modal.svelte';
 
-  import { previewProvider, type ProviderDef } from './providerForm';
+  import { harnessLabel } from '../../lib/providers';
+  import { inferredProviderFamily, previewProvider, type ProviderDef } from './providerForm';
+
+  const BUILTIN_NAMES = new Set(['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'pi', 'muse', 'shell']);
 
   interface Props {
     previous?: ProviderDef;
@@ -14,6 +17,7 @@
     updateCmd: string;
     modelArgs: string;
     modelFamily: string;
+    asAccount: boolean;
     formError: string;
     saving: boolean;
     onclose: () => void;
@@ -30,6 +34,7 @@
     updateCmd = $bindable(),
     modelArgs = $bindable(),
     modelFamily = $bindable(),
+    asAccount = $bindable(false),
     formError,
     saving,
     onclose,
@@ -38,6 +43,12 @@
   let sampleModel = $state('sample-model');
   let sampleCwd = $state('/Users/example/My Project');
   const preview = $derived(previewProvider({ cmd, args, resumeArgs, updateCmd, modelArgs, modelFamily }, name, sampleCwd, sampleModel, previous));
+  const resolvedFamily = $derived(inferredProviderFamily({ cmd, modelFamily }, name));
+  const canGroupAsAccount = $derived(
+    !!resolvedFamily &&
+    !BUILTIN_NAMES.has(name.trim().toLowerCase()) &&
+    name.trim().toLowerCase() !== resolvedFamily,
+  );
 </script>
 
 <Modal title={editing ? `Edit ${editing}` : 'New provider'} width={560} {onclose}>
@@ -57,6 +68,15 @@
       <label for="pv-cmd">Command</label>
       <input dir="ltr" id="pv-cmd" class="input mono-in" bind:value={cmd} placeholder="kilo" spellcheck="false" autocomplete="off" />
     </div>
+    {#if canGroupAsAccount && resolvedFamily}
+      <label class="as-account">
+        <input type="checkbox" bind:checked={asAccount} data-testid="provider-as-account" />
+        <span>
+          <strong>Show as an account under {harnessLabel(resolvedFamily)}</strong>
+          <span class="hint">Folds into {harnessLabel(resolvedFamily)}’s account menu in Threads instead of listing as a separate top-level provider.</span>
+        </span>
+      </label>
+    {/if}
     <details class="templates">
       <summary>Arguments and optional templates</summary>
       <div class="grid">
@@ -119,7 +139,20 @@
 </Modal>
 
 <style>
-  .templates, .preview { grid-column: 1 / -1; min-width: 0; }
+  .templates, .preview, .as-account { grid-column: 1 / -1; min-width: 0; }
+  .as-account {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin-block: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    cursor: pointer;
+    font-size: var(--fs-s);
+  }
+  .as-account input { margin-top: 2px; flex-shrink: 0; }
+  .as-account > span { display: grid; gap: 2px; min-width: 0; }
   .preview { margin: 0; padding: var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-s); }
   .argv { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin-block: var(--sp-2); }
   .argv code { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
@@ -153,7 +186,20 @@
     border-radius: var(--radius-s);
   }
   @media (max-width: 640px) {
-    .templates, .preview { grid-column: 1 / -1; min-width: 0; }
+    .templates, .preview, .as-account { grid-column: 1 / -1; min-width: 0; }
+  .as-account {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin-block: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    cursor: pointer;
+    font-size: var(--fs-s);
+  }
+  .as-account input { margin-top: 2px; flex-shrink: 0; }
+  .as-account > span { display: grid; gap: 2px; min-width: 0; }
   .preview { margin: 0; padding: var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-s); }
   .argv { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin-block: var(--sp-2); }
   .argv code { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }

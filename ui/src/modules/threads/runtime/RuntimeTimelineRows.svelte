@@ -48,6 +48,7 @@
   import { threadPrefs } from './threadPrefs.svelte';
   import { turnUsageText } from './turnUsage';
   import { handoffSummary, handoffTitle } from './providerSwitch';
+  import { providerAccounts } from '../../../lib/stores/providerAccounts.svelte';
   import { runtimeViews } from './runtimeView.svelte';
   import { tapMeta } from './tapMeta';
 
@@ -308,8 +309,9 @@
 
 {#each rows as row (row.kind === 'message' ? row.item.id : row.id)}
   {#if row.kind === 'session' && row.handoff}
+    {@const hTitle = handoffTitle(row.handoff, (id) => providerAccounts().find((a) => a.id === id)?.label)}
     <details class="rt-handoff" data-testid="runtime-handoff">
-      <summary class="rt-day" aria-label={handoffTitle(row.handoff)}><span>{handoffTitle(row.handoff)}</span></summary>
+      <summary class="rt-day" aria-label={hTitle}><span>{hTitle}</span></summary>
       <p class="rt-handoff-note">{handoffSummary(row.handoff)}</p>
       {#if row.handoff.text}<pre class="rt-handoff-text" dir="auto">{row.handoff.text}</pre>{/if}
     </details>

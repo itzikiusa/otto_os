@@ -302,13 +302,17 @@ opt-level = 2
 opt-level = 2
 
 # Dedicated release-distribution profile for shipped binaries (.github/workflows/release.yml).
-# Keeps local `deploy.sh` (`--release`) fast while shrinking shipped binary/DMG
-# size (-Os + symbol stripping) and optimizing CPU-hot crates at -O2/-O3.
+# Mirrors [profile.release]'s selective optimization (opt-level = 0 + codegen-units = 256
+# for HTTP/JSON/CLI glue crates and heavy rarely-hot deps like boa_engine, mongodb,
+# sqlparser, tonic, protox, icu_*) while keeping strip = "symbols" (paired with
+# -Wl,-no_exported_symbols -Wl,-dead_strip in release.yml) and optimizing every genuinely
+# CPU-hot crate at -O2/-O3. Avoids ~20+ min of cold LLVM optimization passes on 3-vCPU
+# macOS release runners without adding any CI cache to the release supply chain.
 [profile.dist]
 inherits = "release"
-opt-level = "s"
+opt-level = 0
 lto = false
-codegen-units = 16
+codegen-units = 256
 strip = "symbols"
 # Keep panic = "unwind" — Tokio task isolation and desktop catch_unwind guards require it.
 
@@ -316,18 +320,6 @@ strip = "symbols"
 opt-level = 3
 [profile.dist.package.vt100]
 opt-level = 3
-[profile.dist.package.otto-ide]
-opt-level = 2
-[profile.dist.package.otto-git]
-opt-level = 2
-[profile.dist.package.otto-dbviewer]
-opt-level = 2
-[profile.dist.package.otto-vault]
-opt-level = 2
-[profile.dist.package.otto-transcript]
-opt-level = 2
-[profile.dist.package.otto-agent-protocol]
-opt-level = 2
 [profile.dist.package.argon2]
 opt-level = 2
 [profile.dist.package.ring]

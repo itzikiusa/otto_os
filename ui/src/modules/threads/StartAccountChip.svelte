@@ -1,47 +1,120 @@
 <script lang="ts">
   // The start composer's account chip (RuntimeStartComposer, beside the agent
-  // chip): which login the new thread's agent signs in with — the CLI's default
-  // or a named account (Settings › Agent accounts), sent as `meta.account_id`. Shown
-  // only while the provider has a named account; the last pick is kept per provider.
+  // chip): which login the new thread's agent signs in with — the CLI's default,
+  // a named account (Settings › Agent accounts, sent as `meta.account_id`), or a
+  // custom provider grouped as an account under this provider (e.g. `claude-work`
+  // under `claude`). Shown while the provider has a named or custom account.
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { accountProvidersFor, displayProvider, providerReadiness } from '../../lib/providers';
   import { readStartAccount, startPickStore, writeStartAccount } from '../../lib/startPick';
+  import { auth } from '../../lib/stores/auth.svelte';
   import { providerAccounts, refreshProviderAccounts } from '../../lib/stores/providerAccounts.svelte';
   import { harnessLabel } from './threadsHelpers';
 
-  let { provider, hidden, disabled, value = $bindable(''), onchange }: { provider: string; hidden: boolean; disabled: boolean; value?: string; onchange: () => void } = $props();
-  const accounts = $derived(hidden ? [] : providerAccounts().filter((a) => a.provider === provider));
+  const CUSTOM_PREFIX = 'provider:';
+
+  let {
+    provider = $bindable(''),
+    hidden,
+    disabled,
+    value = $bindable(''),
+    onchange,
+  }: {
+    provider: string;
+    hidden: boolean;
+    disabled: boolean;
+    value?: string;
+    onchange: () => void;
+  } = $props();
+
+  const parent = $derived(displayProvider(provider, auth.meta));
+  const isCustomAccount = $derived(provider !== parent);
+  const accounts = $derived(hidden ? [] : providerAccounts().filter((a) => a.provider === parent));
+  const customAccounts = $derived(hidden ? [] : accountProvidersFor(parent, auth.meta));
   let picks = $state<Record<string, string>>({});
   refreshProviderAccounts(); // each composer open: an account added in Settings since shows up
   $effect(() => {
-    const id = picks[provider] ?? readStartAccount(startPickStore(), provider);
+    if (hidden) {
+      value = '';
+      return;
+    }
+    if (isCustomAccount) {
+      // Custom-provider account owns its own auth/config; never attach a
+      // built-in subscription `account_id` to it.
+      picks[parent] = `${CUSTOM_PREFIX}${provider}`;
+      value = '';
+      return;
+    }
+    const raw = picks[parent] ?? readStartAccount(startPickStore(), parent);
+    if (raw.startsWith(CUSTOM_PREFIX)) {
+      const slug = raw.slice(CUSTOM_PREFIX.length);
+      if (customAccounts.includes(slug) && providerReadiness(slug).available) {
+        provider = slug;
+        value = '';
+        return;
+      }
+      value = '';
+      return;
+    }
     // The account response may still be in flight or offline. Sending
     // without the saved id would silently run under a different login.
-    value = hidden ? '' : id;
+    value = raw;
   });
-  const name = $derived(accounts.find((a) => a.id === value)?.label ?? (value ? 'Saved account' : 'Default login'));
-  function pick(id: string): void {
-    if (value === id) return;
+
+  const name = $derived(
+    isCustomAccount
+      ? provider
+      : accounts.find((a) => a.id === value)?.label ?? (value ? 'Saved account' : 'Default login'),
+  );
+
+  function pickAccount(id: string): void {
+    const changed = value !== id || provider !== parent;
+    if (!changed) return;
+    provider = parent;
     value = id;
-    picks[provider] = id;
+    picks[parent] = id;
     onchange();
-    writeStartAccount(startPickStore(), provider, id);
+    writeStartAccount(startPickStore(), parent, id);
   }
+
+  function pickCustom(slug: string): void {
+    const changed = provider !== slug || value !== '';
+    if (!changed) return;
+    provider = slug;
+    value = '';
+    picks[parent] = `${CUSTOM_PREFIX}${slug}`;
+    onchange();
+    writeStartAccount(startPickStore(), parent, `${CUSTOM_PREFIX}${slug}`);
+  }
+
   function open(e: MouseEvent): void {
-    ctxMenu.showAt(e.currentTarget as HTMLElement, [
-      { label: 'Default login', checked: value === '', action: () => pick('') },
-      ...accounts.map((a) => ({ label: a.label, checked: a.id === value, action: () => pick(a.id) })),
-    ], { align: 'end' });
+    refreshProviderAccounts();
+    const items = [
+      { label: 'Default login', checked: !isCustomAccount && value === '', action: () => pickAccount('') },
+      ...accounts.map((a) => ({ label: a.label, checked: !isCustomAccount && a.id === value, action: () => pickAccount(a.id) })),
+      ...(customAccounts.length > 0 && accounts.length > 0 ? [{ separator: true as const }] : []),
+      ...customAccounts.map((slug) => {
+        const ready = providerReadiness(slug);
+        return {
+          label: slug,
+          checked: provider === slug,
+          disabled: !ready.available,
+          action: () => pickCustom(slug),
+        };
+      }),
+    ];
+    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
   }
 </script>
 
-{#if !hidden && (accounts.length > 0 || value)}
+{#if !hidden && (accounts.length > 0 || customAccounts.length > 0 || value || isCustomAccount)}
   <button
     type="button"
     class="nt-account"
     aria-haspopup="menu"
-    aria-label="{harnessLabel(provider)} account: {name}"
-    title="The {harnessLabel(provider)} login the thread signs in with"
+    aria-label="{harnessLabel(parent)} account: {name}"
+    title="The {harnessLabel(parent)} login the thread signs in with"
     data-testid="picker-account"
     {disabled}
     onclick={open}

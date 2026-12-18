@@ -317,6 +317,7 @@ export function restoreOptimisticDraft(
     context: RuntimeDraftContent['context'];
     freshContext: boolean;
     provider?: string | null;
+    accountId?: string | null;
   },
   sent: RuntimeDraftContent,
 ): void {
@@ -329,6 +330,7 @@ export function restoreOptimisticDraft(
   }
   if (sent.fresh_context) draft.freshContext = true;
   if (sent.provider && !draft.provider) draft.provider = sent.provider;
+  if (sent.account_id != null && draft.accountId == null) draft.accountId = sent.account_id;
 }
 
 /** A slash command that acts on the view; `false` = send it to the agent. */

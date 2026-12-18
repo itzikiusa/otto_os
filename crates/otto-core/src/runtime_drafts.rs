@@ -37,6 +37,10 @@ pub struct RuntimeDraftContent {
     /// An armed provider switch: the next send continues on this provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// An armed account switch: `Some("")` = default login, `Some(id)` = named
+    /// subscription account, `None` = keep current (or default on provider switch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub context: Vec<ComposerContext>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

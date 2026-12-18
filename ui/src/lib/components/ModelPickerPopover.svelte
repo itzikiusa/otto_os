@@ -443,7 +443,6 @@
         {#if home && view !== home && view !== '★'}
           <p class="mp-switch" data-testid="model-picker-switch-hint">
             Your next message continues on {harnessLabel(view)} with this thread’s history.
-            {#if view === 'codex' || view === 'claude'}It uses the default login.{/if}
           </p>
         {/if}
         <div class="mp-search">

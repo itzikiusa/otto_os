@@ -175,6 +175,7 @@ impl AgentRuntimeRepo {
             title: Some(session.title.clone()),
             provider: Some(session.provider),
             provider_slug: Some(session.provider_slug().to_owned()),
+            account_id: session.account_id().map(str::to_owned),
             thread: thread_meta_of(session.meta.as_ref()),
         };
         let json = serde_json::to_string(&provider).map_err(|e| Error::Internal(e.to_string()))?;

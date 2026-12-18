@@ -21,6 +21,8 @@ export interface ProviderDef {
   model_args?: string[] | null;
   /** Canonical CLI model family (`claude`, `codex`, `agy`, `gemini`, `grok`, `opencode`, `pi`, `muse`). */
   model_family?: string | null;
+  /** Group this custom provider as an account under its parent CLI family in Threads. */
+  as_account?: boolean;
 }
 
 export interface ProviderFormValues {
@@ -30,6 +32,7 @@ export interface ProviderFormValues {
   updateCmd: string;
   modelArgs: string;
   modelFamily?: string;
+  asAccount?: boolean;
 }
 
 export function providerToForm(p: ProviderDef): ProviderFormValues {
@@ -40,6 +43,7 @@ export function providerToForm(p: ProviderDef): ProviderFormValues {
     updateCmd: p.update_command ?? '',
     modelArgs: joinArgs(p.model_args),
     ...(p.model_family !== undefined ? { modelFamily: p.model_family ?? '' } : {}),
+    ...(p.as_account !== undefined ? { asAccount: !!p.as_account } : {}),
   };
 }
 
@@ -64,7 +68,31 @@ export function formToProvider(f: ProviderFormValues, prev?: ProviderDef): Provi
     if (mf !== '') def.model_family = mf;
     else delete def.model_family;
   }
+  if (f.asAccount !== undefined) {
+    if (f.asAccount) def.as_account = true;
+    else delete def.as_account;
+  }
   return def;
+}
+
+const KNOWN_FAMILIES = ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'pi', 'muse'] as const;
+
+/** Infer the canonical CLI family for a provider form's current name/cmd/family. */
+export function inferredProviderFamily(
+  form: Pick<ProviderFormValues, 'cmd' | 'modelFamily'>,
+  name: string,
+): string | null {
+  const explicit = form.modelFamily?.trim().toLowerCase();
+  if (explicit) return explicit;
+  const rawCmd = form.cmd.trim();
+  const words = /^(?:\/|~\/)/.test(rawCmd) && !/\s-/.test(rawCmd) ? [rawCmd] : splitArgs(rawCmd);
+  while (words.length > 1 && (words[0] === 'env' || /^[A-Za-z_]\w*=/.test(words[0]))) words.shift();
+  const cmd = words[0] ?? '';
+  const match = [cmd.split('/').pop() ?? '', name.trim()].map((v) => v.toLowerCase()).flatMap(
+    (value) => KNOWN_FAMILIES.filter((f) => value.split(/[^a-z0-9]+/).includes(f) ||
+      (f.length > 2 && value.startsWith(f) && (f === 'claude' || value.endsWith('work') || /^[^a-z]/.test(value.slice(f.length))))),
+  )[0];
+  return match ?? null;
 }
 
 /** Preview the saved templates without asking the daemon to start, look up or
