@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 import { sha256Hex } from '../../../lib/sha256';
 
 export interface ReviewTrail {
@@ -45,7 +46,7 @@ function references(value: unknown): ReviewTrail | undefined {
 function stored(key: string): ReviewTrail {
   const raw = sessionStorage.getItem(key);
   if (!raw || raw.length > 4096) return {};
-  try { return references(JSON.parse(raw)) ?? {}; }
+  try { return references(safeJsonParse<unknown>(raw, null)) ?? {}; }
   catch { return {}; }
 }
 

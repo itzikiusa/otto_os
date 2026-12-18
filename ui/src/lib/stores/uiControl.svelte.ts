@@ -128,11 +128,11 @@ export interface UiSessionSource {
 
 class UiControlStore {
   /** Open prompts, by session id. */
-  requests: Record<Id, UiControlRequest> = $state({});
+  requests: Record<Id, UiControlRequest> = $state.raw({});
   /** Sessions whose request the user denied on this device (no more banners). */
   denied: Id[] = $state(readJson<Id[]>(DENIED_KEY, []).filter((x) => typeof x === 'string'));
   /** A grant change is in flight, by session id. */
-  busy: Record<Id, boolean> = $state({});
+  busy: Record<Id, boolean> = $state.raw({});
 
   /** Who is driving THIS document (null = nobody in the last minute). */
   driving: UiDriving | null = $state(null);

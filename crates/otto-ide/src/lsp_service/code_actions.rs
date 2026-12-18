@@ -44,9 +44,9 @@ pub async fn code_actions(
     let content = match req.content.clone() {
         Some(c) => c,
         None => {
-            let resolved = resolved_opt
-                .as_ref()
-                .expect("resolved when content is None");
+            let resolved = resolved_opt.as_ref().ok_or_else(|| {
+                otto_core::Error::Invalid("target required when content is omitted".into())
+            })?;
             ctx.ide()
                 .targets
                 .read_file(resolved, &req.path)

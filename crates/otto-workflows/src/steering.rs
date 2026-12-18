@@ -35,7 +35,7 @@ pub fn validate(raw: &str) -> Result<String> {
     if note.is_empty() {
         return Err(Error::Invalid("steering note cannot be empty".into()));
     }
-    if note.chars().count() > MAX_NOTE_CHARS {
+    if note.chars().nth(MAX_NOTE_CHARS).is_some() {
         return Err(Error::Invalid(format!(
             "steering note exceeds {MAX_NOTE_CHARS} characters"
         )));

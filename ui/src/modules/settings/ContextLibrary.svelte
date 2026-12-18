@@ -140,15 +140,18 @@
     }
   }
 
+  let defaultSoulReqId = 0;
   async function loadDefaultSoul(): Promise<void> {
+    const reqId = ++defaultSoulReqId;
     defaultBusy = true;
     defaultError = '';
     try {
       const resp = await contextApi.getDefaultSoul();
+      if (reqId !== defaultSoulReqId) return;
       defaultSoul = resp.name;
     } catch (e) {
-      defaultError = loadErrorText(e);
-    } finally { defaultBusy = false; }
+      if (reqId === defaultSoulReqId) defaultError = loadErrorText(e);
+    } finally { if (reqId === defaultSoulReqId) defaultBusy = false; }
   }
 
   // ---------------------------------------------------------------------------

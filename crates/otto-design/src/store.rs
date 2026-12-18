@@ -159,6 +159,13 @@ fn opt_col(r: &sqlx::sqlite::SqliteRow, col: &str) -> Option<String> {
     r.try_get::<Option<String>, _>(col).ok().flatten()
 }
 
+const VERSION_COLS: &str = "id, artifact_id, seq, parent_version_id, branch, blob_sha256, \
+    size_bytes, kind, author_kind, author_id, session_id, message, provenance_json, created_at";
+const LINK_COLS: &str = "id, src_artifact_id, src_version_id, src_node, dst_kind, dst_id, \
+    dst_node, rel, policy, pinned_version_id, origin, broken, meta_json, created_by, created_at";
+const SIGNAL_COLS: &str = "id, workspace_id, artifact_id, version_id, kind, actor_kind, \
+    actor_id, session_id, payload_json, created_at";
+
 fn row_version(r: &sqlx::sqlite::SqliteRow) -> Result<DesignVersion> {
     Ok(DesignVersion {
         id: r.get("id"),
@@ -993,7 +1000,7 @@ impl Store {
         let mut out = HashMap::with_capacity(ids.len());
         for chunk in ids.chunks(500) {
             let sql = format!(
-                "SELECT * FROM design_versions WHERE id IN ({})",
+                "SELECT {VERSION_COLS} FROM design_versions WHERE id IN ({})",
                 placeholders(chunk.len())
             );
             let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
@@ -1923,11 +1930,15 @@ impl Store {
     }
 
     pub async fn get_link(&self, id: &str) -> Result<Option<DesignLink>> {
-        let row = sqlx::query("SELECT * FROM design_links WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("design.link.get"))?;
+        let row = sqlx::query(
+            "SELECT id, src_artifact_id, src_version_id, src_node, dst_kind, dst_id, \
+             dst_node, rel, policy, pinned_version_id, origin, broken, meta_json, \
+             created_by, created_at FROM design_links WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("design.link.get"))?;
         row.as_ref().map(row_link).transpose()
     }
 
@@ -1946,7 +1957,9 @@ impl Store {
     /// Links FROM `artifact_id` ("Uses").
     pub async fn links_out(&self, artifact_id: &str) -> Result<Vec<DesignLink>> {
         let rows = sqlx::query(
-            "SELECT * FROM design_links WHERE src_artifact_id = ? ORDER BY rel, created_at",
+            "SELECT id, src_artifact_id, src_version_id, src_node, dst_kind, dst_id, \
+             dst_node, rel, policy, pinned_version_id, origin, broken, meta_json, \
+             created_by, created_at FROM design_links WHERE src_artifact_id = ? ORDER BY rel, created_at",
         )
         .bind(artifact_id)
         .fetch_all(&self.pool)
@@ -1958,7 +1971,9 @@ impl Store {
     /// Links TO `artifact_id` from other artifacts ("Used in").
     pub async fn links_in(&self, artifact_id: &str) -> Result<Vec<DesignLink>> {
         let rows = sqlx::query(
-            "SELECT * FROM design_links WHERE dst_kind = 'artifact' AND dst_id = ?
+            "SELECT id, src_artifact_id, src_version_id, src_node, dst_kind, dst_id, \
+             dst_node, rel, policy, pinned_version_id, origin, broken, meta_json, \
+             created_by, created_at FROM design_links WHERE dst_kind = 'artifact' AND dst_id = ?
              ORDER BY rel, created_at",
         )
         .bind(artifact_id)
@@ -1989,7 +2004,7 @@ impl Store {
             conds.push(format!("(dst_kind = 'artifact' AND dst_id IN ({ph}))"));
         }
         let sql = format!(
-            "SELECT * FROM design_links WHERE {} ORDER BY src_artifact_id, rel, created_at LIMIT {MAX_BULK_LINKS}",
+            "SELECT {LINK_COLS} FROM design_links WHERE {} ORDER BY src_artifact_id, rel, created_at LIMIT {MAX_BULK_LINKS}",
             conds.join(" OR ")
         );
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
@@ -2218,11 +2233,14 @@ impl Store {
         .await
         .map_err(dberr("design.signal.insert"))?;
         tx.commit().await.map_err(dberr("design.signal.commit"))?;
-        let row = sqlx::query("SELECT * FROM design_signals WHERE id = ?")
-            .bind(&id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("design.signal.get"))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, artifact_id, version_id, kind, actor_kind, \
+             actor_id, session_id, payload_json, created_at FROM design_signals WHERE id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("design.signal.get"))?;
         row_signal(&row)
     }
 
@@ -2250,7 +2268,7 @@ impl Store {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<DesignSignal>> {
-        let mut sql = String::from("SELECT * FROM design_signals WHERE 1 = 1");
+        let mut sql = format!("SELECT {SIGNAL_COLS} FROM design_signals WHERE 1 = 1");
         let mut args = Vec::new();
         if let Some(ws) = workspaces {
             if ws.is_empty() {
@@ -2335,17 +2353,21 @@ impl Store {
         .await
         .map_err(dberr("design.publish.insert"))?;
         tx.commit().await.map_err(dberr("design.publish.commit"))?;
-        let row = sqlx::query("SELECT * FROM design_publishes WHERE id = ?")
-            .bind(&id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("design.publish.get"))?;
+        let row = sqlx::query(
+            "SELECT id, artifact_id, version_id, target, url, pinned_set_json, \
+             created_by, created_at FROM design_publishes WHERE id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("design.publish.get"))?;
         row_publish(&row)
     }
 
     pub async fn list_publishes(&self, artifact_id: &str) -> Result<Vec<DesignPublish>> {
         let rows = sqlx::query(
-            "SELECT * FROM design_publishes WHERE artifact_id = ? ORDER BY created_at DESC",
+            "SELECT id, artifact_id, version_id, target, url, pinned_set_json, \
+             created_by, created_at FROM design_publishes WHERE artifact_id = ? ORDER BY created_at DESC",
         )
         .bind(artifact_id)
         .fetch_all(&self.pool)

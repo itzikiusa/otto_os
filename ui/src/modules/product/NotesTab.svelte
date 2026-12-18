@@ -17,13 +17,16 @@
   // ── Load notes when story is selected / changes ────────────────────────────
   // A failed load shows inline with Retry — never as "No notes yet".
   let loadError = $state<string | null>(null);
+  let notesReqId = 0;
   async function load(): Promise<void> {
+    const reqId = typeof notesReqId === 'number' ? ++notesReqId : 0;
+    const isLatest = () => typeof notesReqId !== 'number' || reqId === notesReqId;
     const owns = product.captureSelection();
     try {
       await product.loadNotes();
-      if (owns()) loadError = null;
+      if (isLatest() && owns()) loadError = null;
     } catch (e) {
-      if (owns()) loadError = loadErrorText(e);
+      if (isLatest() && owns()) loadError = loadErrorText(e);
     }
   }
   $effect(() => {

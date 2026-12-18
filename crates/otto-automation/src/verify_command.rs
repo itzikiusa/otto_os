@@ -191,8 +191,12 @@ pub async fn execute(spec: &Spec<'_>, cancel: impl Future<Output = ()>) -> Finis
         .id()
         .and_then(|id| rustix::process::Pid::from_raw(id as i32))
         .map(ProcessGroup);
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return done(
+            End::Failed("failed to attach stdout/stderr pipes".into()),
+            String::new(),
+        );
+    };
     let cap = spec.output_cap;
     // The command ends when its shell exits: whatever it left running in the
     // background is killed then, so its open pipes cannot hold the step open

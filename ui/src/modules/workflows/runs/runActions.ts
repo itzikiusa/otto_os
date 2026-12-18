@@ -62,10 +62,19 @@ export async function retryStep(
   );
 }
 
+const activeRunActions = new Set<string>();
+
 /** Stop a running run, after a confirmation. */
 export async function stopRun(runId: string): Promise<boolean> {
-  const ok = await confirmer.ask('Running agents are stopped; files written so far are kept.', { title: 'Stop run?', confirmLabel: 'Stop run', danger: true });
-  return ok && attempt('stop the run', 'Run stopped', () => api.post(`${run(runId)}/cancel`, {}));
+  const key = `stop:${runId}`;
+  if (activeRunActions.has(key)) return false;
+  activeRunActions.add(key);
+  try {
+    const ok = await confirmer.ask('Running agents are stopped; files written so far are kept.', { title: 'Stop run?', confirmLabel: 'Stop run', danger: true });
+    return ok && attempt('stop the run', 'Run stopped', () => api.post(`${run(runId)}/cancel`, {}));
+  } finally {
+    activeRunActions.delete(key);
+  }
 }
 
 /** Cancel a queued run: nothing started, no confirmation. */
@@ -75,8 +84,15 @@ export function cancelQueued(runId: string): Promise<boolean> {
 
 /** Skip a running step, after a confirmation: its agent's work is lost. */
 export async function skipStep(runId: string, nodeId: string): Promise<boolean> {
-  const ok = await confirmer.ask('The step’s agent is stopped and the run continues without its output.', { title: 'Skip this step?', confirmLabel: 'Skip step', danger: true });
-  return ok && attempt('skip the step', 'Step skipped', () => api.post(`${run(runId)}/nodes/${encodeURIComponent(nodeId)}/skip`, {}));
+  const key = `skip:${runId}:${nodeId}`;
+  if (activeRunActions.has(key)) return false;
+  activeRunActions.add(key);
+  try {
+    const ok = await confirmer.ask('The step’s agent is stopped and the run continues without its output.', { title: 'Skip this step?', confirmLabel: 'Skip step', danger: true });
+    return ok && attempt('skip the step', 'Step skipped', () => api.post(`${run(runId)}/nodes/${encodeURIComponent(nodeId)}/skip`, {}));
+  } finally {
+    activeRunActions.delete(key);
+  }
 }
 
 export function pauseRun(runId: string): Promise<boolean> {

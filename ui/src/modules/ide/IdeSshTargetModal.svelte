@@ -488,7 +488,7 @@
                     placeholder="/home/deploy/app"
                     bind:value={remotePath}
                     onkeydown={(e) => {
-                      if (e.key === 'Enter') {
+                      if (e.key === 'Enter' && !e.isComposing) {
                         e.preventDefault();
                         void browseRemoteDirectory();
                       }

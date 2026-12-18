@@ -1,3 +1,4 @@
+import { getCollator, getDateTimeFormat } from '../../lib/intlCache.ts';
 import { SvelteMap } from 'svelte/reactivity';
 import { insightsApi } from '../../lib/api/insights';
 import type { InsightKind, InsightReport, InsightRunPeriod, InsightsConfig } from '../../lib/api/types';
@@ -33,8 +34,8 @@ function localReportKey(period: InsightRunPeriod, offset: number): string {
   return `${period === 'day' ? 'daily' : period === 'week' ? 'weekly' : 'monthly'}:${ymd(start)}_${ymd(end)}`;
 }
 
-const INSIGHTS_SHORT_DATE_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
-const INSIGHTS_COLLATOR = new Intl.Collator();
+const INSIGHTS_SHORT_DATE_FMT = getDateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+const INSIGHTS_COLLATOR = getCollator();
 
 function shortDate(iso: string): string {
   const d = new Date(`${iso}T00:00:00`);
@@ -123,14 +124,14 @@ class InsightsStore {
   fullMd: Record<string, string> = {};
   /** Why a report's summary file could not be read, by report key: the reader
    *  says so with Retry instead of showing a blank preview. */
-  summaryError: Record<string, string> = $state({});
+  summaryError: Record<string, string> = $state.raw({});
   /** Summary reads in flight, by report key: one read per key at a time, a
    *  read superseded (Retry, a new report) never lands, and Retry says it runs. */
   readonly summaryReads = new SvelteMap<string, Promise<string>>();
   schedule = $state<InsightsConfig | null>(null);
   /** Deep-linked older routeKey lookup currently in flight (outside loaded archive). */
   routeLoadingKey: string | null = $state(null);
-  routeError: Record<string, string> = $state({});
+  routeError: Record<string, string> = $state.raw({});
   private summaryRevision = new Map<string, string>();
 
   filter: InsightsFilter = $state('all');

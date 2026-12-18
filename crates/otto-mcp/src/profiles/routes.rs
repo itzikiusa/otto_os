@@ -156,7 +156,7 @@ fn fields_from(req: ProfileReq, base: McpProfileFields) -> Result<McpProfileFiel
     if name.is_empty() {
         return Err(Error::Invalid("a profile needs a name".into()));
     }
-    if name.chars().count() > 60 {
+    if name.chars().nth(60).is_some() {
         return Err(Error::Invalid(
             "a profile name is at most 60 characters".into(),
         ));

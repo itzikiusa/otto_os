@@ -20,7 +20,7 @@ pub const AGENT_ORIGIN_HEADER: &str = "x-otto-agent-origin";
 static EXCLUSIONS: std::sync::LazyLock<BTreeSet<(&str, &str)>> = std::sync::LazyLock::new(|| {
     include_str!("excluded.tsv")
         .lines()
-        .map(|line| line.split_once('\t').unwrap().0.split_once(' ').unwrap())
+        .filter_map(|line| line.split_once('\t')?.0.split_once(' '))
         .collect()
 });
 

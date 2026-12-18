@@ -236,14 +236,15 @@ pub(crate) fn unified_file_patch(
         new_end -= 1;
     }
 
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(1024);
-    out.push_str(&format!("diff --git a/{p} b/{p}\n"));
+    let _ = writeln!(out, "diff --git a/{p} b/{p}");
     if old.is_none() {
         out.push_str("--- /dev/null\n");
     } else {
-        out.push_str(&format!("--- a/{p}\n"));
+        let _ = writeln!(out, "--- a/{p}");
     }
-    out.push_str(&format!("+++ b/{p}\n"));
+    let _ = writeln!(out, "+++ b/{p}");
 
     let ops = diff_slice(&old_lines[prefix..old_end], &new_lines[prefix..new_end]);
 
@@ -291,7 +292,7 @@ pub(crate) fn unified_file_patch(
         }
         // Trim extra trailing equals at the very end of `ops` beyond `CONTEXT_LINES`.
         if end_op == ops.len() && eq_run > CONTEXT_LINES {
-            end_op -= eq_run - CONTEXT_LINES;
+            end_op = end_op.saturating_sub(eq_run.saturating_sub(CONTEXT_LINES));
         }
 
         // Pre-context comes either from preceding `Equal` ops or from `old_lines[..prefix]`.

@@ -212,7 +212,11 @@ impl Orchestrator {
 /// Build the constrained planning prompt: workspace context + the exact
 /// serde-tagged JSON schema of `otto_core::api::Action`.
 fn build_plan_prompt(text: &str, ctx: &OrchestratorContext) -> String {
-    let mut prompt = String::from(
+    use std::fmt::Write as _;
+    let mut prompt = String::with_capacity(
+        1024 + ctx.sessions.len().saturating_mul(96) + ctx.connections.len().saturating_mul(64),
+    );
+    prompt.push_str(
         "You are the orchestrator of a development environment. Convert the user's \
          instruction into a JSON action plan.\n\nWorkspace context:\nSessions:\n",
     );
@@ -220,36 +224,43 @@ fn build_plan_prompt(text: &str, ctx: &OrchestratorContext) -> String {
         prompt.push_str("  (none)\n");
     }
     for s in &ctx.sessions {
-        prompt.push_str(&format!(
-            "  - id={} provider={} title={:?} status={}\n",
+        let _ = writeln!(
+            prompt,
+            "  - id={} provider={} title={:?} status={}",
             s.id,
             s.provider,
             s.title,
             s.status.as_str()
-        ));
+        );
     }
     prompt.push_str("Connections:\n");
     if ctx.connections.is_empty() {
         prompt.push_str("  (none)\n");
     }
     for c in &ctx.connections {
-        prompt.push_str(&format!(
-            "  - id={} name={:?} kind={}\n",
+        let _ = writeln!(
+            prompt,
+            "  - id={} name={:?} kind={}",
             c.id,
             c.name,
             c.kind.as_str()
-        ));
+        );
     }
     // The provider enum is the LIVE registry (builtins + the user's custom
     // providers like `grok`), pipe-joined and quoted, so the planner can spawn
     // any configured provider — not a hardcoded subset.
-    let provider_enum = ctx
-        .allowed_providers()
-        .iter()
-        .map(|p| format!("\"{p}\""))
-        .collect::<Vec<_>>()
-        .join("|");
-    prompt.push_str(&format!(
+    let providers = ctx.allowed_providers();
+    let mut provider_enum = String::with_capacity(providers.len().saturating_mul(12));
+    for (i, p) in providers.iter().enumerate() {
+        if i > 0 {
+            provider_enum.push('|');
+        }
+        provider_enum.push('"');
+        provider_enum.push_str(p);
+        provider_enum.push('"');
+    }
+    let _ = writeln!(
+        prompt,
         "\nRespond with ONLY a JSON array of 1 to 10 action objects, no prose, no \
          markdown fences. Each object is tagged by a string field \"action\" with \
          snake_case variant names. The exact schema (serde tag = \"action\"):\n\
@@ -258,15 +269,16 @@ fn build_plan_prompt(text: &str, ctx: &OrchestratorContext) -> String {
          - {{\"action\":\"open_connection\",\"connection_id\":\"<a connection id from the context>\"}}\n\
          - {{\"action\":\"run_command\",\"session_id\":\"<a session id from the context>\",\"text\":\"<sent to that session>\"}}\n\
          Only reference session/connection ids listed in the context. Use the EXACT provider \
-         name the user names (e.g. spawn a \"grok\" session when they say grok).\n"
-    ));
+         name the user names (e.g. spawn a \"grok\" session when they say grok)."
+    );
     // When the user doesn't name an agent CLI, steer spawn_sessions to the
     // configured default agent (per-workspace, else global, else claude).
-    if !ctx.default_provider.trim().is_empty() {
-        prompt.push_str(&format!(
-            "When the user does not name a specific agent CLI, use \"{}\" as the provider for spawn_sessions.\n",
-            ctx.default_provider.trim()
-        ));
+    let def_prov = ctx.default_provider.trim();
+    if !def_prov.is_empty() {
+        let _ = writeln!(
+            prompt,
+            "When the user does not name a specific agent CLI, use \"{def_prov}\" as the provider for spawn_sessions."
+        );
     }
     prompt.push_str("\nInstruction: ");
     prompt.push_str(text);

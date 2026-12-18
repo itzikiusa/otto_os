@@ -75,7 +75,9 @@ impl NetworkIdentity {
         let encoded = STANDARD.encode(der);
         let mut certificate_pem = String::from("-----BEGIN CERTIFICATE-----\n");
         for line in encoded.as_bytes().chunks(64) {
-            certificate_pem.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+            if let Ok(s) = std::str::from_utf8(line) {
+                certificate_pem.push_str(s);
+            }
             certificate_pem.push('\n');
         }
         certificate_pem.push_str("-----END CERTIFICATE-----\n");

@@ -33,7 +33,7 @@
       bind:value={reason}
       placeholder="Not now — ask me again after lunch"
       onkeydown={(e) => {
-        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+        if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey)) {
           e.preventDefault();
           submit();
         }

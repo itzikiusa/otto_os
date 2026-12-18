@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // Pure grouping + frontmatter helpers for Skills Lab → Skills — no Svelte, no
 // imports, unit-tested in ui/unit/skillGroups.test.ts.
 //
@@ -138,7 +139,7 @@ function normalizedDigestOnce(s: string): string {
 }
 
 const SOURCE_RANK = new Map<VariantSource, number>(SOURCE_ORDER.map((s, i) => [s, i]));
-const SKILL_COLLATOR = new Intl.Collator();
+const SKILL_COLLATOR = getCollator();
 const skillHaystackCache = new WeakMap<SkillGroup, string>();
 
 function skillHaystack(g: SkillGroup): string {

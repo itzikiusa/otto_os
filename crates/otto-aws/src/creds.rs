@@ -295,7 +295,8 @@ impl SsoIndex {
         let sso_dir_fp = sso_dir.as_deref().map(sso_dir_fingerprint);
 
         let cache = sso_index_cache();
-        if let Ok(mut guard) = cache.lock() {
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.as_mut() {
                 if hit.config_stamp == config_stamp
                     && hit.creds_stamp == creds_stamp
@@ -313,15 +314,13 @@ impl SsoIndex {
             .collect();
         let tokens = sso_dir.as_deref().map(sso_tokens_in).unwrap_or_default();
         let index = Arc::new(Self { start_urls, tokens });
-        if let Ok(mut guard) = cache.lock() {
-            *guard = Some(CachedSsoIndex {
-                checked_at: Instant::now(),
-                config_stamp,
-                creds_stamp,
-                sso_dir_fp,
-                index: Arc::clone(&index),
-            });
-        }
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedSsoIndex {
+            checked_at: Instant::now(),
+            config_stamp,
+            creds_stamp,
+            sso_dir_fp,
+            index: Arc::clone(&index),
+        });
         index
     }
 
@@ -359,7 +358,8 @@ pub fn sso_tokens_in(dir: &Path) -> HashMap<String, (DateTime<Utc>, bool)> {
     static DIR_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSsoDir>>> = OnceLock::new();
     let fp = sso_dir_fingerprint(dir);
     let cache = DIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = guard.get(dir) {
             if hit.fp == fp {
                 return hit.tokens.clone();
@@ -383,7 +383,8 @@ pub fn sso_tokens_in(dir: &Path) -> HashMap<String, (DateTime<Utc>, bool)> {
             }
         }
     }
-    if let Ok(mut guard) = cache.lock() {
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= 16 && !guard.contains_key(dir) {
             guard.clear();
         }

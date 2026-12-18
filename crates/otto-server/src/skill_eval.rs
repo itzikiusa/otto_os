@@ -672,13 +672,20 @@ pub(crate) fn score_findings(findings: &[EvalFinding]) -> (bool, f64) {
     let mut score = 100.0_f64;
     let mut passed = true;
     for f in findings {
-        match f.severity.to_lowercase().as_str() {
-            "fail" | "error" | "critical" => {
-                score -= 25.0;
-                passed = false;
-            }
-            "warn" | "warning" | "major" => score -= 8.0,
-            _ => score -= 2.0,
+        let sev = f.severity.as_str();
+        if sev.eq_ignore_ascii_case("fail")
+            || sev.eq_ignore_ascii_case("error")
+            || sev.eq_ignore_ascii_case("critical")
+        {
+            score -= 25.0;
+            passed = false;
+        } else if sev.eq_ignore_ascii_case("warn")
+            || sev.eq_ignore_ascii_case("warning")
+            || sev.eq_ignore_ascii_case("major")
+        {
+            score -= 8.0;
+        } else {
+            score -= 2.0;
         }
     }
     (passed, score.clamp(0.0, 100.0))

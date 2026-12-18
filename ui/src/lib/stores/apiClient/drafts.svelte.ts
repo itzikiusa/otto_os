@@ -1,3 +1,4 @@
+import { safeJsonParse, safeJsonParseObject } from '../../safeJson.ts';
 // The API client's draft helpers: opening a saved request or a history entry
 // as a draft (in a tab that loses nobody's edits), duplicating, the dirty
 // check, saving a draft, and the cache of full saved rows behind the tree's
@@ -477,7 +478,7 @@ export class ApiDrafts {
     const resultOnly = snap.source === 'automation_run';
     let multipartFieldsComplete = false;
     if (snap.body_mode === 'multipart') {
-      try { multipartFieldsComplete = Array.isArray(JSON.parse(snap.body ?? '')); } catch { /* capped JSON is incomplete */ }
+      multipartFieldsComplete = Array.isArray(safeJsonParse<unknown>(snap.body, null));
     }
     const method = isGrpc ? 'POST' : (snap.method ?? h.method);
     const url = snap.url ?? h.url;
@@ -506,7 +507,7 @@ export class ApiDrafts {
     let restoredGraphqlVars: string | undefined;
     if (!isGrpc && snap.body_mode === 'graphql' && restoredBody.trim().startsWith('{')) {
       try {
-        const envelope = JSON.parse(restoredBody) as { query?: unknown; variables?: unknown };
+        const envelope = safeJsonParseObject<{ query?: unknown; variables?: unknown }>(restoredBody, {});
         if (envelope && typeof envelope === 'object' && !Array.isArray(envelope) && typeof envelope.query === 'string') {
           restoredBody = envelope.query;
           if (typeof envelope.variables === 'string') {

@@ -10,21 +10,28 @@ use super::RemoteRef;
 pub fn detect(remote_url: &str) -> Option<(GitProviderKind, RemoteRef)> {
     let url = remote_url.trim();
     let (host, path) = split_host_path(url)?;
-    let kind = match host.to_ascii_lowercase().as_str() {
-        "github.com" | "www.github.com" => GitProviderKind::Github,
-        // `altssh.*` / `ssh.github.com`: each forge's documented SSH-over-443
-        // host for networks that block port 22 — the public forge itself.
-        "bitbucket.org"
-        | "www.bitbucket.org"
-        | "altssh.bitbucket.org"
-        // Bitbucket Cloud's SSH host since 2026-11-12 (bitbucket.org refuses SSH).
-        | "ssh.bitbucket.org" => {
-            GitProviderKind::Bitbucket
+    let kind = if host.eq_ignore_ascii_case("github.com")
+        || host.eq_ignore_ascii_case("www.github.com")
+    {
+        GitProviderKind::Github
+    } else if host.eq_ignore_ascii_case("bitbucket.org")
+        || host.eq_ignore_ascii_case("www.bitbucket.org")
+        || host.eq_ignore_ascii_case("altssh.bitbucket.org")
+        || host.eq_ignore_ascii_case("ssh.bitbucket.org")
+    {
+        GitProviderKind::Bitbucket
+    } else if host.eq_ignore_ascii_case("gitlab.com") || host.eq_ignore_ascii_case("www.gitlab.com")
+    {
+        GitProviderKind::Gitlab
+    } else {
+        let h = host.to_ascii_lowercase();
+        if h.contains("gitlab") {
+            GitProviderKind::Gitlab
+        } else if h.contains("github") {
+            GitProviderKind::Github
+        } else {
+            return None;
         }
-        "gitlab.com" | "www.gitlab.com" => GitProviderKind::Gitlab,
-        h if h.contains("gitlab") => GitProviderKind::Gitlab, // self-hosted gitlab.<corp>.com
-        h if h.contains("github") => GitProviderKind::Github, // GitHub Enterprise (github.corp.com)
-        _ => return None,
     };
 
     let path = path.trim_matches('/');

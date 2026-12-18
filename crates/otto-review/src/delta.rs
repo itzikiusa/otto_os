@@ -167,28 +167,36 @@ pub fn format_delta_section(
     delta: &DeltaReviewContext,
     open_prior_findings: &[(String, String)],
 ) -> String {
+    use std::fmt::Write as _;
     let short_prev = short_sha(&delta.prev_head_sha);
     let short_head = short_sha(&delta.head_sha);
-    let mut out =
-        format!("\n## Incremental Delta Since Previous Review ({short_prev}..{short_head})\n");
+    let mut out = String::with_capacity(
+        512 + delta.delta_stat.len() + delta.delta_diff.len() + delta.commits.len() * 64,
+    );
+    let _ = writeln!(
+        out,
+        "\n## Incremental Delta Since Previous Review ({short_prev}..{short_head})"
+    );
 
     if !delta.fast_forward {
-        out.push_str(&format!(
-            "Branch history diverged (rebased or force-pushed) since the previous review: `{short_prev}` is not an ancestor of `{short_head}`. Incremental commit hunks cannot be isolated reliably — fall back to reviewing the full causal PR diff file while re-verifying every open prior finding against the current code.\n"
-        ));
+        let _ = writeln!(
+            out,
+            "Branch history diverged (rebased or force-pushed) since the previous review: `{short_prev}` is not an ancestor of `{short_head}`. Incremental commit hunks cannot be isolated reliably — fall back to reviewing the full causal PR diff file while re-verifying every open prior finding against the current code."
+        );
     } else if delta.prev_head_sha.eq_ignore_ascii_case(&delta.head_sha)
         || (delta.commits.is_empty() && delta.delta_diff.is_empty())
     {
-        out.push_str(&format!(
-            "No new commits landed since the previous review (HEAD remains `{short_head}`). Re-verify open prior findings against the current code then review the full causal diff from scratch.\n"
-        ));
+        let _ = writeln!(
+            out,
+            "No new commits landed since the previous review (HEAD remains `{short_head}`). Re-verify open prior findings against the current code then review the full causal diff from scratch."
+        );
     } else {
         out.push_str(
             "Fast-forward update since the previous review. Focus extra attention on the newly added commits and delta hunks below, and re-verify every open prior finding against the current code (the full causal PR diff file remains authoritative for overall PR scope).\n",
         );
 
         if !delta.commits.is_empty() {
-            out.push_str(&format!("\n### New commits ({})\n", delta.commits.len()));
+            let _ = writeln!(out, "\n### New commits ({})", delta.commits.len());
             for line in &delta.commits {
                 out.push_str("- ");
                 out.push_str(line);

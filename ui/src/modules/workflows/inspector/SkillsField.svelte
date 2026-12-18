@@ -24,7 +24,8 @@
   const missing = $derived(new Set(missingSkills(skills, installed ? new Set(installed.map((s) => s.name)) : null)));
 
   function add(e: MouseEvent): void {
-    const rows = (installed ?? []).filter((s) => !skills.includes(s.name));
+    const skillSet = new Set(skills);
+    const rows = (installed ?? []).filter((s) => !skillSet.has(s.name));
     ctxMenu.showAt(e.currentTarget as HTMLElement, rows.length
       ? rows.map((s) => ({ label: s.name, hint: s.category || undefined, title: s.description, action: () => onchange([...skills, s.name]) }))
       : [{ label: pickers.skills.loading(provider) ? 'Loading skills…' : `No other skills installed for ${providerName(provider)}`, disabled: true }],

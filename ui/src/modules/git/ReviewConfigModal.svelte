@@ -253,6 +253,7 @@
   }
 
   async function saveAsNamedPreset(): Promise<void> {
+    if (configSaving) return;
     const name = presetNameDraft.trim();
     if (name === '') return;
     configSaving = true;
@@ -394,6 +395,7 @@
   }
 
   async function saveConfig(): Promise<void> {
+    if (configSaving) return;
     configSaving = true;
     try {
       if (configScope === 'global') {

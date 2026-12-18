@@ -2,6 +2,7 @@
   // The WIP panel's per-file diff (WipPanel): beside the file list when the
   // pane is wide, under it when narrow (WipPanel's container query).
   import type { ComponentProps } from 'svelte';
+  import { formatNumber } from '../../../lib/intlCache';
   import { on } from 'svelte/events';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { backCloses } from '../../../lib/backCloses';
@@ -142,7 +143,7 @@
           <div>
             {#if diff.files.length > 1}<bdi dir="ltr">{file.path}</bdi>{/if}
             {#if file.is_binary}Binary file
-            {:else}{file.added?.toLocaleString() ?? '—'} added · {file.deleted?.toLocaleString() ?? '—'} deleted{/if}
+            {:else}{file.added != null ? formatNumber(file.added) : '—'} added · {file.deleted != null ? formatNumber(file.deleted) : '—'} deleted{/if}
           </div>
         {/each}
       </section>

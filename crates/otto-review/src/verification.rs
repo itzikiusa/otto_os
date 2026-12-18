@@ -388,27 +388,34 @@ pub fn incomplete_chat(
     partial_score: Option<i64>,
     lens_scores: &[serde_json::Value],
 ) -> String {
-    let mut msg = format!(
+    use std::fmt::Write as _;
+    let mut msg = String::with_capacity(512);
+    let _ = write!(
+        msg,
         "{head} — ⚠️ Review incomplete — not a verdict\nWhy: {}",
         r.cause
     );
     if let Some(c) = &r.coverage {
-        msg.push_str(&format!("\nVerification: {c}"));
+        let _ = write!(msg, "\nVerification: {c}");
     }
     if r.unverified > 0 {
-        msg.push_str(&format!(
+        let _ = write!(
+            msg,
             "\n{} reviewer finding(s) stored unverified — not posted to the PR.",
             r.unverified
-        ));
+        );
     }
     if !r.missing_lenses.is_empty() {
-        msg.push_str(&format!(
-            "\nLenses that did not finish: {}",
-            r.missing_lenses.join(", ")
-        ));
+        msg.push_str("\nLenses that did not finish: ");
+        for (i, l) in r.missing_lenses.iter().enumerate() {
+            if i > 0 {
+                msg.push_str(", ");
+            }
+            msg.push_str(l);
+        }
     }
     if let Some(s) = partial_score {
-        msg.push_str(&format!("\nPartial score: {s}/100 over what was verified"));
+        let _ = write!(msg, "\nPartial score: {s}/100 over what was verified");
     }
     msg.push_str(&crate::prompts::lens_scores_chat(lens_scores));
     msg.push_str(

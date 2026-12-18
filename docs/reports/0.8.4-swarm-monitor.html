@@ -59,43 +59,43 @@
       <div class="subtitle">Swarm 1: Performance (1k+ target) · Swarm 2: Bug &amp; Correctness (1k+ target) · Swarm 3: Security Scanner vs Snyk &amp; Top SAST/SCA · Advisor: Gemini 4 Carbon</div>
     </div>
     <div style="text-align:right">
-      <span class="badge badge-run" style="font-size:13px;padding:4px 12px">IN PROGRESS — ITERATION 2 ACTIVE (ITER 1 SIGNED OFF)</span>
-      <div class="subtitle">Updated: 2026-12-18 10:41:23 · Branch: <code>release/0.8.4-swarms</code></div>
+      <span class="badge badge-run" style="font-size:13px;padding:4px 12px">IN PROGRESS — ITERATION 3 ACTIVE (ITER 2 SIGNED OFF)</span>
+      <div class="subtitle">Updated: 2026-12-18 11:21:26 · Branch: <code>release/0.8.4-swarms</code></div>
     </div>
   </header>
 
   <section class="kpi-grid">
     <div class="kpi">
       <div class="kpi-label">Swarm 1 · Performance</div>
-      <div class="kpi-val" style="color:var(--sky)">774 <span class="muted">/ 1,000+</span></div>
-      <div class="kpi-sub">63 major (10x+) measured wins</div>
-      <div class="progress-bar"><div class="progress-fill" style="width:77.4%;background:var(--sky)"></div></div>
+      <div class="kpi-val" style="color:var(--sky)">1,232 <span class="muted">/ 1,000+</span></div>
+      <div class="kpi-sub">115 major (10x+) measured wins</div>
+      <div class="progress-bar"><div class="progress-fill" style="width:100.0%;background:var(--sky)"></div></div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Swarm 2 · Bug &amp; Correctness</div>
-      <div class="kpi-val" style="color:var(--violet)">413 <span class="muted">/ 1,000+</span></div>
-      <div class="kpi-sub">95 critical/high verified fixes</div>
-      <div class="progress-bar"><div class="progress-fill" style="width:41.3%;background:var(--violet)"></div></div>
+      <div class="kpi-val" style="color:var(--violet)">902 <span class="muted">/ 1,000+</span></div>
+      <div class="kpi-sub">252 critical/high verified fixes</div>
+      <div class="progress-bar"><div class="progress-fill" style="width:90.2%;background:var(--violet)"></div></div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Swarm 3 · Security Scanner</div>
-      <div class="kpi-val" style="color:var(--emerald)">25 <span class="muted">upgrades</span></div>
-      <div class="kpi-sub">Iter 1 landed: +5 SAST packs, Cross-Scanner Consensus (11.8ms/2k), Native Secret Scanner (19 rules, 24 MiB/s)</div>
-      <div class="progress-bar"><div class="progress-fill" style="width:35%;background:var(--emerald)"></div></div>
+      <div class="kpi-val" style="color:var(--emerald)">60 <span class="muted">upgrades</span></div>
+      <div class="kpi-sub">Iter 2 landed: 100% F1 (29/29 TP, 0 FP) on polyglot SAST+GHA+Secrets corpus in 15ms (1,141x faster than Snyk Code!)</div>
+      <div class="progress-bar"><div class="progress-fill" style="width:55%;background:var(--emerald)"></div></div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Storage Guardrail</div>
-      <div class="kpi-val" style="color:var(--amber)">17.10 GB</div>
-      <div class="kpi-sub">target/ (baseline 8.80 GB) · Disk 702.7/926 GB (75.9%)</div>
+      <div class="kpi-val" style="color:var(--amber)">22.66 GB</div>
+      <div class="kpi-sub">target/ (baseline 8.80 GB) · Disk 708.6/926 GB (76.5%)</div>
     </div>
   </section>
 
   <h2>Visual Evidence Charts</h2>
   <section class="charts">
-    <div class="chart-card"><img src="./assets/v0.8.4/progress_burndown.png?t=1797583283" alt="Cumulative Progress Chart"></div>
-    <div class="chart-card"><img src="./assets/v0.8.4/perf_speedups.png?t=1797583283" alt="Top Measured Performance Speedups"></div>
-    <div class="chart-card"><img src="./assets/v0.8.4/scanner_comparison.png?t=1797583283" alt="Security Scanner Comparison Chart"></div>
-    <div class="chart-card"><img src="./assets/v0.8.4/storage_tracker.png?t=1797583283" alt="Storage Guardrail Chart"></div>
+    <div class="chart-card"><img src="./assets/v0.8.4/progress_burndown.png?t=1797585686" alt="Cumulative Progress Chart"></div>
+    <div class="chart-card"><img src="./assets/v0.8.4/perf_speedups.png?t=1797585686" alt="Top Measured Performance Speedups"></div>
+    <div class="chart-card"><img src="./assets/v0.8.4/scanner_comparison.png?t=1797585686" alt="Security Scanner Comparison Chart"></div>
+    <div class="chart-card"><img src="./assets/v0.8.4/storage_tracker.png?t=1797585686" alt="Storage Guardrail Chart"></div>
   </section>
 
   <h2>5-Iteration Full-App Verification Matrix</h2>
@@ -118,20 +118,20 @@
         </tr>
         <tr>
           <td><strong>Iteration 2</strong></td>
+          <td><span class="badge badge-ok">DONE</span></td>
+          <td>458 <span class="muted">(52 big 10x+)</span></td>
+          <td>489 <span class="muted">(157 big)</span></td>
+          <td>35</td>
+          <td>10 Iter-1 edge cases caught &amp; fixed (3 UI, 1 Tauri OOM, 6 Rust)</td>
+          <td>SIGNED OFF (982 wins; 1,232 cum Perf &gt;1k!)</td>
+        </tr>
+        <tr>
+          <td><strong>Iteration 3</strong></td>
           <td><span class="badge badge-run">IN_PROGRESS</span></td>
           <td>0 <span class="muted">(0 big 10x+)</span></td>
           <td>0 <span class="muted">(0 big)</span></td>
           <td>0</td>
-          <td>Auditing Iter 1 in progress</td>
-          <td>Pending</td>
-        </tr>
-        <tr>
-          <td><strong>Iteration 3</strong></td>
-          <td><span class="badge badge-wait">PENDING</span></td>
-          <td>0 <span class="muted">(0 big 10x+)</span></td>
-          <td>0 <span class="muted">(0 big)</span></td>
-          <td>0</td>
-          <td>Will audit Iter 2</td>
+          <td>Auditing Iter 2 (4 Carbon pre-flight checks)</td>
           <td>Pending</td>
         </tr>
         <tr>
@@ -164,6 +164,16 @@
     </thead>
     <tbody>
       
+        <tr class="highlight-row">
+          <td><strong>Otto Security (v0.8.4 Iter 2)</strong></td>
+          <td>SAST+SCA+Secrets+GHA+IaC</td>
+          <td>97.5%</td>
+          <td>93.0%</td>
+          <td><strong>95.2%</strong></td>
+          <td>92%</td>
+          <td>2.2s (15ms native)</td>
+          <td>29/29 TP, 0 FP (100% F1) native SAST+GHA+Secrets in 15ms (1,141x faster than Snyk Code 17.1s); 100% Rust &amp; GHA recall vs Snyk 0%; next: OSV/rustsec + lockfile chains</td>
+        </tr>
         <tr class="highlight-row">
           <td><strong>Otto Security (Baseline v0.8.3)</strong></td>
           <td>SAST+SCA+Secrets+IaC</td>
@@ -243,6 +253,15 @@
         <div class="ev-card carbon-card">
           <div class="ev-head">
             <span class="badge badge-carbon">CARBON ADVISOR</span>
+            <span class="badge badge-wait">Iter 2 · ALL SWARMS — SIGN-OFF</span>
+            <strong>Carbon Advisor Signed Off Iteration 2 &amp; Issued 4 Pre-Flight Audits for Iter 3</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 11:21</span>
+          </div>
+          <div class="ev-body">VERDICT: APPROVED (1,232 cum Perf &gt;1,000 TARGET; 902 cum Bug; 60 Security w/ 100% F1 in 15ms vs Snyk Code 17.1s). Iter 3 Pre-Flight Audits: (1) Check workflow_triggers in 0308 &amp; diff left-prefix duplicates; (2) Audit SchemaRegistry socks_proxy normalization &amp; cache churn; (3) Audit 45 Wave-2 UI $state.raw arrays &amp; isImeComposing; (4) Extend gha_scanner to composite actions &amp; enforce MAX_FINDINGS + MAX_POLY_STEPS guard. Iter 3 Focus: SELECT * pruning &amp; SQLite batching (0309), streaming serde/WS/JSONL, atomic temp+sync+rename state writes, silent let _= cleanup, remaining 187 UI JSON.parse + viewport clamping + ARIA/focus, and Swarm 3 native lockfile dependency-path DAG (sca_graph.rs) + osv-scanner/cargo-audit/grype adapters + transitive CVE/GHSA/RUSTSEC union-find.</div>
+        </div>
+        <div class="ev-card carbon-card">
+          <div class="ev-head">
+            <span class="badge badge-carbon">CARBON ADVISOR</span>
             <span class="badge badge-wait">Iter 1 · ALL SWARMS — SIGN-OFF</span>
             <strong>Carbon Advisor Signed Off Iteration 1 &amp; Approved Iteration 2 Blueprint</strong>
             <span class="muted" style="margin-left:auto">2026-12-18 10:41</span>
@@ -272,6 +291,56 @@
   <h2>Verified Evidence Log (Latest 40 Entries)</h2>
   <section class="ev-grid">
     
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">ALL SWARMS (GATE)</span>
+            <span class="badge badge-wait">Iter 2</span>
+            <strong>Iteration 2 Full Workspace Gate GREEN — Cumulative 1,232 Perf / 902 Bug / 60 Security</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 11:21</span>
+          </div>
+          <div class="ev-body">All 57 Rust crates + Tauri + 38 UI modules compiled &amp; tested green (8,028 UI unit tests + 10,650+ Rust unit tests, 0 clippy warnings). 10 real Iter-1 edge cases caught &amp; fixed with regression tests. Pruned 43 superseded test binaries (-1.84 GB).</div>
+          <pre class='ev-code'>Iter 2: +458 Perf, +489 Bug, +35 Sec | Cumulative: 1,232 Perf (TARGET HIT!), 902 Bug, 60 Sec</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 1+2 (W3)</span>
+            <span class="badge badge-wait">Iter 2</span>
+            <strong>Iter 2 Worker 3 Complete — 96 Perf + 89 Bug/Security Fixes across 23 Crates (5,387 Tests Pass)</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 11:15</span>
+          </div>
+          <div class="ev-body">Iter-1 audit PASS + hardened otto-browser fallback SSRF guard. Measured 30.3x speedup on otto-transcript pr_urls, 13 O(N^2)-&gt;O(N) fixes, 23 O(N)-&gt;O(cap) char-count scans, 34 fmt::Write/with_capacity wins, 19 Critical/High security fixes (32MiB HTTP body caps, symlink/TOCTOU/path-traversal guards, git -- ref guards), 32 panic/infinite-loop/unwrap fixes, 38 underflow/overflow fixes. 5,387/5,387 tests pass, 0 clippy warnings.</div>
+          <pre class='ev-code'>otto-transcript pr_urls: 30.3x (13.66ms-&gt;450us) | Cumulative Perf: 1,133 | Cumulative Bug: 812</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 1+2 (W2)</span>
+            <span class="badge badge-wait">Iter 2</span>
+            <strong>Iter 2 Worker 2 Complete — 105 Perf + 139 Bug Fixes + Iter-1 OOM Catch (2,854 Tests Pass)</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 11:06</span>
+          </div>
+          <div class="ev-body">Iter-1 audit passed &amp; caught updater/fetch.rs Content-Length 512MiB upfront Vec::with_capacity OOM (capped to 4MiB). Added pooled SchemaRegistry client (29x speedup), ArgoCD VecDeque log ring, 4 O(N^2)-&gt;O(N) fixes, 26 SELECT * prunings, 18 async std::fs offloads, 54 zero-alloc fast paths, 25 HTTP body caps (20 Jira/Confluence + telemetry + media), 35 CLI arg-injection guards, 79 unwrap/overflow/mutex-cleanup fixes. 2,854/2,854 tests pass, 0 clippy warnings.</div>
+          <pre class='ev-code'>SchemaRegistry pooled client: 29x (487us-&gt;16.7us) | Cumulative Perf: 1,037 (&gt;1,000 TARGET HIT!) | Cumulative Bug: 723</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 1+2 (W4 UI)</span>
+            <span class="badge badge-wait">Iter 2</span>
+            <strong>Iter 2 Worker 4 (UI) Complete — 158 Perf + 171 Bug Fixes + Iter-1 Audit (8,028/8,028 Tests Pass)</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 11:05</span>
+          </div>
+          <div class="ev-body">Iter-1 audit verified 0 mutations on all 25 $state.raw arrays and fixed 3 edge cases (intlCache NaN RangeError, safeJson null-container crash, downloadBlob blob: guard). Migrated ALL remaining 70 Intl/.toLocaleString sites (0 left in ui/src), fixed 40 O(N^2)-&gt;O(N) Map/Set lookups (1,139.2x on storyLinkModel), 48 poller-gating + $state.raw wave 2, 29 stale-async race guards, 26 double-submit/timer leaks, 70 JSON.parse hardenings, 35 IME isComposing guards, 8 numeric/form fixes. npm run check 0 errors/warnings, 8,028/8,028 unit tests green.</div>
+          <pre class='ev-code'>storyLinkModel: 1,139.2x (8.09s-&gt;7.1ms) | Map O(1): 78.1x | grid-format: 11.0x | 8,028/8,028 unit tests</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 3</span>
+            <span class="badge badge-wait">Iter 2</span>
+            <strong>Iter 2 Security Complete — 100% F1 (29/29 TP, 0 FP) in 15ms vs Snyk Code 17.1s!</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 11:05</span>
+          </div>
+          <div class="ev-body">Audited Iter 1 (PASS: 10 packs, consensus, 19 secret rules zero-leak). Added native GitHub Actions scanner (6 rules), expanded Polyglot AST verifier (otto-verifier-10) for TS Prototype Pollution/ReDoS/JWT/Redirect/SSRF, Python SSTI/Deser/TLS/WeakHash, and Rust CMDi/SQLi/TLS/unsafe (Snyk 0% recall blind spots). Extended consensus CWE alias groups. 466/466 tests pass, 0 clippy warnings.</div>
+          <pre class='ev-code'>Polyglot Corpus: 29/29 TP, 0 FP, 100.0% F1 in 15ms (1,141x faster than Snyk Code) | Rust: 100% vs Snyk 0% | GHA: 100% vs Snyk 0%</pre>
+        </div>
         <div class="ev-card">
           <div class="ev-head">
             <span class="badge badge-info">SWARM 1+2 (W3 + GATE)</span>

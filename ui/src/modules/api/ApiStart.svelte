@@ -26,7 +26,7 @@
     <form onsubmit={e => { e.preventDefault(); void start(address.trim()); }}>
       <input class="input mono" dir="ltr" aria-label="URL or curl command" placeholder="https://api.example.com/orders"
         spellcheck="false" autocomplete="off" onpaste={paste} disabled={busy} bind:value={address} />
-      <button class="btn primary" disabled={busy}><Icon name="plus" size={14} /> New request</button>
+      <button type="submit" class="btn primary" disabled={busy}><Icon name="plus" size={14} /> New request</button>
     </form>
     <div class="choices">
       <button disabled={busy} onclick={onimport}>

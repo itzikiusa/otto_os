@@ -539,10 +539,11 @@ fn collect_dap_go_build_tags(
             }
         }
     }
+    let mut seen_tags: std::collections::HashSet<String> = tags.iter().cloned().collect();
     for file in files_to_scan {
         if let Ok(src) = std::fs::read_to_string(&file) {
             for t in crate::go_build_tags::extract_go_file_build_tags(&src) {
-                if !tags.contains(&t) {
+                if seen_tags.insert(t.clone()) {
                     tags.push(t);
                 }
             }

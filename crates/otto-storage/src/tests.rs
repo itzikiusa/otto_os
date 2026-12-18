@@ -506,6 +506,23 @@ fn cleanup_never_substitutes_a_different_filename() {
     assert!(found.is_empty());
     files::remove(d, found, Some(days_ago(30)));
     assert!(newer.exists());
+
+    // Absolute paths in `Gone.what` must never escape `dir`.
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.txt");
+    std::fs::write(&victim, "keep").unwrap();
+    let escaped = files::remove(
+        d,
+        vec![Gone {
+            kind: "file",
+            what: victim.to_string_lossy().into_owned(),
+            count: 1,
+            bytes: 4,
+        }],
+        None,
+    );
+    assert!(escaped.is_empty());
+    assert!(victim.exists());
 }
 
 #[test]

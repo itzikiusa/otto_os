@@ -1,3 +1,4 @@
+import { getNumberFormat } from '../../lib/intlCache.ts';
 import type { InsightReport } from '../../lib/api/types';
 import {
   delta,
@@ -74,7 +75,7 @@ export function kindLabel(k: string): string {
   return k === 'adhoc' ? 'Ad-hoc' : k[0].toUpperCase() + k.slice(1);
 }
 
-const INSIGHTS_INT_FMT = new Intl.NumberFormat();
+const INSIGHTS_INT_FMT = getNumberFormat();
 
 export function statText(k: MetricKey, v: number): string {
   const n = Math.round(v);

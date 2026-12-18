@@ -172,16 +172,21 @@
     };
   });
 
+  let sourcesReqId = 0;
   async function loadSources(): Promise<void> {
+    const reqId = ++sourcesReqId;
     loadingSources = true;
     sourcesError = '';
     try {
-      sources = await importSources(wsId);
+      const next = await importSources(wsId);
+      if (reqId !== sourcesReqId) return;
+      sources = next;
     } catch (e) {
+      if (reqId !== sourcesReqId) return;
       sourcesError = loadErrorText(e);
       sources = [];
     } finally {
-      loadingSources = false;
+      if (reqId === sourcesReqId) loadingSources = false;
     }
   }
 

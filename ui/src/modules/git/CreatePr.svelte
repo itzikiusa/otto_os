@@ -122,7 +122,8 @@
         .get<Collaborator[]>(`/repos/${repoId}/collaborators?q=${encodeURIComponent(q)}`)
         .then((list) => {
           if (!alive || seq !== revSeq) return;
-          revSuggestions = list.filter((c) => !reviewers.includes(c.name)).slice(0, 8);
+          const reviewerSet = new Set(reviewers);
+          revSuggestions = list.filter((c) => !reviewerSet.has(c.name)).slice(0, 8);
           revActive = 0;
         })
         .catch(() => {
@@ -217,7 +218,12 @@
     draftElapsed = 0;
     draftCtl?.abort();
     const ctl = (draftCtl = new AbortController());
-    const tick = setInterval(() => (draftElapsed += 1), 1000);
+    const draftStartedAt = Date.now();
+    const tick = setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        draftElapsed = Math.floor((Date.now() - draftStartedAt) / 1000);
+      }
+    }, 1000);
     if (typeof draftTick !== 'undefined') {
       if (draftTick !== null) clearInterval(draftTick);
       draftTick = tick;

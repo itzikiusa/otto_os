@@ -101,7 +101,7 @@
   let previewTimezone = $state('UTC');
   let previewing = $state(false);
   let previewTransportError = $state<string | null>(null);
-  let serverFieldErrors = $state<TriggerFieldErrors>({});
+  let serverFieldErrors = $state.raw<TriggerFieldErrors>({});
   let saveError = $state<string | null>(null);
   let saveTransportError = $state<string | null>(null);
 

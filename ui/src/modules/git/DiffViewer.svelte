@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { loadErrorText } from '../../lib/loadError';
+  import { formatNumber } from '../../lib/intlCache'; import { loadErrorText } from '../../lib/loadError';
   import LoadState from '../../lib/components/LoadState.svelte';
   import DiffFileActions from './DiffFileActions.svelte';
   import DiffAiFindingCard from './DiffAiFindingCard.svelte';
@@ -695,7 +695,7 @@
         patchVs(patch, batch.d);
         // A push that kept a file's +/− counts: the loaded patch is not the one marked viewed.
         const stale = prMode && viewedStorageKey && diff.whitespace_ignored !== true ? staleViewed(viewedStorageKey, diff.files, viewed, batch.loaded, byPath) : [];
-        if (stale.length > 0) viewedRaw = { for: diff, key: stateKey, v: new Set([...viewed].filter((p) => !stale.includes(p))) };
+        if (stale.length > 0) { const staleSet = new Set(stale); viewedRaw = { for: diff, key: stateKey, v: new Set([...viewed].filter((p) => !staleSet.has(p))) }; }
       });
     }
   }
@@ -1284,7 +1284,7 @@
     {:else if r.kind === 'more'}
       <div class="hunk-cap-cell" data-rk={r.key} use:measure={[r.key, i]}>
         <button class="btn small ghost hunk-cap-btn" onclick={() => showMore(r.file, r.hi)}>
-          Show {r.remaining.toLocaleString()} more {r.remaining === 1 ? 'line' : 'lines'}
+          Show {formatNumber(r.remaining)} more {r.remaining === 1 ? 'line' : 'lines'}
         </button>
       </div>
     {:else if r.kind === 'note'}
@@ -1292,7 +1292,7 @@
     {:else if r.kind === 'large'}
       <div class="drow inf dfile-large" data-rk={r.key} use:measure={[r.key, i]}>
         <Icon name="file" size={13} />
-        <span>Large file — {r.lines.toLocaleString()} changed lines</span>
+        <span>Large file — {formatNumber(r.lines)} changed lines</span>
         {#if r.canLoad}
           <span aria-hidden="true">·</span>
           <button class="btn small" onclick={() => loadAnyway(r.file)}>Load anyway</button>

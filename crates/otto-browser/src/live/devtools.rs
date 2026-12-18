@@ -161,7 +161,7 @@ pub fn parse_console_event(params: &Value, seq: u64) -> Option<ConsoleEntry> {
         }
         if i > 0 {
             joined.push(' ');
-            remaining -= 1;
+            remaining = remaining.saturating_sub(1);
         }
         let value = format_remote_object(arg, remaining);
         let length = value.chars().count();
@@ -169,7 +169,7 @@ pub fn parse_console_event(params: &Value, seq: u64) -> Option<ConsoleEntry> {
         if length > remaining {
             break;
         }
-        remaining -= length;
+        remaining = remaining.saturating_sub(length);
     }
     let source = params.pointer("/stackTrace/callFrames/0").and_then(|f| {
         let url = f.get("url").and_then(Value::as_str).unwrap_or("");

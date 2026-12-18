@@ -300,18 +300,22 @@ impl MuxMaster {
                 .status();
             let _ = tokio::time::timeout(TEARDOWN_CMD_TIMEOUT, exit).await;
         }
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.start_kill();
-        }
+        let _ = self
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .start_kill();
         let _ = tokio::fs::remove_file(&self.ctl_path).await;
     }
 }
 
 impl Drop for MuxMaster {
     fn drop(&mut self) {
-        if let Ok(child) = self.child.get_mut() {
-            let _ = child.start_kill();
-        }
+        let _ = self
+            .child
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .start_kill();
         let ctl_path = self.ctl_path.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {

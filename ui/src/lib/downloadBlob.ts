@@ -9,7 +9,7 @@ export function downloadBlobUrl(blobUrl: string, filename: string, revoke = true
     a.click();
   } finally {
     a.remove();
-    if (revoke) {
+    if (revoke && blobUrl.startsWith('blob:')) {
       setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
     }
   }

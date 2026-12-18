@@ -39,6 +39,35 @@ struct Ctx {
     profiles: Option<String>,
 }
 
+/// Hard cap on JSON HTTP response bodies read by the stdio MCP bridge (32 MiB).
+const MAX_DAEMON_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+async fn read_bounded_body(mut resp: reqwest::Response) -> Result<String, String> {
+    if let Some(cl) = resp.content_length() {
+        if cl > MAX_DAEMON_BODY_BYTES as u64 {
+            return Err(format!(
+                "response exceeds {} MiB limit",
+                MAX_DAEMON_BODY_BYTES / (1024 * 1024)
+            ));
+        }
+    }
+    let mut bytes = Vec::with_capacity(
+        resp.content_length()
+            .map(|n| (n as usize).min(1024 * 1024))
+            .unwrap_or(0),
+    );
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read body: {e}"))? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_DAEMON_BODY_BYTES {
+            return Err(format!(
+                "response exceeds {} MiB limit",
+                MAX_DAEMON_BODY_BYTES / (1024 * 1024)
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|e| format!("non-UTF-8 response body: {e}"))
+}
+
 impl Ctx {
     async fn get_json(&self, path: &str) -> Result<Value, String> {
         let url = format!("{}/api/v1{}", self.base.trim_end_matches('/'), path);
@@ -50,7 +79,7 @@ impl Ctx {
             .await
             .map_err(|e| format!("request failed: {e}"))?;
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| format!("read body: {e}"))?;
+        let body = read_bounded_body(resp).await?;
         if !status.is_success() {
             return Err(format!(
                 "daemon returned {status}: {}",
@@ -72,7 +101,7 @@ impl Ctx {
             .await
             .map_err(|e| format!("request failed: {e}"))?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| format!("read body: {e}"))?;
+        let text = read_bounded_body(resp).await?;
         if !status.is_success() {
             return Err(format!(
                 "daemon returned {status}: {}",

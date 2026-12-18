@@ -42,7 +42,7 @@
 
   // Track user toggles per check id so failing/warning checks open their
   // remediation by default while still allowing the user to collapse or expand.
-  let toggledRemediations: Record<string, boolean> = $state({});
+  let toggledRemediations: Record<string, boolean> = $state.raw({});
 
   function isRemediationOpen(check: SecurityPostureCheck): boolean {
     if (Object.hasOwn(toggledRemediations, check.id)) {

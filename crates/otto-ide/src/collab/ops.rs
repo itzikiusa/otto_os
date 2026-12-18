@@ -453,7 +453,9 @@ impl CollabHub {
             return Ok((next_version, out_content));
         }
 
-        let content = req.content.as_ref().expect("validated full edit");
+        let Some(content) = req.content.as_ref() else {
+            return Err(Error::Invalid("full edit requires content".into()));
+        };
         room.buffer_seq = room.buffer_seq.saturating_add(1);
         let touched_seq = room.buffer_seq;
         room.shared_buffers.insert(

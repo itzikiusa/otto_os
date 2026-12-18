@@ -37,12 +37,12 @@
     openTerminals = next;
   }
 
-  let agentExpanded: Record<string, boolean> = $state({});
+  let agentExpanded: Record<string, boolean> = $state.raw({});
   function toggleAgent(name: string): void {
     agentExpanded = { ...agentExpanded, [name]: !agentExpanded[name] };
   }
 
-  let retrying: Record<number, boolean> = $state({});
+  let retrying: Record<number, boolean> = $state.raw({});
   function canRetry(): boolean {
     return ['done', 'error'].includes(review.status) &&
       (!review.fix_agent || ['done', 'error', 'cancelled'].includes(review.fix_agent.status));

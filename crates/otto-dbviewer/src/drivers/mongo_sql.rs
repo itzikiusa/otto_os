@@ -135,16 +135,20 @@ pub fn translate(sql: &str) -> Result<String> {
 
     // Plain find with projection / sort / limit.
     let projection = projection_doc(&select.projection, &ctx)?;
+    use std::fmt::Write as _;
     let mut out = format!("db.{base}.find({}", compact(&filter));
     if let Some(p) = &projection {
-        out.push_str(&format!(", {}", compact(p)));
+        out.push_str(", ");
+        out.push_str(&compact(p));
     }
     out.push(')');
     if let Some(s) = &sort {
-        out.push_str(&format!(".sort({})", compact(s)));
+        out.push_str(".sort(");
+        out.push_str(&compact(s));
+        out.push(')');
     }
     if let Some(n) = limit {
-        out.push_str(&format!(".limit({n})"));
+        let _ = write!(out, ".limit({n})");
     }
     Ok(out)
 }

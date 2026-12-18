@@ -13,18 +13,20 @@
   let { roomId }: { roomId: string } = $props();
   let ready = $state(false), error = $state(''), loading = $state(true);
   let disposed = false;
+  let loadReqId = 0;
   async function load() {
+    const reqId = ++loadReqId;
     loading = true; error = '';
     try {
       const context = isTauri
         ? await (await import('@tauri-apps/api/core')).invoke<{ origin: string; credential: RoomCredential }>('get_host_room_context')
         : await requestRoomContext(roomId);
-      if (disposed) return;
+      if (disposed || reqId !== loadReqId) return;
       if (context.credential.room_id !== roomId) throw new Error('This window belongs to another room. Reopen it from Rooms.');
       rememberRoom(context.origin, context.credential);
       ready = true;
-    } catch (e) { if (!disposed) error = loadErrorText(e); }
-    finally { if (!disposed) loading = false; }
+    } catch (e) { if (!disposed && reqId === loadReqId) error = loadErrorText(e); }
+    finally { if (!disposed && reqId === loadReqId) loading = false; }
   }
   onMount(() => { void load(); return () => { disposed = true; forgetRoom(roomId); }; });
 </script>

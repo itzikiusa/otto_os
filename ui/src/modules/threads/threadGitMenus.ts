@@ -192,7 +192,11 @@ export async function runWorktreeSetup(repo: Repo, path: string, online: (line: 
 /** Set (`command`) or clear (null) the command every new worktree of `repo`
  *  runs once it is made — kept on the daemon (setting `worktree_setup`), so
  *  a worktree made from the phone runs it too. */
+let savingWorktreeSetup = false;
+
 async function saveWorktreeSetup(repo: Repo, command: string | null): Promise<void> {
+  if (savingWorktreeSetup) return;
+  savingWorktreeSetup = true;
   try {
     // Keyed by the main checkout: every worktree of the repository shares it.
     const [list, all] = await Promise.all([
@@ -208,6 +212,8 @@ async function saveWorktreeSetup(repo: Repo, command: string | null): Promise<vo
     toasts.success(cmd ? 'New worktrees will run' : 'No worktree setup', cmd || undefined);
   } catch (e) {
     toastError('Couldn’t save the worktree setup', e);
+  } finally {
+    savingWorktreeSetup = false;
   }
 }
 

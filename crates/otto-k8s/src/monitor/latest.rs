@@ -21,23 +21,25 @@ fn map() -> &'static Mutex<HashMap<String, Entry>> {
 
 /// Publish `snap` as `cluster_id`'s snapshot for the cycle at `stamp`.
 pub fn publish(cluster_id: &str, stamp: Option<String>, snap: Arc<Snapshot>) {
-    if let Ok(mut m) = map().lock() {
-        m.insert(cluster_id.to_string(), (stamp, snap));
-    }
+    map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cluster_id.to_string(), (stamp, snap));
 }
 
 /// The published snapshot when it belongs to the cycle at `stamp`.
 pub fn get(cluster_id: &str, stamp: Option<&str>) -> Option<Arc<Snapshot>> {
-    let m = map().lock().ok()?;
+    let m = map().lock().unwrap_or_else(|e| e.into_inner());
     let (at, snap) = m.get(cluster_id)?;
     (at.as_deref() == stamp).then(|| snap.clone())
 }
 
 /// Drop a cluster's entry (monitoring reset / cluster removed).
 pub fn forget(cluster_id: &str) {
-    if let Ok(mut m) = map().lock() {
-        m.remove(cluster_id);
-    }
+    map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(cluster_id);
 }
 
 /// Parse a stored `snapshot_json` (empty on garbage — the collector rebuilds

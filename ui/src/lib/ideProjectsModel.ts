@@ -1,3 +1,4 @@
+import { safeJsonParseArray } from './safeJson.ts';
 // Shared Named IDE Projects model, canonical path helper, localStorage persistence,
 // and backend `/ide/projects` hydration shared across IDE and Threads.
 // Pure TypeScript so unit tests run directly under Node.
@@ -112,7 +113,7 @@ export function parseNamedIdeProject(raw: unknown): NamedIdeProject | null {
 export function parseNamedIdeProjectsJson(raw: string | null | undefined): NamedIdeProject[] {
   if (!raw) return [];
   try {
-    const parsed: unknown = JSON.parse(raw);
+    const parsed: unknown = safeJsonParseArray<unknown>(raw, []);
     if (!Array.isArray(parsed)) return [];
     const out: NamedIdeProject[] = [];
     const seenIds = new Set<string>();

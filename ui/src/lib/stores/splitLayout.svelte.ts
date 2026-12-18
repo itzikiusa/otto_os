@@ -1,3 +1,4 @@
+import { safeJsonParseArray, safeJsonParseObject } from '../safeJson.ts';
 // Split-layout store — the runes half over the pure tree ops in
 // `./splitLayout` (re-exported here so components import ONE module). Owns the
 // per-workspace layout tree, the focused leaf, the in-flight pane drag, and
@@ -113,7 +114,7 @@ class SplitLayoutStore {
     this.focusedKey = parsed.focused ?? this.leaves[0]?.key ?? null;
     let order: Id[] = [];
     try {
-      const arr: unknown = tileRaw ? JSON.parse(tileRaw) : [];
+      const arr: unknown = safeJsonParseArray<unknown>(tileRaw, []);
       if (Array.isArray(arr)) order = arr.filter((x): x is Id => typeof x === 'string');
     } catch {
       /* corrupt/private mode */
@@ -130,7 +131,7 @@ class SplitLayoutStore {
     // v1 (or absent) payload with something on screen → write it back as v2 now.
     let isV2 = false;
     try {
-      isV2 = raw != null && (JSON.parse(raw) as { v?: unknown } | null)?.v === 2;
+      isV2 = raw != null && safeJsonParseObject<{ v?: unknown }>(raw, {}).v === 2;
     } catch {
       /* not v2 */
     }

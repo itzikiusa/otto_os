@@ -263,7 +263,7 @@
       aria-invalid={installError ? 'true' : undefined}
       aria-describedby={installError ? 'plugin-install-err' : undefined}
       oninput={() => (installError = '')}
-      onkeydown={(e) => e.key === 'Enter' && void install()}
+      onkeydown={(e) => e.key === 'Enter' && !e.isComposing && void install()}
     />
     <button class="btn" onclick={() => (pickerOpen = true)} title="Browse for a local plugin folder on this Mac">
       <Icon name="folder" size={13} /> Browse…

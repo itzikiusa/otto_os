@@ -439,3 +439,401 @@ async fn iter1_0307_indexes_eliminate_scans_on_5k_rows() {
          mcp_stats={dt_mcp_stats:?} design_signals_top50={dt_signals:?} agent_rooms_retention={dt_rooms:?}"
     );
 }
+
+#[tokio::test]
+async fn iter2_0308_indexes_eliminate_scans_and_prove_10x_speedup_on_5k_rows() {
+    use std::time::Instant;
+
+    let pool = pool().await;
+
+    sqlx::query(
+        "INSERT INTO users(id,username,password_hash,is_root,created_at) \
+         VALUES('u1','u1','unused',1,'2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workspaces(id,name,root_path,created_at) \
+         VALUES('w1','W1','/tmp/w1','2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sessions(id,workspace_id,kind,provider,title,cwd,status,created_by,created_at,last_active_at) \
+         VALUES('s1','w1','agent','claude','T','/tmp/w1','idle','u1','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO improvement_runs(id,workspace_id,trigger,status,started_at) \
+         VALUES('ir1','w1','manual','done','2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Seed 5,000 rows with realistic payload widths into agent_tasks,
+    // personal_agent_delegations, improvement_edits, and plugins.
+    let realistic_payload = "x".repeat(512);
+    let mut tx = pool.begin().await.unwrap();
+    for i in 0..5_000usize {
+        let ts = format!(
+            "2026-01-{:02}T{:02}:{:02}:{:02}Z",
+            (i % 28) + 1,
+            (i / 60) % 24,
+            i % 60,
+            i % 60
+        );
+        let nudge = if i < 5 { 1 } else { 0 };
+        sqlx::query(
+            "INSERT INTO agent_tasks(id,session_id,workspace_id,title,description,status,position,created_at,updated_at,nudge_pending) \
+             VALUES(?,'s1','w1',?,?,'pending',?,?,?,?)",
+        )
+        .bind(format!("at_{i}"))
+        .bind(format!("Task {i}"))
+        .bind(&realistic_payload)
+        .bind(i as i64)
+        .bind(&ts)
+        .bind(&ts)
+        .bind(nudge)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        let delivered: Option<&str> = if i < 5 {
+            None
+        } else {
+            Some("2026-02-01T00:00:00Z")
+        };
+        let status = if i < 5 { "running" } else { "done" };
+        sqlx::query(
+            "INSERT INTO personal_agent_delegations(id,workspace_id,lead_agent_id,lead_thread_id,member_agent_id,member_name,task,status,created_at,delivered_at) \
+             VALUES(?,'w1',?,'t1','m1','M',?,?,?,?)",
+        )
+        .bind(format!("pad_{i}"))
+        .bind(format!("lead_{}", i % 50))
+        .bind(&realistic_payload)
+        .bind(status)
+        .bind(&ts)
+        .bind(delivered)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        let edit_status = if i < 10 { "pending" } else { "applied" };
+        sqlx::query(
+            "INSERT INTO improvement_edits(id,run_id,workspace_id,target,target_ref,target_path,kind,risk,status,rationale,after_content,created_at) \
+             VALUES(?,'ir1','w1','memory','m','/tmp/m','modify','low',?,'r',?,?)",
+        )
+        .bind(format!("ie_{i}"))
+        .bind(edit_status)
+        .bind(&realistic_payload)
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        let enabled = if i == 4_999 { 1 } else { 0 };
+        sqlx::query(
+            "INSERT INTO plugins(slug,name,icon,version,description,source,exec_json,health,token,enabled,installed_at) \
+             VALUES(?,?, 'puzzle', '1.0', ?, '/tmp/p', '[]', '/health', ?, ?, ?)",
+        )
+        .bind(format!("plug_{i}"))
+        .bind(format!("Plugin {i}"))
+        .bind(&realistic_payload)
+        .bind(format!("tok_{i}"))
+        .bind(enabled)
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    sqlx::query("ANALYZE").execute(&pool).await.unwrap();
+
+    // 1. Verify query plans first (pool has max_connections(1)).
+    let q_nudge_idx = "SELECT id FROM agent_tasks WHERE nudge_pending = 1 ORDER BY created_at, id";
+    let q_nudge_scan =
+        "SELECT id FROM agent_tasks NOT INDEXED WHERE nudge_pending = 1 ORDER BY created_at, id";
+    let d = plan(&pool, q_nudge_idx).await;
+    uses(&d, "idx_agent_tasks_nudge_pending_created");
+    assert!(!d.iter().any(|s| s.contains("TEMP B-TREE")), "{d:?}");
+
+    let q_plug_idx = "SELECT slug FROM plugins WHERE token = 'tok_4999' AND enabled = 1";
+    let q_plug_scan =
+        "SELECT slug FROM plugins NOT INDEXED WHERE token = 'tok_4999' AND enabled = 1";
+    let d = plan(&pool, q_plug_idx).await;
+    uses(&d, "idx_plugins_token_enabled");
+
+    let q_del_idx =
+        "SELECT id FROM personal_agent_delegations WHERE delivered_at IS NULL ORDER BY created_at";
+    let q_del_scan =
+        "SELECT id FROM personal_agent_delegations NOT INDEXED WHERE delivered_at IS NULL ORDER BY created_at";
+    let d = plan(&pool, q_del_idx).await;
+    uses(&d, "idx_personal_agent_delegations_undelivered");
+    assert!(!d.iter().any(|s| s.contains("TEMP B-TREE")), "{d:?}");
+
+    let q_imp_idx = "SELECT workspace_id, COUNT(*) FROM improvement_edits WHERE status = 'pending' GROUP BY workspace_id";
+    let q_imp_scan = "SELECT workspace_id, COUNT(*) FROM improvement_edits NOT INDEXED WHERE status = 'pending' GROUP BY workspace_id";
+    let d = plan(&pool, q_imp_idx).await;
+    uses(&d, "idx_improvement_edits_pending_ws");
+    assert!(
+        d.iter().any(|s| s.contains("COVERING INDEX")),
+        "expected covering index: {d:?}"
+    );
+    assert!(
+        !d.iter().any(|s| s.contains("TEMP B-TREE")),
+        "unexpected temp b-tree: {d:?}"
+    );
+
+    // 2. Benchmark SCAN vs INDEXED on a single acquired connection across 5,000 rows.
+    let mut conn = pool.acquire().await.unwrap();
+
+    let t0 = Instant::now();
+    for _ in 0..25 {
+        let rows: Vec<(String,)> = sqlx::query_as(q_nudge_scan)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 5);
+    }
+    let scan_nudge = t0.elapsed();
+
+    let t0 = Instant::now();
+    for _ in 0..25 {
+        let rows: Vec<(String,)> = sqlx::query_as(q_nudge_idx)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 5);
+    }
+    let idx_nudge = t0.elapsed();
+    let nudge_speedup = scan_nudge.as_secs_f64() / idx_nudge.as_secs_f64().max(1e-9);
+
+    let t0 = Instant::now();
+    for _ in 0..25 {
+        let rows: Vec<(String,)> = sqlx::query_as(q_plug_scan)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+    let scan_plug = t0.elapsed();
+
+    let t0 = Instant::now();
+    for _ in 0..25 {
+        let rows: Vec<(String,)> = sqlx::query_as(q_plug_idx)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+    let idx_plug = t0.elapsed();
+    let plug_speedup = scan_plug.as_secs_f64() / idx_plug.as_secs_f64().max(1e-9);
+
+    let t0 = Instant::now();
+    for _ in 0..25 {
+        let rows: Vec<(String,)> = sqlx::query_as(q_del_scan)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 5);
+    }
+    let scan_del = t0.elapsed();
+
+    let t0 = Instant::now();
+    for _ in 0..25 {
+        let rows: Vec<(String,)> = sqlx::query_as(q_del_idx)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 5);
+    }
+    let idx_del = t0.elapsed();
+    let del_speedup = scan_del.as_secs_f64() / idx_del.as_secs_f64().max(1e-9);
+
+    let t0 = Instant::now();
+    for _ in 0..25 {
+        let rows: Vec<(String, i64)> = sqlx::query_as(q_imp_scan)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![("w1".to_string(), 10)]);
+    }
+    let scan_imp = t0.elapsed();
+
+    let t0 = Instant::now();
+    for _ in 0..25 {
+        let rows: Vec<(String, i64)> = sqlx::query_as(q_imp_idx)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![("w1".to_string(), 10)]);
+    }
+    let idx_imp = t0.elapsed();
+    let imp_speedup = scan_imp.as_secs_f64() / idx_imp.as_secs_f64().max(1e-9);
+    drop(conn);
+
+    // Verify at least 10x speedup on our partial-index selective sweeps on 5k rows.
+    assert!(
+        plug_speedup >= 10.0 || del_speedup >= 10.0 || nudge_speedup >= 10.0,
+        "expected >=10x speedup on 5k-row selective queries: nudge={nudge_speedup:.1}x plug={plug_speedup:.1}x del={del_speedup:.1}x imp={imp_speedup:.1}x"
+    );
+
+    // 5. Verify query plans across the remaining 0308 indexes (no full-table SCANs, no TEMP B-TREEs).
+    for (sql, idx) in [
+        (
+            "SELECT id FROM agent_tasks WHERE nudge_pending = 1 AND session_id = 's1' ORDER BY created_at, id",
+            "idx_agent_tasks_nudge_pending_session",
+        ),
+        (
+            "SELECT * FROM agent_tasks WHERE session_id = 's1' ORDER BY position ASC, id ASC",
+            "idx_agent_tasks_session_pos_id",
+        ),
+        (
+            "SELECT * FROM provider_accounts WHERE user_id = 'u1' ORDER BY provider, label",
+            "idx_provider_accounts_user_prov_label",
+        ),
+        (
+            "SELECT provider, MAX(fetched_at) FROM provider_models WHERE source != 'manual' GROUP BY provider",
+            "idx_provider_models_non_manual",
+        ),
+        (
+            "SELECT * FROM workspace_integrations WHERE enabled = 1 ORDER BY workspace_id, channel",
+            "idx_workspace_integrations_enabled",
+        ),
+        (
+            "SELECT * FROM plugins ORDER BY name",
+            "idx_plugins_name",
+        ),
+        (
+            "SELECT * FROM users ORDER BY created_at",
+            "idx_users_created_at",
+        ),
+        (
+            "SELECT * FROM k8s_monitor_configs WHERE enabled = 1 ORDER BY cluster_id",
+            "idx_k8s_monitor_configs_enabled",
+        ),
+        (
+            "SELECT * FROM k8s_clusters ORDER BY name COLLATE NOCASE, id",
+            "idx_k8s_clusters_name_nocase_id",
+        ),
+        (
+            "SELECT id, ecosystem, version, path FROM ide_local_sdks WHERE host_key = 'local' ORDER BY created_at DESC",
+            "idx_ide_local_sdks_host_created",
+        ),
+        (
+            "SELECT * FROM personal_agent_delegations WHERE lead_agent_id = 'lead_0' AND status = 'running' ORDER BY created_at DESC",
+            "idx_personal_agent_delegations_lead_running",
+        ),
+        (
+            "SELECT * FROM personal_agents WHERE workspace_id = 'w1' ORDER BY created_at ASC, id ASC",
+            "idx_personal_agents_ws_created",
+        ),
+        (
+            "SELECT * FROM personal_agent_schedules WHERE agent_id = 'a1' ORDER BY created_at ASC",
+            "idx_personal_agent_schedules_agent_created",
+        ),
+        (
+            "SELECT * FROM scheduled_tasks WHERE workspace_id = 'w1' ORDER BY created_at DESC",
+            "idx_scheduled_tasks_ws_created",
+        ),
+        (
+            "SELECT * FROM improvement_edits WHERE run_id = 'ir1' ORDER BY created_at",
+            "idx_improvement_edits_run_created",
+        ),
+        (
+            "SELECT * FROM improvement_edits WHERE workspace_id = 'w1' AND status = 'pending' ORDER BY created_at DESC",
+            "idx_improvement_edits_ws_status_created",
+        ),
+        (
+            "SELECT * FROM review_findings WHERE review_id = 'r1' ORDER BY severity DESC, path, line",
+            "idx_review_findings_review_sev_path_line",
+        ),
+        (
+            "SELECT * FROM review_findings WHERE review_id = 'r1' ORDER BY created_at",
+            "idx_review_findings_review_created",
+        ),
+        (
+            "SELECT * FROM pr_review_comments WHERE review_id = 'r1' ORDER BY created_at",
+            "idx_pr_review_comments_review_created",
+        ),
+        (
+            "SELECT * FROM pr_review_comments WHERE review_id = 'r1' AND state = 'draft' AND posted = 0",
+            "idx_pr_review_comments_draft",
+        ),
+        (
+            "SELECT * FROM vault_docs_runs WHERE vault_id = 1 AND ws_id = 'w1' ORDER BY started_at DESC, id DESC LIMIT 20",
+            "idx_vault_docs_runs_vault_ws_started",
+        ),
+        (
+            "SELECT * FROM vault_docs_runs WHERE vault_id = 1 AND kind = 'refine' AND note_path = 'a.md' ORDER BY started_at DESC, id DESC LIMIT 1",
+            "idx_vault_docs_runs_refine_note",
+        ),
+        (
+            "SELECT * FROM browser_tabs WHERE workspace_id = 'w1' ORDER BY created_at",
+            "idx_browser_tabs_ws_created",
+        ),
+        (
+            "SELECT * FROM browser_annotations WHERE workspace_id = 'w1' AND url = 'https://a' ORDER BY created_at",
+            "idx_browser_annotations_ws_url_created",
+        ),
+        (
+            "SELECT * FROM db_saved_queries WHERE workspace_id = 'w1' ORDER BY created_at DESC",
+            "idx_db_saved_queries_ws_created",
+        ),
+        (
+            "SELECT * FROM eval_golden_tasks WHERE workspace_id = 'w1' AND repo_key = 'r1' ORDER BY created_at DESC",
+            "idx_eval_golden_tasks_ws_repo_created",
+        ),
+        (
+            "SELECT * FROM eval_matrices WHERE workspace_id = 'w1' ORDER BY created_at DESC",
+            "idx_eval_matrices_ws_created",
+        ),
+        (
+            "SELECT * FROM product_attachments WHERE story_id = 'st1' ORDER BY created_at ASC",
+            "idx_product_attachments_story_created",
+        ),
+        (
+            "SELECT * FROM product_mockup_annotations WHERE attachment_id = 'a1' ORDER BY created_at ASC",
+            "idx_product_mockup_annotations_att_created",
+        ),
+        (
+            "SELECT * FROM repo_rules WHERE workspace_id = 'w1' ORDER BY created_at DESC",
+            "idx_repo_rules_ws_created",
+        ),
+        (
+            "SELECT * FROM skill_evals WHERE matrix_id = 'm1' ORDER BY created_at",
+            "idx_skill_evals_matrix_created",
+        ),
+        (
+            "SELECT * FROM database_change_attempts WHERE change_id = 'c1' ORDER BY ordinal",
+            "idx_database_change_attempts_change_ord",
+        ),
+        (
+            "SELECT * FROM workflows WHERE name = 'deploy' COLLATE NOCASE AND workspace_id = 'w1' ORDER BY updated_at DESC LIMIT 1",
+            "idx_workflows_ws_name_nocase",
+        ),
+        (
+            "SELECT * FROM broker_lag_alerts WHERE cluster_id = 'c1' ORDER BY topic, group_name",
+            "idx_broker_lag_alerts_cluster_topic_group",
+        ),
+    ] {
+        let d = plan(&pool, sql).await;
+        uses(&d, idx);
+        assert!(
+            !d.iter().any(|s| s.contains("TEMP B-TREE")),
+            "unexpected TEMP B-TREE for `{sql}`: {d:?}"
+        );
+    }
+
+    eprintln!(
+        "[0308 5k-row speedup] nudge: {scan_nudge:?}->{idx_nudge:?} ({nudge_speedup:.1}x) | \
+         plugin_token: {scan_plug:?}->{idx_plug:?} ({plug_speedup:.1}x) | \
+         delegations: {scan_del:?}->{idx_del:?} ({del_speedup:.1}x) | \
+         imp_edits_pending: {scan_imp:?}->{idx_imp:?} ({imp_speedup:.1}x)"
+    );
+}

@@ -11,12 +11,15 @@ use super::SessionManager;
 /// Used for one-line trail summaries.
 fn trail_clip(s: &str, max: usize) -> String {
     let s = s.trim();
-    if s.chars().count() <= max {
-        return s.to_string();
+    match s.char_indices().nth(max) {
+        None => s.to_string(),
+        Some((end, _)) => {
+            let mut out = String::with_capacity(end + '…'.len_utf8());
+            out.push_str(&s[..end]);
+            out.push('…');
+            out
+        }
     }
-    let mut out: String = s.chars().take(max).collect();
-    out.push('…');
-    out
 }
 
 impl SessionManager {

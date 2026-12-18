@@ -690,8 +690,8 @@ pub async fn view(
     }
     let index = sample_index
         .and_then(|want| raw.sample_types.iter().position(|(n, _)| n == want))
-        .or(raw.default_index)
-        .unwrap_or(raw.sample_types.len() - 1);
+        .or_else(|| raw.default_index.filter(|&i| i < raw.sample_types.len()))
+        .unwrap_or_else(|| raw.sample_types.len().saturating_sub(1));
     let (total, top, flame) = summarize(&raw, index);
     let (name, unit) = raw.sample_types[index].clone();
     Ok(GoProfileView {

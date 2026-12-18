@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat, getNumberFormat } from '../../lib/intlCache';
   import { rowMenu } from '../../lib/rowMenu';
   import Badge from '../../lib/components/Badge.svelte';
   import { plural } from '../../lib/plural';
@@ -269,8 +270,8 @@
   let sendDelay = $state(0);
   let sendGroup = $state('');
   let sendDedup = $state('');
-  const SQS_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
-  const SQS_INT_FMT = new Intl.NumberFormat();
+  const SQS_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const SQS_INT_FMT = getNumberFormat();
   function fmtSqsTs(raw: string | undefined): string {
     if (!raw) return '';
     const d = new Date(Number(raw));

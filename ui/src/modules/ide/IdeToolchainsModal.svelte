@@ -202,11 +202,16 @@
     currentEco ? (currentEco.installed.find((s) => isSdkActiveInProject(currentEco.ecosystem, s)) ?? null) : null,
   );
 
+  const cancellingJobIds = new Set<string>();
   async function cancelInstallJob(job: IdeInstallJob): Promise<void> {
+    if (cancellingJobIds.has(job.id)) return;
+    cancellingJobIds.add(job.id);
     try {
       await api.post(`/ide/toolchains/jobs/${encodeURIComponent(job.id)}/cancel`, {});
     } catch {
       /* daemon may not expose cancel endpoint yet — dismiss running row locally */
+    } finally {
+      cancellingJobIds.delete(job.id);
     }
     ide.installJobs = ide.installJobs.map((j) =>
       j.id === job.id && j.status === 'running' ? { ...j, status: 'error', error: 'Canceled by user' } : j,

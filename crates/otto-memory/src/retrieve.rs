@@ -186,17 +186,13 @@ fn truncate_utf8_ellipsis(s: &str, max_bytes: usize) -> String {
     }
     const ELLIPSIS: &str = "…";
     if max_bytes <= ELLIPSIS.len() {
-        let mut end = max_bytes.min(s.len());
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = s.floor_char_boundary(max_bytes.min(s.len()));
         return s[..end].to_string();
     }
-    let mut end = max_bytes - ELLIPSIS.len();
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = s[..end].trim_end().to_string();
+    let end = s.floor_char_boundary(max_bytes - ELLIPSIS.len());
+    let trimmed = s[..end].trim_end();
+    let mut out = String::with_capacity(trimmed.len() + ELLIPSIS.len());
+    out.push_str(trimmed);
     out.push_str(ELLIPSIS);
     out
 }

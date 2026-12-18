@@ -32,8 +32,14 @@ pub struct Step {
 
 /// The quoted value after `key: '` on a GDSL line (zero-allocation scan).
 fn quoted<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    if key.is_empty() {
+        return None;
+    }
     let mut offset = 0;
-    while let Some(pos) = line[offset..].find(key) {
+    while offset < line.len() {
+        let Some(pos) = line[offset..].find(key) else {
+            break;
+        };
         let after_key = offset + pos + key.len();
         if let Some(rest) = line[after_key..].strip_prefix(": '") {
             let len = rest.find('\'')?;
@@ -311,5 +317,15 @@ method(name: 'sh', type: 'Object', namedParams: [parameter(name: 'script', type:
         assert_eq!(hits[0].name, "echo", "the title matches");
         let (hits, total) = search(&steps, "", 2);
         assert_eq!((hits.len(), total), (2, 5));
+    }
+
+    #[test]
+    fn quoted_handles_empty_key_and_multibyte_without_panic() {
+        assert_eq!(quoted("method(name: 'echo')", ""), None);
+        assert_eq!(quoted("🚀: 'val'", ""), None);
+        assert_eq!(
+            quoted("method(doc: '🚀 привет', name: 'ok')", "name"),
+            Some("ok")
+        );
     }
 }

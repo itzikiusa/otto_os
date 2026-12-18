@@ -24,6 +24,7 @@
   });
 
   const selected = $derived(value.length ? value : [mcpProfiles.defaultId]);
+  const selectedSet = $derived(new Set(selected));
   const hint = $derived(selectionHint(selected, mcpProfiles.profiles));
 
   function toggle(id: string): void {
@@ -40,7 +41,7 @@
         <button
           type="button"
           class="pick"
-          aria-pressed={selected.includes(p.id)}
+          aria-pressed={selectedSet.has(p.id)}
           title={p.description || p.name}
           data-testid="mcp-profile-option-{p.id}"
           {disabled}

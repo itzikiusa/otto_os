@@ -910,13 +910,23 @@ async fn build_key_nodes(
 /// A key as the tree shows it: verbatim when UTF-8, else the console's quoted
 /// `\xHH` form, which [`key_bytes`] (and the console) parse back to the bytes.
 fn key_text(raw: Vec<u8>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     String::from_utf8(raw).unwrap_or_else(|e| {
-        let mut s = String::from("\"");
-        for &b in e.as_bytes() {
+        let bytes = e.as_bytes();
+        let mut s = String::with_capacity(bytes.len() + 2);
+        s.push('"');
+        for &b in bytes {
             match b {
-                b'"' | b'\\' => s.extend(['\\', b as char]),
+                b'"' | b'\\' => {
+                    s.push('\\');
+                    s.push(b as char);
+                }
                 0x20..=0x7e => s.push(b as char),
-                _ => s.push_str(&format!("\\x{b:02x}")),
+                _ => {
+                    s.push_str("\\x");
+                    s.push(HEX[(b >> 4) as usize] as char);
+                    s.push(HEX[(b & 0x0f) as usize] as char);
+                }
             }
         }
         s.push('"');

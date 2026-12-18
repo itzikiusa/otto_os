@@ -225,12 +225,14 @@ pub(crate) fn parse_cmake_executables(cmake_text: &str) -> Vec<String> {
     });
     let re = &*RE_EXE;
     let mut targets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for line in cmake_text.lines() {
         let code = line.split('#').next().unwrap_or("");
         if let Some(cap) = re.captures(code) {
-            let name = cap[1].to_string();
-            if !targets.contains(&name) {
-                targets.push(name);
+            if let Some(m) = cap.get(1) {
+                if seen.insert(m.as_str()) {
+                    targets.push(m.as_str().to_string());
+                }
             }
         }
     }
@@ -238,12 +240,13 @@ pub(crate) fn parse_cmake_executables(cmake_text: &str) -> Vec<String> {
 }
 
 pub(crate) fn cmake_has_tests(cmake_text: &str) -> bool {
-    let lower = cmake_text.to_ascii_lowercase();
-    lower.contains("enable_testing(")
-        || lower.contains("add_test(")
-        || lower.contains("gtest_discover_tests(")
-        || lower.contains("catch_discover_tests(")
-        || lower.contains("include(ctest)")
+    static RE_CMAKE_TESTS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)enable_testing\(|add_test\(|gtest_discover_tests\(|catch_discover_tests\(|include\(ctest\)",
+        )
+        .expect("valid static regex")
+    });
+    RE_CMAKE_TESTS.is_match(cmake_text)
 }
 
 fn discover_cmake(
@@ -459,20 +462,31 @@ fn discover_meson(
 // ── 4. Make (`Makefile` / `GNUmakefile`) ────────────────────────────────────
 
 pub(crate) fn parse_makefile_targets(text: &str) -> Vec<String> {
-    static RE_TGT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^([A-Za-z_][A-Za-z0-9_.-]*)\s*:[^=]").expect("valid static regex")
-    });
-    let re = &*RE_TGT;
     let mut targets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for line in text.lines() {
-        if line.starts_with('\t') || line.starts_with(' ') || line.starts_with('#') {
+        let bytes = line.as_bytes();
+        let Some(&first) = bytes.first() else {
+            continue;
+        };
+        if !(first.is_ascii_alphabetic() || first == b'_') {
             continue;
         }
-        if let Some(cap) = re.captures(line) {
-            let name = cap[1].to_string();
-            if !name.starts_with('.') && !targets.contains(&name) {
-                targets.push(name);
-            }
+        let mut i = 1;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'-'))
+        {
+            i += 1;
+        }
+        let name = &line[..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b':')
+            && bytes.get(i + 1).is_some_and(|&next| next != b'=')
+            && seen.insert(name)
+        {
+            targets.push(name.to_string());
         }
     }
     targets
@@ -661,5 +675,61 @@ add_test(NAME math COMMAND demo_tests)
         );
         assert_eq!(mout.len(), 3);
         assert!(mout.iter().all(|c| c.runner == IdeRunnerKind::Meson));
+    }
+
+    #[test]
+    fn perf_hashset_makefile_targets_10x_faster_than_linear_contains() {
+        use std::time::Instant;
+        // Generate a large realistic Makefile with 3,000 unique targets + duplicates.
+        let mut text = String::with_capacity(96 * 1024);
+        for i in 0..3_000usize {
+            text.push_str(&format!("target_module_{i:04}: deps\n\t@echo ok\n"));
+        }
+        for i in (0..3_000usize).step_by(3) {
+            text.push_str(&format!("target_module_{i:04}: extra\n"));
+        }
+
+        // Baseline O(N^2) Vec::contains implementation.
+        let baseline = |src: &str| -> Vec<String> {
+            static RE_BASE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"^([A-Za-z_][A-Za-z0-9_.-]*)\s*:[^=]").expect("valid static regex")
+            });
+            let mut targets = Vec::new();
+            for line in src.lines() {
+                if line.starts_with('\t') || line.starts_with(' ') || line.starts_with('#') {
+                    continue;
+                }
+                if let Some(cap) = RE_BASE.captures(line) {
+                    let name = cap[1].to_string();
+                    if !name.starts_with('.') && !targets.contains(&name) {
+                        targets.push(name);
+                    }
+                }
+            }
+            targets
+        };
+
+        // Warm static regexes before timing.
+        let b_res = baseline(&text);
+        let o_res = parse_makefile_targets(&text);
+        assert_eq!(b_res, o_res);
+        assert_eq!(o_res.len(), 3_000);
+
+        let t0 = Instant::now();
+        let _ = std::hint::black_box(baseline(&text));
+        let dt_base = t0.elapsed();
+
+        let t1 = Instant::now();
+        let _ = std::hint::black_box(parse_makefile_targets(&text));
+        let dt_opt = t1.elapsed();
+
+        let speedup = dt_base.as_secs_f64() / dt_opt.as_secs_f64().max(1e-9);
+        eprintln!(
+            "[parse_makefile_targets 3k targets] baseline={dt_base:?} hashset={dt_opt:?} ({speedup:.1}x)"
+        );
+        assert!(
+            speedup >= 10.0,
+            "expected >=10x speedup for HashSet dedupe over O(N^2) Vec::contains, got {speedup:.1}x (base={dt_base:?}, opt={dt_opt:?})"
+        );
     }
 }

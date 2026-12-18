@@ -273,12 +273,10 @@ pub(crate) fn cached_client_for(
     let k = h.finish();
     let cache = CLIENT_CACHE.get_or_init(|| Mutex::new((0, HashMap::new())));
     {
-        let Ok(mut guard) = cache.lock() else {
-            return build_client_for(https_only, allow_loopback);
-        };
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         let (clock, map) = &mut *guard;
         if let Some(c) = map.get_mut(&k) {
-            *clock += 1;
+            *clock = clock.wrapping_add(1);
             c.used = *clock;
             return c.client.clone();
         }
@@ -286,11 +284,9 @@ pub(crate) fn cached_client_for(
     // Build the TLS client outside the cache mutex so other requests never stall
     // behind root-store / pool construction.
     let client = build_client_for(https_only, allow_loopback);
-    let Ok(mut guard) = cache.lock() else {
-        return client;
-    };
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     let (clock, map) = &mut *guard;
-    *clock += 1;
+    *clock = clock.wrapping_add(1);
     if let Some(c) = map.get_mut(&k) {
         c.used = *clock;
         return c.client.clone();

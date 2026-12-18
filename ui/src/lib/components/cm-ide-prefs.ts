@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../safeJson.ts';
 // Canonical `'otto.ide.preferences.v1'` schema, defaults, legacy alias normalization,
 // and storage read/write helpers shared by CodeMirror, IDE Settings, Debugger Dock,
 // Editor Bridge, and Shell Commands.
@@ -356,7 +357,7 @@ export function readIdePreferences(): IdePreferences {
     if (!raw) {
       return normalizeIdePreferencesRecord({}, legacyFmt, legacyKeymap);
     }
-    const parsed = JSON.parse(raw) as unknown;
+    const parsed = safeJsonParse<unknown>(raw, null);
     return normalizeIdePreferencesRecord(isPlainObject(parsed) ? parsed : {}, legacyFmt, legacyKeymap);
   } catch {
     return cloneIdePreferences(DEFAULT_IDE_PREFERENCES);
@@ -389,7 +390,7 @@ export function writeIdePreferences(patch: Partial<IdePreferences>): IdePreferen
       let parsedExisting: unknown = null;
       if (existingRaw) {
         try {
-          parsedExisting = JSON.parse(existingRaw) as unknown;
+          parsedExisting = safeJsonParse<unknown>(existingRaw, null);
         } catch {
           parsedExisting = null;
         }

@@ -420,6 +420,14 @@ pub async fn serve_attachment(
             "attachment path escapes the attachments root".into(),
         )));
     }
+    let sym = tokio::fs::symlink_metadata(&full)
+        .await
+        .map_err(|_| ApiError(Error::NotFound(format!("attachment file {aid}"))))?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return Err(ApiError(Error::Forbidden(
+            "attachment file must be a regular file".into(),
+        )));
+    }
     let file = tokio::fs::File::open(&full)
         .await
         .map_err(|_| ApiError(Error::NotFound(format!("attachment file {aid}"))))?;
@@ -430,13 +438,12 @@ pub async fn serve_attachment(
         .len();
     let stream = futures_util::stream::try_unfold(file, |mut f| async move {
         use tokio::io::AsyncReadExt;
-        let mut buf = vec![0u8; 64 * 1024];
-        let n = f.read(&mut buf).await?;
+        let mut buf = bytes::BytesMut::with_capacity(64 * 1024);
+        let n = f.read_buf(&mut buf).await?;
         if n == 0 {
             Ok::<Option<(bytes::Bytes, tokio::fs::File)>, std::io::Error>(None)
         } else {
-            buf.truncate(n);
-            Ok(Some((bytes::Bytes::from(buf), f)))
+            Ok(Some((buf.freeze(), f)))
         }
     });
 

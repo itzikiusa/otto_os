@@ -4,6 +4,7 @@
 // paths, the line range and the diff text itself, bounded (INLINE_CAP). Pure,
 // unit-tested in unit/prAgentContext.test.ts.
 import type { FileDiff, PrDetail, Repo, RuntimeAccessMode } from '../../lib/api/types';
+import { formatNumber } from '../../lib/intlCache.ts';
 import { prAgentPrompt, prRef } from './pr-agent';
 
 /** A run of diff rows picked in the Code tab ("Explain these lines"). */
@@ -72,7 +73,7 @@ export function capText(s: string, max: number): string {
   if (s.length <= max) return s;
   const nl = s.lastIndexOf('\n', max);
   const end = nl > max * 0.8 ? nl : max;
-  return `${s.slice(0, end)}\n… [${(s.length - end).toLocaleString('en-US')} more characters cut — read the rest from the clone]`;
+  return `${s.slice(0, end)}\n… [${formatNumber(s.length - end, undefined, 'en-US')} more characters cut — read the rest from the clone]`;
 }
 
 const SIGN: Record<string, string> = { add: '+', del: '-', context: ' ' };
@@ -161,7 +162,7 @@ function filesSection(paths: readonly string[], diffs: readonly FileDiff[]): str
     out.push(`\nDiff of ${p}:\n\`\`\`diff\n${text}\n\`\`\``);
   }
   if (skipped.length > 0) {
-    out.push(`\nNot inlined (over the ${INLINE_CAP.totalChars.toLocaleString('en-US')}-character / ${INLINE_CAP.files}-file cap, binary, or not loaded): ${skipped.length === paths.length ? 'every file' : skipped.slice(0, 10).join(', ')}${skipped.length > 10 && skipped.length !== paths.length ? ', …' : ''} — read them from the clone.`);
+    out.push(`\nNot inlined (over the ${formatNumber(INLINE_CAP.totalChars, undefined, 'en-US')}-character / ${INLINE_CAP.files}-file cap, binary, or not loaded): ${skipped.length === paths.length ? 'every file' : skipped.slice(0, 10).join(', ')}${skipped.length > 10 && skipped.length !== paths.length ? ', …' : ''} — read them from the clone.`);
   }
   return out.join('\n');
 }
@@ -188,7 +189,7 @@ export function buildAskMessage(
   } else {
     const p = ask.pick;
     const label = lineLabel(p);
-    body = `In ${ref}, explain ${label} of ${p.path}${p.side === 'old' ? ' (lines the PR deletes)' : ''}: what this code does, why the PR changes it, and anything risky. Cite file:line.\n\nThe picked diff rows (capped at ${INLINE_CAP.lineChars.toLocaleString('en-US')} characters):\n\`\`\`diff\n${capText(p.text, INLINE_CAP.lineChars)}\n\`\`\`\nThe whole file is on disk at ${repo.path}/${p.path} (the PR’s version: see below).\n\n${ctx}\n\n${READ_ONLY}`;
+    body = `In ${ref}, explain ${label} of ${p.path}${p.side === 'old' ? ' (lines the PR deletes)' : ''}: what this code does, why the PR changes it, and anything risky. Cite file:line.\n\nThe picked diff rows (capped at ${formatNumber(INLINE_CAP.lineChars, undefined, 'en-US')} characters):\n\`\`\`diff\n${capText(p.text, INLINE_CAP.lineChars)}\n\`\`\`\nThe whole file is on disk at ${repo.path}/${p.path} (the PR’s version: see below).\n\n${ctx}\n\n${READ_ONLY}`;
   }
   return { text: body, access: accessModeFor(ask.kind), title: prThreadTitle(pr) };
 }

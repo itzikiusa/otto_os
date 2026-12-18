@@ -58,7 +58,7 @@
   // Picker overlays: download-dir picker (per remote file with frozen path) and upload-file picker.
   let downloadFor: { entry: SftpEntry; path: string } | null = $state(null);
   let uploadOpen = $state(false);
-  let busy: Record<string, boolean> = $state({});
+  let busy: Record<string, boolean> = $state.raw({});
 
   // Text-viewer modal state (stores full remote path so Download never rebuilds from current cwd).
   let viewing: { name: string; path: string; entry: SftpEntry; text: string; truncated: boolean; binary?: boolean } | null = $state(null);

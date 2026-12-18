@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getCollator } from '../../lib/intlCache';
   // Images tab: list local Docker images, pull from a registry, inspect
   // digests/tags, launch a container from an image, delete an image, or prune
   // dangling/unused images. All destructive actions confirm with danger: true.
@@ -99,7 +100,7 @@
     return 2;
   }
 
-  const imageCollator = new Intl.Collator();
+  const imageCollator = getCollator();
   const visible = $derived.by(() => {
     const list = filterImages(images, query, onlyDangling);
     const dir = sortDir === 'asc' ? 1 : -1;

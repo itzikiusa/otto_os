@@ -5,7 +5,7 @@
 
 class AgentRunsWorking {
   /** `<agentId> <source>` → working. */
-  private on: Record<string, boolean> = $state({});
+  private on: Record<string, boolean> = $state.raw({});
   count: number = $derived(new Set(Object.keys(this.on).filter((k) => this.on[k]).map((k) => k.split(' ')[0])).size);
 
   set(agentId: string, working: boolean, source = 'run'): void {

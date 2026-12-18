@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   import { toastError } from '../../lib/toastError';
   // The approval queue — dangerous tool calls and `otto.ask_human_approval`
   // requests waiting on a human. Shows the redacted args (never the full/secret
@@ -70,7 +71,7 @@
     refreshKey?: number;
   } = $props();
 
-  const APPR_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  const APPR_TIME_FMT = getDateTimeFormat(undefined, {
     year: 'numeric',
     month: 'numeric',
     day: 'numeric',

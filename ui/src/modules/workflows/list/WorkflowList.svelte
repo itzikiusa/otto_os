@@ -100,7 +100,7 @@
       const button = rowFor(rows[idx].id);
       button?.focus({ preventScroll: true });
       button?.scrollIntoView({ block: 'nearest' });
-    } else if (target === searchEl && e.key === 'Enter' && rows.length) {
+    } else if (target === searchEl && e.key === 'Enter' && !e.isComposing && rows.length) {
       e.preventDefault();
       focusId = rows[0].id;
       onopen(rows[0]);

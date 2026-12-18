@@ -42,13 +42,16 @@
   const status = $derived(git.statusById[repo.id] ?? null);
   let error = $state<string | null>(null);
 
+  let loadReqId = 0;
   async function load(): Promise<void> {
+    const reqId = ++loadReqId;
+    const id = repo.id;
     error = null;
     try {
-      await git.refreshStatus(repo.id);
-      error = git.statusErrorById[repo.id] ?? null;
+      await git.refreshStatus(id);
+      if (reqId === loadReqId && repo.id === id) error = git.statusErrorById[id] ?? null;
     } catch (e) {
-      error = loadErrorText(e);
+      if (reqId === loadReqId && repo.id === id) error = loadErrorText(e);
     }
   }
 

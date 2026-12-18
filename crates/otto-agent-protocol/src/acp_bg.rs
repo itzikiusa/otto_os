@@ -406,16 +406,22 @@ fn is_grok_poll_still_running(output: &str, parsed: Option<&Value>) -> bool {
             .or_else(|| v.get("state"))
             .and_then(Value::as_str)
         {
-            if matches!(
-                st.trim().to_ascii_lowercase().as_str(),
-                "running" | "in_progress" | "inprogress" | "pending" | "active"
-            ) {
+            let st = st.trim();
+            if st.eq_ignore_ascii_case("running")
+                || st.eq_ignore_ascii_case("in_progress")
+                || st.eq_ignore_ascii_case("inprogress")
+                || st.eq_ignore_ascii_case("pending")
+                || st.eq_ignore_ascii_case("active")
+            {
                 return true;
             }
         }
     }
-    let lower = output.trim().to_ascii_lowercase();
-    lower.starts_with("still running") || lower.starts_with("status: running")
+    let trimmed = output.trim();
+    let starts_ci = |p: &[u8]| {
+        trimmed.len() >= p.len() && trimmed.as_bytes()[..p.len()].eq_ignore_ascii_case(p)
+    };
+    starts_ci(b"still running") || starts_ci(b"status: running")
 }
 
 fn extract_grok_poll_output(output: &str, parsed: Option<&Value>) -> Option<String> {

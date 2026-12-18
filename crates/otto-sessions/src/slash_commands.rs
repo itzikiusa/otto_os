@@ -120,13 +120,14 @@ fn first_line(body: &str) -> Option<String> {
     None
 }
 
-fn clip(s: String) -> String {
-    if s.chars().count() <= 160 {
+fn clip(mut s: String) -> String {
+    if s.char_indices().nth(160).is_none() {
         s
     } else {
-        let mut out: String = s.chars().take(159).collect();
-        out.push('…');
-        out
+        let end = s.char_indices().nth(159).map_or(s.len(), |(i, _)| i);
+        s.truncate(end);
+        s.push('…');
+        s
     }
 }
 

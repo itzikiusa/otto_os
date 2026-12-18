@@ -277,11 +277,13 @@ impl GhParser {
         let (ts, body) = split_ts(&text);
         let plain = strip_ansi(body);
         let t = plain.trim_start();
-        if ts.is_some() && self.out.stages[0].start_ms.is_none() {
-            self.out.stages[0].start_ms = ts;
-        }
-        if ts.is_some() {
-            self.out.stages[0].end_ms = ts;
+        if let Some(root) = self.out.stages.first_mut() {
+            if ts.is_some() {
+                if root.start_ms.is_none() {
+                    root.start_ms = ts;
+                }
+                root.end_ms = ts;
+            }
         }
         self.advance(ts, t);
         let stage = self.stage(n, start);
@@ -368,13 +370,18 @@ impl GhParser {
     pub fn finish(mut self, conclusion: Option<&str>) -> Outline {
         let o = &mut self.out;
         o.result = result_of(conclusion);
-        let root = &mut o.stages[0];
-        root.lines = [0, o.lines];
-        root.bytes = [0, o.bytes];
-        root.status = status_of(conclusion);
+        if let Some(root) = o.stages.first_mut() {
+            root.lines = [0, o.lines];
+            root.bytes = [0, o.bytes];
+            root.status = status_of(conclusion);
+        }
         // In a failed step, a block with error lines failed.
         for b in &mut o.blocks {
-            if b.errors > 0 && o.stages[b.stage as usize].status == StageStatus::Failed {
+            if b.errors > 0
+                && o.stages
+                    .get(b.stage as usize)
+                    .is_some_and(|st| st.status == StageStatus::Failed)
+            {
                 b.status = BlockStatus::Failed;
             }
         }
@@ -423,10 +430,8 @@ fn take_lines(buf: &mut Vec<u8>, first: &mut bool, mut each: impl FnMut(&[u8], b
     }
     let mut used = 0;
     while let Some(i) = buf[used..].iter().position(|&b| b == b'\n') {
-        let mut line = &buf[used..used + i];
-        if line.last() == Some(&b'\r') {
-            line = &line[..line.len() - 1];
-        }
+        let line = &buf[used..used + i];
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
         each(line, true);
         used += i + 1;
     }

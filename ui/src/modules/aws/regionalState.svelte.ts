@@ -18,8 +18,8 @@ export function regionalEmptyPage(token: string | null, allRegions: boolean, err
 }
 
 class AwsRegionalState {
-  errors: Record<string, AwsRegionError[]> = $state({});
-  nextTokens: Record<string, string | null> = $state({});
+  errors: Record<string, AwsRegionError[]> = $state.raw({});
+  nextTokens: Record<string, string | null> = $state.raw({});
   private revision = -1;
 
   syncRevision(rev: number): void {

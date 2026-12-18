@@ -70,23 +70,37 @@ pub struct OldPartition {
 
 /// The rows of [`old_partitions_sql`] that belong to the category's tables.
 pub fn select(rows: &[Value], prefixes: &[&str]) -> Vec<OldPartition> {
-    rows.iter()
-        .filter_map(|r| {
-            let s = |k: &str| r.get(k).and_then(Value::as_str);
-            let table = format!("{}.{}", s("database")?, s("table")?);
-            prefixes
-                .iter()
-                .any(|p| table.starts_with(p))
-                .then(|| OldPartition {
-                    id: s("partition_id").unwrap_or_default().to_string(),
-                    label: s("partition").unwrap_or_default().to_string(),
-                    rows: r.get("rows").and_then(Value::as_u64).unwrap_or(0),
-                    bytes: r.get("bytes").and_then(Value::as_u64).unwrap_or(0),
-                    table,
-                })
-        })
-        .filter(|p| !p.id.is_empty())
-        .collect()
+    let mut out = Vec::new();
+    for r in rows {
+        let s = |k: &str| r.get(k).and_then(Value::as_str);
+        let (Some(db), Some(tbl)) = (s("database"), s("table")) else {
+            continue;
+        };
+        // Avoid allocating `format!("{db}.{tbl}")` for non-matching tables.
+        let matches = prefixes.iter().any(|p| match p.split_once('.') {
+            Some((p_db, p_tbl)) => db == p_db && tbl.starts_with(p_tbl),
+            None => db.starts_with(p),
+        });
+        if !matches {
+            continue;
+        }
+        let id = s("partition_id").unwrap_or_default();
+        if id.is_empty() {
+            continue;
+        }
+        let mut table = String::with_capacity(db.len() + 1 + tbl.len());
+        table.push_str(db);
+        table.push('.');
+        table.push_str(tbl);
+        out.push(OldPartition {
+            id: id.to_string(),
+            label: s("partition").unwrap_or_default().to_string(),
+            rows: r.get("rows").and_then(Value::as_u64).unwrap_or(0),
+            bytes: r.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+            table,
+        });
+    }
+    out
 }
 
 /// `ALTER TABLE `db`.`table` DROP PARTITION ID '…'`, every name quoted.

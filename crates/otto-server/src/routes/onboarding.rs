@@ -21,7 +21,12 @@ pub async fn onboard_root(
     if users.count().await? > 0 {
         return Err(Error::Conflict("already onboarded".into()).into());
     }
-    if req.password.chars().count() < MIN_PASSWORD_LEN {
+    if req
+        .password
+        .chars()
+        .nth(MIN_PASSWORD_LEN.saturating_sub(1))
+        .is_none()
+    {
         return Err(Error::Invalid(format!(
             "password must be at least {MIN_PASSWORD_LEN} characters"
         ))

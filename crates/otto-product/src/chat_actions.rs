@@ -242,6 +242,7 @@ fn mermaid_from_nodes(nodes: &[Value], edges: &[Value]) -> String {
         }
     };
     let mut out = String::from("flowchart TD\n");
+    use std::fmt::Write as _;
     for (i, n) in nodes.iter().enumerate() {
         let id = n
             .get("id")
@@ -254,7 +255,11 @@ fn mermaid_from_nodes(nodes: &[Value], edges: &[Value]) -> String {
             .or_else(|| n.get("text"))
             .and_then(Value::as_str)
             .unwrap_or(&id);
-        out.push_str(&format!("  {id}[\"{}\"]\n", label.replace('"', "'")));
+        let _ = write!(out, "  {id}[\"");
+        for ch in label.chars() {
+            out.push(if ch == '"' { '\'' } else { ch });
+        }
+        out.push_str("\"]\n");
     }
     for e in edges {
         let from = e
@@ -266,7 +271,7 @@ fn mermaid_from_nodes(nodes: &[Value], edges: &[Value]) -> String {
             .or_else(|| e.get("target"))
             .and_then(Value::as_str);
         if let (Some(f), Some(t)) = (from, to) {
-            out.push_str(&format!("  {} --> {}\n", sid(f), sid(t)));
+            let _ = writeln!(out, "  {} --> {}", sid(f), sid(t));
         }
     }
     out

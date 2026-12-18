@@ -154,7 +154,10 @@
   }
 
   /** G-006: recreate the deleted local branches at the tips the daemon reported. */
+  let restoring = false;
   async function restore(rs: BranchDeleteResult[], targetRepo = repoId): Promise<void> {
+    if (typeof restoring === 'boolean' && restoring) return;
+    if (typeof restoring === 'boolean') restoring = true;
     const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
     let status: RepoStatusResp | null = null;
     try {
@@ -165,6 +168,8 @@
       toasts.success(`Restored ${plural(rs.length, 'local branch', 'local branches')}`);
     } catch (e) {
       if (typeof toastError === 'function') toastError('Couldn’t restore deleted branches', e);
+    } finally {
+      if (typeof restoring === 'boolean') restoring = false;
     }
   }
 

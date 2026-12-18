@@ -93,17 +93,20 @@ pub(super) fn scan_gradle_tree(
     }
 
     let mut plugins = Vec::new();
+    let mut seen_plugins = std::collections::HashSet::new();
     static RE_G_PLUG: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"id\s*\(?\s*['"]([^'"]+)['"]"#).expect("valid static regex"));
     let plug_re = &*RE_G_PLUG;
     for cap in plug_re.captures_iter(&raw) {
-        let p = cap[1].to_string();
-        if !plugins.contains(&p) {
-            plugins.push(p);
+        if let Some(m) = cap.get(1) {
+            if seen_plugins.insert(m.as_str()) {
+                plugins.push(m.as_str().to_string());
+            }
         }
     }
 
     let mut dependencies = Vec::new();
+    let mut seen_deps = std::collections::HashSet::new();
     static RE_DEP: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"(?:implementation|api|compileOnly|runtimeOnly|testImplementation)\s*\(?\s*['"]([^'"]+)['"]"#,
@@ -112,9 +115,10 @@ pub(super) fn scan_gradle_tree(
     });
     let dep_re = &*RE_DEP;
     for cap in dep_re.captures_iter(&raw) {
-        let d = cap[1].to_string();
-        if !dependencies.contains(&d) {
-            dependencies.push(d);
+        if let Some(m) = cap.get(1) {
+            if seen_deps.insert(m.as_str()) {
+                dependencies.push(m.as_str().to_string());
+            }
         }
     }
 

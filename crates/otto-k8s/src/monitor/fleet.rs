@@ -163,24 +163,28 @@ impl FleetFilter {
     /// `AND cluster_id IN (…) AND namespace = … AND workload = … AND pod = …`
     /// (each part only when set). Leading `AND` so it appends to a `WHERE`.
     pub fn sql(&self) -> String {
-        let mut s = String::new();
+        let mut s = String::with_capacity(128);
         if !self.clusters.is_empty() {
-            let list = self
-                .clusters
-                .iter()
-                .map(|c| sql_str(c))
-                .collect::<Vec<_>>()
-                .join(", ");
-            s.push_str(&format!(" AND cluster_id IN ({list})"));
+            s.push_str(" AND cluster_id IN (");
+            for (i, c) in self.clusters.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                s.push_str(&sql_str(c));
+            }
+            s.push(')');
         }
         if let Some(n) = &self.namespace {
-            s.push_str(&format!(" AND namespace = {}", sql_str(n)));
+            s.push_str(" AND namespace = ");
+            s.push_str(&sql_str(n));
         }
         if let Some(w) = &self.workload {
-            s.push_str(&format!(" AND workload = {}", sql_str(w)));
+            s.push_str(" AND workload = ");
+            s.push_str(&sql_str(w));
         }
         if let Some(p) = &self.pod {
-            s.push_str(&format!(" AND pod = {}", sql_str(p)));
+            s.push_str(" AND pod = ");
+            s.push_str(&sql_str(p));
         }
         if let Some(scope) = &self.scope {
             s.push_str(&scope_sql(scope));
@@ -992,7 +996,7 @@ fn table_snap_map() -> &'static std::sync::Mutex<HashMap<String, TableSnapEntry>
 }
 
 fn get_table_snap(key: &str) -> Option<Arc<TableSnapshot>> {
-    let m = table_snap_map().lock().ok()?;
+    let m = table_snap_map().lock().unwrap_or_else(|e| e.into_inner());
     let e = m.get(key)?;
     let age = e.at.elapsed();
     let same_gen = e.gen == cache::generation();
@@ -1000,24 +1004,23 @@ fn get_table_snap(key: &str) -> Option<Arc<TableSnapshot>> {
 }
 
 fn put_table_snap(key: String, gen: u64, snap: Arc<TableSnapshot>) {
-    if let Ok(mut m) = table_snap_map().lock() {
-        if m.len() >= TABLE_SNAP_CAP && !m.contains_key(&key) {
-            m.retain(|_, e| e.at.elapsed() < TABLE_SNAP_MAX_AGE);
-            if m.len() >= TABLE_SNAP_CAP {
-                if let Some(oldest) = m.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) {
-                    m.remove(&oldest);
-                }
+    let mut m = table_snap_map().lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() >= TABLE_SNAP_CAP && !m.contains_key(&key) {
+        m.retain(|_, e| e.at.elapsed() < TABLE_SNAP_MAX_AGE);
+        if m.len() >= TABLE_SNAP_CAP {
+            if let Some(oldest) = m.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) {
+                m.remove(&oldest);
             }
         }
-        m.insert(
-            key,
-            TableSnapEntry {
-                gen,
-                at: std::time::Instant::now(),
-                snap,
-            },
-        );
     }
+    m.insert(
+        key,
+        TableSnapEntry {
+            gen,
+            at: std::time::Instant::now(),
+            snap,
+        },
+    );
 }
 
 fn compare_snapshot_rows(
@@ -1071,21 +1074,20 @@ fn compare_snapshot_rows(
 
 impl TableSnapshot {
     fn sorted_indices(&self, sort: &str, desc: bool) -> Arc<Vec<usize>> {
-        let key = (sort.to_string(), desc);
-        if let Ok(m) = self.sorted_orders.lock() {
-            if let Some(existing) = m.get(&key) {
+        {
+            let m = self.sorted_orders.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, existing)) = m.iter().find(|((s, d), _)| s == sort && *d == desc) {
                 return existing.clone();
             }
         }
         let mut order: Vec<usize> = (0..self.rows.len()).collect();
         order.sort_by(|&ia, &ib| compare_snapshot_rows(&self.rows[ia], &self.rows[ib], sort, desc));
         let arc = Arc::new(order);
-        if let Ok(mut m) = self.sorted_orders.lock() {
-            if m.len() >= 16 {
-                m.clear();
-            }
-            m.insert(key, arc.clone());
+        let mut m = self.sorted_orders.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() >= 16 {
+            m.clear();
         }
+        m.insert((sort.to_string(), desc), arc.clone());
         arc
     }
 }

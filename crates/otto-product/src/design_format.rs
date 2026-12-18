@@ -163,14 +163,20 @@ impl FromStr for DesignFormat {
     /// Case-insensitive, whitespace-trimmed; the empty string is NOT a format
     /// (callers default explicitly so "absent" and "wrong" stay distinguishable).
     fn from_str(s: &str) -> Result<Self, Error> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "html" => Ok(DesignFormat::Html),
-            "mermaid" => Ok(DesignFormat::Mermaid),
-            "excalidraw" => Ok(DesignFormat::Excalidraw),
-            "scene3d" => Ok(DesignFormat::Scene3d),
-            other => Err(Error::Invalid(format!(
-                "unknown design format {other:?} (expected html | mermaid | excalidraw | scene3d)"
-            ))),
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("html") {
+            Ok(DesignFormat::Html)
+        } else if t.eq_ignore_ascii_case("mermaid") {
+            Ok(DesignFormat::Mermaid)
+        } else if t.eq_ignore_ascii_case("excalidraw") {
+            Ok(DesignFormat::Excalidraw)
+        } else if t.eq_ignore_ascii_case("scene3d") {
+            Ok(DesignFormat::Scene3d)
+        } else {
+            Err(Error::Invalid(format!(
+                "unknown design format {:?} (expected html | mermaid | excalidraw | scene3d)",
+                t.to_ascii_lowercase()
+            )))
         }
     }
 }

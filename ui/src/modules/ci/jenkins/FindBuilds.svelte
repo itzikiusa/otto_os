@@ -113,7 +113,7 @@
       e.preventDefault();
       if (rows.length) active = (active + (e.key === 'ArrowDown' ? 1 : rows.length - 1)) % rows.length;
       document.getElementById(`fb-hit-${active}`)?.scrollIntoView({ block: 'nearest' });
-    } else if (e.key === 'Enter' && rows[active]) {
+    } else if (e.key === 'Enter' && !e.isComposing && rows[active]) {
       e.preventDefault();
       onopen(rows[active]);
     } else if (e.key === 'Tab' && !e.shiftKey && e.target instanceof HTMLInputElement) {

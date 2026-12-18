@@ -29,6 +29,7 @@
   let searchEl = $state<HTMLInputElement | null>(null);
   let pos = $state<AnchorPlacement>({ top: -9999, left: 0, maxH: 420 });
 
+  const projectFilterSet = $derived(new Set(threads.projectFilters));
   const shown = $derived.by(() => {
     const q = query.trim().toLowerCase();
     const list = q ? projects.filter((p) => `${p.label} ${p.cwd}`.toLowerCase().includes(q)) : [...projects];
@@ -144,7 +145,7 @@
       <span class="pf-name">All projects</span>
     </button>
     {#each shown as p (p.key)}
-      {@const on = threads.projectFilters.includes(p.key)}
+      {@const on = projectFilterSet.has(p.key)}
       {@const pinned = threads.isProjectPinned(p.key)}
       <div class="pf-rowwrap reveal-host">
         <button type="button" class="pf-row" aria-pressed={on} title={p.cwd} onclick={() => threads.toggleProjectFilter(p.key)}>

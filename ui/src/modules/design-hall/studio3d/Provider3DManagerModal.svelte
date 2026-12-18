@@ -54,15 +54,19 @@
   let fTimeout = $state(300);
   let fMaxMb = $state(128);
 
+  let loadReqId = 0;
   async function load(): Promise<void> {
+    const reqId = ++loadReqId;
     loading = true;
     error = null;
     try {
-      providers = await mapi.list3dProviders();
+      const next = await mapi.list3dProviders();
+      if (reqId !== loadReqId) return;
+      providers = next;
     } catch (e) {
-      error = loadErrorText(e);
+      if (reqId === loadReqId) error = loadErrorText(e);
     } finally {
-      loading = false;
+      if (reqId === loadReqId) loading = false;
     }
   }
 

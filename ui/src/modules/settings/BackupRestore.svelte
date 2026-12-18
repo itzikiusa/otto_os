@@ -140,7 +140,7 @@
       }
       const count = plural(Object.keys(data.settings).length, 'setting');
       const snap = restore && manifest?.snapshot_at
-        ? (typeof fmtBrTime === 'function' ? fmtBrTime(manifest.snapshot_at) : new Date(manifest.snapshot_at).toLocaleString())
+        ? (typeof fmtBrTime === 'function' ? fmtBrTime(manifest.snapshot_at) : manifest.snapshot_at)
         : 'an unknown date';
       const ok = restore
         ? await confirmer.ask(

@@ -193,14 +193,18 @@ pub fn parse_dotenv(content: &str) -> BTreeMap<String, String> {
             continue;
         }
         let v = raw_v.trim();
-        let val = if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-            v[1..v.len() - 1]
-                .replace("\\n", "\n")
-                .replace("\\r", "\r")
-                .replace("\\t", "\t")
-                .replace("\\\"", "\"")
-        } else if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
-            v[1..v.len() - 1].to_string()
+        let val = if let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            if inner.contains('\\') {
+                inner
+                    .replace("\\n", "\n")
+                    .replace("\\r", "\r")
+                    .replace("\\t", "\t")
+                    .replace("\\\"", "\"")
+            } else {
+                inner.to_string()
+            }
+        } else if let Some(inner) = v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            inner.to_string()
         } else {
             v.split(" #").next().unwrap_or(v).trim().to_string()
         };

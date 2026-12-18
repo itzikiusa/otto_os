@@ -182,7 +182,7 @@
       const next = e.key === 'ArrowDown' ? kbIndex + 1 : Math.max(0, kbIndex) - 1 + total;
       highlighted = flatPickItems[next % total];
       void tick().then(revealChoice);
-    } else if (e.key === 'Enter' && total > 0) {
+    } else if (e.key === 'Enter' && !e.isComposing && total > 0) {
       e.preventDefault();
       activateFlatIndex(kbIndex);
     }

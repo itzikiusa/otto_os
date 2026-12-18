@@ -70,8 +70,9 @@ export function listingRemovedText(removed: readonly string[]): string {
 /** The After view's marks: steps that are new, and steps a ticked change touches. */
 export function afterMarks(base: WorkflowGraph, after: WorkflowGraph, changes: readonly OptimizeChange[], selected: readonly string[]): Record<string, string> {
   const had = new Set(base.nodes.map((n) => n.id));
+  const selectedSet = new Set(selected);
   const marks: Record<string, string> = {};
-  for (const c of changes) if (selected.includes(c.id)) for (const id of c.nodes) marks[id] = c.rule === 'parallel' ? 'side by side' : c.rule === 'single_repo_skip' ? 'skipped on one repo' : 'changed';
+  for (const c of changes) if (selectedSet.has(c.id)) for (const id of c.nodes) marks[id] = c.rule === 'parallel' ? 'side by side' : c.rule === 'single_repo_skip' ? 'skipped on one repo' : 'changed';
   for (const n of after.nodes) if (!had.has(n.id)) marks[n.id] = 'new';
   return marks;
 }

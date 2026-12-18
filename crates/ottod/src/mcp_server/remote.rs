@@ -47,7 +47,8 @@ impl Target {
     }
 
     pub(super) fn connect(self, profile: Option<&str>) -> Result<Client, String> {
-        let name = format!("OTTO_REMOTE_MCP_TOKEN_{}", &self.pin[..16]);
+        let prefix = &self.pin[..self.pin.floor_char_boundary(16)];
+        let name = format!("OTTO_REMOTE_MCP_TOKEN_{prefix}");
         let token = std::env::var(&name)
             .ok()
             .filter(|v| !v.is_empty() && !v.starts_with("${"))
@@ -92,7 +93,7 @@ fn fingerprint(der: &[u8]) -> String {
     use std::fmt::Write;
     let mut hex = String::with_capacity(64);
     for byte in Sha256::digest(der) {
-        write!(hex, "{byte:02X}").expect("write to String");
+        let _ = write!(hex, "{byte:02X}");
     }
     hex
 }

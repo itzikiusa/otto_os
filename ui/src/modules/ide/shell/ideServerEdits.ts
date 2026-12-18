@@ -89,8 +89,13 @@ async function applyEditsNow(
       const next = applyTextEditsToString(current, fileEdits);
       // One change over the span the edits cover: one undo step, folds and marks elsewhere kept.
       const spans = fileEdits.map((e) => textEditToOffsets(current, e));
-      const from = Math.min(...spans.map((s) => s.from));
-      const to = Math.max(...spans.map((s) => s.to));
+      let from = Infinity;
+      let to = -Infinity;
+      for (let i = 0; i < spans.length; i++) {
+        if (spans[i].from < from) from = spans[i].from;
+        if (spans[i].to > to) to = spans[i].to;
+      }
+      if (!Number.isFinite(from) || !Number.isFinite(to)) continue;
       bufPerf.pushHistorySnapshot(host, filePath, current, `Before ${title}`);
       if (!(await host.applyAgentEdit(filePath, next.slice(from, next.length - (current.length - to)), { from, to })) || host.target !== owner) return stopped();
       applied.push(filePath);

@@ -329,7 +329,6 @@ pub(super) async fn run_reviewer_slot(runner: Arc<dyn ReviewTurnRunner>, args: R
         otto_agent_run::fanout::Slot::Reviewer(index),
         &ctl,
         || {
-            let _ = std::fs::write(&results_path, "");
             let (done_path, done_line) = done_marker();
             let attempt_prompt = format!("{prompt}{done_line}");
             let ready_reg = reg.clone();
@@ -364,6 +363,7 @@ pub(super) async fn run_reviewer_slot(runner: Arc<dyn ReviewTurnRunner>, args: R
                 results_path.clone(),
             );
             async move {
+                let _ = tokio::fs::write(&results_path, "").await;
                 let turn = runner.run_turn(request, Box::new(on_ready)).await;
                 let _ = tokio::fs::remove_file(&done_path).await;
                 let (_reply, sid) = turn?;
@@ -495,7 +495,6 @@ pub(super) async fn run_revision_turn(
     ctl.key = Arc::new(move |_: otto_agent_run::fanout::Slot| revision_retry_key(iteration));
     let result =
         otto_agent_run::fanout::attempts(otto_agent_run::fanout::Slot::Summarizer, &ctl, || {
-            let _ = std::fs::write(&result_path, "");
             let (done_path, done_line) = done_marker();
             let attempt_prompt = format!("{prompt}{done_line}");
             let ready_reg = reg.clone();
@@ -534,6 +533,7 @@ pub(super) async fn run_revision_turn(
             };
             let (runner, result_path) = (Arc::clone(&runner), result_path.clone());
             async move {
+                let _ = tokio::fs::write(&result_path, "").await;
                 let turn = runner.run_turn(request, Box::new(on_ready)).await;
                 let _ = tokio::fs::remove_file(done_path).await;
                 turn?;

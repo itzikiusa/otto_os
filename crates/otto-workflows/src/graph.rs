@@ -45,7 +45,7 @@ pub fn topo_order(graph: &WorkflowGraph) -> Result<Vec<String>, String> {
         if let Some(neighbors) = adj.get(id) {
             for &s in neighbors {
                 if let Some(d) = indeg.get_mut(s) {
-                    *d -= 1;
+                    *d = d.saturating_sub(1);
                     if *d == 0 {
                         queue.push(s);
                     }

@@ -1,7 +1,8 @@
 <script module lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   // Hoisted once per module — avoids allocating a TextDecoder/DateTimeFormat per event.
   const utf8Decoder = new TextDecoder();
-  const eventTimeFmt = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' });
+  const eventTimeFmt = getDateTimeFormat(undefined, { timeStyle: 'medium' });
 
   function formatEventTime(iso: string): string {
     const d = new Date(iso);

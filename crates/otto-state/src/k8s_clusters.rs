@@ -171,11 +171,11 @@ fn row_to_cluster(r: &sqlx::sqlite::SqliteRow) -> Result<K8sCluster> {
 }
 
 /// Fold `color` into the stored `params_json` (it is a UI extra, not a column).
-fn params_with_color(mut params: Value, color: Option<&str>) -> Value {
-    if !params.is_object() {
-        params = Value::Object(Default::default());
-    }
-    let obj = params.as_object_mut().expect("object");
+fn params_with_color(params: Value, color: Option<&str>) -> Value {
+    let mut obj = match params {
+        Value::Object(map) => map,
+        _ => Default::default(),
+    };
     match color.map(str::trim).filter(|c| !c.is_empty()) {
         Some(c) => {
             obj.insert("color".into(), Value::String(c.to_string()));
@@ -184,7 +184,7 @@ fn params_with_color(mut params: Value, color: Option<&str>) -> Value {
             obj.remove("color");
         }
     }
-    params
+    Value::Object(obj)
 }
 
 #[derive(Clone)]

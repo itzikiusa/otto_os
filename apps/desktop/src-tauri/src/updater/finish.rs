@@ -134,6 +134,7 @@ pub fn launch(job: &Job) -> Result<PathBuf, String> {
     // not exist yet): check BEFORE writing anything.
     let running = Command::new("/bin/launchctl")
         .args(["print", &format!("{domain}/{LABEL}")])
+        .stdin(std::process::Stdio::null())
         .output();
     if in_flight(job.updates)
         || running.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("state = running"))
@@ -145,10 +146,12 @@ pub fn launch(job: &Job) -> Result<PathBuf, String> {
     // refuse and RunAtLoad never fire.
     let _ = Command::new("/bin/launchctl")
         .args(["bootout", &format!("{domain}/{LABEL}")])
+        .stdin(std::process::Stdio::null())
         .output();
     let out = Command::new("/bin/launchctl")
         .args(["bootstrap", &domain])
         .arg(&plist_path.0)
+        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("could not run launchctl: {e}"))?;
     if !out.status.success() {

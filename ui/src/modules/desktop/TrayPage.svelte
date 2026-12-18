@@ -198,7 +198,7 @@
   let working: Session[] | null = $state(null);
   let approvals: McpApproval[] | null = $state(null);
   let notices: Notice[] | null = $state(null);
-  let errors: Record<string, string> = $state({});
+  let errors: Record<string, string> = $state.raw({});
   let askChord = $state('');
 
   const loaded = $derived(workspaces !== null && working !== null && approvals !== null && notices !== null);

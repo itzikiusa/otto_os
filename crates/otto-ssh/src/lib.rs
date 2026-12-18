@@ -518,15 +518,14 @@ impl StderrTap {
                         continue;
                     }
                     tracing::debug!(target: "otto_ssh", "ssh tunnel stderr: {line}");
-                    if let Ok(mut t) = text.lock() {
+                    {
+                        let mut t = text.lock().unwrap_or_else(|e| e.into_inner());
                         if t.len() < STDERR_KEEP {
                             t.push_str(&line);
                             t.push('\n');
                         }
                     }
-                    if let Ok(mut slot) = last.lock() {
-                        *slot = line;
-                    }
+                    *last.lock().unwrap_or_else(|e| e.into_inner()) = line;
                 }
             })
         });

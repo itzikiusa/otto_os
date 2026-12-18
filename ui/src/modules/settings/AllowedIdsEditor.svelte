@@ -112,7 +112,7 @@
         if (typed.split(/[\s,]+/).every((t) => t === '' || /^[A-Za-z0-9_-]{4,}$/.test(t))) addTyped();
       }}
       onkeydown={(e) => {
-        if (e.key === 'Enter') {
+        if (e.key === 'Enter' && !e.isComposing) {
           e.preventDefault();
           addTyped();
         }

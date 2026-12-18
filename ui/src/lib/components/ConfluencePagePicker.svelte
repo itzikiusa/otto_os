@@ -107,7 +107,7 @@
   function onkey(e: KeyboardEvent): void {
     if (e.key === 'ArrowDown' && hits.length) { e.preventDefault(); void moveActive((active + 1) % hits.length); }
     else if (e.key === 'ArrowUp' && hits.length) { e.preventDefault(); void moveActive((active - 1 + hits.length) % hits.length); }
-    else if (e.key === 'Enter' && open && active >= 0 && hits[active]) { e.preventDefault(); void pick(hits[active]); }
+    else if (e.key === 'Enter' && !e.isComposing && open && active >= 0 && hits[active]) { e.preventDefault(); void pick(hits[active]); }
     else if (e.key === 'Escape' && open) { e.preventDefault(); e.stopPropagation(); open = false; }
   }
 </script>

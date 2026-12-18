@@ -163,14 +163,19 @@ pub(crate) fn assemble_graph(
             let remap = nodes.retain(&keep);
             edge_list.retain(|(a, b)| keep.contains(a) && keep.contains(b));
             let total_edges = edge_list.len() as u64;
-            let rank: HashMap<u32, usize> =
-                order.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+            let mut rank: HashMap<u32, usize> = HashMap::with_capacity(order.len());
+            for (i, n) in order.iter().enumerate() {
+                rank.insert(*n, i);
+            }
             let (capped, dropped) = crate::local_graph::cap_edges(&rank, edge_list);
             truncated |= dropped;
-            let edges: Vec<u32> = capped
-                .iter()
-                .flat_map(|(a, b)| [remap[a], remap[b]])
-                .collect();
+            let mut edges: Vec<u32> = Vec::with_capacity(capped.len().saturating_mul(2));
+            for (a, b) in &capped {
+                if let (Some(&ra), Some(&rb)) = (remap.get(a), remap.get(b)) {
+                    edges.push(ra);
+                    edges.push(rb);
+                }
+            }
             let mut payload = finish_graph(nodes, edges, truncated, orphans_ok);
             if truncated {
                 payload.total_nodes = Some(found);
@@ -340,19 +345,36 @@ fn intern(values: &[String]) -> (Vec<u16>, Vec<String>) {
 /// smallest, keeping the payload deterministic across scans).
 fn intern_types(values: &[String]) -> (Vec<u16>, Vec<String>) {
     let mut ids: HashMap<String, u16> = HashMap::new();
-    let mut casings: Vec<HashMap<String, usize>> = Vec::new();
+    let mut casings: Vec<HashMap<&str, usize>> = Vec::new();
     let mut out = Vec::with_capacity(values.len());
+    let mut lower_buf = String::new();
     for v in values {
-        let display = if v.trim().is_empty() {
+        let trimmed = v.trim();
+        let display = if trimmed.is_empty() {
             TYPE_UNTYPED
         } else {
-            v.trim()
+            trimmed
         };
-        let id = *ids.entry(display.to_lowercase()).or_insert_with(|| {
+        lower_buf.clear();
+        if display.is_ascii() {
+            lower_buf.reserve(display.len());
+            for b in display.bytes() {
+                lower_buf.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            lower_buf.extend(display.chars().flat_map(char::to_lowercase));
+        }
+        let id = if let Some(&existing) = ids.get(lower_buf.as_str()) {
+            existing
+        } else {
+            let next_id = u16::try_from(casings.len()).unwrap_or(u16::MAX);
             casings.push(HashMap::new());
-            (casings.len() - 1) as u16
-        });
-        *casings[id as usize].entry(display.to_string()).or_default() += 1;
+            ids.insert(lower_buf.clone(), next_id);
+            next_id
+        };
+        if let Some(bucket) = casings.get_mut(id as usize) {
+            *bucket.entry(display).or_default() += 1;
+        }
         out.push(id);
     }
     let labels = casings
@@ -360,7 +382,7 @@ fn intern_types(values: &[String]) -> (Vec<u16>, Vec<String>) {
         .map(|c| {
             c.iter()
                 .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
-                .map(|(s, _)| s.clone())
+                .map(|(&s, _)| s.to_string())
                 .unwrap_or_default()
         })
         .collect();
@@ -371,14 +393,16 @@ fn intern_types(values: &[String]) -> (Vec<u16>, Vec<String>) {
 fn intern_tags(per_node: &[Vec<String>]) -> (Vec<u32>, Vec<u16>, Vec<String>) {
     let mut ix: HashMap<&str, u16> = HashMap::new();
     let mut labels: Vec<String> = Vec::new();
+    let total_tags: usize = per_node.iter().map(Vec::len).sum();
     let mut off: Vec<u32> = Vec::with_capacity(per_node.len() + 1);
-    let mut ids: Vec<u16> = Vec::new();
+    let mut ids: Vec<u16> = Vec::with_capacity(total_tags);
     off.push(0);
     for tags in per_node {
         for t in tags {
             let id = *ix.entry(t.as_str()).or_insert_with(|| {
+                let next_id = u16::try_from(labels.len()).unwrap_or(u16::MAX);
                 labels.push(t.clone());
-                (labels.len() - 1) as u16
+                next_id
             });
             ids.push(id);
         }

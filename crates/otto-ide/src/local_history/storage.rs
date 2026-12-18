@@ -245,7 +245,10 @@ pub(super) fn prune_entries(
         }
     });
     if idx.entries.len() > MAX_HISTORY_ENTRIES_PER_ROOT {
-        let excess = idx.entries.len() - MAX_HISTORY_ENTRIES_PER_ROOT;
+        let excess = idx
+            .entries
+            .len()
+            .saturating_sub(MAX_HISTORY_ENTRIES_PER_ROOT);
         for s in idx.entries.drain(0..excess) {
             removed_shas.push(s.entry.sha256);
         }

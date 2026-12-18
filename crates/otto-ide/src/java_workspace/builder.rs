@@ -233,7 +233,13 @@ pub fn prepare_java_execution(
                 kt_runtime_jars.extend(kotlin_stdlib_jars_for(&kotlinc_bin, env_map));
             }
 
-            let mut final_cp = vec![owner_out.to_string_lossy().into_owned()];
+            let mut final_cp = Vec::with_capacity(
+                1 + owner.resource_dirs.len()
+                    + in_project_cp.len()
+                    + external_jars.len()
+                    + kt_runtime_jars.len(),
+            );
+            final_cp.push(owner_out.to_string_lossy().into_owned());
             let test_resources = include_tests.then(|| owner.dir.join("src/test/resources"));
             for rdir in test_resources.iter().chain(&owner.resource_dirs) {
                 if rdir.is_dir() {
@@ -242,9 +248,13 @@ pub fn prepare_java_execution(
             }
             final_cp.extend(in_project_cp);
             final_cp.extend(external_jars);
-            for jar in kt_runtime_jars {
-                if !final_cp.contains(&jar) {
-                    final_cp.push(jar);
+            if !kt_runtime_jars.is_empty() {
+                let mut seen_cp: std::collections::HashSet<String> =
+                    final_cp.iter().cloned().collect();
+                for jar in kt_runtime_jars {
+                    if seen_cp.insert(jar.clone()) {
+                        final_cp.push(jar);
+                    }
                 }
             }
             for existing_rel in [
@@ -1177,6 +1187,8 @@ fn compile_dep_tree(
                     pom_in_m2.parent().unwrap_or_else(|| Path::new(".")),
                     &pom_raw,
                 );
+                let mut seen_ext: std::collections::HashSet<String> =
+                    external_jars.iter().cloned().collect();
                 for trans in &m2_mod.dependencies {
                     if graph
                         .find_dep(&trans.group_id, &trans.artifact_id)
@@ -1184,7 +1196,7 @@ fn compile_dep_tree(
                     {
                         if let Some(tjar) = resolve_external_dep_jar(trans, m2_repo, false) {
                             let ts = tjar.to_string_lossy().into_owned();
-                            if !external_jars.contains(&ts) {
+                            if seen_ext.insert(ts.clone()) {
                                 external_jars.push(ts);
                             }
                         }
@@ -1304,7 +1316,8 @@ fn wait_javac(
                         Ok(n) => {
                             out.extend_from_slice(&chunk[..n]);
                             if out.len() > HELPER_OUTPUT_CAP * 2 {
-                                out.drain(..out.len() - HELPER_OUTPUT_CAP);
+                                let drop_n = out.len().saturating_sub(HELPER_OUTPUT_CAP);
+                                out.drain(..drop_n);
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -1312,7 +1325,8 @@ fn wait_javac(
                     }
                 }
                 if out.len() > HELPER_OUTPUT_CAP {
-                    out.drain(..out.len() - HELPER_OUTPUT_CAP);
+                    let drop_n = out.len().saturating_sub(HELPER_OUTPUT_CAP);
+                    out.drain(..drop_n);
                 }
                 out
             })

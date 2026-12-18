@@ -115,7 +115,7 @@ fn tail_bytes(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
     }
-    let cut = text.ceil_char_boundary(text.len() - max);
+    let cut = text.ceil_char_boundary(text.len().saturating_sub(max));
     match text[cut..].find('\n') {
         Some(i) => &text[cut + i + 1..],
         None => &text[cut..],

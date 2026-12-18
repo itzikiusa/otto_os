@@ -1,7 +1,7 @@
 // Zero-jank buffer management, tab heap eviction, debounced background LSP/gutter
 // scheduling, and undoable agent edit helpers for `IdeStore`.
 
-import { tick } from 'svelte';
+import { tick } from 'svelte'; import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 import { api, ApiError } from '../../../lib/api/client';
 import {
   ideHistoryKey, readIdeUndoDraft, removeIdeUndoDraft,
@@ -77,7 +77,7 @@ export function loadWorkspaceOpenTabs(root: string, target: StripTarget = { root
     if (typeof localStorage === 'undefined') return null;
     const raw = localStorage.getItem(stripKey(target));
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as { paths?: string[]; activePath?: string | null; splitPath?: string | null; projectScoped?: string[]; pinned?: string[] };
+    const parsed = safeJsonParseObject<{ paths?: string[]; activePath?: string | null; splitPath?: string | null; projectScoped?: string[]; pinned?: string[] }>(raw, {});
     if (!Array.isArray(parsed.paths) || parsed.paths.length === 0) return null;
     return { paths: parsed.paths, activePath: parsed.activePath ?? null, splitPath: parsed.splitPath ?? null, projectScoped: Array.isArray(parsed.projectScoped) ? parsed.projectScoped : [], pinned: Array.isArray(parsed.pinned) ? parsed.pinned : [] };
   } catch {

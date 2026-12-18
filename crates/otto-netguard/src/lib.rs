@@ -88,22 +88,21 @@ impl DnsSingleFlight {
     }
 
     fn cache_get(&self, key: &str) -> Option<Vec<IpAddr>> {
-        let guard = self.cache.read().ok()?;
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
         let (at, ips) = guard.get(key)?;
         (at.elapsed() < self.ttl).then(|| ips.clone())
     }
 
     fn cache_put(&self, key: String, ips: Vec<IpAddr>) {
-        if let Ok(mut guard) = self.cache.write() {
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= self.cap {
+            let ttl = self.ttl;
+            guard.retain(|_, (at, _)| at.elapsed() < ttl);
             if guard.len() >= self.cap {
-                let ttl = self.ttl;
-                guard.retain(|_, (at, _)| at.elapsed() < ttl);
-                if guard.len() >= self.cap {
-                    guard.clear();
-                }
+                guard.clear();
             }
-            guard.insert(key, (Instant::now(), ips));
         }
+        guard.insert(key, (Instant::now(), ips));
     }
 
     fn remove_in_flight(&self, key: &str, flight_id: u64) {

@@ -180,8 +180,14 @@ fn sanitize(value: &mut Value, include_passwords: bool) {
             } else if !include_passwords {
                 *text = without_uri_credentials(text);
                 if text.contains("PRIVATE KEY-----")
-                    || text.to_ascii_lowercase().starts_with("bearer ")
-                    || text.to_ascii_lowercase().starts_with("basic ")
+                    || text
+                        .as_bytes()
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+                    || text
+                        .as_bytes()
+                        .get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"basic "))
                 {
                     *text = String::new();
                 }
@@ -310,12 +316,14 @@ fn mongo_uri(record: &Value, password: Option<&str>, include: bool) -> Result<St
             );
         } else if let Some(secret) = password {
             if extract_password(&uri)?.is_none() {
-                let start = uri.find("://").unwrap() + 3;
-                let end = uri[start..]
-                    .find(['/', '?', '#'])
-                    .map_or(uri.len(), |i| start + i);
-                if let Some(at) = uri[start..end].rfind('@').map(|i| start + i) {
-                    uri.insert_str(at, &format!(":{}", encode_password(secret)));
+                if let Some(scheme_sep) = uri.find("://") {
+                    let start = scheme_sep + 3;
+                    let end = uri[start..]
+                        .find(['/', '?', '#'])
+                        .map_or(uri.len(), |i| start + i);
+                    if let Some(at) = uri[start..end].rfind('@').map(|i| start + i) {
+                        uri.insert_str(at, &format!(":{}", encode_password(secret)));
+                    }
                 }
             }
         }

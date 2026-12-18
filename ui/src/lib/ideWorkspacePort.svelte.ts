@@ -1,3 +1,4 @@
+import { safeJsonParseArray } from './safeJson.ts';
 // Reactive live IDE workspace snapshot port shared between `modules/ide` and `modules/threads`
 // without cross-module imports or window global acoplings.
 
@@ -31,7 +32,7 @@ function cleanRootOrNull(raw: string | null | undefined): string | null {
 function parseRootsList(raw: string | null, excludeCanon: string): string[] {
   if (!raw) return [];
   try {
-    const parsed: unknown = JSON.parse(raw);
+    const parsed: unknown = safeJsonParseArray<unknown>(raw, []);
     if (!Array.isArray(parsed)) return [];
     const out: string[] = [];
     for (let i = 0; i < parsed.length; i++) {

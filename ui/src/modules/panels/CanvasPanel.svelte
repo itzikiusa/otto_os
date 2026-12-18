@@ -1,5 +1,6 @@
 <script lang="ts" module>
-  const CANVAS_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const CANVAS_FULL_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtSceneTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : CANVAS_FULL_FMT.format(d); };
 </script>
 
@@ -179,15 +180,20 @@
     }
   }
 
+  const detachingIds = new Set<string>();
   async function detach(sceneId: string): Promise<void> {
     const sid = sessionId;
-    if (!sid) return;
+    const active = typeof detachingIds !== 'undefined' ? detachingIds : null;
+    if (!sid || active?.has(sceneId)) return;
+    active?.add(sceneId);
     try {
       await api.del(`/sessions/${encodeURIComponent(sid)}/canvas-refs/${encodeURIComponent(sceneId)}`);
       if (sessionId !== sid) return;
       refs = refs.filter((r) => r.id !== sceneId);
     } catch (e) {
       toastError('Couldn’t detach the canvas', e);
+    } finally {
+      active?.delete(sceneId);
     }
   }
 

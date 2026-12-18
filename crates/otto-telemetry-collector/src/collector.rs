@@ -159,16 +159,32 @@ impl Collector {
     /// `None` when the metrics endpoint is unreachable or exposes no exporter
     /// series yet (they appear after the first export attempt).
     pub async fn exporter_stats(&self, client: &reqwest::Client) -> Option<ExporterStats> {
-        let text = client
+        const MAX_METRICS_BYTES: usize = 4 * 1024 * 1024;
+        let mut resp = client
             .get(&self.metrics)
             .send()
             .await
             .ok()?
             .error_for_status()
-            .ok()?
-            .text()
-            .await
             .ok()?;
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_METRICS_BYTES as u64)
+        {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(
+            resp.content_length()
+                .map(|n| n.min(256 * 1024) as usize)
+                .unwrap_or(0),
+        );
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            if buf.len().saturating_add(chunk.len()) > MAX_METRICS_BYTES {
+                return None;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&buf);
         parse_exporter_stats(&text)
     }
     /// SIGTERM first so the collector drains its sending queue into

@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from './safeJson.ts';
 // Every first route segment the app answers (pure, no imports): the router
 // reads it so an unknown route (`#/nope`) is never saved as the window's last
 // route or a module's resume point, and the shell's page map
@@ -65,7 +66,7 @@ export function ephemeralHash(hash: string): boolean {
 export function parseResumePoints(raw: string | null, scope: string): Map<string, string> {
   const m = new Map<string, string>();
   try {
-    const all = JSON.parse(raw ?? '{}') as unknown;
+    const all = safeJsonParseObject<Record<string, unknown>>(raw, {});
     const obj = all && typeof all === 'object' ? (all as Record<string, unknown>)[scope] : null;
     if (obj && typeof obj === 'object') {
       for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {

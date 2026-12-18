@@ -831,7 +831,7 @@ async fn restore_owned(
                     keep_enabled.remove(dir_slug);
                 }
                 if rest.ends_with("/otto-ide-plugin.json") {
-                    if let Ok(bytes) = std::fs::read(ctx.data_dir.join(rel)) {
+                    if let Ok(bytes) = tokio::fs::read(ctx.data_dir.join(rel)).await {
                         if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
                             if let Some(slug) = doc.get("slug").and_then(Value::as_str) {
                                 keep_enabled.remove(slug);

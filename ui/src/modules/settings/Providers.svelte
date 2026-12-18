@@ -57,7 +57,7 @@
   let loadError = $state('');
   let saving = $state(false);
   let updating = $state(false);
-  let custom: Record<string, ProviderDef> = $state({});
+  let custom: Record<string, ProviderDef> = $state.raw({});
   // PUT upserts exactly its payload. Send and acknowledge only the changed
   // keys, since concurrent replies can carry older snapshots of other fields.
   let allSettings: Record<string, unknown> = $state({});

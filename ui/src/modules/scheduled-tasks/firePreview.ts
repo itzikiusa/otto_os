@@ -1,3 +1,4 @@
+import { getDateTimeFormat } from '../../lib/intlCache.ts';
 // The "Next fires" preview of the schedule form: one fire time's label, and
 // the sentence a screen reader hears for a preview (the visible line is
 // inserted with its text, which VoiceOver doesn't speak — the page passes
@@ -11,7 +12,7 @@ export interface FirePreview {
 
 const FIRE_FMT_CACHE_MAX = 64;
 const fireFmtByTz = new Map<string, Intl.DateTimeFormat | null>();
-const FALLBACK_FIRE_FMT = new Intl.DateTimeFormat(undefined, {
+const FALLBACK_FIRE_FMT = getDateTimeFormat(undefined, {
   year: 'numeric',
   month: 'numeric',
   day: 'numeric',
@@ -24,7 +25,7 @@ function fireFmtFor(tz: string): Intl.DateTimeFormat | null {
   if (fireFmtByTz.has(tz)) return fireFmtByTz.get(tz)!;
   let fmt: Intl.DateTimeFormat | null = null;
   try {
-    fmt = new Intl.DateTimeFormat(undefined, { timeZone: tz, weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    fmt = getDateTimeFormat(undefined, { timeZone: tz, weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   } catch {
     fmt = null;
   }

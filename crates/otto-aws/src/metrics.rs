@@ -853,17 +853,17 @@ fn cache_get(key: &str) -> Option<Arc<MetricsResp>> {
 }
 
 fn cache_put(key: String, resp: Arc<MetricsResp>) {
-    if let Ok(mut c) = cache().lock() {
-        c.insert_capped(key, resp, MAX_CACHE_ENTRIES, MAX_CACHE_BYTES);
-    }
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert_capped(key, resp, MAX_CACHE_ENTRIES, MAX_CACHE_BYTES);
 }
 
 /// Test hook: drop every cached answer.
 pub fn cache_clear() {
-    if let Ok(mut c) = cache().lock() {
-        c.entries.clear();
-        c.total_bytes = 0;
-    }
+    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    c.entries.clear();
+    c.total_bytes = 0;
 }
 
 // ---------------------------------------------------------------------------

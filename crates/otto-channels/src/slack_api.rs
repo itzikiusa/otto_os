@@ -1070,10 +1070,13 @@ pub fn render_text(text: &str, names: &Names) -> String {
         match after.find('>') {
             Some(end) if !after[..end].contains('|') => {
                 let id = &after[..end];
-                match names.get(id) {
-                    Some(n) => out.push_str(&format!("<@{id}|{n}>")),
-                    None => out.push_str(&format!("<@{id}>")),
+                out.push_str("<@");
+                out.push_str(id);
+                if let Some(n) = names.get(id) {
+                    out.push('|');
+                    out.push_str(n);
                 }
+                out.push('>');
                 rest = &after[end + 1..];
             }
             _ => {

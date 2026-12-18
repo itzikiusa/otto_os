@@ -165,10 +165,11 @@ export async function bulkArchiveOrCloseThreads(selected: readonly Session[]): P
   const rt = selected.filter(isRuntimeThread);
   const legacy = selected.filter((s) => !isRuntimeThread(s));
   const failures: { title: string; cause: string }[] = [];
+  const paneIdSet = new Set(threads.paneIds);
   for (const s of rt) {
     try {
       await runtimeThreads.close(s.id);
-      if (threads.paneIds.includes(s.id)) threads.closePane(s.id);
+      if (paneIdSet.has(s.id)) threads.closePane(s.id);
     } catch (e) {
       failures.push({ title: s.title || s.id, cause: loadErrorText(e) });
     }
@@ -179,7 +180,7 @@ export async function bulkArchiveOrCloseThreads(selected: readonly Session[]): P
   if (legacy.length > 0) {
     await ws.archiveSessions(legacy.map((s) => s.id));
     for (const s of legacy) {
-      if (threads.paneIds.includes(s.id)) threads.closePane(s.id);
+      if (paneIdSet.has(s.id)) threads.closePane(s.id);
     }
   }
   return true;

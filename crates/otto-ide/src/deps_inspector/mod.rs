@@ -521,8 +521,8 @@ pub fn parse_gradle_version_catalog(content: &str) -> Vec<IdeDepItem> {
     for (idx, line) in content.lines().enumerate() {
         let t = line.trim();
         let line_no = (idx + 1) as u32;
-        if t.starts_with('[') && t.ends_with(']') {
-            section = t[1..t.len() - 1].trim().to_ascii_lowercase();
+        if let Some(hdr) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = hdr.trim().to_ascii_lowercase();
             continue;
         }
         if section == "versions" {
@@ -548,8 +548,8 @@ pub fn parse_gradle_version_catalog(content: &str) -> Vec<IdeDepItem> {
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        if t.starts_with('[') && t.ends_with(']') {
-            section = t[1..t.len() - 1].trim().to_ascii_lowercase();
+        if let Some(hdr) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = hdr.trim().to_ascii_lowercase();
             continue;
         }
         if section != "libraries" {

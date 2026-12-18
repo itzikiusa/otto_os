@@ -34,8 +34,8 @@ class TriageStore {
   error = $state('');
   approvalsError = $state('');
   sessionsError = $state('');
-  deciding: Record<string, 'approve' | 'deny'> = $state({});
-  decideErrors: Record<string, string> = $state({});
+  deciding: Record<string, 'approve' | 'deny'> = $state.raw({});
+  decideErrors: Record<string, string> = $state.raw({});
 
   private seq = latestOnly();
   private jumpSeq = 0;

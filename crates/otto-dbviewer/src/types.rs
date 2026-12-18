@@ -811,14 +811,12 @@ impl CancelToken {
 
     /// Record the engine-native handle for this query (driver side).
     pub fn set(&self, handle: QueryHandle) {
-        if let Ok(mut slot) = self.inner.lock() {
-            *slot = Some(handle);
-        }
+        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
     /// Read the handle, if a driver has captured one (cancel side).
     pub fn handle(&self) -> Option<QueryHandle> {
-        self.inner.lock().ok().and_then(|slot| slot.clone())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 

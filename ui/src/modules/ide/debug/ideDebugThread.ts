@@ -9,9 +9,12 @@ import { api } from '../../../lib/api/client';
 import { toastError } from '../../../lib/toastError';
 import { ide, type IdeDebugSessionSnapshot } from '../ideStore.svelte';
 
+let selectThreadReqId = 0;
+
 export async function selectDebugThread(threadId: number): Promise<void> {
   const cur = ide.activeDebug;
   if (!cur || cur.active_thread_id === threadId) return;
+  const reqId = ++selectThreadReqId;
   if (ide.collabIsGuest) {
     await ide.debugCommand('select_frame', { thread_id: threadId });
     return;
@@ -21,8 +24,9 @@ export async function selectDebugThread(threadId: number): Promise<void> {
       `/ide/debug/sessions/${encodeURIComponent(cur.id)}/command`,
       { action: 'select_frame', thread_id: threadId },
     );
+    if (reqId !== selectThreadReqId || ide.activeDebug?.id !== cur.id) return;
     ide.applyDebugSnapshot(resp.session);
   } catch (e) {
-    toastError('Couldn’t switch to that thread', e);
+    if (reqId === selectThreadReqId) toastError('Couldn’t switch to that thread', e);
   }
 }

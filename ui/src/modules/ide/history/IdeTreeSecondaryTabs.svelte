@@ -107,7 +107,7 @@
     } else if (e.key === 'End') {
       e.preventDefault();
       void focusOutlineIdx(displayedSymbols.length - 1);
-    } else if (e.key === 'Enter') {
+    } else if (e.key === 'Enter' && !e.isComposing) {
       e.preventDefault();
       const item = displayedSymbols[idx];
       if (item) jumpOutline(item);

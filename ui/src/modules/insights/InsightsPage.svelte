@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getCollator, getDateTimeFormat } from '../../lib/intlCache';
   import { announce, focusAppContent } from '../../lib/announce.svelte';
   import { untrack } from 'svelte';
   import { plural } from '../../lib/plural';
@@ -220,7 +221,7 @@
 
   const TREND_LEN = 12;
 
-  const INSIGHTS_COLLATOR = new Intl.Collator();
+  const INSIGHTS_COLLATOR = getCollator();
   function sameKind(r: InsightReport): InsightReport[] {
     return s.reports
       .filter((x) => x.kind === r.kind)
@@ -244,8 +245,8 @@
     return previousByKey.get(keyOf(r)) ?? null;
   }
 
-  const INSIGHTS_DATE_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
-  const INSIGHTS_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const INSIGHTS_DATE_FMT = getDateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+  const INSIGHTS_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   function formatCreatedAt(ts: string): string { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : INSIGHTS_TIME_FMT.format(d); }
   function shortDate(iso: string): string {
     const d = new Date(`${iso}T00:00:00`);

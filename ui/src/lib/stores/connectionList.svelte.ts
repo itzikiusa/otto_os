@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../safeJson.ts';
 // The connection library as every page reads it: ONE cached list of saved
 // connection profiles + the shared section tree, fetched once per workspace
 // and re-read only when the daemon says it changed (`connections_changed`,
@@ -48,7 +49,7 @@ const OPENED_KEY = 'otto.connections.opened';
 function readJsonMap<T>(key: string): Record<Id, T> {
   try {
     const raw = lsGet(key);
-    const v = raw ? (JSON.parse(raw) as unknown) : null;
+    const v = safeJsonParse<unknown>(raw, null);
     return v && typeof v === 'object' ? (v as Record<Id, T>) : {};
   } catch {
     return {};

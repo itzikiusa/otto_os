@@ -988,10 +988,13 @@ pub fn chat_round_lines(goal: &GoalProgress) -> Vec<String> {
 }
 
 fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+    if s.char_indices().nth(max).is_none() {
         return s.to_string();
     }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    let take = max.saturating_sub(1);
+    let end = s.char_indices().nth(take).map_or(s.len(), |(i, _)| i);
+    let mut out = String::with_capacity(end + '…'.len_utf8());
+    out.push_str(&s[..end]);
     out.push('…');
     out
 }

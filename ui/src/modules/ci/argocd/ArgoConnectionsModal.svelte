@@ -96,6 +96,7 @@
   }
 
   async function save(): Promise<void> {
+    if (busy) return;
     busy = true;
     error = '';
     try {
@@ -116,18 +117,23 @@
     }
   }
 
+  const removingIds = new Set<string>();
   async function remove(c: ArgoCdConnection): Promise<void> {
-    const ok = await confirmer.ask(
-      `Remove “${c.name}”? Otto forgets the Argo CD server and deletes its API token from the Keychain. Nothing changes in Argo CD.`,
-      { title: 'Remove connection', confirmLabel: 'Remove', danger: true },
-    );
-    if (!ok) return;
+    if (removingIds.has(c.id)) return;
+    removingIds.add(c.id);
     try {
+      const ok = await confirmer.ask(
+        `Remove “${c.name}”? Otto forgets the Argo CD server and deletes its API token from the Keychain. Nothing changes in Argo CD.`,
+        { title: 'Remove connection', confirmLabel: 'Remove', danger: true },
+      );
+      if (!ok) return;
       await argocdApi.deleteConnection(c.id);
       toasts.success('Connection removed', c.name);
       onchange();
     } catch (e) {
       toasts.error('Couldn’t remove the connection', loadErrorText(e));
+    } finally {
+      removingIds.delete(c.id);
     }
   }
 

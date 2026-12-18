@@ -3,6 +3,7 @@
 //! Seeks the tail (`512 KiB → 2 MiB → 8 MiB`) instead of reading multi-hundred-MB
 //! transcripts from byte 0 only to discard everything before the last `cap` bytes.
 
+use std::fmt::Write as _;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -35,10 +36,11 @@ pub fn summary_prompt(context: &str, focus: &str) -> String {
          sign-off.\n",
     );
     if !focus.trim().is_empty() {
-        prompt.push_str(&format!(
+        let _ = write!(
+            prompt,
             "\nThe user said the next agent should prioritize: {}\nWeight the brief toward that.\n",
             focus.trim()
-        ));
+        );
     }
     prompt.push_str("\n=== PREVIOUS AGENT WORK (digest) ===\n");
     prompt.push_str(context);
@@ -82,6 +84,7 @@ pub fn compose_handover_prompt(source_provider: &str, brief: &str, focus: &str) 
 /// misses we scan every project dir for `<sid>.jsonl`.
 #[allow(clippy::disallowed_methods)] // sync helper: callers run inside spawn_blocking
 pub fn find_claude_transcript(cwd: &str, sid: &str) -> Option<PathBuf> {
+    let sid = otto_core::paths::safe_component(sid)?;
     let home = std::env::var("HOME")
         .ok()
         .or_else(|| std::env::var("USERPROFILE").ok())?;
@@ -265,5 +268,13 @@ mod tests {
             transcript_digest_file(&path2, 24_000).unwrap(),
             transcript_digest(&sparse, 24_000)
         );
+    }
+
+    #[test]
+    fn find_claude_transcript_rejects_traversal_session_ids() {
+        assert_eq!(find_claude_transcript("/tmp/work", "../etc/passwd"), None);
+        assert_eq!(find_claude_transcript("/tmp/work", "foo/bar"), None);
+        assert_eq!(find_claude_transcript("/tmp/work", ".."), None);
+        assert_eq!(find_claude_transcript("/tmp/work", ""), None);
     }
 }

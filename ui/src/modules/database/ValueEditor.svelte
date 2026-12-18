@@ -105,7 +105,7 @@
     if (tv) finish(tv);
   }
   function onKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !e.isComposing) {
       e.preventDefault();
       save();
     } else if (e.key === 'Escape') {

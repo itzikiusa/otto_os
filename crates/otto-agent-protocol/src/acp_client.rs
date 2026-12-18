@@ -380,7 +380,7 @@ impl AcpDriver {
         {
             return Some(format!("{key} (set by Otto)"));
         }
-        if value.chars().count() > 512 || value.chars().any(char::is_control) {
+        if value.chars().nth(512).is_some() || value.chars().any(char::is_control) {
             return Some(format!("{key} (value multi-line or over 512 chars)"));
         }
         None

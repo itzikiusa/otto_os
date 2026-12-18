@@ -1321,11 +1321,12 @@
     const names = result?.columns.map((c) => c.name) ?? [];
     const setHidden = (next: string[]) => { hiddenCols.showAll(hideScope, colKey); for (const n of next) hiddenCols.hide(hideScope, colKey, n, names); };
     const empty = liveRows.length ? names.filter((_n, ci) => liveRows.every((r) => r[ci] == null)) : [];
-    const items: MenuItem[] = go ? names.flatMap((n, ci) => (hiddenNow.includes(n) ? [] : [{ label: n, action: () => gridView?.revealColumn(ci) }])) : [
+    const hiddenSet = new Set(hiddenNow);
+    const items: MenuItem[] = go ? names.flatMap((n, ci) => (hiddenSet.has(n) ? [] : [{ label: n, action: () => gridView?.revealColumn(ci) }])) : [
       { label: 'Show all columns', icon: 'eye', pinned: true, disabled: !hiddenNow.length, action: () => setHidden([]) },
       { label: `Hide empty columns (${empty.length})`, icon: 'eyeOff', pinned: true, disabled: !empty.length, title: 'Columns that are NULL in every loaded row', action: () => setHidden([...new Set([...hiddenNow, ...empty])]) },
       { separator: true, pinned: true },
-      ...names.map((n) => ({ label: n, checked: !hiddenNow.includes(n), action: () => setHidden(hiddenNow.includes(n) ? hiddenNow.filter((x) => x !== n) : [...hiddenNow, n]) })),
+      ...names.map((n) => ({ label: n, checked: !hiddenSet.has(n), action: () => setHidden(hiddenSet.has(n) ? hiddenNow.filter((x) => x !== n) : [...hiddenNow, n]) })),
     ];
     setTimeout(() => ctxMenu.showAt(btn, items, { filter: true, filterPlaceholder: 'Find a column…' }));
   }

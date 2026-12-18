@@ -118,9 +118,9 @@ fn guarded_client() -> reqwest::Client {
             otto_netguard::guarded_client_builder()
                 .build()
                 .unwrap_or_else(|_| {
-                    // Never expected (no TLS/proxy config that can fail); stay guarded
-                    // on redirects even then.
-                    reqwest::Client::builder()
+                    // Never expected (no TLS/proxy config that can fail); keep
+                    // both GuardedResolver and no-redirect policy active even then.
+                    otto_netguard::guarded_client_builder()
                         .redirect(reqwest::redirect::Policy::none())
                         .build()
                         .unwrap_or_default()

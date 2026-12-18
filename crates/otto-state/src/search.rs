@@ -77,13 +77,10 @@ fn contains_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
     }
     let first = needle_lower[0];
     let rest = &needle_lower[1..];
-    let limit = hay.len() - needle_lower.len();
+    let limit = hay.len().saturating_sub(needle_lower.len());
     for i in 0..=limit {
         if hay[i].to_ascii_lowercase() == first
-            && hay[i + 1..i + needle_lower.len()]
-                .iter()
-                .zip(rest)
-                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+            && hay[i + 1..i + needle_lower.len()].eq_ignore_ascii_case(rest)
         {
             return true;
         }

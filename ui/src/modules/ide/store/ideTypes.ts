@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 // Canonical TypeScript types & pure helpers for the Otto Full IDE module.
 // Re-exported from `../ideStore.svelte.ts` so all IDE components import from one place.
 
@@ -690,7 +691,7 @@ export class IdeCollabHttpError extends Error {
 
 export function collabErrorText(raw: string): string {
   try {
-    const parsed = JSON.parse(raw) as { error?: unknown; message?: unknown };
+    const parsed = safeJsonParseObject<{ error?: unknown; message?: unknown }>(raw, {});
     const msg = typeof parsed.error === 'string' ? parsed.error : typeof parsed.message === 'string' ? parsed.message : '';
     return msg || raw;
   } catch {

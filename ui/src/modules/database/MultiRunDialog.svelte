@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../lib/intlCache';
   import { announce } from '../../lib/announce.svelte';
   import { scrollRegion } from './scroll-region';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -84,6 +85,7 @@
   // ── Targets ───────────────────────────────────────────────────────────────
   /** Picked connections, in pick order, and the scopes picked on each. */
   let order = $state.raw<string[]>([]);
+  const orderSet = $derived(new Set(order));
   let picks = $state<Record<string, string[]>>({});
   let scopes = $state<Record<string, { value: string; label: string }[] | 'loading' | { error: string }>>({});
 
@@ -461,7 +463,7 @@
         {:else}
           <ul class="mr-conns">
             {#each candidates as c (c.id)}
-              {@const on = order.includes(c.id)}
+              {@const on = orderSet.has(c.id)}
               {@const sc = scopes[c.id]}
               <li class="mr-conn" class:on>
                 <label class="mr-check">
@@ -560,7 +562,7 @@
         <label class="mr-inline">
           <span>Rows kept per run</span>
           <select class="input" bind:value={maxRows} aria-label="Rows kept per run">
-            {#each [100, 500, 1000, 5000] as n (n)}<option value={n}>{n.toLocaleString('en-US')}</option>{/each}
+            {#each [100, 500, 1000, 5000] as n (n)}<option value={n}>{formatNumber(n, undefined, 'en-US')}</option>{/each}
           </select>
         </label>
       </section>

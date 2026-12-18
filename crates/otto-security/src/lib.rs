@@ -8,6 +8,7 @@ mod download;
 pub mod edge;
 mod engine;
 mod extra_scanners;
+pub mod gha_scanner;
 mod governor;
 mod incremental;
 pub mod passive;

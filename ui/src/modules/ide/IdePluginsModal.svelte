@@ -510,7 +510,7 @@
                     placeholder="/path/to/my-ide-plugin or https://github.com/org/otto-ide-pack.git"
                     bind:value={customSource}
                     onkeydown={(e) => {
-                      if (e.key === 'Enter') {
+                      if (e.key === 'Enter' && !e.isComposing) {
                         e.preventDefault();
                         void handleInstallFromSource();
                       }

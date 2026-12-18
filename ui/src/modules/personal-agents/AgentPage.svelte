@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   // One personal agent's settings: About · Activity · Memory. Its chat and
   // routines live on the home (`#/personal-agents/<id>`); older section slugs
   // (overview, runs, routines, …) land on the section holding them.
@@ -145,7 +146,7 @@
     }
   }
 
-  const AGENT_RUN_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const AGENT_RUN_FULL_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   /** Stop a running run — asks first, naming the schedule or the start time. */
   async function stopRun(r: PersonalAgentRun): Promise<void> {
     const what = scheduleName(r);

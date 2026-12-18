@@ -307,8 +307,9 @@ pub fn allocate_custom(names: &[String], used: &HashSet<String>) -> Allocated {
     if clean.is_empty() {
         return numeric_fallback("Agent", used);
     }
-    for n in &clean {
-        if !used.contains(&n.to_lowercase()) {
+    let clean_lower: Vec<String> = clean.iter().map(|n| n.to_lowercase()).collect();
+    for (n, nl) in clean.iter().zip(&clean_lower) {
+        if !used.contains(nl) {
             return Allocated {
                 title: (*n).to_string(),
                 handle: (*n).to_string(),
@@ -317,11 +318,12 @@ pub fn allocate_custom(names: &[String], used: &HashSet<String>) -> Allocated {
         }
     }
     // Every base name taken — suffix in list order, smallest N first.
-    let mut suffix = 2;
+    let mut suffix = 2usize;
     loop {
-        for n in &clean {
-            let title = format!("{n} #{suffix}");
-            if !used.contains(&title.to_lowercase()) {
+        for (n, nl) in clean.iter().zip(&clean_lower) {
+            let key = format!("{nl} #{suffix}");
+            if !used.contains(&key) {
+                let title = format!("{n} #{suffix}");
                 return Allocated {
                     handle: (*n).to_string(),
                     full: title.clone(),

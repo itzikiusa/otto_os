@@ -279,7 +279,7 @@
           use:focusOnMount
           onkeydown={(e) => {
             if (e.key === 'Escape') { e.stopPropagation(); flow.closeViewer(); } // a changed draft is parked (C-277)
-            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) flow.saveViewerEdit();
+            if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey)) flow.saveViewerEdit();
           }}
         ></textarea>
         <div id="cv-error" class="cv-err" role="alert">{flow.viewerErr ?? ''}</div>

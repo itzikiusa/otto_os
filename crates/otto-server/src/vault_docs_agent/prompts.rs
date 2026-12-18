@@ -455,26 +455,26 @@ pub(super) fn build_summarizer_prompt(
     }
     p.push_str(DOCS_STEP_RULES);
     p.push_str(&okf_block(okf, okf_inline));
-    p.push_str(&format!(
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        p,
         "\nFINALLY, write a results file to this exact filesystem path: `{results_path}` \
          containing ONLY this JSON (every vault-relative note path you wrote): \
          {{\"written\": [\"path/to/note.md\", ...]}}\n\
-         Then reply with a ONE-LINE summary.\n"
-    ));
-    p.push_str(&format!(
-        "\nRequest the writers documented:\n{user_prompt}\n"
-    ));
+         Then reply with a ONE-LINE summary."
+    );
+    let _ = writeln!(p, "\nRequest the writers documented:\n{user_prompt}");
 
     p.push_str("\nDRAFTS:\n");
     let mut budget = DRAFT_INLINE_CAP;
     for (path, content) in drafts {
-        p.push_str(&format!("\n### {path}\n"));
+        let _ = writeln!(p, "\n### {path}");
         if budget == 0 {
             p.push_str("[not inlined — read via otto_vault_read]\n");
             continue;
         }
         let (chunk, truncated) = cap_chars(content, budget);
-        budget -= chunk.chars().count();
+        budget = budget.saturating_sub(chunk.chars().count());
         p.push_str(&chunk);
         if truncated {
             p.push_str("\n[truncated]\n");

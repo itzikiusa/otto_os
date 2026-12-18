@@ -114,7 +114,7 @@ pub(super) async fn go_profile_capture(
             let plan = plans
                 .into_iter()
                 .next()
-                .expect("plan_modules returns at least one plan");
+                .ok_or_else(|| Error::Invalid("no Go module found for test package".into()))?;
             let pattern = plan
                 .patterns
                 .first()

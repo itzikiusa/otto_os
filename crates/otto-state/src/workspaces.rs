@@ -400,7 +400,9 @@ impl WorkspacesRepo {
     ) -> Result<Workspace> {
         let mut patch = serde_json::to_value(req)
             .map_err(|e| Error::Invalid(format!("workspace context: {e}")))?;
-        let fields = patch.as_object_mut().expect("context request is an object");
+        let fields = patch
+            .as_object_mut()
+            .ok_or_else(|| Error::Invalid("workspace context request must be an object".into()))?;
         fields.remove("context_version");
         let has_knowledge = [
             "goal_md",

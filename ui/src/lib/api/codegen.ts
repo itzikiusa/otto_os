@@ -1,3 +1,4 @@
+import { safeJsonParse, safeJsonParseArray } from '../safeJson.ts';
 // Code-snippet generation for the API client. Turns the current draft into a
 // ready-to-run request in several languages. Variables ({{var}}) are left
 // as-is (the user can paste real values).
@@ -81,12 +82,12 @@ function effective(d: ApiDraft): Effective {
     if (d.body_mode === 'graphql') {
       let variables: unknown = {};
       if (d.graphql_variables?.trim()) {
-        try { variables = JSON.parse(d.graphql_variables); } catch { /* fallback empty */ }
+        variables = safeJsonParse<unknown>(d.graphql_variables, {});
       }
       body = JSON.stringify({ query: d.body, variables });
     } else if (d.body_mode === 'multipart') {
       try {
-        const parsed = JSON.parse(d.body) as MultipartRow[];
+        const parsed = safeJsonParseArray<MultipartRow>(d.body, []);
         if (Array.isArray(parsed)) {
           multipart = parsed.filter((r) => r.key?.trim());
         } else {

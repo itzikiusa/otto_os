@@ -74,6 +74,7 @@ pub(super) fn build_cli_command(
     let trimmed = program.trim();
     if trimmed.contains('/') && !trimmed.contains('=') && std::path::Path::new(trimmed).is_file() {
         let mut cmd = tokio::process::Command::new(trimmed);
+        cmd.kill_on_drop(true);
         cmd.args(tail_args);
         #[cfg(unix)]
         cmd.process_group(0);
@@ -144,6 +145,7 @@ pub(super) fn build_cli_command(
             .any(|w| w.iter().map(String::as_str).eq(tail_args.iter().copied()));
     if direct_exe_exists(&exe) {
         let mut cmd = tokio::process::Command::new(&exe);
+        cmd.kill_on_drop(true);
         cmd.envs(env_pairs);
         cmd.args(&prefix_args);
         if !has_tail {
@@ -169,6 +171,7 @@ pub(super) fn build_cli_command(
     script_parts.push("\"$@\"".to_string());
     let script = script_parts.join(" ");
     let mut cmd = tokio::process::Command::new(shell);
+    cmd.kill_on_drop(true);
     cmd.args(["-lic", &script, "otto-cli-probe"]);
     if !has_tail {
         cmd.args(tail_args);

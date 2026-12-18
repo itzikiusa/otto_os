@@ -69,7 +69,7 @@ impl RingBuffer {
             let avail = front.len() - self.front_offset;
             if avail <= excess {
                 self.chunks.pop_front();
-                self.bytes -= avail;
+                self.bytes = self.bytes.saturating_sub(avail);
                 self.front_offset = 0;
             } else {
                 self.front_offset += excess;

@@ -1,10 +1,11 @@
+import { getCollator, getDateTimeFormat } from '../../lib/intlCache.ts';
 import type { ScheduledTaskInput } from '../../lib/api/scheduledTasks';
 import type { ScheduledTask } from '../../lib/api/types';
 
 let taskKeyCollator: Intl.Collator | null | undefined;
 function compareTaskKeys(a: string, b: string): number {
   if (taskKeyCollator === undefined) {
-    taskKeyCollator = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function' ? new Intl.Collator() : null;
+    taskKeyCollator = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function' ? getCollator() : null;
   }
   return taskKeyCollator ? taskKeyCollator.compare(a, b) : a.localeCompare(b);
 }
@@ -18,7 +19,7 @@ export function tzValid(tz: string): boolean {
   if (cached !== undefined) return cached;
   let ok = false;
   try {
-    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    getDateTimeFormat('en-US', { timeZone: trimmed });
     ok = true;
   } catch {
     ok = false;

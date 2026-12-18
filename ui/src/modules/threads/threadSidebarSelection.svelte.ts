@@ -108,7 +108,10 @@ export function setupThreadSelection(pool: () => ReadonlyMap<string, Session>) {
     get visibleCount() { return order.length; },
     // The bar compares total to count. Include retained hidden selections on
     // both sides so they cannot make a partial visible selection look complete.
-    get total() { return order.length + rows.filter((s) => !order.includes(s.id)).length; },
+    get total() {
+      const orderSet = new Set(order);
+      return order.length + rows.filter((s) => !orderSet.has(s.id)).length;
+    },
     checked: (s: Session) => sel.active && canSelectThread(s) ? sel.has(s.id) : undefined,
     setOrder: (ids: string[]) => { rendered = ids; },
   };

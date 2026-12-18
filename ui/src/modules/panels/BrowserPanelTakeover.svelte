@@ -224,7 +224,7 @@
   }
 
   function popoverKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) addAnnotation();
+    if (e.key === 'Enter' && !e.isComposing && (e.ctrlKey || e.metaKey)) addAnnotation();
   }
 
   async function sendToAgent(): Promise<void> {

@@ -422,7 +422,7 @@ pub fn validate_command(spec: &UiCommandSpec, args: &Value) -> Result<(), String
             let Some(v) = v.as_str() else {
                 return Err(format!("env '{k}' must be a string"));
             };
-            if v.chars().count() > MAX_ENV_VALUE {
+            if v.chars().nth(MAX_ENV_VALUE).is_some() {
                 return Err(format!(
                     "env '{k}' is longer than {MAX_ENV_VALUE} characters"
                 ));

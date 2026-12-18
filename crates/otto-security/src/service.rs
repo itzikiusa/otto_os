@@ -769,6 +769,50 @@ impl SecurityScans {
                 tracker.record_extra_step_complete(&findings);
             }
         }
+        if (settings.checks.contains(&crate::Check::Misconfiguration)
+            || settings.checks.contains(&crate::Check::Sast))
+            && !roots.is_empty()
+            && crate::gha_scanner::has_workflow_files(roots).await
+        {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            if let Some(tracker) = progress {
+                tracker.add_extra_steps(1);
+                tracker.set_stage(
+                    ScanStage::Scanning,
+                    "Scanning GitHub Actions workflows with otto-gha",
+                    Some(crate::gha_scanner::ENGINE_NAME),
+                    None,
+                );
+            }
+            let roots_owned = roots.to_vec();
+            let settings_owned = settings.clone();
+            let cancel_owned = cancel.clone();
+            if let Some((gha_run, mut gha_findings)) = tokio::task::spawn_blocking(move || {
+                crate::gha_scanner::scan_roots_blocking(
+                    &roots_owned,
+                    &settings_owned,
+                    &cancel_owned,
+                )
+            })
+            .await
+            .map_err(|_| Error::Internal("native GHA scanner worker stopped".into()))??
+            {
+                crate::relevance::evaluate_relevance(&mut gha_findings, hints);
+                runs.push(gha_run);
+                findings.append(&mut gha_findings);
+                if findings.len() > crate::report::MAX_FINDINGS * 2 {
+                    truncated |= crate::report::sort_and_truncate_findings(
+                        &mut findings,
+                        crate::report::MAX_FINDINGS,
+                    );
+                }
+            }
+            if let Some(tracker) = progress {
+                tracker.record_extra_step_complete(&findings);
+            }
+        }
         if self.extra_scanners_enabled.load(Ordering::Relaxed) {
             let extra_engines = crate::extra_scanners::ExtraScannerEngines {
                 gosec: &self.gosec,
@@ -1562,5 +1606,101 @@ printf '%s' '{"Results":[{"Target":"src/config.ts","Secrets":[{"RuleID":"aws-acc
         assert!(findings
             .iter()
             .any(|f| f.rule == "otto-secret-private-key-pem" && f.line == Some(3)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn gha_scanner_runs_only_when_workflows_exist() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let service = SecurityScans::new(&root.join("tools"));
+        service.set_extra_scanners_enabled(false);
+
+        let tools = root.join("tools/security-trivy");
+        let binary = tools.join("releases/1.2.3/trivy");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
+OUT=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--output" ]; then OUT="$2"; shift 2; else shift; fi
+done
+printf '%s' '{"Results":[]}' > "$OUT"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::engine::write_json(
+            &tools.join("engine.json"),
+            &crate::EngineVersion {
+                version: "1.2.3".into(),
+                checked_at: store::now(),
+                updated_at: store::now(),
+            },
+        )
+        .await
+        .unwrap();
+        crate::engine::write_json(&tools.join("release-attempt.json"), &store::now())
+            .await
+            .unwrap();
+
+        let settings = ScanSettings {
+            checks: vec![Check::Misconfiguration],
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+
+        // Repo without .github/workflows -> otto-gha MUST NOT emit an EngineRun.
+        let plain_repo = root.join("plain");
+        std::fs::create_dir_all(&plain_repo).unwrap();
+        std::fs::write(plain_repo.join("Dockerfile"), "FROM scratch\n").unwrap();
+        let (runs_plain, _) = service
+            .scan_sources(
+                std::slice::from_ref(&plain_repo),
+                &settings,
+                &cancel,
+                &|| async { false },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !runs_plain
+                .iter()
+                .any(|r| r.name == crate::gha_scanner::ENGINE_NAME),
+            "otto-gha should not record an EngineRun when no workflows exist: {runs_plain:?}"
+        );
+
+        // Repo with .github/workflows/ci.yml -> otto-gha runs and finds CI/CD issues.
+        let gha_repo = root.join("with-gha");
+        std::fs::create_dir_all(gha_repo.join(".github/workflows")).unwrap();
+        std::fs::write(
+            gha_repo.join(".github/workflows/ci.yml"),
+            "name: CI\non: pull_request_target\npermissions: write-all\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: org/act@v2\n",
+        )
+        .unwrap();
+        let (runs_gha, findings_gha) = service
+            .scan_sources(
+                std::slice::from_ref(&gha_repo),
+                &settings,
+                &cancel,
+                &|| async { false },
+            )
+            .await
+            .unwrap();
+        assert!(
+            runs_gha
+                .iter()
+                .any(|r| r.name == crate::gha_scanner::ENGINE_NAME),
+            "expected otto-gha EngineRun when workflows exist: {runs_gha:?}"
+        );
+        assert!(findings_gha
+            .iter()
+            .any(|f| f.rule == "otto-gha-excessive-permissions"));
+        assert!(findings_gha
+            .iter()
+            .any(|f| f.rule == "otto-gha-unpinned-action"));
     }
 }

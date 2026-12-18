@@ -1098,6 +1098,7 @@ fn py_bool(b: bool) -> &'static str {
 /// return / tab and every other control character — nothing from the document
 /// can break out of the literal.
 fn py_str(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -1108,7 +1109,10 @@ fn py_str(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
+                let b = c as u8;
+                out.push_str("\\x");
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
             }
             c => out.push(c),
         }

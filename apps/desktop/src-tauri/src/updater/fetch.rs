@@ -119,7 +119,9 @@ pub async fn get(
     if total.is_some_and(|n| n > max) {
         return Err(too_big(max));
     }
-    let mut buf = Vec::with_capacity(total.unwrap_or(0) as usize);
+    // Cap upfront allocation so a lying Content-Length header on a large limit
+    // (e.g. 512 MiB ARCHIVE_MAX) cannot force an immediate huge allocation.
+    let mut buf = Vec::with_capacity(total.unwrap_or(0).min(4 * 1024 * 1024) as usize);
     while let Some(chunk) = res.chunk().await.map_err(net_error)? {
         if buf.len() as u64 + chunk.len() as u64 > max {
             return Err(too_big(max));

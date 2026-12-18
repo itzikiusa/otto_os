@@ -116,10 +116,11 @@ pub fn validate_open_url(raw: &str) -> otto_core::Result<String> {
     {
         return Err(otto_core::Error::Invalid("invalid url scheme".into()));
     }
-    if matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "javascript" | "file" | "data" | "vbscript"
-    ) {
+    if scheme.eq_ignore_ascii_case("javascript")
+        || scheme.eq_ignore_ascii_case("file")
+        || scheme.eq_ignore_ascii_case("data")
+        || scheme.eq_ignore_ascii_case("vbscript")
+    {
         return Err(otto_core::Error::Invalid(format!(
             "scheme {scheme:?} is not allowed"
         )));

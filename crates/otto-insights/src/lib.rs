@@ -88,11 +88,15 @@ impl Kind {
 
     /// Parse the API `period` field (`day|week|month`). `None` for anything else.
     pub fn from_period(s: &str) -> Option<Kind> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "day" | "daily" => Some(Kind::Day),
-            "week" | "weekly" => Some(Kind::Week),
-            "month" | "monthly" => Some(Kind::Month),
-            _ => None,
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("day") || s.eq_ignore_ascii_case("daily") {
+            Some(Kind::Day)
+        } else if s.eq_ignore_ascii_case("week") || s.eq_ignore_ascii_case("weekly") {
+            Some(Kind::Week)
+        } else if s.eq_ignore_ascii_case("month") || s.eq_ignore_ascii_case("monthly") {
+            Some(Kind::Month)
+        } else {
+            None
         }
     }
 }
@@ -518,22 +522,24 @@ fn index_has_period(dir: &Path, key: &str) -> bool {
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return false;
     };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    #[derive(Deserialize)]
+    struct IndexPeriods {
+        #[serde(default)]
+        series: Vec<PeriodRow>,
+    }
+    #[derive(Deserialize)]
+    struct PeriodRow {
+        #[serde(default)]
+        period_key: Option<String>,
+    }
+    let Ok(parsed) = serde_json::from_str::<IndexPeriods>(&raw) else {
         return false;
     };
-    let keys: HashSet<String> = v
-        .get("series")
-        .and_then(|s| s.as_array())
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|r| {
-                    r.get("period_key")
-                        .and_then(|k| k.as_str())
-                        .map(str::to_owned)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let keys: HashSet<String> = parsed
+        .series
+        .into_iter()
+        .filter_map(|r| r.period_key)
+        .collect();
     let hit = keys.contains(key);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= 16 && !guard.contains_key(&path) {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   // Clipboard history panel (`#/clipboard`, the shell's `otto-clipboard`
   // non-activating panel, summoned by its global shortcut — ⌘⌃⇧V default).
   // Keyboard-first, Raycast-style: type to filter, ↑↓ to move, Return pastes
@@ -384,7 +385,7 @@
     filterEl?.focus();
   }
 
-  const CLIP_TIME_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
+  const CLIP_TIME_FMT = getDateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
   function fullTime(ms: number): string {
     const d = Number.isFinite(ms) ? new Date(ms) : null;
     const time = d && !Number.isNaN(d.getTime()) ? CLIP_TIME_FMT.format(d) : '';

@@ -85,19 +85,20 @@ pub(super) fn select_failed(cfg: &mut IdeRunConfig, failed: &[IdeTestCaseResult]
         }
         // Surefire `-Dtest=pkg.ATest#one+two,pkg.BTest`.
         _ => {
-            let mut by_class: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut by_class: BTreeMap<String, (Vec<String>, std::collections::HashSet<String>)> =
+                BTreeMap::new();
             for t in failed {
                 let class = t.suite.clone().unwrap_or_else(|| t.name.clone());
                 let method = t.name.split(['(', '[']).next().unwrap_or_default().trim();
-                let methods = by_class.entry(class.clone()).or_default();
-                if method != class && !method.is_empty() && !methods.iter().any(|m| m == method) {
+                let (methods, seen) = by_class.entry(class.clone()).or_default();
+                if method != class && !method.is_empty() && seen.insert(method.to_string()) {
                     methods.push(method.to_string());
                 }
             }
             cfg.args.retain(|a| !a.starts_with("-Dtest="));
             let sel: Vec<String> = by_class
                 .into_iter()
-                .map(|(c, m)| {
+                .map(|(c, (m, _))| {
                     if m.is_empty() {
                         c
                     } else {

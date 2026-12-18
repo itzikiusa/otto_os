@@ -1,3 +1,4 @@
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 // The Python console (rc.7 should #5): a REPL on the notebook kernel. It talks to
 // /ide/notebooks/* under one per-project path that no file has, so it gets what a
 // notebook gets: the project's Jupyter kernel (else the built-in one), the same prompt
@@ -90,7 +91,7 @@ class IdePythonConsole {
     void streamIdeSse(`/ide/notebooks/stream?${q}`, {}, ctl.signal, (raw) => {
       if (ctl.signal.aborted) return;
       let ev: IdeNotebookStreamEvent;
-      try { ev = JSON.parse(raw) as IdeNotebookStreamEvent; } catch { return; }
+      const parsed = safeJsonParseResult<IdeNotebookStreamEvent>(raw); if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object') return; ev = parsed.value;
       if (ev.kind === 'status') this.status = ev.state === 'none' ? null : (ev as IdeNotebookKernelStatus);
       else if ((ev.kind === 'output' || ev.kind === 'clear_output') && ev.run_id === this.liveRunId) {
         const id = Number(ev.run_id.split(':')[1]);

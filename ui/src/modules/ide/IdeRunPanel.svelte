@@ -159,17 +159,20 @@
     if (seq === historySelectSeq) { historySession = s; listMode = 'tests'; }
   }
 
+  let historyMenuReqId = 0;
   async function openHistory(e: MouseEvent): Promise<void> {
     if (!shownRun) return;
+    const reqId = ++historyMenuReqId;
     const parentId = shownRun.id;
     const anchor = e.currentTarget as HTMLElement;
     let sessions: IdeTestSession[];
     try {
       sessions = (await api.get<IdeTestHistoryResp>(`/ide/runs/${encodeURIComponent(parentId)}/history`)).sessions;
     } catch (err) {
-      toastError('Couldn’t load test history', err);
+      if (reqId === historyMenuReqId) toastError('Couldn’t load test history', err);
       return;
     }
+    if (reqId !== historyMenuReqId || shownRun?.id !== parentId || !anchor.isConnected) return;
     if (sessions.length === 0) {
       ctxMenu.showAt(anchor, [{ label: 'No finished test sessions yet', disabled: true, action: () => {} }]);
       return;

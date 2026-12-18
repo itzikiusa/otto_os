@@ -1,3 +1,4 @@
+import { safeJsonParse } from './safeJson.ts';
 // Side by side: pure helpers for the split of the main content column into a
 // primary pane and a SIDE pane (stores/sidePane.svelte.ts, shell/SidePane.svelte).
 //
@@ -162,7 +163,7 @@ export function restorableRoute(route: unknown): string | null {
 export function parseSaved(raw: string | null | undefined): SidePaneSaved {
   if (!raw) return { ...SIDE_PANE_DEFAULTS };
   try {
-    const v = JSON.parse(raw) as Partial<Record<keyof SidePaneSaved, unknown>> | null;
+    const v = safeJsonParse<Partial<Record<keyof SidePaneSaved, unknown>> | null>(raw, null);
     if (!v || typeof v !== 'object') return { ...SIDE_PANE_DEFAULTS };
     return {
       route: restorableRoute(v.route),

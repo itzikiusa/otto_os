@@ -121,10 +121,7 @@ fn has_class(open: &str, class: &str) -> bool {
 /// Cut `s` to at most `max` bytes on a character boundary, with `…`.
 fn cap(mut s: String, max: usize) -> String {
     if s.len() > max {
-        let mut at = max;
-        while !s.is_char_boundary(at) {
-            at -= 1;
-        }
+        let at = s.floor_char_boundary(max);
         s.truncate(at);
         s.push('…');
     }

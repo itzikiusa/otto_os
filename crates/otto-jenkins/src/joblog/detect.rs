@@ -753,11 +753,15 @@ impl Detect<'_> {
     fn table(&self, i: usize) -> Option<(usize, Part)> {
         let h = self.l[i].as_str();
         let starts = header_columns(h)?;
+        let last_start = starts.last().copied().unwrap_or(0);
         let fits = |s: &str| {
             !s.trim().is_empty()
-                && s.len() >= starts[starts.len() - 1]
+                && s.len() >= last_start
                 && starts[1..].iter().all(|&c| {
-                    s.is_char_boundary(c) && s.is_char_boundary(c - 1) && &s[c - 1..c] == " "
+                    c > 0
+                        && s.is_char_boundary(c)
+                        && s.is_char_boundary(c - 1)
+                        && &s[c - 1..c] == " "
                 })
         };
         let rows = self.run(i + 1, fits);

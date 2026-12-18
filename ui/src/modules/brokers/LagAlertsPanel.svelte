@@ -147,14 +147,18 @@
     }
   }
 
+  const deletingAlertIds = new Set<string>();
   async function deleteAlert(alert: LagAlert) {
+    const active = typeof deletingAlertIds !== 'undefined' ? deletingAlertIds : null;
+    if (active?.has(alert.id)) return;
+    active?.add(alert.id);
     const cid = cluster.id;
-    const ok = await confirmer.ask(
-      `Delete the lag alert for "${alert.topic}" / "${alert.group_name}"? It stops being evaluated.`,
-      { title: 'Delete alert', confirmLabel: 'Delete', danger: true },
-    );
-    if (!ok || destroyed || cluster.id !== cid) return;
     try {
+      const ok = await confirmer.ask(
+        `Delete the lag alert for "${alert.topic}" / "${alert.group_name}"? It stops being evaluated.`,
+        { title: 'Delete alert', confirmLabel: 'Delete', danger: true },
+      );
+      if (!ok || destroyed || cluster.id !== cid) return;
       await api.del(`/brokers/clusters/${encodeURIComponent(cid)}/lag-alerts/${encodeURIComponent(alert.id)}`);
       if (destroyed || cluster.id !== cid) return;
       ++alertsSeq;
@@ -165,6 +169,8 @@
       toasts.success('Alert deleted');
     } catch (e) {
       if (!destroyed) toastError('Couldn’t delete the alert', e);
+    } finally {
+      active?.delete(alert.id);
     }
   }
 </script>

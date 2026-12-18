@@ -390,14 +390,19 @@ impl IdePluginRegistry {
             ));
         }
 
-        std::fs::create_dir_all(&self.plugins_dir)
+        tokio::fs::create_dir_all(&self.plugins_dir)
+            .await
             .map_err(|e| Error::Internal(format!("create ide-plugins dir: {e}")))?;
 
         let slug = if let Some(cat_slug) = source.strip_prefix("catalog:") {
             self.install_from_catalog(cat_slug.trim())?
         } else if source.contains("://") {
             self.install_from_git_url(source).await?
-        } else if builtin_catalog_manifest(source).is_some() && !Path::new(source).exists() {
+        } else if builtin_catalog_manifest(source).is_some()
+            && !tokio::fs::try_exists(Path::new(source))
+                .await
+                .unwrap_or(false)
+        {
             self.install_from_catalog(source)?
         } else {
             self.install_from_local_path(source)?

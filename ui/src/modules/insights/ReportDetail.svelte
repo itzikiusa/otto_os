@@ -20,6 +20,7 @@
 <svelte:window onmessage={onFrameMessage} />
 
 <script lang="ts">
+  import { getDateTimeFormat, getNumberFormat } from '../../lib/intlCache';
   import { copyWithToast } from '../../lib/clipboard';
   import { announce } from '../../lib/announce.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -154,9 +155,9 @@
   function kindLabel(k: string): string {
     return k === 'adhoc' ? 'Ad-hoc' : k ? k[0].toUpperCase() + k.slice(1) : '';
   }
-  const REPORT_DATE_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
-  const REPORT_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
-  const REPORT_INT_FMT = new Intl.NumberFormat();
+  const REPORT_DATE_FMT = getDateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+  const REPORT_FULL_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const REPORT_INT_FMT = getNumberFormat();
   const dateLabel = (iso: string): string => { const d = new Date(`${iso}T00:00:00`); return Number.isNaN(d.getTime()) ? iso : REPORT_DATE_FMT.format(d); };
   const fullDate = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : REPORT_FULL_FMT.format(d); };
   const periodText = $derived(

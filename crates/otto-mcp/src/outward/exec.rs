@@ -2802,6 +2802,47 @@ pub async fn self_delete(client: &reqwest::Client, token: &str, url: &str) -> Re
         .map_err(|e| Error::Upstream(format!("self-call: {e}")))?;
     parse_self(resp).await
 }
+/// Hard cap on a 2xx self-call response body (32 MiB) so a runaway endpoint
+/// response can never exhaust daemon memory.
+pub const MAX_SELF_OK_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Stream a 2xx self-call response body with a hard [`MAX_SELF_OK_BODY_BYTES`]
+/// cap. Transport errors or oversized bodies return `Error::Upstream` (never an
+/// empty string that would falsely parse as `{"ok": true}`).
+pub async fn read_self_ok_body(
+    mut response: reqwest::Response,
+    status: reqwest::StatusCode,
+) -> Result<String, Error> {
+    if let Some(cl) = response.content_length() {
+        if cl > MAX_SELF_OK_BODY_BYTES as u64 {
+            return Err(Error::Upstream(format!(
+                "{status}: self-call response exceeds {} MiB limit",
+                MAX_SELF_OK_BODY_BYTES / (1024 * 1024)
+            )));
+        }
+    }
+    let initial = response
+        .content_length()
+        .map(|n| (n as usize).min(1024 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| Error::Upstream(format!("{status}: reading the response failed: {e}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_SELF_OK_BODY_BYTES {
+            return Err(Error::Upstream(format!(
+                "{status}: self-call response exceeds {} MiB limit",
+                MAX_SELF_OK_BODY_BYTES / (1024 * 1024)
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| Error::Upstream(format!("{status}: non-UTF-8 response body: {e}")))
+}
+
 pub async fn parse_self(resp: reqwest::Response) -> Result<Value, Error> {
     let status = resp.status();
     if !status.is_success() {
@@ -2811,10 +2852,7 @@ pub async fn parse_self(resp: reqwest::Response) -> Result<Value, Error> {
     // A body that broke off mid-read is NOT success: an empty 2xx reads as
     // `{"ok": true}`, so a reset during a mutating call told the agent it
     // had worked.
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| Error::Upstream(format!("{status}: reading the response failed: {e}")))?;
+    let text = read_self_ok_body(resp, status).await?;
     Ok(parse_self_ok(&text))
 }
 

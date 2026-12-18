@@ -128,7 +128,7 @@ fn lookup(model: &str) -> Option<Rates> {
             *dst = src.to_ascii_lowercase();
         }
         // SAFETY: `model.is_ascii()` guarantees every byte is valid ASCII/UTF-8.
-        std::str::from_utf8(&stack_buf[..model.len()]).expect("ascii lowercase")
+        std::str::from_utf8(&stack_buf[..model.len()]).unwrap_or(model)
     } else {
         heap_buf = model.to_lowercase();
         &heap_buf

@@ -86,7 +86,7 @@ class GitStore {
   // view. `null` is an in-flight / load-attempted marker.
   statusById: Record<string, RepoStatusResp | null> = $state.raw({});
   /** Per-repo status-load failure (human text), cleared on the next success; a stale `statusById` entry stays. */
-  statusErrorById: Record<string, string> = $state({});
+  statusErrorById: Record<string, string> = $state.raw({});
 
   // ── Auto-fetch: background `git fetch` for OPEN tabs (pauses when hidden) ──
   autoFetchEnabled = $state(INITIAL_AUTO_FETCH.enabled);
@@ -474,7 +474,7 @@ class GitStore {
 
   // ── Live working-tree changes (otto-git watch.rs) ──────────────────────────
   /** Bumped per applied change so open diffs re-read content even when the file list is unchanged. */
-  liveRev: Record<string, number> = $state({});
+  liveRev: Record<string, number> = $state.raw({});
   /** Index writes have no worktree paths. Forced reads also invalidate the staged summary. */
   indexRev: Record<string, number> = $state({});
   /** Repo-relative paths covered by the latest `liveRev` bump (`null` = unknown). */
@@ -582,7 +582,7 @@ class GitStore {
   }
 
   /** Repos whose last fetch was refused for credentials (G-045): auto-fetch skips them until a manual fetch. */
-  fetchAuthRefused: Record<string, true> = $state({});
+  fetchAuthRefused: Record<string, true> = $state.raw({});
 
   private setFetchAuthRefused(repoId: string, refused: boolean): void {
     if (refused === Boolean(this.fetchAuthRefused[repoId])) return;

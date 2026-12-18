@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // Pure model of the Connections list (ConnectionsPage): one row shape for
 // saved profiles and Kafka clusters, the words each row says, the search /
 // filter, and the grouping into sections. No Svelte, no fetches — unit-tested
@@ -496,7 +497,7 @@ export type LibraryView = 'library' | 'pinned' | 'recent';
 export type DirectoryColumn = 'name' | 'kind' | 'destination' | 'environment' | 'session';
 export type DirectoryOrder = { column: DirectoryColumn; descending: boolean; sessions?: ReadonlyMap<string, string> };
 
-const DIR_COLLATOR = new Intl.Collator(undefined, { numeric: true });
+const DIR_COLLATOR = getCollator(undefined, { numeric: true });
 
 // A saved profile stays in its folder, even after pinning or opening.
 // Recent uses an ID snapshot taken at entry so opening a tab never moves

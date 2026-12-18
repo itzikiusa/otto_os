@@ -299,7 +299,7 @@
       });
       return;
     }
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !e.isComposing) {
       const target = selectableItems[Math.min(Math.max(activeIdx, 0), selectableItems.length - 1)];
       if (target) {
         e.preventDefault();

@@ -1,3 +1,4 @@
+import { safeJsonParseArray, safeJsonParseObject } from './safeJson.ts';
 // The Side panel's tabs (the right-hand panel, ⌘J) — one list for the panel's
 // icon rail (shell/RightPanel.svelte) and the ⌘K "Open <tab> panel" commands
 // (shell/App.svelte), so the two never drift. Everything here is pure
@@ -95,7 +96,7 @@ export function contextFolder(o: {
 /** Per-workspace folder picks, persisted as `{ [workspaceId]: absPath }`. */
 export function parseFolderPicks(raw: string | null): Record<string, string> {
   try {
-    const v: unknown = JSON.parse(raw ?? '{}');
+    const v: unknown = safeJsonParseObject<Record<string, unknown>>(raw, {});
     if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
     const out: Record<string, string> = {};
     for (const [k, p] of Object.entries(v as Record<string, unknown>)) {
@@ -110,7 +111,7 @@ export function parseFolderPicks(raw: string | null): Record<string, string> {
 /** Hidden shell tab ids persisted per device. */
 export function parseHiddenTabs(raw: string | null): string[] {
   try {
-    const v: unknown = JSON.parse(raw ?? '[]');
+    const v: unknown = safeJsonParseArray<unknown>(raw, []);
     return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
   } catch {
     return [];

@@ -121,15 +121,14 @@ impl SystemCli {
     }
 
     fn resolve_path(&self) -> Option<PathBuf> {
-        if let Ok(g) = self.path.lock() {
+        {
+            let g = self.path.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(p) = g.as_ref().filter(|p| p.is_file()) {
                 return Some(p.clone());
             }
         }
         let fresh = detect_candidate(self.override_path.as_deref());
-        if let Ok(mut g) = self.path.lock() {
-            *g = fresh.clone();
-        }
+        *self.path.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
         fresh
     }
 
@@ -139,10 +138,10 @@ impl SystemCli {
         addr: IpAddr,
         port: u16,
     ) -> Result<reqwest::Client, String> {
-        let key = (name.to_string(), addr, port);
-        if let Ok(g) = self.probe_client.lock() {
-            if let Some((cached_key, client)) = g.as_ref() {
-                if *cached_key == key {
+        {
+            let g = self.probe_client.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(((cached_name, cached_addr, cached_port), client)) = g.as_ref() {
+                if cached_name == name && *cached_addr == addr && *cached_port == port {
                     return Ok(client.clone());
                 }
             }
@@ -154,9 +153,8 @@ impl SystemCli {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| e.to_string())?;
-        if let Ok(mut g) = self.probe_client.lock() {
-            *g = Some((key, client.clone()));
-        }
+        *self.probe_client.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(((name.to_string(), addr, port), client.clone()));
         Ok(client)
     }
 }
@@ -168,24 +166,20 @@ impl TailscaleCli for SystemCli {
 
     fn cached_status(&self) -> Option<PhoneAccessStatus> {
         let port = daemon_port();
-        self.status_cache.lock().ok().and_then(|g| {
-            g.as_ref()
-                .filter(|(at, p, _)| *p == port && at.elapsed() < STATUS_CACHE_TTL)
-                .map(|(_, _, st)| st.clone())
-        })
+        let g = self.status_cache.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref()
+            .filter(|(at, p, _)| *p == port && at.elapsed() < STATUS_CACHE_TTL)
+            .map(|(_, _, st)| st.clone())
     }
 
     fn store_status(&self, status: &PhoneAccessStatus) {
-        if let Ok(mut g) = self.status_cache.lock() {
-            *g = Some((Instant::now(), daemon_port(), status.clone()));
-        }
+        *self.status_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), daemon_port(), status.clone()));
     }
 
     fn invalidate_status(&self) {
         self.status_gen.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut g) = self.status_cache.lock() {
-            *g = None;
-        }
+        *self.status_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn status_flight(&self) -> Option<&tokio::sync::Mutex<()>> {

@@ -58,7 +58,7 @@ class PersonalAgentsStore {
   runsByAgent: Record<string, PersonalAgentRun[]> = $state.raw({});
   /** agent_id → its last runs-load failure (human text); cleared on success. A
    *  failed load keeps the last known runs, so it never reads as "no runs yet". */
-  runsError: Record<string, string> = $state({});
+  runsError: Record<string, string> = $state.raw({});
   /** agent_id → its autonomy (main agent / proactive), loaded with the list. */
   autonomyById: Record<string, PersonalAgentAutonomy> = $state.raw({});
   /** agent_id → the hand-offs it led or worked (newest first). */

@@ -51,7 +51,7 @@
     if (v !== value) onchange(v);
   }
   function onKey(e: KeyboardEvent): void {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !e.isComposing) {
       e.preventDefault();
       (e.currentTarget as HTMLInputElement).blur();
     } else if (e.key === 'Escape') {

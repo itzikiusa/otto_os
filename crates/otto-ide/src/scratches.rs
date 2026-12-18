@@ -406,7 +406,7 @@ pub(crate) fn contains_ascii_ci_lower(haystack: &str, needle_lower: &[u8]) -> bo
     }
     let first = needle_lower[0];
     let first_hi = first.to_ascii_uppercase();
-    for i in 0..=(hb.len() - needle_lower.len()) {
+    for i in 0..=hb.len().saturating_sub(needle_lower.len()) {
         let b = hb[i];
         if (b == first || b == first_hi)
             && hb[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
@@ -432,7 +432,7 @@ pub async fn read(root: PathBuf, rel: String) -> Result<ScratchFileFull> {
             .ok()
             .filter(|m| m.is_file())
             .ok_or_else(|| Error::NotFound(format!("no scratch file `{rel}`")))?;
-        if meta.len() as usize > MAX_FILE_BYTES {
+        if meta.len() > MAX_FILE_BYTES as u64 {
             return Err(Error::Invalid("the file is larger than 5 MB".into()));
         }
         let bytes = std::fs::read(&full).map_err(|e| Error::Internal(format!("read: {e}")))?;

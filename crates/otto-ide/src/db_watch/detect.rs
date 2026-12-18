@@ -299,7 +299,8 @@ fn scan_literals(text: &str, lang: Lang) -> (Vec<Literal>, String) {
         prev_end = Some(end);
         i = end;
     }
-    let code = String::from_utf8(code).expect("comments start and end on ASCII bytes");
+    let code = String::from_utf8(code)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     (literals, code)
 }
 

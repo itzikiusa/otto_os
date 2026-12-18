@@ -96,14 +96,15 @@ fn watched_dirs_for(
     root: &Path,
     watched_files: &[(PathBuf, SystemTime, u64)],
 ) -> Vec<(PathBuf, Option<SystemTime>)> {
-    let mut dirs = Vec::with_capacity(8);
+    let mut seen: std::collections::HashSet<&Path> = std::collections::HashSet::with_capacity(16);
+    let mut dirs = Vec::with_capacity(16);
     for (file, _, _) in watched_files {
         if let Some(mut cur) = file.parent() {
             for _ in 0..4 {
                 if !cur.starts_with(root) {
                     break;
                 }
-                if !dirs.iter().any(|p: &PathBuf| p.as_path() == cur) {
+                if seen.insert(cur) {
                     dirs.push(cur.to_path_buf());
                 }
                 if cur == root {
@@ -116,7 +117,7 @@ fn watched_dirs_for(
             }
         }
     }
-    if !dirs.iter().any(|p| p.as_path() == root) {
+    if seen.insert(root) {
         dirs.push(root.to_path_buf());
     }
     dirs.into_iter()

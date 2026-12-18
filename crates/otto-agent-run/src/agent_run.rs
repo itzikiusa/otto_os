@@ -177,12 +177,20 @@ pub(crate) fn stuck_fires(idle: Duration, stuck_idle: Duration, out_exists: bool
 /// The orchestrator row's progress note: which lenses have written their file,
 /// and how many sub-agents the parent is still waiting on.
 pub(crate) fn lens_progress_note(done: &[String], total: usize, running: usize) -> String {
-    let mut s = format!("lenses {}/{total} done", done.len());
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(64 + done.len().saturating_mul(16));
+    let _ = write!(s, "lenses {}/{total} done", done.len());
     if !done.is_empty() {
-        let ticks: Vec<String> = done.iter().map(|d| format!("{d} \u{2713}")).collect();
-        s.push_str(&format!(" \u{00b7} {}", ticks.join(" ")));
+        s.push_str(" \u{00b7} ");
+        for (i, d) in done.iter().enumerate() {
+            if i > 0 {
+                s.push(' ');
+            }
+            s.push_str(d);
+            s.push_str(" \u{2713}");
+        }
     }
-    s.push_str(&format!(" \u{00b7} {running} sub-agents running"));
+    let _ = write!(s, " \u{00b7} {running} sub-agents running");
     s
 }
 

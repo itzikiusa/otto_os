@@ -203,10 +203,10 @@
   );
   const cols = $derived(pinFirst(baseCols, pinnedCols));
   const pinOffsets = $derived.by(() => {
-    const out = new Map<number, number>();
+    const out = new Map<number, number>(); const pinnedSet = new Set(pinnedCols);
     let offset = 0;
     for (const ci of cols) {
-      if (!pinnedCols.includes(ci)) break;
+      if (!pinnedSet.has(ci)) break;
       out.set(ci, offset);
       offset += widthsCh[ci] ?? MIN_CH;
     }

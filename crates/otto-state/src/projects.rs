@@ -131,9 +131,12 @@ impl Project {
             ("Artifacts", &self.artifacts),
         ] {
             if !items.is_empty() {
-                out.push_str(&format!("\n## {label}\n"));
+                out.push_str("\n## ");
+                out.push_str(label);
+                out.push('\n');
                 for item in items {
-                    out.push_str(&format!("\n- {item}"));
+                    out.push_str("\n- ");
+                    out.push_str(item);
                 }
                 out.push('\n');
             }
@@ -141,10 +144,7 @@ impl Project {
         // Legacy Swarm project text predates the edit limits. Keep launch
         // arguments bounded without changing those persisted user documents.
         if out.len() > 64 * 1024 {
-            let mut end = 64 * 1024 - 100;
-            while !out.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = out.floor_char_boundary(64 * 1024 - 100);
             out.truncate(end);
             out.push_str(
                 "\n\n[Project context shortened; open the project for the full saved content.]\n",

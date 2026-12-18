@@ -47,11 +47,15 @@ pub(super) fn str_any(v: &Value, keys: &[&str]) -> Option<String> {
 
 pub(super) fn first_line_label(s: &str) -> Option<String> {
     let line = s.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let mut out: String = line.chars().take(80).collect();
-    if line.chars().count() > 80 {
-        out.push('…');
+    match line.char_indices().nth(80) {
+        Some((end, _)) => {
+            let mut out = String::with_capacity(end + '…'.len_utf8());
+            out.push_str(&line[..end]);
+            out.push('…');
+            Some(out)
+        }
+        None => Some(line.to_string()),
     }
-    Some(out)
 }
 
 pub(super) fn extract_target_thread_ids(it: &Value) -> Vec<String> {

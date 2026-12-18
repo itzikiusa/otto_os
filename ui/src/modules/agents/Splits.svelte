@@ -131,9 +131,11 @@
   );
   const visibleLeaf = $derived(maxLeaf ?? phoneLeaf);
   const visiblePaneIds = $derived(visibleLeaf ? [visibleLeaf.ref.id] : ws.panes);
-  const broadcastTargets = $derived(
-    [...new Set(visiblePaneIds.filter((id) => id !== DB_PANE_ID && !ws.threadPanes.includes(id)))],
-  );
+  const broadcastTargets = $derived.by(() => {
+    const threadPaneSet = new Set(ws.threadPanes);
+    return [...new Set(visiblePaneIds.filter((id) => id !== DB_PANE_ID && !threadPaneSet.has(id)))];
+  });
+  const broadcastTargetSet = $derived(new Set(broadcastTargets));
 
   // The target sessions determine the workspace, including scratch. Never
   // silently skip a pane belonging to another workspace.
@@ -142,7 +144,7 @@
 
   let failedTargets = $state.raw<string[]>([]);
   let failedDraft = $state<string | null>(null);
-  const retryMissedTargets = $derived(failedTargets.filter((id) => broadcastTargets.includes(id)));
+  const retryMissedTargets = $derived(failedTargets.filter((id) => broadcastTargetSet.has(id)));
   const retryHidden = $derived(failedTargets.length > 0 && retryMissedTargets.length === 0);
 
   // Auto-disable broadcast mode when visible panes collapse to 1 or 0, or when
@@ -157,7 +159,8 @@
     const text = broadcastText.trim();
     // Zooming or switching panes must never turn a retry into a fresh broadcast.
     const intended = failedDraft === text ? [...failedTargets] : [...broadcastTargets];
-    const targets = intended.filter((id) => broadcastTargets.includes(id));
+    const targetSet = new Set(broadcastTargets);
+    const targets = intended.filter((id) => targetSet.has(id));
     if (!text || broadcastBusy || !targetWorkspace || targets.length === 0) return;
     const scope = targetWorkspace;
     broadcastBusy = true;

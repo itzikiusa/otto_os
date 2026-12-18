@@ -704,7 +704,7 @@
     const gen = typeof draftGen === 'number' ? ++draftGen : 0;
     const current = () => typeof draftGen !== 'number' || gen === draftGen;
     drafting = true; draftElapsed = 0; draftPreview = liveDraftText(repo); draftError = null; previewShown = false;
-    const tick = setInterval(() => (draftElapsed += 1), 1000);
+    const draftStartedAt = Date.now(); const tick = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) draftElapsed = Math.floor((Date.now() - draftStartedAt) / 1000); }, 1000);
     if (typeof draftTick !== 'undefined') { if (draftTick !== null) clearInterval(draftTick); draftTick = tick; }
     try {
       const d = await p;

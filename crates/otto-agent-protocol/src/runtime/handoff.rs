@@ -194,7 +194,7 @@ pub(super) fn build<'a>(
     let mut left = budget;
     let plan = open_plan(plans, &order).filter(|p| tokens(p) <= left);
     if let Some(p) = &plan {
-        left -= tokens(p);
+        left = left.saturating_sub(tokens(p));
     }
     let mut picked: Vec<String> = Vec::new();
     for (k, t) in turns.iter().enumerate().rev() {
@@ -203,10 +203,10 @@ pub(super) fn build<'a>(
         if cost > left {
             break;
         }
-        left -= cost;
+        left = left.saturating_sub(cost);
         picked.push(block);
     }
-    let omitted = turns.len() - picked.len();
+    let omitted = turns.len().saturating_sub(picked.len());
     let mut s = format!(
         "[Context handoff from {from_name}]\nYou continue a thread other agents worked on in this \
          same folder (each turn names its agent). What happened so far is below, newest turns kept. \
@@ -214,9 +214,11 @@ pub(super) fn build<'a>(
          message follows the block.\n\n"
     );
     if omitted > 0 {
-        s.push_str(&format!(
+        use std::fmt::Write as _;
+        let _ = write!(
+            s,
             "({omitted} earlier turn(s) are not included; they stay readable in the thread.)\n\n"
-        ));
+        );
     }
     if let Some(p) = plan {
         s.push_str(&p);

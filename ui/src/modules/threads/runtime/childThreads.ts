@@ -196,7 +196,11 @@ export function elapsedMs(p: RuntimeProjection | null | undefined, nowMs: number
   const turn = latestTurn(p);
   const live = turn?.status === 'running' || turn?.status === 'pending';
   const end = live ? nowMs : Date.parse(turn?.completed_at ?? '');
-  const ms = (Number.isFinite(end) ? end : nowMs) - Math.min(...starts);
+  let minStart = Infinity;
+  for (let i = 0; i < starts.length; i++) {
+    if (starts[i] < minStart) minStart = starts[i];
+  }
+  const ms = (Number.isFinite(end) ? end : nowMs) - minStart;
   return ms >= 0 ? ms : null;
 }
 

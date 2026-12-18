@@ -176,23 +176,42 @@ fn sanitize_workspace_id(ws: &str) -> String {
 
 /// Render a memory as an Obsidian note: frontmatter + wikilinks + body.
 pub fn to_markdown(m: &Memory, links: &[String]) -> String {
-    let mut s = String::from("---\n");
-    s.push_str(&format!("id: {}\n", yaml_scalar(&m.id)));
-    s.push_str(&format!("kind: {}\n", yaml_scalar(&m.kind)));
-    s.push_str(&format!("collection: {}\n", yaml_scalar(&m.collection)));
-    s.push_str(&format!("scope: {}\n", yaml_scalar(m.scope.as_str())));
-    s.push_str(&format!("source_kind: {}\n", yaml_scalar(&m.source_kind)));
+    let mut s = String::with_capacity(256 + m.body.len() + m.title.len());
+    s.push_str("---\nid: ");
+    s.push_str(&yaml_scalar(&m.id));
+    s.push_str("\nkind: ");
+    s.push_str(&yaml_scalar(&m.kind));
+    s.push_str("\ncollection: ");
+    s.push_str(&yaml_scalar(&m.collection));
+    s.push_str("\nscope: ");
+    s.push_str(&yaml_scalar(m.scope.as_str()));
+    s.push_str("\nsource_kind: ");
+    s.push_str(&yaml_scalar(&m.source_kind));
     if let Some(sr) = &m.source_ref {
-        s.push_str(&format!("source_ref: {}\n", yaml_scalar(sr)));
+        s.push_str("\nsource_ref: ");
+        s.push_str(&yaml_scalar(sr));
     }
-    s.push_str(&format!("visibility: {}\n", yaml_scalar(&m.visibility)));
-    let tags: Vec<String> = m.tags.iter().map(|t| yaml_scalar(t)).collect();
-    s.push_str(&format!("tags: [{}]\n", tags.join(", ")));
-    s.push_str(&format!("title: {}\n", yaml_scalar(&m.title)));
-    s.push_str("---\n\n");
+    s.push_str("\nvisibility: ");
+    s.push_str(&yaml_scalar(&m.visibility));
+    s.push_str("\ntags: [");
+    for (idx, t) in m.tags.iter().enumerate() {
+        if idx > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&yaml_scalar(t));
+    }
+    s.push_str("]\ntitle: ");
+    s.push_str(&yaml_scalar(&m.title));
+    s.push_str("\n---\n\n");
     if !links.is_empty() {
-        let joined: Vec<String> = links.iter().map(|l| format!("[[{l}]]")).collect();
-        s.push_str(&joined.join(" "));
+        for (idx, l) in links.iter().enumerate() {
+            if idx > 0 {
+                s.push(' ');
+            }
+            s.push_str("[[");
+            s.push_str(l);
+            s.push_str("]]");
+        }
         s.push_str("\n\n");
     }
     s.push_str(&m.body);

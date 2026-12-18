@@ -84,10 +84,7 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut cut = max_bytes;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
+    let cut = s.floor_char_boundary(max_bytes);
     let mut out = String::with_capacity(cut + 16);
     out.push_str(&s[..cut]);
     out.push_str("... [truncated]");

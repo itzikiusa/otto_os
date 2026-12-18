@@ -185,11 +185,11 @@ pub(crate) fn rewrite(path: &Path, common: &Path, requested: &str) -> Result<Rew
         )
         .map_err(|e| failure("pin recovery object (original stash unchanged)", e))?;
     }
-    let new_target = log
+    let first = log
         .get(0)
-        .expect("nonempty after removing one of multiple entries")
-        .id_new();
-    let who = log.get(0).expect("nonempty reflog").committer().to_owned();
+        .ok_or_else(|| failure("read updated stash reflog", "empty reflog"))?;
+    let new_target = first.id_new();
+    let who = first.committer().to_owned();
     tx.set_target(STASH, new_target, Some(&who), "Otto stash drop")
         .map_err(|e| failure("set target", e))?;
     tx.set_reflog(STASH, log)
@@ -275,7 +275,7 @@ pub(crate) fn recover(
     }
     let who = log
         .get(0)
-        .expect("validated nonempty recovery history")
+        .ok_or_else(|| failure("read recovery reflog", "empty reflog"))?
         .committer()
         .to_owned();
     tx.set_target(
@@ -360,7 +360,10 @@ async fn cleanup(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(failure("remove completed recovery record", e)),
         }
-        std::fs::File::open(record.parent().expect("journal has parent"))
+        let parent = record
+            .parent()
+            .ok_or_else(|| failure("sync completed recovery", "journal has no parent dir"))?;
+        std::fs::File::open(parent)
             .and_then(|f| f.sync_all())
             .map_err(|e| failure("sync completed recovery", e))
     })
@@ -416,8 +419,15 @@ async fn delete_singleton(
         .spawn()
         .map_err(|e| failure("prepare final deletion", e))?;
     let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        let mut input = child.stdin.take().expect("piped stdin");
-        let mut output = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| failure("prepare final deletion", "piped stdin unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| failure("prepare final deletion", "piped stdout unavailable"))?;
+        let mut output = BufReader::new(stdout).lines();
         input
             .write_all(
                 format!("start\noption no-deref\ndelete {STASH} {expected}\nprepare\n").as_bytes(),

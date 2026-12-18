@@ -1,3 +1,4 @@
+import { safeJsonParse, safeJsonParseArray } from '../../safeJson.ts';
 // curl import / export for the API client. Split out of apiClient.svelte.ts
 // (arch-6-03): `toCurl` is pure (a draft → a shell command, secrets masked);
 // `importCurl` asks the daemon to parse a command and places the result as a
@@ -140,13 +141,13 @@ export function toCurl(draft: ApiDraft): string {
       }
       let variables: unknown = {};
       if (draft.graphql_variables?.trim()) {
-        try { variables = JSON.parse(draft.graphql_variables); } catch { /* fallback empty */ }
+        variables = safeJsonParse<unknown>(draft.graphql_variables, {});
       }
       parts.push('--data', sh(JSON.stringify({ query: draft.body, variables })));
     } else if (draft.body_mode === 'multipart') {
       // multipart/form-data → -F per field; files as -F key=@filename.
       try {
-        const rows = JSON.parse(draft.body) as { key: string; type?: string; value: string; filename?: string }[];
+        const rows = safeJsonParseArray<{ key: string; type?: string; value: string; filename?: string }>(draft.body, []);
         for (const r of rows) {
           if (!r.key) continue;
           if (r.type === 'file') parts.push('-F', sh(`${r.key}=@${r.filename || 'file'}`));

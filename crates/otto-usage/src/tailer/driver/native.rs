@@ -58,13 +58,19 @@ impl<V: Clone> BoundedLru<V> {
         if self.entries.len() <= target {
             return;
         }
-        let drop_n = self.entries.len() - target;
+        if target == 0 {
+            self.entries.clear();
+            return;
+        }
+        let drop_n = self.entries.len().saturating_sub(target);
         let mut by_age: Vec<(u64, String)> = self
             .entries
             .iter()
             .map(|(k, (_, t))| (*t, k.clone()))
             .collect();
-        by_age.select_nth_unstable_by_key(drop_n, |(t, _)| *t);
+        if drop_n < by_age.len() {
+            by_age.select_nth_unstable_by_key(drop_n, |(t, _)| *t);
+        }
         for (_, k) in by_age.into_iter().take(drop_n) {
             self.entries.remove(&k);
         }
@@ -1056,5 +1062,18 @@ mod tests {
         let found = agy::stat_paths(vec![db.clone(), wal, dir.path().join("ignored.txt")]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, db);
+    }
+
+    #[test]
+    fn bounded_lru_zero_cap_evicts_without_panic() {
+        let mut cache: BoundedLru<i32> = BoundedLru {
+            cap: 0,
+            tick: 0,
+            entries: HashMap::new(),
+        };
+        cache.insert("k1".into(), 1);
+        cache.insert("k2".into(), 2);
+        assert!(cache.get("k1").is_none());
+        assert!(cache.get("k2").is_none());
     }
 }

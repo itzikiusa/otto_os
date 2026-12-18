@@ -681,8 +681,9 @@ pub(crate) fn might_contain_py_framework_sink(src: &str) -> bool {
         "sh.sh(",
         "getstatusoutput",
         "getoutput",
-        // Deserialization, XML, LDAP & weak crypto
+        // Deserialization, XML, LDAP, TLS & weak crypto
         "pickle",
+        "cPickle",
         "cloudpickle",
         "dill.",
         "marshal",
@@ -697,6 +698,11 @@ pub(crate) fn might_contain_py_framework_sink(src: &str) -> bool {
         "torch.load",
         "lxml",
         "ldap",
+        "verify=",
+        "_create_unverified_context",
+        "CERT_NONE",
+        "ssl=False",
+        "hashlib",
         "MD5",
         "SHA1",
         "SHA.new",

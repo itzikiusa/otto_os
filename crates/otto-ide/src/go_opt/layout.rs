@@ -156,15 +156,25 @@ pub fn reorder_edit(src: &str, s: &ProbeStruct, order: &[usize]) -> Option<GoReo
         b
     };
     let mut out: Vec<&str> = order.iter().flat_map(|&i| block(i)).collect();
-    out.extend(
-        (f[f.len() - 1].end_line + 1..s.close_line)
-            .filter_map(line)
-            .filter(|l| !l.trim().is_empty()),
-    );
-    let join = |v: &[&str]| v.iter().map(|l| format!("{l}\n")).collect::<String>();
+    if let Some(last_field) = f.last() {
+        out.extend(
+            (last_field.end_line.saturating_add(1)..s.close_line)
+                .filter_map(line)
+                .filter(|l| !l.trim().is_empty()),
+        );
+    }
+    let join = |v: &[&str]| {
+        let total: usize = v.iter().map(|l| l.len() + 1).sum();
+        let mut s = String::with_capacity(total);
+        for l in v {
+            s.push_str(l);
+            s.push('\n');
+        }
+        s
+    };
     Some(GoReorderEdit {
-        start_line: s.open_line + 1,
-        end_line: s.close_line - 1,
+        start_line: s.open_line.saturating_add(1),
+        end_line: s.close_line.saturating_sub(1),
         old_text: join(&body),
         new_text: join(&out),
     })
@@ -263,8 +273,9 @@ pub async fn run_structs(
     .await
     .map_err(|e| Error::Internal(format!("struct layout worker: {e}")))?;
     items.sort_by(|a, b| {
-        (b.size - b.optimal_size)
-            .cmp(&(a.size - a.optimal_size))
+        b.size
+            .saturating_sub(b.optimal_size)
+            .cmp(&a.size.saturating_sub(a.optimal_size))
             .then(a.path.cmp(&b.path))
     });
     Ok(GoStructsResp {

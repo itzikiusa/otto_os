@@ -129,7 +129,7 @@ class AwsStore {
 
   /** account id → last permission probe (seeded from the account row). */
   permissions: Record<Id, AwsPermissions> = $state.raw({});
-  permLoading: Record<Id, boolean> = $state({});
+  permLoading: Record<Id, boolean> = $state.raw({});
 
   /** The open "Sign in" sheet — the `aws sso login` PTY session for an account. */
   login: { accountId: Id; sessionId: Id } | null = $state(null);

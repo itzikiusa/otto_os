@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from '../safeJson.ts';
 // ESLint in the IDE editor (pure helpers; the client is cm-ide-eslint.ts). The daemon runs
 // `vscode-eslint-language-server` (from vscode-langservers-extracted) once per package that
 // lists eslint, with the project's own node_modules/eslint, and only for a trusted project
@@ -27,7 +28,7 @@ export function eslintLanguageId(path: string): string | null {
 export function packageListsEslint(text: string | null): boolean {
   if (!text) return false;
   try {
-    const pkg = JSON.parse(text) as { dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> };
+    const pkg = safeJsonParseObject<{ dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> }>(text, {});
     return Boolean(pkg?.dependencies?.eslint ?? pkg?.devDependencies?.eslint);
   } catch {
     return false;

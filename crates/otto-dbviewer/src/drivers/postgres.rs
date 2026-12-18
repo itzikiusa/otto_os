@@ -1819,18 +1819,24 @@ fn format_table_ddl(
                 line.push_str(" NOT NULL");
             }
             if let Some(d) = &c.default {
-                line.push_str(&format!(" DEFAULT {d}"));
+                line.push_str(" DEFAULT ");
+                line.push_str(d);
             }
             line
         })
         .collect();
     out.push_str(&col_lines.join(",\n"));
     for (name, def) in cons {
-        out.push_str(&format!(",\n    CONSTRAINT {} {}", quote_ident(name), def));
+        out.push_str(",\n    CONSTRAINT ");
+        out.push_str(&quote_ident(name));
+        out.push(' ');
+        out.push_str(def);
     }
     out.push_str("\n);");
     for (def,) in idx {
-        out.push_str(&format!("\n{def};"));
+        out.push('\n');
+        out.push_str(def);
+        out.push(';');
     }
     out
 }
@@ -2725,20 +2731,22 @@ fn raw_cell_fallback(
 /// shape; `PT0S` when zero). Months/days stay separate — Postgres does not
 /// normalize them into each other.
 fn interval_to_string(i: &sqlx::postgres::types::PgInterval) -> String {
-    let mut out = String::from("P");
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(24);
+    out.push('P');
     if i.months != 0 {
-        out.push_str(&format!("{}M", i.months));
+        let _ = write!(out, "{}M", i.months);
     }
     if i.days != 0 {
-        out.push_str(&format!("{}D", i.days));
+        let _ = write!(out, "{}D", i.days);
     }
     if i.microseconds != 0 || (i.months == 0 && i.days == 0) {
         let secs = i.microseconds as f64 / 1_000_000.0;
         // Trim trailing zeros for whole-second values (PT90S not PT90.000000S).
         if (secs - secs.trunc()).abs() < f64::EPSILON {
-            out.push_str(&format!("T{}S", secs as i64));
+            let _ = write!(out, "T{}S", secs as i64);
         } else {
-            out.push_str(&format!("T{secs}S"));
+            let _ = write!(out, "T{secs}S");
         }
     }
     out

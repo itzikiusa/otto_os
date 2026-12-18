@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use otto_core::{Error, Result};
@@ -307,29 +306,33 @@ fn karma_builder(ng_root: &Path, spec: Option<&str>) -> Result<bool> {
 
 /// Karma's URL in an `ng test` output line.
 fn karma_url(line: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"https?://(?:localhost|127\.0\.0\.1):\d+/").expect("static karma url regex")
     });
-    re.find(line).map(|m| m.as_str().to_string())
+    RE.find(line).map(|m| m.as_str().to_string())
 }
 
 fn strip_ansi(line: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").expect("static ansi regex"));
-    re.replace_all(line, "").into_owned()
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").expect("static ansi regex")
+    });
+    RE.replace_all(line, "").into_owned()
 }
 
 /// The `debug.html` URL that runs the spec `full_name` (a suite runs all of its specs).
 fn karma_debug_url(base: &str, full_name: Option<&str>) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut url = format!("{}/debug.html", base.trim_end_matches('/'));
     if let Some(name) = full_name.filter(|n| !n.is_empty()) {
+        url.reserve(6 + name.len());
         url.push_str("?spec=");
         for b in name.bytes() {
             if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
                 url.push(char::from(b));
             } else {
-                url.push_str(&format!("%{b:02X}"));
+                url.push('%');
+                url.push(HEX[(b >> 4) as usize] as char);
+                url.push(HEX[(b & 0x0f) as usize] as char);
             }
         }
     }

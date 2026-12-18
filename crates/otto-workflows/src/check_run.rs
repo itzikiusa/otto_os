@@ -586,7 +586,7 @@ fn decision(
     by: &str,
 ) -> otto_core::Result<(Parked, HumanEntry)> {
     let evidence = evidence.trim();
-    if evidence.is_empty() || evidence.chars().count() > 2_000 {
+    if evidence.is_empty() || evidence.chars().nth(2_000).is_some() {
         return Err(otto_core::Error::Invalid(
             "evidence must be 1 to 2,000 characters".into(),
         ));

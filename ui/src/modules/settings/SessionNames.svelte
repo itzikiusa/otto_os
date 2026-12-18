@@ -64,7 +64,7 @@
       const next = await api.get<NameThemesResp>('/name-themes');
       if (!current()) return;
       resp = next;
-      loadedAt = typeof SN_TIME_FMT !== 'undefined' ? SN_TIME_FMT.format(new Date()) : new Date().toLocaleString();
+      loadedAt = typeof SN_TIME_FMT !== 'undefined' ? SN_TIME_FMT.format(new Date()) : new Date().toISOString();
     } catch (e) {
       if (current()) loadError = loadErrorText(e);
     } finally {
@@ -80,7 +80,7 @@
     if (resp) resp.active = id; // optimistic
     try {
       resp = await api.put<NameThemesResp>('/name-themes/active', { theme_id: id });
-      loadedAt = typeof SN_TIME_FMT !== 'undefined' ? SN_TIME_FMT.format(new Date()) : new Date().toLocaleString();
+      loadedAt = typeof SN_TIME_FMT !== 'undefined' ? SN_TIME_FMT.format(new Date()) : new Date().toISOString();
     } catch (e) {
       if (resp && prev) resp.active = prev; // revert
       toasts.error("Couldn’t switch the name theme", loadErrorText(e));

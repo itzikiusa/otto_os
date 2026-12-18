@@ -862,11 +862,11 @@ fn parse_rfc3339_unix_secs(raw: &str) -> Option<f64> {
         0
     } else if rest.len() == 6 && (rest.starts_with('+') || rest.starts_with('-')) {
         let sign = if rest.starts_with('+') { 1 } else { -1 };
-        if rest.as_bytes()[3] != b':' {
+        if rest.as_bytes().get(3) != Some(&b':') {
             return None;
         }
-        let oh: i64 = rest[1..3].parse().ok()?;
-        let om: i64 = rest[4..6].parse().ok()?;
+        let oh: i64 = rest.get(1..3)?.parse().ok()?;
+        let om: i64 = rest.get(4..6)?.parse().ok()?;
         if oh > 23 || om > 59 {
             return None;
         }
@@ -1156,5 +1156,12 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].memory.id, saved[0].id);
+    }
+
+    #[test]
+    fn parse_iso_timestamp_rejects_malformed_utf8_tz_without_panic() {
+        assert!(parse_rfc3339_unix_secs("2026-01-02T03:04:05+é:00").is_none());
+        assert!(parse_rfc3339_unix_secs("2026-01-02T03:04:05+00:é").is_none());
+        assert!(parse_rfc3339_unix_secs("2026-01-02T03:04:05+02:30").is_some());
     }
 }

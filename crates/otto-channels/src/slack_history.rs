@@ -57,10 +57,16 @@ fn render(messages: &[Msg]) -> String {
             .as_deref()
             .or(m.user.as_deref())
             .unwrap_or("bot");
-        out.push_str(&format!("\n## {} · {}\n\n", m.time, data_text(author)));
+        out.push_str("\n## ");
+        out.push_str(&m.time);
+        out.push_str(" · ");
+        out.push_str(&data_text(author));
+        out.push_str("\n\n");
         out.push_str(&data_text(&m.text));
         for f in &m.files {
-            out.push_str(&format!("\n[attachment: {}]", data_text(f)));
+            out.push_str("\n[attachment: ");
+            out.push_str(&data_text(f));
+            out.push(']');
         }
         out.push('\n');
     }

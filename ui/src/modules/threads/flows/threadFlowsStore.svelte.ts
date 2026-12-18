@@ -235,12 +235,14 @@ class ThreadFlowsStore {
     if (this.presetsError && this.presetsFor !== undefined) void this.loadPresets(this.presetsFor, true);
   }
 
+  #presetsReqId = 0;
   async loadPresets(workspaceId: string | null, force = false): Promise<void> {
     this.live();
     // Once per workspace unless forced (Retry, a reset): callers are $effects,
     // and re-checking presets/presetsLoading here re-ran them into a request
     // loop whenever the load failed.
     if (!force && this.presetsFor === workspaceId) return;
+    const reqId = ++this.#presetsReqId;
     // Another workspace's presets (and shortcuts) never stand in for this one's.
     if (this.presetsFor !== workspaceId) this.presets = [];
     this.presetsFor = workspaceId;
@@ -248,11 +250,11 @@ class ThreadFlowsStore {
     this.presetsError = null;
     try {
       const { presets } = await flowsApi.listFlowPresets(workspaceId);
-      if (this.presetsFor === workspaceId) this.presets = presets;
+      if (reqId === this.#presetsReqId && this.presetsFor === workspaceId) this.presets = presets;
     } catch (e) {
-      if (this.presetsFor === workspaceId) this.presetsError = loadErrorText(e);
+      if (reqId === this.#presetsReqId && this.presetsFor === workspaceId) this.presetsError = loadErrorText(e);
     } finally {
-      if (this.presetsFor === workspaceId) this.presetsLoading = false;
+      if (reqId === this.#presetsReqId && this.presetsFor === workspaceId) this.presetsLoading = false;
     }
   }
 

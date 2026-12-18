@@ -135,7 +135,7 @@ fn balanced_object_spans(text: &str) -> impl Iterator<Item = &str> {
                     depth += 1;
                 }
                 b'}' if depth > 0 => {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                     if depth == 0 {
                         // `{`/`}` are ASCII, so both ends are char boundaries.
                         return start.map(|s| &text[s..i]);

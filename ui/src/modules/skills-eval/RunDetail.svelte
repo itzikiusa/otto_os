@@ -1,5 +1,6 @@
 <script lang="ts">
-  const RD_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const RD_TIME_FMT = getDateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtPollTime = (ms: number): string => { if (!Number.isFinite(ms)) return ''; const d = new Date(ms); return Number.isNaN(d.getTime()) ? '' : RD_TIME_FMT.format(d); };
   import { announce } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';

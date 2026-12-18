@@ -53,6 +53,7 @@ pub fn code_actions(p: &Parsed, uri: &str, params: &Value) -> Vec<Value> {
         json!({ "changes": { uri: edits } })
     };
     let mut out: Vec<Value> = Vec::new();
+    let mut seen_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
     for f in check(p) {
         let (start, end) = (p.lsp_position(f.span.start).0, p.lsp_position(f.span.end).0);
         if end < first || start > last || !(asked.is_empty() || asked.contains(&f.rule)) {
@@ -79,7 +80,8 @@ pub fn code_actions(p: &Parsed, uri: &str, params: &Value) -> Vec<Value> {
             "kind": "quickfix", "diagnostics": diags, "edit": edit(&[suppress_edit(p, &f)]),
         });
         for a in action.into_iter().chain([suppress]) {
-            if !out.iter().any(|o| o["title"] == a["title"]) {
+            let title_key = a["title"].as_str().unwrap_or_default();
+            if seen_titles.insert(title_key.to_string()) {
                 out.push(a);
             }
         }

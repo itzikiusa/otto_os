@@ -107,6 +107,7 @@
   }
 
   async function save(): Promise<void> {
+    if (busy) return;
     busy = true;
     error = '';
     try {
@@ -136,18 +137,23 @@
     }
   }
 
+  const removingIds = new Set<string>();
   async function remove(c: JenkinsController): Promise<void> {
-    const ok = await confirmer.ask(
-      `Remove “${c.name}”? Otto forgets the controller and deletes its API token from the Keychain. Nothing changes in Jenkins.`,
-      { title: 'Remove controller', confirmLabel: 'Remove', danger: true },
-    );
-    if (!ok) return;
+    if (removingIds.has(c.id)) return;
+    removingIds.add(c.id);
     try {
+      const ok = await confirmer.ask(
+        `Remove “${c.name}”? Otto forgets the controller and deletes its API token from the Keychain. Nothing changes in Jenkins.`,
+        { title: 'Remove controller', confirmLabel: 'Remove', danger: true },
+      );
+      if (!ok) return;
       await jenkinsApi.deleteController(c.id);
       toasts.success('Controller removed', c.name);
       onchange();
     } catch (e) {
       toasts.error('Couldn’t remove the controller', loadErrorText(e));
+    } finally {
+      removingIds.delete(c.id);
     }
   }
 

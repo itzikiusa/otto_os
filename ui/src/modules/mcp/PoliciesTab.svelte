@@ -71,18 +71,23 @@
     formOpen = true;
   }
 
+  const removingPolicyIds = new Set<string>();
   async function remove(p: McpPolicy): Promise<void> {
+    if (removingPolicyIds.has(p.id)) return;
+    removingPolicyIds.add(p.id);
     const targetWs = wsId;
-    if (!(await confirmer.ask(`Delete policy "${p.name}"?`, { title: 'Delete policy', danger: true, confirmLabel: 'Delete' })))
-      return;
-    if (destroyed || wsId !== targetWs) return;
     try {
+      if (!(await confirmer.ask(`Delete policy "${p.name}"?`, { title: 'Delete policy', danger: true, confirmLabel: 'Delete' })))
+        return;
+      if (destroyed || wsId !== targetWs) return;
       await mcpCpApi.cpDeletePolicy(p.id);
       if (destroyed) return;
       toasts.success('Policy deleted', p.name);
       if (wsId === targetWs) await load();
     } catch (e) {
       if (!destroyed) toastError('Couldn’t delete', e);
+    } finally {
+      removingPolicyIds.delete(p.id);
     }
   }
 

@@ -59,8 +59,8 @@
   });
   let pollCount = $state(0);
   const MAX_POLLS = 90;
-  let historyExpanded: Record<number, boolean> = $state({});
-  let checked: Record<string, boolean> = $state({});
+  let historyExpanded: Record<number, boolean> = $state.raw({});
+  let checked: Record<string, boolean> = $state.raw({});
   let showConfig = $state(false);
   let repoCfg: RepoReviewConfigResp | null = $state(null);
   const repoCfgBadge = $derived(repoReviewConfigBadge(repoCfg));

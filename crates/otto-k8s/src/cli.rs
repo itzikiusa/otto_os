@@ -472,6 +472,9 @@ pub fn redact(s: &str) -> String {
 /// words, so `token=AKIA…` or `(AKIA…)` would slip through. EKS token errors
 /// from the `aws eks get-token` exec plugin do embed them.
 pub fn strip_aws_keys(s: &str) -> String {
+    if !s.contains("AKIA") && !s.contains("ASIA") {
+        return s.to_string();
+    }
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -487,7 +490,9 @@ pub fn strip_aws_keys(s: &str) -> String {
             i += 20;
         } else {
             // Advance one UTF-8 scalar.
-            let ch = s[i..].chars().next().expect("char");
+            let Some(ch) = s[i..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -923,7 +928,8 @@ fn kubeconfig_api_prefix(
     let ctx_key = context_name.trim().to_string();
     let key = (existing.clone(), ctx_key.clone());
 
-    if let Ok(guard) = cache.lock() {
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = guard.get(&key) {
             return cached.clone();
         }
@@ -935,7 +941,8 @@ fn kubeconfig_api_prefix(
         .collect();
     let prefix = server_path_prefix_from_yamls(&yamls, &ctx_key).unwrap_or_default();
 
-    if let Ok(mut guard) = cache.lock() {
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() > 128 {
             guard.clear();
         }

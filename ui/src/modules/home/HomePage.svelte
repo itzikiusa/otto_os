@@ -40,6 +40,14 @@
 
   const can = (f: Parameters<typeof auth.can>[0]): boolean => auth.can(f, 'view');
   const kinds = $derived(HOME_KINDS.filter((k) => can(k.feature)));
+  const boxesByKind = $derived.by(() => {
+    const map = new Map<string, NonNullable<typeof home.active>['boxes']>();
+    for (const b of home.active?.boxes ?? []) {
+      const list = map.get(b.kind);
+      if (list) list.push(b); else map.set(b.kind, [b]);
+    }
+    return map;
+  });
 
   // First visit seeds a sensible view — only once the RBAC snapshot and the
   // workspace are in, so the seed reflects what this user can see and which
@@ -437,7 +445,7 @@
   <Modal title="Add widget" width={520} onclose={() => (picking = false)}>
     <div class="kinds">
       {#each kinds as k (k.kind)}
-        {@const copies = home.active?.boxes.filter(b => b.kind === k.kind) ?? []}
+        {@const copies = boxesByKind.get(k.kind) ?? []}
         <div class="widget-choice">
           <button class="kind" disabled={full} onclick={() => addBox(k.kind)}>
             <span class="ki"><Icon name={k.icon} size={16} /></span>

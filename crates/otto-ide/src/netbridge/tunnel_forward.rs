@@ -208,20 +208,24 @@ impl NetBridgeInstance {
 
         let mut guard = slot.lock().await;
         if let Some(existing) = guard.as_ref() {
-            if existing.sock_path.exists() {
+            if tokio::fs::try_exists(&existing.sock_path)
+                .await
+                .unwrap_or(false)
+            {
                 return Ok(existing.sock_path.clone());
             }
         }
 
         let seq = self.next_relay_seq.fetch_add(1, Ordering::Relaxed);
         let sock_path = self.sock_dir.path().join(format!("s{seq}.sock"));
-        let _ = std::fs::remove_file(&sock_path);
+        let _ = tokio::fs::remove_file(&sock_path).await;
         let listener = UnixListener::bind(&sock_path)
             .map_err(|e| Error::Internal(format!("bind SSH unix relay: {e}")))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+            let _ = tokio::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+                .await;
         }
         let rhost = remote_host.to_string();
         let weak_inst = Arc::downgrade(self);
@@ -294,20 +298,24 @@ impl NetBridgeInstance {
 
         let mut guard = slot.lock().await;
         if let Some(existing) = guard.as_ref() {
-            if existing.sock_path.exists() {
+            if tokio::fs::try_exists(&existing.sock_path)
+                .await
+                .unwrap_or(false)
+            {
                 return Ok(existing.sock_path.clone());
             }
         }
 
         let seq = self.next_relay_seq.fetch_add(1, Ordering::Relaxed);
         let sock_path = self.sock_dir.path().join(format!("d{seq}.sock"));
-        let _ = std::fs::remove_file(&sock_path);
+        let _ = tokio::fs::remove_file(&sock_path).await;
         let listener = UnixListener::bind(&sock_path)
             .map_err(|e| Error::Internal(format!("bind direct unix relay: {e}")))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+            let _ = tokio::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+                .await;
         }
         let target_host = host.to_string();
         let weak_inst = Arc::downgrade(self);

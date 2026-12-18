@@ -84,16 +84,49 @@ pub enum Severity {
 impl<'de> Deserialize<'de> for Severity {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let raw = Option::<String>::deserialize(d)?.unwrap_or_default();
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "minor" | "medium" | "moderate" | "warning" | "warn" | "p2" => Ok(Self::Minor),
-            "blocker" | "critical" | "p0" | "fatal" => Ok(Self::Blocker),
-            "major" | "high" | "error" | "p1" => Ok(Self::Major),
-            "note" | "low" | "info" | "informational" | "nit" | "suggestion" | "p3" | "p4"
-            | "trivial" | "style" => Ok(Self::Note),
-            "showstopper" | "severe" | "sev0" | "sev1" => Ok(Self::Blocker),
-            "important" | "sev2" => Ok(Self::Major),
+        let s = raw.trim();
+        if s.is_empty()
+            || s.eq_ignore_ascii_case("minor")
+            || s.eq_ignore_ascii_case("medium")
+            || s.eq_ignore_ascii_case("moderate")
+            || s.eq_ignore_ascii_case("warning")
+            || s.eq_ignore_ascii_case("warn")
+            || s.eq_ignore_ascii_case("p2")
+        {
+            Ok(Self::Minor)
+        } else if s.eq_ignore_ascii_case("blocker")
+            || s.eq_ignore_ascii_case("critical")
+            || s.eq_ignore_ascii_case("p0")
+            || s.eq_ignore_ascii_case("fatal")
+            || s.eq_ignore_ascii_case("showstopper")
+            || s.eq_ignore_ascii_case("severe")
+            || s.eq_ignore_ascii_case("sev0")
+            || s.eq_ignore_ascii_case("sev1")
+        {
+            Ok(Self::Blocker)
+        } else if s.eq_ignore_ascii_case("major")
+            || s.eq_ignore_ascii_case("high")
+            || s.eq_ignore_ascii_case("error")
+            || s.eq_ignore_ascii_case("p1")
+            || s.eq_ignore_ascii_case("important")
+            || s.eq_ignore_ascii_case("sev2")
+        {
+            Ok(Self::Major)
+        } else if s.eq_ignore_ascii_case("note")
+            || s.eq_ignore_ascii_case("low")
+            || s.eq_ignore_ascii_case("info")
+            || s.eq_ignore_ascii_case("informational")
+            || s.eq_ignore_ascii_case("nit")
+            || s.eq_ignore_ascii_case("suggestion")
+            || s.eq_ignore_ascii_case("p3")
+            || s.eq_ignore_ascii_case("p4")
+            || s.eq_ignore_ascii_case("trivial")
+            || s.eq_ignore_ascii_case("style")
+        {
+            Ok(Self::Note)
+        } else {
             // An unfamiliar label must not discard the whole agent report.
-            _ => Ok(Self::Minor),
+            Ok(Self::Minor)
         }
     }
 }

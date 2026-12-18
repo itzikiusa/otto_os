@@ -1,3 +1,4 @@
+import { getCollator, getDateTimeFormat } from '../../lib/intlCache.ts';
 // Cadence form helpers shared by the Schedules tab — same schedule_json shape
 // as scheduled tasks (`{cadence:'interval'|'daily'|'weekly'|'cron'|'once', …}`).
 
@@ -90,7 +91,7 @@ export function daysOf(s: Record<string, unknown>): { days: number[]; at: string
 let cadenceCollator: Intl.Collator | null | undefined;
 function compareCadenceKey(a: string, b: string): number {
   if (cadenceCollator === undefined) {
-    cadenceCollator = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function' ? new Intl.Collator() : null;
+    cadenceCollator = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function' ? getCollator() : null;
   }
   return cadenceCollator ? cadenceCollator.compare(a, b) : a.localeCompare(b);
 }
@@ -120,7 +121,7 @@ const TZ_FMT_CACHE_MAX = 64;
 function tzFormatter(tz: string): Intl.DateTimeFormat {
   let fmt = tzFmtCache.get(tz);
   if (!fmt) {
-    fmt = new Intl.DateTimeFormat('en-US', {
+    fmt = getDateTimeFormat('en-US', {
       timeZone: tz,
       hourCycle: 'h23',
       year: 'numeric',

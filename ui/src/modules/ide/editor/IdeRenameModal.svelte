@@ -68,7 +68,7 @@
           placeholder="New identifier name…"
           bind:value={ide.renameState.newName}
           onkeydown={(e) => {
-            if (e.key === 'Enter' && !ide.renameState.loading && ide.renameState.newName.trim()) {
+            if (e.key === 'Enter' && !e.isComposing && !ide.renameState.loading && ide.renameState.newName.trim()) {
               e.preventDefault();
               void runRenameAction(previewed ? 'apply' : 'preview');
             }

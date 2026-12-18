@@ -867,7 +867,7 @@ impl Stage<'_> {
                 if len >= share {
                     break;
                 }
-                budget -= len;
+                budget = budget.saturating_sub(len);
             }
             let mut prompt =
                 "Reconcile the plans below and produce a single evidence-based plan.\n".to_string();

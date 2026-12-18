@@ -440,23 +440,26 @@ fn scan_maven_tree(
     );
 
     let mut plugins = Vec::new();
+    let mut seen_plugins = std::collections::HashSet::new();
     static RE_PLUG: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)<plugin>(.*?)</plugin>").expect("valid static regex"));
     let plug_re = &*RE_PLUG;
     for cap in plug_re.captures_iter(&stripped) {
         if let Some(aid) = extract_tag_text(&cap[1], "artifactId").filter(|s| !s.is_empty()) {
-            let clean = aid
-                .trim_start_matches("maven-")
-                .trim_end_matches("-plugin")
-                .to_string();
-            let label = if clean.is_empty() { aid } else { clean };
-            if !plugins.contains(&label) {
+            let clean = aid.trim_start_matches("maven-").trim_end_matches("-plugin");
+            let label = if clean.is_empty() {
+                aid
+            } else {
+                clean.to_string()
+            };
+            if seen_plugins.insert(label.clone()) {
                 plugins.push(label);
             }
         }
     }
 
     let mut repositories = vec!["central (https://repo.maven.apache.org/maven2)".to_string()];
+    let mut seen_repos: std::collections::HashSet<String> = repositories.iter().cloned().collect();
     static RE_REPO: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?s)<repository>(.*?)</repository>").expect("valid static regex")
     });
@@ -469,7 +472,7 @@ fn scan_maven_tree(
         } else {
             format!("{rid} ({rurl})")
         };
-        if !repositories.contains(&label) {
+        if seen_repos.insert(label.clone()) {
             repositories.push(label);
         }
     }

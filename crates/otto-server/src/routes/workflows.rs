@@ -366,7 +366,7 @@ fn extract_graph(text: &str) -> Option<WorkflowGraph> {
         match ch {
             '{' => depth += 1,
             '}' => {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
                 if depth == 0 {
                     return serde_json::from_str(&t[start..start + i + 1]).ok();
                 }
@@ -1310,7 +1310,7 @@ fn generate_webhook_token() -> String {
     let bytes: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
     let mut s = String::with_capacity(64);
     for b in bytes {
-        write!(s, "{b:02x}").unwrap();
+        let _ = write!(s, "{b:02x}");
     }
     s
 }

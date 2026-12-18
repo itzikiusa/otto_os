@@ -51,7 +51,7 @@
   }
 
   function onReviewKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+    if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       // Same gate as the Run button: a second ⌘↵ while the first statement is
       // still in flight must not fire it again (an UPDATE/DELETE twice).

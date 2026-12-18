@@ -642,13 +642,17 @@ fn offsets() -> &'static std::sync::Mutex<OffsetTable> {
 }
 
 fn load_offset(token: &str) -> i64 {
-    offsets().lock().map(|m| m.load(token)).unwrap_or(0)
+    offsets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .load(token)
 }
 
 fn store_offset(token: &str, offset: i64) {
-    if let Ok(mut m) = offsets().lock() {
-        m.store(token, offset);
-    }
+    offsets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .store(token, offset);
 }
 
 /// One poller per bot token in this process, keyed by a non-reversible token

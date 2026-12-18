@@ -454,7 +454,7 @@
       <div class="gt-form-actions">
         <span class="grow"></span>
         <button type="button" class="btn small ghost" onclick={() => void cancelForm()}>Cancel</button>
-        <button class="btn small primary" data-testid="golden-save" disabled={!canSave}>
+        <button type="submit" class="btn small primary" data-testid="golden-save" disabled={!canSave}>
           {saving ? 'Saving…' : editingId ? 'Save changes' : 'Add golden task'}
         </button>
       </div>

@@ -166,14 +166,13 @@ const LOCATE_TTL: Duration = Duration::from_secs(30);
 const COLD_VERSION_INLINE_BUDGET: Duration = Duration::from_millis(150);
 
 fn invalidate_locate_cache() {
-    if let Ok(mut g) = LOCATE_CACHE.lock() {
-        *g = None;
-    }
+    *LOCATE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 async fn cached_locate(data_dir: &Path) -> Option<VersionKey> {
     let key: LocateKey = (data_dir.to_path_buf(), std::env::var(BIN_ENV).ok());
-    if let Ok(g) = LOCATE_CACHE.lock() {
+    {
+        let g = LOCATE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, k, found)) = g.as_ref() {
             if *k == key && at.elapsed() < LOCATE_TTL {
                 return found.clone();
@@ -190,9 +189,8 @@ async fn cached_locate(data_dir: &Path) -> Option<VersionKey> {
     .await
     .ok()
     .flatten();
-    if let Ok(mut g) = LOCATE_CACHE.lock() {
-        *g = Some((std::time::Instant::now(), key, found.clone()));
-    }
+    *LOCATE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((std::time::Instant::now(), key, found.clone()));
     found
 }
 
@@ -202,7 +200,8 @@ fn version_flight() -> &'static tokio::sync::Mutex<()> {
 }
 
 async fn cached_version(key: VersionKey) -> Option<String> {
-    if let Ok(g) = VERSION_CACHE.lock() {
+    {
+        let g = VERSION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((k, v)) = g.as_ref() {
             if *k == key && key.1.is_some() {
                 return Some(v.clone());
@@ -214,7 +213,8 @@ async fn cached_version(key: VersionKey) -> Option<String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let _guard = version_flight().lock().await;
-        if let Ok(g) = VERSION_CACHE.lock() {
+        {
+            let g = VERSION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((k, v)) = g.as_ref() {
                 if *k == key_owned && key_owned.1.is_some() {
                     let _ = tx.send(Some(v.clone()));
@@ -224,9 +224,8 @@ async fn cached_version(key: VersionKey) -> Option<String> {
         }
         let v = version(&bin_owned).await;
         if let Some(ref ver) = v {
-            if let Ok(mut g) = VERSION_CACHE.lock() {
-                *g = Some((key_owned, ver.clone()));
-            }
+            *VERSION_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((key_owned, ver.clone()));
         }
         let _ = tx.send(v);
     });
@@ -382,7 +381,9 @@ impl Installer {
     async fn install_pkg(&'static self, data_dir: &Path) -> std::result::Result<(), String> {
         let home = dirs::home_dir().ok_or("no home directory")?;
         let tmp = data_dir.join("tmp").join("aws-install");
-        std::fs::create_dir_all(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        tokio::fs::create_dir_all(&tmp)
+            .await
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
         let pkg = tmp.join("AWSCLIV2.pkg");
         self.append_log(&format!(
             "$ curl --proto =https --tlsv1.2 -fsSL -o {} {PKG_URL}",
@@ -403,10 +404,13 @@ impl Installer {
         )
         .await?;
         if let Err(e) = self.verify_pkg_signature(&pkg).await {
-            let _ = std::fs::remove_file(&pkg);
+            let _ = tokio::fs::remove_file(&pkg).await;
             return Err(e);
         }
-        let installer_bin = if Path::new("/usr/sbin/installer").is_file() {
+        let installer_bin = if tokio::fs::try_exists("/usr/sbin/installer")
+            .await
+            .unwrap_or(false)
+        {
             Path::new("/usr/sbin/installer")
         } else {
             Path::new("installer")
@@ -425,24 +429,30 @@ impl Installer {
             )
             .await
         {
-            let _ = std::fs::remove_file(&pkg);
+            let _ = tokio::fs::remove_file(&pkg).await;
             return Err(e);
         }
-        let _ = std::fs::remove_file(&pkg);
+        let _ = tokio::fs::remove_file(&pkg).await;
         let bin_dir = data_dir.join("bin");
-        std::fs::create_dir_all(&bin_dir)
+        tokio::fs::create_dir_all(&bin_dir)
+            .await
             .map_err(|e| format!("create {}: {e}", bin_dir.display()))?;
         for name in ["aws", "aws_completer"] {
             let target = home.join("aws-cli").join(name);
-            if !target.is_file() {
+            let is_file = tokio::fs::metadata(&target)
+                .await
+                .map(|m| m.is_file())
+                .unwrap_or(false);
+            if !is_file {
                 return Err(format!(
                     "pkg installer did not produce {}",
                     target.display()
                 ));
             }
             let link = bin_dir.join(name);
-            let _ = std::fs::remove_file(&link);
-            std::os::unix::fs::symlink(&target, &link)
+            let _ = tokio::fs::remove_file(&link).await;
+            tokio::fs::symlink(&target, &link)
+                .await
                 .map_err(|e| format!("symlink {}: {e}", link.display()))?;
             self.append_log(&format!("{} -> {}", link.display(), target.display()));
         }

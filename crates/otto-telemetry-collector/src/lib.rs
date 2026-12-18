@@ -1700,7 +1700,8 @@ impl TelemetryService {
         if !self.enabled() {
             bail!("telemetry export canceled by opt-out");
         }
-        let response = self
+        const MAX_OTLP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+        let mut response = self
             .http
             .post(format!("{endpoint}/v1/{signal}"))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -1708,7 +1709,24 @@ impl TelemetryService {
             .send()
             .await?
             .error_for_status()?;
-        let bytes = response.bytes().await?;
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_OTLP_RESPONSE_BYTES as u64)
+        {
+            bail!("collector OTLP response exceeded {MAX_OTLP_RESPONSE_BYTES}-byte limit");
+        }
+        let mut bytes = Vec::with_capacity(
+            response
+                .content_length()
+                .map(|n| n.min(64 * 1024) as usize)
+                .unwrap_or(0),
+        );
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_OTLP_RESPONSE_BYTES {
+                bail!("collector OTLP response exceeded {MAX_OTLP_RESPONSE_BYTES}-byte limit");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if !bytes.is_empty() {
             let value: Value = serde_json::from_slice(&bytes)?;
             if let Some(partial) = value.get("partialSuccess") {

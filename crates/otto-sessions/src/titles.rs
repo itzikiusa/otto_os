@@ -28,16 +28,16 @@ pub(crate) fn clean_provider_title(s: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.chars().count() <= PROVIDER_TITLE_MAX {
-        return Some(trimmed.to_string());
+    match trimmed.char_indices().nth(PROVIDER_TITLE_MAX) {
+        None => Some(trimmed.to_string()),
+        Some((end, _)) => {
+            let prefix = trimmed[..end].trim_end_matches(' ');
+            let mut out = String::with_capacity(prefix.len() + '…'.len_utf8());
+            out.push_str(prefix);
+            out.push('…');
+            Some(out)
+        }
     }
-    let mut out: String = trimmed.chars().take(PROVIDER_TITLE_MAX).collect();
-    // Don't leave a dangling space before the ellipsis.
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push('…');
-    Some(out)
 }
 
 /// True when a claude/codex transcript text line is a wrapper/meta prompt rather

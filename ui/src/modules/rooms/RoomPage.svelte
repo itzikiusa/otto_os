@@ -301,7 +301,7 @@
   <PageBody fill padded={false}>
     {#if needsName}<div class="join-form"><h2>Join this session</h2><p>Connecting to <strong>{origin}</strong></p><p>The host will see your display name and decide whether to admit you. Admitted participants can see your messages and shared media.</p>
       <form onsubmit={(event) => { event.preventDefault(); void join(); }}><label>Your display name <input dir="auto" bind:value={name} maxlength="80" autocomplete="nickname" /></label>
-        {#if error}<p class="alert-text">{error}</p>{/if}<button class="btn primary" disabled={joining || !name.trim()}>{joining ? 'Requesting entry…' : 'Request entry'}</button>
+        {#if error}<p class="alert-text">{error}</p>{/if}<button type="submit" class="btn primary" disabled={joining || !name.trim()}>{joining ? 'Requesting entry…' : 'Request entry'}</button>
       </form></div>
     {:else if ended}<EmptyState variant="page" icon="people" title={guest ? 'Room closed' : 'Open in another window'} body={ended} actionLabel={guest ? undefined : 'Back to Rooms'} onaction={guest ? undefined : () => router.go('rooms')} />
     {:else if !room}{#if error}<p class="error">{error}</p>{/if}

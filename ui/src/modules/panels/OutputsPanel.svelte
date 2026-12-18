@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   // Outputs — the artifacts an agent session produced (files written, PRs,
   // images, reports, URLs) folded from its transcript, with inline preview,
   // copy content and download actions.
@@ -217,7 +218,7 @@
     downloadBlob(new Blob([preview.raw], { type: preview.mime ?? 'text/plain;charset=utf-8' }), downloadName(a));
   }
 
-  const OUTPUT_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const OUTPUT_FULL_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   function absTime(iso: string | null): string {
     if (!iso) return '';
     const d = new Date(iso);

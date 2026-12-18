@@ -1,3 +1,4 @@
+import { safeJsonParse } from './safeJson.ts';
 // The last agent · model · effort a person picked to start an agent, kept
 // per scope in localStorage: Threads' start composer (RuntimeStartComposer)
 // and Create's planner chip (design-hall/create/SmartHome). Import-free,
@@ -39,7 +40,7 @@ export function readStartPick(
 ): StartPick | null {
   let v: unknown;
   try {
-    v = JSON.parse(store?.getItem(startPickKey(scope)) ?? 'null');
+    v = safeJsonParse<unknown>(store?.getItem(startPickKey(scope)), null);
   } catch {
     return null;
   }

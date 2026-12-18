@@ -189,7 +189,7 @@ fn copy_tree(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     std::fs::copy(from, to).map_err(|e| e.to_string())?;
-    *budget -= meta.len();
+    *budget = budget.saturating_sub(meta.len());
     *n += 1;
     Ok(())
 }
@@ -254,8 +254,12 @@ async fn run_setup_within(
             }
         });
     }
-    pump(child.stdout.take().expect("piped"), tx.clone());
-    pump(child.stderr.take().expect("piped"), tx);
+    if let Some(out) = child.stdout.take() {
+        pump(out, tx.clone());
+    }
+    if let Some(err) = child.stderr.take() {
+        pump(err, tx);
+    }
     let mut tail = String::new();
     let (mut pending, mut sent_at) = (None::<String>, None::<std::time::Instant>);
     let mut tick = tokio::time::interval(PROGRESS_EVERY);
@@ -269,8 +273,7 @@ async fn run_setup_within(
                 tail.push_str(&l);
                 tail.push('\n');
                 if tail.len() > 2 * OUTPUT_TAIL {
-                    let cut = tail.len() - OUTPUT_TAIL;
-                    let cut = (cut..tail.len()).find(|i| tail.is_char_boundary(*i)).unwrap_or(0);
+                    let cut = tail.ceil_char_boundary(tail.len() - OUTPUT_TAIL);
                     tail.drain(..cut);
                 }
                 if !l.trim().is_empty() {

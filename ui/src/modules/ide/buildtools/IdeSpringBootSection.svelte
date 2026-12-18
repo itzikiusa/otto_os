@@ -151,7 +151,7 @@
           placeholder="http://127.0.0.1:8080/actuator"
           disabled={disabled}
           bind:value={actuatorUrl}
-          onkeydown={(e) => { if (e.key === 'Enter') void refreshActuator(); }}
+          onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing) void refreshActuator(); }}
         />
         <button type="button" class="btn small ghost" disabled={disabled || loading} onclick={() => void refreshActuator()}>
           {loading ? '…' : 'Poll'}

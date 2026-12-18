@@ -31,6 +31,37 @@ export function safeJsonParseWith<T>(
   }
 }
 
+/** Parse a JSON string into a plain object, returning `fallback` when missing, invalid, null, array, or primitive. */
+export function safeJsonParseObject<T extends Record<string, unknown>>(
+  raw: string | null | undefined,
+  fallback: T,
+): T {
+  if (typeof raw !== 'string' || raw.length === 0) return fallback;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as T;
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/** Parse a JSON string into an array, returning `fallback` when missing, invalid, or not an array. */
+export function safeJsonParseArray<T>(
+  raw: string | null | undefined,
+  fallback: T[],
+): T[] {
+  if (typeof raw !== 'string' || raw.length === 0) return fallback;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 /** Parse a JSON string into a discriminated result without throwing. */
 export function safeJsonParseResult<T = unknown>(raw: string | null | undefined): JsonParseResult<T> {
   if (typeof raw !== 'string' || raw.length === 0) {

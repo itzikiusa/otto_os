@@ -94,12 +94,17 @@ impl MediaStore {
     }
 
     pub async fn require_production(&self, id: &str) -> Result<Production> {
-        let row = sqlx::query("SELECT * FROM media_productions WHERE id = ?")
-            .bind(id)
-            .fetch_optional(self.pool())
-            .await
-            .map_err(db("media.productions.get"))?
-            .ok_or_else(|| Error::NotFound(format!("production {id}")))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, description, use_for, status, message, plan_json,
+                    revisions_json, scene_artifact_id, provider, model, effort, queued_at,
+                    created_by, created_at, updated_at, project_id
+             FROM media_productions WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(db("media.productions.get"))?
+        .ok_or_else(|| Error::NotFound(format!("production {id}")))?;
         row_production(&row)
     }
 
@@ -113,13 +118,19 @@ impl MediaStore {
         if workspace_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let marks = vec!["?"; workspace_ids.len()].join(", ");
-        let sql = format!(
-            "SELECT id, workspace_id, description, use_for, status, message, plan_json,
-                    scene_artifact_id, created_at, updated_at, project_id
-             FROM media_productions WHERE workspace_id IN ({marks})
-             ORDER BY created_at DESC, id DESC LIMIT ?"
+        let mut sql = String::with_capacity(192 + workspace_ids.len() * 3);
+        sql.push_str(
+            "SELECT id, workspace_id, description, use_for, status, message, plan_json, \
+             scene_artifact_id, created_at, updated_at, project_id \
+             FROM media_productions WHERE workspace_id IN (",
         );
+        for i in 0..workspace_ids.len() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('?');
+        }
+        sql.push_str(") ORDER BY created_at DESC, id DESC LIMIT ?");
         // Only `?` placeholders are formatted in; every value is bound.
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for id in workspace_ids {
@@ -172,7 +183,10 @@ impl MediaStore {
     /// it), newest first.
     pub async fn project_productions(&self, project_id: &str) -> Result<Vec<Production>> {
         let rows = sqlx::query(
-            "SELECT * FROM media_productions WHERE id = ?1 OR project_id = ?1
+            "SELECT id, workspace_id, description, use_for, status, message, plan_json,
+                    revisions_json, scene_artifact_id, provider, model, effort, queued_at,
+                    created_by, created_at, updated_at, project_id
+             FROM media_productions WHERE id = ?1 OR project_id = ?1
              ORDER BY created_at DESC, id DESC",
         )
         .bind(project_id)
@@ -184,11 +198,15 @@ impl MediaStore {
 
     /// Productions a previous daemon life left planning or running.
     pub async fn interrupted_productions(&self) -> Result<Vec<Production>> {
-        let rows =
-            sqlx::query("SELECT * FROM media_productions WHERE status IN ('planning', 'running')")
-                .fetch_all(self.pool())
-                .await
-                .map_err(db("media.productions.interrupted"))?;
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, description, use_for, status, message, plan_json,
+                    revisions_json, scene_artifact_id, provider, model, effort, queued_at,
+                    created_by, created_at, updated_at, project_id
+             FROM media_productions WHERE status IN ('planning', 'running')",
+        )
+        .fetch_all(self.pool())
+        .await
+        .map_err(db("media.productions.interrupted"))?;
         rows.iter().map(row_production).collect()
     }
 }

@@ -1,7 +1,8 @@
 <script module lang="ts">
+  import { getDateTimeFormat } from '../lib/intlCache';
   // Singleton formatters — allocated once per window instead of per minute tick.
-  const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
-  const DATE_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+  const TIME_FMT = getDateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+  const DATE_FMT = getDateTimeFormat(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
 </script>
 
 <script lang="ts">

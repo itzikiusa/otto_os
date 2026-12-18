@@ -721,7 +721,10 @@ mod tests {
             first.scan.error
         );
         assert_eq!(first.scan.trigger, ScanTrigger::Scheduled);
-        assert_eq!(engines(&first), ["trivy", "otto-secrets", "otto-passive-http", "nuclei"]);
+        assert_eq!(
+            engines(&first),
+            ["trivy", "otto-secrets", "otto-passive-http", "nuclei"]
+        );
         assert!(first
             .findings
             .iter()
@@ -740,7 +743,10 @@ mod tests {
             "{:?}",
             second.scan.error
         );
-        assert_eq!(engines(&second), ["trivy", "otto-secrets", "otto-passive-http"]);
+        assert_eq!(
+            engines(&second),
+            ["trivy", "otto-secrets", "otto-passive-http"]
+        );
         assert_eq!(
             skipped(&second),
             [(
@@ -795,7 +801,10 @@ mod tests {
             "{:?}",
             detail.scan.error
         );
-        assert_eq!(engines(&detail), ["trivy", "otto-secrets", "otto-passive-http"]);
+        assert_eq!(
+            engines(&detail),
+            ["trivy", "otto-secrets", "otto-passive-http"]
+        );
         assert_eq!(
             skipped(&detail),
             [(
@@ -853,7 +862,10 @@ mod tests {
             "{:?}",
             detail.scan.error
         );
-        assert_eq!(engines(&detail), ["trivy", "otto-secrets", "otto-passive-http"]);
+        assert_eq!(
+            engines(&detail),
+            ["trivy", "otto-secrets", "otto-passive-http"]
+        );
         assert_eq!(
             skipped(&detail),
             [("Scheduled active checks were turned off.", false)]
@@ -887,7 +899,10 @@ mod tests {
             "{:?}",
             detail.scan.error
         );
-        assert_eq!(engines(&detail), ["trivy", "otto-secrets", "otto-passive-http"]);
+        assert_eq!(
+            engines(&detail),
+            ["trivy", "otto-secrets", "otto-passive-http"]
+        );
         let notes = skipped(&detail);
         assert_eq!(notes.len(), 1);
         assert!(

@@ -1,3 +1,4 @@
+import { safeJsonParseArray, safeJsonParseObject } from './safeJson.ts';
 // Browser bookmarks and pinned desktop destinations share one list. Never
 // persist credentials, deep links or a change to the launching API base.
 import type { PhoneAccessStatus } from './api/types';
@@ -56,7 +57,7 @@ function profileId(value: unknown): string | undefined {
 export function savedComputers(raw: string | null, currentOrigin: string): SavedComputer[] {
   if (!raw) return [];
   try {
-    const entries: unknown = JSON.parse(raw);
+    const entries: unknown = safeJsonParseArray<unknown>(raw, []);
     if (!Array.isArray(entries)) return [];
     const valid = new Map<string, SavedComputer>();
     for (const entry of entries) {
@@ -134,7 +135,7 @@ export function remoteDisplayName(origin: string, label?: string): string {
 // older clients can still open saved computers.
 export function remoteLabels(raw: string | null, origins: string[]): Record<string, string> {
   try {
-    const values = JSON.parse(raw || '{}');
+    const values = safeJsonParseObject<Record<string, unknown>>(raw, {});
     return Object.fromEntries(origins.flatMap((origin) => {
       const name = values?.[origin];
       return typeof name === 'string' && name.trim() ? [[origin, name.trim().slice(0, 64)]] : [];

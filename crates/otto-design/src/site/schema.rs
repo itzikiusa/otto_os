@@ -167,9 +167,10 @@ impl SiteDoc {
     /// plays (`embed` for 3D, `image` for pictures) — what a publish pins.
     pub fn rendered_refs(&self) -> Vec<(String, &'static str)> {
         let mut out: Vec<(String, &'static str)> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut add = |uri: &str, role: &'static str| {
             let u = uri.trim();
-            if u.starts_with(crate::uri::PREFIX) && !out.iter().any(|(x, _)| x == u) {
+            if u.starts_with(crate::uri::PREFIX) && seen.insert(u.to_string()) {
                 out.push((u.to_string(), role));
             }
         };

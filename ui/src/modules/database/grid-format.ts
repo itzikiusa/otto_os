@@ -94,7 +94,9 @@ export function rowNumberWidthCh(totalRows: number): number {
 /** A display order with the pinned columns (still shown) moved to the front, in pin order. */
 export function pinFirst(base: number[], pinned: readonly number[]): number[] {
   if (pinned.length === 0) return base;
-  return [...pinned.filter((ci) => base.includes(ci)), ...base.filter((ci) => !pinned.includes(ci))];
+  const baseSet = new Set(base);
+  const pinnedSet = new Set(pinned);
+  return [...pinned.filter((ci) => baseSet.has(ci)), ...base.filter((ci) => !pinnedSet.has(ci))];
 }
 
 /** Move `from` to `to` in a column order (display positions). */
@@ -113,12 +115,15 @@ export function moveColumn(order: number[], from: number, to: number): number[] 
 export function hideColumn(hidden: readonly string[], name: string, all: readonly string[]): string[] | null {
   if (hidden.includes(name) || !all.includes(name)) return null;
   const next = [...hidden, name];
-  return all.some((n) => !next.includes(n)) ? next : null;
+  const nextSet = new Set(next);
+  return all.some((n) => !nextSet.has(n)) ? next : null;
 }
 
 /** A display order (original column indexes) without the hidden columns. */
 export function visibleOrder(order: number[], columns: readonly { name: string }[], hidden: readonly string[]): number[] {
-  return hidden.length ? order.filter((i) => !hidden.includes(columns[i]?.name ?? '')) : order;
+  if (!hidden.length) return order;
+  const hiddenSet = new Set(hidden);
+  return order.filter((i) => !hiddenSet.has(columns[i]?.name ?? ''));
 }
 
 /** A drag among the VISIBLE columns produced `moved`; keep the hidden ones

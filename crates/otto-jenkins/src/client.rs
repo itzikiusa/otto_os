@@ -537,7 +537,7 @@ impl JenkinsClient {
             buf.extend_from_slice(slice);
 
             if buf.len() > keep {
-                let excess = buf.len() - keep;
+                let excess = buf.len().saturating_sub(keep);
                 if let Some(rel) = buf[excess..].iter().position(|&b| b == b'\n') {
                     let cut = excess + rel + 1;
                     dropped_lines += buf[..cut].iter().filter(|&&b| b == b'\n').count();
@@ -630,12 +630,13 @@ impl JenkinsClient {
         let mut body = Vec::with_capacity(cap_hint);
         let mut cut = false;
         while let Some(chunk) = resp.chunk().await.map_err(|e| self.transport_error(&e))? {
-            if body.len() + chunk.len() > cap && cut_at_cap {
-                body.extend_from_slice(&chunk[..cap - body.len()]);
+            if body.len().saturating_add(chunk.len()) > cap && cut_at_cap {
+                let take = cap.saturating_sub(body.len()).min(chunk.len());
+                body.extend_from_slice(&chunk[..take]);
                 cut = true;
                 break;
             }
-            if body.len() + chunk.len() > cap {
+            if body.len().saturating_add(chunk.len()) > cap {
                 return Err(JenkinsError::TooLarge(format!(
                     "Jenkins answered {path} with more than {} MiB; Otto reads at most that.",
                     cap / (1024 * 1024)

@@ -92,7 +92,7 @@ struct SaveAutonomyReq {
 
 fn clean_text(raw: &str, what: &str) -> Result<String, ApiError> {
     let t = raw.trim();
-    if t.chars().count() > MAX_TEXT_CHARS {
+    if t.chars().nth(MAX_TEXT_CHARS).is_some() {
         return Err(ApiError(Error::Invalid(format!(
             "{what} is longer than {MAX_TEXT_CHARS} characters"
         ))));

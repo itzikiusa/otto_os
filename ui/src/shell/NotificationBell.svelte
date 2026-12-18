@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../lib/intlCache';
   import ApprovalShortcut from '../lib/components/ApprovalShortcut.svelte';
   import { approvalFeed } from '../lib/stores/approvalFeed.svelte';
   import { ws } from '../lib/stores/workspace.svelte';
@@ -32,7 +33,7 @@
   import type { Notice } from '../lib/api/types';
   import { rel } from '../lib/stores/now.svelte';
 
-  const NB_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  const NB_TIME_FMT = getDateTimeFormat(undefined, {
     year: 'numeric',
     month: 'numeric',
     day: 'numeric',

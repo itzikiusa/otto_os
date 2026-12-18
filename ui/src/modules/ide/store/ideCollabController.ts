@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 // Live Collaboration & Runtime IDE Plugin helpers for IdeStore.
 // Kept in a focused module so `ideStore.svelte.ts` stays crisp and under the file-loc cap.
 
@@ -72,7 +73,7 @@ export function attachCollabEventStream(
   const path = `/ide/collab/guest/${encodeURIComponent(roomId)}/events?peer_id=${encodeURIComponent(peerId)}`;
   void streamIdeSse(path, { 'X-Ide-Collab-Token': token }, ctl.signal, (raw) => {
     try {
-      const ev = JSON.parse(raw) as Record<string, unknown>;
+      const ev = safeJsonParseObject<Record<string, unknown>>(raw, {});
       if (ev.type === 'room_closed') {
         store.collabRoom = null;
         store.peerCursors = [];
@@ -156,7 +157,7 @@ export async function startCollabSession(
   title: string | undefined,
   prevCtl: AbortController | null,
 ): Promise<AbortController | null> {
-  if (!store.target.root) return prevCtl;
+  if (!store.target.root || store.collabLoading) return prevCtl;
   const target = store.target;
   store.collabLoading = true;
   store.collabError = null;

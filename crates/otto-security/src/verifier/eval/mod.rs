@@ -285,6 +285,9 @@ pub(crate) struct Env {
     /// `normalize()`, `realpath()`, `filepath.Clean()`), required before a `startsWith` prefix
     /// check can prove path-traversal safety.
     pub(crate) normalized_vars: HashSet<String>,
+    /// Variables validated against an explicit URL/host/redirect allowlist on the current branch
+    /// (suppresses augmented SSRF / Open Redirect FPs without relaxing Stage-1 refutation).
+    pub(crate) validated_url_vars: HashSet<String>,
 }
 
 impl Env {
@@ -347,6 +350,11 @@ impl Env {
         out.normalized_vars = self
             .normalized_vars
             .intersection(&other.normalized_vars)
+            .cloned()
+            .collect();
+        out.validated_url_vars = self
+            .validated_url_vars
+            .intersection(&other.validated_url_vars)
             .cloned()
             .collect();
         out

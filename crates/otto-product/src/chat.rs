@@ -346,13 +346,14 @@ fn format_context(
     questions: &[String],
     notes: &[String],
 ) -> String {
-    let mut s = String::new();
-    s.push_str(&format!("## Latest version\n# {title}\n\n{body}\n\n"));
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(256 + title.len() + body.len());
+    let _ = writeln!(s, "## Latest version\n# {title}\n\n{body}\n");
 
     if !attachments.is_empty() {
         s.push_str("## Mockups & attachments\n");
         for (filename, mime, path, inlined) in attachments {
-            s.push_str(&format!("- {filename} ({mime}) at {path}\n"));
+            let _ = writeln!(s, "- {filename} ({mime}) at {path}");
             if let Some(text) = inlined {
                 s.push_str("```\n");
                 s.push_str(text);
@@ -371,7 +372,7 @@ fn format_context(
     if !questions.is_empty() {
         s.push_str("## Open questions\n");
         for q in questions {
-            s.push_str(&format!("- {q}\n"));
+            let _ = writeln!(s, "- {q}");
         }
         s.push('\n');
     }
@@ -379,7 +380,7 @@ fn format_context(
     if !notes.is_empty() {
         s.push_str("## Notes\n");
         for n in notes {
-            s.push_str(&format!("- {n}\n"));
+            let _ = writeln!(s, "- {n}");
         }
         s.push('\n');
     }

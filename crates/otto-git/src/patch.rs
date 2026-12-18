@@ -143,7 +143,7 @@ fn build_hunk_patch_dir(
             break;
         }
         if blocks.last() != Some(&(f, t)) {
-            hunk_idx -= n;
+            hunk_idx = hunk_idx.saturating_sub(n);
         }
     }
     let (from, to) = pick;

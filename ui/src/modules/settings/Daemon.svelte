@@ -55,6 +55,7 @@
   let sandboxNetwork = $state<'full' | 'loopback' | 'none'>('full');
   // Providers that run unconfined while the sandbox is on (`exempt_providers`).
   let sandboxExempt = $state.raw<string[]>([]);
+  const sandboxExemptSet = $derived(new Set(sandboxExempt));
   // Last-saved values: the ONE Save (in the header) sends only the groups
   // that differ from these, and is disabled while nothing does.
   let savedListener = $state<NetworkListener>({ enabled: false, port: 7701 });
@@ -132,7 +133,7 @@
   // spreading this page-load snapshot reverted keys written since (auto-update
   // last-run, MCP/PR-review settings, another window) and wrote false
   // skip-permissions / network-listener audit entries on every save.
-  let allSettings: Record<string, unknown> = $state({});
+  let allSettings: Record<string, unknown> = $state.raw({});
   const exemptOptions = $derived(
     exemptCandidates(auth.meta?.providers ?? [], allSettings['providers'], sandboxExempt),
   );
@@ -419,7 +420,7 @@
             {#each exemptOptions as p (p)}
               <SettingToggle
                 label={p}
-                checked={sandboxExempt.includes(p)}
+                checked={sandboxExemptSet.has(p)}
                 disabled={!sandboxEnabled}
                 title={sandboxEnabled ? undefined : 'Turn on the sandbox to choose which providers it skips'}
                 testid={`sandbox-exempt-${p}`}

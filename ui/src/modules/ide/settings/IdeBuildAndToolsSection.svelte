@@ -53,7 +53,9 @@
     }
   });
 
+  let sshReqId = 0;
   async function fetchSshConnections(): Promise<void> {
+    const reqId = ++sshReqId;
     sshLoading = true;
     try {
       const scopes = Array.from(
@@ -66,6 +68,7 @@
       const settled = await Promise.allSettled(
         scopes.map((id) => api.get<Connection[]>(`/workspaces/${encodeURIComponent(id)}/connections`)),
       );
+      if (reqId !== sshReqId) return;
       const seen = new Map<string, Connection>();
       for (const r of settled) {
         if (r.status === 'fulfilled') {
@@ -76,7 +79,7 @@
       }
       sshConns = Array.from(seen.values());
     } finally {
-      sshLoading = false;
+      if (reqId === sshReqId) sshLoading = false;
     }
   }
 

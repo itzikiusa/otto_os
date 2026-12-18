@@ -49,7 +49,7 @@
   function handleKeydown(e: KeyboardEvent): void {
     if (e.key === 'ArrowDown') { e.preventDefault(); selectedIdx = (selectedIdx + 1) % Math.max(1, filtered.length); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); selectedIdx = (selectedIdx - 1 + filtered.length) % Math.max(1, filtered.length); }
-    else if (e.key === 'Enter' && activeEntry && !readOnly) { e.preventDefault(); pasteSelected(activeEntry); }
+    else if (e.key === 'Enter' && !e.isComposing && activeEntry && !readOnly) { e.preventDefault(); pasteSelected(activeEntry); }
   }
 </script>
 

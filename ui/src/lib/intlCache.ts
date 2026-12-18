@@ -180,6 +180,7 @@ export function formatRelativeTime(
   options?: Intl.RelativeTimeFormatOptions,
   locale?: Intl.LocalesArgument,
 ): string {
+  if (!Number.isFinite(value)) return String(value);
   return getRelativeTimeFormat(locale, options).format(value, unit);
 }
 

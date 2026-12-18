@@ -194,13 +194,14 @@ fn is_eligible(m: &Memory, filter: &MemoryBriefFilter) -> bool {
             return false;
         }
     }
-    if !filter.tags.is_empty()
-        && !filter
+    if !filter.tags.is_empty() {
+        let hit = filter
             .tags
             .iter()
-            .any(|tag| m.tags.iter().any(|mt| mt.eq_ignore_ascii_case(tag)))
-    {
-        return false;
+            .any(|tag| m.tags.iter().any(|mt| mt.eq_ignore_ascii_case(tag)));
+        if !hit {
+            return false;
+        }
     }
     true
 }
@@ -228,6 +229,9 @@ fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
             }
             i += 1;
         }
+        return false;
+    }
+    if haystack.is_ascii() {
         return false;
     }
     haystack.to_lowercase().contains(needle_lower)

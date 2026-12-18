@@ -92,15 +92,20 @@
     });
   });
 
+  let profilesReqId = 0;
   async function loadProfiles(): Promise<void> {
+    const reqId = ++profilesReqId;
     profilesLoading = true;
     try {
-      profiles = (await awsApi.discover()).profiles;
+      const next = (await awsApi.discover()).profiles;
+      if (reqId !== profilesReqId) return;
+      profiles = next;
     } catch (e) {
+      if (reqId !== profilesReqId) return;
       error = awsLoadText(e);
       profiles = [];
     } finally {
-      profilesLoading = false;
+      if (reqId === profilesReqId) profilesLoading = false;
     }
   }
 

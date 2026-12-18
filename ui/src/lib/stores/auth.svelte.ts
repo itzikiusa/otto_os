@@ -150,7 +150,7 @@ class AuthStore {
   /** Real token owner. Equals `me` for a normal session. */
   realUser: User | null = $state(null);
   /** Effective capabilities map — feature → capability string. Populated after boot. */
-  capabilities: Record<string, string> = $state({});
+  capabilities: Record<string, string> = $state.raw({});
   /** The last `/auth/capabilities` read FAILED: the empty map above is not
    *  the user's real access. The shell shows "Couldn’t load your permissions
    *  — Retry" while it is set; retries run with backoff and on reconnect. */

@@ -84,15 +84,17 @@
   let pickerLoading = $state(false);
   let pickerError = $state<string | null>(null);
 
+  let pickerReqId = 0;
   async function loadPicker(): Promise<void> {
+    const reqId = ++pickerReqId;
     pickerLoading = true;
     pickerError = null;
     try {
       await canvas.loadScenes();
     } catch (e) {
-      pickerError = loadErrorText(e);
+      if (reqId === pickerReqId) pickerError = loadErrorText(e);
     } finally {
-      pickerLoading = false;
+      if (reqId === pickerReqId) pickerLoading = false;
     }
   }
 

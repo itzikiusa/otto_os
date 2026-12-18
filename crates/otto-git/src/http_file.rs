@@ -44,13 +44,28 @@ where
         None => Ok(false),
         Some(RawBool::Bool(b)) => Ok(b),
         Some(RawBool::Int(n)) => Ok(n != 0),
-        Some(RawBool::Str(s)) => match s.trim().to_ascii_lowercase().as_str() {
-            "" | "0" | "false" | "no" | "off" => Ok(false),
-            "1" | "true" | "yes" | "on" => Ok(true),
-            other => Err(serde::de::Error::custom(format!(
-                "invalid boolean query value '{other}'"
-            ))),
-        },
+        Some(RawBool::Str(s)) => {
+            let t = s.trim();
+            if t.is_empty()
+                || t == "0"
+                || t.eq_ignore_ascii_case("false")
+                || t.eq_ignore_ascii_case("no")
+                || t.eq_ignore_ascii_case("off")
+            {
+                Ok(false)
+            } else if t == "1"
+                || t.eq_ignore_ascii_case("true")
+                || t.eq_ignore_ascii_case("yes")
+                || t.eq_ignore_ascii_case("on")
+            {
+                Ok(true)
+            } else {
+                Err(serde::de::Error::custom(format!(
+                    "invalid boolean query value '{}'",
+                    t.to_ascii_lowercase()
+                )))
+            }
+        }
     }
 }
 

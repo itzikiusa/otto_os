@@ -260,8 +260,20 @@ pub fn plan(req: &K8sActionReq, now: DateTime<Utc>, inputs: &PlanInputs<'_>) -> 
     if ns.is_empty() && kind.namespaced() {
         return Err(Error::Invalid("ns is required".into()));
     }
-    if name.contains(char::is_whitespace) || name.starts_with('-') {
+    if name.contains(char::is_whitespace)
+        || name.starts_with('-')
+        || name.contains('/')
+        || name.chars().any(char::is_control)
+    {
         return Err(Error::Invalid("invalid resource name".into()));
+    }
+    if !ns.is_empty()
+        && (ns.contains(char::is_whitespace)
+            || ns.starts_with('-')
+            || ns.contains('/')
+            || ns.chars().any(char::is_control))
+    {
+        return Err(Error::Invalid("invalid namespace".into()));
     }
     let action = req.action.trim();
     let one = |step: Vec<String>, msg: String| Plan {
@@ -1396,5 +1408,41 @@ mod tests {
             .unwrap()
             .contains("forbidden"));
         assert_eq!(resp.output.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn plan_rejects_cli_flag_and_path_injection_in_ns_and_name() {
+        for bad_ns in ["--kubeconfig=/tmp/evil", "-A", "prod/sub", "prod\n--all"] {
+            let r = K8sActionReq {
+                action: "restart".into(),
+                kind: "deployments".into(),
+                ns: bad_ns.into(),
+                name: "web".into(),
+                params: None,
+            };
+            assert!(
+                matches!(
+                    plan(&r, now(), &PlanInputs::default()),
+                    Err(Error::Invalid(_))
+                ),
+                "expected invalid ns for {bad_ns:?}"
+            );
+        }
+        for bad_name in ["--all", "web/other", "web\0evil"] {
+            let r = K8sActionReq {
+                action: "restart".into(),
+                kind: "deployments".into(),
+                ns: "prod".into(),
+                name: bad_name.into(),
+                params: None,
+            };
+            assert!(
+                matches!(
+                    plan(&r, now(), &PlanInputs::default()),
+                    Err(Error::Invalid(_))
+                ),
+                "expected invalid name for {bad_name:?}"
+            );
+        }
     }
 }

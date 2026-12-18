@@ -1,5 +1,6 @@
 <script module lang="ts">
-  const UPD_DATE_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+  import { getDateTimeFormat } from '../lib/intlCache';
+  const UPD_DATE_FMT = getDateTimeFormat(undefined, { dateStyle: 'medium' });
   const fmtUpdDate = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : UPD_DATE_FMT.format(d); };
 </script>
 

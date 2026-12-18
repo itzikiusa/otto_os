@@ -1,3 +1,4 @@
+import { safeJsonParse } from './safeJson.ts';
 // Command search shared by the ⌘K palette and the floating bar: fuzzy match
 // over title + keywords + group, boosted by frecency (how often and how
 // recently a command was run). Pure except for the guarded localStorage
@@ -166,7 +167,7 @@ export function loadFrecency(): FrecencyMap {
   try {
     const raw = ls.getItem(FRECENCY_KEY) ?? '{}';
     if (frecencyMemo?.ls === ls && frecencyMemo.raw === raw) return frecencyMemo.map;
-    const parsed = JSON.parse(raw) as unknown;
+    const parsed = safeJsonParse<unknown>(raw, null);
     const map = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as FrecencyMap) : {};
     frecencyMemo = { raw, map, ls };
     if (storageSyncWired) {

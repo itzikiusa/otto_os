@@ -69,7 +69,7 @@
   }
 
   function onKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void create();
+    if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey)) void create();
   }
 </script>
 

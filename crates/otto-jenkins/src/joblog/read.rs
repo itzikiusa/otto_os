@@ -216,10 +216,7 @@ pub fn search(
 
 /// At most 160 characters of `s` around byte `col`.
 pub fn excerpt(s: &str, col: usize) -> String {
-    let mut a = col.saturating_sub(60).min(s.len());
-    while !s.is_char_boundary(a) {
-        a -= 1;
-    }
+    let a = s.floor_char_boundary(col.saturating_sub(60).min(s.len()));
     s[a..].chars().take(160).collect()
 }
 

@@ -523,6 +523,7 @@ export class DbSchemaTreeStore {
       for (const k of kids) pushNode(k);
     }
     out.sort((a, b) => SCHEMA_COLLATOR.compare(a.label, b.label));
+    if (this.db.selectedConnId !== id) return out;
     this.db.builderTablesCache.set(dbPath, out);
     this.db.builderTablesCache = new Map(this.db.builderTablesCache);
     return out;

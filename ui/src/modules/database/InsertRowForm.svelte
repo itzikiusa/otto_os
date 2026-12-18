@@ -56,7 +56,7 @@
   }
 
   function onKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+    if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       flow.insert.submit();
     }

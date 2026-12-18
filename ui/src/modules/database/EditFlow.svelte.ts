@@ -87,7 +87,7 @@ export class EditFlow {
   editByUniqueKey: boolean = $state(false); // editPkCols is a unique NOT NULL index, not the PK
   editReason: string | null = $state(null);
   editFks: DbForeignKey[] = $state.raw([]);
-  editSchema: DbColumnDef[] = $state.raw([]);
+  editSchema: DbColumnDef[] = $state.raw([]); private _schemaRef: DbColumnDef[] | null = null; private _schemaMap = new Map<string, DbColumnDef>(); private schemaCol(n: string | undefined): DbColumnDef | undefined { if (!n) return undefined; if (this._schemaRef !== this.editSchema) { this._schemaRef = this.editSchema; this._schemaMap = new Map(this.editSchema.map((c) => [c.name, c])); } return this._schemaMap.get(n); }
   private targetGen = 0;
   private deferredTarget = $state(false);
   private ensuring: Promise<boolean> | null = null;
@@ -370,7 +370,7 @@ export class EditFlow {
     if (bulk && bulk.length > 1) { const v = this.editing.value; return this.parkCells(bulk.map((c) => ({ ...c, value: v || null }))) < bulk.length; }
     const { rowIdx, colIdx } = this.editing;
     const col = this.result.columns[colIdx];
-    const def = this.editSchema.find((c) => c.name === col.name);
+    const def = this.schemaCol(col.name);
     this.editError = draftError(this.editing.value, col.type_hint, def);
     if (this.editError) { if (!this.batching) toasts.warn(`${col.name}: ${this.editError}`, 'Fix the value or press Esc to cancel.'); return false; }
     const prev = this.liveRows[rowIdx][colIdx];
@@ -401,7 +401,7 @@ export class EditFlow {
   /** What a cell shows now as text: its parked draft, else the stored value (null = NULL). */
   shownText(c: { rowIdx: number; colIdx: number }): string | null { const d = this.pendingValue(c.rowIdx, c.colIdx), v = this.liveRows[c.rowIdx]?.[c.colIdx]; return d === SET_NULL || d === '' ? null : d === SET_EMPTY ? '' : (d ?? (v === null || v === undefined ? null : cellStr(v))); }
   /** Members of an ENUM / SET column — the inline editor offers them (C-282). */
-  enumOf(colIdx: number): string[] | null { const n = this.result?.columns[colIdx]?.name; return enumValues(this.editSchema.find((c) => c.name === n)?.data_type); }
+  enumOf(colIdx: number): string[] | null { return enumValues(this.schemaCol(this.result?.columns[colIdx]?.name)?.data_type); }
 
   // ── Path-level editing (Vertical view) ─────────────────────────────────────
   // Paths are dotted and relative to the row (`items.0.qty`); a top-level path
@@ -1106,8 +1106,8 @@ export class EditFlow {
     if (!this.result || (rowIdx < 0 ? !this.insert.target : !this.editable)) return;
     const o: Record<string, unknown> = rowIdx < 0 ? Object.create(null) : this.rowObject(rowIdx);
     // Template of the shown columns; a single key / Mongo `_id` regenerates.
-    const omit = this.engine === 'mongodb' ? ['_id'] : this.editPkCols.length === 1 ? this.editPkCols : [];
-    if (rowIdx < 0) for (const c of this.result.columns) if (!omit.includes(c.name)) o[c.name] = null;
+    const omit = new Set(this.engine === 'mongodb' ? ['_id'] : this.editPkCols.length === 1 ? this.editPkCols : []);
+    if (rowIdx < 0) for (const c of this.result.columns) if (!omit.has(c.name)) o[c.name] = null;
     this.docEditor = { rowIdx, draft: prettyJson(o), err: null };
   }
 

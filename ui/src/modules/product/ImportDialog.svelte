@@ -62,16 +62,20 @@
     untrack(() => void loadAccounts());
   });
 
+  let accountsReqId = 0;
   async function loadAccounts(): Promise<void> {
+    const reqId = ++accountsReqId;
     accountsLoading = true;
     accountsError = '';
     try {
-      accounts = await issueAccounts.load();
-      if (accounts.length > 0) accountId = accounts[0].id;
+      const next = await issueAccounts.load();
+      if (reqId !== accountsReqId) return;
+      accounts = next;
+      if (accounts.length > 0 && !accounts.some((a) => a.id === accountId)) accountId = accounts[0].id;
     } catch (e) {
-      accountsError = loadErrorText(e);
+      if (reqId === accountsReqId) accountsError = loadErrorText(e);
     } finally {
-      accountsLoading = false;
+      if (reqId === accountsReqId) accountsLoading = false;
     }
   }
 

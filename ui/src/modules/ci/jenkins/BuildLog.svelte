@@ -171,7 +171,7 @@
     reveal(h.line, h.stage, h.block, true);
   }
   function onFindKey(e: KeyboardEvent): void {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !e.isComposing) {
       e.preventDefault();
       clearTimeout(findTimer);
       if (findText.trim() !== (model.search?.q ?? '')) onFind();

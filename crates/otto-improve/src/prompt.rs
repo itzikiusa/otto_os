@@ -135,17 +135,18 @@ pub fn build_prompt(
     current_memory: &[(String, String)], // (filename, content)
     skill_allowlist: &[String],
 ) -> String {
-    let mut s = String::new();
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(skill_instructions.len() + 2048);
     s.push_str(skill_instructions);
     s.push_str("\n\n========================================\n");
-    s.push_str(&format!("# Workspace: {workspace_name}\n\n"));
+    let _ = writeln!(s, "# Workspace: {workspace_name}\n");
 
     s.push_str("## Skills eligible for auto-apply (configured allow-list)\n");
     if skill_allowlist.is_empty() {
         s.push_str("(none — every skill edit will be queued for human approval)\n\n");
     } else {
         for name in skill_allowlist {
-            s.push_str(&format!("- {name}\n"));
+            let _ = writeln!(s, "- {name}");
         }
         s.push('\n');
     }
@@ -156,7 +157,7 @@ pub fn build_prompt(
         s.push_str("(none in scope)\n\n");
     } else {
         for (name, content) in current_skills {
-            s.push_str(&format!("### skill: {name}\n```\n{content}\n```\n\n"));
+            let _ = writeln!(s, "### skill: {name}\n```\n{content}\n```\n");
         }
     }
 
@@ -165,7 +166,7 @@ pub fn build_prompt(
         s.push_str("(empty)\n\n");
     } else {
         for (file, content) in current_memory {
-            s.push_str(&format!("### memory file: {file}\n```\n{content}\n```\n\n"));
+            let _ = writeln!(s, "### memory file: {file}\n```\n{content}\n```\n");
         }
     }
 

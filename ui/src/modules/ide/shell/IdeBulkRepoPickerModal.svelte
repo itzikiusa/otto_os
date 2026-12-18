@@ -316,7 +316,7 @@
           bind:value={draft.parentInput}
           oninput={onDirectoryInput}
           onblur={() => { if (resolvedParent) draft.parentInput = resolvedParent; }}
-          onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void loadDirectory(draft.parentInput); } }}
+          onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); void loadDirectory(draft.parentInput); } }}
           data-testid="ide-bulk-parent-input"
         />
         {#if parentOfParent}

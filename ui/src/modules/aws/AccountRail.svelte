@@ -55,7 +55,7 @@
     return null;
   }
 
-  let collapsed: Record<string, boolean> = $state({});
+  let collapsed: Record<string, boolean> = $state.raw({});
 
   function featureOf(svc: AwsService): Feature {
     return `aws_${svc}` as Feature;

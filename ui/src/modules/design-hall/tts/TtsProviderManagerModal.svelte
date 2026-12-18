@@ -45,15 +45,19 @@
   let fAllowLocal = $state(false);
   let fEnabled = $state(true);
 
+  let loadReqId = 0;
   async function load(): Promise<void> {
+    const reqId = ++loadReqId;
     loading = true;
     error = null;
     try {
-      providers = await mapi.listTtsProviders();
+      const next = await mapi.listTtsProviders();
+      if (reqId !== loadReqId) return;
+      providers = next;
     } catch (e) {
-      error = loadErrorText(e);
+      if (reqId === loadReqId) error = loadErrorText(e);
     } finally {
-      loading = false;
+      if (reqId === loadReqId) loading = false;
     }
   }
 

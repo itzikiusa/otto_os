@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 import { getNumberFormat } from '../../../lib/intlCache.ts';
 // Go Optimization tool window (IdeGoOptPanel): the kept view state per project and the
 // pure helpers the panel draws from. The state survives leaving the IDE, switching
@@ -68,7 +69,7 @@ export function loadView(storage: StorageLike | null, root: string): GoOptView {
   try {
     const raw = storage?.getItem(KEY + root);
     if (!raw) return base;
-    const saved = JSON.parse(raw) as Partial<GoOptView>;
+    const saved = safeJsonParseObject<Partial<GoOptView>>(raw, {});
     return { ...base, ...saved, form: { ...base.form, ...(saved.form ?? {}) } };
   } catch {
     return base;

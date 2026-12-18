@@ -57,26 +57,39 @@ fn yaml_to_json(v: serde_yaml::Value) -> serde_json::Value {
 /// `["api","api"]`, double-counting the tag and crashing the structured view
 /// (which keys chips by tag). Inline `#tags` dedupe the same way.
 fn str_list(v: Option<&serde_json::Value>) -> Vec<String> {
-    let items: Vec<String> = match v {
-        Some(serde_json::Value::String(s)) => s
-            .split(',')
-            .map(|t| t.trim().trim_start_matches('#').to_string())
-            .collect(),
-        Some(serde_json::Value::Array(a)) => a
-            .iter()
-            .filter_map(|x| match x {
-                serde_json::Value::String(s) => Some(s.trim().trim_start_matches('#').to_string()),
-                serde_json::Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
+    let cap = match v {
+        Some(serde_json::Value::Array(a)) => a.len(),
+        _ => 0,
     };
-    let mut out: Vec<String> = Vec::with_capacity(items.len());
-    for t in items {
-        if !t.is_empty() && !out.contains(&t) {
-            out.push(t);
+    let mut out: Vec<String> = Vec::with_capacity(cap);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(cap);
+    let mut push_unique = |raw: &str| {
+        let t = raw.trim().trim_start_matches('#');
+        if !t.is_empty() && !seen.contains(t) {
+            let owned = t.to_string();
+            seen.insert(owned.clone());
+            out.push(owned);
         }
+    };
+    match v {
+        Some(serde_json::Value::String(s)) => {
+            for part in s.split(',') {
+                push_unique(part);
+            }
+        }
+        Some(serde_json::Value::Array(a)) => {
+            for x in a {
+                match x {
+                    serde_json::Value::String(s) => push_unique(s),
+                    serde_json::Value::Number(n) => {
+                        let s = n.to_string();
+                        push_unique(&s);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
     }
     out
 }
@@ -592,8 +605,8 @@ fn rewrite_line_into(
                         if let Some(rel_close) = chunk[1..].find(']') {
                             let close = rel_close + 1;
                             let dest_start = close + 2;
-                            if dest_start < chunk.len() {
-                                let dest = &chunk[dest_start..chunk.len() - 1];
+                            if let Some(dest) = chunk.get(dest_start..chunk.len().saturating_sub(1))
+                            {
                                 let (start, end, angle) = md_path_span(dest);
                                 let enc = if angle {
                                     new_raw

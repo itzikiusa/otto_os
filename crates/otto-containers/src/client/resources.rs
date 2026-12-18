@@ -200,7 +200,8 @@ impl DockerClient {
             encode_query_component(from_image)
         );
         if let Some(t) = tag {
-            path.push_str(&format!("&tag={}", encode_query_component(t)));
+            path.push_str("&tag=");
+            path.push_str(&encode_query_component(t));
         }
         if let Some(p) = req
             .platform
@@ -208,7 +209,8 @@ impl DockerClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            path.push_str(&format!("&platform={}", encode_query_component(p)));
+            path.push_str("&platform=");
+            path.push_str(&encode_query_component(p));
         }
 
         let mut events = Vec::new();
@@ -269,7 +271,8 @@ impl DockerClient {
             encode_query_component(from_image)
         );
         if let Some(t) = tag {
-            path.push_str(&format!("&tag={}", encode_query_component(t)));
+            path.push_str("&tag=");
+            path.push_str(&encode_query_component(t));
         }
         if let Some(p) = req
             .platform
@@ -277,7 +280,8 @@ impl DockerClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            path.push_str(&format!("&platform={}", encode_query_component(p)));
+            path.push_str("&platform=");
+            path.push_str(&encode_query_component(p));
         }
 
         let mut digest: Option<String> = None;

@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from './safeJson.ts';
 // Unread permission and question notices are acknowledged on focus or
 // resolution. An ordinary turn ending does not raise a notice. A live PTY
 // prompt stays visible until answered independently of these read receipts.
@@ -95,7 +96,7 @@ export function serializeAttention(a: Attention, max = ATTENTION_MAX): string {
 /** Storage is a convenience, never trusted: anything malformed is dropped. */
 export function parseAttention(raw: string | null): Attention {
   try {
-    const v = JSON.parse(raw ?? '{}') as { raised?: unknown; seen?: unknown; notice?: unknown };
+    const v = safeJsonParseObject<{ raised?: unknown; seen?: unknown; notice?: unknown }>(raw, {});
     const nums = (m: unknown): Record<string, number> => {
       if (!m || typeof m !== 'object' || Array.isArray(m)) return {};
       return Object.fromEntries(

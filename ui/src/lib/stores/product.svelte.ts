@@ -848,9 +848,9 @@ class ProductStore {
   // undebounced. `flushAttachmentContent` forces a pending write (blur, switch,
   // unmount). `conflict` is set by the arena when a live update arrived over
   // unsaved edits and the user chose to keep theirs — the next save clears it.
-  saveState: Record<string, SaveState> = $state({});
+  saveState: Record<string, SaveState> = $state.raw({});
   /** Last successful save time per attachment (drives "saved 2s ago"). */
-  savedAt: Record<string, number> = $state({});
+  savedAt: Record<string, number> = $state.raw({});
   private pendingContent = new Map<string, {
     data: string | Uint8Array; timer: ReturnType<typeof setTimeout>; context: number;
     resolve?: (value: ProductAttachment | null) => void; reject?: (reason: unknown) => void;

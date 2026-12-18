@@ -1,6 +1,7 @@
 <script module lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   // Hoisted once per module — avoids constructing a locale formatter per row on every render.
-  const auditTimeFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  const auditTimeFmt = getDateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
   function formatAuditTime(iso: string): string {
     const d = new Date(iso);
     return Number.isNaN(d.getTime()) ? iso : auditTimeFmt.format(d);

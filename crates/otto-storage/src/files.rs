@@ -55,11 +55,10 @@ pub fn measure(dir: &Path, claimed: &[&str]) -> FsSizes {
         top.push((name, bytes));
     }
 
-    let paths = claimed
-        .iter()
-        .enumerate()
-        .map(|(idx, p)| ((*p).to_string(), totals[idx]))
-        .collect();
+    let mut paths = HashMap::with_capacity(claimed.len());
+    for (idx, p) in claimed.iter().enumerate() {
+        paths.insert((*p).to_string(), totals[idx]);
+    }
     FsSizes { top, paths }
 }
 
@@ -72,11 +71,11 @@ fn walk_claiming(root: &Path, targets: &HashMap<PathBuf, usize>, totals: &mut [u
         let Ok(m) = std::fs::symlink_metadata(&p) else {
             continue;
         };
-        let bytes = m.blocks() * 512;
-        total += bytes;
+        let bytes = m.blocks().saturating_mul(512);
+        total = total.saturating_add(bytes);
         let bucket = active.or_else(|| targets.get(&p).copied());
         if let Some(idx) = bucket {
-            totals[idx] += bytes;
+            totals[idx] = totals[idx].saturating_add(bytes);
         }
         if m.is_dir() {
             stack.extend(
@@ -117,7 +116,7 @@ pub fn walk(p: &Path) -> Tree {
         if p == root {
             t.is_dir = m.is_dir();
         }
-        t.bytes += m.blocks() * 512;
+        t.bytes = t.bytes.saturating_add(m.blocks().saturating_mul(512));
         if let Ok(mt) = m.modified() {
             t.newest = Some(t.newest.map_or(mt, |n| n.max(mt)));
         } else {
@@ -239,6 +238,9 @@ pub fn flow_folders(dir: &Path, ids: Vec<String>) -> (Vec<String>, Vec<Gone>) {
 /// `dir`). A failure is logged and the rest still goes.
 pub fn remove(dir: &Path, mut gone: Vec<Gone>, cutoff: Option<SystemTime>) -> Vec<Gone> {
     gone.retain_mut(|g| {
+        if Path::new(&g.what).is_absolute() {
+            return false;
+        }
         let p = dir.join(&g.what);
         let Ok(meta) = entry_metadata(dir, &p) else {
             return false;

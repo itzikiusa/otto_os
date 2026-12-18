@@ -136,21 +136,26 @@
   // OFF (the defaults) even if some are on, so they're disabled until a retry.
   let flagsError = $state('');
 
+  let flagsReqId = 0;
   async function loadChannelFlags(): Promise<void> {
+    const reqId = ++flagsReqId;
     for (const f of CHANNEL_NOTIFY_FLAGS) {
       flagLoading[f.key] = true;
     }
     flagsError = '';
     try {
       const all = await api.get<Record<string, unknown>>('/settings');
+      if (reqId !== flagsReqId) return;
       for (const f of CHANNEL_NOTIFY_FLAGS) {
         flagValues[f.key] = all?.[f.key] === true;
       }
     } catch (e) {
-      flagsError = loadErrorText(e);
+      if (reqId === flagsReqId) flagsError = loadErrorText(e);
     } finally {
-      for (const f of CHANNEL_NOTIFY_FLAGS) {
-        flagLoading[f.key] = false;
+      if (reqId === flagsReqId) {
+        for (const f of CHANNEL_NOTIFY_FLAGS) {
+          flagLoading[f.key] = false;
+        }
       }
     }
   }

@@ -419,7 +419,7 @@ impl Parsed {
                     start
                         + self.text[start..]
                             .find('\n')
-                            .unwrap_or(self.text.len() - start)
+                            .unwrap_or_else(|| self.text.len().saturating_sub(start))
                 },
                 |(i, _)| start + i,
             )
@@ -428,7 +428,7 @@ impl Parsed {
     fn line_of(&self, offset: usize) -> usize {
         match self.line_starts.binary_search(&offset) {
             Ok(i) => i,
-            Err(i) => i - 1,
+            Err(i) => i.saturating_sub(1),
         }
     }
 

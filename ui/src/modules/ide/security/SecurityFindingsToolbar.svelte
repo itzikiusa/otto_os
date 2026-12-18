@@ -98,6 +98,7 @@
     clear: () => void;
   }
 
+  const hiddenSet = $derived(new Set(hiddenSeverities));
   const activeFilterChips = $derived.by((): ActiveChip[] => {
     const chips: ActiveChip[] = [];
     if (severity !== 'all') {
@@ -387,7 +388,7 @@
       {#each SEVERITY_ORDER as level (level)}
         <label class="sec-check-inline">
           <input type="checkbox" aria-label={`Hide ${severityLabel(level)}`}
-            checked={hiddenSeverities.includes(level)} onchange={() => onToggleHidden(level)} />
+            checked={hiddenSet.has(level)} onchange={() => onToggleHidden(level)} />
           <span>{severityLabel(level)}</span>
         </label>
       {/each}

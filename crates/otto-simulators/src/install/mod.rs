@@ -116,14 +116,23 @@ impl ArchiveExtractor for SystemZipExtractor {
         tokio::fs::create_dir_all(dest)
             .await
             .map_err(|e| format!("create extract dir: {e}"))?;
-        let (prog, args): (&str, Vec<String>) = if Path::new("/usr/bin/ditto").is_file() {
+        let archive_str = archive.to_string_lossy();
+        let dest_str = dest.to_string_lossy();
+        if archive_str.starts_with('-') || dest_str.starts_with('-') {
+            return Err("archive or destination path must not start with '-'".into());
+        }
+        let has_ditto = tokio::fs::metadata("/usr/bin/ditto")
+            .await
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        let (prog, args): (&str, Vec<String>) = if has_ditto {
             (
                 "/usr/bin/ditto",
                 vec![
                     "-x".into(),
                     "-k".into(),
-                    archive.to_string_lossy().into_owned(),
-                    dest.to_string_lossy().into_owned(),
+                    archive_str.into_owned(),
+                    dest_str.into_owned(),
                 ],
             )
         } else {
@@ -132,9 +141,9 @@ impl ArchiveExtractor for SystemZipExtractor {
                 vec![
                     "-q".into(),
                     "-o".into(),
-                    archive.to_string_lossy().into_owned(),
+                    archive_str.into_owned(),
                     "-d".into(),
-                    dest.to_string_lossy().into_owned(),
+                    dest_str.into_owned(),
                 ],
             )
         };

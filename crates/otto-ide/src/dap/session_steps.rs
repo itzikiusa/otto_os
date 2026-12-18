@@ -142,10 +142,9 @@ pub(super) fn capture_step_output(run: &mut StepRun, text: &str) {
     }
     run.capture.push_str(text);
     if run.capture.len() > MAX_STEP_CAPTURE {
-        let mut cut = run.capture.len() - MAX_STEP_CAPTURE;
-        while !run.capture.is_char_boundary(cut) {
-            cut += 1;
-        }
+        let cut = run
+            .capture
+            .ceil_char_boundary(run.capture.len().saturating_sub(MAX_STEP_CAPTURE));
         run.capture.drain(..cut);
     }
 }
@@ -268,7 +267,10 @@ fn begin_next_step(entry: &Arc<SessionEntry>) -> Option<(PlannedStep, Arc<dyn De
         run.capture.clear();
         run.exit_code = None;
         run.skip = false;
-        let idx = run.total - run.pending.len() - 1;
+        let idx = run
+            .total
+            .saturating_sub(run.pending.len())
+            .saturating_sub(1);
         (step, idx, run.total, Arc::clone(&run.resolver))
     };
     entry.append_output(

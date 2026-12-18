@@ -928,14 +928,21 @@ fn replace_xml_property_tag(content: &str, prop: &str, new_ver: &str) -> Option<
             && bytes.get(close_prop_end) == Some(&b'>')
         {
             let inner = &content[after_open..close_start];
-            let lead_ws = inner.len() - inner.trim_start().len();
-            let trail_ws = inner[lead_ws..].len() - inner[lead_ws..].trim_end().len();
+            let lead_ws = inner.len().saturating_sub(inner.trim_start().len());
+            let trimmed_start = &inner[lead_ws..];
+            let trail_ws = trimmed_start
+                .len()
+                .saturating_sub(trimmed_start.trim_end().len());
+            let inner_trimmed_len = inner.len().saturating_sub(lead_ws).saturating_sub(trail_ws);
             let mut out = String::with_capacity(
-                content.len() - (inner.len() - lead_ws - trail_ws) + new_ver.len(),
+                content
+                    .len()
+                    .saturating_sub(inner_trimmed_len)
+                    .saturating_add(new_ver.len()),
             );
             out.push_str(&content[..after_open + lead_ws]);
             out.push_str(new_ver);
-            out.push_str(&content[close_start - trail_ws..]);
+            out.push_str(&content[close_start.saturating_sub(trail_ws)..]);
             return Some(out);
         }
     }

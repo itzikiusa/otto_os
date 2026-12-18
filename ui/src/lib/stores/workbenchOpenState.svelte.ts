@@ -1,4 +1,4 @@
-import { safeJsonParse } from '../safeJson';
+import { safeJsonParse, safeJsonParseObject } from '../safeJson';
 // Lightweight reactive mirror of open workbench tabs (DB connections, SSH
 // tabs, and their liveness) shared between the lazy-loaded `DatabaseStore`
 // workbench chunk and the lightweight `ConnectionsPage` home screen. Keeping
@@ -87,7 +87,7 @@ export class WorkbenchOpenState {
       const key = openKey();
       const legacy = legacyOpenKey();
       const rawStr = localStorage.getItem(key) ?? (legacy ? localStorage.getItem(legacy) : null);
-      const parsed = safeJsonParse<{ open?: Id[]; selected?: Id | null }>(rawStr, {});
+      const parsed = safeJsonParseObject<{ open?: Id[]; selected?: Id | null }>(rawStr, {});
       const open = (Array.isArray(parsed.open) ? parsed.open : this.openConnIds).filter((x) => x !== id);
       const selected = parsed.selected === id ? (open[0] ?? null) : (parsed.selected ?? null);
       localStorage.setItem(key, JSON.stringify({ open, selected }));

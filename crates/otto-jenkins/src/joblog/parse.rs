@@ -1122,7 +1122,17 @@ pub fn split_ts(line: &str) -> (Option<i64>, &str) {
     if b.first().is_some_and(u8::is_ascii_digit) {
         return split_gh_ts(line);
     }
-    if b.len() < 26 || b[0] != b'[' || b[11] != b'T' || b[24] != b'Z' || b[25] != b']' {
+    if b.len() < 26
+        || b[0] != b'['
+        || b[5] != b'-'
+        || b[8] != b'-'
+        || b[11] != b'T'
+        || b[14] != b':'
+        || b[17] != b':'
+        || b[20] != b'.'
+        || b[24] != b'Z'
+        || b[25] != b']'
+    {
         return (None, line);
     }
     let num = |r: std::ops::Range<usize>| -> Option<i64> {
@@ -1143,7 +1153,10 @@ pub fn split_ts(line: &str) -> (Option<i64>, &str) {
     let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(s), Some(ms)) = parts else {
         return (None, line);
     };
-    let rest = &line[26..];
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return (None, line);
+    }
+    let rest = line.get(26..).unwrap_or("");
     let rest = rest.strip_prefix(' ').unwrap_or(rest);
     let days = days_from_civil(y, mo, d);
     let t = ((days * 24 + h) * 60 + mi) * 60 + s;
@@ -1419,5 +1432,11 @@ mod perf_tests {
         // Malformed multibyte UTF-8 in timestamp positions must return (None, line) without panic.
         let bad = "🎉-01-02T03:04:05.123Z payload";
         assert_eq!(split_gh_ts(bad), (None, bad));
+
+        // Bracketed split_ts must reject invalid separators and out-of-range dates/times.
+        let bad_sep = "[2026X01X02T03X04X05X123Z] line";
+        assert_eq!(split_ts(bad_sep), (None, bad_sep));
+        let bad_month = "[2026-99-02T03:04:05.123Z] line";
+        assert_eq!(split_ts(bad_month), (None, bad_month));
     }
 }

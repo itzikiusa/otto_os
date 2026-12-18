@@ -274,12 +274,15 @@ fn split_attached_short(token: &str) -> Option<(&str, &str)> {
 /// Percent-encode a `--data-urlencode` value the way curl does
 /// (RFC 3986 unreserved characters pass through; everything else is `%XX`).
 fn urlencode_component(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
     out

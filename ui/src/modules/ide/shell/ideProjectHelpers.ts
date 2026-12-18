@@ -1,3 +1,4 @@
+import { safeJsonParse, safeJsonParseArray, safeJsonParseObject } from '../../../lib/safeJson.ts';
 // Multi-root project management, file template creation, navigation history,
 // and instant zero-wait runner seeding for `IdeStore`.
 
@@ -217,7 +218,7 @@ export function loadSavedAdditionalRoots(target: IdeTargetSpec): string[] {
   try {
     const raw = lsGet(`otto.ide.roots:${key}`);
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
+    const parsed = safeJsonParseArray<unknown>(raw, []);
     return Array.isArray(parsed) ? parsed.map((x) => normalizeRootPath(String(x))).filter(Boolean) : [];
   } catch {
     return [];
@@ -243,7 +244,7 @@ export function loadSavedBreakpoints(target: IdeTargetSpec): Record<string, IdeB
   try {
     const raw = lsGet(`otto.ide.bps:${key}`);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, IdeBreakpoint[]>;
+    const parsed = safeJsonParseObject<Record<string, IdeBreakpoint[]>>(raw, {});
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return {};
@@ -657,7 +658,7 @@ export function saveLastSshTarget(t: SavedSshTarget | null): void {
 }
 export function loadLastSshTarget(): SavedSshTarget | null {
   try {
-    const v = JSON.parse(lsGet(LAST_SSH_TARGET_KEY) || 'null') as SavedSshTarget | null;
+    const v = safeJsonParse<SavedSshTarget | null>(lsGet(LAST_SSH_TARGET_KEY), null);
     return v && typeof v.connection_id === 'string' && typeof v.root === 'string' ? v : null;
   } catch {
     return null;
@@ -692,7 +693,7 @@ export function loadBuildToolPrefsLocal(root: string): WorkspaceBuildToolPrefs {
   try {
     const raw = lsGet(`${BUILD_TOOL_PREFS_PREFIX}${normalizeRootPath(root)}`);
     if (!raw) return empty;
-    const p = JSON.parse(raw) as Partial<WorkspaceBuildToolPrefs>;
+    const p = safeJsonParseObject<Partial<WorkspaceBuildToolPrefs>>(raw, {});
     return {
       open: Boolean(p.open), mavenProfiles: Array.isArray(p.mavenProfiles) ? p.mavenProfiles : [],
       springProfiles: Array.isArray(p.springProfiles) ? p.springProfiles : [], skipTests: Boolean(p.skipTests), offline: Boolean(p.offline),

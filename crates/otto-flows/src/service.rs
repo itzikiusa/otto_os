@@ -1823,12 +1823,16 @@ fn resume_waiting(snap: &mut FlowRunSnapshot) -> bool {
 /// of its kind or command).
 fn validate_check(snap: &FlowRunSnapshot, check: &ThreadFlowCheck, commanded: bool) -> Result<()> {
     check_fields(check, commanded)?;
-    if check
-        .task_ids
-        .iter()
-        .any(|id| !snap.tasks.iter().any(|task| &task.id == id))
-    {
-        return Err(Error::Invalid("a linked task is outside this flow".into()));
+    if !check.task_ids.is_empty() {
+        let task_ids: std::collections::HashSet<&str> =
+            snap.tasks.iter().map(|t| t.id.as_str()).collect();
+        if check
+            .task_ids
+            .iter()
+            .any(|id| !task_ids.contains(id.as_str()))
+        {
+            return Err(Error::Invalid("a linked task is outside this flow".into()));
+        }
     }
     Ok(())
 }

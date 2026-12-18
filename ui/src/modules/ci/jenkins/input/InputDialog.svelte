@@ -64,15 +64,19 @@
   const label = $derived(jobLabel(job));
   const ready = $derived(!!step && step.fillable && typedOk(step, typed, label));
 
+  let loadReqId = 0;
   async function load(): Promise<void> {
+    const reqId = ++loadReqId;
     loading = true;
     error = '';
     try {
-      data = await inputApi.pending(controller.id, job, number);
+      const next = await inputApi.pending(controller.id, job, number);
+      if (reqId !== loadReqId) return;
+      data = next;
     } catch (e) {
-      error = loadErrorText(e);
+      if (reqId === loadReqId) error = loadErrorText(e);
     } finally {
-      loading = false;
+      if (reqId === loadReqId) loading = false;
     }
   }
   void load();

@@ -331,7 +331,7 @@
           dir="ltr"
           aria-label="Line number to jump to in editor"
           bind:value={jumpLineInput}
-          onkeydown={(e) => e.key === 'Enter' && jumpToEditorLine()}
+          onkeydown={(e) => e.key === 'Enter' && !e.isComposing && jumpToEditorLine()}
         />
         <button type="button" class="btn small ghost" onclick={jumpToEditorLine}>
           <Icon name="external" size={12} />

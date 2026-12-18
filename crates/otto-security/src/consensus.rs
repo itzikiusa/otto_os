@@ -82,8 +82,8 @@ pub fn canonical_cwe(raw: &str) -> String {
         "CWE-564" | "CWE-943" => "CWE-89",
         // OS command injection family
         "CWE-77" | "CWE-88" => "CWE-78",
-        // Code / eval injection family
-        "CWE-95" | "CWE-96" => "CWE-94",
+        // Code / eval / SSTI injection family
+        "CWE-94" | "CWE-95" | "CWE-96" | "CWE-1336" => "CWE-94",
         // XXE family
         "CWE-776" => "CWE-611",
         // Hardcoded credentials / secrets family
@@ -98,6 +98,18 @@ pub fn canonical_cwe(raw: &str) -> String {
         "CWE-295" | "CWE-296" | "CWE-297" | "CWE-299" => "CWE-295",
         // JWT / cryptographic signature verification family
         "CWE-345" | "CWE-347" => "CWE-347",
+        // Prototype pollution / mass assignment family
+        "CWE-1321" | "CWE-915" => "CWE-1321",
+        // ReDoS / uncontrolled resource consumption family
+        "CWE-1333" | "CWE-400" => "CWE-1333",
+        // Unsafe deserialization family
+        "CWE-502" => "CWE-502",
+        // CI/CD supply-chain / untrusted functionality inclusion family
+        "CWE-829" | "CWE-494" => "CWE-829",
+        // Excessive privileges / permissions family
+        "CWE-250" | "CWE-732" => "CWE-732",
+        // Memory corruption / buffer / unsafe transmute family
+        "CWE-119" | "CWE-120" | "CWE-125" | "CWE-787" => "CWE-119",
         other => other,
     };
     canon.to_owned()
@@ -351,10 +363,25 @@ fn infer_cwe_from_rule(rule: &str, title: &str, check: Check) -> Option<&'static
         || hay.contains("ecb")
     {
         Some("CWE-327")
-    } else if hay.contains("insecure-skip-verify") || hay.contains("tls-verify") {
+    } else if hay.contains("insecure-skip-verify")
+        || hay.contains("tls-verify")
+        || hay.contains("insecure-tls")
+        || hay.contains("unverified-context")
+    {
         Some("CWE-295")
-    } else if hay.contains("prototype-pollution") {
+    } else if hay.contains("prototype-pollution") || hay.contains("mass-assignment") {
         Some("CWE-1321")
+    } else if hay.contains("redos") || hay.contains("catastrophic-backtracking") {
+        Some("CWE-1333")
+    } else if hay.contains("jwt-alg") || hay.contains("jwt-unverified") || hay.contains("jwt-none")
+    {
+        Some("CWE-347")
+    } else if hay.contains("ssti") || hay.contains("template-injection") {
+        Some("CWE-94")
+    } else if hay.contains("unpinned-action") || hay.contains("pwn-request") {
+        Some("CWE-829")
+    } else if hay.contains("transmute") {
+        Some("CWE-119")
     } else {
         None
     }
@@ -593,12 +620,13 @@ fn engine_priority(engine: &str) -> u8 {
         "trivy" => 2,
         "gitleaks" => 3,
         "otto-secrets" => 4,
-        "gosec" => 5,
-        "osv" | "osv-scanner" => 6,
-        "govulncheck" => 7,
-        "nuclei" => 8,
-        "owasp-zap" => 9,
-        _ => 10,
+        "otto-gha" => 5,
+        "gosec" => 6,
+        "osv" | "osv-scanner" => 7,
+        "govulncheck" => 8,
+        "nuclei" => 9,
+        "owasp-zap" => 10,
+        _ => 11,
     }
 }
 
@@ -1299,5 +1327,90 @@ mod tests {
             "consensus took {} us for 2000 findings",
             stats_fwd.elapsed_us
         );
+    }
+
+    #[test]
+    fn canonical_cwe_maps_iter2_alias_groups_and_corroborates_across_engines() {
+        assert_eq!(canonical_cwe("CWE-1321"), "CWE-1321");
+        assert_eq!(canonical_cwe("CWE-915"), "CWE-1321");
+        assert_eq!(canonical_cwe("CWE-1333"), "CWE-1333");
+        assert_eq!(canonical_cwe("CWE-400"), "CWE-1333");
+        assert_eq!(canonical_cwe("CWE-347"), "CWE-347");
+        assert_eq!(canonical_cwe("CWE-345"), "CWE-347");
+        assert_eq!(canonical_cwe("CWE-1336"), "CWE-94");
+        assert_eq!(canonical_cwe("CWE-502"), "CWE-502");
+        assert_eq!(canonical_cwe("CWE-295"), "CWE-295");
+        assert_eq!(canonical_cwe("CWE-829"), "CWE-829");
+        assert_eq!(canonical_cwe("CWE-494"), "CWE-829");
+        assert_eq!(canonical_cwe("CWE-787"), "CWE-119");
+
+        // Opengrep CWE-1336 SSTI + otto-verifier CWE-94 SSTI cluster & corroborate.
+        let og_ssti = make_finding(
+            "opengrep",
+            Check::Sast,
+            Severity::High,
+            "app.py",
+            Some(12),
+            "python.flask.ssti",
+            &["CWE-1336"],
+            &[],
+        );
+        let v_ssti = make_finding(
+            "otto-verifier",
+            Check::Sast,
+            Severity::High,
+            "app.py",
+            Some(12),
+            "otto.verifier.python.template-injection",
+            &["CWE-94"],
+            &[],
+        );
+        // Opengrep CWE-400 ReDoS + otto-verifier CWE-1333 ReDoS cluster & corroborate.
+        let og_redos = make_finding(
+            "opengrep",
+            Check::Sast,
+            Severity::Medium,
+            "src/re.ts",
+            Some(8),
+            "js.redos",
+            &["CWE-400"],
+            &[],
+        );
+        let v_redos = make_finding(
+            "otto-verifier",
+            Check::Sast,
+            Severity::Medium,
+            "src/re.ts",
+            Some(8),
+            "otto.verifier.js.redos",
+            &["CWE-1333"],
+            &[],
+        );
+        // Opengrep GHA CWE-829 + otto-gha CWE-829 cluster & corroborate.
+        let og_gha = make_finding(
+            "opengrep",
+            Check::Sast,
+            Severity::Medium,
+            ".github/workflows/ci.yml",
+            Some(15),
+            "yaml.github-actions.unpinned",
+            &["CWE-829"],
+            &[],
+        );
+        let native_gha = make_finding(
+            "otto-gha",
+            Check::Misconfiguration,
+            Severity::Medium,
+            ".github/workflows/ci.yml",
+            Some(15),
+            "otto-gha-unpinned-action",
+            &["CWE-829"],
+            &[],
+        );
+
+        let mut findings = vec![og_ssti, v_ssti, og_redos, v_redos, og_gha, native_gha];
+        let stats = cluster_and_deduplicate(&mut findings);
+        assert_eq!(findings.len(), 3);
+        assert_eq!(stats.corroborated_findings, 3);
     }
 }

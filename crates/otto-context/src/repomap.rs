@@ -308,7 +308,8 @@ fn render(
             .then_with(|| files[a].rel.cmp(&files[b].rel))
     });
 
-    let mut out = String::new();
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(max_lines.saturating_mul(48));
     let mut lines = 0usize;
     for fi in order {
         if lines >= max_lines {
@@ -325,17 +326,19 @@ fn render(
                 .then_with(|| a.line.cmp(&b.line))
         });
         defs.dedup_by(|a, b| a.name == b.name && a.line == b.line);
-        out.push_str(&format!("{}:\n", f.rel));
+        let _ = writeln!(out, "{}:", f.rel);
         lines += 1;
         for d in defs.into_iter().take(8) {
             if lines >= max_lines {
                 break;
             }
-            out.push_str(&format!("  {}: {}\n", d.line + 1, d.signature));
+            let _ = writeln!(out, "  {}: {}", d.line + 1, d.signature);
             lines += 1;
         }
     }
-    out.trim_end().to_string()
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    out
 }
 
 /// Fast-path candidate collection for git repositories and git worktrees

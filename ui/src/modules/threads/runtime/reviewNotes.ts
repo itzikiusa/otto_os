@@ -25,10 +25,16 @@ export interface ReviewNote {
 }
 
 const span = (nums: (number | null)[]): string => {
-  const n = nums.filter((x): x is number => x !== null);
-  if (!n.length) return '';
-  const lo = Math.min(...n);
-  const hi = Math.max(...n);
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (let i = 0; i < nums.length; i++) {
+    const v = nums[i];
+    if (v !== null && Number.isFinite(v)) {
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+  }
+  if (!Number.isFinite(lo)) return '';
   return lo === hi ? `${lo}` : `${lo}–${hi}`;
 };
 

@@ -1042,9 +1042,9 @@ pub async fn upload_file(
     let src = path.to_string_lossy().into_owned();
     let uri = format!("s3://{bucket}/{key}");
     let mut args: Vec<&str> = vec!["s3", "cp", &src, &uri, "--no-progress"];
-    let ct = content_type
-        .map(str::trim)
-        .filter(|c| !c.is_empty() && c.len() <= 255 && !c.chars().any(char::is_control));
+    let ct = content_type.map(str::trim).filter(|c| {
+        !c.is_empty() && c.len() <= 255 && !c.starts_with('-') && !c.chars().any(char::is_control)
+    });
     if let Some(ct) = ct {
         args.extend(["--content-type", ct]);
     }
@@ -1099,9 +1099,9 @@ where
         "--expected-size",
         &size,
     ];
-    let ct = content_type
-        .map(str::trim)
-        .filter(|c| !c.is_empty() && c.len() <= 255 && !c.chars().any(char::is_control));
+    let ct = content_type.map(str::trim).filter(|c| {
+        !c.is_empty() && c.len() <= 255 && !c.starts_with('-') && !c.chars().any(char::is_control)
+    });
     if let Some(ct) = ct {
         args.extend(["--content-type", ct]);
     }

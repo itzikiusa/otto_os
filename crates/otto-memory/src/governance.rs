@@ -489,10 +489,13 @@ fn split_markdown_sections(text: &str) -> Vec<(String, String)> {
     for line in text.lines() {
         if let Some(heading) = line.strip_prefix("## ") {
             if !current_body.trim().is_empty() {
-                sections.push((current_title.clone(), current_body.clone()));
+                let title = std::mem::replace(&mut current_title, heading.trim().to_string());
+                let body = std::mem::take(&mut current_body);
+                sections.push((title, body));
+            } else {
+                current_title = heading.trim().to_string();
+                current_body.clear();
             }
-            current_title = heading.trim().to_string();
-            current_body = String::new();
         } else {
             current_body.push_str(line);
             current_body.push('\n');

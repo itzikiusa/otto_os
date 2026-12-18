@@ -93,25 +93,37 @@
     chosen = null;
     return '';
   }
+  let mutatingRule = false;
   async function save(event: SubmitEvent) {
     event.preventDefault();
-    if (!draft || invalid) return;
-    const rule = { ...draft, name };
-    if (editing && !await confirmer.ask(`Replace “${editing.name}” with the new conditions for this project?`, {
-      title: 'Update saved view?', confirmLabel: 'Save',
-    })) return;
-    if (!persist(editing ? rules.map(old => old === editing ? rule : old) : [...rules, rule])) return;
-    if (editing && chosen === editing) apply(isHidden(rule) ? null : rule);
-    await closeEditor();
-    toasts.success('View saved');
+    if (!draft || invalid || mutatingRule) return;
+    mutatingRule = true;
+    try {
+      const rule = { ...draft, name };
+      if (editing && !await confirmer.ask(`Replace “${editing.name}” with the new conditions for this project?`, {
+        title: 'Update saved view?', confirmLabel: 'Save',
+      })) return;
+      if (!persist(editing ? rules.map(old => old === editing ? rule : old) : [...rules, rule])) return;
+      if (editing && chosen === editing) apply(isHidden(rule) ? null : rule);
+      await closeEditor();
+      toasts.success('View saved');
+    } finally {
+      mutatingRule = false;
+    }
   }
   async function remove(rule: ReviewRule) {
-    if (!await confirmer.ask(`Delete “${rule.name}” from this project on this device? Findings and decisions will stay unchanged.`, {
-      title: 'Delete saved view?', confirmLabel: 'Delete', danger: true,
-    })) return;
-    if (!persist(rules.filter(item => item !== rule))) return;
-    if (chosen === rule) apply(null);
-    addButton?.focus();
+    if (mutatingRule) return;
+    mutatingRule = true;
+    try {
+      if (!await confirmer.ask(`Delete “${rule.name}” from this project on this device? Findings and decisions will stay unchanged.`, {
+        title: 'Delete saved view?', confirmLabel: 'Delete', danger: true,
+      })) return;
+      if (!persist(rules.filter(item => item !== rule))) return;
+      if (chosen === rule) apply(null);
+      addButton?.focus();
+    } finally {
+      mutatingRule = false;
+    }
   }
   function isHidden(rule: ReviewRule) {
     return rule.severity !== 'all' && hidden.includes(rule.severity);

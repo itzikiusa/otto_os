@@ -463,6 +463,20 @@ fn looks_like_html_rhs(rhs: &str) -> bool {
 /// Elysia `set.redirect`, and `window.location[.href]` navigation. Scope `Index(0)` denotes the
 /// assigned right-hand value.
 pub(crate) fn match_jsts_assignment_sink(lhs_txt: &str, rhs_txt: &str) -> Option<FrameworkSinkHit> {
+    let lhs_compact = squash_ws(lhs_txt);
+    if lhs_compact.contains("__proto__")
+        || lhs_compact.contains("constructor.prototype")
+        || lhs_compact.contains("['prototype']")
+        || lhs_compact.contains("[\"prototype\"]")
+    {
+        return hit(
+            "CWE-1321",
+            MASK_NONE,
+            "otto.verifier.js.prototype-pollution",
+            "Assignment modifies Object prototype via __proto__ or constructor.prototype.",
+            SinkArgScope::Index(0),
+        );
+    }
     let c = Callee::parse(lhs_txt);
     if c.n() < 2 {
         return None;

@@ -96,11 +96,12 @@ export function previewMatches(rule: ReviewRule, rows: readonly SecurityFinding[
   hidden: readonly SecuritySeverity[]) {
   const candidates = filterFindings(rows, reviews.suppressions,
     { ...ruleFilters(rule), metadata: undefined, showSuppressed: true });
+  const hiddenSet = new Set(hidden);
   const totals = { shown: 0, hidden: 0, reviewed: 0, otherStatus: 0, missing: 0, different: rows.length - candidates.length };
   for (const row of candidates) {
     const result = rule.metadata ? metadataMatch(row, rule.metadata) : 'match';
     if (result !== 'match') totals[result]++;
-    else if (hidden.includes(row.severity)) totals.hidden++;
+    else if (hiddenSet.has(row.severity)) totals.hidden++;
     else if (rule.reviewFilter) {
       if (matchesReview(row.fingerprint, rule.reviewFilter, reviews)) totals.shown++;
       else totals.otherStatus++;

@@ -112,7 +112,7 @@ pub(crate) fn consume_budget(budget: &mut usize, text: &str) -> Option<String> {
     }
     let total = text.chars().count();
     if total <= *budget {
-        *budget -= total;
+        *budget = budget.saturating_sub(total);
         return None;
     }
     let skip = *budget;

@@ -71,27 +71,30 @@ fn default_preset(primary: bool) -> Option<&'static Value> {
 
 /// The "Your personality" persona section.
 pub fn render_personality(p: &Personality, primary: bool) -> String {
+    use std::fmt::Write as _;
     let chosen = Some(p.preset.trim())
         .filter(|s| !s.is_empty())
         .and_then(preset)
         .or_else(|| default_preset(primary));
-    let mut s = String::new();
+    let mut s = String::with_capacity(256);
     if let Some(v) = &chosen {
-        s.push_str(&format!(
+        let _ = writeln!(
+            s,
             "\n## Your personality\n{} ({}). This shapes your TONE in chat, reports and \
-             messages to other agents — never your rules, permissions or approvals.\n",
+             messages to other agents — never your rules, permissions or approvals.",
             v["prompt"].as_str().unwrap_or(""),
             v["label"].as_str().unwrap_or("")
-        ));
+        );
     }
     let note = one_line(&p.note);
     if !note.is_empty() {
         if s.is_empty() {
             s.push_str("\n## Your personality\n");
         }
-        s.push_str(&format!(
-            "The user's own words on how you should come across: {note}\n"
-        ));
+        let _ = writeln!(
+            s,
+            "The user's own words on how you should come across: {note}"
+        );
     }
     s
 }

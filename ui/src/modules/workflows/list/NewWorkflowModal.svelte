@@ -149,7 +149,7 @@
       <label for="wf-prompt">Describe the workflow</label>
       <textarea dir="auto" id="wf-prompt" rows="3" use:focusOnMount bind:value={workflowsUi.prompt} disabled={busy}
         placeholder="Summarize changes since the last release and draft a Slack update for review."
-        onkeydown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); generate(); } }}></textarea>
+        onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey)) { e.preventDefault(); generate(); } }}></textarea>
       <div class="generate">
         <span class="ts">An agent drafts the steps. You decide when to run them.</span>
         <button type="button" class="btn primary" disabled={busy || workflowsUi.generating || !workflowsUi.prompt.trim()}

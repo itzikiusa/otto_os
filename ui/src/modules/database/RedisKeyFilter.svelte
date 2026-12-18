@@ -35,7 +35,7 @@
     placeholder="filter by prefix…"
     bind:value={draft}
     onkeydown={(e) => {
-      if (e.key === 'Enter') apply();
+      if (e.key === 'Enter' && !e.isComposing) apply();
       else if (e.key === 'Escape') clear();
     }}
     onblur={apply}

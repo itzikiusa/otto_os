@@ -247,7 +247,7 @@
   }
 
   function onComposerKeydown(e: KeyboardEvent): void {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.isComposing) {
       e.preventDefault();
       void submitCommit();
     }

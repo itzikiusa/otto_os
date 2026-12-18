@@ -205,7 +205,9 @@ fn parse_labels(s: &str) -> BTreeMap<String, String> {
     let mut i = 0usize;
     while i < b.len() {
         while i < b.len() {
-            let ch = s[i..].chars().next().unwrap();
+            let Some(ch) = s[i..].chars().next() else {
+                break;
+            };
             if ch.is_whitespace() || ch == ',' {
                 i += ch.len_utf8();
             } else {
@@ -225,7 +227,9 @@ fn parse_labels(s: &str) -> BTreeMap<String, String> {
         let key = s[k_start..i].trim();
         i += 1; // '='
         while i < b.len() {
-            let ch = s[i..].chars().next().unwrap();
+            let Some(ch) = s[i..].chars().next() else {
+                break;
+            };
             if ch.is_whitespace() {
                 i += ch.len_utf8();
             } else {
@@ -249,10 +253,11 @@ fn parse_labels(s: &str) -> BTreeMap<String, String> {
                     if b[i] == b'n' {
                         buf.push('\n');
                         i += 1;
-                    } else {
-                        let ch = s[i..].chars().next().unwrap();
+                    } else if let Some(ch) = s[i..].chars().next() {
                         buf.push(ch);
                         i += ch.len_utf8();
+                    } else {
+                        break;
                     }
                 }
                 b'"' => {
@@ -260,7 +265,9 @@ fn parse_labels(s: &str) -> BTreeMap<String, String> {
                 }
                 _ => {
                     if let Some(buf) = unescaped.as_mut() {
-                        let ch = s[i..].chars().next().unwrap();
+                        let Some(ch) = s[i..].chars().next() else {
+                            break;
+                        };
                         buf.push(ch);
                         i += ch.len_utf8();
                     } else {
@@ -834,5 +841,13 @@ broker_metric{instance=\"b5\"} 1e500\n";
         assert_eq!(samples[0].labels["instance"], "b1");
         assert_eq!(samples[0].labels["desc"], "a{b}c");
         assert_eq!(samples[0].labels["quote"], "x\",y=\"z");
+    }
+
+    #[test]
+    fn parse_labels_survives_unterminated_escapes_and_multibyte_utf8() {
+        let m = parse_labels("k=\"中文🔥\\\",b=\"trailing\\");
+        assert_eq!(m.get("k").map(String::as_str), Some("中文🔥\",b="));
+        let empty = parse_labels("   ,,,  ");
+        assert!(empty.is_empty());
     }
 }

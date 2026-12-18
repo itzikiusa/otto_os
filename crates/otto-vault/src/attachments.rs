@@ -96,10 +96,7 @@ pub(crate) fn split_safe_name(raw: &str) -> (String, String) {
     };
     let mut stem = stem.trim().trim_end_matches(['.', ' ']).to_string();
     if stem.len() > MAX_STEM_BYTES {
-        let mut cut = MAX_STEM_BYTES;
-        while !stem.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = stem.floor_char_boundary(MAX_STEM_BYTES);
         stem.truncate(cut);
         stem = stem.trim_end_matches(['.', ' ']).to_string();
     }

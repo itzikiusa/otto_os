@@ -1059,18 +1059,33 @@ fn cpp_debug_cache_bin_path(
     hasher.update(b"::");
     hasher.update(source.as_bytes());
     let digest = hex::encode(hasher.finalize());
-    let stem = Path::new(source)
+    let short_digest = digest.get(..12).unwrap_or(&digest);
+    let raw_stem = Path::new(source)
         .file_stem()
         .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
         .unwrap_or("cpp_app");
+    let stem: String = raw_stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if stem.is_empty() {
+        "cpp_app"
+    } else {
+        stem.as_str()
+    };
     if let Some(dir) = remote_dir {
-        Ok(format!("{dir}/{}-{stem}-bin", &digest[..12]))
+        Ok(format!("{dir}/{short_digest}-{stem}-bin"))
     } else {
         let dir = data_dir
             .join("ide-build-cache")
             .join("cpp")
-            .join(&digest[..12]);
+            .join(short_digest);
         std::fs::create_dir_all(&dir)
             .map_err(|e| Error::Internal(format!("create cpp debug cache dir: {e}")))?;
         Ok(dir

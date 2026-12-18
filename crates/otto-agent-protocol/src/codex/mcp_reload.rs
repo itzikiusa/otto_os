@@ -89,7 +89,9 @@ impl CodexDriver {
         if self.mcp_reload.as_ref().map(|r| r.id) != Some(id) {
             return false;
         }
-        let mut reload = self.mcp_reload.take().expect("matching reload id");
+        let Some(mut reload) = self.mcp_reload.take() else {
+            return false;
+        };
         if !reload.pending() {
             return true;
         }

@@ -135,7 +135,7 @@ impl KubeProxy {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
+                let _ = tokio::fs::remove_dir_all(&dir).await;
                 return Err(crate::cli::spawn_error(&k.program, &e));
             }
         };

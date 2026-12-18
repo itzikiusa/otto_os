@@ -117,7 +117,7 @@
     if (count < 15) return 5000;
     return 10000;
   }
-  let historyExpanded: Record<number, boolean> = $state({});
+  let historyExpanded: Record<number, boolean> = $state.raw({});
   // A child <ReviewAgents> retried one agent: adopt the refreshed review and
   // resume polling so we keep tracking the re-run.
   function onAgentRetried(r: Review): void {

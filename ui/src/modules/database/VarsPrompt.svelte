@@ -36,7 +36,7 @@
     onsubmit(drafts);
   }
   function onKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !e.isComposing) {
       e.preventDefault();
       submit();
     }

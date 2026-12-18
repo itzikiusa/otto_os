@@ -1,3 +1,4 @@
+import { getNumberFormat } from '../../lib/intlCache.ts';
 // The MCP Control Plane's landing in words (pure; unit/mcpHome.test.ts): what
 // waits on a person (approval rows) and, when nothing does, four sentences —
 // servers connected · tools agents may use · what asks first · recent denials —
@@ -31,7 +32,7 @@ export interface Sentence {
 const DAY = 86_400_000;
 /** A ULID or a UUID: an id a person cannot read. */
 const OPAQUE_ID = /^(?:[0-9A-HJKMNP-TV-Z]{26}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
-const US_INT_FMT = new Intl.NumberFormat('en-US');
+const US_INT_FMT = getNumberFormat('en-US');
 const n = (count: number, one: string, many = `${one}s`) => `${US_INT_FMT.format(count)} ${count === 1 ? one : many}`;
 
 /** Pending requests first — newest first, as the list arrives. */

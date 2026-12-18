@@ -281,7 +281,8 @@ impl Installer {
         data_dir: &Path,
     ) -> std::result::Result<PathBuf, String> {
         let bin_dir = data_dir.join("bin");
-        std::fs::create_dir_all(&bin_dir)
+        tokio::fs::create_dir_all(&bin_dir)
+            .await
             .map_err(|e| format!("create {}: {e}", bin_dir.display()))?;
         let arch = download_arch();
         let dest = bin_dir.join(tool.as_str());
@@ -311,6 +312,7 @@ impl Installer {
                 .trim()
                 .to_string();
                 if !is_valid_k8s_stable_version(&stable) {
+                    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
                     return Err(format!("unexpected stable version marker {stable:?}"));
                 }
                 let url = format!("https://dl.k8s.io/release/{stable}/bin/darwin/{arch}/kubectl");
@@ -394,7 +396,7 @@ impl Installer {
                 install_file(&tmp_dir.join("k9s"), &dest)
             }
         };
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
         result?;
         match verify(tool, &dest).await {
             Some(v) => {
@@ -588,16 +590,16 @@ fn locate_cache() -> &'static LocateCache {
 
 /// Drop cached binary locations for `tool` (called after an install succeeds).
 pub fn invalidate_locate_cache(tool: Tool) {
-    if let Ok(mut map) = locate_cache().lock() {
-        map.retain(|(t, _, _), _| *t != tool);
-    }
+    let mut map = locate_cache().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|(t, _, _), _| *t != tool);
 }
 
 /// Locate ladder (contract §1): `which` → `/opt/homebrew/bin`, `/usr/local/bin`,
 /// `~/.local/bin`, `<data_dir>/bin`. Cached for 60 s per `(tool, data_dir, PATH)`.
 pub fn locate(tool: Tool, data_dir: &Path) -> Option<PathBuf> {
     let key = (tool, data_dir.to_path_buf(), std::env::var_os("PATH"));
-    if let Ok(map) = locate_cache().lock() {
+    {
+        let map = locate_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached, at)) = map.get(&key) {
             if at.elapsed() < LOCATE_CACHE_TTL {
                 match cached {
@@ -609,7 +611,8 @@ pub fn locate(tool: Tool, data_dir: &Path) -> Option<PathBuf> {
         }
     }
     let found = locate_in(tool.as_str(), data_dir, dirs::home_dir().as_deref());
-    if let Ok(mut map) = locate_cache().lock() {
+    {
+        let mut map = locate_cache().lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, (_, at)| at.elapsed() < LOCATE_CACHE_TTL);
         map.insert(key, (found.clone(), Instant::now()));
     }

@@ -53,12 +53,17 @@ impl MediaStore {
     }
 
     pub async fn require_audio_job(&self, id: &str) -> Result<AudioJob> {
-        let row = sqlx::query("SELECT * FROM media_audio_jobs WHERE id = ?")
-            .bind(id)
-            .fetch_optional(self.pool())
-            .await
-            .map_err(dberr("media.audio_jobs.get"))?
-            .ok_or_else(|| Error::NotFound(format!("audio job {id}")))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, kind, title, prompt, seconds, looped, bpm, seed, story_id,
+                    artifact_id, status, progress_pct, stage, clip_id, error, created_by,
+                    created_at, updated_at, finished_at
+             FROM media_audio_jobs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(dberr("media.audio_jobs.get"))?
+        .ok_or_else(|| Error::NotFound(format!("audio job {id}")))?;
         row_audio_job(&row)
     }
 
@@ -69,7 +74,10 @@ impl MediaStore {
         limit: i64,
     ) -> Result<Vec<AudioJob>> {
         let rows = sqlx::query(
-            "SELECT * FROM media_audio_jobs
+            "SELECT id, workspace_id, kind, title, prompt, seconds, looped, bpm, seed, story_id,
+                    artifact_id, status, progress_pct, stage, clip_id, error, created_by,
+                    created_at, updated_at, finished_at
+             FROM media_audio_jobs
              WHERE workspace_id = ? AND (? IS NULL OR kind = ?)
              ORDER BY created_at DESC, id DESC LIMIT ?",
         )

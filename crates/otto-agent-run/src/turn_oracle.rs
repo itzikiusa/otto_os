@@ -276,36 +276,39 @@ pub fn subagents_cached(
     let dir = project_dir.join(psid).join("subagents");
     // id → (description, meta mtime)
     let meta = cache.read(&dir);
-    let mut out: Vec<SubagentInfo> = Vec::new();
+    let pending_by_id: std::collections::HashMap<&str, &PendingTask> =
+        scan.pending.iter().map(|p| (p.id.as_str(), p)).collect();
+    let mut out: Vec<SubagentInfo> = Vec::with_capacity(scan.pending.len() + scan.notified.len());
     let ids = scan
         .pending
         .iter()
-        .map(|p| p.id.clone())
-        .chain(scan.notified.keys().cloned());
-    let mut seen: std::collections::BTreeSet<String> = Default::default();
+        .map(|p| p.id.as_str())
+        .chain(scan.notified.keys().map(String::as_str));
+    let mut seen: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(scan.pending.len() + scan.notified.len());
     for id in ids {
-        if !seen.insert(id.clone()) {
+        if !seen.insert(id) {
             continue;
         }
-        let m = meta.get(&id);
-        let launched = scan.pending.iter().find(|p| p.id == id);
+        let m = meta.get(id);
+        let launched = pending_by_id.get(id).copied();
         let description = m
             .and_then(|(d, _)| d.clone())
             .or_else(|| launched.map(|p| p.description.clone()))
             .unwrap_or_else(|| "sub-agent".to_string());
         let status = if launched.is_some() {
             SubStatus::Running
-        } else if scan.notified.get(&id).map(String::as_str) == Some("completed") {
+        } else if scan.notified.get(id).map(String::as_str) == Some("completed") {
             SubStatus::Done
         } else {
             SubStatus::Failed
         };
         out.push(SubagentInfo {
-            id: id.clone(),
+            id: id.to_string(),
             description,
             status,
             started_at: m.and_then(|(_, t)| *t),
-            finished_at: scan.notified_at.get(&id).copied(),
+            finished_at: scan.notified_at.get(id).copied(),
         });
     }
     // Oldest first; entries with no meta file sort last, then by id.
@@ -689,7 +692,7 @@ pub fn cap_node_logs(logs: &mut Vec<String>, cap: usize) {
     if evict > 0 {
         logs.retain(|l| {
             if evict > 0 && is_phase_line(l) {
-                evict -= 1;
+                evict = evict.saturating_sub(1);
                 false
             } else {
                 true

@@ -185,7 +185,7 @@
         cmdDismissed = true;
         return;
       }
-      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.isComposing)) {
         e.preventDefault();
         acceptSlashCmd(slashSuggestions[cmdIdx]);
         return;

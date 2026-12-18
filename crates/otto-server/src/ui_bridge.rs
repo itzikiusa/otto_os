@@ -857,7 +857,7 @@ impl UiBridge {
         let mut reqs = self.last_request.lock().unwrap_or_else(|e| e.into_inner());
         let mut removed = reqs.len();
         reqs.retain(|_, t| t.elapsed() < REQUEST_EVERY);
-        removed -= reqs.len();
+        removed = removed.saturating_sub(reqs.len());
         if reqs.is_empty() {
             reqs.shrink_to_fit();
         }
@@ -1369,7 +1369,7 @@ async fn self_post(
             _ => Error::Upstream(msg),
         });
     }
-    let text = resp.text().await.unwrap_or_default();
+    let text = crate::mcp_outward::read_self_ok_body(resp, status).await?;
     Ok(crate::mcp_outward::parse_self_ok(&text))
 }
 

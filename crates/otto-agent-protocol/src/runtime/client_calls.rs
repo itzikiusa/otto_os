@@ -60,7 +60,7 @@ impl OutputRing {
             let front_len = self.chunks.front().map_or(0, String::len);
             if self.bytes - front_len >= limit {
                 self.chunks.pop_front();
-                self.bytes -= front_len;
+                self.bytes = self.bytes.saturating_sub(front_len);
                 self.truncated = true;
             } else {
                 let excess = self.bytes - limit;
@@ -70,7 +70,7 @@ impl OutputRing {
                         cut += 1;
                     }
                     front.drain(..cut);
-                    self.bytes -= cut;
+                    self.bytes = self.bytes.saturating_sub(cut);
                     self.truncated = true;
                 }
                 break;

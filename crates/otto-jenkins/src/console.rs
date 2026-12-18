@@ -150,10 +150,10 @@ pub fn bound_log_text(
     let mut out = String::with_capacity(tail.len().min(max_total_bytes + 64));
     for seg in tail.split_inclusive('\n') {
         let has_nl = seg.ends_with('\n');
-        let line = if has_nl { &seg[..seg.len() - 1] } else { seg };
+        let line = seg.strip_suffix('\n').unwrap_or(seg);
         if line.len() > max_line_bytes {
             let cut = line.floor_char_boundary(max_line_bytes);
-            let omitted = line.len() - cut;
+            let omitted = line.len().saturating_sub(cut);
             omitted_bytes += omitted;
             truncated = true;
             out.push_str(&line[..cut]);

@@ -71,7 +71,7 @@ class DesignLibrary {
   #projectById = $derived(new Map(this.projects.map((p) => [p.id, p])));
   #artifacts = $derived(this.hits.map((h) => h.artifact));
   /** story id → the story (key + title + parent), for chips and the epic strip. */
-  stories: Record<string, StoryRef> = $state({});
+  stories: Record<string, StoryRef> = $state.raw({});
   loading = $state(false);
   loaded = $state(false);
   error = $state<string | null>(null);

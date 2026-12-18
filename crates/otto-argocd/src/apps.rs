@@ -555,7 +555,9 @@ pub struct ArgoCdLogs {
 /// The log stream's newline-delimited `{"result": logEntry}` /
 /// `{"error": …}` records, each line redacted; `last` entries carry no text.
 pub fn logs(body: &[u8], tail: usize) -> AResult<ArgoCdLogs> {
-    let mut lines = Vec::new();
+    let mut ring: std::collections::VecDeque<(Option<String>, Option<String>, String)> =
+        std::collections::VecDeque::with_capacity(tail.min(4096));
+    let mut truncated = false;
     for raw in body.split(|c| *c == b'\n').filter(|l| !l.is_empty()) {
         let Ok(rec) = serde_json::from_slice::<Value>(raw) else {
             continue;
@@ -569,19 +571,31 @@ pub fn logs(body: &[u8], tail: usize) -> AResult<ArgoCdLogs> {
         if b(e, "/last") {
             continue;
         }
-        lines.push(LogLine {
-            pod: s(e, "/podName"),
-            time: s(e, "/timeStampStr").or_else(|| s(e, "/timeStamp")),
-            text: otto_core::redact::redact_data_text(
-                e.get("content").and_then(Value::as_str).unwrap_or_default(),
-            )
-            .value,
-        });
+        if tail == 0 {
+            truncated = true;
+            continue;
+        }
+        if ring.len() == tail {
+            ring.pop_front();
+            truncated = true;
+        }
+        ring.push_back((
+            s(e, "/podName"),
+            s(e, "/timeStampStr").or_else(|| s(e, "/timeStamp")),
+            e.get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ));
     }
-    let truncated = lines.len() > tail;
-    if truncated {
-        lines.drain(..lines.len() - tail);
-    }
+    let lines = ring
+        .into_iter()
+        .map(|(pod, time, content)| LogLine {
+            pod,
+            time,
+            text: otto_core::redact::redact_data_text(&content).value,
+        })
+        .collect();
     Ok(ArgoCdLogs { lines, truncated })
 }
 
@@ -777,5 +791,24 @@ mod tests {
             detail.history[0].source.as_ref().unwrap().repo.as_deref(),
             Some("charts")
         );
+    }
+
+    #[test]
+    fn logs_tail_ring_handles_zero_truncation_and_keeps_latest_only() {
+        let mut body = String::new();
+        for i in 0..500 {
+            body.push_str(&format!(
+                "{{\"result\":{{\"podName\":\"web-0\",\"content\":\"line-{i}\"}}}}\n"
+            ));
+        }
+        let zero = logs(body.as_bytes(), 0).unwrap();
+        assert!(zero.lines.is_empty());
+        assert!(zero.truncated);
+
+        let last3 = logs(body.as_bytes(), 3).unwrap();
+        assert!(last3.truncated);
+        assert_eq!(last3.lines.len(), 3);
+        assert_eq!(last3.lines[0].text, "line-497");
+        assert_eq!(last3.lines[2].text, "line-499");
     }
 }

@@ -150,13 +150,19 @@ export async function upsertNamedProject(
   return saved;
 }
 
+const removingProjectIds = new Set<string>();
+
 export async function removeNamedProject(host: NamedProjectsHost, projectId: string): Promise<void> {
+  if (removingProjectIds.has(projectId)) return;
+  removingProjectIds.add(projectId);
   const removed = host.namedProjects.find((p) => p.id === projectId);
   try {
     await api.del(`/ide/projects/${encodeURIComponent(projectId)}`);
   } catch (e) {
     toastError('Couldn’t delete project', e);
     return;
+  } finally {
+    removingProjectIds.delete(projectId);
   }
   const next = host.namedProjects.filter((p) => p.id !== projectId);
   host.namedProjects = next;

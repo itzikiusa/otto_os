@@ -273,7 +273,8 @@ async fn probe_debugpy_cached(
     env: &BTreeMap<String, String>,
 ) -> bool {
     let cache_key = if target.kind == IdeTargetKind::Local {
-        std::fs::metadata(cand_py)
+        tokio::fs::metadata(cand_py)
+            .await
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())

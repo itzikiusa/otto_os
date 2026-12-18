@@ -1,3 +1,4 @@
+import { getDateTimeFormat } from '../../lib/intlCache.ts';
 // Pure list logic of the clipboard-history panel (ClipboardPanel.svelte):
 // day groups, row titles, labels and keyboard selection. Filtering happens
 // in the shell (full text), so this only shapes what came back.
@@ -16,7 +17,7 @@ export const RENDER_CAP = 200;
 
 export const KIND_LABEL: Record<ClipKind, string> = { text: 'Text', link: 'Link', file: 'File', image: 'Image' };
 
-const CLIP_DATE_FMT = new Intl.DateTimeFormat([], { weekday: 'long', month: 'short', day: 'numeric' });
+const CLIP_DATE_FMT = getDateTimeFormat([], { weekday: 'long', month: 'short', day: 'numeric' });
 
 function dayStart(ms: number): number {
   const d = new Date(ms);

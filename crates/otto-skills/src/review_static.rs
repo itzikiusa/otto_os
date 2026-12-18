@@ -41,9 +41,18 @@ fn finding(
 }
 
 fn read_text(p: &Path) -> Option<String> {
-    std::fs::read(p)
-        .ok()
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+    use std::io::Read as _;
+    let sym = std::fs::symlink_metadata(p).ok()?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(p).ok()?;
+    let cap = crate::source::MAX_SKILL_FILE_BYTES as usize;
+    let mut bytes = Vec::with_capacity((sym.len() as usize).min(cap));
+    file.take(crate::source::MAX_SKILL_FILE_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn line_count(t: &str) -> usize {
@@ -71,8 +80,7 @@ fn count_files(dir: &Path) -> usize {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 let p = e.path();
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') {
+                if e.file_name().as_encoded_bytes().starts_with(b".") {
                     continue;
                 }
                 match e.file_type() {
@@ -124,6 +132,9 @@ fn valid_name(s: &str) -> bool {
 /// any lowercase word in `seconds` in an already-lowercased string `lower`.
 fn contains_near_lower(lower: &str, firsts: &[&str], seconds: &[&str], window: usize) -> bool {
     for first in firsts {
+        if first.is_empty() {
+            continue;
+        }
         let mut from = 0;
         while let Some(pos) = lower[from..].find(first) {
             let start = from + pos;

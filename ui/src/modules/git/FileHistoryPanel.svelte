@@ -147,7 +147,10 @@
 
   /** "Restore this version": the working copy takes this commit's content;
    *  Undo restores it from the backup the daemon made first. */
+  let restoring = false;
   async function restore(c: CommitInfo): Promise<void> {
+    if (restoring) return;
+    restoring = true;
     const id = repoId, p = path;
     const post = (rev?: string) => api.post<{ backup_stash?: string | null }>(`/repos/${id}/restore-file`, { path: p, rev });
     try {
@@ -155,6 +158,8 @@
       toasts.push('success', `Restored ${p.split('/').pop()} from ${c.short_sha}`, 'Not staged or committed yet.', 10_000, { action: { label: 'Undo', run: async () => void (await post(r.backup_stash ?? undefined)) } });
     } catch (e) {
       toastError('Couldn’t restore the file', e);
+    } finally {
+      restoring = false;
     }
   }
 

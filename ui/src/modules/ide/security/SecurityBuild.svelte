@@ -20,22 +20,28 @@
   const name = $derived(controllers.find(c => c.id === controller)?.name);
   onMount(() => { void load(); });
 
+  let loadReqId = 0;
   async function load() {
+    const reqId = ++loadReqId;
     error = '';
     loading = true;
     try {
       if (!controller) {
-        controllers = (await jenkinsApi.listControllers()).filter(c => !c.workspace_id || c.workspace_id === ws.currentId);
+        const list = (await jenkinsApi.listControllers()).filter(c => !c.workspace_id || c.workspace_id === ws.currentId);
+        if (reqId !== loadReqId) return;
+        controllers = list;
         controller = controllers[0]?.id ?? '';
       } else {
-        builds = (await jenkinsApi.job(controller, job.trim())).builds;
+        const res = await jenkinsApi.job(controller, job.trim());
+        if (reqId !== loadReqId) return;
+        builds = res.builds;
         lookedUp = true;
       }
-    } catch (e) { error = loadErrorText(e); }
-    finally { loading = false; }
+    } catch (e) { if (reqId === loadReqId) error = loadErrorText(e); }
+    finally { if (reqId === loadReqId) loading = false; }
   }
 
-  function clear() { lookedUp = false; error = ''; builds = []; }
+  function clear() { loadReqId++; lookedUp = false; error = ''; builds = []; }
 </script>
 
 {#if controllers.length}

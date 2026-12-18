@@ -652,19 +652,22 @@ fn build_block(
 
     if let SkillIndex::Indexed { skills_dir } = index {
         if !skills.is_empty() {
-            let mut buf = String::from(
+            use std::fmt::Write as _;
+            let mut buf = String::with_capacity(200 + skills.len().saturating_mul(160));
+            buf.push_str(
                 "## Skills\n\nThe following skills are available. When one is relevant to your \
                  task, read its full instructions from the referenced file before you start, \
                  then follow them.",
             );
             for skill in skills {
-                buf.push_str(&format!("\n\n### {}", skill.name));
+                let _ = write!(buf, "\n\n### {}", skill.name);
                 let desc = skill.description.trim();
                 if !desc.is_empty() {
-                    buf.push_str(&format!("\n\n{desc}"));
+                    buf.push_str("\n\n");
+                    buf.push_str(desc);
                 }
                 let path = skills_dir.join(&skill.name).join("SKILL.md");
-                buf.push_str(&format!("\n\nFull instructions: `{}`", path.display()));
+                let _ = write!(buf, "\n\nFull instructions: `{}`", path.display());
             }
             sections.push(buf);
         }

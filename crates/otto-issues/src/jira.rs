@@ -409,12 +409,8 @@ impl JiraClient {
 
     /// Status-check and decode one project-list response.
     async fn project_body(&self, resp: reqwest::Response) -> Result<serde_json::Value> {
-        self.t
-            .check(resp, "jira project list")
-            .await?
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("jira project list parse: {e}")))
+        let resp = self.t.check(resp, "jira project list").await?;
+        crate::atlassian::read_json_capped(resp, "jira project list").await
     }
 
     /// List projects available in the Jira instance, ordered by name.
@@ -668,10 +664,8 @@ impl JiraClient {
                         return Err(self.t.fail(resp, "jira search").await);
                     }
 
-                    let body: serde_json::Value = resp
-                        .json()
-                        .await
-                        .map_err(|e| Error::Upstream(format!("jira search parse: {e}")))?;
+                    let body: serde_json::Value =
+                        crate::atlassian::read_json_capped(resp, "jira search").await?;
                     let issues = self.parse_issue_summaries(&body);
                     let next = body
                         .get("nextPageToken")
@@ -815,10 +809,8 @@ impl JiraClient {
             ]);
         let resp = self.t.send(req, "jira search").await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("jira search parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "jira search").await?;
         Ok(self.parse_issue_summaries(&body))
     }
 
@@ -900,10 +892,8 @@ impl JiraClient {
             .query(&[("fields", "summary,status,issuetype,assignee,description")]);
         let resp = self.t.send(req, &format!("jira issue {key}")).await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("jira issue parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "jira issue").await?;
 
         let empty = serde_json::Value::Null;
         let fields = body.get("fields").unwrap_or(&empty);
@@ -968,10 +958,8 @@ impl JiraClient {
             .json(&payload);
         let resp = self.t.send(req, &format!("jira add_comment {key}")).await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("jira add_comment parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "jira add_comment").await?;
 
         let id = body
             .get("id")
@@ -1043,10 +1031,8 @@ impl JiraClient {
                 .send(req, &format!("jira list_comments {key}"))
                 .await?;
 
-            let mut body: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| Error::Upstream(format!("jira list_comments parse: {e}")))?;
+            let mut body: serde_json::Value =
+                crate::atlassian::read_json_capped(resp, "jira list_comments").await?;
             let total = body.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
             let page: Vec<serde_json::Value> = body
                 .get_mut("comments")
@@ -1131,10 +1117,8 @@ impl JiraClient {
             .query(&[("expand", "changelog,names"), ("fields", "*all")]);
         let resp = self.t.send(req, &format!("jira issue full {key}")).await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("jira get_issue_full parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "jira get_issue_full").await?;
 
         let empty = serde_json::Value::Null;
         let names = body.get("names").unwrap_or(&empty);
@@ -1161,10 +1145,8 @@ impl JiraClient {
             .send(req, &format!("jira issue attachments {key}"))
             .await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("jira get_attachment_ids parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "jira get_attachment_ids").await?;
 
         Ok(body
             .get("fields")
@@ -1196,10 +1178,8 @@ impl JiraClient {
             .query(&[("fields", "id")]);
         let resp = self.t.send(req, &format!("jira issue id {key}")).await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("jira get_issue_id parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "jira get_issue_id").await?;
 
         Ok(body
             .get("id")
@@ -1394,10 +1374,8 @@ impl JiraClient {
             .send(req, &format!("jira list_transitions {key}"))
             .await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("jira list_transitions parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "jira list_transitions").await?;
 
         Ok(parse_transitions(&body))
     }
@@ -1445,10 +1423,8 @@ impl JiraClient {
             .send(req, &format!("jira list_assignable {key}"))
             .await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("jira list_assignable parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "jira list_assignable").await?;
 
         let users = body.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
         Ok(users.iter().map(parse_user).collect())
@@ -1657,10 +1633,8 @@ impl JiraClient {
             .header("Accept", "application/json")
             .query(&[("fields", "description")]);
         let resp = self.t.send(req, &format!("jira description {key}")).await?;
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("jira description parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "jira description").await?;
         Ok(body
             .get("fields")
             .and_then(|f| f.get("description"))
@@ -1686,10 +1660,8 @@ impl JiraClient {
             .header("Accept", "application/json");
         let resp = self.t.send(req, &format!("jira editmeta {key}")).await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("jira editmeta parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "jira editmeta").await?;
 
         Ok(parse_editmeta(&body))
     }
@@ -1743,10 +1715,8 @@ impl JiraClient {
             .json(&payload);
         let resp = self.t.send(req, "jira create_issue").await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("jira create_issue parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "jira create_issue").await?;
 
         let key = body
             .get("key")
@@ -1811,10 +1781,8 @@ impl JiraClient {
             .send(req, &format!("jira list_issue_types {project_key}"))
             .await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("jira list_issue_types parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "jira list_issue_types").await?;
 
         let types: Vec<String> = body
             .get("issueTypes")
@@ -2601,12 +2569,15 @@ pub(crate) fn is_issue_key(s: &str) -> bool {
 /// Jira endpoint. Real keys (`PROJ-123`, `10042`) contain only unreserved
 /// characters and pass through unchanged.
 pub(crate) fn path_seg(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
     // `.` / `..` survive the escaping above but are still path steps.

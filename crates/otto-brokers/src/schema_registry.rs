@@ -99,6 +99,66 @@ const TRANSIENT_NEGATIVE_TTL: Duration = Duration::from_secs(10);
 /// Concurrent schema-id lookups per consumed batch.
 const IDS_CONCURRENCY: usize = 8;
 
+/// Bounded cache of Schema Registry HTTP clients keyed by
+/// `(skip_tls_verify, socks_proxy)`. Strictly separates TLS verification and
+/// tunnel vs direct SSRF guard profiles (zero credentials baked into the
+/// client; basic-auth rides per request).
+type SchemaClientKey = (bool, Option<String>);
+const SCHEMA_CLIENTS_MAX: usize = 32;
+static SCHEMA_CLIENTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<SchemaClientKey, reqwest::Client>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn build_schema_client_uncached(
+    skip_tls_verify: bool,
+    socks_proxy: Option<&str>,
+) -> Result<reqwest::Client> {
+    // SSRF guard (audit S1): bound + re-validate redirect hops so the
+    // user-supplied registry URL can't 30x-bounce into the internal net.
+    // Direct (untunnelled) clients also get the guarded resolver, so the
+    // address dialled is the one vetted — no DNS rebinding after `guard`.
+    // Tunnelled clients still refuse cloud-metadata redirects.
+    let base_builder = if socks_proxy.is_some() {
+        reqwest::Client::builder().redirect(otto_netguard::tunnelled_redirect_policy())
+    } else {
+        otto_netguard::guarded_client_builder()
+    };
+    let mut builder = base_builder
+        .danger_accept_invalid_certs(skip_tls_verify)
+        .timeout(Duration::from_secs(10));
+    if let Some(proxy) = socks_proxy {
+        builder = builder.proxy(
+            reqwest::Proxy::all(proxy)
+                .map_err(|e| Error::Internal(format!("schema registry socks proxy: {e}")))?,
+        );
+    }
+    builder
+        .build()
+        .map_err(|e| Error::Internal(format!("schema registry client: {e}")))
+}
+
+fn pooled_schema_client(
+    skip_tls_verify: bool,
+    socks_proxy: Option<&str>,
+) -> Result<reqwest::Client> {
+    {
+        let cache = SCHEMA_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, client)) = cache
+            .iter()
+            .find(|((tls, p), _)| *tls == skip_tls_verify && p.as_deref() == socks_proxy)
+        {
+            return Ok(client.clone());
+        }
+    }
+    let client = build_schema_client_uncached(skip_tls_verify, socks_proxy)?;
+    let key = (skip_tls_verify, socks_proxy.map(str::to_string));
+    let mut cache = SCHEMA_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= SCHEMA_CLIENTS_MAX && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    Ok(cache.entry(key).or_insert(client).clone())
+}
+
 impl SchemaRegistry {
     pub fn new(
         base: &str,
@@ -107,19 +167,6 @@ impl SchemaRegistry {
         skip_tls_verify: bool,
         socks_proxy: Option<String>,
     ) -> Result<Self> {
-        // SSRF guard (audit S1): bound + re-validate redirect hops so the
-        // user-supplied registry URL can't 30x-bounce into the internal net.
-        // Direct (untunnelled) clients also get the guarded resolver, so the
-        // address dialled is the one vetted — no DNS rebinding after `guard`.
-        // Tunnelled clients still refuse cloud-metadata redirects.
-        let base_builder = if socks_proxy.is_some() {
-            reqwest::Client::builder().redirect(otto_netguard::tunnelled_redirect_policy())
-        } else {
-            otto_netguard::guarded_client_builder()
-        };
-        let mut builder = base_builder
-            .danger_accept_invalid_certs(skip_tls_verify)
-            .timeout(Duration::from_secs(10));
         let via_tunnel = socks_proxy.is_some();
         // Basic-auth credentials ride every request: when the profile has
         // them, require https for the registry (plain http stays allowed for
@@ -129,15 +176,7 @@ impl SchemaRegistry {
             otto_netguard::require_tls_or_loopback(base)
                 .map_err(|m| Error::Invalid(format!("schema registry url: {m}")))?;
         }
-        if let Some(proxy) = socks_proxy {
-            builder = builder.proxy(
-                reqwest::Proxy::all(&proxy)
-                    .map_err(|e| Error::Internal(format!("schema registry socks proxy: {e}")))?,
-            );
-        }
-        let client = builder
-            .build()
-            .map_err(|e| Error::Internal(format!("schema registry client: {e}")))?;
+        let client = pooled_schema_client(skip_tls_verify, socks_proxy.as_deref())?;
         let auth = username.map(|u| (u, password));
         Ok(Self {
             base: base.trim_end_matches('/').to_string(),
@@ -889,16 +928,15 @@ impl SchemaRegistry {
 
 /// URL-encode a schema subject name (subjects may contain `/`, `:` etc.).
 fn urlenc(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => out.push(c),
-            other => {
-                let mut buf = [0u8; 4];
-                for byte in other.encode_utf8(&mut buf).bytes() {
-                    out.push_str(&format!("%{byte:02X}"));
-                }
-            }
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
     out
@@ -1313,5 +1351,42 @@ mod tests {
         assert_eq!(proto_page.total, 1);
         assert_eq!(proto_page.items[0].subject, "billing-topic-010-value");
         assert_eq!(proto_page.items[0].schema_type, "PROTOBUF");
+    }
+
+    #[test]
+    fn pooled_schema_client_isolates_profiles_and_beats_uncached_by_over_10x() {
+        // Warm separate TLS / proxy profiles and verify strict key isolation.
+        let _ = pooled_schema_client(false, None).unwrap();
+        let _ = pooled_schema_client(true, None).unwrap();
+        let _ = pooled_schema_client(false, Some("socks5h://127.0.0.1:41001")).unwrap();
+        {
+            let cache = SCHEMA_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(cache.contains_key(&(false, None)));
+            assert!(cache.contains_key(&(true, None)));
+            assert!(cache.contains_key(&(false, Some("socks5h://127.0.0.1:41001".to_string()))));
+        }
+
+        const ITERS: usize = 64;
+        let t_uncached = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let c = build_schema_client_uncached(false, None).unwrap();
+            std::hint::black_box(c);
+        }
+        let uncached_ns = t_uncached.elapsed().as_nanos().max(1);
+
+        let t_pooled = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let c = pooled_schema_client(false, None).unwrap();
+            std::hint::black_box(c);
+        }
+        let pooled_ns = t_pooled.elapsed().as_nanos().max(1);
+        let speedup = uncached_ns / pooled_ns;
+        eprintln!(
+            "otto-brokers schema_registry client benchmark ({ITERS} iters): uncached={uncached_ns}ns pooled={pooled_ns}ns speedup={speedup}x"
+        );
+        assert!(
+            speedup >= 10,
+            "expected >=10x speedup from pooled SchemaRegistry client, got {speedup}x"
+        );
     }
 }

@@ -113,14 +113,14 @@
   const clusterOpts = $derived(filters?.clusters ?? []);
   const nsOpts = $derived.by(() => {
     const set = new Set<string>();
-    for (const n of filters?.namespaces ?? []) if (clusters.length === 0 || clusters.includes(n.cluster_id)) set.add(n.namespace);
+    for (const n of filters?.namespaces ?? []) if (clusterSet.size === 0 || clusterSet.has(n.cluster_id)) set.add(n.namespace);
     if (ns) set.add(ns);
     return [...set].sort();
   });
   const wlOpts = $derived.by(() => {
     const set = new Set<string>();
     for (const w of filters?.workloads ?? []) {
-      if (clusters.length && !clusters.includes(w.cluster_id)) continue;
+      if (clusterSet.size && !clusterSet.has(w.cluster_id)) continue;
       if (ns && w.namespace !== ns) continue;
       set.add(w.workload);
     }

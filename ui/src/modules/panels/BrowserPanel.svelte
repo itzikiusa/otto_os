@@ -285,7 +285,7 @@
   }
 
   function onEnter(e: KeyboardEvent): void {
-    if (e.key === 'Enter') load(urlInput);
+    if (e.key === 'Enter' && !e.isComposing) load(urlInput);
   }
 
   function toggleTakeover(): void {

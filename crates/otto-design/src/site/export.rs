@@ -102,33 +102,50 @@ pub fn static_files(
         .map(|(i, p)| (p.id.clone(), page_file_name(doc, i)))
         .collect();
     let ctx = ctx_for(&r, pages, "index.html".into());
-    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut out: Vec<(String, Vec<u8>)> = Vec::with_capacity(doc.pages.len() + r.files.len() + 2);
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(doc.pages.len() + r.files.len() + 2);
+    let mut running_bytes: usize = 22;
+    let mut add_entry = |name: String, bytes: Vec<u8>| -> otto_core::Result<()> {
+        let entry_cost = bytes
+            .len()
+            .checked_add(76)
+            .and_then(|n| n.checked_add(name.len().checked_mul(2)?));
+        let next = entry_cost.and_then(|c| running_bytes.checked_add(c));
+        if next.is_none_or(|n| n > cap) {
+            return Err(otto_core::Error::PayloadTooLarge(format!(
+                "site export exceeds the {cap}-byte archive limit"
+            )));
+        }
+        running_bytes = next.unwrap_or(cap);
+        out.push((name, bytes));
+        Ok(())
+    };
     for i in 0..doc.pages.len() {
         let name = page_file_name(doc, i);
-        if out.iter().any(|(n, _)| *n == name) {
+        if !seen.insert(name.clone()) {
             return Err(otto_core::Error::Invalid(format!(
                 "duplicate site output {name}"
             )));
         }
         let html = render_document(doc, i, &ctx, Css::Link("site.css"));
-        out.push((name, html.into_bytes()));
-        check_archive_budget(&out, cap)?;
+        add_entry(name, html.into_bytes())?;
     }
-    out.push(("site.css".into(), site_css(&r.theme).into_bytes()));
+    seen.insert("site.css".into());
+    add_entry("site.css".into(), site_css(&r.theme).into_bytes())?;
     drop(ctx);
     for (name, bytes) in std::mem::take(&mut r.files) {
-        if !out.iter().any(|(n, _)| n == &name) {
-            out.push((name, bytes));
-            check_archive_budget(&out, cap)?;
+        if seen.insert(name.clone()) {
+            add_entry(name, bytes)?;
         }
     }
     let manifest = serde_json::to_vec_pretty(&r.pinned).unwrap_or_default();
-    out.push(("otto-publish.json".into(), manifest));
-    check_archive_budget(&out, cap)?;
+    add_entry("otto-publish.json".into(), manifest)?;
     Ok(out)
 }
 
 /// Stored ZIP: payload + local/central headers + two copies of each name + EOCD.
+#[cfg(test)]
 fn check_archive_budget(files: &[(String, Vec<u8>)], cap: usize) -> otto_core::Result<()> {
     let total = files.iter().try_fold(22usize, |n, (name, bytes)| {
         n.checked_add(bytes.len())?

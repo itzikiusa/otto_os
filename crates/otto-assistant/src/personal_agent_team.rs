@@ -216,7 +216,7 @@ pub async fn create_member(
 ) -> Result<PersonalAgent> {
     require_lead(ctx, lead).await?;
     let name = one_line(&req.name);
-    if name.is_empty() || name.chars().count() > 80 {
+    if name.is_empty() || name.chars().nth(80).is_some() {
         return Err(Error::Invalid("name must be 1–80 characters".into()));
     }
     if req.instructions.len() > MAX_TEXT {
@@ -814,7 +814,8 @@ pub async fn close_reaped_run_threads(
         return;
     }
     let until = chrono::Utc::now() + chrono::Duration::hours(168);
-    let ids: Arc<[Id]> = Arc::from(reaped_run_ids);
+    let ids: Arc<std::collections::HashSet<Id>> =
+        Arc::new(reaped_run_ids.iter().cloned().collect());
     let mut workers = tokio::task::JoinSet::new();
     for id in held_threads {
         if workers.len() >= 8 {
@@ -825,7 +826,15 @@ pub async fn close_reaped_run_threads(
         let id = id.clone();
         workers.spawn(async move {
             let meta = ctx.agent_runtime().get(&id).await.ok().and_then(|s| s.meta);
-            if is_reaped_pa_run_thread(meta.as_ref(), &ids) {
+            let is_reaped = meta.as_ref().is_some_and(|m| {
+                m.get("source").and_then(|v| v.as_str()) == Some("personal_agent")
+                    && m.get("personal_agent_chat").and_then(|v| v.as_bool()) != Some(true)
+                    && m.get("delegated_by_agent").is_none()
+                    && m.get("run_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|r| ids.contains(r))
+            });
+            if is_reaped {
                 let _ = ctx.agent_runtime().close_retained(&id, until).await;
             }
         });

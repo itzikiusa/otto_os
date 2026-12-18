@@ -339,7 +339,7 @@
       <textarea dir={detectBlockDirection(composer.draft)} rows="2" bind:value={composer.draft} onkeydown={onKey} placeholder="Message the agent (Enter to send, Shift+Enter for a new line)" aria-label="Message the agent" disabled={composer.sending}></textarea>
       <div class="actions">
         <button type="button" class="btn small" disabled={composer.stopping} onclick={interrupt} title="Interrupt the agent (Esc)">{composer.stopping ? 'Stopping…' : 'Stop'}</button>
-        <button class="btn small primary" disabled={composer.sending || !composer.draft.trim()}>{composer.sending ? 'Sending…' : 'Send'}</button>
+        <button type="submit" class="btn small primary" disabled={composer.sending || !composer.draft.trim()}>{composer.sending ? 'Sending…' : 'Send'}</button>
       </div>
       {#if composer.sendError}<p class="error" use:announceShown={{ text: composer.sendError, assertive: true }}>{composer.sendError}</p>{/if}
     </form>

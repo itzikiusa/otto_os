@@ -81,11 +81,15 @@ class EnvStore {
     return linked;
   }
 
+  #configReqIds = new Map<string, number>();
   async loadConfig(controller: string, force = false): Promise<JenkinsEnvConfig | null> {
     if (!force && this.#asked.has(controller)) return this.configs[controller] ?? null;
     this.#asked.add(controller);
+    const reqId = (this.#configReqIds.get(controller) ?? 0) + 1;
+    this.#configReqIds.set(controller, reqId);
     try {
       const cfg = await envApi.config(controller);
+      if (this.#configReqIds.get(controller) !== reqId) return this.configs[controller] ?? cfg;
       this.configs[controller] = cfg;
       return cfg;
     } catch {

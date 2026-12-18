@@ -123,7 +123,7 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
         visited += 1;
         for &target in successors.get(id).into_iter().flatten() {
             if let Some(degree) = indegree.get_mut(target) {
-                *degree -= 1;
+                *degree = degree.saturating_sub(1);
                 if *degree == 0 {
                     queue.push(target);
                 }

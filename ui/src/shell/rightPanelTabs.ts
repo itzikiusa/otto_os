@@ -1,3 +1,4 @@
+import { safeJsonParseArray } from '../lib/safeJson.ts';
 // Pure tab-strip helpers for the on-demand Side panel (shell/RightPanel.svelte,
 // lib/stores/rightPanel.svelte.ts). Kept rune-free so unit/rightTabs.test.ts
 // exercises every edge case directly under node --test.
@@ -5,7 +6,7 @@
 /** Parse persisted open tab ids (`string[]`), deduplicated and sanitized. */
 export function parseOpenTabs(raw: string | null): string[] {
   try {
-    const v: unknown = JSON.parse(raw ?? '[]');
+    const v: unknown = safeJsonParseArray<unknown>(raw, []);
     if (!Array.isArray(v)) return [];
     const seen = new Set<string>();
     const out: string[] = [];

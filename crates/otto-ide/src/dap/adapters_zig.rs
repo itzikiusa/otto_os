@@ -925,19 +925,34 @@ fn zig_debug_cache_bin_path(
         b"::exe".as_slice()
     });
     let digest = hex::encode(hasher.finalize());
-    let stem = Path::new(source)
+    let short_digest = digest.get(..12).unwrap_or(&digest);
+    let raw_stem = Path::new(source)
         .file_stem()
         .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
         .unwrap_or("zig_app");
+    let stem: String = raw_stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if stem.is_empty() {
+        "zig_app"
+    } else {
+        stem.as_str()
+    };
     let suffix = if is_test { "test" } else { "bin" };
     if let Some(dir) = remote_dir {
-        Ok(format!("{dir}/{}-{stem}-{suffix}", &digest[..12]))
+        Ok(format!("{dir}/{short_digest}-{stem}-{suffix}"))
     } else {
         let dir = data_dir
             .join("ide-build-cache")
             .join("zig")
-            .join(&digest[..12]);
+            .join(short_digest);
         std::fs::create_dir_all(&dir)
             .map_err(|e| Error::Internal(format!("create zig debug cache dir: {e}")))?;
         Ok(dir
@@ -1434,9 +1449,10 @@ pub(crate) fn prepare_local_zig_build_runner(zig_bin: &str, cache_dir: &Path) ->
     let key = hex::encode(h.finalize());
     let dir = cache_dir.join("zig-build-runners");
     let _ = std::fs::create_dir_all(&dir);
-    let dest = dir.join(format!("runner-{}.zig", &key[..16]));
+    let key_prefix = key.get(..16).unwrap_or(&key);
+    let dest = dir.join(format!("runner-{key_prefix}.zig"));
     if !dest.is_file() {
-        let tmp = dir.join(format!(".runner-{}.{}.tmp", &key[..16], std::process::id()));
+        let tmp = dir.join(format!(".runner-{key_prefix}.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, patched.as_bytes()).is_ok() {
             let _ = std::fs::rename(&tmp, &dest);
         }
@@ -1531,7 +1547,7 @@ pub(crate) async fn prepare_ssh_zig_build_runner(
         target,
         ssh,
         "cat",
-        &[remote_orig],
+        &["--".into(), remote_orig],
         zig_cwd,
         env,
         crate::proc_group::BUILD_STEP_TIMEOUT,
@@ -1553,8 +1569,8 @@ pub(crate) async fn prepare_ssh_zig_build_runner(
     h.update(patched_with_nl.as_bytes());
     let full_sha = hex::encode(h.finalize());
     let body_for_heredoc = patched_with_nl.trim_end_matches('\n');
-    let write_script =
-        build_ssh_zig_runner_install_script(&full_sha[..16], &full_sha, body_for_heredoc);
+    let sha_prefix = full_sha.get(..16).unwrap_or(&full_sha);
+    let write_script = build_ssh_zig_runner_install_script(sha_prefix, &full_sha, body_for_heredoc);
     let wr = run_target_command(
         target,
         ssh,

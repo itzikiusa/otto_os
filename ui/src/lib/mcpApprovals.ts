@@ -1,3 +1,4 @@
+import { safeJsonParse, safeJsonParseObject } from './safeJson.ts';
 import type { McpApproval, McpUpdateWorkflowResult } from './api/types.ts';
 
 /** Dual-identity tools. General approval rules cover only the bot. */
@@ -21,7 +22,7 @@ export function canOfferRule(a: McpApproval): boolean {
   if (personalSlackTool(a.tool)) return false;
   if (!slackBotTool(a.tool)) return true;
   try {
-    const args: unknown = JSON.parse(a.args_redacted_json);
+    const args: unknown = safeJsonParse<unknown>(a.args_redacted_json, null);
     return !!args && typeof args === 'object' && !Array.isArray(args) &&
       (!('as' in args) || (typeof args.as === 'string' && args.as.trim() === 'bot'));
   } catch {
@@ -37,7 +38,7 @@ export function workflowApproval(a: McpApproval) {
   const start = a.detail.indexOf('{');
   if (start < 0) return null;
   try {
-    const diff = JSON.parse(a.detail.slice(start)) as McpUpdateWorkflowResult;
+    const diff = safeJsonParseObject<Record<string, unknown>>(a.detail.slice(start), {}) as unknown as McpUpdateWorkflowResult;
     if (diff.saved || !diff.preview_hash || !Array.isArray(diff.changes) || !diff.changes.length) return null;
     return { message: a.detail.slice(0, start).trim(), diff };
   } catch {

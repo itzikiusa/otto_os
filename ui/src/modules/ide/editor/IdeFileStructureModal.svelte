@@ -107,7 +107,7 @@
         selectedIdx = (selectedIdx - 1 + filtered.length) % filtered.length;
         scrollSelectedIntoView();
       }
-    } else if (e.key === 'Enter') {
+    } else if (e.key === 'Enter' && !e.isComposing) {
       e.preventDefault();
       activateSelected();
     }

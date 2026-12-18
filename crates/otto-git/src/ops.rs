@@ -51,10 +51,15 @@ impl PullMode {
 /// A `pull.rebase` / `branch.<name>.rebase` value that means "rebase": git's
 /// boolean-true spellings plus `merges`/`interactive` (and their `m`/`i`).
 fn is_rebase_value(v: &str) -> bool {
-    matches!(
-        v.trim().to_ascii_lowercase().as_str(),
-        "true" | "yes" | "on" | "1" | "merges" | "m" | "interactive" | "i"
-    )
+    let t = v.trim();
+    t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("yes")
+        || t.eq_ignore_ascii_case("on")
+        || t == "1"
+        || t.eq_ignore_ascii_case("merges")
+        || t.eq_ignore_ascii_case("m")
+        || t.eq_ignore_ascii_case("interactive")
+        || t.eq_ignore_ascii_case("i")
 }
 
 /// What a rebase onto `onto` would replay, for the confirm dialog.

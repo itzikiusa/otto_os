@@ -1947,9 +1947,10 @@ fn remember_pod_metrics(key: &str, pods: &[PodMetrics], from_cache: bool) {
 }
 
 pub(crate) fn clear_pod_metrics_cache() {
-    if let Ok(mut m) = pod_metrics_cache().lock() {
-        m.clear();
-    }
+    pod_metrics_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// Upstream `limit` for the next page: never more rows than still fit under

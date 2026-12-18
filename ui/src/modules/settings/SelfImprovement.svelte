@@ -107,6 +107,7 @@
   // which also lists non-agent tools like git/clickhouse. Anything already
   // selected is kept so a since-removed provider doesn't silently vanish. Each
   // selected provider yields its own set of suggestions.
+  const selectedProviderSet = $derived.by(() => new Set(cfg?.providers ?? []));
   const providerChoices = $derived.by(() => {
     const set = new Set<string>(agentProviders());
     for (const p of cfg?.providers ?? []) set.add(p);
@@ -582,7 +583,7 @@
         <span class="field-label" id="si-providers-lbl">Providers</span>
         <div class="provider-grid" role="group" aria-labelledby="si-providers-lbl">
           {#each providerChoices as p (p)}
-            {@const on = cfg.providers.includes(p)}
+            {@const on = selectedProviderSet.has(p)}
             <button
               type="button"
               class="provider-chip chip"

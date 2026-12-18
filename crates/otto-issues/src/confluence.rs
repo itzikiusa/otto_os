@@ -265,10 +265,8 @@ impl ConfluenceClient {
             .send(req, &format!("confluence get_page_meta {id}"))
             .await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("confluence get_page_meta parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "confluence get_page_meta").await?;
 
         Ok(ConfluencePageMeta {
             id: body
@@ -313,10 +311,8 @@ impl ConfluenceClient {
             .send(req, &format!("confluence get_page {id}"))
             .await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("confluence get_page parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "confluence get_page").await?;
 
         parse_page(&self.t.base, &body)
     }
@@ -360,10 +356,8 @@ impl ConfluenceClient {
             .json(&payload);
         let resp = self.t.send(req, "confluence create_page").await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("confluence create_page parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "confluence create_page").await?;
 
         let page = parse_page(&self.t.base, &body)?;
         // Confluence defaults new pages to the NARROW fixed-width column, which
@@ -444,10 +438,8 @@ impl ConfluenceClient {
             .check(resp, &format!("confluence update_page {id}"))
             .await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("confluence update_page parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "confluence update_page").await?;
 
         parse_page(&self.t.base, &body)
     }
@@ -480,10 +472,8 @@ impl ConfluenceClient {
             .send(req, &format!("confluence add_comment page {page_id}"))
             .await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("confluence add_comment parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "confluence add_comment").await?;
 
         let id = body
             .get("id")

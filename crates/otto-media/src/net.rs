@@ -57,7 +57,8 @@ pub fn validate_endpoint_url(
 pub fn build_http_client(allow_local_network: bool, timeout: Duration) -> Result<reqwest::Client> {
     let key = (allow_local_network, timeout.as_millis());
     let cache = HTTP_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = guard.get(&key) {
             return Ok(c.clone());
         }
@@ -91,7 +92,8 @@ pub fn build_http_client(allow_local_network: bool, timeout: Duration) -> Result
         .user_agent("Otto-Media/1.0")
         .build()
         .map_err(|e| Error::Internal(format!("build guarded HTTP client: {e}")))?;
-    if let Ok(mut guard) = cache.lock() {
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= CLIENT_CACHE_MAX && !guard.contains_key(&key) {
             guard.clear();
         }
@@ -103,7 +105,7 @@ pub fn build_http_client(allow_local_network: bool, timeout: Duration) -> Result
 /// Read an HTTP response body up to `max_bytes`, aborting early if exceeded.
 pub async fn read_bounded_bytes(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
     if let Some(len) = resp.content_length() {
-        if len as usize > max_bytes {
+        if len > max_bytes as u64 {
             return Err(Error::PayloadTooLarge(format!(
                 "upstream response ({len} bytes) exceeds the {max_bytes}-byte limit"
             )));
@@ -111,7 +113,7 @@ pub async fn read_bounded_bytes(resp: reqwest::Response, max_bytes: usize) -> Re
     }
     let prealloc = resp
         .content_length()
-        .map(|n| (n as usize).min(max_bytes).min(4 * 1024 * 1024))
+        .map(|n| n.min(max_bytes as u64).min(4 * 1024 * 1024) as usize)
         .unwrap_or(0);
     let mut out = Vec::with_capacity(prealloc);
     let mut resp = resp;

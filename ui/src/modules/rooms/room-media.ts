@@ -260,7 +260,9 @@ export class RoomMediaClient {
       this.ownSource = null;
       this.geometry = new CaptureGeometry(settings.width ?? 1920, settings.height ?? 1080);
       if (this.geometryTimer) clearInterval(this.geometryTimer);
-      this.geometryTimer = setInterval(() => this.checkGeometry(), 500);
+      this.geometryTimer = setInterval(() => {
+        if (typeof document === 'undefined' || !document.hidden) this.checkGeometry();
+      }, 500);
       this.send({ type: 'start_present', title: track.label?.slice(0, 120) || 'Shared screen', width: Math.min(8192, settings.width ?? 1920), height: Math.min(8192, settings.height ?? 1080) });
       if (this.captureDeadline) clearTimeout(this.captureDeadline);
       this.captureDeadline = setTimeout(() => { if (!this.ownSource && this.screen.value) {

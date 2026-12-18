@@ -1,3 +1,4 @@
+import { safeJsonParseArray } from '../../../lib/safeJson.ts';
 // Every project you opened can be found again (review I3-05 / I3-07 / I3-06).
 //
 // - Recents: each local folder or SSH target the IDE opens is recorded here (in the order
@@ -52,10 +53,10 @@ export function recentKey(t: Pick<IdeRecentTarget, 'kind' | 'root' | 'connection
 
 function parseRecents(raw: string | null): IdeRecentTarget[] {
   try {
-    const parsed = JSON.parse(raw ?? '[]') as unknown;
+    const parsed = safeJsonParseArray<Record<string, unknown>>(raw, []);
     if (!Array.isArray(parsed)) return [];
     return parsed
-      .filter((r): r is IdeRecentTarget => Boolean(r) && typeof r === 'object' && (r.kind === 'local' || r.kind === 'ssh') && typeof r.root === 'string' && r.root.trim() !== '')
+      .filter((r): r is Record<string, unknown> & IdeRecentTarget => Boolean(r) && typeof r === 'object' && (r.kind === 'local' || r.kind === 'ssh') && typeof r.root === 'string' && r.root.trim() !== '')
       .map((r) => ({
         kind: r.kind, root: r.root,
         connection_id: r.kind === 'ssh' ? (r.connection_id ?? null) : null,
@@ -150,7 +151,10 @@ export function disambiguateLabels<T extends { name: string; path: string }>(row
     const distinctPaths = new Set(idx.map((i) => sameRootKey(rows[i].path)));
     if (idx.length < 2 || distinctPaths.size < 2) continue;
     const parents = idx.map((i) => segments(rows[i].path).slice(0, -1).reverse());
-    const maxDepth = Math.max(...parents.map((p) => p.length));
+    let maxDepth = 0;
+    for (let k = 0; k < parents.length; k++) {
+      if (parents[k].length > maxDepth) maxDepth = parents[k].length;
+    }
     let depth = 1;
     for (; depth <= maxDepth; depth++) {
       const tails = parents.map((p) => p.slice(0, depth).join('/'));

@@ -119,9 +119,11 @@ impl PhaseFeed {
                     .subagents
                     .iter()
                     .rfind(|s| s.status == "done")
-                    .map(|s| s.description.clone())
+                    .map(|s| s.description.as_str())
                 {
-                    line.push_str(&format!(" ({d} ✓)"));
+                    line.push_str(" (");
+                    line.push_str(d);
+                    line.push_str(" ✓)");
                 }
             }
         }

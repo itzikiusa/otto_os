@@ -1,3 +1,4 @@
+import { safeJsonParseResult } from '../safeJson.ts';
 // ESLint beside the file's own language server: one `/ws/lsp?lang=eslint` socket per editor
 // view (the daemon pools one vscode-eslint-language-server per package). The server pulls
 // diagnostics (`textDocument/diagnostic`), so the client asks after each edit; problems go
@@ -120,7 +121,7 @@ class EslintClient {
 
   private onMessage(text: string): void {
     let msg: Rpc;
-    try { msg = JSON.parse(text) as Rpc; } catch { return; }
+    const parsed = safeJsonParseResult<Rpc>(text); if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object') return; msg = parsed.value;
     if (msg.method === 'otto/lspAttached' && typeof msg.params?.root === 'string') {
       this.serverRoot = msg.params.root;
       return;

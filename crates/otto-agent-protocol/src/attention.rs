@@ -84,10 +84,9 @@ impl AttentionNotices {
 /// The notice for thread `s` waiting on `what` ("wants approval: …").
 pub fn waiting_notice(s: &RuntimeSession, what: &str) -> NewNotice {
     let what = what.trim();
-    let what = if what.chars().count() > WHAT_CHARS {
-        format!("{}…", what.chars().take(WHAT_CHARS).collect::<String>())
-    } else {
-        what.to_string()
+    let what: std::borrow::Cow<'_, str> = match what.char_indices().nth(WHAT_CHARS) {
+        Some((end, _)) => std::borrow::Cow::Owned(format!("{}…", &what[..end])),
+        None => std::borrow::Cow::Borrowed(what),
     };
     NewNotice {
         kind: NoticeKind::Session,

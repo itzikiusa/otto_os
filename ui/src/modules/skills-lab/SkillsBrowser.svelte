@@ -529,6 +529,7 @@
               <div class="side-section" role="group" aria-label={cat}>
                 {#if shownByCat.length > 1}<div class="side-section-head"><h3 class="ssh-title">{cat}</h3><span class="ssh-count">{items.length}</span></div>{/if}
                 {#each items as g (g.name)}
+                  {@const driftedSet = new Set(g.driftedSources)}
                   <div class="side-row" class:two-line={!!g.description} class:selected={g.name === selName}>
                     <button
                       type="button"
@@ -548,7 +549,8 @@
                            row still reads as the skill first). -->
                       <span class="side-row-trailing badges" role="img" aria-label="Copies in {g.variants.map((v) => sourceLabel(v.source)).join(', ')} · {syncTitle(g).split('\n')[0]}">
                         {#each g.variants as v (v.source)}
-                          <span class="src-tile" class:drift={g.driftedSources.includes(v.source)} title="{sourceLabel(v.source)}{g.driftedSources.includes(v.source) ? ' — differs' : ''}">
+                          {@const isDrifted = driftedSet.has(v.source)}
+                          <span class="src-tile" class:drift={isDrifted} title="{sourceLabel(v.source)}{isDrifted ? ' — differs' : ''}">
                             {#if v.source === 'library'}<Icon name="book" size={12} />{:else if v.source === 'bundled'}<Icon name="box" size={12} />{:else}<ProviderIcon provider={v.source} size={12} />{/if}
                           </span>
                         {/each}

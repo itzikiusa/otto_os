@@ -154,14 +154,27 @@ impl LogLevel {
     }
 
     pub fn parse_filter(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "v" | "verbose" => Some(LogLevel::Verbose),
-            "d" | "debug" => Some(LogLevel::Debug),
-            "i" | "info" => Some(LogLevel::Info),
-            "w" | "warn" | "warning" => Some(LogLevel::Warn),
-            "e" | "error" => Some(LogLevel::Error),
-            "f" | "fatal" | "fault" => Some(LogLevel::Fatal),
-            _ => None,
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("v") || t.eq_ignore_ascii_case("verbose") {
+            Some(LogLevel::Verbose)
+        } else if t.eq_ignore_ascii_case("d") || t.eq_ignore_ascii_case("debug") {
+            Some(LogLevel::Debug)
+        } else if t.eq_ignore_ascii_case("i") || t.eq_ignore_ascii_case("info") {
+            Some(LogLevel::Info)
+        } else if t.eq_ignore_ascii_case("w")
+            || t.eq_ignore_ascii_case("warn")
+            || t.eq_ignore_ascii_case("warning")
+        {
+            Some(LogLevel::Warn)
+        } else if t.eq_ignore_ascii_case("e") || t.eq_ignore_ascii_case("error") {
+            Some(LogLevel::Error)
+        } else if t.eq_ignore_ascii_case("f")
+            || t.eq_ignore_ascii_case("fatal")
+            || t.eq_ignore_ascii_case("fault")
+        {
+            Some(LogLevel::Fatal)
+        } else {
+            None
         }
     }
 }

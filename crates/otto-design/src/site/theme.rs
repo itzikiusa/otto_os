@@ -231,12 +231,15 @@ pub fn contrast(a: &str, b: &str) -> Option<f64> {
 
 /// `#aabbcc` mix of two colours (`t` = share of `b`); `a` when unparseable.
 pub fn mix(a: &str, b: &str, t: f64) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     match (parse_color(a), parse_color(b)) {
         (Some(ca), Some(cb)) => {
-            let mut out = String::from("#");
+            let mut out = String::with_capacity(7);
+            out.push('#');
             for (a, b) in ca.iter().zip(cb.iter()) {
                 let n = (a + (b - a) * t).round().clamp(0.0, 255.0) as u8;
-                out.push_str(&format!("{n:02x}"));
+                out.push(HEX[(n >> 4) as usize] as char);
+                out.push(HEX[(n & 0x0f) as usize] as char);
             }
             out
         }

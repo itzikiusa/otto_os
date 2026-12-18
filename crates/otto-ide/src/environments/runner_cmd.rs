@@ -826,8 +826,10 @@ fn collect_cmake_targets_recursive(
         .ok()
         .map(|rel| rel.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
-    let lower_cm = cmake_text.to_ascii_lowercase();
-    if lower_cm.contains("file(glob") || lower_cm.contains("aux_source_directory") {
+    static RE_CMAKE_GLOB: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)file\(glob|aux_source_directory").expect("valid static regex")
+    });
+    if RE_CMAKE_GLOB.is_match(&cmake_text) {
         *uses_glob = true;
     }
     static RE_TARGET: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -837,17 +839,24 @@ fn collect_cmake_targets_recursive(
         .expect("valid static regex")
     });
     let re_target = &*RE_TARGET;
+    let mut target_index: std::collections::HashMap<String, usize> = targets
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.name.clone(), i))
+        .collect();
     for cap in re_target.captures_iter(&cmake_text) {
-        let idx = match targets.iter().position(|t| t.name == cap[2]) {
-            Some(i) => i,
-            None => {
-                targets.push(CmakeTarget {
-                    name: cap[2].to_string(),
-                    is_executable: false,
-                    sources: Vec::new(),
-                });
-                targets.len() - 1
-            }
+        let idx = if let Some(&i) = target_index.get(&cap[2]) {
+            i
+        } else {
+            let i = targets.len();
+            let name = cap[2].to_string();
+            target_index.insert(name.clone(), i);
+            targets.push(CmakeTarget {
+                name,
+                is_executable: false,
+                sources: Vec::new(),
+            });
+            i
         };
         let target = &mut targets[idx];
         if cap[1].eq_ignore_ascii_case("add_executable") {

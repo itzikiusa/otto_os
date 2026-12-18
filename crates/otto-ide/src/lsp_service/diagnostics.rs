@@ -276,10 +276,7 @@ async fn resolve_effective_target_spec_async(req: &IdeDiagnosticsReq) -> Option<
 /// Convert `serde_json::Error::column()` (1-based UTF-8 byte offset on the error line)
 /// into a 1-based UTF-16 editor column so multi-byte keys/strings never shift squiggles.
 fn byte_col_to_utf16_col(raw_ln: &str, one_based_byte_col: usize) -> u32 {
-    let mut idx = one_based_byte_col.saturating_sub(1).min(raw_ln.len());
-    while idx > 0 && !raw_ln.is_char_boundary(idx) {
-        idx -= 1;
-    }
+    let idx = raw_ln.floor_char_boundary(one_based_byte_col.saturating_sub(1).min(raw_ln.len()));
     (raw_ln[..idx].encode_utf16().count() + 1) as u32
 }
 

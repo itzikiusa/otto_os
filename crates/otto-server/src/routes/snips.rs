@@ -542,14 +542,14 @@ pub async fn list_snips(State(ctx): State<ServerCtx>) -> ApiResult<Json<Vec<Snip
         let Ok(entries) = std::fs::read_dir(&dir) else {
             return Vec::new();
         };
-        let mut names = std::collections::HashSet::new();
+        let mut annotated_ids = std::collections::HashSet::new();
         let mut ids = Vec::new();
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str() {
                 if let Some(id) = name.strip_suffix(".json").filter(|id| valid_id(id)) {
                     ids.push(id.to_owned());
-                } else if name.ends_with(".annotated.png") {
-                    names.insert(name.to_owned());
+                } else if let Some(id) = name.strip_suffix(".annotated.png") {
+                    annotated_ids.insert(id.to_owned());
                 }
             }
         }
@@ -563,7 +563,7 @@ pub async fn list_snips(State(ctx): State<ServerCtx>) -> ApiResult<Json<Vec<Snip
             let Ok(mut snip) = serde_json::from_slice::<Snip>(&raw) else {
                 continue;
             };
-            snip.has_annotated = names.contains(&format!("{id}.annotated.png"));
+            snip.has_annotated = annotated_ids.contains(id.as_str());
             snip.path = dir.join(format!("{id}.png")).to_string_lossy().into_owned();
             out.push(snip);
         }
@@ -609,8 +609,12 @@ async fn serve_cached_png(
         .map_err(|_| ApiError(missing()))?;
     let mut resp = serve_png(bytes, name)?;
     let h = resp.headers_mut();
-    h.insert(header::ETAG, tag.parse().expect("ascii etag"));
-    h.insert(header::CACHE_CONTROL, cache.parse().expect("ascii"));
+    if let Ok(v) = tag.parse() {
+        h.insert(header::ETAG, v);
+    }
+    if let Ok(v) = cache.parse() {
+        h.insert(header::CACHE_CONTROL, v);
+    }
     Ok(resp)
 }
 

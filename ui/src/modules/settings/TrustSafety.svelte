@@ -90,23 +90,30 @@
     void loadLog();
   });
 
+  let postureReqId = 0;
   async function loadPosture(): Promise<void> {
+    const reqId = ++postureReqId;
     postureLoading = true;
     try {
-      posture = await api.get<SecurityPostureResp>('/security-posture');
+      const next = await api.get<SecurityPostureResp>('/security-posture');
+      if (reqId !== postureReqId) return;
+      posture = next;
       daemonStatus.posture = posture; // the status bar's listener indicator
       postureError = '';
     } catch (e) {
       // Inline, with Retry — a toast vanished and left an empty strip.
-      postureError = loadErrorText(e);
+      if (reqId === postureReqId) postureError = loadErrorText(e);
     } finally {
-      postureLoading = false;
+      if (reqId === postureReqId) postureLoading = false;
     }
   }
 
+  let usersReqId = 0;
   async function loadUsers(): Promise<void> {
+    const reqId = ++usersReqId;
     try {
       const users = await api.get<User[]>('/users');
+      if (reqId !== usersReqId) return;
       const map: Record<string, string> = {};
       for (const u of users) map[u.id] = u.username;
       usernames = map;
@@ -200,13 +207,17 @@
 
   // Per-entry copy: tracks which entry is being copied (for brief feedback).
   let copyingId: string | null = $state(null);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  $effect(() => () => { if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; } });
 
   async function copyEntry(e: AuditEntry): Promise<void> {
     try {
       await copyAsJson(e);
       copyingId = e.id;
+      if (copyTimer) clearTimeout(copyTimer);
       // Brief check mark so the user sees it landed.
-      setTimeout(() => {
+      copyTimer = setTimeout(() => {
+        copyTimer = null;
         if (copyingId === e.id) copyingId = null;
       }, 1200);
     } catch {

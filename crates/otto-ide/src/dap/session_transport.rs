@@ -100,7 +100,9 @@ pub(super) fn evict_terminated_sessions(sessions: &DashMap<String, Arc<SessionEn
         return;
     }
     terminated.sort_by_key(|(_, seq)| *seq);
-    let excess = terminated.len() - MAX_TERMINATED_DEBUG_SESSIONS;
+    let excess = terminated
+        .len()
+        .saturating_sub(MAX_TERMINATED_DEBUG_SESSIONS);
     for (id, _) in terminated.into_iter().take(excess) {
         if let Some((_, entry)) = sessions.remove(&id) {
             entry.disconnect_and_kill();

@@ -1661,15 +1661,14 @@ pub fn embedded_meta(
                 o.kind
             )));
         }
-        let id_len = o.id.chars().count();
-        if o.id.trim().is_empty() || id_len > EMBEDDED_ORIGIN_MAX_CHARS {
+        if o.id.trim().is_empty() || o.id.chars().nth(EMBEDDED_ORIGIN_MAX_CHARS).is_some() {
             return Err(invalid(format!(
                 "origin id must be 1–{EMBEDDED_ORIGIN_MAX_CHARS} characters"
             )));
         }
         if o.label
             .as_ref()
-            .is_some_and(|l| l.chars().count() > EMBEDDED_ORIGIN_MAX_CHARS)
+            .is_some_and(|l| l.chars().nth(EMBEDDED_ORIGIN_MAX_CHARS).is_some())
         {
             return Err(invalid(format!(
                 "origin label must be at most {EMBEDDED_ORIGIN_MAX_CHARS} characters"

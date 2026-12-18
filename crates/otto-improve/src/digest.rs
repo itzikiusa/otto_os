@@ -144,32 +144,42 @@ pub fn digest_for_provider(
     d
 }
 
+/// Borrow the last `cap` Unicode characters of `text` with zero allocations,
+/// returning `(slice, char_count)`.
+fn tail_slice_counted(text: &str, cap: usize) -> (&str, usize) {
+    if cap == 0 {
+        return ("", 0);
+    }
+    let mut count = 0usize;
+    for (idx, _) in text.char_indices().rev() {
+        count += 1;
+        if count == cap {
+            return (&text[idx..], count);
+        }
+    }
+    (text, count)
+}
+
 /// Borrow the last `cap` Unicode characters of `text` with zero allocations.
 fn tail_slice(text: &str, cap: usize) -> &str {
-    if cap == 0 {
-        return "";
-    }
-    match text.char_indices().rev().nth(cap - 1) {
-        Some((idx, _)) => &text[idx..],
-        None => text,
-    }
+    tail_slice_counted(text, cap).0
 }
 
 /// Join the trailing `cap` Unicode characters across `parts` in O(cap) without
 /// copying or draining earlier parts.
 fn join_tail(parts: &[String], cap: usize) -> String {
     let mut remaining = cap;
-    let mut slices: Vec<&str> = Vec::new();
+    let mut slices: Vec<&str> = Vec::with_capacity(parts.len().min(16));
+    let mut total_bytes = 0usize;
     for part in parts.iter().rev() {
         if remaining == 0 {
             break;
         }
-        let s = tail_slice(part, remaining);
-        let taken = s.chars().count();
+        let (s, taken) = tail_slice_counted(part, remaining);
+        total_bytes += s.len();
         slices.push(s);
         remaining = remaining.saturating_sub(taken);
     }
-    let total_bytes: usize = slices.iter().map(|s| s.len()).sum();
     let mut out = String::with_capacity(total_bytes);
     for s in slices.into_iter().rev() {
         out.push_str(s);
@@ -184,12 +194,16 @@ pub(crate) fn add_skill(skills: &mut Vec<String>, name: &str) {
 }
 
 pub(crate) fn collect_skill_mentions(text: &str, skills: &mut Vec<String>) {
+    if !text.contains('/') && !text.contains('$') {
+        return;
+    }
+    let mut seen: std::collections::HashSet<String> = skills.iter().cloned().collect();
     for word in text.split_whitespace() {
         if let Some(name) = word.strip_prefix('/').or_else(|| word.strip_prefix('$')) {
             let name =
                 name.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
-            if name.len() > 2 && !name.contains('/') {
-                add_skill(skills, name);
+            if name.len() > 2 && !name.contains('/') && seen.insert(name.to_string()) {
+                skills.push(name.into());
             }
         }
     }

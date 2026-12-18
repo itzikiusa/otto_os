@@ -25,11 +25,15 @@ impl<'a> Vocabulary<'a> {
         {
             return term;
         }
-        let mut bytes = term.as_bytes().to_vec();
+        let mut buf = [0u8; 40];
+        let bytes = &mut buf[..term.len()];
+        bytes.copy_from_slice(term.as_bytes());
         for i in 1..bytes.len() {
             bytes.swap(i - 1, i);
-            if let Some(word) = self.0.get(std::str::from_utf8(&bytes).expect("ASCII")) {
-                return word;
+            if let Ok(candidate) = std::str::from_utf8(bytes) {
+                if let Some(word) = self.0.get(candidate) {
+                    return word;
+                }
             }
             bytes.swap(i - 1, i);
         }

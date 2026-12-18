@@ -237,7 +237,8 @@ static CLOSING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// A `CloseRequested` (title-bar ×, ⌘⇧W, or `close()` from code — Tauri
 /// routes both through it); `remaining` = app windows left if it closes.
 pub fn close_requested(label: &str, remaining: usize) {
-    if let Ok(mut c) = CLOSING.lock() {
+    {
+        let mut c = CLOSING.lock().unwrap_or_else(|e| e.into_inner());
         if !c.iter().any(|l| l == label) {
             c.push(label.to_string());
         }
@@ -249,14 +250,12 @@ pub fn close_requested(label: &str, remaining: usize) {
 
 /// A `Destroyed`: after a close request, or a programmatic `destroy()`.
 pub fn destroyed(label: &str, remaining: usize) {
-    let requested = CLOSING
-        .lock()
-        .map(|mut c| {
-            let had = c.iter().any(|l| l == label);
-            c.retain(|l| l != label);
-            had
-        })
-        .unwrap_or(false);
+    let requested = {
+        let mut c = CLOSING.lock().unwrap_or_else(|e| e.into_inner());
+        let had = c.iter().any(|l| l == label);
+        c.retain(|l| l != label);
+        had
+    };
     let how = if requested {
         "after close request"
     } else {
