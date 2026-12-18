@@ -1153,7 +1153,10 @@ impl SseParser {
         while let Some(rel) = buf[pos..].iter().position(|&b| b == b'\n') {
             let end = pos + rel;
             let slice = &buf[pos..end];
-            let slice = slice.strip_suffix(b"\r").unwrap_or(slice);
+            let slice = match slice.split_last() {
+                Some((&b'\r', rest)) => rest,
+                _ => slice,
+            };
             let line = String::from_utf8_lossy(slice);
             self.line(&line, out);
             pos = end + 1;

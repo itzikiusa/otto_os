@@ -431,7 +431,10 @@ fn take_lines(buf: &mut Vec<u8>, first: &mut bool, mut each: impl FnMut(&[u8], b
     let mut used = 0;
     while let Some(i) = buf[used..].iter().position(|&b| b == b'\n') {
         let line = &buf[used..used + i];
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line = match line.split_last() {
+            Some((&b'\r', rest)) => rest,
+            _ => line,
+        };
         each(line, true);
         used += i + 1;
     }
