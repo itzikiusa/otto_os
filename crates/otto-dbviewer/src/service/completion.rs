@@ -48,7 +48,7 @@ fn sql_completion_fields(detail: &ObjectDetail) -> Vec<crate::complete::FieldSna
     let mut pk = Vec::new();
     let mut unique = Vec::new();
     let mut indexed = Vec::new();
-    let mut plain = Vec::new();
+    let mut plain = Vec::with_capacity(detail.columns.len());
     for col in &detail.columns {
         let key_rank = match col.key.as_deref() {
             Some(k) if k.eq_ignore_ascii_case("PRI") || k.eq_ignore_ascii_case("PK") => Rank::Pk,
@@ -56,10 +56,14 @@ fn sql_completion_fields(detail: &ObjectDetail) -> Vec<crate::complete::FieldSna
             Some(k) if !k.is_empty() => Rank::Index,
             _ => Rank::Plain,
         };
-        let idx_rank = ranks
-            .get(&col.name.to_ascii_lowercase())
-            .copied()
-            .unwrap_or(Rank::Plain);
+        let idx_rank = if ranks.is_empty() {
+            Rank::Plain
+        } else {
+            ranks
+                .get(&col.name.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(Rank::Plain)
+        };
         let rank = if rank_strength(key_rank) >= rank_strength(idx_rank) {
             key_rank
         } else {

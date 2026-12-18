@@ -845,7 +845,7 @@ impl UiBridge {
         let mut m = self.last_request.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         match m.get(session_id) {
-            Some(t) if now.duration_since(*t) < REQUEST_EVERY => false,
+            Some(t) if now.saturating_duration_since(*t) < REQUEST_EVERY => false,
             _ => {
                 m.insert(session_id.to_string(), now);
                 true

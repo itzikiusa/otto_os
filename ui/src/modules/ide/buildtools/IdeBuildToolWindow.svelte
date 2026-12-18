@@ -35,7 +35,7 @@
   let mobileProjects = $state.raw<IdeMobileProject[]>([]);
   let springBoot = $state.raw<IdeSpringBootInfo | null>(null);
   let springTargetSig = $state('');
-  let springTarget = $state<IdeTargetSpec | null>(null);
+  let springTarget = $state.raw<IdeTargetSpec | null>(null);
   let expanded = $state<Record<string, boolean>>({ profiles: false, springBoot: true });
 
   const labelTitle = $derived((ide.buildToolKind ?? tool) === 'gradle' ? 'Gradle' : 'Maven');

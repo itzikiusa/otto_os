@@ -204,8 +204,10 @@ impl BusyTimeoutGuard {
         Self { conn: Some(conn) }
     }
 
-    fn conn_mut(&mut self) -> &mut sqlx::SqliteConnection {
-        self.conn.as_mut().expect("BusyTimeoutGuard active")
+    fn conn_mut(&mut self) -> Result<&mut sqlx::SqliteConnection> {
+        self.conn
+            .as_deref_mut()
+            .ok_or_else(|| otto_core::Error::Internal("BusyTimeoutGuard already disarmed".into()))
     }
 
     fn disarm(mut self) {
@@ -254,11 +256,11 @@ pub async fn hourly_for_idle(pool: &DbPool, idle: bool) -> Result<MaintenanceRep
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA busy_timeout = {CHECKPOINT_BUSY_MS}"
         )))
-        .execute(guard.conn_mut())
+        .execute(guard.conn_mut()?)
         .await
         .map_err(dberr("checkpoint: busy_timeout"))?;
         let res = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .fetch_one(guard.conn_mut())
+            .fetch_one(guard.conn_mut()?)
             .await;
         let busy: i64 = match &res {
             Ok(row) => row.try_get(0).unwrap_or(0),
@@ -267,7 +269,7 @@ pub async fn hourly_for_idle(pool: &DbPool, idle: bool) -> Result<MaintenanceRep
         if busy != 0 {
             report.checkpoint_fell_back = true;
             if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
-                .execute(guard.conn_mut())
+                .execute(guard.conn_mut()?)
                 .await
             {
                 tracing::debug!(error = %e, "maintenance: fallback passive wal_checkpoint failed");
@@ -277,7 +279,7 @@ pub async fn hourly_for_idle(pool: &DbPool, idle: bool) -> Result<MaintenanceRep
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA busy_timeout = {NORMAL_BUSY_MS}"
         )))
-        .execute(guard.conn_mut())
+        .execute(guard.conn_mut()?)
         .await
         .map_err(dberr("checkpoint: busy_timeout restore"))?;
         guard.disarm();
@@ -1181,7 +1183,7 @@ mod tests {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "PRAGMA busy_timeout = {CHECKPOINT_BUSY_MS}"
             )))
-            .execute(guard.conn_mut())
+            .execute(guard.conn_mut().unwrap())
             .await
             .unwrap();
             // Simulate cancellation by dropping guard without disarming.

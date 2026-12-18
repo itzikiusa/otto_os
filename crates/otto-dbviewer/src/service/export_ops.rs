@@ -42,7 +42,12 @@ impl DbViewerService {
     ) {
         let (ok, rows, err) = match result {
             Ok(c) => (true, c.rows as i64, None),
-            Err(e) => (false, 0, Some(e.to_string())),
+            Err(e) => {
+                if matches!(e, otto_core::Error::Internal(_)) {
+                    tracing::error!(conn_id = %conn_id, error = %e, "export internal error");
+                }
+                (false, 0, Some(e.public_message()))
+            }
         };
         let _ = self
             .repo

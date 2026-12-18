@@ -350,10 +350,7 @@ fn contains_ignore_ascii_case(haystack: &str, needle_lc: &str) -> bool {
     let mut i = 0;
     while i <= limit {
         if hb[i].to_ascii_lowercase() == first
-            && hb[i + 1..i + nb.len()]
-                .iter()
-                .zip(&nb[1..])
-                .all(|(h, n)| h.to_ascii_lowercase() == *n)
+            && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(&nb[1..])
         {
             return true;
         }
@@ -1390,11 +1387,14 @@ pub async fn serve_logs_socket(
     let mut handle = match service.spawn_logs(&device_id).await {
         Ok(h) => h,
         Err(e) => {
+            if matches!(e, otto_core::Error::Internal(_)) {
+                tracing::error!(device_id = %device_id, error = %e, "simulator logs spawn internal error");
+            }
             let _ = sink
                 .send(Message::Text(
                     LogServerMsg::Error {
                         code: "unavailable".into(),
-                        message: e.to_string(),
+                        message: e.public_message(),
                     }
                     .to_json()
                     .into(),

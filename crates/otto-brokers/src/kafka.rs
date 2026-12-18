@@ -114,8 +114,11 @@ fn kafka_code_text(code: RDKafkaErrorCode) -> String {
     }
     let text = code.to_string();
     match text.find(" (") {
-        Some(i) if text.ends_with(')') => text[i + 2..text.len() - 1].to_string(),
-        _ => text,
+        Some(i) => match text.strip_suffix(')').and_then(|s| s.get(i + 2..)) {
+            Some(inner) => inner.to_string(),
+            None => text,
+        },
+        None => text,
     }
 }
 

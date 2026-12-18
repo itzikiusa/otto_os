@@ -51,7 +51,7 @@
   });
 
   function onkeydown(e: KeyboardEvent): void {
-    if (!canAnswer) return;
+    if (!canAnswer || e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       onanswer(kind === 'alert');

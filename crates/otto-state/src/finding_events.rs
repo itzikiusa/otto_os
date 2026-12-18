@@ -109,7 +109,11 @@ impl FindingEventsRepo {
                 .map_err(dberr("list finding events (batch)"))?;
             for r in &rows {
                 let e = Self::row(r)?;
-                out.entry(e.finding_id.clone()).or_default().push(e);
+                if let Some(list) = out.get_mut(&e.finding_id) {
+                    list.push(e);
+                } else {
+                    out.insert(e.finding_id.clone(), vec![e]);
+                }
             }
         }
         Ok(out)

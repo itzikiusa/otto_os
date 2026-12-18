@@ -1375,3 +1375,82 @@ fn glob_eq_iterative_matches_and_beats_recursive_by_over_10x() {
         "expected >=10x speedup, got {speedup}x (legacy={legacy_ns}ns, fast={fast_ns}ns)"
     );
 }
+
+#[test]
+fn glob_eq_dual_wildcard_intersection_exact_and_disjoint() {
+    // Intersecting dual-wildcard patterns that one-sided matching misses.
+    assert!(glob_eq("reports/*.md", "*/summary.md"));
+    assert!(glob_eq("*/summary.md", "reports/*.md"));
+    assert!(glob_eq("REPORTS/*.MD", "*/summary.md"));
+    assert!(glob_eq("a*b*c", "a*d*c"));
+    assert!(glob_eq("abc*", "*bcd"));
+    assert!(glob_eq("ab*cd", "a*d"));
+    assert!(glob_eq("*", "*"));
+    assert!(glob_eq("jira-*.md", "jira-*"));
+
+    // Disjoint dual-wildcard patterns.
+    assert!(!glob_eq("reports/*.md", "logs/*.txt"));
+    assert!(!glob_eq("reports/*.md", "logs/*.md"));
+    assert!(!glob_eq("reports/*.md", "reports/*.txt"));
+    assert!(!glob_eq("ab*c", "ac*c"));
+    assert!(!glob_eq("*ab", "*cb"));
+    assert!(!glob_eq("a*b", "ab*c"));
+
+    // Cross-check against exact O(M*N) DP oracle across a matrix of patterns.
+    fn dp_oracle(a: &[u8], b: &[u8]) -> bool {
+        let (m, n) = (a.len(), b.len());
+        let mut dp = vec![vec![false; n + 1]; m + 1];
+        dp[m][n] = true;
+        for i in (0..=m).rev() {
+            for j in (0..=n).rev() {
+                if i == m && j == n {
+                    continue;
+                }
+                dp[i][j] = if i < m && a[i] == b'*' {
+                    dp[i + 1][j] || (j < n && dp[i][j + 1])
+                } else if j < n && b[j] == b'*' {
+                    dp[i][j + 1] || (i < m && dp[i + 1][j])
+                } else if i < m && j < n && a[i].eq_ignore_ascii_case(&b[j]) {
+                    dp[i + 1][j + 1]
+                } else {
+                    false
+                };
+            }
+        }
+        dp[0][0]
+    }
+
+    let patterns = [
+        "",
+        "*",
+        "**",
+        "a",
+        "A",
+        "ab",
+        "a*",
+        "*a",
+        "*b",
+        "a*b",
+        "ab*c",
+        "ac*c",
+        "a*b*c",
+        "a*d*c",
+        "reports/*.md",
+        "*/summary.md",
+        "logs/*.txt",
+        "REPORTS/*.MD",
+        "jira-*.md",
+        "jira-123.md",
+        "abc*",
+        "*bcd",
+    ];
+    for &p in &patterns {
+        for &q in &patterns {
+            assert_eq!(
+                glob_eq(p, q),
+                dp_oracle(p.as_bytes(), q.as_bytes()),
+                "mismatch for ({p:?}, {q:?})"
+            );
+        }
+    }
+}

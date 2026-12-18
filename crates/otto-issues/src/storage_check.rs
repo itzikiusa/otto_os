@@ -519,7 +519,7 @@ pub fn storage_plain_text(xhtml: &str) -> String {
     let Ok(root) = parse(xhtml) else {
         return String::new();
     };
-    let mut s = String::new();
+    let mut s = String::with_capacity(xhtml.len() / 2);
     collect_text(&root, &mut s);
     let mut out = String::with_capacity(s.len());
     for word in s.split_whitespace() {

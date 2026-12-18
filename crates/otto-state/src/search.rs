@@ -93,7 +93,9 @@ fn matches_query_ci(field: &str, query_lower: &str, query_ascii: bool) -> bool {
     if query_lower.is_empty() {
         return true;
     }
-    if query_ascii && field.is_ascii() {
+    if query_ascii {
+        // ASCII bytes (0x00..=0x7F) never appear inside multi-byte UTF-8 sequences,
+        // so ASCII case-insensitive byte matching is exact even on non-ASCII UTF-8 text.
         contains_ascii_ci(field.as_bytes(), query_lower.as_bytes())
     } else {
         field.to_lowercase().contains(query_lower)

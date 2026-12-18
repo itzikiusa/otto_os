@@ -426,21 +426,24 @@ impl HitSite<'_> {
         } else {
             file_engine
         };
-        let ctes: HashSet<String> = p
+        let ctes: Vec<&str> = p
             .sql_cte
             .captures_iter(&sql)
-            .map(|c| c[1].to_ascii_lowercase())
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
             .collect();
         let mut hit = |cap: &Captures, first: usize, op: &str| {
+            let Some(first_m) = cap.get(first) else {
+                return;
+            };
             let (db, table) = match cap.get(first + 1) {
-                Some(table) => (Some(&cap[first]), table.as_str()),
-                None => (None, &cap[first]),
+                Some(table) => (Some(first_m.as_str()), table.as_str()),
+                None => (None, first_m.as_str()),
             };
             let at = line
                 + sql[..cap.get(0).map_or(0, |m| m.start())]
                     .matches('\n')
                     .count() as u32;
-            if !ctes.contains(&table.to_ascii_lowercase()) {
+            if !ctes.iter().any(|c| c.eq_ignore_ascii_case(table)) {
                 self.record(engine, IdeDetectedDbKind::Table, db, table, op, at);
             }
         };

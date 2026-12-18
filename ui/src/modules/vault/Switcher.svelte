@@ -20,7 +20,7 @@
   let seq = 0;
   let loading = $state(false);
   let lookupError = $state('');
-  let openError = $state<{ hit: VaultSwitchHit; newTab: boolean; message: string } | null>(null);
+  let openError = $state.raw<{ hit: VaultSwitchHit; newTab: boolean; message: string } | null>(null);
   function setOpenError(next: { hit: VaultSwitchHit; newTab: boolean; message: string } | null): void {
     openError = next;
   }

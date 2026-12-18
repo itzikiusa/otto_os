@@ -42,7 +42,7 @@
 
   let fieldFilter = $state('');
   let hideNulls = $state(false);
-  let peek = $state<FieldProps['peek']>(null);
+  let peek = $state.raw<FieldProps['peek']>(null);
   // Closing the pane keeps the preview. Moving the cursor invalidates it
   // even while the field renderer is unmounted.
   $effect(() => { void rowIdx; peek = null; });

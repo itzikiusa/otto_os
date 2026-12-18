@@ -302,7 +302,8 @@ export class RoomMediaClient {
       for (const peer of this.peers.values()) try { peer.pc.setConfiguration(this.rtc); } catch { this.closePeer(peer.id); }
       if (this.iceRefresh) clearTimeout(this.iceRefresh);
       const remaining = Date.parse(event.expires_at) - Date.now() - 60_000;
-      this.iceRefresh = setTimeout(() => this.send({ type: 'request_ice' }), Math.max(30_000, Math.min(remaining, 30 * 60_000)));
+      const delayMs = Number.isFinite(remaining) ? Math.max(30_000, Math.min(remaining, 30 * 60_000)) : 30 * 60_000;
+      this.iceRefresh = setTimeout(() => this.send({ type: 'request_ice' }), delayMs);
       this.mediaRev++; this.emit(); this.schedule(); return;
     }
     if (event.type === 'subscription' && this.isHost) {

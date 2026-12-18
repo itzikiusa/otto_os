@@ -184,21 +184,24 @@ pub fn build_prompt(
     );
     for d in digests {
         // session_id is engine-generated; title + text are untrusted → fence them.
-        s.push_str(&format!(
-            "### session {} ({} turns, {} tool errors; skills used: {})\n",
-            d.session_id,
-            d.turns,
-            d.tool_errors,
-            if d.skills_used.is_empty() {
-                "none".to_string()
-            } else {
-                d.skills_used.join(", ")
-            },
-        ));
-        s.push_str("title (untrusted): ");
+        let _ = write!(
+            s,
+            "### session {} ({} turns, {} tool errors; skills used: ",
+            d.session_id, d.turns, d.tool_errors,
+        );
+        if d.skills_used.is_empty() {
+            s.push_str("none");
+        } else {
+            for (i, skill) in d.skills_used.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                s.push_str(skill);
+            }
+        }
+        s.push_str(")\ntitle (untrusted): ");
         s.push_str(&fence_untrusted(&d.title));
-        s.push('\n');
-        s.push_str("transcript (untrusted):\n");
+        s.push_str("\ntranscript (untrusted):\n");
         s.push_str(&fence_untrusted(&d.text));
         s.push_str("\n\n");
     }

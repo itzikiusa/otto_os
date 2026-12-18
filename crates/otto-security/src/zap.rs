@@ -1025,6 +1025,7 @@ pub(crate) fn parse_zap_report(
                     relevance: None,
                     mitigation_reason: None,
                     reachability: None,
+                    suppressions: Vec::new(),
                 });
             }
         }

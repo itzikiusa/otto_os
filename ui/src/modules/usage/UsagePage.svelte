@@ -175,7 +175,7 @@
   // Live budget-exceeded banner — the BudgetExceeded WS event via budgetBus;
   // dismissible, a "recovered" direction says so. Null: no active alert.
   type BudgetAlert = { provider: string; spendUsd: number; capUsd: number; direction: string };
-  let budgetAlert: BudgetAlert | null = $state(null);
+  let budgetAlert: BudgetAlert | null = $state.raw(null);
   let budgetAlertTick = $state(0);
   $effect(() => {
     const tick = budgetBus.tick;

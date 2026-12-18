@@ -236,7 +236,7 @@
   {/if}
 
   <div class="pick-tools">
-    <input dir="ltr" class="input filter-input" placeholder="Filter…" aria-label="Filter folders" bind:this={filterElement} bind:value={filter} onkeydown={(e) => { if (e.key === 'Enter') e.preventDefault(); }} data-autofocus />
+    <input dir="ltr" class="input filter-input" placeholder="Filter…" aria-label="Filter folders" bind:this={filterElement} bind:value={filter} onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) e.preventDefault(); }} data-autofocus />
     <label class="hidden-toggle" title="Show dotfiles (names starting with .)">
       <input type="checkbox" bind:checked={showHidden} />
       Show hidden

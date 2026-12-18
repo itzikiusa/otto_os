@@ -874,10 +874,8 @@ impl Stage<'_> {
         let worker = worktree.as_deref().map(|path| at(path, rel));
         let mut prompt = slice_brief(self.run, &task, &flow_checks);
         if let Some(notes) = &task.review_notes {
-            prompt.push_str(&format!(
-                "\nReview changes requested: {}",
-                clip(notes, 4000)
-            ));
+            use std::fmt::Write as _;
+            let _ = write!(prompt, "\nReview changes requested: {}", clip(notes, 4000));
         }
         prompt.push_str("\nReturn skill_checks including concrete evidence for every required skill and its evaluation (if enabled). Use only the listed ownership.");
         let role = if fix {

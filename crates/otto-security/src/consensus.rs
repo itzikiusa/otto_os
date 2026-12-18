@@ -975,6 +975,13 @@ fn merge_cluster(members: Vec<Finding>, stats: &mut ConsensusStats) -> Finding {
 
         // Remediation hint merge.
         merge_fix(&mut primary.fix, &sec.fix);
+
+        // Preserve any structured suppressions across merged findings.
+        for sup in sec.suppressions {
+            if !primary.suppressions.contains(&sup) {
+                primary.suppressions.push(sup);
+            }
+        }
     }
 
     // Multi-engine corroboration (2+ distinct independent engines).
@@ -1334,6 +1341,7 @@ mod tests {
             relevance: None,
             mitigation_reason: None,
             reachability: None,
+            suppressions: Vec::new(),
         }
     }
 

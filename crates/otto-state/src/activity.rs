@@ -484,7 +484,7 @@ impl ActivityRepo {
             }
             by_norm.entry(r.norm.as_str()).or_default().push_back(j);
         }
-        let mut to_insert: Vec<(Id, usize)> = Vec::new();
+        let mut to_insert: Vec<(Id, usize)> = Vec::with_capacity(tasks.len());
 
         for (i, t) in tasks.iter().enumerate() {
             let norm = normalize_title(&t.title);
@@ -563,7 +563,7 @@ impl ActivityRepo {
         }
         // Drop agent rows the plan no longer has; push surviving user rows after it.
         let mut tail = tasks.len() as i64;
-        let mut delete_ids: Vec<&str> = Vec::new();
+        let mut delete_ids: Vec<&str> = Vec::with_capacity(rows.len());
         for (j, r) in rows.iter().enumerate() {
             if matched[j] {
                 continue;

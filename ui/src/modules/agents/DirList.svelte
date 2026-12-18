@@ -43,7 +43,7 @@
   </ul>
 {/if}
 {#snippet input()}
-  <input dir="ltr" id={inputId} aria-label="Add a folder" class="input mono" bind:value={draft} oninput={() => (dupNote = '')} spellcheck="false" placeholder="/work/repo" onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
+  <input dir="ltr" id={inputId} aria-label="Add a folder" class="input mono" bind:value={draft} oninput={() => (dupNote = '')} spellcheck="false" placeholder="/work/repo" onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); add(); } }} />
 {/snippet}
 <div class="dir-add">
   {#if field}{@render field(input)}{:else}{@render input()}{/if}

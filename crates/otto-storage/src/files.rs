@@ -39,7 +39,7 @@ pub fn measure(dir: &Path, claimed: &[&str]) -> FsSizes {
         }
     }
 
-    let mut top: Vec<(String, u64)> = Vec::new();
+    let mut top: Vec<(String, u64)> = Vec::with_capacity(claimed.len());
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let entry_path = entry.path();
@@ -55,7 +55,9 @@ pub fn measure(dir: &Path, claimed: &[&str]) -> FsSizes {
             walk(&entry_path).bytes
         };
         if let Some(&idx) = direct_by_top.get(name.as_str()) {
-            totals[idx] = bytes;
+            if let Some(slot) = totals.get_mut(idx) {
+                *slot = bytes;
+            }
         }
         top.push((name, bytes));
     }
@@ -93,7 +95,9 @@ fn walk_claiming(
             }
         });
         if let Some(idx) = bucket {
-            totals[idx] = totals[idx].saturating_add(bytes);
+            if let Some(slot) = totals.get_mut(idx) {
+                *slot = slot.saturating_add(bytes);
+            }
         }
         if m.is_dir() {
             let next_depth = depth.saturating_add(1);
@@ -256,7 +260,7 @@ fn old_tree(p: &Path, cutoff: SystemTime) -> Option<Tree> {
 /// whose newest mtime — anywhere inside — is before `cutoff`. An entry with
 /// anything modified since stays whole.
 pub fn old_entries(dir: &Path, rel_paths: &[&str], cutoff: SystemTime) -> Vec<Gone> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(rel_paths.len());
     for rel in rel_paths {
         let base = dir.join(rel);
         let Ok(m) = entry_metadata(dir, &base) else {

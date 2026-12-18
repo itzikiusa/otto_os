@@ -546,6 +546,7 @@
             aria-invalid={titleEmpty}
             aria-describedby={titleEmpty ? 'ov-title-err' : undefined}
             onkeydown={(e) => {
+              if (e.isComposing || e.keyCode === 229) return;
               if (e.key === 'Enter') { e.preventDefault(); void saveTitle(); }
               else if (e.key === 'Escape') { e.preventDefault(); cancelEditTitle(); }
             }}

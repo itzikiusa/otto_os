@@ -508,9 +508,9 @@
   // focused cell gets a ring. Arrows/Home/End/Page move, Enter edits (or expands
   // a complex / read-only cell), ⌘/Ctrl+C copies the cell, and ContextMenu /
   // Shift+F10 opens the row menu anchored to the cell.
-  let focusCell = $state<{ r: number; c: number } | null>(null);
+  let focusCell = $state.raw<{ r: number; c: number } | null>(null);
   // Range selection: the far corner from the cursor (Shift+arrows / Shift+click / drag).
-  let anchor = $state<GridPos | null>(null);
+  let anchor = $state.raw<GridPos | null>(null);
   const range = $derived(cellRange(anchor, focusCell));
   $effect(() => {
     const g = range; // stats over at most 200k cells keep a drag responsive
@@ -1137,7 +1137,7 @@
     width: 100%;
     height: 100%;
     /* leave a sliver on the right for the resize handle */
-    padding-block: 3px; padding-inline: 10px 12px;
+    padding-block: 4px; padding-inline: 10px 12px;
     border: none;
     background: transparent;
     color: inherit;
@@ -1155,7 +1155,7 @@
   .th-inner {
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: 2px;
     min-width: 0;
     width: 100%;
   }
@@ -1281,7 +1281,7 @@
     z-index: 2;
     height: 30px;
     box-sizing: border-box;
-    padding: 3px 6px;
+    padding: 4px 6px;
     background: var(--surface-2);
     border-bottom: 1px solid var(--border);
     border-inline-end: 1px solid color-mix(in srgb, var(--border) 70%, transparent);

@@ -335,7 +335,7 @@
     });
   }
   function onComposerKey(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       sendText();
     }
@@ -343,7 +343,7 @@
 
   // ── Findings / conflicts ──────────────────────────────────────────────────
   function dismiss(turn: DesignAssistTurn, f: Finding): void {
-    dismissed = new Set([...dismissed, `${turn.turn_id}:${f.index}`]);
+    dismissed = new Set(dismissed).add(`${turn.turn_id}:${f.index}`);
     recordDismissFindingSignal(artifact.id, turn, f);
   }
 

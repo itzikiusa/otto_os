@@ -427,16 +427,21 @@ pub fn sweep_idle_refine(registry: &RefineRegistry) -> usize {
             return true;
         }
         let ttl = if e.session_id.is_some() { 1800 } else { 86_400 };
-        now.duration_since(*idle.entry(k.clone()).or_insert(now))
-            .as_secs()
-            < ttl
+        let since = match idle.get(k) {
+            Some(&t) => t,
+            None => {
+                idle.insert(k.clone(), now);
+                now
+            }
+        };
+        now.saturating_duration_since(since).as_secs() < ttl
     });
     idle.retain(|k, _| reg.contains_key(k));
     if reg.is_empty() {
         reg.shrink_to_fit();
         idle.shrink_to_fit();
     }
-    before - reg.len()
+    before.saturating_sub(reg.len())
 }
 
 fn update_refine_entry(

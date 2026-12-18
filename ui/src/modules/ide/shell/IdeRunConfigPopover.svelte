@@ -1,7 +1,7 @@
 <script lang="ts">
   // Lazy-loaded Launch target selector popover for `IdeRunToolbar.svelte`.
   import { tick, untrack } from 'svelte';
-  import { placeAnchored, type AnchorPlacement } from '../../../lib/anchorPlace';
+  import { effectiveCssZoom, placeAnchored, type AnchorPlacement } from '../../../lib/anchorPlace';
   import { dialogFocus } from '../../../lib/dialogFocus';
   import Badge from '../../../lib/components/Badge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -26,7 +26,7 @@
   let popEl = $state<HTMLDivElement | undefined>(undefined);
   let filterEl = $state<HTMLInputElement | undefined>(undefined);
   let width = $state(360);
-  let pos = $state<AnchorPlacement>({ left: 12, top: 48, maxH: 400 });
+  let pos = $state.raw<AnchorPlacement>({ left: 12, top: 48, maxH: 400 });
 
   const savedConfigs = $derived.by(() => {
     const q = filter.trim().toLowerCase();
@@ -66,9 +66,10 @@
 
   function clampPosition(): void {
     if (typeof window === 'undefined' || !triggerEl) return;
-    width = Math.max(250, Math.min(400, window.innerWidth - 16));
+    const z = effectiveCssZoom(popEl ?? triggerEl);
+    width = Math.max(250, Math.min(400, window.innerWidth / z - 16));
     if (popEl) {
-      pos = placeAnchored(triggerEl, popEl, { prefer: 'below', align: 'end' });
+      pos = placeAnchored(triggerEl, popEl, { prefer: 'below', align: 'end', zoom: z });
     }
   }
 

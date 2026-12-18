@@ -117,15 +117,10 @@ impl VaultEngine {
                         .rsplit_once('/')
                         .map(|(d, _)| d.to_string())
                         .unwrap_or_default();
-                    let base = r
-                        .path
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&r.path)
-                        .to_ascii_lowercase();
+                    let base = r.path.rsplit('/').next().unwrap_or(&r.path);
 
                     if r.reserved {
-                        if base == "index.md" {
+                        if base.eq_ignore_ascii_case("index.md") {
                             b_index_dirs.insert(dir);
                             if r.has_frontmatter {
                                 let root_index = !r.path.contains('/');
@@ -336,20 +331,18 @@ impl VaultEngine {
                 all_dirs.insert(cur.clone());
             }
         }
-        let mut subdirs_by_dir: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut subdirs_by_dir: HashMap<&str, BTreeSet<&str>> =
+            HashMap::with_capacity(all_dirs.len());
         for d in &all_dirs {
             if d.is_empty() {
                 continue;
             }
-            let parent = d
-                .rsplit_once('/')
-                .map(|(p, _)| p.to_string())
-                .unwrap_or_default();
-            subdirs_by_dir.entry(parent).or_default().insert(d.clone());
+            let parent = d.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            subdirs_by_dir.entry(parent).or_default().insert(d.as_str());
         }
 
         let empty_notes: Vec<(String, String, Option<String>)> = Vec::new();
-        let empty_dirs: BTreeSet<String> = BTreeSet::new();
+        let empty_dirs: BTreeSet<&str> = BTreeSet::new();
         let mut written = 0usize;
         for dir in &all_dirs {
             let rel = if dir.is_empty() {
@@ -368,42 +361,44 @@ impl VaultEngine {
                 .map(|b| hex::encode(Sha256::digest(b)))
                 .unwrap_or_default();
             let child_notes = notes_by_dir.get(dir).unwrap_or(&empty_notes);
-            let child_dirs = subdirs_by_dir.get(dir).unwrap_or(&empty_dirs);
+            let child_dirs = subdirs_by_dir.get(dir.as_str()).unwrap_or(&empty_dirs);
             if child_notes.is_empty() && child_dirs.is_empty() {
                 continue;
             }
-            let mut md = String::new();
+            use std::fmt::Write as _;
+            let mut md = String::with_capacity(64 + child_notes.len() * 80 + child_dirs.len() * 48);
             let is_root = dir.is_empty();
             if is_root {
-                md.push_str(&format!("---\nokf_version: {version}\n---\n\n"));
+                let _ = write!(md, "---\nokf_version: {version}\n---\n\n");
             }
             let dir_title = if is_root {
-                v.name.clone()
+                v.name.as_str()
             } else {
-                dir.rsplit('/').next().unwrap_or(dir).to_string()
+                dir.rsplit('/').next().unwrap_or(dir)
             };
-            md.push_str(&format!("# {dir_title}\n"));
+            let _ = writeln!(md, "# {dir_title}");
             if !child_notes.is_empty() {
                 md.push('\n');
                 for (p, title, desc) in child_notes {
                     let fname = p.rsplit('/').next().unwrap_or(p);
                     let d = desc.as_deref().unwrap_or("");
-                    let tail = if d.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" - {d}")
-                    };
-                    md.push_str(&format!(
-                        "* [{title}]({}){tail}\n",
+                    let _ = write!(
+                        md,
+                        "* [{title}]({})",
                         crate::parse::percent_encode_spaces(fname)
-                    ));
+                    );
+                    if !d.is_empty() {
+                        md.push_str(" - ");
+                        md.push_str(d);
+                    }
+                    md.push('\n');
                 }
             }
             if !child_dirs.is_empty() {
                 md.push_str("\n# Subdirectories\n\n");
                 for d in child_dirs {
                     let name = d.rsplit('/').next().unwrap_or(d);
-                    md.push_str(&format!("* [{name}]({name}/index.md)\n"));
+                    let _ = writeln!(md, "* [{name}]({name}/index.md)");
                 }
             }
             if before.as_deref() == Some(md.as_bytes()) {

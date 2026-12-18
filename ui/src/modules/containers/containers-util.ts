@@ -122,7 +122,7 @@ export function compareContainers(a: ContainerSummary, b: ContainerSummary): num
   const rb = rank(b.state);
   if (ra !== rb) return ra - rb;
   if (a.created !== b.created) return b.created - a.created;
-  return a.name.localeCompare(b.name);
+  return getCollator().compare(a.name, b.name);
 }
 
 /** Group containers by `com.docker.compose.project`. Named projects come first

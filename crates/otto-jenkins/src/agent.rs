@@ -245,7 +245,9 @@ pub async fn plan(
                 .collect();
             match named.as_slice() {
                 [one] => {
-                    given.entry(one.to_string()).or_insert_with(|| branch.to_string());
+                    if !given.contains_key(*one) {
+                        given.insert((*one).to_string(), branch.to_string());
+                    }
                 }
                 [] => {
                     return Err(Error::Invalid(format!(

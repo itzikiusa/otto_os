@@ -144,12 +144,15 @@ impl Driver for MongoDriver {
         let client = match self.connect(cfg).await {
             Ok(c) => c,
             Err(e) => {
+                if matches!(e, otto_core::Error::Internal(_)) {
+                    tracing::error!(error = %e, "mongodb connection test internal error");
+                }
                 return Ok(TestResult {
                     ok: false,
                     latency_ms: None,
-                    message: e.to_string(),
+                    message: e.public_message(),
                     server_version: None,
-                })
+                });
             }
         };
 
@@ -181,7 +184,7 @@ impl Driver for MongoDriver {
             Err(e) => Ok(TestResult {
                 ok: false,
                 latency_ms: None,
-                message: e.to_string(),
+                message: crate::errors::mongo_message(&e),
                 server_version: None,
             }),
         }
@@ -996,7 +999,10 @@ impl MongoDriver {
                     results.push(r);
                 }
                 Err(e) => {
-                    results.push(types::errored_batch_entry(preview, e.to_string()));
+                    if matches!(e, otto_core::Error::Internal(_)) {
+                        tracing::error!(error = %e, "mongodb batch query internal error");
+                    }
+                    results.push(types::errored_batch_entry(preview, e.public_message()));
                     if !req.continue_on_error {
                         break;
                     }

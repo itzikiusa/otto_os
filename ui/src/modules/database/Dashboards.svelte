@@ -80,7 +80,7 @@
 
   // ── Add / edit widget sheet (same form; `editing` switches the save path) ──
   let adding = $state(false);
-  let editing = $state<DbWidget | null>(null);
+  let editing = $state.raw<DbWidget | null>(null);
   let wTitle = $state('');
   let wStatement = $state('');
   let wViz = $state<DbViz>('table');

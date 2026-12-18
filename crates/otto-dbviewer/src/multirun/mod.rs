@@ -458,11 +458,14 @@ pub fn plan_hash(targets: &[PlannedTarget], runs: &[PlannedRun]) -> String {
         h.update(r.statement.as_bytes());
         h.update([0xff]);
     }
-    h.finalize()
-        .iter()
-        .take(16)
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = h.finalize();
+    let mut out = String::with_capacity(32);
+    for &b in &digest[..16] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// Short single-line statement preview for job views.

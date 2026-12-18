@@ -665,7 +665,12 @@ impl SkillEvalsRepo {
             return Ok(Vec::new());
         }
         let iter_rows = sqlx::query(
-            "SELECT i.* FROM skill_eval_iterations i JOIN skill_evals e ON e.id = i.eval_id \
+            "SELECT i.id, i.eval_id, i.iter, i.base_iter, i.skill_name, i.skill_before, \
+                    i.skill_after, i.impl_provider, i.impl_session_id, i.impl_summary, \
+                    i.worktree_path, i.status, i.note, i.score, i.agents_json, \
+                    i.improvement_summary, i.skill_diff, i.scoring_json, i.human_rating, \
+                    i.human_note, i.human_rater, i.created_at \
+             FROM skill_eval_iterations i JOIN skill_evals e ON e.id = i.eval_id \
              WHERE e.matrix_id = ? ORDER BY i.eval_id, i.iter",
         )
         .bind(matrix_id)
@@ -738,7 +743,12 @@ impl SkillEvalsRepo {
         .await
         .map_err(dberr("list skill evals"))?;
         let iter_rows = sqlx::query(
-            "SELECT i.* FROM skill_eval_iterations i JOIN skill_evals e ON e.id = i.eval_id \
+            "SELECT i.id, i.eval_id, i.iter, i.base_iter, i.skill_name, i.skill_before, \
+                    i.skill_after, i.impl_provider, i.impl_session_id, i.impl_summary, \
+                    i.worktree_path, i.status, i.note, i.score, i.agents_json, \
+                    i.improvement_summary, i.skill_diff, i.scoring_json, i.human_rating, \
+                    i.human_note, i.human_rater, i.created_at \
+             FROM skill_eval_iterations i JOIN skill_evals e ON e.id = i.eval_id \
              WHERE e.workspace_id = ? ORDER BY i.eval_id, i.iter",
         )
         .bind(workspace_id)
@@ -746,7 +756,7 @@ impl SkillEvalsRepo {
         .await
         .map_err(dberr("skill eval iterations"))?;
         let mut by_eval: std::collections::HashMap<String, Vec<EvalIteration>> =
-            std::collections::HashMap::new();
+            std::collections::HashMap::with_capacity(rows.len());
         for r in &iter_rows {
             let eval_id: String = r.get("eval_id");
             by_eval

@@ -320,20 +320,26 @@ pub fn parse_serve_status_checked(
         ));
     }
     let trimmed = output.stdout.trim();
-    if !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_err() {
-        return Err("could not parse `tailscale serve status` output".into());
+    if trimmed.is_empty() {
+        return Ok(ServeView::default());
     }
-    Ok(parse_serve_status(&output.stdout, daemon_port))
+    let v: Value = serde_json::from_str(trimmed)
+        .map_err(|_| "could not parse `tailscale serve status` output".to_string())?;
+    Ok(parse_serve_status_value(&v, daemon_port))
 }
 
 /// Parse `tailscale serve status --json` (an empty config prints `{}` or
 /// nothing at all).
 pub fn parse_serve_status(json: &str, daemon_port: u16) -> ServeView {
     let v: Value = serde_json::from_str(json.trim()).unwrap_or(Value::Null);
+    parse_serve_status_value(&v, daemon_port)
+}
+
+fn parse_serve_status_value(v: &Value, daemon_port: u16) -> ServeView {
     let mut view = ServeView::default();
     let tcp = v.get("TCP").and_then(Value::as_object);
-    let https_port = |port: u16| {
-        tcp.and_then(|t| t.get(&port.to_string()))
+    let https_port = |port_str: &str| {
+        tcp.and_then(|t| t.get(port_str))
             .and_then(|p| p.get("HTTPS"))
             .and_then(Value::as_bool)
             .unwrap_or(false)
@@ -341,10 +347,10 @@ pub fn parse_serve_status(json: &str, daemon_port: u16) -> ServeView {
     let mut otto_ports = Vec::new();
     if let Some(web) = v.get("Web").and_then(Value::as_object) {
         for (hostport, cfg) in web {
-            let Some((host, port)) = hostport.rsplit_once(':') else {
+            let Some((host, port_str)) = hostport.rsplit_once(':') else {
                 continue;
             };
-            let Ok(port) = port.parse::<u16>() else {
+            let Ok(port) = port_str.parse::<u16>() else {
                 continue;
             };
             let handlers = cfg.get("Handlers").and_then(Value::as_object);
@@ -356,7 +362,8 @@ pub fn parse_serve_status(json: &str, daemon_port: u16) -> ServeView {
                         .is_some_and(|t| is_otto_proxy(t, daemon_port))
             });
             if only_root_is_otto {
-                view.otto.push((host.to_string(), port, https_port(port)));
+                view.otto
+                    .push((host.to_string(), port, https_port(port_str)));
                 otto_ports.push(port);
                 let funnel = v
                     .get("AllowFunnel")

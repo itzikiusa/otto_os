@@ -268,10 +268,7 @@ fn remove_if_generation(
 
 fn push_plugin_log(logs: &LogBuffers, slug: &str, stream: &'static str, raw: &str) {
     let line = if raw.len() > MAX_LOG_LINE_BYTES {
-        let mut end = MAX_LOG_LINE_BYTES;
-        while end > 0 && !raw.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = raw.floor_char_boundary(MAX_LOG_LINE_BYTES);
         format!("{}…", &raw[..end])
     } else {
         raw.to_string()

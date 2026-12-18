@@ -327,7 +327,11 @@ impl RemindCache {
                                 item.get("fingerprint").and_then(Value::as_str),
                                 item.get("root").and_then(Value::as_str),
                             ) {
-                                map.entry(fp.to_owned()).or_default().push(root.to_owned());
+                                if let Some(list) = map.get_mut(fp) {
+                                    list.push(root.to_owned());
+                                } else {
+                                    map.insert(fp.to_owned(), vec![root.to_owned()]);
+                                }
                             }
                         }
                     }

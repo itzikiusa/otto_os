@@ -447,16 +447,21 @@ async fn file_at(
             &[("ref", git_ref.into())],
         )
         .await
-        .map_err(|e| format!("Couldn't read {path} at {git_ref}: {e}"))?;
-    let b64: String = v
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
+        .map_err(|e| {
+            if matches!(e, Error::Internal(_)) {
+                tracing::error!(repo = %repo, path = %path, git_ref = %git_ref, error = %e, "gha file_at internal error");
+            }
+            format!("Couldn't read {path} at {git_ref}: {}", e.public_message())
+        })?;
+    let raw_b64 = v.get("content").and_then(Value::as_str).unwrap_or_default();
+    let mut b64 = Vec::with_capacity(raw_b64.len());
+    for &b in raw_b64.as_bytes() {
+        if !b.is_ascii_whitespace() {
+            b64.push(b);
+        }
+    }
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64)
+        .decode(&b64)
         .map_err(|e| format!("{path} came back unreadable ({e})."))?;
     String::from_utf8(bytes).map_err(|_| format!("{path} is not text."))
 }

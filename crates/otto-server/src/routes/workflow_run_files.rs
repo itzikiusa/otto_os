@@ -267,13 +267,14 @@ fn read_sync(root: &FsPath, rel: &str, restricted: bool) -> ApiResult<FsRead> {
             truncated: true,
         });
     }
-    let mut content = String::from_utf8_lossy(&bytes).into_owned();
-    let truncated = bytes.len() > MAX_READ_BYTES || content.len() > MAX_READ_BYTES;
+    let bytes_len = bytes.len();
+    let mut content = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    let truncated = bytes_len > MAX_READ_BYTES || content.len() > MAX_READ_BYTES;
     if content.len() > MAX_READ_BYTES {
-        let mut end = MAX_READ_BYTES;
-        while end > 0 && !content.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = content.floor_char_boundary(MAX_READ_BYTES);
         content.truncate(end);
     }
     Ok(FsRead {

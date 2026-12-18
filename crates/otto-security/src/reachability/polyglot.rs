@@ -970,11 +970,242 @@ fn analyze_python_file(rel_path: &str, content: &str, index: &mut SourceUsageInd
 // 3. Rust analyzer (with `#[cfg(test)]` exclusion and `-` -> `_` normalization)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct RustLexState {
+    block_comment_depth: usize,
+    in_string: bool,
+    raw_string_hashes: Option<usize>,
+}
+
+/// Match a Rust raw string prefix (`r"`, `r#"`, `br#"`, `cr#"`) at byte index `i`.
+/// Returns `Some((consumed_bytes, hash_count))` when `i` starts a raw string literal
+/// (distinct from raw identifiers like `r#match` which lack an immediate `"`).
+fn match_rust_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && is_ident_byte(bytes[i - 1]) {
+        return None;
+    }
+    let prefix_len = if bytes[i] == b'r' {
+        1
+    } else if matches!(bytes[i], b'b' | b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
+        2
+    } else {
+        return None;
+    };
+    let mut j = i + prefix_len;
+    let mut hashes = 0usize;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'"' {
+        Some((j - i + 1, hashes))
+    } else {
+        None
+    }
+}
+
+/// Match a Rust character literal starting at `bytes[i] == b'\''` (e.g. `'a'`, `'\''`,
+/// `'\n'`, `'\x7f'`, `'\u{7b}'`). Returns `None` for lifetimes (`'a`, `'static`, `'_`)
+/// and loop labels (`'outer:`).
+fn match_rust_char_literal(line: &str, i: usize) -> Option<usize> {
+    let rest = line.get(i + 1..)?;
+    let rbytes = rest.as_bytes();
+    if rbytes.is_empty() {
+        return None;
+    }
+    if rbytes[0] == b'\\' {
+        if let Some(unicode_body) = rest.strip_prefix("\\u{") {
+            let close = unicode_body.find('}')?;
+            if close == 0 || close > 12 {
+                return None;
+            }
+            if !unicode_body[..close]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'_')
+            {
+                return None;
+            }
+            let after_brace = 3 + close + 1;
+            if rbytes.get(after_brace) == Some(&b'\'') {
+                return Some(1 + after_brace + 1);
+            }
+            return None;
+        }
+        if rest.starts_with("\\x") {
+            if rbytes.len() >= 5
+                && rbytes[2].is_ascii_hexdigit()
+                && rbytes[3].is_ascii_hexdigit()
+                && rbytes[4] == b'\''
+            {
+                return Some(1 + 5);
+            }
+            return None;
+        }
+        if rbytes.len() >= 3 && rbytes[2] == b'\'' {
+            return Some(1 + 3);
+        }
+        return None;
+    }
+    let ch = rest.chars().next()?;
+    if ch == '\'' || ch == '\\' || ch == '\n' || ch == '\r' {
+        return None;
+    }
+    let clen = ch.len_utf8();
+    if rbytes.get(clen) == Some(&b'\'') {
+        Some(1 + clen + 1)
+    } else {
+        None
+    }
+}
+
+/// Strip Rust `//` line comments, nested `/* /* ... */ */` block comments,
+/// normal/byte/c string literals, multi-line raw strings (`r#"..."#`, `r"..."`),
+/// and character literals (`'a'`, `'\''`, `'{'`, `'}'`), replacing literal
+/// contents with empty `""`/`''` placeholders while preserving Rust lifetimes
+/// (`&'a str`, `'static`, `<'a>`) verbatim.
+///
+/// Because literal payloads are stripped, `{` and `}` inside strings, raw
+/// strings, and char literals never interfere with brace counting.
+fn strip_rust_comments_and_strings(line: &str, state: &mut RustLexState) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if state.block_comment_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                state.block_comment_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                state.block_comment_depth -= 1;
+                if state.block_comment_depth == 0 {
+                    out.push(' ');
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if let Some(hashes) = state.raw_string_hashes {
+            if bytes[i] == b'"'
+                && i + 1 + hashes <= bytes.len()
+                && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+            {
+                state.raw_string_hashes = None;
+                out.push('"');
+                i += 1 + hashes;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if state.in_string {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+            } else if bytes[i] == b'"' {
+                state.in_string = false;
+                out.push('"');
+                i += 1;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            state.block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        if let Some((consumed, hashes)) = match_rust_raw_string_start(bytes, i) {
+            state.raw_string_hashes = Some(hashes);
+            out.push('"');
+            i += consumed;
+            continue;
+        }
+        if b == b'"' {
+            state.in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'b' | b'c')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'"'
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        {
+            state.in_string = true;
+            out.push('"');
+            i += 2;
+            continue;
+        }
+        if b == b'b'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'\''
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        {
+            if let Some(char_len) = match_rust_char_literal(line, i + 1) {
+                out.push_str("''");
+                i += 1 + char_len;
+                continue;
+            }
+        }
+        if b == b'\'' {
+            if let Some(char_len) = match_rust_char_literal(line, i) {
+                out.push_str("''");
+                i += char_len;
+                continue;
+            }
+            // Lifetime (`'a`, `'static`, `'_`) or loop label (`'outer:`) — keep verbatim.
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 fn is_rust_builtin_root(seg: &str) -> bool {
     matches!(
         seg,
         "self" | "super" | "crate" | "Self" | "std" | "core" | "alloc" | "proc_macro" | "test"
     )
+}
+
+/// Advance past an optional Rust turbofish generic argument list (`<...>`)
+/// so calls like `serde_json::from_str::<Value>(raw)` are recognized cleanly.
+fn skip_rust_turbofish(bytes: &[u8], mut k: usize) -> usize {
+    if k >= bytes.len() || bytes[k] != b'<' {
+        return k;
+    }
+    let mut depth = 0i32;
+    while k < bytes.len() {
+        match bytes[k] {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return k + 1;
+                }
+            }
+            b';' | b'{' | b'}' => return k,
+            _ => {}
+        }
+        k += 1;
+    }
+    k
 }
 
 fn find_rust_path_calls(line: &str, root_ident: &str) -> Option<String> {
@@ -995,8 +1226,14 @@ fn find_rust_path_calls(line: &str, root_ident: &str) -> Option<String> {
             while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                 k += 1;
             }
+            if k < bytes.len() && bytes[k] == b'<' {
+                k = skip_rust_turbofish(bytes, k);
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+            }
             if k < bytes.len() && matches!(bytes[k], b'(' | b'[') {
-                return Some(line[abs..end].to_owned());
+                return Some(line[abs..end].trim_end_matches(':').to_owned());
             }
         }
         start = abs + needle.len();
@@ -1051,18 +1288,20 @@ fn collect_rust_use_symbols(path_after_crate: &str, crate_key: &str, out: &mut V
 }
 
 fn analyze_rust_file(rel_path: &str, content: &str, index: &mut SourceUsageIndex) {
-    let mut in_block_comment = false;
+    let mut lex_state = RustLexState::default();
     let mut pending_cfg_test = false;
     let mut skip_brace_depth: Option<i32> = None;
     let mut clean_lines: Vec<(u64, String)> = Vec::new();
 
     for (i, raw) in content.lines().enumerate() {
         let line_no = (i + 1) as u64;
-        let cleaned = strip_c_style_comments(raw, &mut in_block_comment);
+        let cleaned = strip_rust_comments_and_strings(raw, &mut lex_state);
         let trimmed = cleaned.trim();
 
         // Track `#[cfg(test)]` blocks so unit tests do not cause false positives
-        // for production reachability.
+        // for production reachability. Because `strip_rust_comments_and_strings`
+        // strips string, raw-string, and char literal contents, `{` / `}` inside
+        // literals are never counted here.
         if let Some(depth) = skip_brace_depth.as_mut() {
             for b in trimmed.bytes() {
                 if b == b'{' {
@@ -1077,8 +1316,28 @@ fn analyze_rust_file(rel_path: &str, content: &str, index: &mut SourceUsageIndex
             continue;
         }
 
-        if trimmed.contains("#[cfg(test)]") || trimmed.contains("#[cfg(all(test,") {
+        if let Some(attr_start) = trimmed
+            .find("#[cfg(test)]")
+            .or_else(|| trimmed.find("#[cfg(all(test,"))
+        {
             pending_cfg_test = true;
+            let after_attr = trimmed[attr_start..]
+                .find(']')
+                .map(|end| trimmed[attr_start + end + 1..].trim())
+                .unwrap_or("");
+            if !after_attr.is_empty() && !after_attr.starts_with("#[") {
+                let opens = after_attr.bytes().filter(|&b| b == b'{').count() as i32;
+                let closes = after_attr.bytes().filter(|&b| b == b'}').count() as i32;
+                if opens > 0 {
+                    let net = opens - closes;
+                    if net > 0 {
+                        skip_brace_depth = Some(net);
+                    }
+                    pending_cfg_test = false;
+                } else if after_attr.ends_with(';') {
+                    pending_cfg_test = false;
+                }
+            }
             continue;
         }
 
@@ -1231,8 +1490,14 @@ fn analyze_rust_file(rel_path: &str, content: &str, index: &mut SourceUsageIndex
                         while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                             k += 1;
                         }
+                        if k < bytes.len() && bytes[k] == b'<' {
+                            k = skip_rust_turbofish(bytes, k);
+                            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                                k += 1;
+                            }
+                        }
                         if k < bytes.len() && matches!(bytes[k], b'(' | b'[') {
-                            let call_sym = &line[start..end];
+                            let call_sym = line[start..end].trim_end_matches(':');
                             let crate_key = root_ident.to_ascii_lowercase();
                             index.record(
                                 crate_key,
@@ -1454,11 +1719,18 @@ pub fn enrich_polyglot_reachability(
         return stats;
     }
 
-    let mut root_lookup: HashMap<String, PathBuf> = HashMap::new();
-    for r in roots {
+    let mut root_lookup: HashMap<String, (usize, PathBuf)> = HashMap::new();
+    for (idx, r) in roots.iter().enumerate() {
         let key = crate::consensus::normalize_root(&r.to_string_lossy());
-        root_lookup.insert(key, r.clone());
+        root_lookup.entry(key).or_insert_with(|| (idx, r.clone()));
+        if let Ok(canon) = std::fs::canonicalize(r) {
+            let canon_key = crate::consensus::normalize_root(&canon.to_string_lossy());
+            root_lookup
+                .entry(canon_key)
+                .or_insert_with(|| (idx, r.clone()));
+        }
     }
+    let multi_root = roots.len() > 1;
     let mut root_canon_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut scope_cache: HashMap<(String, String, PolyglotEcosystem), SourceUsageIndex> =
         HashMap::new();
@@ -1494,10 +1766,19 @@ pub fn enrich_polyglot_reachability(
         }
 
         let root_key = crate::consensus::normalize_root(&finding.root);
-        let root_path = root_lookup
-            .get(&root_key)
-            .cloned()
-            .unwrap_or_else(|| PathBuf::from(&finding.root));
+        let matched_root = root_lookup.get(&root_key).cloned().or_else(|| {
+            std::fs::canonicalize(Path::new(&finding.root))
+                .ok()
+                .and_then(|c| {
+                    let ck = crate::consensus::normalize_root(&c.to_string_lossy());
+                    root_lookup.get(&ck).cloned()
+                })
+        });
+        let (root_idx_opt, root_path) = match matched_root {
+            Some((idx, p)) => (Some(idx), p),
+            None => (None, PathBuf::from(&finding.root)),
+        };
+        let step_root_index = if multi_root { root_idx_opt } else { None };
         if !root_path.is_dir() {
             continue;
         }
@@ -1533,7 +1814,7 @@ pub fn enrich_polyglot_reachability(
         let target_keys = normalize_pkg_keys(eco, &pkg_name);
         if let Some(site) = target_keys.iter().find_map(|k| index.best_site(k)) {
             let step = ReachStep {
-                root_index: None,
+                root_index: step_root_index,
                 symbol: Some(text(&site.symbol, 240)),
                 path: Some(site.rel_path.clone()),
                 line: Some(site.line),
@@ -1555,7 +1836,7 @@ pub fn enrich_polyglot_reachability(
                 let parent_keys = normalize_pkg_keys(eco, &parent_pkg);
                 if let Some(site) = parent_keys.iter().find_map(|k| index.best_site(k)) {
                     let step = ReachStep {
-                        root_index: None,
+                        root_index: step_root_index,
                         symbol: Some(text(&format!("{} -> {pkg_name}", site.symbol), 240)),
                         path: Some(site.rel_path.clone()),
                         line: Some(site.line),
@@ -1621,6 +1902,7 @@ mod tests {
                 steps: Vec::new(),
                 truncated: false,
             }),
+            suppressions: Vec::new(),
         }
     }
 
@@ -1873,6 +2155,142 @@ mod tests {
             stats.elapsed_us as f64 / 1000.0,
             reach.state,
             reach.steps.len()
+        );
+    }
+
+    #[test]
+    fn rust_lifetimes_nested_comments_raw_strings_and_braces_in_literals_are_accurate() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.lock"),
+            r#"version = 4
+[[package]]
+name = "demo"
+version = "0.1.0"
+dependencies = ["serde-json", "openssl-sys", "fake-crate"]
+
+[[package]]
+name = "serde-json"
+version = "1.0.0"
+
+[[package]]
+name = "openssl-sys"
+version = "0.9.0"
+
+[[package]]
+name = "fake-crate"
+version = "0.1.0"
+"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            r##"/* outer /* nested comment containing fake_crate::boom(); */ still comment */
+pub const LABEL: &'static str = "fake_crate::in_string(); }";
+pub const RAW: &str = r#"
+    fake_crate::in_raw_string();
+    }}}
+"#;
+
+pub fn parse<'a>(raw: &'a str, sep: char) -> Result<serde_json::Value, &'a str> {
+    let _q = '\'';
+    let _close = '}';
+    if sep == '{' {
+        return serde_json::from_str(raw).map_err(|_| "bad");
+    }
+    Err("nope")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn braces_inside_literals_do_not_exit_cfg_test_early() {
+        let _s = "}}}}}}}";
+        let _r = r#"}}}}"#;
+        let _c = '}';
+        let _b = b'}';
+        // Still inside #[cfg(test)] — must NOT mark openssl-sys as production Called!
+        openssl_sys::init();
+    }
+}
+"##,
+        )
+        .unwrap();
+
+        let mut findings = vec![
+            make_sca(dir.path(), "Cargo.lock", "serde-json", "1.0.0"),
+            make_sca(dir.path(), "Cargo.lock", "openssl-sys", "0.9.0"),
+            make_sca(dir.path(), "Cargo.lock", "fake-crate", "0.1.0"),
+        ];
+        let stats = enrich_polyglot_reachability(&[dir.path().to_path_buf()], &mut findings);
+        assert_eq!(stats.findings_called, 1);
+        assert_eq!(stats.findings_no_call, 2);
+
+        // serde-json call on a line inside a function with `&'a str` lifetimes and char literals.
+        let serde_r = findings[0].reachability.as_ref().unwrap();
+        assert_eq!(serde_r.state, ReachState::Called);
+        assert_eq!(serde_r.steps[0].line, Some(12));
+        assert_eq!(
+            serde_r.steps[0].symbol.as_deref(),
+            Some("serde_json::from_str")
+        );
+
+        // openssl-sys inside #[cfg(test)] after `}}}}}}}` string/raw-string/char literals stays NoCallFound.
+        assert_eq!(
+            findings[1].reachability.as_ref().unwrap().state,
+            ReachState::NoCallFound
+        );
+        // fake-crate only appeared inside nested block comments, strings, and raw strings.
+        assert_eq!(
+            findings[2].reachability.as_ref().unwrap().state,
+            ReachState::NoCallFound
+        );
+    }
+
+    #[test]
+    fn multi_root_workspace_populates_exact_root_index_on_reach_steps() {
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+
+        std::fs::write(
+            root_a.path().join("package-lock.json"),
+            r#"{"name":"a","lockfileVersion":3,"packages":{"":{"dependencies":{"lodash":"4.17.15"}},"node_modules/lodash":{"version":"4.17.15"}}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root_a.path().join("src")).unwrap();
+        std::fs::write(
+            root_a.path().join("src/app.ts"),
+            "import { merge } from 'lodash';\nexport const x = merge({}, {});\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            root_b.path().join("Cargo.lock"),
+            "version = 4\n[[package]]\nname = \"b\"\nversion = \"0.1.0\"\ndependencies = [\"serde-json\"]\n[[package]]\nname = \"serde-json\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root_b.path().join("src")).unwrap();
+        std::fs::write(
+            root_b.path().join("src/lib.rs"),
+            "pub fn p(s: &str) { let _ = serde_json::from_str::<()>(s); }\n",
+        )
+        .unwrap();
+
+        let roots = vec![root_a.path().to_path_buf(), root_b.path().to_path_buf()];
+        let mut findings = vec![
+            make_sca(root_a.path(), "package-lock.json", "lodash", "4.17.15"),
+            make_sca(root_b.path(), "Cargo.lock", "serde-json", "1.0.0"),
+        ];
+        let stats = enrich_polyglot_reachability(&roots, &mut findings);
+        assert_eq!(stats.findings_called, 2);
+        assert_eq!(
+            findings[0].reachability.as_ref().unwrap().steps[0].root_index,
+            Some(0)
+        );
+        assert_eq!(
+            findings[1].reachability.as_ref().unwrap().steps[0].root_index,
+            Some(1)
         );
     }
 }

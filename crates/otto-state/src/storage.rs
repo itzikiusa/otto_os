@@ -73,7 +73,7 @@ pub async fn run_steps(
     bind: &str,
     apply: bool,
 ) -> Result<Vec<RowsGone>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(steps.len());
     for s in steps {
         let (t, f) = (s.table, &s.filter);
         // `t` and `f` are compile-time text from this module; the
@@ -122,7 +122,7 @@ async fn share_bytes(pool: &DbPool, table: &str, rows: i64) -> Result<u64> {
     .fetch_one(pool)
     .await
     .map_err(dberr("storage: table share"))?;
-    Ok((bytes.max(0) as u128 * rows as u128 / total.max(1) as u128) as u64)
+    Ok((bytes.max(0) as u128 * rows.max(0) as u128 / total.max(1) as u128) as u64)
 }
 
 /// Finished reviews created before `?1` (RFC 3339 cutoff; `julianday` also

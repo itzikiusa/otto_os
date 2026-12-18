@@ -75,9 +75,9 @@
   // ── Load ──────────────────────────────────────────────────────────────────
   let phase = $state<'loading' | 'ready' | 'error' | 'gone' | 'invalid'>('loading');
   let loadError = $state<string | null>(null);
-  let artifact = $state<DesignArtifact | null>(null);
-  let head = $state<DesignVersion | null>(null);
-  let approved = $state<DesignVersion | null>(null);
+  let artifact = $state.raw<DesignArtifact | null>(null);
+  let head = $state.raw<DesignVersion | null>(null);
+  let approved = $state.raw<DesignVersion | null>(null);
   /** The saved kit, normalized + serialized (what "dirty" compares with). */
   let baseText = $state('');
   let baseVersionId = $state<string | null>(null);

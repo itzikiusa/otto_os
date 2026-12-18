@@ -232,7 +232,7 @@
   let remoteView = $state<ReturnType<typeof LiveBrowserStageView> | null>(null);
   const detailTabsId = $props.id();
   let readerView = $state<ReturnType<typeof ReaderView> | null>(null);
-  let remoteState: LiveViewState | null = $state(null);
+  let remoteState: LiveViewState | null = $state.raw(null);
   let urlBar = $state<ReturnType<typeof BrowserUrlBar> | null>(null);
   // A primitive, so a nav that replaces the tab object (trackLiveNav) doesn't
   // look like a tab switch.

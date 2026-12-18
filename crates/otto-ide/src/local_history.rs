@@ -724,17 +724,19 @@ impl LocalHistoryStore {
                 if !path_ok {
                     continue;
                 }
-                let allowed = *allowed_memo
-                    .entry(stored.entry.path.clone())
-                    .or_insert_with(|| {
-                        entry_path_allowed(
-                            canon_root,
-                            additional_roots,
-                            is_root_user,
-                            &stored.entry.path,
-                        )
-                        .is_ok()
-                    });
+                let allowed = if let Some(&cached) = allowed_memo.get(stored.entry.path.as_str()) {
+                    cached
+                } else {
+                    let ok = entry_path_allowed(
+                        canon_root,
+                        additional_roots,
+                        is_root_user,
+                        &stored.entry.path,
+                    )
+                    .is_ok();
+                    allowed_memo.insert(stored.entry.path.clone(), ok);
+                    ok
+                };
                 if allowed {
                     candidates.push((stored, blobs_dir.clone()));
                 }

@@ -744,14 +744,14 @@ impl super::UsageTailer {
             }
         }
         if !ancestors.is_empty() {
-            let entry = self
-                .agy_parents
-                .entry(conversation.to_string())
-                .or_default();
-            for anc in ancestors {
-                if !entry.contains(&anc) {
-                    entry.push(anc);
+            if let Some(entry) = self.agy_parents.get_mut(conversation) {
+                for anc in ancestors {
+                    if !entry.contains(&anc) {
+                        entry.push(anc);
+                    }
                 }
+            } else {
+                self.agy_parents.insert(conversation.to_string(), ancestors);
             }
         }
     }

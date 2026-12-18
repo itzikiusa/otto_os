@@ -824,10 +824,7 @@ fn truncate_compact_str(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = s.floor_char_boundary(max_bytes);
     format!("{}…", &s[..end])
 }
 
@@ -835,10 +832,7 @@ fn truncate_compact_markdown(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = s.floor_char_boundary(max_bytes);
     let mut slice = s[..end].to_string();
     let fences = slice
         .lines()

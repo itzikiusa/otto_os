@@ -825,19 +825,20 @@ impl DesignService {
 
         // Mirror into the working copy (best-effort: the blob is the truth).
         if let Some(path) = self.work_file(&artifact) {
-            if let Some(parent) = path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            // Same-directory replacement never exposes a partially written file.
-            let temp = path.with_file_name(format!(".otto-save-{}", new_id()));
-            let mirrored = async {
-                tokio::fs::write(&temp, &bytes).await?;
-                tokio::fs::rename(&temp, &path).await
-            }
+            // Symlink-safe `create_new` sibling temp + `sync_all` + atomic rename.
+            let bytes_copy = bytes.clone();
+            let mirrored = tokio::task::spawn_blocking(move || {
+                otto_core::fs_atomic::write_atomic(&path, &bytes_copy)
+            })
             .await;
-            if let Err(e) = mirrored {
-                let _ = tokio::fs::remove_file(&temp).await;
-                tracing::warn!(artifact = %artifact.id, "design working copy not written: {e}");
+            match mirrored {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(artifact = %artifact.id, "design working copy not written: {e}");
+                }
+                Err(e) => {
+                    tracing::warn!(artifact = %artifact.id, "design working copy worker failed: {e}");
+                }
             }
         }
 

@@ -8,6 +8,7 @@
 -->
 <script lang="ts">
   import { createRafCoalescer } from '../rafCoalesce';
+  import { effectiveCssZoom } from '../anchorPlace';
   import { isImeComposing } from '../safeNum';
   import { EmoticonConverter, shortcodeQuery, type EmojiEdit } from '../emojiInput';
   import { emojiPickerRows, emojiTableLoaded, loadEmojiTable, searchEmojiShortcodes, type EmojiSuggestion } from '../emojiShortcodes';
@@ -54,10 +55,11 @@
     let lastMax = -1;
     let lastAfter: boolean | null = null;
     const fit = () => {
+      const z = effectiveCssZoom(pop);
       const rect = anchor.getBoundingClientRect();
-      const top = view?.offsetTop ?? 0;
-      const above = rect.top - top - 12;
-      const below = top + (view?.height ?? window.innerHeight) - rect.bottom - 12;
+      const top = (view?.offsetTop ?? 0) / z;
+      const above = rect.top / z - top - 12;
+      const below = top + (view?.height ?? window.innerHeight) / z - rect.bottom / z - 12;
       const after = above < 100 && below > above;
       const nextMax = Math.floor(Math.max(0, Math.min(220, after ? below : above)));
       if (after !== lastAfter) {

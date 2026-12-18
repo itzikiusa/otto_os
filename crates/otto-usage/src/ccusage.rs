@@ -228,36 +228,36 @@ pub struct Diff {
 /// are keyed by model (ccusage has no provider); a model only ccusage saw gets
 /// an inferred provider. Rows sort by the larger side's total, biggest first.
 pub fn diff(ours: &[DailyModelUsage], theirs: &[TheirCell]) -> Diff {
-    let mut provider_of: BTreeMap<String, String> = BTreeMap::new();
-    let mut by_model: BTreeMap<String, (TokenTotals, TokenTotals)> = BTreeMap::new();
-    let mut by_day: BTreeMap<String, (TokenTotals, TokenTotals)> = BTreeMap::new();
+    let mut provider_of: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut by_model: BTreeMap<&str, (TokenTotals, TokenTotals)> = BTreeMap::new();
+    let mut by_day: BTreeMap<&str, (TokenTotals, TokenTotals)> = BTreeMap::new();
     let mut out = Diff::default();
     for r in ours {
-        let t = totals_from(r);
         provider_of
-            .entry(r.model.clone())
-            .or_insert_with(|| r.provider.clone());
-        by_model.entry(r.model.clone()).or_default().0.add(&t);
-        by_day.entry(r.day.clone()).or_default().0.add(&t);
+            .entry(r.model.as_str())
+            .or_insert(r.provider.as_str());
+        let t = totals_from(r);
+        by_model.entry(r.model.as_str()).or_default().0.add(&t);
+        by_day.entry(r.day.as_str()).or_default().0.add(&t);
         out.totals_ours.add(&t);
     }
     for c in theirs {
         by_model
-            .entry(c.model.clone())
+            .entry(c.model.as_str())
             .or_default()
             .1
             .add(&c.totals);
-        by_day.entry(c.day.clone()).or_default().1.add(&c.totals);
+        by_day.entry(c.day.as_str()).or_default().1.add(&c.totals);
         out.totals_theirs.add(&c.totals);
     }
     out.rows = by_model
         .into_iter()
         .map(|(model, (ours, theirs))| CcusageDiffRow {
             provider: provider_of
-                .get(&model)
-                .cloned()
-                .unwrap_or_else(|| infer_provider(&model)),
-            model,
+                .get(model)
+                .map(|p| (*p).to_string())
+                .unwrap_or_else(|| infer_provider(model)),
+            model: model.to_string(),
             ours,
             theirs,
         })
@@ -269,7 +269,11 @@ pub fn diff(ours: &[DailyModelUsage], theirs: &[TheirCell]) -> Diff {
     });
     out.daily = by_day
         .into_iter()
-        .map(|(day, (ours, theirs))| CcusageDayRow { day, ours, theirs })
+        .map(|(day, (ours, theirs))| CcusageDayRow {
+            day: day.to_string(),
+            ours,
+            theirs,
+        })
         .collect();
     out
 }

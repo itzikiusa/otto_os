@@ -702,7 +702,7 @@
     background: var(--surface-2);
     color: var(--text-dim);
     font-size: var(--fs-xs);
-    padding: 3px 8px;
+    padding: 4px 8px;
     border-bottom: 1px solid var(--border);
   }
   .vrec-tag {

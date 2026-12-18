@@ -422,15 +422,18 @@ pub fn validate_files(archive: &StateArchive) -> ApiResult<()> {
 /// Inspect every existing parent, including the final path, without following links.
 pub fn existing(data_dir: &Path, relative_path: &str) -> ApiResult<bool> {
     let parts = relative(relative_path)?;
+    let Some((&leaf, parents)) = parts.split_last() else {
+        return Err(invalid("Archive asset path is empty"));
+    };
     let mut fd = fs::open(data_dir, flags(), Mode::empty()).map_err(err)?;
-    for part in &parts[..parts.len() - 1] {
+    for part in parents {
         match fs::openat(&fd, *part, flags(), Mode::empty()) {
             Ok(child) => fd = child,
             Err(Errno::NOENT) => return Ok(false),
             Err(e) => return Err(err(e)),
         }
     }
-    match fs::statat(&fd, parts[parts.len() - 1], AtFlags::SYMLINK_NOFOLLOW) {
+    match fs::statat(&fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => {
             if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink {
                 return Err(invalid("Restore destination contains a symlink"));
@@ -454,8 +457,11 @@ pub(super) fn publish_using(
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> ApiResult<bool> {
     let parts = relative(relative_path)?;
+    let Some((&leaf, parents)) = parts.split_last() else {
+        return Err(invalid("Archive asset path is empty"));
+    };
     let mut fd = fs::open(data_dir, flags(), Mode::empty()).map_err(err)?;
-    for part in &parts[..parts.len() - 1] {
+    for part in parents {
         let child = match fs::openat(&fd, *part, flags(), Mode::empty()) {
             Ok(child) => child,
             Err(Errno::NOENT) => {
@@ -469,7 +475,6 @@ pub(super) fn publish_using(
         };
         fd = child;
     }
-    let leaf = parts[parts.len() - 1];
     let file = match fs::openat(
         &fd,
         leaf,
@@ -499,11 +504,13 @@ pub(super) fn publish_using(
 /// held parent descriptor for the final unlink as well as every lookup.
 pub fn remove_matching(data_dir: &Path, relative_path: &str, hash: &str) -> ApiResult<()> {
     let parts = relative(relative_path)?;
+    let Some((&leaf, parents)) = parts.split_last() else {
+        return Err(invalid("Archive asset path is empty"));
+    };
     let mut fd = fs::open(data_dir, flags(), Mode::empty()).map_err(err)?;
-    for part in &parts[..parts.len() - 1] {
+    for part in parents {
         fd = fs::openat(&fd, *part, flags(), Mode::empty()).map_err(err)?;
     }
-    let leaf = parts[parts.len() - 1];
     let file = fs::openat(
         &fd,
         leaf,

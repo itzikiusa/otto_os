@@ -68,7 +68,6 @@ fn stamp_of(path: &Path) -> Option<FileStamp> {
 /// A symlinked target keeps its link (the link's target is replaced), and an
 /// existing file keeps its permissions (an executable `*.sh` stays executable).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let target = match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path)?,
         _ => path.to_path_buf(),
@@ -76,28 +75,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = target
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent dir"))?;
-    let file_name = target
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?
-        .to_string_lossy();
-    let tmp = dir.join(format!(
-        ".{file_name}.otto-tmp-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = (|| {
-        let mut f = fs::File::create(&tmp)?;
-        io::Write::write_all(&mut f, bytes)?;
-        if let Ok(meta) = fs::metadata(&target) {
-            let _ = f.set_permissions(meta.permissions());
-        }
-        f.sync_all()?;
-        fs::rename(&tmp, &target)
-    })();
-    if let Err(e) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
+    otto_core::fs_atomic::write_atomic(&target, bytes)?;
     // Persist the rename itself (best-effort: not every FS allows it).
     if let Ok(d) = fs::File::open(dir) {
         let _ = d.sync_all();
@@ -860,7 +838,7 @@ impl Library {
             #[cfg(unix)]
             if out.extension().and_then(|e| e.to_str()) == Some("sh") {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o755));
+                fs::set_permissions(&out, fs::Permissions::from_mode(0o755))?;
             }
         }
 

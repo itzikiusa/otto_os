@@ -56,7 +56,7 @@
       path: repo.path, label: repo.name + ' · PR #' + n }, repo.workspace_id);
   });
   /** Freshest copy of each PR the detail pane has read (list row patches). */
-  let patch = $state<PrSummary | null>(null);
+  let patch = $state.raw<PrSummary | null>(null);
   /** Titles for the tab strip (from the list rows or the detail cache). */
   let titles = $state<Record<number, string>>({});
   type PrTabDraft = { editMode: boolean; editTitle: string; editDesc: string; newComment: string; showRequestChanges: boolean; requestChangesBody: string };

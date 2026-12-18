@@ -1127,10 +1127,10 @@ pub(crate) fn parse_issue_full(i: &Value) -> IssueFull {
 }
 
 fn trim_num(n: f64) -> String {
-    if n.fract() == 0.0 {
-        format!("{}", n as i64)
+    if n.is_finite() && n.fract() == 0.0 && n >= (i64::MIN as f64) && n < (i64::MAX as f64) {
+        (n as i64).to_string()
     } else {
-        format!("{n}")
+        n.to_string()
     }
 }
 

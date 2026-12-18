@@ -218,6 +218,30 @@ pub struct SarifSource {
     pub end_column: Option<u64>,
 }
 
+/// Structured suppression record aligned with SARIF v2.1.0 §3.35 (`suppression`).
+/// Populated by workspace policy-as-code files (`.ottoignore`, `.snyk`) or
+/// imported from SARIF `results[].suppressions[]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingSuppression {
+    /// SARIF suppression kind (`"inSource"` or `"external"`).
+    pub kind: String,
+    /// SARIF suppression status (`"accepted"` or `"underReview"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Human-readable justification (strictly redacted; never echoes secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justification: Option<String>,
+    /// Optional RFC 3339 expiry timestamp (e.g. `"2027-01-01T00:00:00Z"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    /// Workspace-relative policy file that authored this suppression (e.g. `".ottoignore"`, `".snyk"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    /// Optional policy author / approver identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     /// Display metadata supplied by an imported report, never an engine selector.
@@ -256,6 +280,18 @@ pub struct Finding {
     pub mitigation_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reachability: Option<Reachability>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressions: Vec<FindingSuppression>,
+}
+
+impl Finding {
+    /// True when the finding carries at least one active accepted suppression
+    /// (from workspace `.ottoignore`/`.snyk` policy-as-code or imported SARIF).
+    pub fn is_policy_suppressed(&self) -> bool {
+        self.suppressions
+            .iter()
+            .any(|s| s.status.as_deref() != Some("underReview"))
+    }
 }
 
 /// Evidence associated with one scanner result, never source text or runtime inputs.

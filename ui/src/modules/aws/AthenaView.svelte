@@ -87,7 +87,7 @@
   /** Region the running query was started in (status/cancel must follow it). */
   let qRegion = '';
   let executionGeneration = 0;
-  let qstate = $state<AthenaQueryState | null>(null);
+  let qstate = $state.raw<AthenaQueryState | null>(null);
   let scanned = $state(0);
   let execMs = $state(0);
   let pageState = $state.raw<AthenaPageState | null>(null);

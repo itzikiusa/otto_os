@@ -860,7 +860,7 @@ impl Stage<'_> {
             // unused space from short replies back to the remaining long ones.
             let mut lengths: Vec<_> = replies.iter().map(|r| r.report.summary.len()).collect();
             lengths.sort_unstable();
-            let mut budget = 24_000 - 48 * replies.len(); // headers and ellipses
+            let mut budget = 24_000usize.saturating_sub(48usize.saturating_mul(replies.len())); // headers and ellipses
             let mut share = 0;
             for (i, &len) in lengths.iter().enumerate() {
                 share = budget / (lengths.len() - i);
@@ -869,11 +869,18 @@ impl Stage<'_> {
                 }
                 budget = budget.saturating_sub(len);
             }
-            let mut prompt =
-                "Reconcile the plans below and produce a single evidence-based plan.\n".to_string();
+            use std::fmt::Write as _;
+            let mut prompt = String::with_capacity(
+                80 + replies
+                    .iter()
+                    .map(|r| r.report.summary.len().min(share) + 32)
+                    .sum::<usize>(),
+            );
+            prompt
+                .push_str("Reconcile the plans below and produce a single evidence-based plan.\n");
             for (i, reply) in replies.iter().enumerate() {
                 let summary = &reply.report.summary;
-                prompt.push_str(&format!("\nPlanner {}\n", i + 1));
+                let _ = writeln!(prompt, "\nPlanner {}", i + 1);
                 prompt.push_str(clip(summary, share));
                 if summary.len() > share {
                     prompt.push_str("… [truncated]");

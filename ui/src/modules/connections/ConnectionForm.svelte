@@ -488,7 +488,7 @@
           aria-describedby={dsnError ? 'dsn-err' : undefined}
           oninput={() => (dsnError = null)}
           onkeydown={(e) => {
-            if (e.key === 'Enter') commitDsn();
+            if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) commitDsn();
           }}
         />
         <button class="btn small primary" disabled={!dsnValue.trim()} onclick={commitDsn}>Continue</button>
@@ -717,7 +717,7 @@
             bind:value={newSectionName}
             placeholder="New section name"
             onkeydown={(e) => {
-              if (e.key === 'Enter') createSection();
+              if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) createSection();
               else if (e.key === 'Escape') {
                 creatingSection = false;
                 newSectionName = '';

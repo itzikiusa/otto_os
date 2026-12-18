@@ -2701,12 +2701,17 @@ impl Driver for ClickhouseDriver {
                     server_version: version,
                 })
             }
-            Err(e) => Ok(TestResult {
-                ok: false,
-                latency_ms: None,
-                message: e.to_string(),
-                server_version: None,
-            }),
+            Err(e) => {
+                if matches!(e, otto_core::Error::Internal(_)) {
+                    tracing::error!(error = %e, "clickhouse connection test internal error");
+                }
+                Ok(TestResult {
+                    ok: false,
+                    latency_ms: None,
+                    message: e.public_message(),
+                    server_version: None,
+                })
+            }
         }
     }
 
@@ -3731,17 +3736,20 @@ impl BodyDecoder {
     }
 
     fn for_encoding(encoding: Option<&str>) -> Result<Self> {
-        match encoding.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
-            None | Some("") | Some("identity") => Ok(Self::Identity),
-            Some("zstd") => Ok(Self::Zstd {
+        let trimmed = encoding.map(str::trim).unwrap_or("");
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("identity") {
+            Ok(Self::Identity)
+        } else if trimmed.eq_ignore_ascii_case("zstd") {
+            Ok(Self::Zstd {
                 dec: Box::new(zstd::stream::raw::Decoder::new().map_err(|e| {
                     otto_core::Error::Internal(format!("clickhouse: zstd decoder: {e}"))
                 })?),
                 window: vec![0u8; ZSTD_WINDOW],
-            }),
-            Some(other) => Err(otto_core::Error::Upstream(format!(
-                "clickhouse: unsupported response encoding '{other}'"
-            ))),
+            })
+        } else {
+            Err(otto_core::Error::Upstream(format!(
+                "clickhouse: unsupported response encoding '{trimmed}'"
+            )))
         }
     }
 

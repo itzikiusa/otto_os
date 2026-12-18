@@ -22,7 +22,7 @@ export function timelineWindow(host: {
   // the browser has had a frame to show the latest reply.
   const initialCap = typeof window === 'undefined' ? 40 : Math.max(12, Math.min(40, Math.ceil(window.innerHeight / 54)));
   let rowCap = $state(initialCap);
-  let jumpWindow = $state<RowWindow | null>(null);
+  let jumpWindow = $state.raw<RowWindow | null>(null);
   $effect(() => {
     const saved = layoutPosition(host.scope, key => runtimeViews.getSavedScrollState(host.sessionId, key));
     rowCap = saved && !saved.atBottom ? MAX_MOUNTED_WINDOW : initialCap;

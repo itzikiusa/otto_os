@@ -52,7 +52,7 @@ export function stepSeconds(item: Pick<LiveItem, 'kind' | 'step'>): number {
  */
 export function barPct(item: Pick<LiveItem, 'kind' | 'step' | 'progress_pct'>, inStepSecs: number): number {
   const pct = Math.min(99, Math.max(0, item.progress_pct || 0));
-  const s = item.step;
+  const s = item.step && item.step.of > 0 ? item.step : null;
   const lo = s ? Math.max(pct, ((s.n - 1) / s.of) * 100) : pct;
   const hi = s ? Math.max(lo, (s.n / s.of) * 100) : Math.min(99, lo + 25);
   const t = Math.max(0, inStepSecs) / Math.max(1, stepSeconds(item));

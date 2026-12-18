@@ -110,10 +110,7 @@ pub fn cap_text(text: &str) -> (String, bool) {
     if text.len() <= TOOL_TEXT_CAP {
         return (text.to_string(), false);
     }
-    let mut end = TOOL_TEXT_CAP;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(TOOL_TEXT_CAP);
     (format!("{}\n… [truncated]", &text[..end]), true)
 }
 

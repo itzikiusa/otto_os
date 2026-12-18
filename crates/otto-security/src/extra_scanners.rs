@@ -660,6 +660,7 @@ pub(crate) fn parse_gosec_report(
             relevance,
             mitigation_reason: None,
             reachability: None,
+            suppressions: Vec::new(),
         });
     }
 
@@ -796,6 +797,7 @@ pub(crate) fn parse_gitleaks_report(
             relevance: None,
             mitigation_reason: None,
             reachability: None,
+            suppressions: Vec::new(),
         });
     }
 
@@ -1116,6 +1118,7 @@ pub(crate) fn parse_osv_scanner_report(
                         steps: Vec::new(),
                         truncated: false,
                     }),
+                    suppressions: Vec::new(),
                 });
             }
         }
@@ -1344,6 +1347,7 @@ pub(crate) fn parse_cargo_audit_report(
                 steps: Vec::new(),
                 truncated: false,
             }),
+            suppressions: Vec::new(),
         });
     };
 
@@ -1576,6 +1580,7 @@ pub(crate) fn parse_grype_report(
                 steps: Vec::new(),
                 truncated: false,
             }),
+            suppressions: Vec::new(),
         });
     }
 
@@ -2283,6 +2288,7 @@ mod tests {
             relevance,
             mitigation_reason: None,
             reachability: None,
+            suppressions: Vec::new(),
         }
     }
 

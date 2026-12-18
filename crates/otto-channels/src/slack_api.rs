@@ -970,7 +970,14 @@ pub(crate) fn split_ts(ts: &str) -> Option<(i64, u64)> {
     let micros: u64 = if frac.is_empty() {
         0
     } else {
-        format!("{frac:0<6}").parse().ok()?
+        let mut acc = 0u64;
+        for &b in frac.as_bytes() {
+            acc = acc * 10 + u64::from(b - b'0');
+        }
+        for _ in frac.len()..6 {
+            acc *= 10;
+        }
+        acc
     };
     Some((secs, micros))
 }

@@ -91,7 +91,7 @@
   // Jenkins (ide/jenkins) for a Jenkinsfile or shared-library file: lint on save and the
   // controller's step catalogue for the Jenkinsfile server, in every layout (a phone has no
   // status strip). A changed controller choice syncs again.
-  let jenkinsMod = $state<typeof import('./jenkins/ideJenkins.svelte') | null>(null);
+  let jenkinsMod = $state.raw<typeof import('./jenkins/ideJenkins.svelte') | null>(null);
   $effect(() => {
     const path = ide.activeTab?.path;
     if (!path || !isJenkinsProjectFile(path)) return;

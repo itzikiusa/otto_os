@@ -206,22 +206,37 @@ pub(super) async fn evaluate_java_expr(
 }
 
 fn split_top_level_binop<'a>(expr: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
-    let mut in_str = false;
-    let mut depth = 0i32;
     let bytes = expr.as_bytes();
     let op_b = op.as_bytes();
+    if op_b.is_empty() || op_b.len() > bytes.len() {
+        return None;
+    }
+    let mut in_str = false;
+    let mut depth = 0i32;
     let mut i = 0;
     while i + op_b.len() <= bytes.len() {
         let c = bytes[i];
-        if c == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
-            in_str = !in_str;
+        if c == b'"' {
+            let mut backslashes = 0usize;
+            let mut k = i;
+            while k > 0 && bytes[k - 1] == b'\\' {
+                backslashes += 1;
+                k -= 1;
+            }
+            if backslashes.is_multiple_of(2) {
+                in_str = !in_str;
+            }
         } else if !in_str {
             match c {
-                b'(' | b'[' => depth += 1,
-                b')' | b']' => depth -= 1,
+                b'(' | b'[' => depth = depth.saturating_add(1),
+                b')' | b']' => depth = depth.saturating_sub(1),
                 _ => {}
             }
-            if depth == 0 && &bytes[i..i + op_b.len()] == op_b {
+            if depth == 0
+                && &bytes[i..i + op_b.len()] == op_b
+                && expr.is_char_boundary(i)
+                && expr.is_char_boundary(i + op_b.len())
+            {
                 let lhs = expr[..i].trim();
                 let rhs = expr[i + op_b.len()..].trim();
                 if !lhs.is_empty() && !rhs.is_empty() {
@@ -459,6 +474,19 @@ mod tests {
         assert_eq!(
             rendered,
             "map={a=1, nested={x}} json={\"k\":\"{v}\"} tail=<missing> open={unclosed"
+        );
+    }
+
+    #[test]
+    fn split_top_level_binop_handles_escaped_backslashes_empty_op_and_utf8() {
+        assert_eq!(
+            split_top_level_binop(r#""a\\" + b"#, "+"),
+            Some((r#""a\\""#, "b"))
+        );
+        assert_eq!(split_top_level_binop("a + b", ""), None);
+        assert_eq!(
+            split_top_level_binop("\"héllo\" == \"wörld\"", "=="),
+            Some(("\"héllo\"", "\"wörld\""))
         );
     }
 }

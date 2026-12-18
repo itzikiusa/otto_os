@@ -41,7 +41,7 @@
   let refs: RefsResp | null = $state.raw(null);
   let refsLoading = $state(true);
   let selectedBase = $state('');
-  let review: Review | null = $state(null);
+  let review: Review | null = $state.raw(null);
   let history: Review[] = $state.raw([]);
   let reviewLoading = $state(true);
   let starting = $state(false);
@@ -62,7 +62,7 @@
   let historyExpanded: Record<number, boolean> = $state.raw({});
   let checked: Record<string, boolean> = $state.raw({});
   let showConfig = $state(false);
-  let repoCfg: RepoReviewConfigResp | null = $state(null);
+  let repoCfg: RepoReviewConfigResp | null = $state.raw(null);
   const repoCfgBadge = $derived(repoReviewConfigBadge(repoCfg));
   const checkedIds = $derived(Object.entries(checked).filter(([, v]) => v).map(([k]) => k));
   const pastRuns = $derived(review ? history.slice(1) : history);
@@ -73,7 +73,7 @@
   // where past findings hid in "Past reviews".
   // ---------------------------------------------------------------------------
   const focusId = $derived(routeReviewId(router.parts, repoId));
-  let pinned: Review | null = $state(null);
+  let pinned: Review | null = $state.raw(null);
   let pinnedLoading = $state(false);
   let pinnedError = $state<string | null>(null);
   let pinnedTimer: ReturnType<typeof setTimeout> | null = null;

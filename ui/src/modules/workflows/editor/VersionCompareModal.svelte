@@ -22,7 +22,7 @@
   }
   let { workflowId, version, currentVersion, currentGraph, currentInstructions, currentOnRestart, theirs = null, onrestore, onclose }: Props = $props();
 
-  let loaded = $state<WorkflowVersion | null>(null);
+  let loaded = $state.raw<WorkflowVersion | null>(null);
   let error = $state<string | null>(null);
   let retry = $state(0);
 

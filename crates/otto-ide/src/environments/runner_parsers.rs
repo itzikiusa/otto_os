@@ -237,13 +237,16 @@ impl IncrementalTestTracker {
             if let Some((num_s, tail)) = after.split_once('%') {
                 if tail.contains("of statements") {
                     if let Ok(pct) = num_s.trim().parse::<f64>() {
-                        if pct.is_finite() {
+                        if pct.is_finite() && (0.0..=100.0).contains(&pct) {
                             if !self.go_has_total {
                                 self.go_cov_sum += pct;
                                 self.go_cov_count += 1;
-                                let avg = round_pct(self.go_cov_sum / (self.go_cov_count as f64));
-                                self.coverage_pct = Some(avg);
-                                self.coverage_summary = Some(format!("{avg:.1}% statements"));
+                                let mean = self.go_cov_sum / (self.go_cov_count as f64);
+                                if mean.is_finite() {
+                                    let avg = round_pct(mean);
+                                    self.coverage_pct = Some(avg);
+                                    self.coverage_summary = Some(format!("{avg:.1}% statements"));
+                                }
                             }
                             return;
                         }

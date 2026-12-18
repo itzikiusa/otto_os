@@ -209,13 +209,19 @@ pub(crate) fn ensure_mux_dir(base_override: Option<&Path>) -> Result<PathBuf> {
             dir
         }
     };
-    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+    let verify_real_dir = |p: &Path| -> Result<()> {
+        let meta = std::fs::symlink_metadata(p)
+            .map_err(|e| Error::Internal(format!("stat ssh mux dir: {e}")))?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(Error::Internal(format!(
                 "refusing non-directory ssh mux path {}",
-                dir.display()
+                p.display()
             )));
         }
+        Ok(())
+    };
+    if std::fs::symlink_metadata(&dir).is_ok() {
+        verify_real_dir(&dir)?;
     } else {
         #[cfg(unix)]
         {
@@ -231,6 +237,7 @@ pub(crate) fn ensure_mux_dir(base_override: Option<&Path>) -> Result<PathBuf> {
             std::fs::create_dir_all(&dir)
                 .map_err(|e| Error::Internal(format!("create ssh mux dir: {e}")))?;
         }
+        verify_real_dir(&dir)?;
     }
     #[cfg(unix)]
     {

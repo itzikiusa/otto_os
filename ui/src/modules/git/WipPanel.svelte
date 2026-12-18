@@ -131,7 +131,7 @@
   let amend = $state(false);
   /** Seeded from commit.gpgsign. A per-commit override leaves the config intact. */
   let signOn = $state(false);
-  let signCfg = $state<CommitConfig | null>(null);
+  let signCfg = $state.raw<CommitConfig | null>(null);
   let committing = $state(false), commitError = $state<string | null>(null);
   let composer = $state<ReturnType<typeof WipComposer>>();
   let drafting = $state(false);

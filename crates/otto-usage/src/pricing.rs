@@ -246,16 +246,29 @@ pub fn estimate_cost_with_1h(
     cache_write_tokens: u64,
     cache_write_1h_tokens: u64,
 ) -> f64 {
-    let r = lookup(model)
-        .unwrap_or(FALLBACK)
-        .for_prompt(input_tokens + cache_read_tokens + cache_write_tokens);
-    let per_m = |tokens: u64, rate: f64| (tokens as f64 / 1_000_000.0) * rate;
+    let prompt_tokens = input_tokens
+        .saturating_add(cache_read_tokens)
+        .saturating_add(cache_write_tokens);
+    let r = lookup(model).unwrap_or(FALLBACK).for_prompt(prompt_tokens);
+    let per_m = |tokens: u64, rate: f64| {
+        let v = (tokens as f64 / 1_000_000.0) * rate;
+        if v.is_finite() {
+            v
+        } else {
+            0.0
+        }
+    };
     let write_1h = cache_write_1h_tokens.min(cache_write_tokens);
-    per_m(input_tokens, r.input)
+    let total = per_m(input_tokens, r.input)
         + per_m(output_tokens, r.output)
         + per_m(cache_read_tokens, r.cache_read())
         + per_m(cache_write_tokens - write_1h, r.cache_write())
-        + per_m(write_1h, r.input * CACHE_WRITE_1H_FACTOR)
+        + per_m(write_1h, r.input * CACHE_WRITE_1H_FACTOR);
+    if total.is_finite() {
+        total
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -420,5 +433,18 @@ mod tests {
             "20,000 stack-buffered pricing lookups took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn estimate_cost_saturates_extreme_token_counts_without_overflow() {
+        let c = estimate_cost_with_1h(
+            "claude-sonnet-4-5",
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+        );
+        assert!(c.is_finite() && c >= 0.0);
     }
 }

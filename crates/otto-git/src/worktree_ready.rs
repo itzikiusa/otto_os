@@ -248,8 +248,12 @@ async fn run_setup_within(
     impl ProcessGroupGuard {
         fn kill_now(&mut self) {
             if let Some(pid) = self.0.take() {
-                // SAFETY: plain syscall on the dedicated process group created by `.process_group(0)`.
-                unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+                if let Ok(pgid) = i32::try_from(pid) {
+                    if pgid > 1 {
+                        // SAFETY: plain syscall on the dedicated process group created by `.process_group(0)`.
+                        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                    }
+                }
             }
         }
         fn disarm(&mut self) {
@@ -350,10 +354,7 @@ async fn run_setup_within(
         use std::fmt::Write as _;
         let _ = write!(tail, "timed out after {} min", timeout.as_secs() / 60);
     }
-    let start = tail.len().saturating_sub(OUTPUT_TAIL);
-    let start = (start..tail.len())
-        .find(|i| tail.is_char_boundary(*i))
-        .unwrap_or(tail.len());
+    let start = tail.ceil_char_boundary(tail.len().saturating_sub(OUTPUT_TAIL));
     Ok(SetupResult {
         name: name.to_string(),
         ok: status.is_some_and(|s| s.success()),

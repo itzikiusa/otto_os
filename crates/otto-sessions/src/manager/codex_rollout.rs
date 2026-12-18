@@ -58,7 +58,7 @@ pub(super) fn arbitrate_codex_candidates(
     let probe = probe.filter(|p| p.chars().count() >= CAPTURE_PROBE_MIN_CHARS);
     let Some(probe) = probe else {
         return match candidates.len() {
-            1 => RolloutPick::Claim(candidates.remove(0).1),
+            1 => RolloutPick::Claim(candidates.swap_remove(0).1),
             _ => RolloutPick::Ambiguous,
         };
     };
@@ -68,10 +68,16 @@ pub(super) fn arbitrate_codex_candidates(
         match codex_rollout_first_user_message(&path) {
             Some(msg) => {
                 let msg = normalize_pty_input(msg.as_bytes());
-                let a: Vec<char> = probe.chars().take(120).collect();
-                let b: Vec<char> = msg.chars().take(120).collect();
-                let n = a.len().min(b.len());
-                if n >= CAPTURE_PROBE_MIN_CHARS && a[..n] == b[..n] {
+                let mut matched = 0usize;
+                let mut same = true;
+                for (ac, bc) in probe.chars().take(120).zip(msg.chars().take(120)) {
+                    if ac != bc {
+                        same = false;
+                        break;
+                    }
+                    matched += 1;
+                }
+                if same && matched >= CAPTURE_PROBE_MIN_CHARS {
                     confirmed.push((mtime, sid));
                 }
             }
@@ -84,7 +90,7 @@ pub(super) fn arbitrate_codex_candidates(
     }
     match inconclusive.len() {
         0 => RolloutPick::Nothing,
-        1 => RolloutPick::Claim(inconclusive.remove(0)),
+        1 => RolloutPick::Claim(inconclusive.swap_remove(0)),
         _ => RolloutPick::Ambiguous,
     }
 }

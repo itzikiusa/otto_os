@@ -657,7 +657,7 @@ impl SessionsRepo {
     /// alone matched every dormant "reconnectable" row (thousands on a
     /// long-lived install) and the 20 s sweep decoded all of them.
     pub async fn list_title_candidates(&self, ids: &[Id]) -> Result<Vec<Session>> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(ID_CHUNK) {
             let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(concat!(
                 "SELECT ",
@@ -672,7 +672,7 @@ impl SessionsRepo {
             ));
             let mut sep = q.separated(", ");
             for id in chunk {
-                sep.push_bind(id.clone());
+                sep.push_bind(id);
             }
             q.push(")");
             let rows = q

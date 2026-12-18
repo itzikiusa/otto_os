@@ -460,7 +460,10 @@ impl DbViewerService {
         let res = run(sql).await.ok()?;
         let failed = res.more_results.last().filter(|r| r.errored)?;
         // Entry 0 is BEGIN; the errored entry is the failing row's statement.
-        Some((res.more_results.len() - 1, failed.message.clone()?))
+        Some((
+            res.more_results.len().saturating_sub(1),
+            failed.message.clone()?,
+        ))
     }
 
     /// Run the write gates for a streamed ClickHouse `INSERT … FORMAT X` —
@@ -517,6 +520,12 @@ impl DbViewerService {
         let fut = r.with_lifecycle(r.driver.insert_formatted(&r.config, statement, body, node));
         let result = race_import_cancel(cancel, fut).await;
         let rows = *result.as_ref().unwrap_or(&0);
+        let err_msg = result.as_ref().err().map(|e| {
+            if matches!(e, Error::Internal(_)) {
+                tracing::error!(conn_id = %conn_id, error = %e, "import stream internal error");
+            }
+            e.public_message()
+        });
         let _ = self
             .repo
             .add_history(
@@ -526,7 +535,7 @@ impl DbViewerService {
                 result.is_ok(),
                 started.elapsed().as_millis() as i64,
                 rows as i64,
-                result.as_ref().err().map(|e| e.to_string()).as_deref(),
+                err_msg.as_deref(),
                 Some("import"),
             )
             .await;
@@ -718,6 +727,12 @@ impl DbViewerService {
                 }
                 let refused = matches!(&failure, Some(e) if [WRITE_BLOCKED_PREFIX, READ_ONLY_CONNECTION_PREFIX].iter().any(|p| e.to_string().contains(p.trim_end())));
                 if counts.batches > 0 || (failure.is_some() && !refused) {
+                    let err_msg = failure.as_ref().map(|e| {
+                        if matches!(e, Error::Internal(_)) {
+                            tracing::error!(conn_id = %conn_id, error = %e, "import batch internal error");
+                        }
+                        e.public_message()
+                    });
                     let _ = self
                         .repo
                         .add_history(
@@ -730,7 +745,7 @@ impl DbViewerService {
                             failure.is_none(),
                             started.elapsed().as_millis() as i64,
                             counts.rows as i64,
-                            failure.as_ref().map(|e| e.to_string()).as_deref(),
+                            err_msg.as_deref(),
                             Some("import"),
                         )
                         .await;

@@ -534,6 +534,7 @@ fn schedule_words(s: &Value) -> String {
         Some(Value::Null) | None => None,
         Some(v) => Some(v.to_string()),
     };
+    use std::fmt::Write as _;
     let mut out = get("cadence").unwrap_or_else(|| "schedule".into());
     for (k, label) in [
         ("expr", ""),
@@ -544,10 +545,13 @@ fn schedule_words(s: &Value) -> String {
         ("run_at", "at "),
     ] {
         if let Some(v) = get(k) {
-            out.push_str(&format!(" {label}{v}"));
+            let _ = write!(out, " {label}{v}");
         }
     }
-    out.chars().take(160).collect()
+    if let Some((idx, _)) = out.char_indices().nth(160) {
+        out.truncate(idx);
+    }
+    out
 }
 
 /// The agent a routine call acts on: the caller, or — for the main agent —

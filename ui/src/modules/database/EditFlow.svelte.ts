@@ -979,7 +979,7 @@ export class EditFlow {
       'Generated',
       this.engine === 'mongodb'
         ? `insertMany with ${plural(n, 'document')}`
-        : `${n} INSERT statement${n === 1 ? '' : 's'}`,
+        : plural(n, 'INSERT statement'),
     );
   }
 

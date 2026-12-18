@@ -71,7 +71,7 @@ pub struct HolderTurnSnapshot {
 }
 
 fn default_raw_null() -> Box<serde_json::value::RawValue> {
-    serde_json::value::RawValue::from_string("null".into()).expect("valid JSON null")
+    Box::default()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

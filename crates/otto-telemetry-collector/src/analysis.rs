@@ -50,7 +50,7 @@ pub(crate) fn rank(
             .then_with(|| b.p95_ms.total_cmp(&a.p95_ms))
             .then_with(|| a.name.cmp(&b.name))
     });
-    let mut claimed: HashSet<&str> = HashSet::new();
+    let mut claimed: HashSet<&str> = HashSet::with_capacity(candidates.len());
     candidates
         .into_iter()
         .filter(|(op, _)| op.trace_id.is_empty() || claimed.insert(op.trace_id.as_str()))

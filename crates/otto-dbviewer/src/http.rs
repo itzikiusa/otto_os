@@ -2399,8 +2399,8 @@ async fn all_history(
     }
 
     let batch = access_batch::HistoryAccessBatch::load(&ctx, &user, &candidates).await?;
-    let mut authorized = Vec::new();
-    let mut names: HashMap<Id, String> = HashMap::new();
+    let mut authorized = Vec::with_capacity(candidates.len());
+    let mut names: HashMap<Id, String> = HashMap::with_capacity(candidates.len());
     let mut skipped = 0usize;
     for conn in candidates {
         if !batch.allows_history(&conn) {

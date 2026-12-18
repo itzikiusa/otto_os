@@ -1338,8 +1338,8 @@
         </div>
       {/each}
       <div class="kv-row">
-        <input dir="ltr" class="input kv-key mono" placeholder="base_url" aria-label="New variable name" bind:value={newVarKey} onkeydown={(e) => { if (e.key === 'Enter') addVar(); }} />
-        <input dir="ltr" class="input kv-val mono" placeholder="https://api.example.com" aria-label="New variable value" bind:value={newVarVal} onkeydown={(e) => { if (e.key === 'Enter') addVar(); }} />
+        <input dir="ltr" class="input kv-key mono" placeholder="base_url" aria-label="New variable name" bind:value={newVarKey} onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) addVar(); }} />
+        <input dir="ltr" class="input kv-val mono" placeholder="https://api.example.com" aria-label="New variable value" bind:value={newVarVal} onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) addVar(); }} />
         <button class="icon-btn" title="Add variable" aria-label="Add variable" onclick={addVar}><Icon name="plus" size={12} /></button>
       </div>
     </div>

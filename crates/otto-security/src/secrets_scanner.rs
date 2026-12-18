@@ -1772,6 +1772,7 @@ pub fn scan_content(
                 relevance: None,
                 mitigation_reason: None,
                 reachability: None,
+                suppressions: Vec::new(),
             }
         })
         .collect()

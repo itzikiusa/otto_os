@@ -76,11 +76,12 @@ pub(super) fn mongo_completion_fields(detail: &ObjectDetail) -> Vec<FieldSnap> {
             types.entry(name.to_owned()).or_insert(None);
         }
     }
-    let mut fields = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut fields = Vec::with_capacity(types.len() + detail.indexes.len());
+    let mut seen: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(detail.indexes.len());
     for index in &detail.indexes {
         for name in &index.columns {
-            if seen.insert(name.clone()) {
+            if seen.insert(name.as_str()) {
                 let rank = if name == "_id" {
                     Rank::Pk
                 } else if index.unique {

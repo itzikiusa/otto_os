@@ -16,7 +16,7 @@ const GRACE: Duration = Duration::from_secs(60);
 /// Whether the hold should be on: something was busy within [`GRACE`] of
 /// `now` (a busy poll sets `last_busy` to `now`).
 fn want_hold(last_busy: Option<Instant>, now: Instant) -> bool {
-    last_busy.is_some_and(|t| now.duration_since(t) < GRACE)
+    last_busy.is_some_and(|t| now.saturating_duration_since(t) < GRACE)
 }
 
 impl AgentRuntime {

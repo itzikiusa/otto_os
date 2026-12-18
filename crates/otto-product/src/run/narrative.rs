@@ -84,9 +84,11 @@ pub fn build_improve_narrative_from_tests(
         .filter(|c| c.status == "changes_requested")
         .count();
     let total = cases.len();
-    s.push_str(&format!(
-        "## Summary\n\n{total} case(s) total: {approved} approved, {changed} with changes requested.\n"
-    ));
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        s,
+        "## Summary\n\n{total} case(s) total: {approved} approved, {changed} with changes requested."
+    );
 
     s
 }
@@ -100,7 +102,7 @@ pub fn build_improve_narrative_from_clarifications(
     questions: &[otto_state::ProductQuestion],
     notes: &[otto_state::ProductNote],
 ) -> String {
-    let mut s = String::new();
+    let mut s = String::with_capacity(256 + (questions.len() + notes.len()) * 160);
     s.push_str("# Clarifying-Questions Skill Improvement Signal\n\n");
     s.push_str(
         "The following answered questions and internal notes were captured for this story. \

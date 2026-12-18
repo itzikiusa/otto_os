@@ -36,7 +36,7 @@
       <label for="k8s-scale-n">Replicas {#if Number.isFinite(current)}<span class="dim">(currently {current})</span>{/if}</label>
       <div class="stepper">
         <button class="btn" disabled={busy || replicas <= 0} onclick={() => (replicas = Math.max(0, replicas - 1))} aria-label="Fewer replicas" title="Fewer replicas"><Icon name="minus" size={13} /></button>
-        <input id="k8s-scale-n" class="input mono" type="number" min="0" max="1000" disabled={busy} bind:value={replicas} onkeydown={(e) => { if (e.key === 'Enter') submit(); }} />
+        <input id="k8s-scale-n" class="input mono" type="number" min="0" max="1000" disabled={busy} bind:value={replicas} onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) submit(); }} />
         <button class="btn" disabled={busy || replicas >= 1000} onclick={() => (replicas = Math.min(1000, replicas + 1))} aria-label="More replicas" title="More replicas"><Icon name="plus" size={13} /></button>
       </div>
       <div class="presets" role="group" aria-label="Quick replica presets">

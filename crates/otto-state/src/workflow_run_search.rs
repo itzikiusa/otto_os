@@ -124,7 +124,12 @@ pub async fn search_runs(pool: &DbPool, s: &RunSearch) -> Result<RunListPage> {
         }
         sql.push_str(" ORDER BY r.started_at DESC, r.id DESC LIMIT ?");
     } else {
-        sql.push_str(" FROM (SELECT * FROM workflow_runs WHERE workspace_id = ?");
+        sql.push_str(
+            " FROM (SELECT id, workflow_id, workflow_version, status, started_at, finished_at, \
+                    error, input_json, overview_json, rev, created_by, progress_json, \
+                    CASE WHEN progress_json IS NULL THEN nodes_json END AS nodes_json \
+              FROM workflow_runs WHERE workspace_id = ?",
+        );
         if s.attention {
             // Repeats the partial index's predicate, so the scan uses
             // `idx_workflow_runs_ws_attention` (running or held rows only).

@@ -306,7 +306,8 @@ impl Stage<'_> {
                     if !stat.trim().is_empty() {
                         scope.push_str("\nWorking-copy changes against HEAD (git diff --stat):\n");
                         if !rel.is_empty() {
-                            scope.push_str(&format!("In {rel}:\n"));
+                            use std::fmt::Write as _;
+                            let _ = writeln!(scope, "In {rel}:");
                         }
                         scope.push_str(&stat);
                     }
@@ -924,7 +925,11 @@ impl Stage<'_> {
                         .collect::<Vec<_>>()
                         .join("\n\n");
                     if self.repo.multi() {
-                        description.push_str(&format!("\n\nThis task owns {owner} only. A part of these findings in another repository is that repository's own finding and fix task: leave it, name it in your summary, and do not ask to widen this task."));
+                        use std::fmt::Write as _;
+                        let _ = write!(
+                            description,
+                            "\n\nThis task owns {owner} only. A part of these findings in another repository is that repository's own finding and fix task: leave it, name it in your summary, and do not ask to widen this task."
+                        );
                     }
                     let task = self.task(
                         snap.tasks.len() + 1,

@@ -107,7 +107,10 @@ fn scan_top_level_rpc(text: &str) -> Option<TopLevelRpc<'_>> {
         i = skip_ws(b, i);
         let key_start = i;
         let key_end = skip_json_string(b, key_start)?;
-        let key_inner = &text[key_start + 1..key_end - 1];
+        if key_end < key_start + 2 {
+            return None;
+        }
+        let key_inner = text.get(key_start + 1..key_end - 1)?;
         if key_inner.as_bytes().contains(&b'\\') {
             return None;
         }
@@ -164,7 +167,10 @@ fn scan_publish_diagnostics_uri(text: &str) -> Option<&str> {
     while b.get(i).copied() != Some(b'}') {
         let key_start = i;
         let key_end = skip_json_string(b, key_start)?;
-        let key = &text[key_start + 1..key_end - 1];
+        if key_end < key_start + 2 {
+            return None;
+        }
+        let key = text.get(key_start + 1..key_end - 1)?;
         i = skip_ws(b, key_end);
         if b.get(i).copied() != Some(b':') {
             return None;
@@ -226,7 +232,10 @@ fn scan_text_document_uri(text: &str) -> Option<&str> {
     while i < b.len() && b[i] != b'}' {
         let key_start = i;
         let key_end = skip_json_string(b, key_start)?;
-        let key_inner = &text[key_start + 1..key_end - 1];
+        if key_end < key_start + 2 {
+            return None;
+        }
+        let key_inner = text.get(key_start + 1..key_end - 1)?;
         i = skip_ws(b, key_end);
         if b.get(i).copied() != Some(b':') {
             return None;
@@ -1068,11 +1077,15 @@ impl Mux {
                 let newly = self
                     .clients
                     .get_mut(&client)
-                    .is_some_and(|c| c.open.insert(uri.clone()));
+                    .is_some_and(|c| !c.open.contains(&uri) && c.open.insert(uri.clone()));
                 let holders = if newly {
-                    let n = self.docs.entry(uri.clone()).or_insert(0);
-                    *n += 1;
-                    let count = *n;
+                    let count = if let Some(n) = self.docs.get_mut(&uri) {
+                        *n += 1;
+                        *n
+                    } else {
+                        self.docs.insert(uri.clone(), 1);
+                        1
+                    };
                     self.open_docs.store(self.docs.len(), Ordering::Release);
                     count
                 } else {

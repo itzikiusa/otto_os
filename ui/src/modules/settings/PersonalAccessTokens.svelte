@@ -74,7 +74,9 @@
       else toasts.success('Tokens revoked', `${candidates.length} deleted-session tokens removed.`);
     } finally {
       if (!destroyed) {
-        revoking = new Set([...revoking].filter((id) => !candidateIds.has(id)));
+        const nextRev = new Set(revoking);
+        for (const id of candidateIds) nextRev.delete(id);
+        revoking = nextRev;
         revokingOrphaned = false;
       }
     }
@@ -85,7 +87,7 @@
   let minting = $state(false);
   /** Raw secret returned once on creation — cleared when the user dismisses. */
   let freshSecret: string | null = $state(null);
-  let freshInfo: ApiTokenInfo | null = $state(null);
+  let freshInfo: ApiTokenInfo | null = $state.raw(null);
 
   $effect(() => {
     void load();
@@ -152,7 +154,7 @@
       { title: 'Revoke token', confirmLabel: 'Revoke', danger: true },
     );
     if (!ok || isDestroyed() || revoking.has(t.id)) return;
-    revoking = new Set([...revoking, t.id]);
+    revoking = new Set(revoking).add(t.id);
     try {
       await api.del(`/auth/tokens/${encodeURIComponent(t.id)}`);
       if (isDestroyed()) return;
@@ -163,7 +165,11 @@
     } catch (e) {
       if (!isDestroyed()) toasts.error("Couldn’t revoke the token", loadErrorText(e));
     } finally {
-      if (!isDestroyed()) revoking = new Set([...revoking].filter((x) => x !== t.id));
+      if (!isDestroyed()) {
+        const nextRev = new Set(revoking);
+        nextRev.delete(t.id);
+        revoking = nextRev;
+      }
     }
   }
 

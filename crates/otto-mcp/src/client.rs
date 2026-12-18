@@ -1147,12 +1147,25 @@ struct SseParser {
 
 impl SseParser {
     fn feed(&mut self, chunk: &[u8], out: &mut Vec<Value>) {
-        self.pending.extend_from_slice(chunk);
-        while let Some(i) = self.pending.iter().position(|&b| b == b'\n') {
-            let raw: Vec<u8> = self.pending.drain(..=i).collect();
-            let line = String::from_utf8_lossy(&raw[..raw.len() - 1]).into_owned();
-            self.line(line.strip_suffix('\r').unwrap_or(&line), out);
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.extend_from_slice(chunk);
+        let mut pos = 0usize;
+        while let Some(rel) = buf[pos..].iter().position(|&b| b == b'\n') {
+            let end = pos + rel;
+            let slice = &buf[pos..end];
+            let slice = slice.strip_suffix(b"\r").unwrap_or(slice);
+            let line = String::from_utf8_lossy(slice);
+            self.line(&line, out);
+            pos = end + 1;
         }
+        if pos > 0 {
+            if pos >= buf.len() {
+                buf.clear();
+            } else {
+                buf.drain(..pos);
+            }
+        }
+        self.pending = buf;
     }
 
     /// End of stream: the last line and event need no trailing terminator.
@@ -2435,5 +2448,20 @@ done
             tail.render().as_deref(),
             Some("auth failed token=[redacted] env=[redacted]")
         );
+    }
+
+    #[test]
+    fn sse_parser_handles_split_multiline_crlf_chunks_without_data_loss() {
+        let mut parser = SseParser::default();
+        let mut out = Vec::new();
+        parser.feed(b"data: {\"a\":", &mut out);
+        assert!(out.is_empty());
+        parser.feed(b"1}\r\n\r\ndata: {\"b\":2}\n\ndata: {\"c\":3}", &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], serde_json::json!({"a": 1}));
+        assert_eq!(out[1], serde_json::json!({"b": 2}));
+        parser.finish(&mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2], serde_json::json!({"c": 3}));
     }
 }

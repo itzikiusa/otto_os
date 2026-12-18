@@ -266,7 +266,9 @@
     } catch (e) {
       toastError('Couldn’t re-run the validation', e);
     } finally {
-      retrying = new Set([...retrying].filter((k) => k !== key));
+      const nextRetrying = new Set(retrying);
+      nextRetrying.delete(key);
+      retrying = nextRetrying;
     }
   }
 
@@ -286,7 +288,11 @@
       if (disposed || run?.id !== runId) return;
       implDiffErrors = { ...implDiffErrors, [itId]: loadErrorText(e) };
     } finally {
-      if (!disposed && run?.id === runId) implDiffLoading = new Set([...implDiffLoading].filter((k) => k !== itId));
+      if (!disposed && run?.id === runId) {
+        const nextLoading = new Set(implDiffLoading);
+        nextLoading.delete(itId);
+        implDiffLoading = nextLoading;
+      }
     }
   }
   function toggleImplDiff(it: EvalIteration): void {

@@ -302,9 +302,17 @@ fn render(
         .filter(|&i| !files[i].defs.is_empty())
         .collect();
     order.sort_by(|&a, &b| {
-        ranks[b]
-            .partial_cmp(&ranks[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let ra = if ranks[a].is_finite() {
+            ranks[a]
+        } else {
+            f64::NEG_INFINITY
+        };
+        let rb = if ranks[b].is_finite() {
+            ranks[b]
+        } else {
+            f64::NEG_INFINITY
+        };
+        rb.total_cmp(&ra)
             .then_with(|| files[a].rel.cmp(&files[b].rel))
     });
 

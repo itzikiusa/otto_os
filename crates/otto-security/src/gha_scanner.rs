@@ -749,6 +749,7 @@ pub fn scan_content(root: &Path, rel_path: &str, content: &str) -> Vec<Finding> 
                 relevance: None,
                 mitigation_reason: None,
                 reachability: None,
+                suppressions: Vec::new(),
             }
         })
         .collect()

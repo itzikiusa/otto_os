@@ -21,7 +21,7 @@
   let { sessionId, taskId, live }: Props = $props();
 
   const POLL_MS = 2000;
-  let out = $state<RuntimeTaskOutput | null>(null);
+  let out = $state.raw<RuntimeTaskOutput | null>(null);
   let missing = $state(false);
   let error = $state<string | null>(null);
   let el = $state<HTMLPreElement | null>(null);

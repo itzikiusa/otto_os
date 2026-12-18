@@ -107,11 +107,12 @@ export function landingApp(rows: readonly AppRow[], apps: readonly ArgoCdApp[], 
 // ---- resource tree ----
 
 const KIND_ORDER = ['Rollout', 'Deployment', 'StatefulSet', 'DaemonSet', 'CronJob', 'Job', 'ReplicaSet', 'Pod', 'AnalysisRun', 'Experiment', 'Service', 'Ingress', 'ConfigMap', 'Secret'];
-const kindRank = (k: string): number => {
-  const i = KIND_ORDER.indexOf(k);
-  return i < 0 ? KIND_ORDER.length : i;
+const KIND_RANK = new Map(KIND_ORDER.map((k, i) => [k, i]));
+const kindRank = (k: string): number => KIND_RANK.get(k) ?? KIND_ORDER.length;
+const byKindName = (a: ArgoCdNode, b: ArgoCdNode): number => {
+  const col = getCollator();
+  return kindRank(a.kind) - kindRank(b.kind) || col.compare(a.kind, b.kind) || col.compare(a.name, b.name);
 };
-const byKindName = (a: ArgoCdNode, b: ArgoCdNode): number => kindRank(a.kind) - kindRank(b.kind) || a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name);
 
 export interface TreeRow {
   node: ArgoCdNode;

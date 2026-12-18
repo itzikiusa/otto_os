@@ -87,19 +87,20 @@ fn normalize_epoch_field(obj: &mut serde_json::Map<String, Value>, key: &str) {
 
 /// Encode each `/`-delimited segment of an S3 key without encoding the slashes.
 fn encode_s3_key(prefix: &str, key: &str) -> String {
-    if key.is_empty() {
-        return if prefix.is_empty() {
-            "/".to_string()
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(prefix.len() + 1 + key.len());
+    out.push_str(prefix);
+    out.push('/');
+    for b in key.bytes() {
+        if b == b'/' || b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
         } else {
-            format!("{prefix}/")
-        };
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
     }
-    let encoded: String = key.split('/').map(form_enc).collect::<Vec<_>>().join("/");
-    if prefix.is_empty() {
-        format!("/{encoded}")
-    } else {
-        format!("{prefix}/{encoded}")
-    }
+    out
 }
 
 /// Build `(host, path_prefix)` for an S3 bucket (virtual-hosted for non-dotted

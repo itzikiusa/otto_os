@@ -104,10 +104,12 @@ pub(crate) async fn summarize_and_persist(
         if !plan.base_sha.is_empty() {
             otto_review::restart::ensure_review_diff(&ctx.reviews_store, review_id).await?;
             let path = std::env::temp_dir().join(format!("otto-review-{review_id}.diff"));
-            context.push_str(&format!(
+            use std::fmt::Write as _;
+            let _ = write!(
+                context,
                 "\nRead the full current diff at {}.",
                 path.display()
-            ));
+            );
         }
     }
     let summarizer_prompt = summarizer_prompt(&context, summarizer_cfg, agent_findings);

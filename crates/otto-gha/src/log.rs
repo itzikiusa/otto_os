@@ -589,16 +589,8 @@ async fn fetch(
     let (stem_c, root_c) = (stem.to_path_buf(), root.to_path_buf());
     let outline = tokio::task::spawn_blocking(move || {
         let path = with_ext(&stem_c, ".outline.json");
-        if let Ok(bytes) = serde_json::to_vec(&saved) {
-            let tmp = with_ext(&stem_c, ".tmp");
-            #[allow(clippy::disallowed_methods)]
-            if let Err(e) = std::fs::write(&tmp, bytes) {
-                tracing::warn!(path = %tmp.display(), error = %e, "failed to stage GitHub Actions log outline");
-                let _ = std::fs::remove_file(&tmp);
-            } else if let Err(e) = std::fs::rename(&tmp, &path) {
-                tracing::warn!(path = %path.display(), error = %e, "failed to commit GitHub Actions log outline");
-                let _ = std::fs::remove_file(&tmp);
-            }
+        if let Err(e) = otto_core::fs_atomic::write_atomic_json(&path, &saved, Some(0o600)) {
+            tracing::warn!(path = %path.display(), error = %e, "failed to persist GitHub Actions log outline");
         }
         cache::evict(&root_c, cache::CAP_BYTES, &with_ext(&stem_c, ".log"));
         saved.outline

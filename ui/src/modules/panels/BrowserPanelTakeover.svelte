@@ -140,8 +140,10 @@
         if (popover.open && popoverComment.trim()) return;
         const raw = ev.data as { desc?: unknown; x?: unknown; y?: unknown };
         const desc = String(raw.desc ?? '').slice(0, 2000);
-        const x = Number(raw.x) || 0;
-        const y = Number(raw.y) || 0;
+        const rawX = Number(raw.x);
+        const rawY = Number(raw.y);
+        const x = Number.isFinite(rawX) ? rawX : 0;
+        const y = Number.isFinite(rawY) ? rawY : 0;
         const url = current;
         const left = frame.offsetLeft;
         const top = frame.offsetTop;
@@ -225,7 +227,14 @@
   }
 
   function popoverKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && !isImeComposing(e) && (e.ctrlKey || e.metaKey)) addAnnotation();
+    if (isImeComposing(e)) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closePopover();
+    } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      addAnnotation();
+    }
   }
 
   async function sendToAgent(): Promise<void> {
@@ -291,6 +300,7 @@
     bind:this={popEl}
     style="left:{popover.x}px; top:{popover.y}px;"
     role="dialog"
+    aria-modal="true"
     aria-label="Add comment"
     tabindex="-1"
     onkeydown={popoverKeydown}

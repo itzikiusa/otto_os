@@ -896,7 +896,7 @@ impl SessionEntry {
             f(snap);
             true
         })
-        .expect("unconditional mutation always applies")
+        .unwrap_or_else(|| self.read_snapshot())
     }
 
     pub(super) fn mutate_and_broadcast_if(

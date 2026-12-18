@@ -212,7 +212,7 @@
   let handoverOpen = $state(false);
   let shareOpen = $state(false);
   // Lazy: ShareModal bundles the QR encoder (qrcode), kept out of the Agents chunk.
-  let ShareModal = $state<typeof import('./ShareModal.svelte').default | null>(null);
+  let ShareModal = $state.raw<typeof import('./ShareModal.svelte').default | null>(null);
   async function openShare(): Promise<void> {
     const target = sessionId;
     try {
@@ -621,7 +621,7 @@
           use:focusOnMount
           onblur={commitRename}
           onkeydown={(e) => {
-            if (e.key === 'Enter') void commitRename();
+            if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) void commitRename();
             else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
           }}
           onmousedown={(e) => e.stopPropagation()}

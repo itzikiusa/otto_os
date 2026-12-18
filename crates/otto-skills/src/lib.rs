@@ -419,7 +419,7 @@ fn compute_tree_hash_from_paths<'a>(
     dir: &Path,
     rels: impl Iterator<Item = &'a str>,
 ) -> io::Result<String> {
-    let mut manifest = String::new();
+    let mut manifest = String::with_capacity(rels.size_hint().0.saturating_mul(80));
     for rel in rels {
         let digest = hash_file_streaming(&dir.join(rel))?;
         manifest.push_str(rel);

@@ -85,7 +85,7 @@ fn params_of(line: &str) -> Vec<String> {
 
 /// Parse a controller's GDSL into its steps, sorted by name.
 pub fn parse_gdsl(gdsl: &str) -> Vec<Step> {
-    let mut by_name: HashMap<String, Step> = HashMap::new();
+    let mut by_name: HashMap<&str, Step> = HashMap::new();
     let mut node = false;
     for line in gdsl.lines().map(str::trim) {
         if line.starts_with("//Steps that require a node context") {
@@ -101,7 +101,7 @@ pub fn parse_gdsl(gdsl: &str) -> Vec<Step> {
         let Some(name) = quoted(rest, "name") else {
             continue;
         };
-        let step = by_name.entry(name.to_string()).or_insert_with(|| Step {
+        let step = by_name.entry(name).or_insert_with(|| Step {
             name: name.to_string(),
             kind,
             doc: String::new(),

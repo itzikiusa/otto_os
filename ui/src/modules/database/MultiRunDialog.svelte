@@ -185,7 +185,7 @@
   }
 
   // ── Preview ───────────────────────────────────────────────────────────────
-  let plan = $state<DbMultiRunPlan | null>(null);
+  let plan = $state.raw<DbMultiRunPlan | null>(null);
   let planning = $state(false);
   let planError = $state<string | null>(null);
   let notice = $state<string | null>(null);
@@ -619,7 +619,7 @@
                     placeholder="other cluster…"
                     aria-label="Custom cluster for {t.label}"
                     onkeydown={(e) => {
-                      if (e.key === 'Enter' && e.currentTarget.value.trim()) setOverride(t.index, 'custom', e.currentTarget.value.trim());
+                      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && e.currentTarget.value.trim()) setOverride(t.index, 'custom', e.currentTarget.value.trim());
                     }}
                     onblur={(e) => {
                       if (e.currentTarget.value.trim()) setOverride(t.index, 'custom', e.currentTarget.value.trim());
@@ -694,7 +694,7 @@
           spellcheck="false"
           aria-label="Type {phrase} to confirm"
           onkeydown={(e) => {
-            if (e.key === 'Enter' && phraseMatches(typed, phrase)) void start(true);
+            if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && phraseMatches(typed, phrase)) void start(true);
           }}
         />
       </label>

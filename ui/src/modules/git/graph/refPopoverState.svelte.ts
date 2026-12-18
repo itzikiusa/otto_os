@@ -58,7 +58,7 @@ export function clampPopover(
 }
 
 export function createRefPopover(h: RefPopoverHost) {
-  let menu = $state<RefMenu | null>(null);
+  let menu = $state.raw<RefMenu | null>(null);
 
   /** The "▾ +N" expander on a collapsed commit row: list that row's refs. */
   function open(e: MouseEvent, commit: CommitInfo, chips: RefChip[]): void {

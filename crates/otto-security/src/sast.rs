@@ -680,6 +680,7 @@ pub(crate) fn parse(bytes: &[u8], root: &Path, rules: &Rules) -> Result<Vec<Find
                     .then_some(FindingRelevance::LowConfidence),
                 mitigation_reason: None,
                 reachability,
+                suppressions: Vec::new(),
             })
         })
         .collect())

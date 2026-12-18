@@ -192,22 +192,23 @@ pub(super) fn carry_marks(
 
 /// The message that asks the agent to stop `tasks`.
 fn ask_text(tasks: &[BackgroundTask]) -> String {
-    let mut text = String::from(
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(200 + tasks.len() * 64);
+    text.push_str(
         "Otto: the person asked to stop this background work now. Stop it with your \
          own task-stop tool (or end the process you started), do not restart it, and \
          reply in one line with what you stopped:",
     );
     for t in tasks {
-        let mut label = t.label.trim().to_string();
-        if label.len() > LABEL_MAX {
-            let mut end = LABEL_MAX;
-            while !label.is_char_boundary(end) {
-                end -= 1;
-            }
-            label.truncate(end);
-            label.push('…');
+        let trimmed = t.label.trim();
+        let _ = write!(text, "\n- `{}` ({}): ", t.id, t.kind);
+        if trimmed.len() > LABEL_MAX {
+            let end = trimmed.floor_char_boundary(LABEL_MAX);
+            text.push_str(&trimmed[..end]);
+            text.push('…');
+        } else {
+            text.push_str(trimmed);
         }
-        text.push_str(&format!("\n- `{}` ({}): {label}", t.id, t.kind));
     }
     text
 }

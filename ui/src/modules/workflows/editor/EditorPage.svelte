@@ -75,7 +75,7 @@
   let phoneDraftDirty = $state(false);
   let rawDrafts = $state<Record<string, RawParamsDraft>>({});
   let triggerDraftDirty = $state(false);
-  let conflictTheirs = $state<Workflow | null>(null);
+  let conflictTheirs = $state.raw<Workflow | null>(null);
   let selectedId = $state<string | null>(null);
   let selectedEdgeId = $state<string | null>(null);
   let issues = $state.raw<WorkflowValidationIssue[]>([]);
@@ -86,7 +86,7 @@
   let saving = $state(false);
   let instructions = $state('');
   let compareVersion = $state<number | null>(null);
-  let focusRequest = $state<{ id: string; seq: number } | null>(null);
+  let focusRequest = $state.raw<{ id: string; seq: number } | null>(null);
   let focusSeq = 0;
   let copiedNode = $state.raw<WorkflowNode | null>(null);
   let histVer = $state(0);
@@ -94,7 +94,7 @@
   const canUndo = $derived((void histVer, history.canUndo));
   const canRedo = $derived((void histVer, history.canRedo));
   /** "Open the prompt in a larger editor": one text param of the selected step. */
-  let zoom = $state<{ field: string; label: string } | null>(null);
+  let zoom = $state.raw<{ field: string; label: string } | null>(null);
   const pickers = new InspectorOptions();
   const defaultProvider = $derived(defaultAgentProvider());
   const phone = $derived(viewport.navDrawer);

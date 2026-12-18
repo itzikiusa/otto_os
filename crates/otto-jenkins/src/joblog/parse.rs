@@ -347,7 +347,7 @@ impl Parser {
     }
 
     fn top(&self) -> usize {
-        self.open.len() - 1
+        self.open.len().saturating_sub(1)
     }
 
     fn open_stage(&mut self, out: &mut Outline, ln: &Ln, name: &str) {
@@ -366,7 +366,7 @@ impl Parser {
         self.close_cur(out, idx);
         self.flush_pending(out, idx, ln.n, ln.start);
         let id = out.stages.len() as u32;
-        let depth = out.stages[parent as usize].depth + 1;
+        let depth = out.stages[parent as usize].depth.saturating_add(1);
         out.stages.push(Stage {
             id,
             parent: Some(parent),
@@ -1292,27 +1292,38 @@ fn fold_loops(out: &mut Outline, stage: u32, first: u32) {
 }
 
 fn fold_run(out: &mut Outline, stage: u32, members: &[u32], period: usize, checks: usize) {
+    let (Some(&first_id), Some(&last_id)) = (members.first(), members.last()) else {
+        return;
+    };
+    let (Some(first), Some(last)) = (
+        out.blocks.get(first_id as usize),
+        out.blocks.get(last_id as usize),
+    ) else {
+        return;
+    };
     let id = out.blocks.len() as u32;
-    let first = &out.blocks[members[0] as usize];
-    let last = &out.blocks[members[members.len() - 1] as usize];
     let lines = [first.lines[0], last.lines[1]];
     let bytes = [first.bytes[0], last.bytes[1]];
     let start = first.start_ms;
-    let end = last.start_ms.map(|s| s + last.duration_ms.unwrap_or(0));
-    let what = members[..period]
+    let end = last
+        .start_ms
+        .map(|s| s.saturating_add(last.duration_ms.unwrap_or(0)));
+    let what = members[..period.min(members.len())]
         .iter()
-        .map(|&m| &out.blocks[m as usize])
+        .filter_map(|&m| out.blocks.get(m as usize))
         .find(|b| matches!(b.kind, Kind::Http | Kind::Shell))
         .unwrap_or(first)
         .title
         .clone();
-    let failed = members[members.len() - period..]
+    let failed = members[members.len().saturating_sub(period)..]
         .iter()
-        .any(|&m| out.blocks[m as usize].status == BlockStatus::Failed);
+        .filter_map(|&m| out.blocks.get(m as usize))
+        .any(|b| b.status == BlockStatus::Failed);
     let last_state = members
         .iter()
         .rev()
-        .find_map(|&m| out.blocks[m as usize].fields.get("last").cloned());
+        .filter_map(|&m| out.blocks.get(m as usize))
+        .find_map(|b| b.fields.get("last").cloned());
     let (errors, warnings) = members.iter().fold((0, 0), |(e, w), &m| {
         let b = &out.blocks[m as usize];
         (e + b.errors, w + b.warnings)

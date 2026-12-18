@@ -1306,17 +1306,17 @@ pub fn inject_row_limit(statement: &str, limit: usize, offset: Option<u64>) -> R
         limited: false,
     };
     let trimmed = statement.trim().trim_end_matches(';').trim_end();
-    let lower = trimmed.to_ascii_lowercase();
     // Only SELECT (incl. `WITH … SELECT` and a parenthesized `(SELECT …)`)
     // accepts a trailing LIMIT. Statements like SHOW / DESCRIBE / DESC / EXISTS
     // / EXPLAIN are row-returning but REJECT a trailing LIMIT, so never touch
     // them — appending `LIMIT n` there is a syntax error.
-    let head = strip_leading_comments(&lower);
-    let first_word: String = head
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect();
-    if first_word != "select" && first_word != "with" && !head.starts_with('(') {
+    let head = strip_leading_comments(trimmed);
+    let first_len = head.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+    let first_word = &head[..first_len];
+    if !first_word.eq_ignore_ascii_case("select")
+        && !first_word.eq_ignore_ascii_case("with")
+        && !head.starts_with('(')
+    {
         return unchanged();
     }
     // Multiple statements — too risky to rewrite. (Drivers split first, so the
@@ -1578,25 +1578,31 @@ pub(crate) fn sql_leaves_session_state(statement: &str) -> bool {
     ) {
         return true;
     }
-    let upper = statement.to_ascii_uppercase();
-    let words: Vec<&str> = upper
+    let is_select = matches!(kw.as_str(), "SELECT" | "WITH" | "TABLE" | "VALUES");
+    let is_create = kw == "CREATE";
+    if is_select && statement.contains(":=") {
+        return true;
+    }
+    // Single-pass zero-allocation token scan over the statement.
+    for word in statement
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-        .filter(|word| !word.is_empty())
-        .collect();
-    // `SELECT … INTO TEMP t` (PostgreSQL: a session temp table) and
-    // `SELECT … INTO @v` / `SELECT @v := …` (MySQL: a session user variable).
-    // Any `INTO` word in a SELECT/WITH counts — over-flagging only costs a
-    // fresh pooled connection; under-flagging leaks state to the next request.
-    let select_writes_session = matches!(kw.as_str(), "SELECT" | "WITH" | "TABLE" | "VALUES")
-        && (words.contains(&"INTO") || upper.contains(":="));
-    select_writes_session
-        || (kw == "CREATE" && (words.contains(&"TEMPORARY") || words.contains(&"TEMP")))
-        // Function names remain tokens even with whitespace/comments before `(`.
-        // False positives in literals only retire a pooled connection; missing
-        // an actual call can expose its session state to the next request.
-        || words.contains(&"GET_LOCK")
-        || upper.contains("ADVISORY_LOCK")
-        || words.contains(&"SET_CONFIG")
+        .filter(|w| !w.is_empty())
+    {
+        if (is_select && word.eq_ignore_ascii_case("INTO"))
+            || (is_create
+                && (word.eq_ignore_ascii_case("TEMPORARY") || word.eq_ignore_ascii_case("TEMP")))
+            || word.eq_ignore_ascii_case("GET_LOCK")
+            || word.eq_ignore_ascii_case("SET_CONFIG")
+            || (word.len() >= 13
+                && word
+                    .as_bytes()
+                    .windows(13)
+                    .any(|w| w.eq_ignore_ascii_case(b"ADVISORY_LOCK")))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Redis: a write unless every command on its own line is a known read-only

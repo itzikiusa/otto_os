@@ -819,7 +819,7 @@ fn unified_diff(old: &str, new: &str, context_lines: usize) -> String {
     }
 
     // Render.
-    let mut out = String::new();
+    let mut out = String::with_capacity(64 + hunks.len() * 256);
     out.push_str("--- a/SKILL.md\n");
     out.push_str("+++ b/SKILL.md\n");
     for (hs, he) in hunks {
@@ -1829,13 +1829,10 @@ async fn run_score_only_core(
 
 /// Iteration with the highest score so far (ties → latest).
 fn best_iter(history: &[(u32, String, f64)]) -> u32 {
+    let score = |v: f64| if v.is_finite() { v } else { f64::NEG_INFINITY };
     history
         .iter()
-        .max_by(|a, b| {
-            a.2.partial_cmp(&b.2)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        })
+        .max_by(|a, b| score(a.2).total_cmp(&score(b.2)).then(a.0.cmp(&b.0)))
         .map(|(i, _, _)| *i)
         .unwrap_or(1)
 }
@@ -2509,8 +2506,12 @@ async fn delete_eval(
                 .skill_eval_cancels
                 .lock()
                 .map(|map| {
-                    map.keys()
-                        .any(|key| key == &eval_id || key.starts_with(&format!("{eval_id}:retry:")))
+                    map.keys().any(|key| {
+                        key == &eval_id
+                            || key
+                                .strip_prefix(eval_id.as_str())
+                                .is_some_and(|rest| rest.starts_with(":retry:"))
+                    })
                 })
                 .unwrap_or(true);
             if !active {
@@ -3647,6 +3648,17 @@ mod tests {
                 .collect();
             assert_eq!(before, after, "otto-skill-extract-* temp dir leaked");
         }
+    }
+
+    #[test]
+    fn best_iter_prefers_finite_score_over_nan() {
+        let hist = vec![
+            (1, "a".into(), f64::NAN),
+            (2, "b".into(), 0.72),
+            (3, "c".into(), f64::NAN),
+            (4, "d".into(), 0.72),
+        ];
+        assert_eq!(best_iter(&hist), 4);
     }
 }
 

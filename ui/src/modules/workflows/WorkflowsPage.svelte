@@ -149,7 +149,7 @@
   const needsCount = $derived(ws.activeWorkflowRuns.filter((r) => inboxFold(fromActive(r).state) === 'needs').length);
 
   // ── the start form (Run…, Run again…) and New workflow ─────────────────
-  let starting = $state<{ workflow: Workflow | null; prefill?: { input: unknown; from: string; originLabel?: string }; typicalMs?: number | null } | null>(null);
+  let starting = $state.raw<{ workflow: Workflow | null; prefill?: { input: unknown; from: string; originLabel?: string }; typicalMs?: number | null } | null>(null);
   let creating = $state<'new' | 'templates' | null>(null);
 
   function headerMenu(tab: 'runs' | 'list'): MenuItem[] {

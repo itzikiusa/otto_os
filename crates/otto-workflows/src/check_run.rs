@@ -270,10 +270,21 @@ fn find_referenced_steps<'a>(
         }
         if found.is_empty() {
             for (name, out) in steps {
-                if expr.contains(&format!("steps.{name}"))
-                    || expr.contains(&format!("steps[\"{name}\"]"))
-                    || expr.contains(&format!("steps['{name}']"))
-                {
+                let mentioned = expr.match_indices("steps").any(|(idx, _)| {
+                    let after = &expr[idx + 5..];
+                    after
+                        .strip_prefix('.')
+                        .is_some_and(|r| r.starts_with(name.as_str()))
+                        || after
+                            .strip_prefix("[\"")
+                            .and_then(|r| r.strip_prefix(name.as_str()))
+                            .is_some_and(|r| r.starts_with("\"]"))
+                        || after
+                            .strip_prefix("['")
+                            .and_then(|r| r.strip_prefix(name.as_str()))
+                            .is_some_and(|r| r.starts_with("']"))
+                });
+                if mentioned {
                     push_unique(&mut found, out);
                 }
             }

@@ -312,7 +312,10 @@ async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Resu
             )));
         }
     }
-    let mut buf = Vec::new();
+    let initial = resp
+        .content_length()
+        .map_or(0, |len| (len as usize).min(max_bytes).min(64 * 1024));
+    let mut buf = Vec::with_capacity(initial);
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -329,7 +332,7 @@ async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Resu
 }
 
 async fn read_error_preview(mut resp: reqwest::Response, max_bytes: usize) -> String {
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
     let mut truncated = false;
     while let Ok(Some(chunk)) = resp.chunk().await {
         let remaining = max_bytes.saturating_sub(buf.len());

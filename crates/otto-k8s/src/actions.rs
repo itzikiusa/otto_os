@@ -77,6 +77,10 @@ pub fn step_label(step: &[String]) -> String {
 /// least one step already ran — partial, so `Ok` with `ok: false` and every
 /// step's fate instead of an error that hides what was applied.
 fn partial_failure(plan: &Plan, failed: usize, err: &Error, done_output: String) -> K8sActionResp {
+    if matches!(err, Error::Internal(_)) {
+        tracing::error!(step = failed + 1, error = %err, "k8s action partial failure internal error");
+    }
+    let public_err = err.public_message();
     let total = plan.steps.len();
     let steps = plan
         .steps
@@ -89,13 +93,13 @@ fn partial_failure(plan: &Plan, failed: usize, err: &Error, done_output: String)
                 std::cmp::Ordering::Equal => "failed",
                 std::cmp::Ordering::Greater => "skipped",
             },
-            error: (i == failed).then(|| err.to_string()),
+            error: (i == failed).then(|| public_err.clone()),
         })
         .collect();
     K8sActionResp {
         ok: false,
         message: format!(
-            "{} — FAILED at step {} of {total} after {failed} step(s) were applied: {err}",
+            "{} — FAILED at step {} of {total} after {failed} step(s) were applied: {public_err}",
             plan.message,
             failed + 1
         ),

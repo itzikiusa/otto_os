@@ -534,12 +534,17 @@ pub fn render(
                     csv += &csv_row(&values);
                 }
                 "nosqlbooster" => {
+                    use std::fmt::Write as _;
                     let uri = mongo_uri(
                         &profile.record,
                         profile.password.as_deref(),
                         include_passwords,
                     )?;
-                    uri_list += &format!("// {}\n{uri}\n", name.replace(['\r', '\n'], " "));
+                    uri_list.push_str("// ");
+                    for ch in name.chars() {
+                        uri_list.push(if matches!(ch, '\r' | '\n') { ' ' } else { ch });
+                    }
+                    let _ = writeln!(uri_list, "\n{uri}");
                 }
                 "dbeaver_mysql" | "dbeaver_mongodb" => {
                     let (h, po, database, url, user) = if kind == "mysql" {
@@ -595,7 +600,13 @@ pub fn render(
                         ("preferred" | "prefer", _) => "1",
                         _ => "0",
                     };
-                    workbench+=&format!("<value type=\"object\" struct-name=\"db.mgmt.Connection\" id=\"{}\"><link type=\"object\" struct-name=\"db.mgmt.Driver\" key=\"driver\">com.mysql.rdbms.mysql.driver.native</link>{}<value type=\"dict\" key=\"parameterValues\">",xml(&id),xml_value("name",&name,"string"));
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        workbench,
+                        "<value type=\"object\" struct-name=\"db.mgmt.Connection\" id=\"{}\"><link type=\"object\" struct-name=\"db.mgmt.Driver\" key=\"driver\">com.mysql.rdbms.mysql.driver.native</link>{}<value type=\"dict\" key=\"parameterValues\">",
+                        xml(&id),
+                        xml_value("name", &name, "string")
+                    );
                     for (key, value, ty) in [
                         ("hostName", h.as_str(), "string"),
                         ("port", po.as_str(), "int"),

@@ -29,7 +29,7 @@
   let loading = $state(false);
   let restarting = $state(false);
   let error = $state<string | null>(null);
-  let snapshot = $state<IdeSpringActuatorResp | null>(null);
+  let snapshot = $state.raw<IdeSpringActuatorResp | null>(null);
   let pollSeq = 0;
 
   $effect(() => {

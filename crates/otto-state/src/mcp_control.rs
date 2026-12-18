@@ -417,8 +417,14 @@ fn row_to_detail(r: &sqlx::sqlite::SqliteRow) -> McpServerDetail {
 }
 
 /// Every registry read: the row plus the workspaces it was shared with.
-pub(crate) const DETAIL_SELECT: &str = "SELECT s.*, (SELECT json_group_array(l.workspace_id) \
-     FROM mcp_server_workspaces l WHERE l.server_id = s.id) AS shared_json FROM mcp_servers s";
+pub(crate) const DETAIL_SELECT: &str = "SELECT s.id, s.workspace_id, s.name, s.transport, \
+     s.command, s.args_json, s.env_json, s.url, s.description, s.headers_json, \
+     s.secret_env_keys, s.secret_header_keys, s.secret_ref, s.injection_risk, s.managed, \
+     s.default_tool_access, s.enabled, s.health_status, s.health_checked_at, \
+     s.health_latency_ms, s.health_error, s.tools_count, s.tools_discovered_at, s.created_by, \
+     s.created_at, s.updated_at, s.all_workspaces, \
+     (SELECT json_group_array(l.workspace_id) \
+      FROM mcp_server_workspaces l WHERE l.server_id = s.id) AS shared_json FROM mcp_servers s";
 
 #[derive(Clone)]
 pub struct McpRegistryRepo {
@@ -1750,10 +1756,18 @@ impl McpApprovalRepo {
         agent_id: &str,
         recent_ids: &[String],
     ) -> Result<Vec<McpApproval>> {
-        let rows = sqlx::query(
+        const APPROVAL_P_COLS: &str = "p.id, p.workspace_id, p.kind, p.server_id, p.server_name, \
+            p.tool, p.title, p.detail, p.args_redacted_json, p.risk_label, p.status, \
+            p.requested_by, p.requested_by_kind, p.requested_by_session_id, p.decided_by, \
+            p.decision_note, p.created_at, p.decided_at, p.consumed_at, p.expires_at";
+        const APPROVAL_A_COLS: &str = "a.id, a.workspace_id, a.kind, a.server_id, a.server_name, \
+            a.tool, a.title, a.detail, a.args_redacted_json, a.risk_label, a.status, \
+            a.requested_by, a.requested_by_kind, a.requested_by_session_id, a.decided_by, \
+            a.decision_note, a.created_at, a.decided_at, a.consumed_at, a.expires_at";
+        let sql = format!(
             "WITH recent AS (SELECT value AS id FROM json_each(?)),
                   pending AS (
-                      SELECT p.* FROM mcp_approvals p
+                      SELECT {APPROVAL_P_COLS} FROM mcp_approvals p
                       LEFT JOIN sessions s ON s.id = p.requested_by_session_id
                       LEFT JOIN agent_runtime_sessions r ON r.id = p.requested_by_session_id
                       WHERE p.workspace_id = ? AND p.status = 'pending'
@@ -1762,18 +1776,19 @@ impl McpApprovalRepo {
                              OR CASE WHEN json_valid(r.meta) THEN json_extract(r.meta, '$.personal_agent') END = ?)
                       ORDER BY p.created_at DESC LIMIT 200
                   )
-             SELECT a.* FROM mcp_approvals a JOIN recent ON a.id = recent.id
-             UNION ALL SELECT * FROM pending WHERE id NOT IN (SELECT id FROM recent)
-             ORDER BY created_at DESC",
-        )
-        .bind(serde_json::json!(recent_ids).to_string())
-        .bind(workspace_id)
-        .bind(fmt(Utc::now()))
-        .bind(agent_id)
-        .bind(agent_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("personal agent approvals"))?;
+             SELECT {APPROVAL_A_COLS} FROM mcp_approvals a JOIN recent ON a.id = recent.id
+             UNION ALL SELECT {MCP_APPROVAL_COLS} FROM pending WHERE id NOT IN (SELECT id FROM recent)
+             ORDER BY created_at DESC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(serde_json::json!(recent_ids).to_string())
+            .bind(workspace_id)
+            .bind(fmt(Utc::now()))
+            .bind(agent_id)
+            .bind(agent_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("personal agent approvals"))?;
         Ok(rows.iter().map(row_to_approval).collect())
     }
 

@@ -213,6 +213,20 @@ pub(crate) async fn visible_repos(
         .collect())
 }
 
+fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (ab, bb) in a.bytes().zip(b.bytes()) {
+            match ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase()) {
+                std::cmp::Ordering::Equal => continue,
+                ord => return ord,
+            }
+        }
+        a.len().cmp(&b.len())
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+}
+
 /// Order entries for listing: the caller's workspace first, then by workspace
 /// name, then repo name (case-insensitive).
 pub(crate) fn sort_for_listing(entries: &mut [RepoEntry], current: Option<&str>) {
@@ -221,12 +235,8 @@ pub(crate) fn sort_for_listing(entries: &mut [RepoEntry], current: Option<&str>)
         let b_cur = current == Some(b.repo.workspace_id.as_str());
         b_cur
             .cmp(&a_cur)
-            .then_with(|| {
-                a.workspace_name
-                    .to_lowercase()
-                    .cmp(&b.workspace_name.to_lowercase())
-            })
-            .then_with(|| a.repo.name.to_lowercase().cmp(&b.repo.name.to_lowercase()))
+            .then_with(|| cmp_ignore_case(&a.workspace_name, &b.workspace_name))
+            .then_with(|| cmp_ignore_case(&a.repo.name, &b.repo.name))
     });
 }
 
@@ -329,7 +339,10 @@ fn match_path<'a>(entries: &'a [RepoEntry], path: &str) -> Vec<&'a RepoEntry> {
             if otto_core::paths::is_broad_non_project_root(std::path::Path::new(&root)) {
                 return None;
             }
-            (path == root || path.starts_with(&format!("{root}/"))).then_some((root.len(), e))
+            (path == root
+                || (path.starts_with(root.as_str())
+                    && path.as_bytes().get(root.len()) == Some(&b'/')))
+            .then_some((root.len(), e))
         })
         .collect();
     let deepest = hits.iter().map(|(len, _)| *len).max().unwrap_or(0);

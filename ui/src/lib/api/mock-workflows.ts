@@ -4,6 +4,7 @@
 // versions, the Running list + queue and run history — and the fleet-wide
 // `GET /k8s/monitor/overview` the Home "Kubernetes" box and the k8s Monitor
 // tab read. Writes are not mocked: the page reports them like any refusal.
+import { getCollator } from '../intlCache';
 import type {
   ActiveWorkflowRun,
   K8sMonitorOverviewRow,
@@ -128,7 +129,7 @@ export const workflowsMockRoutes: MockRoute[] = [
           if ((status && status !== r.status) || (workflow && workflow !== r.workflow_id)) return false;
           const text = [r.id, r.workflow_name, r.message, r.error, r.current_step].join(' ').toLowerCase();
           return terms.every(term => text.includes(term));
-        }).sort((a, b) => b.started_at.localeCompare(a.started_at));
+        }).sort((a, b) => getCollator().compare(b.started_at, a.started_at));
       return { json: { items, next_cursor: null } };
     },
   },

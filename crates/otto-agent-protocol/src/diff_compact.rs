@@ -22,10 +22,7 @@ fn truncate_utf8_lines(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let mut end = s.floor_char_boundary(max_bytes);
     if let Some(nl) = s[..end].rfind('\n') {
         end = nl + 1;
     }

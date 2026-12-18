@@ -558,7 +558,9 @@ impl ReviewsRepo {
     /// projector's backfill instead of one `get_review` per review.
     pub async fn recent_heads_in_workspace(&self, ws: &Id, limit: i64) -> Result<Vec<Review>> {
         let rows = sqlx::query(
-            "SELECT r.* FROM pr_reviews r JOIN repos gr ON gr.id = r.repo_id \
+            "SELECT r.id, r.repo_id, r.pr_number, r.status, r.error, r.agents_json, \
+                    r.created_at, r.scope_plan_json \
+             FROM pr_reviews r JOIN repos gr ON gr.id = r.repo_id \
              WHERE gr.workspace_id = ? ORDER BY r.created_at DESC LIMIT ?",
         )
         .bind(ws)
@@ -916,7 +918,11 @@ impl ReviewsRepo {
                 .map_err(dberr("review comments batch"))?;
             for cr in &comment_rows {
                 let c = row_to_comment(cr)?;
-                by_review.entry(c.review_id.clone()).or_default().push(c);
+                if let Some(list) = by_review.get_mut(&c.review_id) {
+                    list.push(c);
+                } else {
+                    by_review.insert(c.review_id.clone(), vec![c]);
+                }
             }
         }
 

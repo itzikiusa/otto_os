@@ -931,9 +931,41 @@ pub async fn get_metrics(
                 return Err(Error::Internal("scratch path contains '..'".into()));
             }
             let tmp = std::path::PathBuf::from(&tmp_s);
-            tokio::fs::write(&tmp, serde_json::to_vec(&queries)?)
-                .await
-                .map_err(|e| Error::Internal(format!("write metric queries: {e}")))?;
+            let payload = serde_json::to_vec(&queries)?;
+            {
+                use tokio::io::AsyncWriteExt as _;
+                let mut opts = tokio::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                opts.mode(0o600);
+                let mut file = opts
+                    .open(&tmp)
+                    .await
+                    .map_err(|e| Error::Internal(format!("create metric queries: {e}")))?;
+                if let Err(e) = file.write_all(&payload).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(Error::Internal(format!("write metric queries: {e}")));
+                }
+                if let Err(e) = file.flush().await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(Error::Internal(format!("flush metric queries: {e}")));
+                }
+            }
+            struct ScratchGuard(Option<std::path::PathBuf>);
+            impl Drop for ScratchGuard {
+                fn drop(&mut self) {
+                    if let Some(p) = self.0.take() {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            rt.spawn(async move {
+                                let _ = tokio::fs::remove_file(p).await;
+                            });
+                        } else {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                }
+            }
+            let mut scratch_guard = ScratchGuard(Some(tmp.clone()));
             let file_arg = format!("file://{tmp_s}");
             let start_s = start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             let end_s = end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -955,6 +987,7 @@ pub async fn get_metrics(
                     ],
                 )
                 .await;
+            scratch_guard.0 = None;
             let _ = tokio::fs::remove_file(&tmp).await;
             res?
         }

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getDateTimeFormat } from '../lib/intlCache';
+  import { effectiveCssZoom } from '../lib/anchorPlace';
   import ApprovalShortcut from '../lib/components/ApprovalShortcut.svelte';
   import { approvalFeed } from '../lib/stores/approvalFeed.svelte';
   import { ws } from '../lib/stores/workspace.svelte';
@@ -84,37 +85,27 @@
   // height to the room left below its top, so the list always scrolls in view.
   function place(): void {
     if (!btnEl) return;
-    const r = btnEl.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const width = Math.min(PANEL_W, vw - EDGE * 2);
+    const z = effectiveCssZoom(btnEl), r = btnEl.getBoundingClientRect();
+    const rLeft = r.left / z, rRight = r.right / z, rTop = r.top / z, rBottom = r.bottom / z, rWidth = r.width / z, rHeight = r.height / z;
+    const vw = window.innerWidth / z, vh = window.innerHeight / z;
+    const width = Math.max(160, Math.min(PANEL_W, vw - EDGE * 2));
     const rtl = getComputedStyle(btnEl).direction === 'rtl';
-    let left: number;
-    let top: number;
+    let left: number, top: number;
     if (placement === 'side') {
-      // Beside the sidebar's edge (not the button's) so the panel never covers
-      // the Navigator it was opened from; the caret bridges the short gap back
-      // to the bell, which sits at the header's inline-end.
       const edge = btnEl.closest('nav')?.getBoundingClientRect() ?? r;
-      left = rtl ? edge.left - GAP - width : edge.right + GAP;
-      // Line the panel's head up with the bell (caret ~24px down).
-      top = r.top + r.height / 2 - 24;
+      left = rtl ? edge.left / z - GAP - width : edge.right / z + GAP;
+      top = rTop + rHeight / 2 - 24;
       caretSide = rtl ? 'right' : 'left';
     } else {
-      left = rtl ? r.left : r.right - width;
-      top = r.bottom + GAP;
+      left = rtl ? rLeft : rRight - width;
+      top = rBottom + GAP;
       caretSide = 'top';
     }
-    left = Math.min(Math.max(left, EDGE), vw - width - EDGE);
-    // A bell near the window top (the Navigator header) may pull the panel a
-    // few px above the usual edge margin, so the caret can still meet the
-    // bell's centre without landing on the rounded corner.
-    const minTop =
-      caretSide === 'top' ? EDGE : Math.max(2, Math.min(EDGE, r.top + r.height / 2 - CARET_MIN));
+    left = Math.min(Math.max(left, EDGE), Math.max(EDGE, vw - width - EDGE));
+    const minTop = caretSide === 'top' ? EDGE : Math.max(2, Math.min(EDGE, rTop + rHeight / 2 - CARET_MIN));
     top = Math.min(Math.max(top, minTop), Math.max(minTop, vh - EDGE - 200));
     const maxHeight = Math.max(40, Math.min(vh * 0.72, vh - top - EDGE));
-    const anchor =
-      caretSide === 'top' ? r.left + r.width / 2 - left : r.top + r.height / 2 - top;
+    const anchor = caretSide === 'top' ? rLeft + rWidth / 2 - left : rTop + rHeight / 2 - top;
     pos = { top, left, width, maxHeight, anchor };
   }
 

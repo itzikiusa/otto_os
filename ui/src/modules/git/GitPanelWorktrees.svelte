@@ -117,7 +117,9 @@
   async function openWorktree(w: WorktreeInfo): Promise<void> {
     if (w.prunable || busyPath !== '') return;
     saveSeen(repoId, markSeen(loadSeen(repoId), w));
-    unseen = new Set([...unseen].filter((p) => p !== w.path));
+    const nextUnseen = new Set(unseen);
+    nextUnseen.delete(w.path);
+    unseen = nextUnseen;
     const norm = normPath(w.path);
     const existing = git.allRepos.find((r) => normPath(r.path) === norm);
     if (existing) {

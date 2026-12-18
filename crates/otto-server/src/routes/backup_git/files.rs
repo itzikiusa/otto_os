@@ -20,8 +20,11 @@ fn dir_flags() -> OFlags {
 fn parent(root: &Path, path: &str, create: bool) -> ApiResult<Option<(OwnedFd, String)>> {
     relative(path)?;
     let parts: Vec<_> = path.split('/').collect();
+    let Some((&last, parents)) = parts.split_last() else {
+        return Ok(None);
+    };
     let mut fd = fs::open(root, dir_flags(), Mode::empty()).map_err(internal)?;
-    for part in &parts[..parts.len() - 1] {
+    for part in parents {
         fd = match fs::openat(&fd, *part, dir_flags(), Mode::empty()) {
             Ok(child) => child,
             Err(Errno::NOENT) if create => {
@@ -40,9 +43,6 @@ fn parent(root: &Path, path: &str, create: bool) -> ApiResult<Option<(OwnedFd, S
             }
         };
     }
-    let Some(last) = parts.last() else {
-        return Ok(None);
-    };
     Ok(Some((fd, (*last).to_string())))
 }
 fn read_at(fd: &OwnedFd, name: &str) -> ApiResult<Option<Vec<u8>>> {

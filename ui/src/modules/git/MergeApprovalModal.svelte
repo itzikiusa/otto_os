@@ -47,9 +47,9 @@
 
   // The checkout and stash decision require current status. A conflict
   // prediction is advisory, so it can fail independently.
-  let status = $state<RepoStatusResp | null>(null);
+  let status = $state.raw<RepoStatusResp | null>(null);
   let statusError = $state<string | null>(null);
-  let preview = $state<MergePreview | null>(null);
+  let preview = $state.raw<MergePreview | null>(null);
   let previewFailed = $state(false);
   let checking = $state(true);
   let retry = $state(0);

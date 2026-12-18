@@ -52,7 +52,7 @@ impl Cache {
         while self
             .entries
             .front()
-            .is_some_and(|e| now.duration_since(e.at) > TTL)
+            .is_some_and(|e| now.saturating_duration_since(e.at) > TTL)
         {
             if let Some(e) = self.entries.pop_front() {
                 self.total = self.total.saturating_sub(e.bytes.len());

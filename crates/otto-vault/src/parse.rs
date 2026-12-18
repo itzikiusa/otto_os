@@ -709,14 +709,14 @@ pub fn derive_title(parsed: &ParsedNote, rel: &str) -> String {
         return h1.text.trim().to_string();
     }
     let base = rel.rsplit('/').next().unwrap_or(rel);
-    let stem = base
-        .strip_suffix(".md")
-        .or_else(|| base.strip_suffix(".MD"))
-        .unwrap_or(base);
-    let lower = stem.to_ascii_lowercase();
-    if lower == "index" || lower == "log" {
+    let stem = if base.len() >= 3 && base[base.len() - 3..].eq_ignore_ascii_case(".md") {
+        &base[..base.len() - 3]
+    } else {
+        base
+    };
+    if stem.eq_ignore_ascii_case("index") || stem.eq_ignore_ascii_case("log") {
         if let Some(parent) = rel.rsplit('/').nth(1).filter(|p| !p.is_empty()) {
-            return if lower == "log" {
+            return if stem.eq_ignore_ascii_case("log") {
                 format!("{parent} log")
             } else {
                 parent.to_string()
@@ -989,5 +989,13 @@ mod tests {
             elapsed < std::time::Duration::from_millis(500),
             "parse_note + rewrite_links took {elapsed:?} (expected O(n) << 500ms)"
         );
+    }
+
+    #[test]
+    fn derive_title_handles_mixed_case_md_and_reserved_names() {
+        let note = parse_note("body only\n");
+        assert_eq!(derive_title(&note, "services/INDEX.Md"), "services");
+        assert_eq!(derive_title(&note, "services/LOG.mD"), "services log");
+        assert_eq!(derive_title(&note, "services/Auth.Md"), "Auth");
     }
 }

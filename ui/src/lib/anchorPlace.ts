@@ -62,17 +62,17 @@ export function effectiveCssZoom(el: Element | null | undefined): number {
   return Number.isFinite(scale) && scale > 0 ? scale : 1;
 }
 
-/** Measure a panel's natural unconstrained size without letting a previously
- *  applied `max-height` / `max-block-size` inline style truncate `scrollHeight`. */
+/** Measure a panel's natural unconstrained size without letting a stylesheet
+ *  or previously applied inline `max-height` / `max-block-size` truncate it. */
 export function measureNaturalPanelSize(panel: HTMLElement): BoxSize {
   const style = (panel as { style?: CSSStyleDeclaration }).style;
   if (!style) {
     return { width: panel.offsetWidth, height: panel.scrollHeight };
   }
-  const prevMaxH = style.maxHeight;
-  const prevMaxBlock = style.maxBlockSize;
-  const clearMaxH = Boolean(prevMaxH && prevMaxH !== 'none');
-  const clearMaxBlock = Boolean(prevMaxBlock && prevMaxBlock !== 'none');
+  const prevMaxH = style.maxHeight ?? '';
+  const prevMaxBlock = style.maxBlockSize ?? '';
+  const clearMaxH = prevMaxH !== 'none';
+  const clearMaxBlock = prevMaxBlock !== 'none';
   try {
     if (clearMaxH) style.maxHeight = 'none';
     if (clearMaxBlock) style.maxBlockSize = 'none';
@@ -127,7 +127,9 @@ export function computeAnchoredPlacement(
 }
 
 /** Clamp a fixed-position box `(x, y, width, height)` inside the viewport with
- *  a guaranteed `margin` floor and `maxH` height cap so tall boxes stay reachable. */
+ *  a guaranteed `margin` floor and `maxH` height cap so tall boxes stay reachable.
+ *  When `zoom !== 1`, viewport-space `(x, y)` and `viewport` dimensions are
+ *  converted into zoomed CSS pixels consistently with `computeAnchoredPlacement`. */
 export function clampViewportBox(
   x: number,
   y: number,
@@ -135,15 +137,17 @@ export function clampViewportBox(
   height: number,
   viewport: BoxSize,
   margin = 8,
+  zoom = 1,
 ): AnchorPlacement {
+  const z = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
   const pad = Math.max(0, margin);
-  const vw = Math.max(0, Number.isFinite(viewport.width) ? viewport.width : 0);
-  const vh = Math.max(0, Number.isFinite(viewport.height) ? viewport.height : 0);
+  const vw = Math.max(0, Number.isFinite(viewport.width) ? viewport.width : 0) / z;
+  const vh = Math.max(0, Number.isFinite(viewport.height) ? viewport.height : 0) / z;
   const maxH = Math.max(40, vh - 2 * pad);
   const clampedH = Math.min(Math.max(0, Number.isFinite(height) ? height : 0), maxH);
   const clampedW = Math.max(0, Number.isFinite(width) ? width : 0);
-  const rawX = Number.isFinite(x) ? x : pad;
-  const rawY = Number.isFinite(y) ? y : pad;
+  const rawX = Number.isFinite(x) ? x / z : pad;
+  const rawY = Number.isFinite(y) ? y / z : pad;
   const left = Math.max(pad, Math.min(rawX, Math.max(pad, vw - pad - clampedW)));
   const top = Math.max(pad, Math.min(rawY, Math.max(pad, vh - pad - clampedH)));
   return { top, left, maxH };

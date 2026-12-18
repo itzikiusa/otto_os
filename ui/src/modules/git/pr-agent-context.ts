@@ -98,16 +98,31 @@ export interface PickedRow {
 
 export function linePickFrom(path: string, rows: readonly PickedRow[]): LinePick | null {
   if (rows.length === 0) return null;
-  const news = rows.map((r) => r.newLine).filter((n): n is number => n !== null);
-  const olds = rows.map((r) => r.oldLine).filter((n): n is number => n !== null);
-  const side = news.length > 0 ? 'new' : 'old';
-  const nums = side === 'new' ? news : olds;
+  let newMin = Infinity, newMax = -Infinity;
+  let oldMin = Infinity, oldMax = -Infinity;
+  const lines = new Array<string>(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r.newLine !== null) {
+      if (r.newLine < newMin) newMin = r.newLine;
+      if (r.newLine > newMax) newMax = r.newLine;
+    }
+    if (r.oldLine !== null) {
+      if (r.oldLine < oldMin) oldMin = r.oldLine;
+      if (r.oldLine > oldMax) oldMax = r.oldLine;
+    }
+    lines[i] = `${r.sign || ' '}${r.code}`;
+  }
+  const hasNew = newMin !== Infinity;
+  const side = hasNew ? 'new' : 'old';
+  const start = hasNew ? newMin : oldMin !== Infinity ? oldMin : null;
+  const end = hasNew ? newMax : oldMax !== -Infinity ? oldMax : null;
   return {
     path,
-    start: nums.length ? Math.min(...nums) : null,
-    end: nums.length ? Math.max(...nums) : null,
+    start,
+    end,
     side,
-    text: rows.map((r) => `${r.sign || ' '}${r.code}`).join('\n'),
+    text: lines.join('\n'),
   };
 }
 

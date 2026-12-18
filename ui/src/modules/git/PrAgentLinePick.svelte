@@ -5,6 +5,7 @@
   // no hook; the PR's agent thread gets the path, the line range and the
   // rows themselves.
   import Icon from '../../lib/components/Icon.svelte';
+  import { effectiveCssZoom } from '../../lib/anchorPlace';
   import { clampLinePickPos, type PickRect } from './gitUiHelpers';
   import { lineLabel, type LinePick } from './pr-agent-context';
   import { pickFromSelection } from './pr-agent-diff-pick';
@@ -21,13 +22,14 @@
   /** Under the selection's end when it fits, else above it — clamped into
    *  the viewport either way (never flipped off screen). */
   function place(rect: PickRect, el: HTMLButtonElement | null = btn): { top: number; left: number } {
+    const z = effectiveCssZoom(el ?? document.documentElement);
     const box = el?.getBoundingClientRect();
-    const width = (box && box.width > 0 ? Math.ceil(box.width) : 0) || el?.offsetWidth || 200;
-    const height = (box && box.height > 0 ? Math.ceil(box.height) : 0) || el?.offsetHeight || 34;
+    const width = (box && box.width > 0 ? Math.ceil(box.width / z) : 0) || el?.offsetWidth || 200;
+    const height = (box && box.height > 0 ? Math.ceil(box.height / z) : 0) || el?.offsetHeight || 34;
     return clampLinePickPos(
-      rect,
+      { top: rect.top / z, bottom: rect.bottom / z, left: rect.left / z },
       { width, height },
-      { width: window.innerWidth, height: window.innerHeight },
+      { width: window.innerWidth / z, height: window.innerHeight / z },
       GAP,
     );
   }

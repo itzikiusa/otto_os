@@ -31,7 +31,7 @@
   let error = $state<string | null>(null);
   let skipped = $state(0);
   let connId = $state('');
-  let nextCursor = $state<AllHistoryCursor | null>(null);
+  let nextCursor = $state.raw<AllHistoryCursor | null>(null);
   let loadSeq = 0;
   let activeAc: AbortController | null = null;
 

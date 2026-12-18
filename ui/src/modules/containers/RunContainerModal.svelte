@@ -42,7 +42,7 @@
   let pullIfMissing = $state(true);
   let submitting = $state(false);
   let fieldErrors = $state.raw<Record<string, string>>({});
-  let suggestion = $state<RunSuggestion | null>(null);
+  let suggestion = $state.raw<RunSuggestion | null>(null);
   const canUse = $derived(
     !!suggestion &&
       ((!portsText.trim() && suggestion.ports.length > 0) ||

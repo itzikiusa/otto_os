@@ -7,6 +7,7 @@
 // with test hooks that seed rows and play live events (`seed`, `say`,
 // `finish`, `queue`) for the Threads specs (e2e/*threads-groups*.spec.ts).
 import { appLive } from '../live';
+import { getCollator } from '../intlCache';
 import { shellRoutes } from '../events/routes/shell';
 import type { EventOf } from '../events/routes/types';
 import type { ProviderGoal, ProviderThread, QueuedPrompt, RuntimeCapabilities, RuntimeEventBody, RuntimeRequest, RuntimeSession, RuntimeSnapshot, TurnItem } from './types';
@@ -370,17 +371,21 @@ export const runtimeMockRoutes: MockRoute[] = [
   { method: 'GET', re: /^\/fs\/stat$/, handle: (_m, _b, q) => ({ json: { path: q.get('path') ?? '', is_dir: true } }) },
   {
     method: 'GET', re: /^\/runtime-sessions$/,
-    handle: () => ({ json: [...threads].sort((a, b) => b.last_active_at.localeCompare(a.last_active_at)) }),
+    handle: () => {
+      const col = getCollator();
+      return { json: [...threads].sort((a, b) => col.compare(b.last_active_at, a.last_active_at)) };
+    },
   },
   {
     method: 'GET', re: /^\/workspaces\/([^/]+)\/runtime-sessions$/,
     handle: (m, _b, q) => {
       const source = q.get('source');
       const origin = q.get('origin_id');
+      const col = getCollator();
       const rows = threads.filter((t) => t.workspace_id === m[1]
         && (!source || t.meta?.source === source)
         && (!origin || (t.meta?.origin as { id?: string } | undefined)?.id === origin));
-      return { json: [...rows].sort((a, b) => b.last_active_at.localeCompare(a.last_active_at)) };
+      return { json: [...rows].sort((a, b) => col.compare(b.last_active_at, a.last_active_at)) };
     },
   },
   {

@@ -257,10 +257,11 @@ pub fn derive_enforcement(text: &str) -> Option<RuleEnforcement> {
     let lower = format!(" {} ", text.to_ascii_lowercase());
     let kind = if APPROVAL_PHRASES.iter().any(|p| lower.contains(p)) {
         "approval"
-    } else if DENY_PHRASES
-        .iter()
-        .any(|p| lower.contains(&format!(" {p}")))
-    {
+    } else if DENY_PHRASES.iter().any(|p| {
+        lower
+            .match_indices(p)
+            .any(|(idx, _)| idx > 0 && lower.as_bytes()[idx - 1] == b' ')
+    }) {
         "deny"
     } else {
         return None;
@@ -281,12 +282,11 @@ pub fn derive_enforcement(text: &str) -> Option<RuleEnforcement> {
     // #channels.
     for word in text.split_whitespace() {
         if let Some(ch) = word.strip_prefix('#') {
-            let ch: String = ch
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .collect();
-            if !ch.is_empty() {
-                push_term(&mut terms, &format!("#{ch}"));
+            let end = ch
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(ch.len());
+            if end > 0 {
+                push_term(&mut terms, &word[..1 + end]);
             }
         }
     }

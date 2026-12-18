@@ -6,7 +6,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures_util::future::join_all;
 use otto_core::{Error, Result};
@@ -19,7 +18,6 @@ use crate::types::{ContainersContextsResp, DockerContextInfo, EngineKind};
 
 const CONTEXT_STORE_FILE: &str = "containers-context.json";
 const REACHABILITY_TIMEOUT: Duration = Duration::from_millis(250);
-static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persisted user selection stored under `<data_dir>/containers-context.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,27 +126,16 @@ pub async fn load_saved_selection(data_dir: &Path) -> Option<SavedContextSelecti
 }
 
 /// Persist Otto's selected context/socket atomically under `<data_dir>` using a
-/// unique per-write temp filename so concurrent saves never collide.
+/// symlink-safe `create_new` sibling temp file (`0o600`), `sync_all`, and rename.
 pub async fn save_selection(data_dir: &Path, selection: &SavedContextSelection) -> Result<()> {
-    fs::create_dir_all(data_dir)
-        .await
-        .map_err(|e| Error::Internal(format!("create data dir: {e}")))?;
     let target = data_dir.join(CONTEXT_STORE_FILE);
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = data_dir.join(format!(
-        "{CONTEXT_STORE_FILE}.{}.{seq}.tmp",
-        std::process::id()
-    ));
-    let payload = serde_json::to_vec_pretty(selection)
-        .map_err(|e| Error::Internal(format!("serialize context selection: {e}")))?;
-    if let Err(e) = fs::write(&tmp, payload).await {
-        let _ = fs::remove_file(&tmp).await;
-        return Err(Error::Internal(format!("write temp context file: {e}")));
-    }
-    if let Err(e) = fs::rename(&tmp, &target).await {
-        let _ = fs::remove_file(&tmp).await;
-        return Err(Error::Internal(format!("commit context file: {e}")));
-    }
+    let selection = selection.clone();
+    tokio::task::spawn_blocking(move || {
+        otto_core::fs_atomic::write_atomic_json_pretty(&target, &selection, Some(0o600))
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("context save worker panicked: {e}")))?
+    .map_err(|e| Error::Internal(format!("persist context selection: {e}")))?;
     Ok(())
 }
 

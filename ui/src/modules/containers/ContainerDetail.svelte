@@ -51,7 +51,7 @@
 
   const SECRET_REVEAL_TTL_MS = 60_000;
 
-  let detail = $state<ContainerDetail | null>(null);
+  let detail = $state.raw<ContainerDetail | null>(null);
   let detailTick = $state(-1);
   let loading = $state(false);
   let error = $state<string | null>(null);

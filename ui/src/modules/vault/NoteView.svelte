@@ -107,7 +107,7 @@
   }
 
   // -- image & diagram lightbox ------------------------------------------------
-  let lightbox = $state<{ src: string; alt: string; path: string | null; revoke?: boolean } | null>(null);
+  let lightbox = $state.raw<{ src: string; alt: string; path: string | null; revoke?: boolean } | null>(null);
   let lastZoomTrigger: HTMLElement | null = null;
   function revokeLightbox(): void { if (lightbox?.revoke) URL.revokeObjectURL(lightbox.src); lightbox = null; }
   function openLightbox(next: { src: string; alt: string; path: string | null; revoke?: boolean }): void { if (lightbox?.revoke && lightbox.src !== next.src) URL.revokeObjectURL(lightbox.src); lightbox = next; }

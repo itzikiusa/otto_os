@@ -54,7 +54,7 @@
   let capturing = $state(false);
   let consoleEntries = $state.raw<BrowserConsoleEntry[]>([]);
   let networkEntries = $state.raw<BrowserNetworkEntry[]>([]);
-  let inspected = $state<BrowserInspectedElement | null>(null);
+  let inspected = $state.raw<BrowserInspectedElement | null>(null);
   let inspectPicking = $state(false);
   let inspectorTab = $state<InspectorTab>('console');
 

@@ -753,9 +753,12 @@ impl MediaService {
         let api_key = match self.read_secret(provider.secret_key_ref.as_deref()).await {
             Ok(k) => k,
             Err(e) => {
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(job_id = %job.id, error = %e, "3d job secret read internal error");
+                }
                 let _ = self
                     .store
-                    .finish_3d_job_terminal(&job.id, "failed", "Failed", Some(&e.to_string()))
+                    .finish_3d_job_terminal(&job.id, "failed", "Failed", Some(&e.public_message()))
                     .await;
                 return;
             }
@@ -860,6 +863,9 @@ impl MediaService {
             let out = match generated {
                 Ok(o) => o,
                 Err(e) => {
+                    if matches!(e, Error::Internal(_)) {
+                        tracing::error!(job_id = %job.id, error = %e, "3d job generation internal error");
+                    }
                     let (st, label) = if cancel_guard.is_cancelled() {
                         ("cancelled", "Cancelled")
                     } else {
@@ -867,7 +873,7 @@ impl MediaService {
                     };
                     let _ = self
                         .store
-                        .finish_3d_job_terminal(&job.id, st, label, Some(&e.to_string()))
+                        .finish_3d_job_terminal(&job.id, st, label, Some(&e.public_message()))
                         .await;
                     return;
                 }
@@ -878,13 +884,16 @@ impl MediaService {
                 return;
             }
             if let Err(e) = validate_3d_output(&out.format, &out.bytes, req.max_output_bytes) {
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(job_id = %job.id, error = %e, "3d job validation internal error");
+                }
                 let _ = self
                     .store
                     .finish_3d_job_terminal(
                         &job.id,
                         "failed",
                         "Validation failed",
-                        Some(&e.to_string()),
+                        Some(&e.public_message()),
                     )
                     .await;
                 return;
@@ -913,13 +922,16 @@ impl MediaService {
                         saved = Some((aid, vid));
                     }
                     Err(e) => {
+                        if matches!(e, Error::Internal(_)) {
+                            tracing::error!(job_id = %job.id, error = %e, "3d job artifact save internal error");
+                        }
                         let _ = self
                             .store
                             .finish_3d_job_terminal(
                                 &job.id,
                                 "failed",
                                 "Artifact save failed",
-                                Some(&e.to_string()),
+                                Some(&e.public_message()),
                             )
                             .await;
                         return;

@@ -35,7 +35,7 @@
   let tplQuery = $state('');
   let tplCat = $state('All');
   let busy = $state(false);
-  let failure = $state<{ template: WorkflowTemplate; detail: string } | null>(null);
+  let failure = $state.raw<{ template: WorkflowTemplate; detail: string } | null>(null);
   let closed = false;
   let alive = true;
   onDestroy(() => { alive = false; });

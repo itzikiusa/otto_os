@@ -433,13 +433,13 @@ async fn rewrite_metadata_frame(
     version: i16,
 ) -> Result<Vec<u8>> {
     let eps = protocol::metadata_broker_endpoints(frame, version)?;
-    let mut map: HashMap<(String, u16), u16> = HashMap::new();
-    for (host, port) in eps {
-        let lp = shared.ensure_listener(&host, port).await?;
-        map.insert((host, port), lp);
+    let mut map: HashMap<(&str, u16), u16> = HashMap::with_capacity(eps.len());
+    for (host, port) in &eps {
+        let lp = shared.ensure_listener(host, *port).await?;
+        map.insert((host.as_str(), *port), lp);
     }
     protocol::rewrite_metadata(frame, version, |host, port| {
-        let lp = map.get(&(host.to_string(), port)).copied().unwrap_or(port);
+        let lp = map.get(&(host, port)).copied().unwrap_or(port);
         ("127.0.0.1".to_string(), lp)
     })
 }

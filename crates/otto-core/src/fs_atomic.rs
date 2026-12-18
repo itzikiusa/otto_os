@@ -59,12 +59,22 @@ where
 {
     let tmp = sibling_tmp_path(path)?;
     let existing_perms = if mode.is_none() {
-        std::fs::metadata(path).ok().map(|m| m.permissions())
+        std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.permissions())
     } else {
         None
     };
+    #[cfg(unix)]
+    let initial_mode = mode.or_else(|| {
+        use std::os::unix::fs::PermissionsExt;
+        existing_perms.as_ref().map(|p| p.mode() & 0o777)
+    });
+    #[cfg(not(unix))]
+    let initial_mode = mode;
 
-    let mut file = match open_tmp_create_new(&tmp, mode) {
+    let mut file = match open_tmp_create_new(&tmp, initial_mode) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
@@ -72,7 +82,7 @@ where
                     std::fs::create_dir_all(parent)?;
                 }
             }
-            open_tmp_create_new(&tmp, mode)?
+            open_tmp_create_new(&tmp, initial_mode)?
         }
         Err(e) => return Err(e),
     };
@@ -85,7 +95,7 @@ where
             file.set_permissions(std::fs::Permissions::from_mode(m))?;
         }
         if let Some(perms) = existing_perms {
-            let _ = file.set_permissions(perms);
+            file.set_permissions(perms)?;
         }
         file.sync_all()?;
         drop(file);
@@ -274,5 +284,39 @@ mod tests {
         names.sort();
         assert_eq!(names, vec!["config.json", "occupied"]);
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_mode_none_preserves_0600_without_transient_0644_window() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("preserve-0600");
+        let target = dir.join("secret.json");
+        write_atomic_mode(&target, b"{\"secret\":1}", Some(0o600)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Overwrite with `mode: None`: the sibling temp file must ALREADY be
+        // 0o600 inside `f` (before writing any secret bytes), and the final
+        // target must preserve 0o600.
+        write_atomic_with(&target, None, |file| {
+            let tmp_mode = file.metadata()?.permissions().mode() & 0o777;
+            assert_eq!(
+                tmp_mode, 0o600,
+                "temp file should be opened with existing 0o600 mode before write"
+            );
+            file.write_all(b"{\"secret\":2}")
+        })
+        .unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"secret\":2}");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        #[allow(clippy::disallowed_methods)]
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

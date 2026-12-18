@@ -50,9 +50,9 @@
   import type { ideGit as IdeGitSingleton } from './git/ideGitController.svelte';
   import type { IdeGutterHunk } from './git/ideGutterHunks';
   import type { IdeOutlineNode } from './editor/ideLangAnalyzer';
-  let langAnalyzerMod = $state<typeof import('./editor/ideLangAnalyzer') | null>(null);
-  let gutterHunksMod = $state<typeof import('./git/ideGutterHunks') | null>(null);
-  let liveGit = $state<typeof IdeGitSingleton | null>(null);
+  let langAnalyzerMod = $state.raw<typeof import('./editor/ideLangAnalyzer') | null>(null);
+  let gutterHunksMod = $state.raw<typeof import('./git/ideGutterHunks') | null>(null);
+  let liveGit = $state.raw<typeof IdeGitSingleton | null>(null);
   const fastDocKind = (filePath: string, language?: string): string =>
     fastIdeDocKind(filePath, language, langAnalyzerMod?.detectIdeDocKind);
 
@@ -87,8 +87,8 @@
   let everMountedEditor = false;
   let structureOpen = $state(false);
   let clipboardModalOpen = $state(false);
-  let bpEditor = $state<{ path: string; line: number; x: number; y: number } | null>(null);
-  let hunkPopover = $state<{ path: string; hunkIndex: number; x: number; y: number } | null>(null);
+  let bpEditor = $state.raw<{ path: string; line: number; x: number; y: number } | null>(null);
+  let hunkPopover = $state.raw<{ path: string; hunkIndex: number; x: number; y: number } | null>(null);
   let intentionState = $state<{
     path: string; line: number; col: number; x: number; y: number; symbol?: string;
     manifestDep: CmIdeDepsMod.IdeDepItem | null;

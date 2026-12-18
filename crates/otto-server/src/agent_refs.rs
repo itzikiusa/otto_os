@@ -831,8 +831,19 @@ pub(crate) async fn load_candidates(
             wss.sort_by(|a, b| {
                 let ac = prefer == Some(a.0.as_str());
                 let bc = prefer == Some(b.0.as_str());
-                bc.cmp(&ac)
-                    .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+                bc.cmp(&ac).then_with(|| {
+                    if a.1.is_ascii() && b.1.is_ascii() {
+                        for (ab, bb) in a.1.bytes().zip(b.1.bytes()) {
+                            match ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase()) {
+                                std::cmp::Ordering::Equal => continue,
+                                ord => return ord,
+                            }
+                        }
+                        a.1.len().cmp(&b.1.len())
+                    } else {
+                        a.1.to_lowercase().cmp(&b.1.to_lowercase())
+                    }
+                })
             });
             let mut first_err: Option<Error> = None;
             let mut any_ok = false;

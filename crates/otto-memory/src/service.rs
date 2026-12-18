@@ -449,7 +449,7 @@ impl MemoryService {
                 .collect();
             return Ok((links, neighbors));
         }
-        let mut neighbors = Vec::new();
+        let mut neighbors = Vec::with_capacity(links.len());
         for l in &links {
             let other = if l.src_id == id { &l.dst_id } else { &l.src_id };
             match self.get_visible(ws, other, viewer).await {
@@ -512,7 +512,14 @@ impl MemoryService {
         // The search already returned full rows — rank them directly (this used
         // to re-`get` every hit: up to k*4 point queries per search, ~480 per
         // `recall_brief`).
-        let mut hits: Vec<MemoryHit> = Vec::new();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let trimmed_text = text.trim();
+        let keyword_reason_label =
+            (!trimmed_text.is_empty()).then(|| format!("matched \"{trimmed_text}\""));
+        let mut hits: Vec<MemoryHit> = Vec::with_capacity(kw.len());
         for (i, (m, _)) in kw.into_iter().enumerate() {
             let base = 1.0 / (1.0 + i as f32);
             if !q.include_inactive && !m.active {
@@ -561,7 +568,7 @@ impl MemoryService {
             let scope_match =
                 q.story_id.is_some() && q.story_id.as_deref() == m.story_id.as_deref();
             let sig = RerankSignals {
-                recency_days: recency_days_now(&m.updated_at, &m.created_at),
+                recency_days: recency_days_at(&m.updated_at, &m.created_at, now_secs),
                 access_count: m.access_count,
                 confidence: m.confidence,
                 salience: m.salience,
@@ -570,13 +577,9 @@ impl MemoryService {
             let score = rerank_score(base, &sig, q.recency_half_life_days.unwrap_or(30.0));
 
             // Explainability: why did this surface?
-            let mut reasons: Vec<ContextReason> = Vec::new();
-            if !text.trim().is_empty() {
-                reasons.push(ContextReason::new(
-                    "keyword",
-                    format!("matched \"{}\"", text.trim()),
-                    1.0,
-                ));
+            let mut reasons: Vec<ContextReason> = Vec::with_capacity(2);
+            if let Some(ref label) = keyword_reason_label {
+                reasons.push(ContextReason::new("keyword", label.clone(), 1.0));
             }
             if scope_match {
                 reasons.push(ContextReason::new("scope", "same story", 0.15));
@@ -787,16 +790,9 @@ fn push_fenced_inline(out: &mut String, s: &str) {
     }
 }
 
-/// Non-negative elapsed days since `updated_at` (falling back to `created_at`).
-/// Returns `0.0` if neither timestamp parses or if the timestamp is in the future.
-fn recency_days_now(updated_at: &str, created_at: &str) -> f32 {
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    recency_days_at(updated_at, created_at, now_secs)
-}
-
+/// Non-negative elapsed days since `updated_at` (falling back to `created_at`)
+/// relative to `now_secs`. Returns `0.0` if neither timestamp parses or if the
+/// timestamp is in the future.
 fn recency_days_at(updated_at: &str, created_at: &str, now_secs: f64) -> f32 {
     let Some(ts) =
         parse_rfc3339_unix_secs(updated_at).or_else(|| parse_rfc3339_unix_secs(created_at))

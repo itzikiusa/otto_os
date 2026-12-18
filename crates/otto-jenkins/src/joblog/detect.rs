@@ -315,15 +315,15 @@ impl Detect<'_> {
             if len < 2 {
                 return None;
             }
-            let mut order: Vec<String> = Vec::new();
-            let mut steps: BTreeMap<String, Value> = BTreeMap::new();
+            let mut order: Vec<&str> = Vec::new();
+            let mut steps: BTreeMap<&str, Value> = BTreeMap::new();
             let mut image: Option<String> = None;
             for (k, s) in self.l[i..i + len].iter().enumerate() {
                 let s = s.trim_start();
                 let (id, rest) = s.split_once(' ').unwrap_or((s, ""));
                 let n = self.line_no(i + k);
-                let st = steps.entry(id.to_string()).or_insert_with(|| {
-                    order.push(id.to_string());
+                let st = steps.entry(id).or_insert_with(|| {
+                    order.push(id);
                     json!({ "id": id.trim_start_matches('#'), "name": "", "instruction": "", "cached": false, "done": false, "error": false, "lines": [n, n + 1] })
                 });
                 st["lines"][1] = (n + 1).into();

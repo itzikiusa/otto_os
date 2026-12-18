@@ -517,7 +517,7 @@ fn step_at(
         let ready = st.oversize_pending
             && st
                 .last_oversize_at
-                .is_none_or(|t| now.duration_since(t) >= OVERSIZE_COOLDOWN);
+                .is_none_or(|t| now.saturating_duration_since(t) >= OVERSIZE_COOLDOWN);
         if !ready {
             return None;
         }
@@ -540,7 +540,7 @@ fn step_at(
     }
     let delta = match st.tailer.poll_raw_up_to(
         source_len,
-        TAIL_RECORD_CAP.saturating_sub(st.folder.record_count() - st.first),
+        TAIL_RECORD_CAP.saturating_sub(st.folder.record_count().saturating_sub(st.first)),
     ) {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return rewindow(opts, live, st),
@@ -593,7 +593,7 @@ fn step_at(
         && !needs_refold
         && st
             .last_oversize_at
-            .is_some_and(|t| now.duration_since(t) < OVERSIZE_COOLDOWN)
+            .is_some_and(|t| now.saturating_duration_since(t) < OVERSIZE_COOLDOWN)
     {
         st.oversize_pending = true;
         return None;
@@ -632,7 +632,7 @@ fn fallback_step(
     last: &mut Instant,
     now: Instant,
 ) -> Option<Step> {
-    if now.duration_since(*last) < FALLBACK_REFRESH {
+    if now.saturating_duration_since(*last) < FALLBACK_REFRESH {
         return None;
     }
     *last = now;
@@ -680,7 +680,7 @@ async fn run(ctx: ServerCtx, session: Session, live: Arc<Live>) {
     let mut exited_since: Option<Instant> = None;
     let mut last_live: Option<ScreenParts> = None;
     let mut last_screen_rev: Option<(u64, u64)> = None;
-    let mut last_branch_at = Instant::now() - BRANCH_EVERY;
+    let mut last_branch_at: Option<Instant> = None;
     let mut branch: Option<String> = None;
     let cwd = PathBuf::from(
         session
@@ -705,8 +705,8 @@ async fn run(ctx: ServerCtx, session: Session, live: Arc<Live>) {
         // its revision (avoids locking + walking idle grids every 700 ms).
         if let Some(h) = ctx.manager.live_handle(&sid) {
             let mut branch_changed = false;
-            if last_branch_at.elapsed() >= BRANCH_EVERY {
-                last_branch_at = Instant::now();
+            if last_branch_at.is_none_or(|t| t.elapsed() >= BRANCH_EVERY) {
+                last_branch_at = Some(Instant::now());
                 let cwd = cwd.clone();
                 let next_branch = blocking(move || git_branch(&cwd)).await;
                 branch_changed = next_branch != branch;
@@ -1053,11 +1053,7 @@ pub fn live_draft(rows: &[String]) -> String {
     let mut text = out.join("\n");
     if text.len() > LIVE_CAP {
         let cut = text.len() - LIVE_CAP;
-        let at = text
-            .char_indices()
-            .map(|(i, _)| i)
-            .find(|&i| i >= cut)
-            .unwrap_or(text.len());
+        let at = text.ceil_char_boundary(cut);
         text = format!("…{}", &text[at..]);
     }
     text

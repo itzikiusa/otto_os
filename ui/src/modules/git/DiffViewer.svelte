@@ -695,7 +695,7 @@
         patchVs(patch, batch.d);
         // A push that kept a file's +/− counts: the loaded patch is not the one marked viewed.
         const stale = prMode && viewedStorageKey && diff.whitespace_ignored !== true ? staleViewed(viewedStorageKey, diff.files, viewed, batch.loaded, byPath) : [];
-        if (stale.length > 0) { const staleSet = new Set(stale); viewedRaw = { for: diff, key: stateKey, v: new Set([...viewed].filter((p) => !staleSet.has(p))) }; }
+        if (stale.length > 0) { const nextV = new Set(viewed); for (let i = 0; i < stale.length; i++) nextV.delete(stale[i]); viewedRaw = { for: diff, key: stateKey, v: nextV }; }
       });
     }
   }

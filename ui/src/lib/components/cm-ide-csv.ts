@@ -210,10 +210,14 @@ export function detectCsvDelimiter(sampleText: string, filePath = ''): CsvDelimi
   let bestDelim: CsvDelimiter = ',';
   let bestScore = -1;
   for (const delim of CANDIDATE_DELIMITERS) {
-    const counts = records.map((ln) => parseCsvLineSpans(ln, delim, 0).length);
-    const minCols = Math.min(...counts);
-    const maxCols = Math.max(...counts);
-    if (minCols <= 1) continue;
+    let minCols = Infinity;
+    let maxCols = 0;
+    for (let i = 0; i < records.length; i++) {
+      const c = parseCsvLineSpans(records[i], delim, 0).length;
+      if (c < minCols) minCols = c;
+      if (c > maxCols) maxCols = c;
+    }
+    if (minCols <= 1 || minCols === Infinity) continue;
     const consistentBonus = minCols === maxCols ? 100 : 0;
     const score = consistentBonus + minCols * 4 - (maxCols - minCols);
     if (score > bestScore) {

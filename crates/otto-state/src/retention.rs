@@ -463,7 +463,7 @@ impl RetentionRepo {
         let mut total = 0u64;
         for (item, newest) in items {
             let idle = newest.as_deref().is_none_or(|n| n < idle_cutoff);
-            let bound = if idle {
+            let bound = if idle || keep <= 0 {
                 cutoff.to_string()
             } else {
                 let boundary: Option<String> = sqlx::query_scalar(
@@ -471,7 +471,7 @@ impl RetentionRepo {
                      ORDER BY ts DESC LIMIT 1 OFFSET ?",
                 )
                 .bind(&item)
-                .bind(keep - 1)
+                .bind(keep.saturating_sub(1))
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(dberr("retention: work_events boundary"))?;

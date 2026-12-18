@@ -255,7 +255,7 @@ fn safe_log_path(log_dir: &Path, selected: &str, files: &[LogFileEntry]) -> Resu
 /// older files are left out and `truncated` is set. `next_offset` is the byte
 /// position in the NEWEST file, so a client can follow it with `mode=since`.
 fn read_all_files(log_dir: &Path, files: &[LogFileEntry]) -> Result<Chunk, Error> {
-    let mut parts: Vec<(String, String)> = Vec::new();
+    let mut parts: Vec<(&str, String)> = Vec::with_capacity(files.len());
     let mut budget = MAX_CONTENT_BYTES;
     let mut truncated = false;
     let mut next_offset = 0u64;
@@ -272,14 +272,19 @@ fn read_all_files(log_dir: &Path, files: &[LogFileEntry]) -> Result<Chunk, Error
         }
         budget = budget.saturating_sub(chunk.content.len() as u64);
         truncated |= chunk.truncated;
-        parts.push((file.name.clone(), chunk.content));
+        parts.push((file.name.as_str(), chunk.content));
     }
-    let mut out = String::new();
+    use std::fmt::Write as _;
+    let total_len: usize = parts
+        .iter()
+        .map(|(name, content)| name.len() + content.len() + 14)
+        .sum();
+    let mut out = String::with_capacity(total_len);
     for (name, content) in parts.iter().rev() {
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(&format!("===== {name} =====\n"));
+        let _ = writeln!(out, "===== {name} =====");
         out.push_str(content);
     }
     Ok(Chunk {
@@ -293,12 +298,20 @@ fn read_all_files(log_dir: &Path, files: &[LogFileEntry]) -> Result<Chunk, Error
 /// The last `lines` lines, reading at most `MAX_CONTENT_BYTES` from the end.
 fn tail_lines(path: &Path, lines: usize) -> std::io::Result<Chunk> {
     let mut chunk = read_capped(path, 0, MAX_CONTENT_BYTES)?;
-    let parts: Vec<&str> = chunk.content.split_inclusive('\n').collect();
-    let start = parts.len().saturating_sub(lines);
-    if start > 0 {
-        let dropped: usize = parts[..start].iter().map(|p| p.len()).sum();
+    if chunk.content.is_empty() {
+        return Ok(chunk);
+    }
+    let dropped = if lines == 0 {
+        chunk.content.len()
+    } else {
+        let body = chunk.content.strip_suffix('\n').unwrap_or(&chunk.content);
+        body.rmatch_indices('\n')
+            .nth(lines - 1)
+            .map_or(0, |(idx, _)| idx + 1)
+    };
+    if dropped > 0 {
         chunk.offset += dropped as u64;
-        chunk.content = parts[start..].concat();
+        chunk.content.drain(..dropped);
     }
     Ok(chunk)
 }

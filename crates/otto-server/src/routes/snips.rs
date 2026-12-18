@@ -282,7 +282,7 @@ pub(crate) async fn store_snip(ctx: &ServerCtx, bytes: &[u8], source: &str) -> R
 async fn prune_old(ctx: &ServerCtx) {
     let now_s = Utc::now().timestamp();
     let last = LAST_PRUNE.load(Ordering::Relaxed);
-    if now_s - last < PRUNE_EVERY_SECS
+    if now_s.saturating_sub(last) < PRUNE_EVERY_SECS
         || LAST_PRUNE
             .compare_exchange(last, now_s, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -290,9 +290,13 @@ async fn prune_old(ctx: &ServerCtx) {
         return;
     }
     let cutoff = Utc::now() - chrono::Duration::days(RETENTION_DAYS);
-    let cutoff_sys =
-        std::time::SystemTime::now() - Duration::from_secs(60 * 60 * 24 * RETENTION_DAYS as u64);
-    let pending_cutoff = std::time::SystemTime::now() - Duration::from_secs(60 * 60);
+    let now_sys = std::time::SystemTime::now();
+    let cutoff_sys = now_sys
+        .checked_sub(Duration::from_secs(60 * 60 * 24 * RETENTION_DAYS as u64))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let pending_cutoff = now_sys
+        .checked_sub(Duration::from_secs(60 * 60))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
     let Ok(mut entries) = tokio::fs::read_dir(snips_dir(ctx)).await else {
         return;
     };

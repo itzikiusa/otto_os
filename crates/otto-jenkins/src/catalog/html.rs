@@ -340,7 +340,7 @@ fn anchors(html: &str, marker: &str) -> Vec<usize> {
 pub fn steps(html: &str) -> Vec<HtmlStep> {
     let advanced_at = html.find("steps-box advanced").unwrap_or(html.len());
     let at = anchors(html, "<dt class=\"step-title");
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(at.len().saturating_sub(1));
     for w in at.windows(2) {
         let (start, end) = (w[0], w[1]);
         let Some(dt_end) = html[start..end].find("</dt>").map(|p| start + p) else {
@@ -362,15 +362,19 @@ pub fn steps(html: &str) -> Vec<HtmlStep> {
             params: Vec::new(),
             advanced: start > advanced_at,
         };
-        let body = dt_end + "</dt>".len();
-        if html[body..end].starts_with("<dd") {
-            let inner = html[body..end].find('>').map_or(end, |g| body + g + 1);
-            for el in children(html, inner, end) {
-                let text = &html[el.inner.0..el.inner.1];
-                if el.name == "div" && has_class(el.open, "help") && step.doc.is_empty() {
-                    step.doc = cap(to_markdown(text), STEP_DOC_MAX);
-                } else if el.name == "dl" && has_class(el.open, "help-list") {
-                    params(html, &el, has_class(el.open, "mandatory"), &mut step.params);
+        let body = dt_end.saturating_add("</dt>".len());
+        if let Some(rest) = html.get(body..end) {
+            if rest.starts_with("<dd") {
+                let inner = rest.find('>').map_or(end, |g| body + g + 1);
+                for el in children(html, inner, end) {
+                    let Some(text) = html.get(el.inner.0..el.inner.1) else {
+                        continue;
+                    };
+                    if el.name == "div" && has_class(el.open, "help") && step.doc.is_empty() {
+                        step.doc = cap(to_markdown(text), STEP_DOC_MAX);
+                    } else if el.name == "dl" && has_class(el.open, "help-list") {
+                        params(html, &el, has_class(el.open, "mandatory"), &mut step.params);
+                    }
                 }
             }
         }
@@ -389,8 +393,13 @@ pub fn globals(html: &str) -> (Vec<Named>, Vec<Named>) {
     };
     let at = anchors(&html[root..], "<dt id=\"");
     for w in at.windows(2) {
-        let entry = &html[root + w[0]..root + w[1]];
-        let Some(name) = entry["<dt id=\"".len()..].split('"').next() else {
+        let Some(entry) = html.get(root + w[0]..root + w[1]) else {
+            continue;
+        };
+        let Some(name) = entry
+            .strip_prefix("<dt id=\"")
+            .and_then(|s| s.split('"').next())
+        else {
             continue;
         };
         let body = entry.split_once("<dd>").map_or("", |(_, b)| b);

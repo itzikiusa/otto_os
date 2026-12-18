@@ -120,7 +120,7 @@ pub(crate) async fn read_stdout_capped(
             cut = Cut::Overflow;
         }
         if cut != Cut::None {
-            if let Some(pid) = kill_pid {
+            if let Some(pid) = kill_pid.filter(|&p| p > 1) {
                 // SAFETY: signalling the process group we created with
                 // `process_group(0)`; ESRCH (already gone) is ignored.
                 unsafe {
@@ -153,6 +153,9 @@ pub(crate) async fn read_stderr_capped(
 /// children it forked), give it 2 s to unwind — git removes `index.lock` on
 /// SIGTERM — then SIGKILL whatever is left.
 pub(crate) async fn kill_group(pid: libc::pid_t) {
+    if pid <= 1 {
+        return;
+    }
     // SAFETY: signalling a process group we created ourselves with
     // `process_group(0)`; ESRCH (already gone and reaped) is ignored.
     unsafe {

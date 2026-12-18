@@ -5,6 +5,7 @@
 // module started for itself (a pull request's agent, a connection's
 // diagnosis, a DB assist…) fold into their own group. Pure — unit-tested in
 // unit/threadsOrigins.test.ts.
+import { getCollator } from '../../lib/intlCache.ts';
 import type { Session } from '../../lib/api/types';
 import { BACKGROUND_SOURCES, delegatedParentId } from '../../lib/stores/sessionBuckets';
 
@@ -71,7 +72,7 @@ export interface OriginGroup {
   items: Session[];
 }
 
-const byRecent = (a: Session, b: Session): number => b.last_active_at.localeCompare(a.last_active_at);
+const byRecent = (a: Session, b: Session): number => getCollator().compare(b.last_active_at, a.last_active_at);
 
 /** The folded groups for the non-main threads of `list`: "Agent runs" first,
  *  then one group per helper label. Empty groups are left out. */

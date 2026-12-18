@@ -1498,7 +1498,11 @@ fn pick_account(
     let mut owning = mine.into_iter().filter(|a| {
         a.namespace.as_deref().is_some_and(|ns| {
             let ns = ns.trim().trim_matches('/').to_ascii_lowercase();
-            !ns.is_empty() && (owner == ns || owner.starts_with(&format!("{ns}/")))
+            !ns.is_empty()
+                && (owner == ns
+                    || owner
+                        .strip_prefix(ns.as_str())
+                        .is_some_and(|rest| rest.starts_with('/')))
         })
     });
     // Several owning accounts under ONE login (e.g. a re-added token) are the
@@ -1706,7 +1710,10 @@ pub(crate) async fn refresh_remote(s: &dyn GitCtx, repo: Repo) -> Result<Repo> {
     collaborators_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|key, _| !key.starts_with(&format!("{}\u{1f}", repo.id)));
+        .retain(|key, _| {
+            !key.strip_prefix(repo.id.as_str())
+                .is_some_and(|rest| rest.starts_with('\u{1f}'))
+        });
     // The recorded remote is also the identity approved when this account was
     // bound. Refreshing metadata must never silently transfer that approval to
     // another forge (including a same-provider, same-project namesake).

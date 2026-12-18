@@ -116,7 +116,7 @@ pub fn extract_codex_ids(html: &str) -> Vec<String> {
             && inner.len() > 4
             && inner.chars().nth(4).is_some_and(|c| c.is_ascii_digit())
             && inner.chars().all(is_id_char)
-            && !out.contains(&inner.to_string())
+            && !out.iter().any(|existing| existing == inner)
         {
             out.push(inner.to_string());
         }

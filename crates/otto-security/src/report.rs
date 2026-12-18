@@ -265,6 +265,7 @@ fn normalize(root: &Path, path: &str, check: Check, issue: Issue) -> Finding {
             steps: Vec::new(),
             truncated: false,
         }),
+        suppressions: Vec::new(),
     }
 }
 
@@ -615,6 +616,7 @@ mod tests {
             relevance,
             mitigation_reason: None,
             reachability: None,
+            suppressions: Vec::new(),
         };
         let mut findings = vec![
             make(

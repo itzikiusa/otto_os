@@ -758,11 +758,13 @@ pub fn bump_manifest_version_in_place_scoped(
         "package.json" => {
             let items = parse_package_json(content);
             let hit = items.iter().find(|i| i.name == module)?;
-            let line = content.lines().nth((hit.version_line - 1) as usize)?;
+            let line = content
+                .lines()
+                .nth(hit.version_line.saturating_sub(1) as usize)?;
             let cur_slice: String = line
                 .chars()
-                .skip((hit.version_col - 1) as usize)
-                .take((hit.version_end_col - hit.version_col) as usize)
+                .skip(hit.version_col.saturating_sub(1) as usize)
+                .take(hit.version_end_col.saturating_sub(hit.version_col) as usize)
                 .collect();
             let prefix = if cur_slice.starts_with('^') {
                 "^"

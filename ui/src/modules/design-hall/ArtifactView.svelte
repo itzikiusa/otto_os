@@ -88,7 +88,7 @@
   let mirrorRefused = $state(false);
   let adopting = $state(false);
   /** An older version shown alone in the stage (read-only). */
-  let viewing = $state<Viewing | null>(null);
+  let viewing = $state.raw<Viewing | null>(null);
 
   const vlist = new VersionList();
   const comments = $derived(commentsFor(id)); // review comments: the stage's pins + the Comments tab

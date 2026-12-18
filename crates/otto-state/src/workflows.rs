@@ -80,6 +80,25 @@ fn parse_graph(s: &str) -> Result<WorkflowGraph> {
     serde_json::from_str(s).map_err(|e| Error::Internal(format!("bad workflow graph: {e}")))
 }
 
+const WORKFLOW_COLS: &str = "id, workspace_id, name, description, instructions, graph_json, \
+    created_by, created_at, updated_at, version, on_restart, origin, origin_ref";
+
+const WORKFLOW_W_COLS: &str = "w.id, w.workspace_id, w.name, w.description, w.instructions, \
+    w.graph_json, w.created_by, w.created_at, w.updated_at, w.version, w.on_restart, w.origin, \
+    w.origin_ref";
+
+const WORKFLOW_VERSION_COLS: &str = "id, workflow_id, version, name, description, instructions, \
+    graph_json, note, on_restart, created_by, created_at";
+
+const WORKFLOW_RUN_COLS: &str = "id, workflow_id, workspace_id, status, input_json, nodes_json, \
+    error, started_at, finished_at, rev, waiting_approval, approval_node_id, approved_by, \
+    created_by, approval_note, approved_at, workflow_version, resume_attempts, overview_json, \
+    hold_json, limits_json";
+
+const ACTIVE_RUN_SUB_COLS: &str = "id, workflow_id, workspace_id, status, started_at, \
+    progress_json, CASE WHEN progress_json IS NULL THEN nodes_json END AS nodes_json, \
+    waiting_approval, overview_json, rev, input_json, created_by";
+
 fn row_to_workflow(r: &sqlx::sqlite::SqliteRow) -> Result<Workflow> {
     Ok(Workflow {
         id: r.get("id"),
@@ -708,7 +727,8 @@ impl WorkflowsRepo {
         .await
         .map_err(dberr("create workflow"))?;
         Self::snapshot_live(tx, &id, "initial", Some(created_by), None).await?;
-        let row = sqlx::query("SELECT * FROM workflows WHERE id=?")
+        let wf_sql = format!("SELECT {WORKFLOW_COLS} FROM workflows WHERE id=?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(wf_sql.as_str()))
             .bind(&id)
             .fetch_one(&mut **tx)
             .await
@@ -717,7 +737,8 @@ impl WorkflowsRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<Workflow> {
-        let r = sqlx::query("SELECT * FROM workflows WHERE id = ?")
+        let sql = format!("SELECT {WORKFLOW_COLS} FROM workflows WHERE id = ?");
+        let r = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -726,12 +747,14 @@ impl WorkflowsRepo {
     }
 
     pub async fn list(&self, ws: &Id) -> Result<Vec<Workflow>> {
-        let rows =
-            sqlx::query("SELECT * FROM workflows WHERE workspace_id = ? ORDER BY updated_at DESC")
-                .bind(ws)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("workflows"))?;
+        let sql = format!(
+            "SELECT {WORKFLOW_COLS} FROM workflows WHERE workspace_id = ? ORDER BY updated_at DESC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(ws)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("workflows"))?;
         rows.iter().map(row_to_workflow).collect()
     }
 
@@ -741,15 +764,16 @@ impl WorkflowsRepo {
     /// channel must never start workspace B's workflow — running as B's
     /// creator, posting A's channel content into B's run (S3-03).
     pub async fn find_by_name(&self, name: &str, workspace_id: &Id) -> Result<Option<Workflow>> {
-        let row = sqlx::query(
-            "SELECT * FROM workflows WHERE name = ? COLLATE NOCASE AND workspace_id = ?
-             ORDER BY updated_at DESC LIMIT 1",
-        )
-        .bind(name.trim())
-        .bind(workspace_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(dberr("find workflow by name"))?;
+        let sql = format!(
+            "SELECT {WORKFLOW_COLS} FROM workflows WHERE name = ? COLLATE NOCASE AND workspace_id = ?
+             ORDER BY updated_at DESC LIMIT 1"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(name.trim())
+            .bind(workspace_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(dberr("find workflow by name"))?;
         row.map(|r| row_to_workflow(&r)).transpose()
     }
 
@@ -1039,20 +1063,27 @@ impl WorkflowsRepo {
         workspace_id: &Id,
         origin_ref: Option<&str>,
     ) -> Result<Option<(Workflow, WorkflowRun)>> {
-        let wf = sqlx::query(
-            "SELECT w.* FROM workflows w WHERE w.workspace_id=? AND w.origin='goal'
+        let wf_sql = format!(
+            "SELECT {WORKFLOW_W_COLS} FROM workflows w WHERE w.workspace_id=? AND w.origin='goal'
              AND w.origin_ref=? AND EXISTS(SELECT 1 FROM workflow_runs WHERE workflow_id=w.id)
-             ORDER BY w.created_at DESC LIMIT 1",
-        )
-        .bind(workspace_id)
-        .bind(origin_ref)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(dberr("find continued goal"))?;
+             ORDER BY w.created_at DESC LIMIT 1"
+        );
+        let wf = sqlx::query(sqlx::AssertSqlSafe(wf_sql.as_str()))
+            .bind(workspace_id)
+            .bind(origin_ref)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(dberr("find continued goal"))?;
         let Some(wf) = wf else { return Ok(None) };
         let wf = row_to_workflow(&wf)?;
-        let run = sqlx::query("SELECT * FROM workflow_runs WHERE workflow_id=? ORDER BY started_at DESC,id DESC LIMIT 1")
-            .bind(&wf.id).fetch_one(conn).await.map_err(dberr("find continued run"))?;
+        let run_sql = format!(
+            "SELECT {WORKFLOW_RUN_COLS} FROM workflow_runs WHERE workflow_id=? ORDER BY started_at DESC,id DESC LIMIT 1"
+        );
+        let run = sqlx::query(sqlx::AssertSqlSafe(run_sql.as_str()))
+            .bind(&wf.id)
+            .fetch_one(conn)
+            .await
+            .map_err(dberr("find continued run"))?;
         Ok(Some((wf, row_to_run(&run)?)))
     }
 
@@ -1177,7 +1208,8 @@ impl WorkflowsRepo {
             ));
         }
         crate::workflow_progress::publish_nodes(tx, &id, "[]").await?;
-        let row = sqlx::query("SELECT * FROM workflow_runs WHERE id=?")
+        let run_sql = format!("SELECT {WORKFLOW_RUN_COLS} FROM workflow_runs WHERE id=?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(run_sql.as_str()))
             .bind(&id)
             .fetch_one(&mut **tx)
             .await
@@ -1186,7 +1218,8 @@ impl WorkflowsRepo {
     }
 
     pub async fn get_run(&self, id: &Id) -> Result<WorkflowRun> {
-        let r = sqlx::query("SELECT * FROM workflow_runs WHERE id = ?")
+        let sql = format!("SELECT {WORKFLOW_RUN_COLS} FROM workflow_runs WHERE id = ?");
+        let r = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -1197,7 +1230,8 @@ impl WorkflowsRepo {
     /// Read the raw hold with the run it describes so Resume compares the
     /// exact hold while unrelated progress revisions can still advance.
     pub async fn run_with_hold_snapshot(&self, id: &Id) -> Result<(WorkflowRun, Option<String>)> {
-        let row = sqlx::query("SELECT * FROM workflow_runs WHERE id=?")
+        let sql = format!("SELECT {WORKFLOW_RUN_COLS} FROM workflow_runs WHERE id=?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -1447,10 +1481,10 @@ impl WorkflowsRepo {
                     r.started_at, COALESCE(r.progress_json, r.nodes_json) AS nodes_json,
                     r.waiting_approval, r.overview_json, r.rev, r.input_json, r.created_by,
                     w.name AS workflow_name, w.graph_json
-             FROM (SELECT * FROM workflow_runs
+             FROM (SELECT {ACTIVE_RUN_SUB_COLS} FROM workflow_runs
                    WHERE workspace_id = ?1 AND status IN ('pending','running')
                    UNION ALL
-                   SELECT * FROM workflow_runs INDEXED BY idx_workflow_runs_ws_attention
+                   SELECT {ACTIVE_RUN_SUB_COLS} FROM workflow_runs INDEXED BY idx_workflow_runs_ws_attention
                    WHERE workspace_id = ?1 AND (status = 'running' OR hold_json IS NOT NULL)
                      AND {HOLD_SQL}) r
              JOIN workflows w ON w.id = r.workflow_id
@@ -1586,13 +1620,14 @@ impl WorkflowsRepo {
 
     /// All versions of a workflow, newest first.
     pub async fn list_versions(&self, workflow_id: &Id) -> Result<Vec<WorkflowVersion>> {
-        let rows = sqlx::query(
-            "SELECT * FROM workflow_versions WHERE workflow_id = ? ORDER BY version DESC",
-        )
-        .bind(workflow_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list versions"))?;
+        let sql = format!(
+            "SELECT {WORKFLOW_VERSION_COLS} FROM workflow_versions WHERE workflow_id = ? ORDER BY version DESC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(workflow_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list versions"))?;
         rows.iter().map(row_to_version).collect()
     }
 
@@ -1626,9 +1661,16 @@ impl WorkflowsRepo {
         before: Option<i64>,
         limit: i64,
     ) -> Result<Vec<WorkflowVersion>> {
-        let rows = sqlx::query("SELECT * FROM workflow_versions WHERE workflow_id=? AND version<? ORDER BY version DESC LIMIT ?")
-            .bind(workflow_id).bind(before.unwrap_or(i64::MAX)).bind(limit.clamp(1,100))
-            .fetch_all(&self.pool).await.map_err(dberr("workflow version page"))?;
+        let sql = format!(
+            "SELECT {WORKFLOW_VERSION_COLS} FROM workflow_versions WHERE workflow_id=? AND version<? ORDER BY version DESC LIMIT ?"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(workflow_id)
+            .bind(before.unwrap_or(i64::MAX))
+            .bind(limit.clamp(1, 100))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("workflow version page"))?;
         rows.iter().map(row_to_version).collect()
     }
 
@@ -1638,13 +1680,15 @@ impl WorkflowsRepo {
         workflow_id: &Id,
         version: i64,
     ) -> Result<Option<WorkflowVersion>> {
-        let row =
-            sqlx::query("SELECT * FROM workflow_versions WHERE workflow_id = ? AND version = ?")
-                .bind(workflow_id)
-                .bind(version)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(dberr("get version"))?;
+        let sql = format!(
+            "SELECT {WORKFLOW_VERSION_COLS} FROM workflow_versions WHERE workflow_id = ? AND version = ?"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(workflow_id)
+            .bind(version)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(dberr("get version"))?;
         row.map(|r| row_to_version(&r)).transpose()
     }
 
@@ -2507,28 +2551,30 @@ impl WorkflowsRepo {
         workspace_id: &Id,
         origin_ref: &str,
     ) -> Result<Option<Workflow>> {
-        let row = sqlx::query(
-            "SELECT * FROM workflows WHERE workspace_id = ? AND origin_ref = ? AND origin = 'goal'
-             ORDER BY created_at DESC LIMIT 1",
-        )
-        .bind(workspace_id)
-        .bind(origin_ref)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(dberr("goal by origin"))?;
+        let sql = format!(
+            "SELECT {WORKFLOW_COLS} FROM workflows WHERE workspace_id = ? AND origin_ref = ? AND origin = 'goal'
+             ORDER BY created_at DESC LIMIT 1"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(workspace_id)
+            .bind(origin_ref)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(dberr("goal by origin"))?;
         row.as_ref().map(row_to_workflow).transpose()
     }
 
     /// The workflow's newest run.
     pub async fn latest_run_of(&self, workflow_id: &Id) -> Result<Option<WorkflowRun>> {
-        let row = sqlx::query(
-            "SELECT * FROM workflow_runs WHERE workflow_id = ?
-             ORDER BY started_at DESC, id DESC LIMIT 1",
-        )
-        .bind(workflow_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(dberr("latest run"))?;
+        let sql = format!(
+            "SELECT {WORKFLOW_RUN_COLS} FROM workflow_runs WHERE workflow_id = ?
+             ORDER BY started_at DESC, id DESC LIMIT 1"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(workflow_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(dberr("latest run"))?;
         row.as_ref().map(row_to_run).transpose()
     }
 

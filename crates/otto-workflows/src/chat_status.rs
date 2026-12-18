@@ -387,11 +387,11 @@ fn budget_deliverable_lines(deliv_lines: &[String], max_chars: usize) -> Vec<Str
     if joined_chars(deliv_lines) <= max_chars {
         return deliv_lines.to_vec();
     }
-    let mut kept: Vec<String> = Vec::new();
+    let mut kept: Vec<String> = Vec::with_capacity(deliv_lines.len());
     let mut used: usize = 0;
     for (idx, line) in deliv_lines.iter().enumerate() {
         let sep = usize::from(!kept.is_empty());
-        let remaining_after = deliv_lines.len() - 1 - idx;
+        let remaining_after = deliv_lines.len().saturating_sub(idx + 1);
         let fold_reserve = if remaining_after > 0 { 28 } else { 0 };
         let avail = max_chars.saturating_sub(used + sep + fold_reserve);
         if avail < 16 {
@@ -479,7 +479,10 @@ fn budget_goal_block(
             continue;
         }
         // Reserve room for an "… N earlier rounds" line if earlier rounds remain.
-        let earlier_after_this = actual_rounds.len() - 1 - idx + pre_omitted;
+        let earlier_after_this = actual_rounds
+            .len()
+            .saturating_sub(idx + 1)
+            .saturating_add(pre_omitted);
         let fold_reserve = if earlier_after_this > 0 { 24 } else { 0 };
         let avail = remaining.saturating_sub(fold_reserve);
         if line.chars().count() <= avail {

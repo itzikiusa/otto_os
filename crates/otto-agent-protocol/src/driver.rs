@@ -396,10 +396,7 @@ pub fn drop_unsupported_effort(
 /// ~2 KB (cut on a char boundary), `None` when empty.
 pub fn tool_error(text: &str) -> Option<String> {
     let t = text.trim();
-    let mut end = t.len().min(2048);
-    while !t.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = t.floor_char_boundary(t.len().min(2048));
     (!t.is_empty()).then(|| t[..end].to_string())
 }
 
@@ -817,8 +814,7 @@ pub trait StructuredDriver: Send + 'static {
     /// (`Box<RawValue>`), skipping the intermediate `serde_json::Value` DOM on
     /// the 250 ms holder checkpoint path.
     fn snapshot_state_raw(&self) -> Box<serde_json::value::RawValue> {
-        serde_json::value::to_raw_value(&self.snapshot_state())
-            .unwrap_or_else(|_| serde_json::value::RawValue::from_string("null".into()).unwrap())
+        serde_json::value::to_raw_value(&self.snapshot_state()).unwrap_or_default()
     }
 
     /// Restore live protocol state captured by [`Self::snapshot_state`].

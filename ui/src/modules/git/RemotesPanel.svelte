@@ -94,7 +94,7 @@
   // G-206: one add form (name, URL, optional push URL); a rejected add keeps
   // what was typed. G-207: Test runs a non-prompting ls-remote first.
   let form = $state({ name: '', url: '', push: '' });
-  let check = $state<RemoteCheckResp | 'busy' | null>(null);
+  let check = $state.raw<RemoteCheckResp | 'busy' | null>(null);
   const CHECK_TEXT: Record<string, string> = {
     reachable: 'Reachable',
     auth: 'Needs sign-in or access',

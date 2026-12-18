@@ -27,11 +27,27 @@
   const PAD = 3;
   const cur = $derived(current ?? values.length - 1);
 
+  const stats = $derived.by(() => {
+    let min = Infinity;
+    let max = -Infinity;
+    let first: number | null = null;
+    let last: number | null = null;
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      if (v == null || !Number.isFinite(v)) continue;
+      if (first === null) first = v;
+      last = v;
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    if (first === null || last === null) return null;
+    return { min, max, first, last };
+  });
+
   const geom = $derived.by(() => {
-    const nums = values.filter((v): v is number => v != null && Number.isFinite(v));
-    if (nums.length === 0) return null;
-    let lo = Math.min(...nums);
-    let hi = Math.max(...nums);
+    if (!stats) return null;
+    let lo = stats.min;
+    let hi = stats.max;
     if (lo === hi) {
       lo -= 1;
       hi += 1;
@@ -57,11 +73,8 @@
   });
 
   const summary = $derived.by(() => {
-    const nums = values.filter((v): v is number => v != null && Number.isFinite(v));
-    if (nums.length === 0) return `${name}: no data`;
-    const first = nums[0];
-    const last = nums[nums.length - 1];
-    return `${name} over ${values.length} reports: from ${format(first)} to ${format(last)} (low ${format(Math.min(...nums))}, high ${format(Math.max(...nums))})`;
+    if (!stats) return `${name}: no data`;
+    return `${name} over ${values.length} reports: from ${format(stats.first)} to ${format(stats.last)} (low ${format(stats.min)}, high ${format(stats.max)})`;
   });
 </script>
 

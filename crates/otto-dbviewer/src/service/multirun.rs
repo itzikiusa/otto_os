@@ -930,12 +930,13 @@ impl DbViewerService {
                 });
             }
         }
-        let computed_hash: String = hasher
-            .finalize()
-            .iter()
-            .take(16)
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = hasher.finalize();
+        let mut computed_hash = String::with_capacity(32);
+        for &b in &digest[..16] {
+            computed_hash.push(HEX[(b >> 4) as usize] as char);
+            computed_hash.push(HEX[(b & 0x0f) as usize] as char);
+        }
 
         if let Some(expected) = req.plan_hash.as_deref().filter(|h| !h.is_empty()) {
             if expected != computed_hash {
@@ -1155,10 +1156,13 @@ impl DbViewerService {
         let statement = match template.render_for_target(&values, applied.as_deref()) {
             Ok((s, _, _)) => s,
             Err(e) => {
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(error = %e, "multirun render internal error");
+                }
                 let mut j = lock(job);
                 j.bump(idx);
                 j.items[idx].view.status = RunStatus::Failed;
-                j.items[idx].view.error = Some(e.to_string());
+                j.items[idx].view.error = Some(e.public_message());
                 if j.stop_on_error {
                     j.stopping = true;
                 }
@@ -1227,13 +1231,16 @@ impl DbViewerService {
                     keep = Some(res);
                 }
                 Err(e) => {
+                    if matches!(e, Error::Internal(_)) {
+                        tracing::error!(error = %e, "multirun item internal error");
+                    }
                     if cancelled {
                         it.view.status = RunStatus::Cancelled;
                     } else {
                         failed = true;
                         it.view.status = RunStatus::Failed;
                     }
-                    it.view.error = Some(e.to_string());
+                    it.view.error = Some(e.public_message());
                 }
             }
         }

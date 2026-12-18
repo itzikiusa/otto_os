@@ -95,7 +95,8 @@ export function previewProvider(
   if (!hasSession && (resumesById || family === 'pi')) launch.push('--session-id', '{sid}');
   // Match prepend_missing_inline in the daemon's provider registry.
   const explicit = def.resume_args;
-  let resume = explicit ? [...inline.filter(arg => !explicit.includes(arg)), ...explicit] : undefined;
+  const explicitSet = explicit ? new Set(explicit) : null;
+  let resume = explicit && explicitSet ? [...inline.filter((arg) => !explicitSet.has(arg)), ...explicit] : undefined;
   if (!resume) {
     const hasId = args.some(s => s.includes('{sid}'));
     if (resumesById) {

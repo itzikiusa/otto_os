@@ -249,8 +249,9 @@ async fn metered_turn(
             wire.push(b'\n');
             if let Err(e) = stdin.write_all(&wire).await {
                 tracing::debug!(error = %e, "headless claude: stdin write failed (child may have exited early)");
+            } else if let Err(e) = stdin.flush().await {
+                tracing::debug!(error = %e, "headless claude: stdin flush failed (child may have exited early)");
             }
-            let _ = stdin.flush().await;
         }
         let mut streamed = String::new();
         let mut model = String::new();
@@ -343,9 +344,13 @@ struct KillGroup(Option<u32>);
 
 impl Drop for KillGroup {
     fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            // SAFETY: plain syscall; a group that is already gone is ESRCH.
-            unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+        if let Some(pid) = self.0.take() {
+            if let Ok(pgid) = i32::try_from(pid) {
+                if pgid > 1 {
+                    // SAFETY: plain syscall; a group that is already gone is ESRCH.
+                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                }
+            }
         }
     }
 }

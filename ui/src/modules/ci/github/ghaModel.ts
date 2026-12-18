@@ -184,13 +184,17 @@ export const refText = (r: Pick<GhaRunSummary, 'head_branch' | 'head_sha'>): str
 
 /** A run's duration: GitHub's once it ended, else counted from its start. */
 export function runMs(r: Pick<GhaRunSummary, 'duration_ms' | 'run_started_at' | 'created_at'>, now: number): number {
-  return r.duration_ms ?? Math.max(0, now - Date.parse(r.run_started_at ?? r.created_at));
+  if (r.duration_ms !== undefined) return r.duration_ms;
+  const start = Date.parse(r.run_started_at ?? r.created_at);
+  return Number.isFinite(start) ? Math.max(0, now - start) : 0;
 }
 
 /** A job's or step's duration (counted from its start while it runs). */
 export function partMs(p: { duration_ms?: number; started_at?: string; status: string }, now: number): number | null {
   if (p.duration_ms !== undefined) return p.duration_ms;
-  return p.started_at && p.status === 'in_progress' ? Math.max(0, now - Date.parse(p.started_at)) : null;
+  if (!p.started_at || p.status !== 'in_progress') return null;
+  const start = Date.parse(p.started_at);
+  return Number.isFinite(start) ? Math.max(0, now - start) : null;
 }
 
 /** The workflow's run on github.com (also its attempt). */

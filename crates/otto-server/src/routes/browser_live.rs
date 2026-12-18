@@ -135,23 +135,24 @@ impl LiveHooks for ServerLiveHooks {
     }
 
     async fn request_approval(&self, a: &OutwardAction) -> Result<String, String> {
-        let mut detail = format!(
-            "An agent driving the remote browser wants to {} → {} (from {}{}). \
-             Approving lets this one request go through.",
-            a.method,
-            a.target_host,
-            a.page_origin,
-            if a.page_title.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    ", page \"{}\"",
-                    a.page_title.chars().take(120).collect::<String>()
-                )
-            }
+        use std::fmt::Write as _;
+        let mut detail = String::with_capacity(192);
+        let _ = write!(
+            detail,
+            "An agent driving the remote browser wants to {} → {} (from {}",
+            a.method, a.target_host, a.page_origin,
         );
+        if !a.page_title.is_empty() {
+            let cut = a
+                .page_title
+                .char_indices()
+                .nth(120)
+                .map_or(a.page_title.len(), |(i, _)| i);
+            let _ = write!(detail, ", page \"{}\"", &a.page_title[..cut]);
+        }
+        detail.push_str("). Approving lets this one request go through.");
         if let Some(p) = &a.screenshot_path {
-            detail.push_str(&format!("\nScreenshot before the action: {p}"));
+            let _ = write!(detail, "\nScreenshot before the action: {p}");
         }
         // Host/origin/method only — never a path, query or form body.
         let args = json!({

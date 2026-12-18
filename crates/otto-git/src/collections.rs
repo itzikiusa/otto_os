@@ -93,22 +93,10 @@ impl LocalGit {
     }
 }
 
-/// Write `content` to a sibling temp file, then `rename` it over `abs`
-/// (atomic on one filesystem; replaces a link rather than following it).
+/// Write `content` atomically (`create_new(true)` sibling temp + `sync_all` + `rename`)
+/// over `abs` (replaces a link rather than following it, zero truncation window).
 async fn write_via_rename(abs: &Path, content: &str) -> std::io::Result<()> {
-    let name = abs.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = abs.with_file_name(format!(".{name}.otto-{}-{seq}.tmp", std::process::id()));
-    if let Err(e) = tokio::fs::write(&tmp, content).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e);
-    }
-    if let Err(e) = tokio::fs::rename(&tmp, abs).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e);
-    }
-    Ok(())
+    otto_core::fs_atomic::write_atomic_async(abs, content.as_bytes()).await
 }
 
 #[cfg(test)]

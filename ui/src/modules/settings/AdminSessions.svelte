@@ -50,7 +50,9 @@
     show = next;
     // Never act on rows the filter hides.
     const ids = new Set(visible.map((s) => s.id));
-    selected = new Set([...selected].filter((id) => ids.has(id)));
+    const nextSel = new Set<string>();
+    for (const id of selected) if (ids.has(id)) nextSel.add(id);
+    selected = nextSel;
   }
 
   $effect(() => {
@@ -86,7 +88,9 @@
       nextCursor = resp.next_cursor ?? null;
       // Drop selections for rows that no longer exist.
       const ids = new Set(sessions.map((s) => s.id));
-      selected = new Set([...selected].filter((id) => ids.has(id)));
+      const nextSel = new Set<string>();
+      for (const id of selected) if (ids.has(id)) nextSel.add(id);
+      selected = nextSel;
       loadError = '';
     } catch (e) {
       if (generation === request) loadError = loadErrorText(e);
@@ -133,11 +137,13 @@
   }
 
   async function act(id: string, kind: 'terminate' | 'remove'): Promise<void> {
-    busy = new Set([...busy, id]);
+    busy = new Set(busy).add(id);
     try {
       await api.post(`/admin/sessions/${encodeURIComponent(id)}/${kind}`, {});
     } finally {
-      busy = new Set([...busy].filter((x) => x !== id));
+      const nextBusy = new Set(busy);
+      nextBusy.delete(id);
+      busy = nextBusy;
     }
   }
 

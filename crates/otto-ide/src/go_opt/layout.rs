@@ -269,11 +269,11 @@ pub async fn run_structs(
     }
     let scanned = structs.len();
     let mut items = tokio::task::spawn_blocking(move || {
-        let mut sources: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut sources: BTreeMap<&str, Option<String>> = BTreeMap::new();
         (structs.iter())
             .filter_map(|s| {
                 let src = sources
-                    .entry(s.file.clone())
+                    .entry(s.file.as_str())
                     .or_insert_with(|| std::fs::read_to_string(&s.file).ok());
                 analyse(s, src.as_deref())
             })

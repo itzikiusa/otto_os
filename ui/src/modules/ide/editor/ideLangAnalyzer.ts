@@ -52,10 +52,14 @@ function detectOutlineCsvDelim(sampleText: string, filePath: string): OutlineCsv
   let bestDelim: OutlineCsvDelim = ',';
   let bestScore = -1;
   for (const delim of OUTLINE_CSV_DELIMS) {
-    const counts = lines.map((ln) => splitOutlineCsvCells(ln, delim).length);
-    const minCols = Math.min(...counts);
-    const maxCols = Math.max(...counts);
-    if (minCols <= 1) continue;
+    let minCols = Infinity;
+    let maxCols = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const c = splitOutlineCsvCells(lines[i], delim).length;
+      if (c < minCols) minCols = c;
+      if (c > maxCols) maxCols = c;
+    }
+    if (minCols <= 1 || minCols === Infinity) continue;
     const score = (minCols === maxCols ? 100 : 0) + minCols * 4 - (maxCols - minCols);
     if (score > bestScore) { bestScore = score; bestDelim = delim; }
   }

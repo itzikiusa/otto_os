@@ -79,7 +79,7 @@
   // Keep file navigation scoped to this dock, independent of either preview.
   let sheet = $state(false);
   let linkSeq = 0;
-  let linkError = $state<{ path: string; line?: number; col?: number; message: string } | null>(null);
+  let linkError = $state.raw<{ path: string; line?: number; col?: number; message: string } | null>(null);
   $effect(() => {
     void ideAgent.sessionId;
     void ideAgent.panelOpen;

@@ -48,7 +48,7 @@
   }
   const firstKept = $derived(firstKeptIndex());
   const invalidFold = $derived(firstKept >= 0 && ['squash', 'fixup'].includes(plan!.commits[firstKept].action));
-  let bisect = $state<GitBisectState | null>(null);
+  let bisect = $state.raw<GitBisectState | null>(null);
   let good = $state(gitBridge.bisectTargets[id]?.good ?? '');
   let bad = $state(gitBridge.bisectTargets[id]?.bad ?? 'HEAD');
   const op = $derived(git.statusById[id]?.op_in_progress);

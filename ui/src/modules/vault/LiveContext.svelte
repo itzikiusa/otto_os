@@ -95,7 +95,7 @@
     failed: string[];
   }
 
-  let ctx = $state<Ctx | null>(null);
+  let ctx = $state.raw<Ctx | null>(null);
   let loading = $state(false);
   let updatedAt = $state(0);
   let seq = 0;

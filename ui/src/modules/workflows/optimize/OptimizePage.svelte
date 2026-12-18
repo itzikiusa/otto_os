@@ -36,7 +36,7 @@
   const path = $derived(`/workflows/${encodeURIComponent(workflowId)}/optimize`);
   const phone = $derived(viewport.isPhone);
 
-  let wf = $state<Workflow | null>(null);
+  let wf = $state.raw<Workflow | null>(null);
   /** The pre-selected answer: the changes and what was not offered. */
   let first = $state.raw<OptimizeDraft | null>(null);
   /** The answer for the current selection: draft graph, estimate, checks. */
@@ -52,7 +52,7 @@
   let previewRetry = $state(0);
   let view = $state<'before' | 'after'>('after');
   let selectedNodeId = $state<string | null>(null);
-  let focusRequest = $state<{ id: string; seq: number } | null>(null);
+  let focusRequest = $state.raw<{ id: string; seq: number } | null>(null);
   let focusSeq = 0;
   let notOfferedOpen = $state(false);
   /** Phone: the changes are the page; Preview pushes After + reads/writes. */

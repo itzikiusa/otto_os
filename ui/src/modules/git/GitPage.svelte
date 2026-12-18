@@ -33,7 +33,7 @@
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import type { ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
   // Off page:git's first load (bundle budget): Customize view and the empty states are rarely used.
-  let customize = $state<typeof import('../../lib/components/CustomizeViewButton.svelte') | null>(null);
+  let customize = $state.raw<typeof import('../../lib/components/CustomizeViewButton.svelte') | null>(null);
   void import('../../lib/components/CustomizeViewButton.svelte').then((m) => (customize = m));
   const EmptyStateLazy = lazyComponent(() => import('../../lib/components/EmptyState.svelte'));
   const ReportBacklinkLazy = lazyComponent(() => import('../../lib/components/ReportBacklink.svelte'));

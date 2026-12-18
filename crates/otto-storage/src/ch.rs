@@ -76,7 +76,7 @@ pub struct OldPartition {
 
 /// The rows of [`old_partitions_sql`] that belong to the category's tables.
 pub fn select(rows: &[Value], prefixes: &[&str]) -> Vec<OldPartition> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let s = |k: &str| r.get(k).and_then(Value::as_str);
         let (Some(db), Some(tbl)) = (s("database"), s("table")) else {

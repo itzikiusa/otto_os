@@ -50,10 +50,7 @@ pub fn with_output(headline: &str, output: &str) -> String {
     if output.trim().is_empty() {
         return headline.to_string();
     }
-    let mut start = output.len().saturating_sub(VERIFY_OUTPUT_TAIL_BYTES);
-    while !output.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = output.ceil_char_boundary(output.len().saturating_sub(VERIFY_OUTPUT_TAIL_BYTES));
     let cut = if start > 0 {
         "… earlier output omitted\n"
     } else {
@@ -780,11 +777,7 @@ pub fn resume_limits(
 }
 
 fn clip_bytes(s: &str, max: usize) -> &str {
-    let mut end = s.len().min(max);
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    &s[..s.floor_char_boundary(s.len().min(max))]
 }
 
 fn first_sentence(text: &str) -> String {

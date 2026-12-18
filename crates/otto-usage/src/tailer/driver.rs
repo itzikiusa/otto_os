@@ -1320,10 +1320,14 @@ impl UsageTailer {
             };
             // Retained sessions can outlive their provider configuration.
             // Infer known slugs once per rebuild, including historical aliases.
-            let family = families.entry(sref.provider.clone()).or_insert_with(|| {
-                otto_core::provider::infer_model_family(None, "", &sref.provider)
-                    .unwrap_or_default()
-            });
+            let family = if let Some(existing) = families.get(sref.provider.as_str()) {
+                existing.clone()
+            } else {
+                let inferred = otto_core::provider::infer_model_family(None, "", &sref.provider)
+                    .unwrap_or_default();
+                families.insert(sref.provider.clone(), inferred.clone());
+                inferred
+            };
             match family.as_str() {
                 "claude" => attr.claude.insert(psid, sref),
                 "codex" => attr.codex.insert(psid, sref),
@@ -1804,13 +1808,16 @@ fn read_lines_window_with_cap<T>(
     oversized: Option<OversizedParse<T>>,
 ) -> Result<Option<(Vec<(u64, T)>, u64, bool)>, String> {
     use std::io::{Read, Seek, SeekFrom};
+    if size <= cursor {
+        return Ok(None);
+    }
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     f.seek(SeekFrom::Start(cursor)).map_err(|e| e.to_string())?;
     let cap = max_line.max(window).max(1);
     let mut buf: Vec<u8> = Vec::new();
     let (last_nl, end) = loop {
         let end = size.min(cursor.saturating_add(window));
-        let want = (end - cursor) as usize;
+        let want = usize::try_from(end.saturating_sub(cursor)).unwrap_or(usize::MAX);
         let have = buf.len();
         buf.resize(want, 0);
         f.read_exact(&mut buf[have..]).map_err(|e| e.to_string())?;
@@ -1827,11 +1834,13 @@ fn read_lines_window_with_cap<T>(
             let mut pos = end;
             let mut chunk = vec![0u8; OVERSIZED_SCAN_CHUNK];
             while pos < size {
-                let to_read = ((size - pos) as usize).min(chunk.len());
+                let to_read = usize::try_from(size.saturating_sub(pos))
+                    .unwrap_or(chunk.len())
+                    .min(chunk.len());
                 f.read_exact(&mut chunk[..to_read])
                     .map_err(|e| e.to_string())?;
                 if let Some(rel) = chunk[..to_read].iter().position(|&b| b == b'\n') {
-                    let consumed = pos + rel as u64 + 1;
+                    let consumed = pos.saturating_add(rel as u64).saturating_add(1);
                     let more = consumed < size;
                     // The line is complete: stream-parse just the usage fields
                     // (bounded memory) instead of dropping the response.
@@ -1840,27 +1849,27 @@ fn read_lines_window_with_cap<T>(
                         f.seek(SeekFrom::Start(cursor)).ok()?;
                         let mut r = std::io::BufReader::with_capacity(
                             OVERSIZED_SCAN_CHUNK,
-                            f.take(consumed - cursor),
+                            f.take(consumed.saturating_sub(cursor)),
                         );
                         p(&mut r)
                     });
                     tracing::debug!(
                         path = %path.display(),
-                        bytes = consumed - cursor,
+                        bytes = consumed.saturating_sub(cursor),
                         parsed = parsed.is_some(),
                         "usage tailer: oversized transcript line"
                     );
                     let lines = parsed.map(|t| vec![(cursor, t)]).unwrap_or_default();
                     return Ok(Some((lines, consumed, more)));
                 }
-                pos += to_read as u64;
+                pos = pos.saturating_add(to_read as u64);
             }
             return Ok(None); // oversized line still incomplete (no newline yet)
         }
         window = window.saturating_mul(2).min(cap);
     };
     buf.truncate(last_nl + 1);
-    let consumed = cursor + buf.len() as u64;
+    let consumed = cursor.saturating_add(buf.len() as u64);
     // More only when the window — not a trailing partial line — stopped us.
     let more = end < size;
     // One copy at most: valid UTF-8 (the norm) is reused in place.

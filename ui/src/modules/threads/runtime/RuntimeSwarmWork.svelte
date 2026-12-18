@@ -22,7 +22,7 @@
   let { sessionId, member, live }: Props = $props();
 
   const POLL_MS = 4000;
-  let data = $state<RuntimeSwarmMember | null>(null);
+  let data = $state.raw<RuntimeSwarmMember | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(true);
   let poller: Poller | null = null;

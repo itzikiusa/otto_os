@@ -637,10 +637,18 @@ pub async fn checkpoint_page(
         ));
     }
     let limit = limit.clamp(1, 200);
-    let rows=sqlx::query("SELECT rowid,summary_json FROM workflow_checkpoints WHERE run_id=? AND rowid>? ORDER BY rowid LIMIT ?").bind(id).bind(after).bind((limit+1) as i64).fetch_all(&mut *tx).await.map_err(dberr("checkpoint page"))?;
+    let rows = sqlx::query(
+        "SELECT rowid,summary_json FROM workflow_checkpoints WHERE run_id=? AND rowid>? ORDER BY rowid LIMIT ?",
+    )
+    .bind(id)
+    .bind(after)
+    .bind(limit.saturating_add(1) as i64)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(dberr("checkpoint page"))?;
     let more = rows.len() > limit;
     let mut last = after;
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(rows.len().min(limit));
     for row in rows.into_iter().take(limit) {
         last = row.get("rowid");
         items.push(

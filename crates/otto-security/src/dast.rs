@@ -999,6 +999,7 @@ pub(crate) fn parse_jsonl_line(
         relevance: None,
         mitigation_reason: None,
         reachability: None,
+        suppressions: Vec::new(),
     });
     Ok(())
 }

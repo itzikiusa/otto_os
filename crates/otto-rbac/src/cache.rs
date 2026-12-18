@@ -322,12 +322,8 @@ impl AuthCache {
             return;
         }
         if history.allows(started, &token_hash, &user_id) {
-            if ctx.managed_session_id.is_some() {
-                self.managed_rev.insert(token_hash.clone(), rev_gen);
-            } else {
-                self.managed_rev.remove(&token_hash);
-            }
-            self.insert_locked(token_hash, user_id, ctx);
+            let managed_rev = ctx.managed_session_id.is_some().then_some(rev_gen);
+            self.insert_locked(token_hash, user_id, ctx, managed_rev);
         }
     }
 
@@ -338,11 +334,21 @@ impl AuthCache {
             return;
         }
         let _write = self.generation.lock().unwrap_or_else(|e| e.into_inner());
-        self.insert_locked(token_hash, user_id, ctx);
+        let managed_rev = ctx
+            .managed_session_id
+            .is_some()
+            .then(crate::tokens::revocation_generation);
+        self.insert_locked(token_hash, user_id, ctx, managed_rev);
     }
 
     /// Called only under the publication/revocation write gate.
-    fn insert_locked(&self, token_hash: String, user_id: String, ctx: AuthContext) {
+    fn insert_locked(
+        &self,
+        token_hash: String,
+        user_id: String,
+        ctx: AuthContext,
+        managed_rev: Option<u64>,
+    ) {
         if !self.entries.contains_key(&token_hash) && self.entries.len() >= MAX_ENTRIES {
             self.entries
                 .retain(|_, (_, inserted_at)| inserted_at.elapsed() <= AUTH_CACHE_TTL);
@@ -375,6 +381,15 @@ impl AuthCache {
                 self.managed_rev
                     .retain(|hash, _| self.entries.contains_key(hash));
             }
+        }
+        // Update `managed_rev` AFTER eviction and BEFORE publishing into `entries`
+        // so `get()` never observes a fresh managed-session entry missing its
+        // revocation generation (which previously wiped `managed_rev` when
+        // expired-entry pruning ran on a full cache).
+        if let Some(rev_gen) = managed_rev {
+            self.managed_rev.insert(token_hash.clone(), rev_gen);
+        } else {
+            self.managed_rev.remove(&token_hash);
         }
         self.entries
             .insert(token_hash.clone(), (ctx, Instant::now()));
@@ -737,6 +752,34 @@ mod tests {
         assert!(
             after > before,
             "evict_user must bump revocation_generation so live WS/stream observers re-auth"
+        );
+    }
+
+    #[test]
+    fn managed_session_insert_survives_expired_prune_on_full_cache() {
+        let cache = AuthCache::new();
+        let expired_at = Instant::now() - AUTH_CACHE_TTL - Duration::from_secs(5);
+        for i in 0..MAX_ENTRIES {
+            let hash = format!("exp-h-{i}");
+            let user = format!("exp-u-{}", i % 16);
+            cache
+                .entries
+                .insert(hash.clone(), (fake_ctx(&user), expired_at));
+            cache.by_user.entry(user).or_default().insert(hash);
+        }
+        let mut managed_ctx = fake_ctx("u-managed");
+        managed_ctx.managed_session_id = Some("sess-1".into());
+        let rev_gen = crate::tokens::revocation_generation();
+        cache.insert_if_current_with_rev(
+            cache.generation(),
+            rev_gen,
+            "managed-fresh".into(),
+            "u-managed".into(),
+            managed_ctx,
+        );
+        assert!(
+            cache.get("managed-fresh").is_some(),
+            "managed-session token inserted when cache triggers expired pruning must keep its managed_rev"
         );
     }
 }

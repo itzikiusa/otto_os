@@ -19,7 +19,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { announceShown } from '../../lib/announce.svelte';
 
-  let Editor: Component | null = $state(null);
+  let Editor: Component | null = $state.raw(null);
   let editorFailed = $state(false);
   let note = $state('');
   /** The board's Hall copy, when it has one (the note links to it). */

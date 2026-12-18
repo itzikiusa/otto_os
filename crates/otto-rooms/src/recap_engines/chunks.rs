@@ -1,12 +1,9 @@
 /// UTF-8-safe splitting: every byte appears in exactly one model input.
 pub(super) fn split(mut text: &str, limit: usize) -> Vec<String> {
-    assert!(limit >= 4);
-    let mut result = Vec::new();
+    let limit = limit.max(4);
+    let mut result = Vec::with_capacity(text.len().div_ceil(limit));
     while !text.is_empty() {
-        let mut end = text.len().min(limit);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = text.floor_char_boundary(text.len().min(limit));
         result.push(text[..end].into());
         text = &text[end..];
     }
@@ -22,5 +19,10 @@ mod tests {
         assert!(chunks.iter().all(|c| c.len() <= 24000));
         assert_eq!(chunks.concat(), text);
         assert!(split("", 24000).is_empty());
+    }
+    #[test]
+    fn small_limit_clamps_without_panicking() {
+        let chunks = split("hello 🌍", 1);
+        assert_eq!(chunks.concat(), "hello 🌍");
     }
 }

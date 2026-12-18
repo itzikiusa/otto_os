@@ -493,7 +493,7 @@
       await apiClient.setAllowLocal(true);
       toasts.success('Private addresses allowed', 'Send the request again.');
     } catch (e) {
-      toasts.error('Couldn’t allow private addresses', e instanceof Error ? loadErrorText(e) : 'Only an admin can change it.');
+      toasts.error('Couldn’t allow private addresses', loadErrorText(e) || 'Only an admin can change it.');
     }
   }
 </script>

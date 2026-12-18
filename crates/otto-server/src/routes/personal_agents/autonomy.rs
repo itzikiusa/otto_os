@@ -372,10 +372,7 @@ fn clip_in_place(s: &mut String, max: usize) {
     if s.len() <= max {
         return;
     }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = s.floor_char_boundary(max);
     s.truncate(end);
     s.push('…');
 }

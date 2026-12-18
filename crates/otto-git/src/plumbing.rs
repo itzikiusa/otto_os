@@ -719,13 +719,15 @@ pub async fn local_branch_facts(
 }
 
 fn format_git_time_iso8601(t: git2::Time) -> String {
-    let offset_secs = t.offset_minutes() * 60;
-    let offset = FixedOffset::east_opt(offset_secs)
-        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset"));
-    match offset.timestamp_opt(t.seconds(), 0).single() {
-        Some(dt) => dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
-        None => String::new(),
+    let offset_secs = t.offset_minutes().saturating_mul(60);
+    if let Some(offset) = FixedOffset::east_opt(offset_secs) {
+        if let Some(dt) = offset.timestamp_opt(t.seconds(), 0).single() {
+            return dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        }
     }
+    chrono::DateTime::from_timestamp(t.seconds(), 0)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
+        .unwrap_or_default()
 }
 
 /// Read `refs/stash` reflog and compute tracked + untracked (`^3`) file counts

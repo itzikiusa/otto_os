@@ -63,7 +63,7 @@
     provider: string;
     at: number;
   }
-  let result = $state<RefineResult | null>(null);
+  let result = $state.raw<RefineResult | null>(null);
   let showDiff = $state(false);
   let undoing = $state(false);
   let resetting = $state(false);

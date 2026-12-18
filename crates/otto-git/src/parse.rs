@@ -586,7 +586,8 @@ pub fn parse_submodule_status(out: &str) -> Vec<SubmoduleInfo> {
         let (path, describe) = match (tail.rfind(" ("), tail.ends_with(')')) {
             (Some(i), true) => (
                 tail[..i].trim(),
-                Some(tail[i + 2..tail.len() - 1].to_string()),
+                tail.get(i + 2..tail.len().saturating_sub(1))
+                    .map(str::to_string),
             ),
             _ => (tail.trim(), None),
         };
@@ -750,7 +751,7 @@ pub fn parse_diff_bytes_capped(
             budget.push(resp, f, digest.as_deref());
             if need_fingerprints {
                 if let Some(gr) = group {
-                    if gr.repeated && resp.files.len() - gr.first_idx > 1 {
+                    if gr.repeated && resp.files.len().saturating_sub(gr.first_idx) > 1 {
                         let fp = hex::encode(Sha256::digest(&bytes[gr.start_offset..end_offset]));
                         for f in &mut resp.files[gr.first_idx..] {
                             f.fingerprint = fp.clone();
@@ -774,7 +775,7 @@ pub fn parse_diff_bytes_capped(
         // response budget spent): count added/deleted/context lines directly
         // from the leading byte with ZERO UTF-8 validation or allocation.
         if let Some((state, _)) = cur.as_mut() {
-            if !state.store && state.in_hunk {
+            if !state.store && state.in_hunk && !state.in_combined_hunks {
                 match raw_line.first().copied() {
                     Some(b'+') => {
                         state.new_line += 1;

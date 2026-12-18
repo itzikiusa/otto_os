@@ -70,8 +70,15 @@ where
     } else {
         None
     };
+    #[cfg(unix)]
+    let initial_mode = mode.or_else(|| {
+        use std::os::unix::fs::PermissionsExt;
+        existing_perms.as_ref().map(|p| p.mode() & 0o777)
+    });
+    #[cfg(not(unix))]
+    let initial_mode = mode;
 
-    let mut file = match open_tmp_create_new(&tmp, mode) {
+    let mut file = match open_tmp_create_new(&tmp, initial_mode) {
         Ok(file) => file,
         Err(e) if create_parents && e.kind() == io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
@@ -79,7 +86,7 @@ where
                     std::fs::create_dir_all(parent)?;
                 }
             }
-            open_tmp_create_new(&tmp, mode)?
+            open_tmp_create_new(&tmp, initial_mode)?
         }
         Err(e) => return Err(e),
     };
@@ -92,7 +99,7 @@ where
             file.set_permissions(std::fs::Permissions::from_mode(m))?;
         }
         if let Some(perms) = existing_perms {
-            let _ = file.set_permissions(perms);
+            file.set_permissions(perms)?;
         }
         file.sync_all()?;
         drop(file);
@@ -207,6 +214,38 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_mode_none_preserves_0600_from_creation() {
+        let dir = temp_dir("preserve-0600");
+        let target = dir.join("secret.json");
+        write_atomic_mode(&target, b"v1", Some(0o600)).unwrap();
+
+        let mut observed_tmp_mode: Option<u32> = None;
+        write_atomic_with(&target, None, |file| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                observed_tmp_mode = Some(file.metadata()?.permissions().mode() & 0o777);
+            }
+            file.write_all(b"v2")
+        })
+        .unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"v2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                observed_tmp_mode,
+                Some(0o600),
+                "temp file must be created with 0o600 immediately (no 0o644 window)"
+            );
+            let final_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(final_mode, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

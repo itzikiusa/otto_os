@@ -138,18 +138,22 @@ impl Validated {
 
 /// `GET|POST|PUT|PATCH|DELETE` (case-insensitive) → method.
 pub fn parse_method(m: &str) -> Result<hyper::Method> {
-    Ok(match m.trim().to_ascii_uppercase().as_str() {
-        "GET" => hyper::Method::GET,
-        "POST" => hyper::Method::POST,
-        "PUT" => hyper::Method::PUT,
-        "PATCH" => hyper::Method::PATCH,
-        "DELETE" => hyper::Method::DELETE,
-        _ => {
-            return Err(Error::Invalid(
-                "method must be GET, POST, PUT, PATCH or DELETE".into(),
-            ))
-        }
-    })
+    let trimmed = m.trim();
+    if trimmed.eq_ignore_ascii_case("GET") {
+        Ok(hyper::Method::GET)
+    } else if trimmed.eq_ignore_ascii_case("POST") {
+        Ok(hyper::Method::POST)
+    } else if trimmed.eq_ignore_ascii_case("PUT") {
+        Ok(hyper::Method::PUT)
+    } else if trimmed.eq_ignore_ascii_case("PATCH") {
+        Ok(hyper::Method::PATCH)
+    } else if trimmed.eq_ignore_ascii_case("DELETE") {
+        Ok(hyper::Method::DELETE)
+    } else {
+        Err(Error::Invalid(
+            "method must be GET, POST, PUT, PATCH or DELETE".into(),
+        ))
+    }
 }
 
 /// A plain absolute request path (+ optional query): starts with `/`, no
@@ -796,7 +800,10 @@ async fn one_pod(k: &Kubectl, gw: Option<&KubeProxy>, v: &Validated, pod: String
             // A timeout is the app being slow, not the transport: retrying via
             // port-forward would double a (possibly mutating) call.
             Err(e) if e.to_string().contains("timeout") => {
-                return failed(pod, started, "proxy", e.to_string())
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(pod = %pod, error = %e, "k8s pod-http proxy internal error");
+                }
+                return failed(pod, started, "proxy", e.public_message());
             }
             // Only a failure that provably happened BEFORE the request left
             // (socket / handshake / request build) — or an idempotent read —
@@ -804,7 +811,10 @@ async fn one_pod(k: &Kubectl, gw: Option<&KubeProxy>, v: &Validated, pod: String
             // delivery ("connection closed before message completed", a body
             // cut mid-stream) would run the mutation twice (S6-07).
             Err(e) if v.mutating() && !proxy_failed_before_send(&e.to_string()) => {
-                return failed(pod, started, "proxy", e.to_string())
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(pod = %pod, error = %e, "k8s pod-http proxy internal error");
+                }
+                return failed(pod, started, "proxy", e.public_message());
             }
             Err(e) => tracing::debug!("k8s pod-http: proxy transport failed ({e}); port-forward"),
         }
@@ -824,7 +834,12 @@ async fn one_pod(k: &Kubectl, gw: Option<&KubeProxy>, v: &Validated, pod: String
                 via: "port_forward",
             }
         }
-        Err(e) => failed(pod, started, "port_forward", e.to_string()),
+        Err(e) => {
+            if matches!(e, Error::Internal(_)) {
+                tracing::error!(pod = %pod, error = %e, "k8s pod-http port_forward internal error");
+            }
+            failed(pod, started, "port_forward", e.public_message())
+        }
     }
 }
 

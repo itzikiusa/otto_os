@@ -65,10 +65,12 @@ pub fn blender_skills_prompt_section() -> String {
         specialized.join(", "),
     );
     if let Some(core) = bundled_body("blender-core").filter(|b| !b.trim().is_empty()) {
-        out.push_str(&format!(
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
             "SKILL `blender-core` — follow it:\n{}\n\n",
             core.trim()
-        ));
+        );
     }
     out
 }

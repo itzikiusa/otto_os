@@ -23,13 +23,16 @@ pub(crate) const TARGETED_RECONCILE_MAX_PATHS: usize = 50;
 /// return `None` so callers safely fall back to full link reconciliation.
 pub(crate) fn plain_mention_stem(path: &str) -> Option<String> {
     let file = path.rsplit('/').next().unwrap_or(path);
-    let lower = file.to_ascii_lowercase();
-    let stem = lower.strip_suffix(".md").unwrap_or(&lower);
+    let stem = if file.len() >= 3 && file[file.len() - 3..].eq_ignore_ascii_case(".md") {
+        &file[..file.len() - 3]
+    } else {
+        file
+    };
     let plain = !stem.is_empty()
         && stem
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
-    plain.then(|| stem.to_string())
+    plain.then(|| stem.to_ascii_lowercase())
 }
 
 #[derive(Default, Clone)]

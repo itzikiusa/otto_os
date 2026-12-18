@@ -265,7 +265,7 @@
   // button. No engine here can alter an index in place, so "edit" means
   // "prepare a drop + recreate" — this also carries the engine-native options
   // (Mongo sparse/TTL/partialFilter, the SQL access method) we must not lose.
-  let idxEditing = $state<DbIndexDef | null>(null);
+  let idxEditing = $state.raw<DbIndexDef | null>(null);
 
   // Every field the picker can offer: the object's indexable fields, plus any
   // already-selected field the sampler didn't surface (a Mongo index can name a

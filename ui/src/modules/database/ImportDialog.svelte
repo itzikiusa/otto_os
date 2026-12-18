@@ -45,7 +45,7 @@
   /** The file comes from the person's computer (uploaded — any editor), or
    *  from a path on the Otto host (root only — it reads the daemon's disk). */
   let source = $state<'upload' | 'host'>('upload');
-  let file = $state<File | null>(null);
+  let file = $state.raw<File | null>(null);
 
   // Persist the last format / starting folder, like the export dialog does.
   const LS_FORMAT = 'otto_db_import_format';
@@ -64,7 +64,7 @@
   let batchSize = $state('500');
   let onConflict = $state<ImportOnConflict>('fail');
   // The file's first rows as the import reads them, and the table's columns.
-  let preview = $state<ImportPreview | null>(null);
+  let preview = $state.raw<ImportPreview | null>(null);
   let previewError = $state<string | null>(null);
   /** Table column per file column (`null` = skip), aligned with preview.columns. */
   let mapping = $state<(string | null)[]>([]);

@@ -33,7 +33,7 @@
   /** Failed load — inline with Retry, never "No alerts configured.". */
   let loadError = $state<string | null>(null);
   /** When the shown lag was read (the list fetch evaluates it). */
-  let evaluatedAt = $state<Date | null>(null);
+  let evaluatedAt = $state.raw<Date | null>(null);
   let topicNames = $state.raw<string[]>([]);
   let groupNames = $state.raw<string[]>([]);
 

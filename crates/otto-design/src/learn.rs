@@ -64,8 +64,9 @@ pub struct RuleCandidate {
 /// A lowercase `[a-z0-9_-]` slug (spaces → `_`), capped; empty when nothing
 /// usable remains.
 pub fn slug(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.trim().chars().flat_map(char::to_lowercase) {
+    let trimmed = s.trim();
+    let mut out = String::with_capacity(trimmed.len().min(MAX_SLUG));
+    for c in trimmed.chars().flat_map(char::to_lowercase) {
         if out.len() >= MAX_SLUG {
             break;
         }
@@ -75,7 +76,9 @@ pub fn slug(s: &str) -> String {
             out.push('_');
         }
     }
-    out.trim_end_matches('_').to_string()
+    let len = out.trim_end_matches('_').len();
+    out.truncate(len);
+    out
 }
 
 /// A JSON change path → the property it names: `+`/`-` markers dropped,
@@ -87,7 +90,7 @@ pub fn property_of(path: &str) -> Option<String> {
     if p.is_empty() || p == "$" {
         return None;
     }
-    let mut norm = String::new();
+    let mut norm = String::with_capacity(p.len());
     let mut depth = 0usize;
     for c in p.chars() {
         match c {
@@ -102,14 +105,18 @@ pub fn property_of(path: &str) -> Option<String> {
             _ => norm.push(c),
         }
     }
-    let segs: Vec<&str> = norm.split('.').filter(|s| !s.is_empty()).collect();
-    let tail = if segs.len() > 2 {
-        &segs[segs.len() - 2..]
-    } else {
-        &segs[..]
-    };
-    let out = tail.join(".");
-    let out: String = out.chars().take(80).collect();
+    let mut rev = norm.rsplit('.').filter(|s| !s.is_empty());
+    let last = rev.next()?;
+    let prev = rev.next();
+    let mut out = String::with_capacity(last.len() + prev.map_or(0, |p| p.len() + 1));
+    if let Some(prev) = prev {
+        out.push_str(prev);
+        out.push('.');
+    }
+    out.push_str(last);
+    if let Some((cut, _)) = out.char_indices().nth(80) {
+        out.truncate(cut);
+    }
     (!out.is_empty() && out != "[]").then_some(out)
 }
 

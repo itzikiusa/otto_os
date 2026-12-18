@@ -224,7 +224,7 @@
   }, viewReport: (r) => void viewReport(r) }));
 
   // --- Runs / report viewer -------------------------------------------------
-  let reportRun = $state<PersonalAgentRun | null>(null);
+  let reportRun = $state.raw<PersonalAgentRun | null>(null);
   function viewReport(run: PersonalAgentRun): void {
     reportRun = run;
   }

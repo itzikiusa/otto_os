@@ -345,6 +345,7 @@ pub fn verify_sast_findings_with_options(
                         relevance: None,
                         mitigation_reason: None,
                         reachability: None,
+                        suppressions: Vec::new(),
                     });
                     stats.augmented_findings += 1;
                 }
@@ -801,6 +802,7 @@ mod tests {
             relevance: None,
             mitigation_reason: None,
             reachability: None,
+            suppressions: Vec::new(),
         }
     }
 

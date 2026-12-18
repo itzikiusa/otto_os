@@ -98,7 +98,7 @@
   let errorMsg = $state('');
   let nodeCount = $state(0);
   let edgeCount = $state(0);
-  let truncated = $state<TruncationNote | null>(null);
+  let truncated = $state.raw<TruncationNote | null>(null);
   let alphaLive = $state(0); // last tick's alpha (drives "simulating…")
   let stopped = $state(false);
   let hoverIdx = $state(-1);
@@ -1401,7 +1401,7 @@
         placeholder="Filter titles… (Enter fits matches)"
         aria-label="Filter titles"
         bind:value={filter}
-        onkeydown={(e) => { if (e.key === 'Enter') fitMatches(); else if (e.key === 'Escape' && filter) filter = ''; }}
+        onkeydown={(e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') fitMatches(); else if (e.key === 'Escape' && filter) filter = ''; }}
       />
       {#if filter.trim()}
         <div class="match-bar">

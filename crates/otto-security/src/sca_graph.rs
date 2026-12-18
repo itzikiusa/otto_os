@@ -2186,6 +2186,7 @@ mod tests {
                 steps: Vec::new(),
                 truncated: false,
             }),
+            suppressions: Vec::new(),
         }
     }
 

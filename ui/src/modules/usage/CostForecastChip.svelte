@@ -24,7 +24,7 @@
 
   let { feature, provider, estTokens, lead = '· next run ≈' }: Props = $props();
 
-  let resp: ForecastResp | null = $state(null);
+  let resp: ForecastResp | null = $state.raw(null);
   let loading = $state(false);
 
   // Request token: a newer load supersedes any in-flight one, so a slow

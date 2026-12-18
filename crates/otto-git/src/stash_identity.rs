@@ -222,7 +222,10 @@ pub(crate) fn recover(
         || journal.after.is_empty()
         || journal.before.is_empty()
         || journal.pins.iter().any(|(name, _)| {
-            !name.starts_with(&format!("refs/otto/stash-drop/{}/", journal.operation))
+            !name
+                .strip_prefix("refs/otto/stash-drop/")
+                .and_then(|rest| rest.strip_prefix(journal.operation.as_str()))
+                .is_some_and(|rest| rest.starts_with('/'))
         })
     {
         return Err(failure(

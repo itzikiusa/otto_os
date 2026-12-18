@@ -415,9 +415,9 @@ export interface ListGroup {
   allPinned?: boolean;
 }
 
-const byName = (a: ListItem, b: ListItem): number => a.name.localeCompare(b.name);
-
 const SECTION_COLLATOR = getCollator();
+
+const byName = (a: ListItem, b: ListItem): number => SECTION_COLLATOR.compare(a.name, b.name);
 
 /** Sections in tree order (parents before children, by position then name). */
 export function orderedSections(sections: readonly ConnectionSection[]): ConnectionSection[] {

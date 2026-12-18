@@ -42,10 +42,10 @@ pub fn detect(remote_url: &str) -> Option<(GitProviderKind, RemoteRef)> {
     }
     let (owner, repo) = match kind {
         // GitLab supports nested groups: a/b/c → owner "a/b", repo "c".
-        GitProviderKind::Gitlab => (
-            segments[..segments.len() - 1].join("/"),
-            segments[segments.len() - 1].to_string(),
-        ),
+        GitProviderKind::Gitlab => {
+            let (last, parents) = segments.split_last()?;
+            (parents.join("/"), (*last).to_string())
+        }
         // GitHub/Bitbucket are strictly owner/repo.
         _ => (segments[0].to_string(), segments[1].to_string()),
     };

@@ -251,12 +251,15 @@ fn build_jdk_index_for_home(resolved_java_home: Option<&Path>) -> JdkClassIndex 
         insert_jdk_class(&mut fqns, &mut packages, &slash);
     }
 
-    let mut by_simple: HashMap<String, Vec<String>> = HashMap::new();
+    let mut by_simple: HashMap<String, Vec<String>> = HashMap::with_capacity(fqns.len());
     for fqn in &fqns {
         if let Some((_, simple)) = fqn.rsplit_once('.') {
-            let list = by_simple.entry(simple.to_string()).or_default();
-            if list.len() < 4 && !list.contains(fqn) {
-                list.push(fqn.clone());
+            if let Some(list) = by_simple.get_mut(simple) {
+                if list.len() < 4 && !list.contains(fqn) {
+                    list.push(fqn.clone());
+                }
+            } else {
+                by_simple.insert(simple.to_string(), vec![fqn.clone()]);
             }
         }
     }

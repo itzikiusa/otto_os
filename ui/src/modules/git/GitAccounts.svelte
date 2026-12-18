@@ -39,7 +39,7 @@
   let busy = $state(false);
 
   // Edit state — null means "Add" mode, non-null means "Edit" mode.
-  let editing: GitAccount | null = $state(null);
+  let editing: GitAccount | null = $state.raw(null);
 
   let provider: GitProviderKind = $state('github');
   let label = $state('');
@@ -58,7 +58,7 @@
   // 'busy' while in flight; the endpoint returns ok:false inline for auth
   // failures (HTTP 200), so a red row here is the provider's own error text.
   let testResults: Record<string, GitAccountTestResp | 'busy'> = $state({});
-  let formTest: GitAccountTestResp | 'busy' | null = $state(null);
+  let formTest: GitAccountTestResp | 'busy' | null = $state.raw(null);
 
   function testLabel(r: GitAccountTestResp): string {
     if (!r.ok) return `Couldn’t connect: ${r.error ?? 'the provider refused the token'}`;

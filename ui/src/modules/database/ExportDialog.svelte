@@ -168,7 +168,7 @@
   let exportingPath = $state(false);
   // Live progress for the streaming export (bytes written so far). Null when no
   // export is running; drives the dialog's progress bar.
-  let exportProgress = $state<{ bytes: number } | null>(null);
+  let exportProgress = $state.raw<{ bytes: number } | null>(null);
   // In-flight stream controller — the dialog's Cancel aborts it while exporting.
   let exportAbort: AbortController | null = null;
 

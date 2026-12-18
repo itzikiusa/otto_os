@@ -507,25 +507,34 @@ impl ArtifactFilter {
 /// error) and implicitly AND-ed; the LAST term is a prefix match so the
 /// References drawer can search as you type. `None` when there are no terms.
 pub fn fts_match(query: &str) -> Option<String> {
-    let terms: Vec<String> = query
-        .to_lowercase()
+    let mut out = String::with_capacity(query.len().saturating_add(16));
+    let mut count = 0usize;
+    for term in query
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| s.chars().count() >= 2)
+        .filter(|s| s.chars().nth(1).is_some())
         .take(16)
-        .map(|s| format!("\"{s}\""))
-        .collect();
-    if terms.is_empty() {
+    {
+        if count > 0 {
+            out.push(' ');
+        }
+        out.push('"');
+        if term.is_ascii() {
+            for b in term.bytes() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            for ch in term.chars().flat_map(char::to_lowercase) {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+        count += 1;
+    }
+    if count == 0 {
         return None;
     }
-    let n = terms.len();
-    Some(
-        terms
-            .into_iter()
-            .enumerate()
-            .map(|(i, t)| if i + 1 == n { format!("{t}*") } else { t })
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    out.push('*');
+    Some(out)
 }
 
 /// The keyset cursor of a listed artifact — `<updated_at>|<id>`. Clients may

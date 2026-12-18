@@ -176,6 +176,7 @@ fn make_finding(
         relevance: Some(FindingRelevance::Applicable),
         mitigation_reason: None,
         reachability: None,
+        suppressions: Vec::new(),
     }
 }
 

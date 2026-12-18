@@ -289,6 +289,24 @@ impl ReviewFindingsRepo {
 
     // -- Row mapping ----------------------------------------------------------
 
+    const FINDING_SUMMARY_COLS: &'static str = "id, review_id, fingerprint, path, line, severity, \
+        category, body, state, fix_session_id, updated_at";
+
+    const FINDING_FULL_COLS: &'static str = "id, review_id, workspace_id, repo_id, pr_number, \
+        fingerprint, severity, category, path, line, line_end, title, body, evidence, \
+        agent_reasoning_summary, suggested_fix, status, linked_commit, linked_test, reviewer, \
+        state, requires_human_approval, approval_decision, approved_by, approved_at, jira_key, \
+        jira_url, produced_by_agent, repo_rule_id, fix_session_id, occurrence_count, created_at, \
+        updated_at";
+
+    const FINDING_FULL_R_COLS: &'static str = "r.id, r.review_id, r.workspace_id, r.repo_id, \
+        r.pr_number, r.fingerprint, r.severity, r.category, r.path, r.line, r.line_end, r.title, \
+        r.body, r.evidence, r.agent_reasoning_summary, r.suggested_fix, r.status, \
+        r.linked_commit, r.linked_test, r.reviewer, r.state, r.requires_human_approval, \
+        r.approval_decision, r.approved_by, r.approved_at, r.jira_key, r.jira_url, \
+        r.produced_by_agent, r.repo_rule_id, r.fix_session_id, r.occurrence_count, r.created_at, \
+        r.updated_at";
+
     fn row_to_finding(r: &sqlx::sqlite::SqliteRow) -> Result<ReviewFindingRow> {
         let state_raw: String = r.try_get("state").unwrap_or_else(|_| "open".to_string());
         Ok(ReviewFindingRow {
@@ -332,13 +350,15 @@ impl ReviewFindingsRepo {
                 })
                 .collect();
         }
-        let rows = sqlx::query(
-            "SELECT * FROM review_findings WHERE review_id = ? ORDER BY severity DESC, path, line",
-        )
-        .bind(review_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list findings for review"))?;
+        let sql = format!(
+            "SELECT {} FROM review_findings WHERE review_id = ? ORDER BY severity DESC, path, line",
+            Self::FINDING_SUMMARY_COLS
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(review_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list findings for review"))?;
         rows.iter().map(Self::row_to_finding).collect()
     }
 
@@ -485,7 +505,11 @@ impl ReviewFindingsRepo {
             .map_err(dberr("upsert finding insert"))?;
             (id, true)
         };
-        let row = sqlx::query("SELECT * FROM review_findings WHERE id = ?")
+        let sql = format!(
+            "SELECT {} FROM review_findings WHERE id = ?",
+            Self::FINDING_FULL_COLS
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&id)
             .fetch_one(&mut *tx)
             .await
@@ -708,7 +732,11 @@ impl ReviewFindingsRepo {
 
     /// Fetch a single finding row by its id.
     pub async fn get(&self, id: &Id) -> Result<ReviewFindingRow> {
-        let row = sqlx::query("SELECT * FROM review_findings WHERE id = ?")
+        let sql = format!(
+            "SELECT {} FROM review_findings WHERE id = ?",
+            Self::FINDING_SUMMARY_COLS
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -739,14 +767,16 @@ impl ReviewFindingsRepo {
         .await
         .map_err(dberr("set finding state"))?;
 
-        let row = sqlx::query(
-            "SELECT * FROM review_findings WHERE review_id = ? AND fingerprint = ? LIMIT 1",
-        )
-        .bind(review_id)
-        .bind(fingerprint)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(dberr("get finding after state update"))?;
+        let sql = format!(
+            "SELECT {} FROM review_findings WHERE review_id = ? AND fingerprint = ? LIMIT 1",
+            Self::FINDING_SUMMARY_COLS
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(review_id)
+            .bind(fingerprint)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(dberr("get finding after state update"))?;
         Self::row_to_finding(&row)
     }
 
@@ -778,8 +808,8 @@ impl ReviewFindingsRepo {
             severity: FindingSeverity::normalize(&sev_raw),
             category,
             path,
-            line: line.map(|l| l as u32),
-            line_end: line_end.map(|l| l as u32),
+            line: line.and_then(|l| u32::try_from(l).ok()),
+            line_end: line_end.and_then(|l| u32::try_from(l).ok()),
             title: r.try_get("title").unwrap_or_default(),
             body: r.try_get("body").unwrap_or_default(),
             evidence: r.try_get("evidence").unwrap_or_default(),
@@ -808,7 +838,11 @@ impl ReviewFindingsRepo {
 
     /// Fetch the full workflow [`Finding`] by its stable id.
     pub async fn get_full(&self, id: &str) -> Result<Finding> {
-        let row = sqlx::query("SELECT * FROM review_findings WHERE id = ?")
+        let sql = format!(
+            "SELECT {} FROM review_findings WHERE id = ?",
+            Self::FINDING_FULL_COLS
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -827,13 +861,15 @@ impl ReviewFindingsRepo {
             return Ok(out);
         }
         let ids_json = serde_json::to_string(ids).map_err(|e| Error::Internal(e.to_string()))?;
-        let rows = sqlx::query(
-            "SELECT r.* FROM json_each(?1) ids JOIN review_findings r ON r.id = ids.value",
-        )
-        .bind(&ids_json)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("get many full findings"))?;
+        let sql = format!(
+            "SELECT {} FROM json_each(?1) ids JOIN review_findings r ON r.id = ids.value",
+            Self::FINDING_FULL_R_COLS
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(&ids_json)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("get many full findings"))?;
         for row in &rows {
             let f = Self::row_to_full(row)?;
             out.insert(f.id.clone(), f);
@@ -889,12 +925,15 @@ impl ReviewFindingsRepo {
         if !snapshot.is_empty() || self.has_snapshot(review_id).await? {
             return Ok(snapshot);
         }
-        let rows =
-            sqlx::query("SELECT * FROM review_findings WHERE review_id = ? ORDER BY created_at")
-                .bind(review_id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("list full findings"))?;
+        let sql = format!(
+            "SELECT {} FROM review_findings WHERE review_id = ? ORDER BY created_at",
+            Self::FINDING_FULL_COLS
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(review_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list full findings"))?;
         rows.iter().map(Self::row_to_full).collect()
     }
 
@@ -905,8 +944,16 @@ impl ReviewFindingsRepo {
         if !snapshot.is_empty() || self.has_snapshot(review_id).await? {
             return Ok(snapshot);
         }
-        let rows = sqlx::query("SELECT * FROM review_findings WHERE review_id = ? OR first_seen_review_id = ? ORDER BY created_at")
-            .bind(review_id).bind(review_id).fetch_all(&self.pool).await.map_err(dberr("list historical review findings"))?;
+        let sql = format!(
+            "SELECT {} FROM review_findings WHERE review_id = ? OR first_seen_review_id = ? ORDER BY created_at",
+            Self::FINDING_FULL_COLS
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(review_id)
+            .bind(review_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list historical review findings"))?;
         rows.iter().map(Self::row_to_full).collect()
     }
 

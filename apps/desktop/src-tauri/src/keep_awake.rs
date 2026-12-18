@@ -87,21 +87,31 @@ mod power {
     /// What `caffeinate -d -i` asserts.
     const KINDS: [&str; 2] = ["PreventUserIdleDisplaySleep", "PreventUserIdleSystemSleep"];
 
-    fn cf(s: &str) -> *mut c_void {
-        let c = CString::new(s).expect("no NUL in a constant");
+    fn cf(s: &str) -> Result<*mut c_void, String> {
+        let c = CString::new(s).map_err(|_| "CFString input contains NUL byte".to_string())?;
         // SAFETY: a valid NUL-terminated UTF-8 C string; the caller releases.
-        unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) }
+        let ptr = unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) };
+        if ptr.is_null() {
+            return Err("CFStringCreateWithCString returned null".to_string());
+        }
+        Ok(ptr)
     }
 
     /// Take both assertions, or none (a half-taken pair is released).
     pub fn take(name: &str) -> Result<Vec<u32>, String> {
-        let name = cf(name);
-        let mut ids = Vec::new();
+        let name = cf(name)?;
+        let mut ids = Vec::with_capacity(KINDS.len());
         let mut err = None;
         for kind in KINDS {
-            let k = cf(kind);
+            let k = match cf(kind) {
+                Ok(ptr) => ptr,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            };
             let mut id = 0u32;
-            // SAFETY: both CFStrings are live; `id` is a valid out-pointer.
+            // SAFETY: both CFStrings are live non-null pointers; `id` is a valid out-pointer.
             let rc = unsafe { IOPMAssertionCreateWithName(k, LEVEL_ON, name, &mut id) };
             // SAFETY: created above, released once.
             unsafe { CFRelease(k) };
@@ -415,5 +425,12 @@ mod tests {
         }
         begin(None, now_ms()).expect("child takes the assertions");
         std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn assertion_name_with_nul_returns_err_instead_of_panicking() {
+        let err = power::take("bad\0name").unwrap_err();
+        assert!(err.contains("NUL"), "expected NUL error, got {err}");
     }
 }

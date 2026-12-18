@@ -292,18 +292,18 @@ impl SseFramer {
     fn push(&mut self, bytes: &[u8]) -> Vec<String> {
         // CRLF → LF over the new bytes only: everything before is already
         // folded, except a trailing lone CR, which may meet its LF now.
-        let fold_from = if self.buf.last() == Some(&b'\r') {
-            self.buf.len() - 1
+        let fold_from = if self.buf.last() == Some(&b'\r') && bytes.first() == Some(&b'\n') {
+            self.buf.pop();
+            self.buf.len()
         } else {
             self.buf.len()
         };
-        let mut tail = self.buf.split_off(fold_from);
-        tail.extend_from_slice(bytes);
-        for (i, b) in tail.iter().enumerate() {
-            if *b == b'\r' && tail.get(i + 1) == Some(&b'\n') {
+        self.buf.reserve(bytes.len());
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
                 continue;
             }
-            self.buf.push(*b);
+            self.buf.push(b);
         }
         // A `\n\n` can start one byte before the unscanned / refolded region.
         let mut from = self.scanned.min(fold_from).saturating_sub(1);

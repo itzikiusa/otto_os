@@ -183,7 +183,7 @@ async fn channel_name(api: &SlackApi, scope: &str, chat: &str) -> Option<String>
         if c["is_mpim"].as_bool() == Some(true) {
             let members = name?.strip_prefix("mpdm-")?;
             let members = members.rsplit_once('-').map_or(members, |(m, _)| m);
-            return Some(members.split("--").collect::<Vec<_>>().join(", "));
+            return Some(members.replace("--", ", "));
         }
         name.map(|n| format!("#{n}"))
     })

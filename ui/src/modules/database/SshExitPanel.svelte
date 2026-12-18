@@ -31,7 +31,7 @@
    *  it, and `hint`, as optional. */
   type Probe = TestConnectionResp & { detail?: string | null };
 
-  let result = $state<Probe | null>(null);
+  let result = $state.raw<Probe | null>(null);
   let loading = $state(false);
   let error = $state<string | null>(null);
   let seq = 0;

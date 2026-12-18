@@ -37,38 +37,55 @@ struct Turn<'a> {
 
 impl Turn<'_> {
     fn render(&self) -> String {
-        let mut s = String::new();
+        use std::fmt::Write as _;
+        let mut s = String::with_capacity(128);
         match self.user {
-            Some(t) => s.push_str(&format!("Person: {t}\n")),
+            Some(t) => {
+                let _ = writeln!(s, "Person: {t}");
+            }
             None => s.push_str("(The agent continued on its own.)\n"),
         }
         if self.images > 0 {
-            s.push_str(&format!(
-                "({} image(s) were attached here; they are not handed over.)\n",
+            let _ = writeln!(
+                s,
+                "({} image(s) were attached here; they are not handed over.)",
                 self.images
-            ));
+            );
         }
-        let mut work = Vec::new();
+        let mut any_work = false;
         for (n, what) in [
             (self.commands, "command"),
             (self.tools, "other tool call"),
             (self.subagents, "subagent"),
         ] {
             if n > 0 {
-                work.push(format!("{n} {what}{}", if n == 1 { "" } else { "s" }));
+                if !any_work {
+                    s.push_str("Agent work: ");
+                    any_work = true;
+                } else {
+                    s.push_str(", ");
+                }
+                let _ = write!(s, "{n} {what}{}", if n == 1 { "" } else { "s" });
             }
         }
-        if !work.is_empty() {
-            s.push_str(&format!("Agent work: {}\n", work.join(", ")));
+        if any_work {
+            s.push('\n');
         }
         if !self.files.is_empty() {
-            s.push_str(&format!("Files changed: {}\n", self.files.join(", ")));
+            s.push_str("Files changed: ");
+            for (idx, f) in self.files.iter().enumerate() {
+                if idx > 0 {
+                    s.push_str(", ");
+                }
+                s.push_str(f);
+            }
+            s.push('\n');
         }
         for e in &self.errors {
-            s.push_str(&format!("Error: {e}\n"));
+            let _ = writeln!(s, "Error: {e}");
         }
         if let Some(a) = self.answer {
-            s.push_str(&format!("Agent: {a}\n"));
+            let _ = writeln!(s, "Agent: {a}");
         }
         s
     }
@@ -94,9 +111,11 @@ fn open_plan<'a>(
                 .any(|s| s.status != PlanStepStatus::Completed)
         })
         .max_by_key(|p| p.turn_id.as_deref().and_then(|t| order.get(t)).copied())?;
-    let mut s = String::from("Open plan:\n");
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(64 + plan.steps.len() * 48);
+    s.push_str("Open plan:\n");
     if let Some(e) = &plan.explanation {
-        s.push_str(&format!("{e}\n"));
+        let _ = writeln!(s, "{e}");
     }
     for step in &plan.steps {
         let mark = match step.status {
@@ -104,7 +123,7 @@ fn open_plan<'a>(
             PlanStepStatus::Running => "~",
             PlanStepStatus::Pending => " ",
         };
-        s.push_str(&format!("- [{mark}] {}\n", step.text));
+        let _ = writeln!(s, "- [{mark}] {}", step.text);
     }
     Some(s)
 }

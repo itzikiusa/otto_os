@@ -35,7 +35,7 @@
   const canAdmin = $derived(auth.can('ci', 'admin'));
 
   // null = the list; 'new' = add form; a controller = edit form.
-  let editing = $state<JenkinsController | 'new' | null>(null);
+  let editing = $state.raw<JenkinsController | 'new' | null>(null);
   let name = $state('');
   let url = $state('');
   let username = $state('');

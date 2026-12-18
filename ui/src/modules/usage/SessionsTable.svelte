@@ -8,6 +8,7 @@
   import type { UsageReport, UsageSummary, UsageHistoryRow as SessionUsage } from '../../lib/api/usage.svelte';
   import { usage } from '../../lib/api/usage.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { getCollator } from '../../lib/intlCache';
   import LoadState from '../../lib/components/LoadState.svelte';
   import VirtualList from '../../lib/components/VirtualList.svelte';
   import { formatCount, formatUsd } from '../../lib/metric-format';
@@ -68,9 +69,10 @@
   const sorted = $derived.by(() => {
     const byMetric = order === 'metric';
     const cost = byMetric && estimate;
+    const col = getCollator();
     const amount = (s: SessionUsage) => s.unmetered ? -1 : cost ? s.cost_usd : s.total_tokens;
     return [...indexed].sort((a, b) =>
-      (byMetric ? amount(b.s) - amount(a.s) : 0) || b.time.localeCompare(a.time));
+      (byMetric ? amount(b.s) - amount(a.s) : 0) || col.compare(b.time, a.time));
   });
   const rows = $derived.by(() => {
     const terms = filters.query.trim().toLocaleLowerCase().split(/\s+/);

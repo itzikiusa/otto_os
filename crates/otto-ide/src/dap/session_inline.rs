@@ -194,6 +194,7 @@ pub fn compute_inline_values(
         .last()
         .map_or(window_start, |(idx, _)| idx + 1);
     let mut out = Vec::new();
+    let mut seen_on_line = BTreeSet::new();
 
     for (idx, raw_line) in source_text.lines().enumerate() {
         let line_no = idx + 1;
@@ -205,7 +206,7 @@ pub fn compute_inline_values(
             continue;
         }
         let code_part = raw_line.split("//").next().unwrap_or(raw_line);
-        let mut seen_on_line = BTreeSet::new();
+        seen_on_line.clear();
         for tok in code_part.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
             if tok.is_empty() || seen_on_line.len() >= 4 || seen_on_line.contains(tok) {
                 continue;

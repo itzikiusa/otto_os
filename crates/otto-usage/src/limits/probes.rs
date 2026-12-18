@@ -521,20 +521,21 @@ pub(crate) fn muse_row(r: &Reading, now: DateTime<Utc>) -> AccountLimits {
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_string);
-    let mut windows = Vec::new();
+    let mut windows = Vec::with_capacity(2);
     for (key, name, default_minutes) in [
         ("window", "Session", None),
         ("weekly", "Weekly", Some(7 * 24 * 60)),
     ] {
         let w = &data[key];
-        let Some(used) = num(w, "usedPercent", "used_percent") else {
+        let Some(used) = num(w, "usedPercent", "used_percent").filter(|u| u.is_finite()) else {
             continue;
         };
         let minutes = num(w, "windowDurationMins", "window_duration_mins")
-            .filter(|m| *m > 0.0)
+            .filter(|m| m.is_finite() && *m > 0.0 && *m < u64::MAX as f64)
             .map(|m| m as u64)
             .or(default_minutes);
         let resets = num(w, "resetsAtMs", "resets_at_ms")
+            .filter(|ms| ms.is_finite() && *ms >= i64::MIN as f64 && *ms <= i64::MAX as f64)
             .and_then(|ms| DateTime::from_timestamp_millis(ms as i64))
             .or_else(|| at(&w["resetsAt"]))
             .or_else(|| at(&w["resets_at"]));

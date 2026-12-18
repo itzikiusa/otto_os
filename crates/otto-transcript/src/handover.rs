@@ -13,10 +13,7 @@ pub fn tail_cap(s: &str, cap: usize) -> String {
     if s.len() <= cap {
         return s.to_string();
     }
-    let mut start = s.len() - cap;
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = s.ceil_char_boundary(s.len() - cap);
     format!("…(earlier context trimmed)\n{}", &s[start..])
 }
 

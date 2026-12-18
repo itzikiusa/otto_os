@@ -432,16 +432,18 @@ pub async fn send_input(
             ]
         }
         InputAction::KeyEvent { key } => {
-            let btn = match key.to_ascii_uppercase().as_str() {
-                "HOME" => "HOME",
-                "LOCK" | "POWER" => "LOCK",
-                "SIRI" => "SIRI",
-                "APPLE_PAY" => "APPLE_PAY",
-                other => {
-                    return Err(otto_core::Error::Invalid(format!(
-                        "unsupported iOS idb button {other:?}; supported: HOME, LOCK, SIRI, APPLE_PAY"
-                    )));
-                }
+            let btn = if key.eq_ignore_ascii_case("HOME") {
+                "HOME"
+            } else if key.eq_ignore_ascii_case("LOCK") || key.eq_ignore_ascii_case("POWER") {
+                "LOCK"
+            } else if key.eq_ignore_ascii_case("SIRI") {
+                "SIRI"
+            } else if key.eq_ignore_ascii_case("APPLE_PAY") {
+                "APPLE_PAY"
+            } else {
+                return Err(otto_core::Error::Invalid(format!(
+                    "unsupported iOS idb button {key:?}; supported: HOME, LOCK, SIRI, APPLE_PAY"
+                )));
             };
             vec![
                 "ui".into(),

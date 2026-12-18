@@ -577,7 +577,7 @@
 
   // "Run on…": the selection (else the whole buffer) on several targets and/or
   // once per placeholder value — MultiRunDialog owns the whole flow.
-  let multiRun = $state<{ statement: string } | null>(null);
+  let multiRun = $state.raw<{ statement: string } | null>(null);
   function openMultiRun(): void {
     if (!canQuery || !hasStatement) return;
     multiRun = { statement: editorSel.text.trim() ? editorSel.text : tab.statement };
@@ -1249,7 +1249,7 @@
             onblur={() => commitRename(t)}
             onkeydown={(e) => {
               e.stopPropagation();
-              if (e.key === 'Enter') commitRename(t);
+              if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) commitRename(t);
               else if (e.key === 'Escape') renaming = null;
             }}
           />
@@ -1297,7 +1297,7 @@
             oninput={(e) =>
               database.setVar(name, { value: (e.currentTarget as HTMLInputElement).value })}
             onkeydown={(e) => {
-              if (e.key === 'Enter') run();
+              if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) run();
             }}
           />
           <select
@@ -1379,7 +1379,7 @@
         bind:value={saveName}
         use:focusOnMount
         onkeydown={(e) => {
-          if (e.key === 'Enter') confirmSave();
+          if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) confirmSave();
           else if (e.key === 'Escape') saving = null;
         }}
       />

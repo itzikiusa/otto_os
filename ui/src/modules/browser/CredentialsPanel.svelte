@@ -17,6 +17,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
+  import { getCollator } from '../../lib/intlCache';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -137,8 +138,9 @@
           allow_agent_use: fAllowAgentUse,
           notes: fNotes,
         });
+        const col = getCollator();
         creds = [...creds, created].sort(
-          (a, b) => a.domain.localeCompare(b.domain) || a.username.localeCompare(b.username),
+          (a, b) => col.compare(a.domain, b.domain) || col.compare(a.username, b.username),
         );
         toasts.success('Credential saved', `${created.domain} · ${created.username}`);
       }

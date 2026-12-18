@@ -228,7 +228,8 @@ impl WorkspacesRepo {
     /// variant is [`Self::list_user_for_user`].
     pub async fn list_for_user(&self, user_id: &Id) -> Result<Vec<(Workspace, WorkspaceRole)>> {
         let rows = sqlx::query(
-            "SELECT w.*, m.role AS my_role FROM workspaces w
+            "SELECT w.id, w.name, w.root_path, w.settings_json, w.archived, w.created_at, \
+                    m.role AS my_role FROM workspaces w
              JOIN workspace_members m ON m.workspace_id = w.id
              WHERE m.user_id = ? ORDER BY w.archived, w.created_at",
         )
@@ -245,7 +246,8 @@ impl WorkspacesRepo {
         user_id: &Id,
     ) -> Result<Vec<(Workspace, WorkspaceRole)>> {
         let rows = sqlx::query(
-            "SELECT w.*, m.role AS my_role FROM workspaces w
+            "SELECT w.id, w.name, w.root_path, w.settings_json, w.archived, w.created_at, \
+                    m.role AS my_role FROM workspaces w
              JOIN workspace_members m ON m.workspace_id = w.id
              WHERE m.user_id = ? AND w.id <> ? ORDER BY w.archived, w.created_at",
         )
@@ -301,7 +303,8 @@ impl WorkspacesRepo {
             return self.list_user_for_user(user_id).await;
         }
         let rows = sqlx::query(
-            "SELECT w.*, m.role AS my_role FROM workspaces w
+            "SELECT w.id, w.name, w.root_path, w.settings_json, w.archived, w.created_at, \
+                    m.role AS my_role FROM workspaces w
              JOIN workspace_members m ON m.workspace_id = w.id
              WHERE m.user_id = ? AND w.archived = 0 AND w.id <> ? ORDER BY w.archived, w.created_at",
         )

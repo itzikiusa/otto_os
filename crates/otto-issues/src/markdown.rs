@@ -282,21 +282,30 @@ fn starts_block(lines: &[String], i: usize) -> bool {
 /// own panel (ADF `panelType`, Confluence macro name).
 fn callout(first: &str) -> Option<(&'static str, String)> {
     let t = first.trim();
-    let close = t.find(']')?;
-    let kind = t.strip_prefix("[!")?.get(..close - 2)?;
-    let kind = match kind.to_ascii_uppercase().as_str() {
-        "NOTE" => "NOTE",
-        "INFO" => "INFO",
-        "IMPORTANT" => "IMPORTANT",
-        "TIP" => "TIP",
-        "SUCCESS" => "SUCCESS",
-        "WARNING" => "WARNING",
-        "CAUTION" => "CAUTION",
-        "DANGER" => "DANGER",
-        "ERROR" => "ERROR",
-        _ => return None,
+    let rest = t.strip_prefix("[!")?;
+    let (kind_raw, after) = rest.split_once(']')?;
+    let kind = if kind_raw.eq_ignore_ascii_case("NOTE") {
+        "NOTE"
+    } else if kind_raw.eq_ignore_ascii_case("INFO") {
+        "INFO"
+    } else if kind_raw.eq_ignore_ascii_case("IMPORTANT") {
+        "IMPORTANT"
+    } else if kind_raw.eq_ignore_ascii_case("TIP") {
+        "TIP"
+    } else if kind_raw.eq_ignore_ascii_case("SUCCESS") {
+        "SUCCESS"
+    } else if kind_raw.eq_ignore_ascii_case("WARNING") {
+        "WARNING"
+    } else if kind_raw.eq_ignore_ascii_case("CAUTION") {
+        "CAUTION"
+    } else if kind_raw.eq_ignore_ascii_case("DANGER") {
+        "DANGER"
+    } else if kind_raw.eq_ignore_ascii_case("ERROR") {
+        "ERROR"
+    } else {
+        return None;
     };
-    Some((kind, t[close + 1..].trim().to_string()))
+    Some((kind, after.trim().to_string()))
 }
 
 /// Container / span nesting followed before the rest is kept as plain text —
@@ -797,14 +806,19 @@ fn parse_inline(c: &[char], marks: &[Mark], out: &mut Vec<Inl>, depth: usize) {
         // Code span: only a link may share its marks (ADF rule).
         if ch == '`' {
             if let Some((end, run)) = code_span(c, i) {
-                let mut code: String = c[i + run..end].iter().collect();
-                code = code.replace('\n', " ");
-                if code.len() > 2
-                    && code.starts_with(' ')
-                    && code.ends_with(' ')
-                    && code.bytes().any(|b| b != b' ')
-                {
-                    code = code[1..code.len() - 1].to_string();
+                let raw = &c[i + run..end];
+                let strip_pad = raw.len() > 2
+                    && matches!(raw.first(), Some(' ' | '\n'))
+                    && matches!(raw.last(), Some(' ' | '\n'))
+                    && raw.iter().any(|&x| x != ' ' && x != '\n');
+                let span = if strip_pad {
+                    &raw[1..raw.len() - 1]
+                } else {
+                    raw
+                };
+                let mut code = String::with_capacity(span.len());
+                for &ch in span {
+                    code.push(if ch == '\n' { ' ' } else { ch });
                 }
                 flush(&mut buf, out);
                 let mut m: Vec<Mark> = marks

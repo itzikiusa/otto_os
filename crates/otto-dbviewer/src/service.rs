@@ -3280,6 +3280,9 @@ impl DbViewerService {
                 });
             }
             Err(e) => {
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(conn_id = %conn_id, error = %e, "dbviewer query execution internal error");
+                }
                 self.history_writer.enqueue(meta_cache::HistoryRecord {
                     conn_id: conn_id.clone(),
                     user_id: user_id.clone(),
@@ -3287,7 +3290,7 @@ impl DbViewerService {
                     ok: false,
                     duration_ms: elapsed,
                     row_count: 0,
-                    error: Some(e.to_string()),
+                    error: Some(e.public_message()),
                     origin,
                 });
             }

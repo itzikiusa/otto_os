@@ -57,10 +57,10 @@
   // Both probes are best-effort, but a failed probe is NOT "all clear": the
   // row reads "Unavailable" with a Retry, and Merge needs "Merge anyway" until
   // CI / readiness could actually be verified.
-  let checks = $state<PrChecksResp | null>(null);
+  let checks = $state.raw<PrChecksResp | null>(null);
   let checksLoading = $state(true);
   let checksError = $state(false);
-  let readiness = $state<PrReadiness | null>(null);
+  let readiness = $state.raw<PrReadiness | null>(null);
   let readinessLoading = $state(true);
   let readinessError = $state(false);
   // Bumped by Retry to re-run the probes.

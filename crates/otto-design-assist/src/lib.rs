@@ -621,24 +621,22 @@ const STOPWORDS: &[&str] = &[
 /// Up to `max` salient search terms from a prompt: words ≥ 4 chars, no stop
 /// words or bare numbers, longest first (ties alphabetical) — deterministic.
 fn prompt_terms(prompt: &str, max: usize) -> Vec<String> {
-    let mut words: Vec<String> = prompt
+    let mut words: Vec<(usize, String)> = prompt
         .split(|c: char| !c.is_alphanumeric())
-        .map(str::to_lowercase)
-        .filter(|w| {
-            w.chars().count() >= 4
-                && !STOPWORDS.contains(&w.as_str())
-                && !w.chars().all(|c| c.is_ascii_digit())
+        .filter(|w| w.chars().nth(3).is_some() && !w.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|w| {
+            let lower = w.to_lowercase();
+            if STOPWORDS.contains(&lower.as_str()) {
+                return None;
+            }
+            let char_len = lower.chars().count();
+            (char_len >= 4).then_some((char_len, lower))
         })
         .collect();
-    words.sort_by(|a, b| {
-        b.chars()
-            .count()
-            .cmp(&a.chars().count())
-            .then_with(|| a.cmp(b))
-    });
-    words.dedup();
+    words.sort_by(|(la, a), (lb, b)| lb.cmp(la).then_with(|| a.cmp(b)));
+    words.dedup_by(|a, b| a.1 == b.1);
     words.truncate(max);
-    words
+    words.into_iter().map(|(_, w)| w).collect()
 }
 
 /// `<id>`, `<id>@v12`, `otto://design/<id>[@v12]` → `(id, Some(12))`.

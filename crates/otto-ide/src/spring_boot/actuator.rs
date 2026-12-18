@@ -518,6 +518,18 @@ pub async fn trigger_devtools_restart(
                     // `O_NOFOLLOW` on macOS/Darwin (`<sys/fcntl.h>`).
                     opts.custom_flags(0x0100);
                 }
+                #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    // `O_NOFOLLOW` on x86/x86_64 Linux (`<asm-generic/fcntl.h>`).
+                    opts.custom_flags(0x20000);
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    // `O_NOFOLLOW` on aarch64 Linux (`<arch/arm64/include/uapi/asm/fcntl.h>`).
+                    opts.custom_flags(0x10000);
+                }
                 let file = opts.open(&trigger_path_c).map_err(|e| {
                     if e.raw_os_error() == Some(62) /* ELOOP on macOS */
                         || e.raw_os_error() == Some(40)

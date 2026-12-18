@@ -313,12 +313,13 @@ fn outward(n: &WorkflowNode) -> bool {
     match n.kind.as_str() {
         "agent_prompt" => {
             let p = prompt(n);
-            mutating_tools()
+            mutating_tools().iter().any(|t| {
+                has_word(&p, t)
+                    || p.match_indices("otto_")
+                        .any(|(idx, _)| p[idx + 5..].starts_with(t.as_str()))
+            }) || ["curl", "wget", "gh", "otto_mcp_token"]
                 .iter()
-                .any(|t| has_word(&p, t) || p.contains(&format!("otto_{t}")))
-                || ["curl", "wget", "gh", "otto_mcp_token"]
-                    .iter()
-                    .any(|w| has_word(&p, w))
+                .any(|w| has_word(&p, w))
                 || p.contains("git push")
                 || p.contains("127.0.0.1:7700")
                 || skills(n)
@@ -1644,10 +1645,42 @@ fn glob_match_bytes(p: &[u8], s: &[u8]) -> bool {
     pi == p.len()
 }
 
-/// `*`-glob match either way (a reader's `jira-*.md` meets a writer's).
+/// Exact polynomial-time `*`-glob language intersection (ASCII case-insensitive):
+/// returns `true` iff there exists at least one byte string matched by both `a`
+/// and `b`.
+///
+/// - Neither has `*`: O(N) case-insensitive equality.
+/// - Exactly one has `*`: O(P * S) iterative matcher (`glob_match_bytes`).
+/// - Both have `*`: O(|a| + |b|) exact prefix/suffix compatibility check (since
+///   each pattern contains at least one `*`, any compatible prefix/suffix pair
+///   has a witness `max_prefix + mids(a) + mids(b) + max_suffix`).
+fn globs_intersect(a: &[u8], b: &[u8]) -> bool {
+    let a_first = a.iter().position(|&c| c == b'*');
+    let b_first = b.iter().position(|&c| c == b'*');
+    match (a_first, b_first) {
+        (None, None) => a.eq_ignore_ascii_case(b),
+        (Some(_), None) => glob_match_bytes(a, b),
+        (None, Some(_)) => glob_match_bytes(b, a),
+        (Some(af), Some(bf)) => {
+            let ap = &a[..af];
+            let bp = &b[..bf];
+            let p_len = ap.len().min(bp.len());
+            if !ap[..p_len].eq_ignore_ascii_case(&bp[..p_len]) {
+                return false;
+            }
+            let al = a.iter().rposition(|&c| c == b'*').unwrap_or(af);
+            let bl = b.iter().rposition(|&c| c == b'*').unwrap_or(bf);
+            let asuf = &a[al + 1..];
+            let bsuf = &b[bl + 1..];
+            let s_len = asuf.len().min(bsuf.len());
+            asuf[asuf.len() - s_len..].eq_ignore_ascii_case(&bsuf[bsuf.len() - s_len..])
+        }
+    }
+}
+
+/// `*`-glob intersection (a reader's `reports/*.md` meets a writer's `*/summary.md`).
 fn glob_eq(a: &str, b: &str) -> bool {
-    let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    glob_match_bytes(ab, bb) || glob_match_bytes(bb, ab)
+    globs_intersect(a.as_bytes(), b.as_bytes())
 }
 
 /// Precompute every node's [`Io`] once per graph so `detect`, `parallel_deps`,

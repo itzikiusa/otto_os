@@ -930,7 +930,7 @@ impl AgentRuntimeRepo {
         if session_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(session_ids.len());
         for chunk in session_ids.chunks(500) {
             let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "SELECT session_id, kind, entity_id, sequence, payload_json \

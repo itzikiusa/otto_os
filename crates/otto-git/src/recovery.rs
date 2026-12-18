@@ -248,10 +248,13 @@ impl LocalGit {
         )
         .await;
         let (head_sha, onto_sha) = match resolved {
-            Ok(mut v) if v.len() == 2 => match (v.remove(0), v.remove(0)) {
-                (Some(h), Some(o)) => (h, o),
-                _ => (self.commit_sha("HEAD").await?, self.commit_sha(onto).await?),
-            },
+            Ok(v) if v.len() == 2 => {
+                let mut it = v.into_iter();
+                match (it.next().flatten(), it.next().flatten()) {
+                    (Some(h), Some(o)) => (h, o),
+                    _ => (self.commit_sha("HEAD").await?, self.commit_sha(onto).await?),
+                }
+            }
             _ => (self.commit_sha("HEAD").await?, self.commit_sha(onto).await?),
         };
         let base_sha = self

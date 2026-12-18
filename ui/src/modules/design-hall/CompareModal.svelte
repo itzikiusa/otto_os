@@ -111,8 +111,8 @@
     seq: number | null;
     error: string | null;
   }
-  let loadedL = $state<Loaded | null>(null);
-  let loadedR = $state<Loaded | null>(null);
+  let loadedL = $state.raw<Loaded | null>(null);
+  let loadedR = $state.raw<Loaded | null>(null);
   /** Bumped by Retry: a side that failed loads again. */
   let retry = $state(0);
 

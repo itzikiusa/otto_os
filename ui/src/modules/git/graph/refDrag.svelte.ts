@@ -11,7 +11,7 @@ export interface RefDragHost {
 export type RefDrag = ReturnType<typeof createRefDrag>;
 
 export function createRefDrag(h: RefDragHost) {
-  let source = $state<{ name: string; remote: boolean } | null>(null);
+  let source = $state.raw<{ name: string; remote: boolean } | null>(null);
   let overTarget = $state<string | null>(null);
 
   /** The source as a merge source: a remote ref like "origin/feature" merges

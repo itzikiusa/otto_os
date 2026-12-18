@@ -225,7 +225,9 @@ impl IdePluginRegistry {
                     // until root explicitly enables or installs them, and never shadow
                     // pre-existing `~/otto-plugins` sidecars.
                     info.enabled = *state.enabled.get(&info.slug).unwrap_or(&false);
-                    by_slug.entry(info.slug.clone()).or_insert(info);
+                    if !by_slug.contains_key(&info.slug) {
+                        by_slug.insert(info.slug.clone(), info);
+                    }
                 }
             }
         }

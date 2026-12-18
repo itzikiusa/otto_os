@@ -384,16 +384,21 @@ impl DockerClient {
             .collect()
             .await;
 
-        let mut succeeded = Vec::new();
+        let mut succeeded = Vec::with_capacity(outcomes.len());
         let mut failed = Vec::new();
         for (id, name, res) in outcomes {
             match res {
                 Ok(_) => succeeded.push(id),
-                Err(err) => failed.push(StackActionFailure {
-                    id,
-                    name,
-                    error: err.to_string(),
-                }),
+                Err(err) => {
+                    if matches!(err, Error::Internal(_)) {
+                        tracing::error!(container_id = %id, action = %action, error = %err, "stack action internal error");
+                    }
+                    failed.push(StackActionFailure {
+                        id,
+                        name,
+                        error: err.public_message(),
+                    });
+                }
             }
         }
         Ok(StackActionResp {

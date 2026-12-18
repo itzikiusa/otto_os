@@ -86,7 +86,7 @@
 
   // The list row carries only the subject; the body comes from the commit's
   // own record (G-159), read once per sha.
-  let detail = $state<{ sha: string; body: string } | null>(null);
+  let detail = $state.raw<{ sha: string; body: string } | null>(null);
   $effect(() => {
     const sha = selectedCommit?.sha;
     if (!sha) return;

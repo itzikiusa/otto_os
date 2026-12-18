@@ -350,33 +350,48 @@ pub fn summarize(p: &RawProfile, index: usize) -> (i64, Vec<GoProfileTopRow>, Go
                     .unwrap_or_else(unknown)
             })
             .collect();
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::with_capacity(stack.len());
         for (i, f) in stack.iter().enumerate() {
-            let row = rows
-                .entry(f.func.clone())
-                .or_insert_with(|| GoProfileTopRow {
-                    name: f.func.clone(),
-                    file: f.file.clone(),
-                    line: f.line,
-                    flat: 0,
-                    cum: 0,
-                });
+            let row = if let Some(existing) = rows.get_mut(f.func.as_str()) {
+                existing
+            } else {
+                rows.entry(f.func.clone())
+                    .or_insert_with(|| GoProfileTopRow {
+                        name: f.func.clone(),
+                        file: f.file.clone(),
+                        line: f.line,
+                        flat: 0,
+                        cum: 0,
+                    })
+            };
             if i == 0 {
-                row.flat += v;
+                row.flat = row.flat.saturating_add(v);
             }
-            if seen.insert(&f.func) {
-                row.cum += v;
+            if seen.insert(f.func.as_str()) {
+                row.cum = row.cum.saturating_add(v);
             }
         }
+        fn child_mut<'a>(node: &'a mut Node, f: &Frame) -> Option<&'a mut Node> {
+            if !node.children.contains_key(f.func.as_str()) {
+                node.children.insert(
+                    f.func.clone(),
+                    Node {
+                        file: f.file.clone(),
+                        line: f.line,
+                        ..Node::default()
+                    },
+                );
+            }
+            node.children.get_mut(f.func.as_str())
+        }
         let mut node = &mut root;
-        node.value += v;
+        node.value = node.value.saturating_add(v);
         for f in stack.iter().rev() {
-            node = node.children.entry(f.func.clone()).or_insert_with(|| Node {
-                file: f.file.clone(),
-                line: f.line,
-                ..Node::default()
-            });
-            node.value += v;
+            let Some(child) = child_mut(node, f) else {
+                break;
+            };
+            node = child;
+            node.value = node.value.saturating_add(v);
         }
     }
     let mut top: Vec<GoProfileTopRow> = rows.into_values().collect();
@@ -387,7 +402,12 @@ pub fn summarize(p: &RawProfile, index: usize) -> (i64, Vec<GoProfileTopRow>, Go
             .then_with(|| a.name.cmp(&b.name))
     });
     top.truncate(TOP_ROWS);
-    let min = ((total.unsigned_abs() as f64) * FLAME_MIN_SHARE) as i64;
+    let raw_min = (total.unsigned_abs() as f64) * FLAME_MIN_SHARE;
+    let min = if raw_min.is_finite() && raw_min > 0.0 {
+        raw_min.min(i64::MAX as f64) as i64
+    } else {
+        0
+    };
     (total, top, finish("root".into(), root, min, 0))
 }
 

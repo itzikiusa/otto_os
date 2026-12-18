@@ -60,8 +60,10 @@
   const name = $derived(item.description ?? item.title ?? item.subagent_type ?? 'Subagent');
   const elapsed = $derived.by(() => {
     if (!item.started_at) return null;
+    const start = Date.parse(item.started_at);
     const end = running ? now() : Date.parse(item.completed_at ?? item.updated_at);
-    const s = Math.max(0, Math.floor((end - Date.parse(item.started_at)) / 1000));
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+    const s = Math.max(0, Math.floor((end - start) / 1000));
     return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
   });
   const lastStep = $derived.by(() => {

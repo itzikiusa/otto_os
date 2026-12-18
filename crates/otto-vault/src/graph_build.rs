@@ -136,8 +136,12 @@ pub(crate) fn assemble_graph(
             let depth = o.depth.clamp(1, 3);
             let mut adj: Vec<Vec<u32>> = vec![Vec::new(); nodes.len()];
             for &(a, b) in &edge_list {
-                adj[a as usize].push(b);
-                adj[b as usize].push(a);
+                if let Some(slot) = adj.get_mut(a as usize) {
+                    slot.push(b);
+                }
+                if let Some(slot) = adj.get_mut(b as usize) {
+                    slot.push(a);
+                }
             }
             // Breadth-first and capped like the indexed walk (crate::local_graph).
             let mut order: Vec<u32> = vec![fi];
@@ -151,9 +155,11 @@ pub(crate) fn assemble_graph(
                 }
                 let mut ties: HashMap<u32, usize> = HashMap::new();
                 for &n in &frontier {
-                    for &m in &adj[n as usize] {
-                        if !keep.contains(&m) {
-                            *ties.entry(m).or_default() += 1;
+                    if let Some(neighbors) = adj.get(n as usize) {
+                        for &m in neighbors {
+                            if !keep.contains(&m) {
+                                *ties.entry(m).or_default() += 1;
+                            }
                         }
                     }
                 }
@@ -203,19 +209,25 @@ pub(crate) fn assemble_graph(
             truncated = true;
             let mut deg: Vec<u32> = vec![0; nodes.len()];
             for (a, b) in &edge_list {
-                deg[*a as usize] += 1;
-                deg[*b as usize] += 1;
+                if let Some(d) = deg.get_mut(*a as usize) {
+                    *d = d.saturating_add(1);
+                }
+                if let Some(d) = deg.get_mut(*b as usize) {
+                    *d = d.saturating_add(1);
+                }
             }
             edge_list.select_nth_unstable_by_key(budget, |(a, b)| {
-                (
-                    std::cmp::Reverse(deg[*a as usize] + deg[*b as usize]),
-                    *a,
-                    *b,
-                )
+                let da = deg.get(*a as usize).copied().unwrap_or(0);
+                let db = deg.get(*b as usize).copied().unwrap_or(0);
+                (std::cmp::Reverse(da.saturating_add(db)), *a, *b)
             });
             edge_list.truncate(budget);
         }
-        let edges: Vec<u32> = edge_list.iter().flat_map(|(a, b)| [*a, *b]).collect();
+        let mut edges: Vec<u32> = Vec::with_capacity(edge_list.len().saturating_mul(2));
+        for &(a, b) in &edge_list {
+            edges.push(a);
+            edges.push(b);
+        }
         let mut payload = finish_graph(nodes, edges, truncated, orphans_ok);
         if truncated {
             payload.total_edges = Some(total_edges);
@@ -350,15 +362,18 @@ fn retain_by_mask<T>(v: &mut Vec<T>, mask: &[bool]) {
 fn intern(values: &[String]) -> (Vec<u16>, Vec<String>) {
     let mut ids: HashMap<&str, u16> = HashMap::new();
     let mut labels: Vec<String> = Vec::new();
-    let out = values
-        .iter()
-        .map(|v| {
-            *ids.entry(v.as_str()).or_insert_with(|| {
+    let mut out = Vec::with_capacity(values.len());
+    for v in values {
+        let id = *ids.entry(v.as_str()).or_insert_with(|| {
+            if let Ok(next_id) = u16::try_from(labels.len()) {
                 labels.push(v.clone());
-                (labels.len() - 1) as u16
-            })
-        })
-        .collect();
+                next_id
+            } else {
+                u16::MAX
+            }
+        });
+        out.push(id);
+    }
     (out, labels)
 }
 
@@ -388,11 +403,12 @@ fn intern_types(values: &[String]) -> (Vec<u16>, Vec<String>) {
         }
         let id = if let Some(&existing) = ids.get(lower_buf.as_str()) {
             existing
-        } else {
-            let next_id = u16::try_from(casings.len()).unwrap_or(u16::MAX);
+        } else if let Ok(next_id) = u16::try_from(casings.len()) {
             casings.push(HashMap::new());
             ids.insert(lower_buf.clone(), next_id);
             next_id
+        } else {
+            u16::MAX
         };
         if let Some(bucket) = casings.get_mut(id as usize) {
             *bucket.entry(display).or_default() += 1;
@@ -422,9 +438,12 @@ fn intern_tags(per_node: &[Vec<String>]) -> (Vec<u32>, Vec<u16>, Vec<String>) {
     for tags in per_node {
         for t in tags {
             let id = *ix.entry(t.as_str()).or_insert_with(|| {
-                let next_id = u16::try_from(labels.len()).unwrap_or(u16::MAX);
-                labels.push(t.clone());
-                next_id
+                if let Ok(next_id) = u16::try_from(labels.len()) {
+                    labels.push(t.clone());
+                    next_id
+                } else {
+                    u16::MAX
+                }
             });
             ids.push(id);
         }

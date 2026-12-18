@@ -125,12 +125,15 @@ impl Driver for MysqlDriver {
         let pool = match self.pool(cfg).await {
             Ok(pool) => pool,
             Err(e) => {
+                if matches!(e, otto_core::Error::Internal(_)) {
+                    tracing::error!(error = %e, "mysql connection test internal error");
+                }
                 // Surface connect failures as a non-ok TestResult (not Err), so
                 // the UI shows the message rather than a generic 502.
                 return Ok(TestResult {
                     ok: false,
                     latency_ms: None,
-                    message: e.to_string(),
+                    message: e.public_message(),
                     server_version: None,
                 });
             }
@@ -147,7 +150,7 @@ impl Driver for MysqlDriver {
                 return Ok(TestResult {
                     ok: false,
                     latency_ms: None,
-                    message: e.to_string(),
+                    message: crate::errors::sqlx_message(&e),
                     server_version: None,
                 });
             }

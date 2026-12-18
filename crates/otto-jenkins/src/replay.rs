@@ -346,10 +346,10 @@ fn shell_marker(line: &str) -> Option<&'static str> {
             })
             .collect();
         SHELL_MARKERS.iter().find_map(|(seq, kind)| {
-            let at = words.iter().position(|w| *w == seq[0])?;
-            let mut rest = words[at + 1..].iter();
-            seq[1..]
-                .iter()
+            let (&first, tail) = seq.split_first()?;
+            let at = words.iter().position(|w| *w == first)?;
+            let mut rest = words.get(at + 1..)?.iter();
+            tail.iter()
                 .all(|verb| rest.any(|w| w == verb))
                 .then_some(*kind)
         })

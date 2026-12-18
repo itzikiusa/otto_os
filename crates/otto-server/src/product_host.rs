@@ -202,7 +202,7 @@ async fn run_lens_session(
 
             // No new output since baseline for REPASTE_IDLE_THRESHOLD → repaste.
             let idle_since_baseline = baseline
-                .map(|b| Instant::now().duration_since(b))
+                .map(|b| Instant::now().saturating_duration_since(b))
                 .unwrap_or(REPASTE_IDLE_THRESHOLD);
             if idle_since_baseline >= REPASTE_IDLE_THRESHOLD {
                 if repaste_attempts >= REPASTE_MAX_ATTEMPTS {

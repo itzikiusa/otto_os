@@ -69,8 +69,8 @@
   });
   let editPresets: ReviewAgentCfg[] = $state.raw([]);
   let configScope: 'global' | 'repo' = $state('global');
-  let globalCfg: ReviewConfig | null = $state(null);
-  let repoCfg: RepoReviewConfigResp | null = $state(null);
+  let globalCfg: ReviewConfig | null = $state.raw(null);
+  let repoCfg: RepoReviewConfigResp | null = $state.raw(null);
   let namedPresets: ReviewConfigPreset[] = $state.raw([]);
   // '' = repo-only custom config (no preset backing it).
   let selectedPresetId = $state('');

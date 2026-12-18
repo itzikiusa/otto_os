@@ -104,8 +104,9 @@ pub fn redact_detail(
     secret: Option<&str>,
     redact_line: impl Fn(&str) -> String,
 ) -> Option<String> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(stderr.len().min(DETAIL_CAP + 256));
     let mut in_pem = false;
+    let secret = secret.filter(|s| s.len() >= 3);
     for line in stderr.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("-----BEGIN") {
@@ -122,9 +123,13 @@ pub fn redact_detail(
         if trimmed.is_empty() {
             continue;
         }
-        let mut line = redact_line(trimmed);
-        if let Some(secret) = secret.filter(|s| s.len() >= 3) {
-            line = line.replace(secret, "<redacted>");
+        let line = redact_line(trimmed);
+        if let Some(sec) = secret {
+            if line.contains(sec) {
+                out.push_str(&line.replace(sec, "<redacted>"));
+                out.push('\n');
+                continue;
+            }
         }
         out.push_str(&line);
         out.push('\n');

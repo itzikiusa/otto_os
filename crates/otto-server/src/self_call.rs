@@ -65,7 +65,10 @@ pub(crate) fn client() -> &'static reqwest::Client {
             .redirect(reqwest::redirect::Policy::none())
             .pool_idle_timeout(Duration::from_secs(60))
             .build()
-            .expect("build self-call http client")
+            .unwrap_or_else(|e| {
+                tracing::error!("build self-call http client failed, falling back to default: {e}");
+                reqwest::Client::new()
+            })
     })
 }
 

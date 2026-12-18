@@ -414,10 +414,22 @@ impl SftpSession {
             .spawn()
             .map_err(|e| Error::Upstream(format!("failed to start sftp: {e}")))?;
         let mut child_guard = ProbeChild(Some(child));
-        let child = child_guard.0.as_mut().expect("sftp child");
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = child.stderr.take().expect("piped stderr");
+        let child = child_guard
+            .0
+            .as_mut()
+            .ok_or_else(|| Error::Internal("missing sftp child handle".into()))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Internal("missing sftp piped stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Internal("missing sftp piped stdout".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| Error::Internal("missing sftp piped stderr".into()))?;
 
         let write_stdin = async move {
             stdin.write_all(batch.as_bytes()).await?;
@@ -453,9 +465,10 @@ impl SftpSession {
                 res = &mut read_stdout, if stdout_res.is_none() => {
                     match res {
                         Ok((pwd, entries, true)) => {
-                            let mut child = child_guard.0.take().expect("sftp child");
-                            let _ = child.start_kill();
-                            let _ = child.wait().await;
+                            if let Some(mut child) = child_guard.0.take() {
+                                let _ = child.start_kill();
+                                let _ = child.wait().await;
+                            }
                             return Ok((pwd, entries, true));
                         }
                         other => stdout_res = Some(other),
@@ -468,12 +481,15 @@ impl SftpSession {
         }
 
         let (pwd, entries, truncated) = stdout_res
-            .expect("stdout result")
+            .ok_or_else(|| Error::Internal("missing sftp stdout result".into()))?
             .map_err(|e| Error::Upstream(format!("sftp stdout read: {e}")))?;
         let stderr_bytes = stderr_res
-            .expect("stderr result")
+            .ok_or_else(|| Error::Internal("missing sftp stderr result".into()))?
             .map_err(|e| Error::Upstream(format!("sftp stderr read: {e}")))?;
-        let mut child = child_guard.0.take().expect("sftp child");
+        let mut child = child_guard
+            .0
+            .take()
+            .ok_or_else(|| Error::Internal("missing sftp child handle".into()))?;
         let status = child
             .wait()
             .await
@@ -524,10 +540,22 @@ impl SftpSession {
             .spawn()
             .map_err(|e| Error::Upstream(format!("failed to start sftp probe: {e}")))?;
         let mut owned = ProbeChild(Some(child));
-        let child = owned.0.as_mut().expect("probe child");
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = child.stderr.take().expect("piped stderr");
+        let child = owned
+            .0
+            .as_mut()
+            .ok_or_else(|| Error::Internal("missing sftp probe child handle".into()))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Internal("missing sftp probe piped stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Internal("missing sftp probe piped stdout".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| Error::Internal("missing sftp probe piped stderr".into()))?;
         let work = async {
             tokio::try_join!(
                 async move {

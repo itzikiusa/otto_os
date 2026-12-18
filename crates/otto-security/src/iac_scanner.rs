@@ -32,7 +32,7 @@
 //! **Security invariant:** raw secret values are NEVER persisted in finding
 //! titles, descriptions, fixes, rules, or fingerprints.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -456,21 +456,30 @@ fn is_root_docker_user(user_spec: &str) -> bool {
     first.eq_ignore_ascii_case("root") || first == "0"
 }
 
+#[derive(Clone, Default)]
+struct DockerStageState {
+    is_scratch: bool,
+    last_user: Option<(String, u64)>,
+}
+
 fn scan_dockerfile(content: &str) -> Vec<IacHit> {
     let instructions = parse_dockerfile_instructions(content);
     let mut hits = Vec::new();
-    let mut stage_aliases: HashSet<String> = HashSet::new();
+    let mut stage_states: HashMap<String, DockerStageState> = HashMap::new();
+    let mut current_stage_alias: Option<String> = None;
+    let mut current_stage = DockerStageState::default();
     let mut final_stage_from_line: Option<u64> = None;
-    let mut final_stage_is_scratch = false;
-    let mut final_stage_last_user: Option<(String, u64)> = None;
 
     for instr in &instructions {
         match instr.keyword.as_str() {
             "FROM" => {
-                // Reset final-stage user tracking on each new stage.
+                // Save previous named stage state so subsequent `FROM <alias>` stages
+                // accurately inherit non-root `USER` and `scratch` metadata.
+                if let Some(alias) = current_stage_alias.take() {
+                    stage_states.insert(alias, current_stage.clone());
+                }
+
                 final_stage_from_line = Some(instr.start_line);
-                final_stage_is_scratch = false;
-                final_stage_last_user = None;
 
                 let tokens: Vec<&str> = instr
                     .args
@@ -479,32 +488,46 @@ fn scan_dockerfile(content: &str) -> Vec<IacHit> {
                     .collect();
                 if let Some(&image) = tokens.first() {
                     let image_lower = image.to_ascii_lowercase();
-                    final_stage_is_scratch = image_lower == "scratch";
-                    if !stage_aliases.contains(&image_lower) && is_unpinned_container_image(image) {
-                        push_hit(
-                            &mut hits,
-                            IacHit {
-                                rule: "otto-iac-dockerfile-unpinned-image",
-                                title: "Dockerfile base image uses unpinned or :latest tag".into(),
-                                description: format!(
-                                    "FROM `{image}` does not pin an immutable version tag or @sha256 digest, risking unexpected supply-chain changes."
-                                ),
-                                fix: "Pin the base image to an explicit semantic version tag or immutable @sha256 digest (e.g. `FROM node:22.14-alpine@sha256:...`).",
-                                severity: Severity::Medium,
-                                line: instr.start_line,
-                                cwe_ids: &["CWE-829"],
-                            },
-                        );
+                    if let Some(inherited) = stage_states.get(&image_lower).cloned() {
+                        current_stage = inherited;
+                        if let Some((ref user_spec, ref mut line)) = current_stage.last_user {
+                            if is_root_docker_user(user_spec) {
+                                *line = instr.start_line;
+                            }
+                        }
+                    } else {
+                        current_stage = DockerStageState {
+                            is_scratch: image_lower == "scratch",
+                            last_user: None,
+                        };
+                        if is_unpinned_container_image(image) {
+                            push_hit(
+                                &mut hits,
+                                IacHit {
+                                    rule: "otto-iac-dockerfile-unpinned-image",
+                                    title: "Dockerfile base image uses unpinned or :latest tag".into(),
+                                    description: format!(
+                                        "FROM `{image}` does not pin an immutable version tag or @sha256 digest, risking unexpected supply-chain changes."
+                                    ),
+                                    fix: "Pin the base image to an explicit semantic version tag or immutable @sha256 digest (e.g. `FROM node:22.14-alpine@sha256:...`).",
+                                    severity: Severity::Medium,
+                                    line: instr.start_line,
+                                    cwe_ids: &["CWE-829"],
+                                },
+                            );
+                        }
                     }
                     // Record `AS <alias>` for subsequent multi-stage `FROM <alias>`.
                     if tokens.len() >= 3 && tokens[1].eq_ignore_ascii_case("as") {
-                        stage_aliases.insert(tokens[2].to_ascii_lowercase());
+                        current_stage_alias = Some(tokens[2].to_ascii_lowercase());
                     }
+                } else {
+                    current_stage = DockerStageState::default();
                 }
             }
             "USER" => {
                 if !instr.args.is_empty() {
-                    final_stage_last_user = Some((instr.args.clone(), instr.start_line));
+                    current_stage.last_user = Some((instr.args.clone(), instr.start_line));
                 }
             }
             "RUN" => {
@@ -601,9 +624,9 @@ fn scan_dockerfile(content: &str) -> Vec<IacHit> {
         }
     }
 
-    // Check final stage user privilege.
+    // Check final stage user privilege (honoring inherited non-root USER across `FROM <alias>`).
     if let Some(from_line) = final_stage_from_line {
-        match final_stage_last_user {
+        match current_stage.last_user {
             Some((ref user_spec, user_line)) if is_root_docker_user(user_spec) => {
                 push_hit(
                     &mut hits,
@@ -618,7 +641,7 @@ fn scan_dockerfile(content: &str) -> Vec<IacHit> {
                     },
                 );
             }
-            None if !final_stage_is_scratch => {
+            None if !current_stage.is_scratch => {
                 push_hit(
                     &mut hits,
                     IacHit {
@@ -1006,7 +1029,10 @@ fn scan_kubernetes_yaml(content: &str) -> Vec<IacHit> {
     let mut doc_lines: Vec<(u64, &str)> = Vec::new();
     for (idx, line) in content.lines().enumerate() {
         let line_no = (idx + 1) as u64;
-        if line.trim() == "---" {
+        // Split YAML documents on `---` (including trailing comments like `--- # service`)
+        // as well as YAML 1.2 document-end markers (`...`, `... # end`).
+        let marker = strip_yaml_comment(line).trim();
+        if marker == "---" || marker == "..." {
             if !doc_lines.is_empty() {
                 scan_k8s_document(&doc_lines, &mut hits);
                 doc_lines.clear();
@@ -1230,6 +1256,136 @@ fn parse_hcl_kv(trimmed: &str) -> Option<(&str, &str)> {
     ))
 }
 
+/// Split an HCL line on same-line block transitions such as `}, {`, `} ingress {`,
+/// or `}; statement {` outside double-quoted strings so closing a block flushes its
+/// state before the next block on the same line begins.
+fn split_hcl_brace_transitions(trimmed: &str) -> Vec<&str> {
+    let bytes = trimmed.as_bytes();
+    let mut in_quote = false;
+    let mut close_positions = Vec::new();
+    let mut last_open_pos: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_quote = false;
+            }
+        } else if b == b'"' {
+            in_quote = true;
+        } else if b == b'}' {
+            close_positions.push(i);
+        } else if b == b'{' {
+            last_open_pos = Some(i);
+        }
+        i += 1;
+    }
+
+    let Some(last_open) = last_open_pos else {
+        return vec![trimmed];
+    };
+    if close_positions.is_empty() {
+        return vec![trimmed];
+    }
+
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    for close_pos in close_positions {
+        if close_pos < start || close_pos >= last_open {
+            continue;
+        }
+        let mut split_at = close_pos + 1;
+        while split_at < bytes.len() && matches!(bytes[split_at], b',' | b';') {
+            split_at += 1;
+        }
+        let seg = trimmed[start..split_at].trim();
+        if !seg.is_empty() {
+            segments.push(seg);
+        }
+        start = split_at;
+        while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+            start += 1;
+        }
+    }
+    let tail = trimmed[start..].trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    if segments.is_empty() {
+        vec![trimmed]
+    } else {
+        segments
+    }
+}
+
+/// Extract one or more `key = val` assignments from a single HCL segment (supporting
+/// both standard single-assignment lines and inline comma/semicolon-separated blocks
+/// like `{ Effect = "Allow", Action = "*", Resource = "*" }`).
+fn parse_hcl_kvs(trimmed: &str) -> Vec<(&str, &str)> {
+    let candidate = match trimmed.rfind('{') {
+        Some(brace) => {
+            let after = trimmed[brace + 1..]
+                .trim()
+                .trim_end_matches(['}', ']', ')', ','])
+                .trim();
+            if after.contains('=') {
+                after
+            } else {
+                trimmed
+            }
+        }
+        None => trimmed,
+    };
+
+    let bytes = candidate.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote = false;
+    let mut bracket_depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_quote = false;
+            }
+        } else if b == b'"' {
+            in_quote = true;
+        } else if b == b'[' {
+            bracket_depth += 1;
+        } else if b == b']' {
+            bracket_depth = (bracket_depth - 1).max(0);
+        } else if bracket_depth == 0 && matches!(b, b',' | b';') {
+            let piece = candidate[start..i].trim();
+            if !piece.is_empty() {
+                parts.push(piece);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail = candidate[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+
+    let mut out = Vec::new();
+    for piece in parts {
+        if let Some(kv) = parse_hcl_kv(piece) {
+            out.push(kv);
+        }
+    }
+    out
+}
+
 fn scan_terraform_hcl(content: &str) -> Vec<IacHit> {
     let mut hits = Vec::new();
     let mut in_block_comment = false;
@@ -1241,223 +1397,232 @@ fn scan_terraform_hcl(content: &str) -> Vec<IacHit> {
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = (idx + 1) as u64;
         let clean = strip_hcl_comments(raw_line, &mut in_block_comment);
-        let trimmed = clean.trim();
-        if trimmed.is_empty() {
+        let full_trimmed = clean.trim();
+        if full_trimmed.is_empty() {
             continue;
         }
-        let (opens, closes) = count_braces_outside_quotes(trimmed);
-        let prev_depth = brace_depth;
-        let next_depth = prev_depth + opens - closes;
 
-        // Detect ingress block entry (`ingress {`, inline `resource ... { ingress {`,
-        // `resource "aws_security_group_rule"`, `resource "aws_vpc_security_group_ingress_rule"`).
-        if active_ingress.is_none() && opens > 0 {
-            if let Some(pos) = trimmed
-                .find("ingress ")
-                .or_else(|| trimmed.find("ingress{"))
-            {
-                let before_ok =
-                    pos == 0 || matches!(trimmed.as_bytes()[pos - 1], b' ' | b'\t' | b'{' | b';');
-                if before_ok {
-                    let (pre_o, pre_c) = count_braces_outside_quotes(&trimmed[..pos]);
+        let mut just_flushed_iam = false;
+        for trimmed in split_hcl_brace_transitions(full_trimmed) {
+            let (opens, closes) = count_braces_outside_quotes(trimmed);
+            let prev_depth = brace_depth;
+            let next_depth = prev_depth + opens - closes;
+
+            // Detect ingress block entry (`ingress {`, inline `resource ... { ingress {`,
+            // `resource "aws_security_group_rule"`, `resource "aws_vpc_security_group_ingress_rule"`).
+            if active_ingress.is_none() && opens > 0 {
+                if let Some(pos) = trimmed
+                    .find("ingress ")
+                    .or_else(|| trimmed.find("ingress{"))
+                {
+                    let before_ok = pos == 0
+                        || matches!(trimmed.as_bytes()[pos - 1], b' ' | b'\t' | b'{' | b';');
+                    if before_ok {
+                        let (pre_o, pre_c) = count_braces_outside_quotes(&trimmed[..pos]);
+                        active_ingress = Some(IngressBlockState {
+                            depth: prev_depth + pre_o - pre_c,
+                            is_ingress: true,
+                            ..Default::default()
+                        });
+                    }
+                } else if trimmed.contains("\"aws_vpc_security_group_ingress_rule\"") {
                     active_ingress = Some(IngressBlockState {
-                        depth: prev_depth + pre_o - pre_c,
+                        depth: prev_depth,
                         is_ingress: true,
                         ..Default::default()
                     });
-                }
-            } else if trimmed.contains("\"aws_vpc_security_group_ingress_rule\"") {
-                active_ingress = Some(IngressBlockState {
-                    depth: prev_depth,
-                    is_ingress: true,
-                    ..Default::default()
-                });
-            } else if trimmed.contains("\"aws_security_group_rule\"") {
-                active_ingress = Some(IngressBlockState {
-                    depth: prev_depth,
-                    is_ingress: false, // becomes true when `type = "ingress"`
-                    ..Default::default()
-                });
-            }
-        }
-
-        // Detect IAM statement block entry (HCL `statement {`, JSON `{`, or inline `Statement = [{`).
-        if active_iam_stmt.is_none() && opens > 0 {
-            if let Some(pos) = trimmed
-                .find("statement ")
-                .or_else(|| trimmed.find("statement{"))
-            {
-                let before_ok =
-                    pos == 0 || matches!(trimmed.as_bytes()[pos - 1], b' ' | b'\t' | b'{' | b';');
-                if before_ok {
-                    let (pre_o, pre_c) = count_braces_outside_quotes(&trimmed[..pos]);
-                    active_iam_stmt = Some(IamStmtState {
-                        depth: prev_depth + pre_o - pre_c,
+                } else if trimmed.contains("\"aws_security_group_rule\"") {
+                    active_ingress = Some(IngressBlockState {
+                        depth: prev_depth,
+                        is_ingress: false, // becomes true when `type = "ingress"`
                         ..Default::default()
                     });
                 }
-            } else if let Some(stmt_brace) = trimmed.rfind('{') {
-                if trimmed.contains("Statement")
-                    || trimmed.contains("\"Action\"")
-                    || trimmed.contains("\"Resource\"")
-                    || trimmed.contains("\"Effect\"")
-                    || trimmed == "{"
-                    || trimmed == "{,"
+            }
+
+            // Detect IAM statement block entry (HCL `statement {`, JSON `{`, or inline `Statement = [{`).
+            if active_iam_stmt.is_none() && opens > 0 {
+                if let Some(pos) = trimmed
+                    .find("statement ")
+                    .or_else(|| trimmed.find("statement{"))
                 {
-                    let (pre_o, pre_c) = count_braces_outside_quotes(&trimmed[..stmt_brace]);
-                    active_iam_stmt = Some(IamStmtState {
-                        depth: prev_depth + pre_o - pre_c,
-                        ..Default::default()
-                    });
+                    let before_ok = pos == 0
+                        || matches!(trimmed.as_bytes()[pos - 1], b' ' | b'\t' | b'{' | b';');
+                    if before_ok {
+                        let (pre_o, pre_c) = count_braces_outside_quotes(&trimmed[..pos]);
+                        active_iam_stmt = Some(IamStmtState {
+                            depth: prev_depth + pre_o - pre_c,
+                            ..Default::default()
+                        });
+                    }
+                } else if let Some(stmt_brace) = trimmed.rfind('{') {
+                    if just_flushed_iam
+                        || trimmed.contains("Statement")
+                        || trimmed.contains("\"Action\"")
+                        || trimmed.contains("\"Resource\"")
+                        || trimmed.contains("\"Effect\"")
+                        || trimmed == "{"
+                        || trimmed == "{,"
+                    {
+                        let (pre_o, pre_c) = count_braces_outside_quotes(&trimmed[..stmt_brace]);
+                        active_iam_stmt = Some(IamStmtState {
+                            depth: prev_depth + pre_o - pre_c,
+                            ..Default::default()
+                        });
+                    }
                 }
             }
-        }
+            just_flushed_iam = false;
 
-        // Parse HCL `key = value` assignments.
-        if let Some((key, val)) = parse_hcl_kv(trimmed) {
-            let unq = unquote_scalar(val);
-            match key {
-                "acl" => {
-                    if matches!(
-                        unq.to_ascii_lowercase().as_str(),
-                        "public-read" | "public-read-write" | "authenticated-read"
-                    ) {
+            // Parse HCL `key = value` assignments (single or inline multi-attribute).
+            for (key, val) in parse_hcl_kvs(trimmed) {
+                let unq = unquote_scalar(val);
+                match key {
+                    "acl" => {
+                        if matches!(
+                            unq.to_ascii_lowercase().as_str(),
+                            "public-read" | "public-read-write" | "authenticated-read"
+                        ) {
+                            push_hit(
+                                &mut hits,
+                                IacHit {
+                                    rule: "otto-iac-tf-public-s3-acl",
+                                    title: format!("Terraform S3 bucket grants public ACL (`{unq}`)"),
+                                    description: format!(
+                                        "Setting `acl = \"{unq}\"` exposes S3 bucket contents publicly on the internet."
+                                    ),
+                                    fix: "Set `acl = \"private\"` and enable `aws_s3_bucket_public_access_block` with all four public-block flags set to `true`.",
+                                    severity: Severity::Critical,
+                                    line: line_no,
+                                    cwe_ids: &["CWE-732"],
+                                },
+                            );
+                        }
+                    }
+                    "encrypted" | "storage_encrypted" | "at_rest_encryption_enabled"
+                        if unq.eq_ignore_ascii_case("false") =>
+                    {
                         push_hit(
                             &mut hits,
                             IacHit {
-                                rule: "otto-iac-tf-public-s3-acl",
-                                title: format!("Terraform S3 bucket grants public ACL (`{unq}`)"),
-                                description: format!(
-                                    "Setting `acl = \"{unq}\"` exposes S3 bucket contents publicly on the internet."
+                                rule: "otto-iac-tf-unencrypted-storage",
+                                title: format!(
+                                    "Terraform storage resource disables encryption (`{key} = false`)"
                                 ),
-                                fix: "Set `acl = \"private\"` and enable `aws_s3_bucket_public_access_block` with all four public-block flags set to `true`.",
-                                severity: Severity::Critical,
+                                description: format!(
+                                    "Setting `{key} = false` stores cloud volume or database data unencrypted at rest."
+                                ),
+                                fix: "Set `encrypted = true` / `storage_encrypted = true` (preferably with a customer-managed KMS key).",
+                                severity: Severity::High,
                                 line: line_no,
-                                cwe_ids: &["CWE-732"],
+                                cwe_ids: &["CWE-311"],
                             },
                         );
                     }
-                }
-                "encrypted" | "storage_encrypted" | "at_rest_encryption_enabled"
-                    if unq.eq_ignore_ascii_case("false") =>
-                {
-                    push_hit(
-                        &mut hits,
-                        IacHit {
-                            rule: "otto-iac-tf-unencrypted-storage",
-                            title: format!("Terraform storage resource disables encryption (`{key} = false`)"),
-                            description: format!(
-                                "Setting `{key} = false` stores cloud volume or database data unencrypted at rest."
-                            ),
-                            fix: "Set `encrypted = true` / `storage_encrypted = true` (preferably with a customer-managed KMS key).",
-                            severity: Severity::High,
-                            line: line_no,
-                            cwe_ids: &["CWE-311"],
-                        },
-                    );
-                }
-                "publicly_accessible" if unq.eq_ignore_ascii_case("true") => {
-                    push_hit(
-                        &mut hits,
-                        IacHit {
-                            rule: "otto-iac-tf-public-db",
-                            title: "Terraform database is publicly accessible (`publicly_accessible = true`)".into(),
-                            description: "Setting `publicly_accessible = true` assigns a public IP to the database instance, exposing it to direct internet attacks.".into(),
-                            fix: "Set `publicly_accessible = false` and place the database in private subnets accessible only from application security groups.",
-                            severity: Severity::High,
-                            line: line_no,
-                            cwe_ids: &["CWE-284"],
-                        },
-                    );
-                }
-                _ => {}
-            }
-
-            // Update active ingress block fields.
-            if let Some(ing) = active_ingress.as_mut() {
-                match key {
-                    "type" if unq.eq_ignore_ascii_case("ingress") => {
-                        ing.is_ingress = true;
-                    }
-                    "from_port" => {
-                        ing.from_port = unq.parse::<i64>().ok();
-                    }
-                    "to_port" => {
-                        ing.to_port = unq.parse::<i64>().ok();
-                    }
-                    "protocol" | "ip_protocol" => {
-                        if unq == "-1" || unq.eq_ignore_ascii_case("all") {
-                            ing.protocol_all = true;
-                        }
-                    }
-                    "cidr_blocks" | "ipv6_cidr_blocks" | "cidr_ipv4" | "cidr_ipv6"
-                        if val.contains("0.0.0.0/0") || val.contains("::/0") =>
-                    {
-                        ing.world_cidr_line = Some(line_no);
+                    "publicly_accessible" if unq.eq_ignore_ascii_case("true") => {
+                        push_hit(
+                            &mut hits,
+                            IacHit {
+                                rule: "otto-iac-tf-public-db",
+                                title: "Terraform database is publicly accessible (`publicly_accessible = true`)".into(),
+                                description: "Setting `publicly_accessible = true` assigns a public IP to the database instance, exposing it to direct internet attacks.".into(),
+                                fix: "Set `publicly_accessible = false` and place the database in private subnets accessible only from application security groups.",
+                                severity: Severity::High,
+                                line: line_no,
+                                cwe_ids: &["CWE-284"],
+                            },
+                        );
                     }
                     _ => {}
                 }
+
+                // Update active ingress block fields.
+                if let Some(ing) = active_ingress.as_mut() {
+                    match key {
+                        "type" if unq.eq_ignore_ascii_case("ingress") => {
+                            ing.is_ingress = true;
+                        }
+                        "from_port" => {
+                            ing.from_port = unq.parse::<i64>().ok();
+                        }
+                        "to_port" => {
+                            ing.to_port = unq.parse::<i64>().ok();
+                        }
+                        "protocol" | "ip_protocol" => {
+                            if unq == "-1" || unq.eq_ignore_ascii_case("all") {
+                                ing.protocol_all = true;
+                            }
+                        }
+                        "cidr_blocks" | "ipv6_cidr_blocks" | "cidr_ipv4" | "cidr_ipv6"
+                            if val.contains("0.0.0.0/0") || val.contains("::/0") =>
+                        {
+                            ing.world_cidr_line = Some(line_no);
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Update active HCL `statement {}` / `jsonencode` IAM fields.
+                if let Some(iam) = active_iam_stmt.as_mut() {
+                    let key_l = key.to_ascii_lowercase();
+                    match key_l.as_str() {
+                        "effect" if unq.eq_ignore_ascii_case("deny") => {
+                            iam.is_deny = true;
+                        }
+                        "action" | "actions" if contains_quoted_star(val) => {
+                            iam.wildcard_action_line.get_or_insert(line_no);
+                        }
+                        "resource" | "resources" if contains_quoted_star(val) => {
+                            iam.wildcard_resource_line.get_or_insert(line_no);
+                        }
+                        _ => {}
+                    }
+                }
             }
 
-            // Update active HCL `statement {}` / `jsonencode` IAM fields.
+            // Also handle multi-line CIDR arrays inside an active ingress block (`"0.0.0.0/0",`).
+            if let Some(ing) = active_ingress.as_mut() {
+                if trimmed.contains("\"0.0.0.0/0\"") || trimmed.contains("\"::/0\"") {
+                    ing.world_cidr_line.get_or_insert(line_no);
+                }
+            }
+
+            // Also handle inline JSON IAM policy fields (`"Action": "*"`, `"Resource": "*"`, `"Effect": "Deny"`).
             if let Some(iam) = active_iam_stmt.as_mut() {
-                let key_l = key.to_ascii_lowercase();
-                match key_l.as_str() {
-                    "effect" if unq.eq_ignore_ascii_case("deny") => {
-                        iam.is_deny = true;
-                    }
-                    "action" | "actions" if contains_quoted_star(val) => {
+                if trimmed.contains("\"Effect\"") && trimmed.contains("\"Deny\"") {
+                    iam.is_deny = true;
+                }
+                if let Some(pos) = trimmed.find("\"Action\"") {
+                    let after = &trimmed[pos + "\"Action\"".len()..];
+                    if after.trim_start().starts_with(':') && contains_quoted_star(after) {
                         iam.wildcard_action_line.get_or_insert(line_no);
                     }
-                    "resource" | "resources" if contains_quoted_star(val) => {
+                }
+                if let Some(pos) = trimmed.find("\"Resource\"") {
+                    let after = &trimmed[pos + "\"Resource\"".len()..];
+                    if after.trim_start().starts_with(':') && contains_quoted_star(after) {
                         iam.wildcard_resource_line.get_or_insert(line_no);
                     }
-                    _ => {}
                 }
             }
-        }
 
-        // Also handle multi-line CIDR arrays inside an active ingress block (`"0.0.0.0/0",`).
-        if let Some(ing) = active_ingress.as_mut() {
-            if trimmed.contains("\"0.0.0.0/0\"") || trimmed.contains("\"::/0\"") {
-                ing.world_cidr_line.get_or_insert(line_no);
-            }
-        }
-
-        // Also handle inline JSON IAM policy fields (`"Action": "*"`, `"Resource": "*"`, `"Effect": "Deny"`).
-        if let Some(iam) = active_iam_stmt.as_mut() {
-            if trimmed.contains("\"Effect\"") && trimmed.contains("\"Deny\"") {
-                iam.is_deny = true;
-            }
-            if let Some(pos) = trimmed.find("\"Action\"") {
-                let after = &trimmed[pos + "\"Action\"".len()..];
-                if after.trim_start().starts_with(':') && contains_quoted_star(after) {
-                    iam.wildcard_action_line.get_or_insert(line_no);
+            // Finalize blocks when their closing brace returns to `block.depth`.
+            if let Some(ing) = active_ingress.as_ref() {
+                if next_depth <= ing.depth {
+                    ing.evaluate(&mut hits);
+                    active_ingress = None;
                 }
             }
-            if let Some(pos) = trimmed.find("\"Resource\"") {
-                let after = &trimmed[pos + "\"Resource\"".len()..];
-                if after.trim_start().starts_with(':') && contains_quoted_star(after) {
-                    iam.wildcard_resource_line.get_or_insert(line_no);
+            if let Some(iam) = active_iam_stmt.as_ref() {
+                if next_depth <= iam.depth {
+                    iam.evaluate(&mut hits);
+                    active_iam_stmt = None;
+                    just_flushed_iam = true;
                 }
             }
-        }
 
-        // Finalize blocks when their closing brace returns to `block.depth`.
-        if let Some(ing) = active_ingress.as_ref() {
-            if next_depth <= ing.depth {
-                ing.evaluate(&mut hits);
-                active_ingress = None;
-            }
+            brace_depth = next_depth.max(0);
         }
-        if let Some(iam) = active_iam_stmt.as_ref() {
-            if next_depth <= iam.depth {
-                iam.evaluate(&mut hits);
-                active_iam_stmt = None;
-            }
-        }
-
-        brace_depth = next_depth.max(0);
     }
 
     if let Some(ing) = active_ingress {
@@ -1510,6 +1675,7 @@ fn hits_to_findings(root: &Path, rel_path: &str, hits: Vec<IacHit>) -> Vec<Findi
                 relevance: None,
                 mitigation_reason: None,
                 reachability: None,
+                suppressions: Vec::new(),
             }
         })
         .collect()
@@ -2107,5 +2273,158 @@ resource "aws_db_instance" "prod" {
                 "symlinked out-of-root Dockerfile must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn dockerfile_multistage_inherits_non_root_user_across_from_alias() {
+        // Hardened 3-stage chain: `base` sets USER 10001:10001 -> `mid` inherits -> `final` inherits.
+        let inherited_safe = r#"FROM node:22.14-alpine AS base
+RUN adduser -D -u 10001 appuser
+USER 10001:10001
+
+FROM base AS mid
+WORKDIR /app
+
+FROM mid AS prod
+COPY dist /app/dist
+CMD ["node", "/app/dist/server.js"]
+"#;
+        let findings = scan_iac_content(Path::new("/repo"), "Dockerfile", inherited_safe);
+        assert!(
+            findings.is_empty(),
+            "multi-stage Dockerfile inheriting non-root USER from `FROM <alias>` must produce 0 FPs, got: {:?}",
+            findings
+        );
+
+        // If a child stage explicitly reverts to `USER root`, CWE-250 MUST still fire!
+        let reverted_root = r#"FROM node:22.14-alpine AS base
+USER 10001:10001
+
+FROM base AS prod
+USER root
+CMD ["node", "/app/server.js"]
+"#;
+        let root_findings = scan_iac_content(Path::new("/repo"), "Dockerfile", reverted_root);
+        assert_eq!(root_findings.len(), 1);
+        assert_eq!(root_findings[0].rule, "otto-iac-dockerfile-root-user");
+        assert_eq!(root_findings[0].line, Some(5));
+    }
+
+    #[test]
+    fn kubernetes_yaml_splits_documents_on_commented_dashes_and_ellipsis_markers() {
+        let multi_doc = r#"--- # service manifest
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-svc
+spec:
+  ports:
+    - port: 80
+... # end of service
+--- # hardened deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: safe-app
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: myorg/app:1.2.3
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+          resources:
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+...
+--- # vulnerable pod
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pod
+spec:
+  containers:
+    - name: bad
+      image: myorg/bad:latest
+      securityContext:
+        privileged: true
+        readOnlyRootFilesystem: true
+      resources:
+        limits:
+          cpu: "100m"
+          memory: "64Mi"
+"#;
+        let findings = scan_iac_content(Path::new("/repo"), "k8s/stack.yaml", multi_doc);
+        let rules: HashSet<&str> = findings.iter().map(|f| f.rule.as_str()).collect();
+        assert!(rules.contains("otto-iac-k8s-unpinned-image"));
+        assert!(rules.contains("otto-iac-k8s-privileged"));
+        assert_eq!(
+            findings.len(),
+            2,
+            "expected exactly 2 findings from the third document only, got: {:?}",
+            findings
+        );
+    }
+
+    #[test]
+    fn terraform_hcl_flushes_iam_and_ingress_states_on_same_line_brace_transitions() {
+        let tf = r#"resource "aws_iam_policy" "mixed" {
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Deny"
+        Action   = "*"
+        Resource = "*"
+      }, {
+        Effect   = "Allow"
+        Action   = "*"
+        Resource = "*"
+      }
+    ]
+  })
+}
+
+resource "aws_security_group" "sg" {
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  } ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+"#;
+        let findings = scan_iac_content(Path::new("/repo"), "infra/transitions.tf", tf);
+        let iam_hits: Vec<&Finding> = findings
+            .iter()
+            .filter(|f| f.rule == "otto-iac-tf-wildcard-iam")
+            .collect();
+        assert_eq!(
+            iam_hits.len(),
+            1,
+            "Allow wildcard after `}}, {{` following Deny must be caught, got: {:?}",
+            findings
+        );
+        assert_eq!(iam_hits[0].line, Some(11));
+
+        let ingress_hits: Vec<&Finding> = findings
+            .iter()
+            .filter(|f| f.rule == "otto-iac-tf-unrestricted-ingress")
+            .collect();
+        assert_eq!(
+            ingress_hits.len(),
+            1,
+            "SSH port 22 ingress after `}} ingress {{` must be caught, got: {:?}",
+            findings
+        );
+        assert_eq!(ingress_hits[0].line, Some(28));
     }
 }

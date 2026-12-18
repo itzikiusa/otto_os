@@ -41,7 +41,12 @@ pub fn rerank_score(base: f32, s: &RerankSignals, half_life_days: f32) -> f32 {
     };
     let quality = unit(s.confidence) * unit(s.salience);
     let scope = if s.scope_match { 0.15 } else { 0.0 };
-    base * (1.0 + 0.3 * recency + 0.05 * usage + 0.2 * quality) + scope
+    let out = base * (1.0 + 0.3 * recency + 0.05 * usage + 0.2 * quality) + scope;
+    if out.is_finite() {
+        out
+    } else {
+        0.0
+    }
 }
 
 /// Render already-ranked [`MemoryHit`]s into a tight, provenance-cited

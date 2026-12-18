@@ -58,11 +58,7 @@ pub fn clip_bytes_on_char_boundary(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
     }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    &s[..s.floor_char_boundary(max)]
 }
 
 /// `bytes` without an incomplete UTF-8 sequence cut at its end (a read capped

@@ -123,19 +123,36 @@ pub fn jump_args(jump: &str, identity: Option<&str>) -> Vec<String> {
         _ => (jump, None),
     };
     // ProxyCommand runs through the shell after ssh expands `%` tokens.
-    let quote = |s: &str| format!("'{}'", s.replace('%', "%%").replace('\'', r"'\''"));
-    let mut cmd = format!(
-        "ssh -i {} -o IdentitiesOnly=yes -o BatchMode=yes \
+    let push_quoted = |out: &mut String, s: &str, strip_brackets: bool| {
+        out.push('\'');
+        for ch in s.chars() {
+            if strip_brackets && matches!(ch, '[' | ']') {
+                continue;
+            }
+            match ch {
+                '%' => out.push_str("%%"),
+                '\'' => out.push_str(r"'\''"),
+                _ => out.push(ch),
+            }
+        }
+        out.push('\'');
+    };
+    let mut cmd = String::with_capacity(220 + identity.len() + dest.len());
+    cmd.push_str("ProxyCommand=ssh -i ");
+    push_quoted(&mut cmd, identity, false);
+    cmd.push_str(
+        " -o IdentitiesOnly=yes -o BatchMode=yes \
          -o StrictHostKeyChecking=accept-new \
          -o ConnectTimeout=10 -o GSSAPIAuthentication=no \
          -o ControlMaster=no -o ControlPath=none",
-        quote(identity)
     );
     if let Some(port) = port {
-        cmd += &format!(" -p {port}");
+        cmd.push_str(" -p ");
+        cmd.push_str(port);
     }
-    cmd += &format!(" -W %h:%p -- {}", quote(&dest.replace(['[', ']'], "")));
-    vec!["-o".into(), format!("ProxyCommand={cmd}")]
+    cmd.push_str(" -W %h:%p -- ");
+    push_quoted(&mut cmd, dest, true);
+    vec!["-o".into(), cmd]
 }
 
 /// An identity-file path safe to pass to `ssh -i` and `ProxyCommand`:

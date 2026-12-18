@@ -496,7 +496,7 @@
     }
     if (pendingSpawns.length) { await retryFailed(); return; }
     if (!total) return;
-    if (Object.keys(counts).some(p => !chosen.includes(p))) {
+    const chosenSet = new Set(chosen); if (Object.keys(counts).some((p) => !chosenSet.has(p))) {
       toasts.error('A selected provider is no longer available', 'Select the providers again before starting.'); return;
     }
     const unavailable = chosen.find((p) => !providerReadiness(p).available);

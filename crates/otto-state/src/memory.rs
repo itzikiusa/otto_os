@@ -256,6 +256,47 @@ fn jstr<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "[]".into())
 }
 
+const MEMORY_COLS: &str = "id, workspace_id, collection, record_type, scope, story_id, kind, \
+    title, body, entities_json, tags_json, source_kind, source_ref, refs_json, confidence, \
+    salience, content_hash, active, superseded_by, version, created_by, created_at, updated_at, \
+    last_accessed_at, access_count, expires_at, visibility, state, provenance_json, forgotten_at, \
+    undo_token";
+
+const GOVERNED_IMPORT_COLS: &str = "id, workspace_id, kind, label, memory_ids_json, imported_by, \
+    imported_at, reverted_at";
+
+fn sanitize_score(v: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        default
+    }
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    let h = haystack.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
+fn memory_contains_term(title: &str, body: &str, term_lower: &str) -> bool {
+    if term_lower.is_ascii() {
+        contains_ascii_ci(title, term_lower) || contains_ascii_ci(body, term_lower)
+    } else {
+        title.to_lowercase().contains(term_lower) || body.to_lowercase().contains(term_lower)
+    }
+}
+
 fn row_to_memory(r: &sqlx::sqlite::SqliteRow) -> Result<Memory> {
     Ok(Memory {
         id: r.get("id"),
@@ -272,8 +313,8 @@ fn row_to_memory(r: &sqlx::sqlite::SqliteRow) -> Result<Memory> {
         source_kind: r.get("source_kind"),
         source_ref: r.get("source_ref"),
         refs: vec_refs(&r.get::<String, _>("refs_json")),
-        confidence: r.get::<f64, _>("confidence") as f32,
-        salience: r.get::<f64, _>("salience") as f32,
+        confidence: sanitize_score(r.get::<f64, _>("confidence") as f32, 0.7),
+        salience: sanitize_score(r.get::<f64, _>("salience") as f32, 0.5),
         content_hash: r.get("content_hash"),
         active: r.get::<i64, _>("active") != 0,
         superseded_by: r.get("superseded_by"),
@@ -341,8 +382,8 @@ async fn insert_conn_with_hash(
 ) -> Result<Memory> {
     validate_visibility(&nm.visibility)?;
     let now = fmt(Utc::now());
-    let confidence = nm.confidence.unwrap_or(0.7);
-    let salience = nm.salience.unwrap_or(0.5);
+    let confidence = sanitize_score(nm.confidence.unwrap_or(0.7), 0.7);
+    let salience = sanitize_score(nm.salience.unwrap_or(0.5), 0.5);
     let visibility = if nm.visibility.is_empty() {
         "shared"
     } else {
@@ -425,7 +466,8 @@ async fn insert_conn(
 }
 
 async fn get_conn(conn: &mut sqlx::SqliteConnection, ws: &str, id: &str) -> Result<Memory> {
-    let r = sqlx::query("SELECT * FROM memories WHERE id = ? AND workspace_id = ?")
+    let sql = format!("SELECT {MEMORY_COLS} FROM memories WHERE id = ? AND workspace_id = ?");
+    let r = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(id)
         .bind(ws)
         .fetch_one(&mut *conn)
@@ -714,7 +756,8 @@ impl MemoriesRepo {
     }
 
     pub async fn get(&self, ws: &str, id: &str) -> Result<Memory> {
-        let r = sqlx::query("SELECT * FROM memories WHERE id = ? AND workspace_id = ?")
+        let sql = format!("SELECT {MEMORY_COLS} FROM memories WHERE id = ? AND workspace_id = ?");
+        let r = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .bind(ws)
             .fetch_one(&self.pool)
@@ -741,9 +784,9 @@ impl MemoriesRepo {
         }
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(500) {
-            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "SELECT * FROM memories WHERE workspace_id = ",
-            );
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT ");
+            qb.push(MEMORY_COLS);
+            qb.push(" FROM memories WHERE workspace_id = ");
             qb.push_bind(ws);
             qb.push(" AND id IN (");
             let mut sep = qb.separated(", ");
@@ -769,7 +812,7 @@ impl MemoriesRepo {
     }
 
     pub async fn list(&self, ws: &str, f: &ListFilter) -> Result<Vec<Memory>> {
-        let mut sql = String::from("SELECT * FROM memories WHERE workspace_id = ?");
+        let mut sql = format!("SELECT {MEMORY_COLS} FROM memories WHERE workspace_id = ?");
         if !f.include_inactive {
             sql.push_str(" AND active = 1");
         }
@@ -832,7 +875,7 @@ impl MemoriesRepo {
             .filter(|s| s.len() >= 2)
             .map(|s| s.to_string())
             .collect();
-        let mut sql = String::from("SELECT * FROM memories WHERE workspace_id = ?");
+        let mut sql = format!("SELECT {MEMORY_COLS} FROM memories WHERE workspace_id = ?");
         if !f.include_inactive {
             sql.push_str(" AND active = 1");
         }
@@ -889,8 +932,14 @@ impl MemoriesRepo {
             .iter()
             .filter_map(|r| row_to_memory(r).ok())
             .map(|m| {
-                let hay = format!("{} {}", m.title, m.body).to_lowercase();
-                let hits = terms.iter().filter(|t| hay.contains(t.as_str())).count();
+                let hits = if terms.is_empty() {
+                    0
+                } else {
+                    terms
+                        .iter()
+                        .filter(|t| memory_contains_term(&m.title, &m.body, t.as_str()))
+                        .count()
+                };
                 (m, hits as f32)
             })
             .collect();
@@ -911,18 +960,19 @@ impl MemoriesRepo {
         story: Option<&str>,
         hash: &str,
     ) -> Result<Option<Memory>> {
-        let r = sqlx::query(
-            "SELECT * FROM memories WHERE workspace_id = ? AND collection = ? AND scope = ? \
-             AND IFNULL(story_id,'') = IFNULL(?,'') AND content_hash = ? AND active = 1",
-        )
-        .bind(ws)
-        .bind(collection)
-        .bind(scope.as_str())
-        .bind(story)
-        .bind(hash)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(dberr("memory.find_by_hash"))?;
+        let sql = format!(
+            "SELECT {MEMORY_COLS} FROM memories WHERE workspace_id = ? AND collection = ? AND scope = ? \
+             AND IFNULL(story_id,'') = IFNULL(?,'') AND content_hash = ? AND active = 1"
+        );
+        let r = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(ws)
+            .bind(collection)
+            .bind(scope.as_str())
+            .bind(story)
+            .bind(hash)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(dberr("memory.find_by_hash"))?;
         match r {
             Some(row) => Ok(Some(row_to_memory(&row)?)),
             None => Ok(None),
@@ -950,8 +1000,8 @@ impl MemoriesRepo {
         let body = p.body.unwrap_or(cur.body);
         let tags = p.tags.unwrap_or(cur.tags);
         let entities = p.entities.unwrap_or(cur.entities);
-        let confidence = p.confidence.unwrap_or(cur.confidence);
-        let salience = p.salience.unwrap_or(cur.salience);
+        let confidence = sanitize_score(p.confidence.unwrap_or(cur.confidence), cur.confidence);
+        let salience = sanitize_score(p.salience.unwrap_or(cur.salience), cur.salience);
         let active = p.active.unwrap_or(cur.active);
         let hash = Self::content_hash(&body);
         let now = fmt(Utc::now());
@@ -1044,6 +1094,7 @@ impl MemoriesRepo {
         certainty: Option<&str>,
     ) -> Result<()> {
         let now = fmt(Utc::now());
+        let weight = sanitize_score(weight, 1.0);
         sqlx::query(
             "INSERT OR REPLACE INTO memory_links(src_id,dst_id,rel,weight,certainty,created_at) \
              VALUES(?,?,?,?,?,?)",
@@ -1080,7 +1131,7 @@ impl MemoriesRepo {
                 b.push_bind(&l.src_id)
                     .push_bind(&l.dst_id)
                     .push_bind(&l.rel)
-                    .push_bind(l.weight as f64)
+                    .push_bind(sanitize_score(l.weight, 1.0) as f64)
                     .push_bind(&l.certainty)
                     .push_bind(&now);
             });
@@ -1459,13 +1510,14 @@ impl MemoriesRepo {
 
     /// List governed imports for a workspace (most recent first).
     pub async fn list_governed_imports(&self, ws: &str) -> Result<Vec<GovernedImport>> {
-        let rows = sqlx::query(
-            "SELECT * FROM governed_imports WHERE workspace_id=? ORDER BY imported_at DESC",
-        )
-        .bind(ws)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("governed_import.list"))?;
+        let sql = format!(
+            "SELECT {GOVERNED_IMPORT_COLS} FROM governed_imports WHERE workspace_id=? ORDER BY imported_at DESC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(ws)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("governed_import.list"))?;
         rows.iter().map(row_to_governed_import).collect()
     }
 }
@@ -1475,7 +1527,7 @@ fn row_to_link(r: &sqlx::sqlite::SqliteRow) -> MemoryLink {
         src_id: r.get("src_id"),
         dst_id: r.get("dst_id"),
         rel: r.get("rel"),
-        weight: r.get::<f64, _>("weight") as f32,
+        weight: sanitize_score(r.get::<f64, _>("weight") as f32, 1.0),
         certainty: r.get("certainty"),
     }
 }
@@ -1986,10 +2038,16 @@ impl MemoriesRepo {
         let Some(mq) = fts_match_query(query) else {
             return Ok(vec![]);
         };
-        let mut sql = String::from(
-            "SELECT m.*, bm25(memories_fts) AS rank FROM memories_fts \
+        const MEMORY_M_COLS: &str = "m.id, m.workspace_id, m.collection, m.record_type, m.scope, \
+            m.story_id, m.kind, m.title, m.body, m.entities_json, m.tags_json, m.source_kind, \
+            m.source_ref, m.refs_json, m.confidence, m.salience, m.content_hash, m.active, \
+            m.superseded_by, m.version, m.created_by, m.created_at, m.updated_at, \
+            m.last_accessed_at, m.access_count, m.expires_at, m.visibility, m.state, \
+            m.provenance_json, m.forgotten_at, m.undo_token";
+        let mut sql = format!(
+            "SELECT {MEMORY_M_COLS}, bm25(memories_fts) AS rank FROM memories_fts \
              CROSS JOIN memories m ON m.id = memories_fts.mid \
-             WHERE memories_fts MATCH ? AND memories_fts.ws = ?",
+             WHERE memories_fts MATCH ? AND memories_fts.ws = ?"
         );
         if !f.include_inactive {
             sql.push_str(" AND m.active = 1");
@@ -2479,5 +2537,68 @@ mod forget_undo_tests {
             .await
             .unwrap();
         assert_eq!(found.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn non_finite_scores_and_weights_are_sanitized_to_finite_defaults() {
+        let pool = crate::db::test_pool().await;
+        sqlx::query(
+            "INSERT OR IGNORE INTO workspaces (id, name, root_path, created_at) \
+             VALUES ('ws', 'ws', '/tmp/ws', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = MemoriesRepo::new(pool);
+
+        let (m, _) = repo
+            .save_one(
+                "ws",
+                "u",
+                NewMemory {
+                    collection: "general".into(),
+                    record_type: "note".into(),
+                    scope: Scope::Workspace,
+                    story_id: None,
+                    kind: "fact".into(),
+                    title: "Non-finite guard".into(),
+                    body: "Stores finite confidence and salience".into(),
+                    entities: vec![],
+                    tags: vec![],
+                    source_kind: "manual".into(),
+                    source_ref: None,
+                    refs: vec![],
+                    confidence: Some(f32::NAN),
+                    salience: Some(f32::INFINITY),
+                    visibility: "shared".into(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(m.confidence.is_finite());
+        assert!(m.salience.is_finite());
+
+        let updated = repo
+            .update(
+                "ws",
+                &m.id,
+                MemoryPatch {
+                    confidence: Some(f32::NEG_INFINITY),
+                    salience: Some(f32::NAN),
+                    ..MemoryPatch::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(updated.confidence.is_finite());
+        assert!(updated.salience.is_finite());
+
+        repo.link(&m.id, &m.id, "relates", f32::NAN, None)
+            .await
+            .unwrap();
+        let links = repo.links_of("ws", &m.id).await.unwrap();
+        assert_eq!(links.len(), 1);
+        assert!(links[0].weight.is_finite());
     }
 }

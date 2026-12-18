@@ -136,10 +136,13 @@ impl Driver for PostgresDriver {
         let pool = match self.pool(cfg).await {
             Ok(pool) => pool,
             Err(e) => {
+                if matches!(e, otto_core::Error::Internal(_)) {
+                    tracing::error!(error = %e, "postgres connection test internal error");
+                }
                 return Ok(TestResult {
                     ok: false,
                     latency_ms: None,
-                    message: e.to_string(),
+                    message: e.public_message(),
                     server_version: None,
                 });
             }
@@ -156,7 +159,7 @@ impl Driver for PostgresDriver {
                 return Ok(TestResult {
                     ok: false,
                     latency_ms: None,
-                    message: e.to_string(),
+                    message: crate::errors::sqlx_message(&e),
                     server_version: None,
                 });
             }
@@ -2671,24 +2674,40 @@ fn numeric_text(b: &[u8]) -> Option<String> {
             .copied()
             .unwrap_or(0)
     };
-    let mut out = String::from(if neg { "-" } else { "" });
+    let cap = usize::from(neg)
+        + if weight >= 0 {
+            (usize::from(weight as u16) + 1).saturating_mul(4)
+        } else {
+            1
+        }
+        + if dscale > 0 {
+            1 + usize::from(dscale)
+        } else {
+            0
+        };
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(cap);
+    if neg {
+        out.push('-');
+    }
     if weight < 0 {
         out.push('0');
     } else {
-        out += &group(0).to_string();
+        let _ = write!(out, "{}", group(0));
         for i in 1..=i32::from(weight) {
-            out += &format!("{:04}", group(i));
+            let _ = write!(out, "{:04}", group(i));
         }
     }
     if dscale > 0 {
-        let mut frac = String::new();
+        out.push('.');
+        let frac_start = out.len();
+        let want = usize::from(dscale);
         let mut i = i32::from(weight) + 1;
-        while frac.len() < usize::from(dscale) {
-            frac += &format!("{:04}", group(i));
+        while out.len() - frac_start < want {
+            let _ = write!(out, "{:04}", group(i));
             i += 1;
         }
-        frac.truncate(usize::from(dscale));
-        out = format!("{out}.{frac}");
+        out.truncate(frac_start + want);
     }
     Some(out)
 }
@@ -2698,16 +2717,16 @@ fn numeric_text(b: &[u8]) -> Option<String> {
 fn bit_text(b: &[u8]) -> Option<String> {
     let len = usize::try_from(i32::from_be_bytes(b.get(..4)?.try_into().ok()?)).ok()?;
     let bits = b.get(4..)?;
-    (len <= bits.len() * 8).then(|| {
-        (0..len)
-            .map(|i| {
-                if bits[i / 8] & (0x80 >> (i % 8)) != 0 {
-                    '1'
-                } else {
-                    '0'
-                }
-            })
-            .collect()
+    (len <= bits.len().saturating_mul(8)).then(|| {
+        let mut out = String::with_capacity(len);
+        for i in 0..len {
+            out.push(if bits[i / 8] & (0x80 >> (i % 8)) != 0 {
+                '1'
+            } else {
+                '0'
+            });
+        }
+        out
     })
 }
 

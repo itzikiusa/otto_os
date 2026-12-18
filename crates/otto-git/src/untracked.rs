@@ -725,10 +725,7 @@ pub(crate) fn append_review_untracked_diff(
         let mut patch = String::from_utf8_lossy(&scratch).into_owned();
         let clipped = clipped_raw || patch.len() > cap;
         if clipped && patch.len() > cap {
-            let mut end = cap;
-            while !patch.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = patch.floor_char_boundary(cap);
             let end = patch[..end].rfind('\n').map_or(0, |i| i + 1);
             patch.truncate(end);
         } else if clipped {

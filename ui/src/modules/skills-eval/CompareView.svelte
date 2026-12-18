@@ -49,8 +49,12 @@
     return 'bad';
   }
   function best(values: (number | undefined)[]): number | null {
-    const nums = values.filter((v): v is number => v != null);
-    return nums.length ? Math.max(...nums) : null;
+    let max = -Infinity;
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      if (v != null && Number.isFinite(v) && v > max) max = v;
+    }
+    return max === -Infinity ? null : max;
   }
 </script>
 

@@ -20,7 +20,7 @@
   let { sessionId, attachments }: Props = $props();
 
   let urls = $state<Record<string, string>>({});
-  let opened = $state<MessageAttachment | null>(null);
+  let opened = $state.raw<MessageAttachment | null>(null);
   let destroyed = false;
   const pending = new Map<string, Promise<string | null>>();
 

@@ -239,7 +239,7 @@ export async function searchWorkspaceFiles(
     } else if (a.entry.isDir !== b.entry.isDir) {
       return a.entry.isDir ? -1 : 1;
     }
-    return a.entry.relPath.localeCompare(b.entry.relPath);
+    return getCollator().compare(a.entry.relPath, b.entry.relPath);
   });
   return candidates.slice(0, limit).map((x) => x.entry);
 }

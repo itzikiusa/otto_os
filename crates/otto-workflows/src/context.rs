@@ -437,8 +437,16 @@ pub fn render_step_md(
                         &self,
                         serializer: S,
                     ) -> Result<S::Ok, S::Error> {
-                        // Zero-alloc filtered map serialization (preserves original map order).
-                        serializer.collect_map(self.0.iter().filter(|(k, _)| k.as_str() != "reply"))
+                        // Mirror the original map's removal order (e.g. IndexMap swap_remove
+                        // when serde_json/preserve_order is active) while borrowing potentially
+                        // large values from the step's output.
+                        let mut keys: serde_json::Map<String, Value> = self
+                            .0
+                            .keys()
+                            .map(|key| (key.clone(), Value::Null))
+                            .collect();
+                        keys.remove("reply");
+                        serializer.collect_map(keys.keys().map(|key| (key, &self.0[key])))
                     }
                 }
                 let _ = write!(

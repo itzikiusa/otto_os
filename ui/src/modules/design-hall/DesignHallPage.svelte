@@ -63,7 +63,7 @@
     projectId?: string | null;
     storyId?: string | null;
   }
-  let newInit = $state<NewInit | null>(null);
+  let newInit = $state.raw<NewInit | null>(null);
   function openNew(init: NewInit = {}): void {
     if (!canEdit) {
       toasts.warn('You can view designs but not create them', 'Ask a workspace admin for Design Hall edit access.');

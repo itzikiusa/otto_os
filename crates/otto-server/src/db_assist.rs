@@ -603,7 +603,11 @@ async fn set_private_dir_mode(dir: &std::path::Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await;
+        if let Err(e) =
+            tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await
+        {
+            tracing::warn!(dir = %dir.display(), "db_assist: failed to chmod 0o700: {e}");
+        }
     }
     #[cfg(not(unix))]
     let _ = dir;
@@ -622,7 +626,7 @@ async fn write_private_executable(path: &std::path::Path, body: &str) -> std::io
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await;
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await?;
     }
     Ok(())
 }

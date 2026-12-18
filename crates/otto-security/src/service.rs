@@ -921,6 +921,26 @@ impl SecurityScans {
             elapsed_us = consensus_stats.elapsed_us,
             "cross-scanner consensus clustering complete"
         );
+        if !findings.is_empty() && !roots.is_empty() {
+            let roots_owned = roots.to_vec();
+            let mut moved_findings = std::mem::take(&mut findings);
+            let (evaluated_findings, policy_stats) = tokio::task::spawn_blocking(move || {
+                let stats =
+                    crate::policy_ignore::apply_policy_ignores(&roots_owned, &mut moved_findings);
+                (moved_findings, stats)
+            })
+            .await
+            .map_err(|_| Error::Internal("policy ignore worker stopped".into()))?;
+            findings = evaluated_findings;
+            tracing::debug!(
+                policy_files_loaded = policy_stats.policy_files_loaded,
+                rules_loaded = policy_stats.rules_loaded,
+                findings_suppressed = policy_stats.findings_suppressed,
+                findings_expired_reactivated = policy_stats.findings_expired_reactivated,
+                elapsed_us = policy_stats.elapsed_us,
+                "workspace policy-as-code ignore evaluation complete"
+            );
+        }
         Ok((runs, findings, skipped, truncated))
     }
 

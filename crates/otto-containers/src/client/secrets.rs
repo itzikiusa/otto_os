@@ -10,6 +10,9 @@ const MASKED_PLACEHOLDER: &str = "••••••••";
 /// Zero-alloc ASCII case-insensitive substring check (`needle` must be uppercase ASCII).
 #[inline]
 fn contains_ascii_upper_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
     if haystack.len() < needle.len() {
         return false;
     }
@@ -18,10 +21,7 @@ fn contains_ascii_upper_ci(haystack: &[u8], needle: &[u8]) -> bool {
     let limit = haystack.len() - needle.len();
     for i in 0..=limit {
         if haystack[i].to_ascii_uppercase() == first
-            && haystack[i + 1..i + needle.len()]
-                .iter()
-                .zip(rest)
-                .all(|(&h, &n)| h.to_ascii_uppercase() == n)
+            && haystack[i + 1..i + needle.len()].eq_ignore_ascii_case(rest)
         {
             return true;
         }
@@ -32,10 +32,7 @@ fn contains_ascii_upper_ci(haystack: &[u8], needle: &[u8]) -> bool {
 #[inline]
 fn ends_with_ascii_upper_ci(haystack: &[u8], suffix: &[u8]) -> bool {
     haystack.len() >= suffix.len()
-        && haystack[haystack.len() - suffix.len()..]
-            .iter()
-            .zip(suffix)
-            .all(|(&h, &n)| h.to_ascii_uppercase() == n)
+        && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 /// Detect environment variables whose key or value indicates a secret.

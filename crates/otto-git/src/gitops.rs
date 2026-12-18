@@ -724,10 +724,7 @@ impl LocalGit {
         }
         if patch.len() > STASH_PATCH_CAP {
             truncated = true;
-            let mut cut = STASH_PATCH_CAP;
-            while !patch.is_char_boundary(cut) {
-                cut -= 1;
-            }
+            let cut = patch.floor_char_boundary(STASH_PATCH_CAP);
             patch.truncate(cut);
         }
         Ok(StashDetail {

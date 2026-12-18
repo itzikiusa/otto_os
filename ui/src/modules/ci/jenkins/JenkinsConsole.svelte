@@ -83,7 +83,7 @@
   let note = $state('');
   let findQuery = $state<string | null>(null); // initial query when Find builds is open
   let selected = $state<string | null>(null);
-  let jobView = $state<JenkinsJobViewExt | null>(null);
+  let jobView = $state.raw<JenkinsJobViewExt | null>(null);
   let jobError = $state('');
   const freshJob = (id: string, full: string) => (p: Promise<JenkinsJobViewExt>) => treeStore.follow(p, (v) => { if (mounted && ctrl.id === id && selected === full) { jobView = v; keepJob(mem, full, v); } }); // a saved copy's Jenkins answer, in place
   let canBuildRetrying = $state(false);

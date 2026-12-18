@@ -53,7 +53,7 @@
 
   // ── Merge / conflict-resolution state ──────────────────────────────────────
   // The pending merge approval (set when a branch is dropped onto another).
-  let mergeReq = $state<{ source: string; target: string } | null>(null);
+  let mergeReq = $state.raw<{ source: string; target: string } | null>(null);
   // True while the conflict resolver view is showing instead of the tabs.
   let resolving = $state(false);
   // Seed data carried from a conflicting merge into the resolver.
@@ -63,7 +63,7 @@
   // conflicting stash pop) — surfaces the "Resolve conflicts" banner.
   let merging = $state(false);
   // Which operation it is; null for state-file-less conflicts (stash pop).
-  let mergeOp = $state<GitOpInProgress | null>(null);
+  let mergeOp = $state.raw<GitOpInProgress | null>(null);
 
   /** Human label for the in-progress operation, banner + resolver wording. */
   const opLabel = $derived(

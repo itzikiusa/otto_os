@@ -6,7 +6,8 @@
 
 /** `text` re-indented with `indent` spaces per level. */
 export function reindentJson(text: string, indent = 2): string {
-  const pad = (depth: number) => '\n' + ' '.repeat(indent * depth);
+  const step = Math.max(0, Number.isFinite(indent) ? Math.floor(indent) : 2);
+  const pad = (depth: number) => '\n' + ' '.repeat(step * Math.max(0, depth));
   let out = '';
   let depth = 0;
   for (let i = 0; i < text.length; i++) {
@@ -23,8 +24,10 @@ export function reindentJson(text: string, indent = 2): string {
         out += c + text[j];
         i = j;
       } else out += c + pad(++depth);
-    } else if (c === '}' || c === ']') out += pad(--depth) + c;
-    else if (c === ',') out += ',' + pad(depth);
+    } else if (c === '}' || c === ']') {
+      depth = Math.max(0, depth - 1);
+      out += pad(depth) + c;
+    } else if (c === ',') out += ',' + pad(depth);
     else if (c === ':') out += ': ';
     else if (!/\s/.test(c)) out += c;
   }

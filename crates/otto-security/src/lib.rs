@@ -13,6 +13,7 @@ mod governor;
 pub mod iac_scanner;
 mod incremental;
 pub mod passive;
+pub mod policy_ignore;
 pub mod preferences;
 mod reachability;
 pub mod relevance;
