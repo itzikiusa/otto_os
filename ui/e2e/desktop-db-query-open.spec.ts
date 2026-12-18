@@ -52,19 +52,28 @@ test('schema refresh and child retries keep the active database and unsent draft
   };
   await draft();
   let roots = 0, children = 0;
+  let schemaOutage = true;
   const outage = { status: 503, json: { error: 'unavailable', message: 'Schema temporarily unavailable' } };
-  await page.route(`**/connections/${id}/db/schema`, route =>
-    ++roots === 1 ? route.fulfill(outage) : route.fallback());
+  // Keep returning 503 for the entire outage window: during the first 6 s after
+  // boot, `daemonReads` retries transient 503 GETs up to 4 times before
+  // surfacing the error state, so a 1-shot counter heals before Retry renders
+  // whenever startup + schema open completes in under 6 s.
+  await page.route(`**/connections/${id}/db/schema`, route => {
+    roots++;
+    return schemaOutage ? route.fulfill(outage) : route.fallback();
+  });
   await page.getByTestId('db-side-more').click();
   await page.getByRole('menuitem', { name: 'Refresh schema' }).click();
   const retry = page.getByTestId('db-conn-state').getByRole('button', { name: 'Retry', exact: true });
   await expect(retry).toBeVisible();
   await draft();
   await taskEvidence(page, 'schema-outage');
+  const rootsDuringOutage = roots;
+  schemaOutage = false;
   await retry.press('Enter');
   await expect(active).toHaveAttribute('aria-pressed', 'true');
   await expect(retry).toHaveCount(0);
-  expect(roots).toBe(2);
+  expect(roots).toBe(rootsDuringOutage + 1);
   await draft();
   await page.route(`**/connections/${id}/db/schema/children`, route =>
     route.request().postDataJSON().path === 'db:shop' && ++children === 1 ? route.fulfill(outage) : route.fallback());
