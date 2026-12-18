@@ -106,11 +106,6 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      - name: Install Python
-        uses: actions/setup-python@v7.1.0
-        with:
-          python-version: '3.12'
-
       - name: Repo guards, packaging tests & plugin unit/server tests (parallel)
         run: |
           python3 -B -m unittest discover -s packaging/tests -p 'test_*.py' &
@@ -174,11 +169,6 @@ jobs:
         uses: actions/setup-node@v7.1.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-
-      - name: Install Python
-        uses: actions/setup-python@v7.1.0
-        with:
-          python-version: '3.12'
 
       - name: Cache ui/node_modules
         id: nm-cache
@@ -792,10 +782,12 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      - name: Install Python
-        uses: actions/setup-python@v7.1.0
-        with:
-          python-version: '3.12'
+      - name: Ensure python3 and curl in container
+        run: |
+          if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 curl ca-certificates
+          fi
 
       - name: Restore ui/node_modules
         id: nm-cache
