@@ -6,10 +6,18 @@ import { armSwitch,
   armedSwitchLine,
   handoffSummary,
   handoffTitle,
+  hasArmedSwitch,
   switchPromptFields,
   switchTargets,
 } from '../src/modules/threads/runtime/providerSwitch.ts';
 import { acknowledgeDraft, emptyDraft } from '../src/lib/stores/runtimeDraftPersistence.ts';
+import {
+  accountProvidersFor,
+  displayProvider,
+  providerAccountParent,
+  topLevelProviders,
+} from '../src/lib/providerRegistry.ts';
+import { formToProvider, inferredProviderFamily, providerToForm } from '../src/modules/settings/providerForm.ts';
 
 const h = { from_provider: 'claude', to_provider: 'codex', turns: 3, omitted_turns: 0, images_omitted: 0, text: 'x' };
 
@@ -54,4 +62,80 @@ test('armSwitch: the one way to arm a switch (model picker and a usage limit’s
   assert.deepEqual(d, { provider: 'codex', model: null, effort: null });
   armSwitch(d, 'claude', 'claude');
   assert.deepEqual(d, { provider: null, model: undefined, effort: null });
+});
+
+test('mid-thread account switch arms, submits, acknowledges, and formats handoff titles cleanly', () => {
+  const d = { provider: null as string | null, accountId: null as string | null, model: 'gpt-5' as string | null | undefined, effort: 'high' as unknown };
+  // Same-provider: Codex default -> Work account
+  armSwitch(d, 'codex', 'codex', { homeAccountId: '', toAccountId: 'acct-work' });
+  assert.deepEqual(d, { provider: null, accountId: 'acct-work', model: null, effort: null });
+  assert.equal(hasArmedSwitch(d, 'codex', ''), true);
+  assert.equal(armedSwitchLine('codex', 'Work'), 'Next message continues on Codex · Work');
+  assert.deepEqual(
+    switchPromptFields({ provider: null, account_id: 'acct-work', model: null, effort: null }, 'codex', ''),
+    { account_id: 'acct-work' },
+  );
+
+  // Picking back home account disarms completely.
+  armSwitch(d, 'codex', 'codex', { homeAccountId: '', toAccountId: '' });
+  assert.deepEqual(d, { provider: null, accountId: null, model: undefined, effort: null });
+  assert.equal(hasArmedSwitch(d, 'codex', ''), false);
+
+  // Same-provider: Work account -> Default login ("")
+  armSwitch(d, 'codex', 'codex', { homeAccountId: 'acct-work', toAccountId: '' });
+  assert.deepEqual(d, { provider: null, accountId: '', model: null, effort: null });
+  assert.deepEqual(
+    switchPromptFields({ provider: null, account_id: '', model: null, effort: null }, 'codex', 'acct-work'),
+    { account_id: '' },
+  );
+
+  // Cross-provider into a specific named account.
+  armSwitch(d, 'claude', 'codex', { homeAccountId: '', toAccountId: 'acct-work' });
+  assert.deepEqual(d, { provider: 'codex', accountId: 'acct-work', model: null, effort: null });
+  assert.deepEqual(
+    switchPromptFields({ provider: 'codex', account_id: 'acct-work', model: 'gpt-5', effort: 'medium' }, 'claude', ''),
+    { provider: 'codex', account_id: 'acct-work', model: 'gpt-5', effort: 'medium' },
+  );
+
+  // Acknowledge clears only the acknowledged account_id.
+  const sent = { ...emptyDraft(), text: 'hi', account_id: 'acct-work' };
+  const current = { ...emptyDraft(), text: 'hi', account_id: 'acct-work' };
+  acknowledgeDraft(current, sent);
+  assert.equal(current.account_id, null);
+
+  // Handoff divider titles for same-provider account switches.
+  assert.equal(
+    handoffTitle({ ...h, from_provider: 'codex', to_provider: 'codex', to_account_id: 'acct-work' }, (id) => (id === 'acct-work' ? 'Work' : undefined)),
+    'Context handoff · Codex (Default login → Work)',
+  );
+  assert.equal(
+    handoffTitle({ ...h, from_provider: 'claude', to_provider: 'codex', to_account_id: 'acct-work' }, (id) => (id === 'acct-work' ? 'Work' : undefined)),
+    'Context handoff · Claude Code → Codex (Work)',
+  );
+});
+
+test('custom providers with as_account fold under their parent family in pickers', () => {
+  const meta = {
+    providers: ['claude', 'claude-work', 'codex', 'kilo'],
+    provider_models: {},
+    provider_account_parents: { 'claude-work': 'claude' },
+  };
+  assert.equal(providerAccountParent('claude-work', meta), 'claude');
+  assert.equal(providerAccountParent('kilo', meta), null);
+  assert.deepEqual(accountProvidersFor('claude', meta), ['claude-work']);
+  assert.deepEqual(topLevelProviders(meta.providers, meta), ['claude', 'codex', 'kilo']);
+  assert.equal(displayProvider('claude-work', meta), 'claude');
+
+  // If the parent is disabled/missing, keep the custom provider top-level.
+  const withoutClaude = { ...meta, providers: ['claude-work', 'codex'] };
+  assert.equal(providerAccountParent('claude-work', withoutClaude), null);
+  assert.deepEqual(topLevelProviders(withoutClaude.providers, withoutClaude), ['claude-work', 'codex']);
+
+  // Provider form preserves as_account round-trip and infers family from name/cmd.
+  assert.equal(inferredProviderFamily({ cmd: 'claude-work' }, 'claude-work'), 'claude');
+  const saved = formToProvider({ cmd: 'claude-work', args: '', resumeArgs: '', updateCmd: '', modelArgs: '', asAccount: true });
+  assert.equal(saved.as_account, true);
+  assert.equal(providerToForm(saved).asAccount, true);
+  const cleared = formToProvider({ cmd: 'claude-work', args: '', resumeArgs: '', updateCmd: '', modelArgs: '', asAccount: false }, saved);
+  assert.equal('as_account' in cleared, false);
 });

@@ -2554,6 +2554,7 @@ fn set_session_status(
     let capabilities = Some(st.session.capabilities.clone());
     let title = Some(st.session.title.clone());
     let thread = otto_core::agent_runtime::thread_meta_of(st.session.meta.as_ref());
+    let account_id = st.session.account_id().map(str::to_string);
     let prev = st.proj.session.as_ref();
     if prev.is_some_and(|p| {
         p.status == status
@@ -2564,6 +2565,7 @@ fn set_session_status(
             && p.title == title
             && p.provider == Some(st.session.provider)
             && p.provider_slug.as_deref() == Some(st.session.provider_slug())
+            && p.account_id == account_id
             && p.thread == thread
     }) {
         return;
@@ -2581,6 +2583,7 @@ fn set_session_status(
         title,
         provider: Some(st.session.provider),
         provider_slug: Some(st.session.provider_slug().into()),
+        account_id,
         thread,
     };
     emit(

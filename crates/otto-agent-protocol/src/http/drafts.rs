@@ -100,6 +100,9 @@ fn validate(draft: &RuntimeDraftContent) -> otto_core::Result<()> {
     if let Some(m) = draft.model.as_deref() {
         validate_model_name(m)?;
     }
+    if draft.account_id.as_deref().is_some_and(|a| a.len() > 256) {
+        return Err(Error::Invalid("Invalid account selection.".into()));
+    }
     if draft.effort.as_ref().is_some_and(|v| {
         !v.is_empty() && !otto_core::agent_runtime::EFFORT_RANK.contains(&v.as_str())
     }) {

@@ -102,6 +102,7 @@
   let updateCmd = $state('');
   let modelArgs = $state('');
   let modelFamily = $state('');
+  let asAccount = $state(false);
   let formOpen = $state(false);
   // Inline validation for the provider sheet (not a toast — components.md §2).
   let formError = $state('');
@@ -155,14 +156,8 @@
 
   function openNew(): void {
     editing = null;
-    name = '';
-    cmd = '';
-    args = '';
-    resumeArgs = '';
-    updateCmd = '';
-    modelArgs = '';
-    modelFamily = '';
-    formError = '';
+    name = cmd = args = resumeArgs = updateCmd = modelArgs = modelFamily = formError = '';
+    asAccount = false;
     formOpen = true;
   }
 
@@ -177,12 +172,13 @@
     updateCmd = form.updateCmd;
     modelArgs = form.modelArgs;
     modelFamily = form.modelFamily ?? '';
+    asAccount = !!form.asAccount;
     formError = '';
     formOpen = true;
   }
 
   function providerDraft() {
-    return JSON.stringify([name, cmd, args, resumeArgs, updateCmd, modelArgs, modelFamily]);
+    return JSON.stringify([name, cmd, args, resumeArgs, updateCmd, modelArgs, modelFamily, typeof asAccount !== 'undefined' ? asAccount : false]);
   }
 
   async function persist(next: Record<string, ProviderDef>, submitted?: string): Promise<void> {
@@ -373,7 +369,7 @@
     }
     formError = '';
     const def = formToProvider(
-      { cmd, args, resumeArgs, updateCmd, modelArgs, modelFamily },
+      { cmd, args, resumeArgs, updateCmd, modelArgs, modelFamily, asAccount: typeof asAccount !== 'undefined' ? asAccount : false },
       editing ? custom[editing] : undefined,
     );
 
@@ -586,6 +582,7 @@
           <span class="dim sm mono meta" title={`${p.cmd} ${joinArgs(p.args)}`}>{p.cmd} {joinArgs(p.args)}</span>
           <span class="grow"></span>
           {#if BUILTINS.some((b) => b.name === n)}<Badge label="Overrides built-in" title="Replaces the built-in {n} provider" />{/if}
+          {#if p.as_account && auth.meta?.provider_account_parents?.[n]}<Badge label={`Account · ${harnessLabel(auth.meta.provider_account_parents[n])}`} title={`Shown in ${harnessLabel(auth.meta.provider_account_parents[n])}’s account menu in Threads`} />{/if}
           {#if p.model_family}<Badge label={p.model_family} title={`CLI family: ${p.model_family}`} />{/if}
           {#if p.resume_args?.length}<Badge label="Resume" title="Resume arguments set" />{/if}
           {#if p.update_command}<Badge label="Update" title={`Update command: ${p.update_command}`} />{/if}
@@ -670,6 +667,7 @@
     bind:updateCmd
     bind:modelArgs
     bind:modelFamily
+    bind:asAccount
     {formError}
     {saving}
     onclose={() => (formOpen = false)}

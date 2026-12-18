@@ -155,6 +155,10 @@ pub struct ProviderSession {
     pub provider: Option<RuntimeProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_slug: Option<String>,
+    /// Active subscription account (`meta.account_id`), or `None` for the
+    /// default login: an account switch updates every client immediately.
+    #[serde(default)]
+    pub account_id: Option<String>,
     /// The client-owned thread meta (`THREAD_META_KEYS`: pinned, History,
     /// seen at), so a pin on the Mac shows on the phone as it lands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -597,6 +601,10 @@ pub struct ContextHandoff {
     /// Provider slugs (a named account's own slug).
     pub from_provider: String,
     pub to_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1385,6 +1393,16 @@ impl RuntimeSession {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.provider.as_str())
+    }
+
+    /// Subscription account ID from `meta.account_id`, or `None` for the
+    /// provider's default login.
+    pub fn account_id(&self) -> Option<&str> {
+        self.meta
+            .as_ref()
+            .and_then(|m| m.get("account_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
     }
 
     /// This thread in terminal-session shape, for surfaces keyed by session
@@ -2300,6 +2318,12 @@ pub struct RuntimePromptReq {
     /// Implies `fresh_context`; the current provider's slug is no switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Switch this thread to another subscription account (or `""` for the
+    /// provider's default login): a fresh conversation under that login,
+    /// handed the thread's history. Omitted = keep the thread's current
+    /// account (or default login when switching to another provider).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     #[serde(default)]
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2612,6 +2636,7 @@ mod tests {
                     title: None,
                     provider: Some(RuntimeProvider::Codex),
                     provider_slug: Some("codex".into()),
+                    account_id: None,
                     thread: Some(serde_json::json!({"thread_pinned": true})),
                 },
             },

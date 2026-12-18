@@ -48,6 +48,12 @@ pub struct MetaResp {
     /// unauthenticated after onboarding.
     #[serde(default)]
     pub provider_families: std::collections::HashMap<String, String>,
+    /// Custom providers marked `as_account: true`, mapped to their parent CLI
+    /// family (`slug -> family`, e.g. `"claude-work" -> "claude"`). Threads
+    /// folds them into the parent provider's account menu instead of listing
+    /// them as separate top-level providers.
+    #[serde(default)]
+    pub provider_account_parents: std::collections::HashMap<String, String>,
     /// Per enabled provider: whether a restart reopens its conversation (it
     /// has resume args). False (Muse, opencode) ⇒ the UI asks before a
     /// restart, which would start a new conversation.

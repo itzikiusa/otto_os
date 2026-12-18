@@ -1,12 +1,13 @@
 <script lang="ts">
   // What the NEXT message will do, with its Cancel — "Next message continues
-  // on Codex" (an armed provider switch, providerSwitch.ts) or "Next message
-  // starts fresh" — one line above the composer, never folded (banners.ts).
+  // on Codex" / "Next message continues on Codex · Work" (an armed provider or
+  // account switch, providerSwitch.ts) or "Next message starts fresh" — one
+  // line above the composer, never folded (banners.ts).
   import { announceShown } from '../../../lib/announce.svelte';
   import { armedSwitchLine } from './providerSwitch';
 
-  let { provider, oncancel }: { provider: string | null; oncancel: () => void } = $props();
-  const text = $derived(provider ? armedSwitchLine(provider) : 'Next message starts fresh');
+  let { provider, accountLabel = null, oncancel }: { provider: string | null; accountLabel?: string | null; oncancel: () => void } = $props();
+  const text = $derived(provider ? armedSwitchLine(provider, accountLabel) : 'Next message starts fresh');
 </script>
 
 <div class="rt-fresh" data-testid={provider ? 'runtime-switch-notice' : 'runtime-fresh-notice'} use:announceShown={text}>

@@ -9,12 +9,15 @@ use otto_core::agent_runtime::{
     ContextHandoff, RuntimeCapabilities, RuntimeProvider, PROVIDER_SLUG_META_KEY,
 };
 
-/// A prompt's `provider` naming another provider than the thread runs.
+/// A prompt's `provider` or `account_id` naming another provider or
+/// subscription account than the thread currently runs.
 pub(super) struct Switch {
     provider: RuntimeProvider,
     slug: String,
-    /// `meta.provider_slug` for a named account; `None` for a built-in.
+    /// `meta.provider_slug` for a custom provider; `None` for a built-in.
     meta_slug: Option<String>,
+    /// Target `meta.account_id`: `None` = default login, `Some(id)` = named account.
+    account_id: Option<String>,
 }
 
 /// What a switch replaced, put back when its first prompt fails.
@@ -87,6 +90,8 @@ fn switch_to(st: &mut State, sw: Switch, model: Option<String>) -> Before {
         &sw.slug,
         handoff::BUDGET_TOKENS,
     );
+    let from_account_id = st.session.account_id().map(str::to_string);
+    let to_account_id = sw.account_id.clone();
     let slug = swap_meta(
         st,
         PROVIDER_SLUG_META_KEY,
@@ -95,9 +100,8 @@ fn switch_to(st: &mut State, sw: Switch, model: Option<String>) -> Before {
     let before = Before {
         provider: std::mem::replace(&mut st.session.provider, sw.provider),
         slug,
-        // A subscription profile belongs to the old provider. A handoff
-        // targets the newly selected provider's own login.
-        account: swap_meta(st, "account_id", None),
+        // Switch `meta.account_id` to the target login (`None` = default login).
+        account: swap_meta(st, "account_id", sw.account_id.map(Into::into)),
         model: std::mem::replace(&mut st.session.model, model.clone()),
         effort: st.session.effort.take(),
         model_from_provider: std::mem::replace(&mut st.model_from_provider, false),
@@ -109,6 +113,8 @@ fn switch_to(st: &mut State, sw: Switch, model: Option<String>) -> Before {
         commands: std::mem::take(&mut st.proj.commands),
     };
     st.handoff = Some(ContextHandoff {
+        from_account_id,
+        to_account_id,
         from_model: before.model.clone(),
         to_model: model,
         ..h
@@ -140,6 +146,7 @@ impl AgentRuntime {
                 switched_req = RuntimePromptReq {
                     fresh_context: true,
                     provider: None,
+                    account_id: None,
                     model: None,
                     ..req.clone()
                 };
@@ -246,36 +253,76 @@ impl AgentRuntime {
         result
     }
 
-    /// The prompt's `provider`, when it names another provider than the
-    /// thread runs (enabled, with a structured driver); `None` otherwise.
+    /// The prompt's `provider` or `account_id`, when either moves the thread
+    /// to a different provider or subscription login (enabled, with a
+    /// structured driver); `None` when both match the thread's current target.
     pub(super) fn provider_switch(
         &self,
         live: &Live,
         req: &RuntimePromptReq,
     ) -> Result<Option<Switch>> {
-        let Some(slug) = req
+        let (current_provider, current_slug, current_meta_slug, current_account) = {
+            let st = live.lock();
+            let slug = st.session.provider_slug().to_string();
+            let meta_slug = (slug != st.session.provider.as_str()).then(|| slug.clone());
+            let account = st.session.account_id().map(str::to_string);
+            (st.session.provider, slug, meta_slug, account)
+        };
+        let requested_provider = req
             .provider
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Ok(None);
+            .filter(|s| !s.is_empty());
+        let provider_changed = requested_provider.is_some_and(|s| s != current_slug);
+        let (provider, slug, meta_slug) =
+            if let Some(s) = requested_provider.filter(|_| provider_changed) {
+                let (p, ms) = self.resolve_target_provider(current_provider, Some(s))?;
+                if self.inner.drivers.create(p).is_none() {
+                    return Err(Error::Invalid(format!(
+                        "no structured driver for provider '{}' yet",
+                        p.as_str()
+                    )));
+                }
+                (p, s.to_string(), ms)
+            } else {
+                (current_provider, current_slug, current_meta_slug)
+            };
+        let target_account = match req.account_id.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.len() > 256 {
+                    return Err(Error::Invalid("invalid provider account ID".into()));
+                }
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if meta_slug.is_some()
+                        || !matches!(provider, RuntimeProvider::Claude | RuntimeProvider::Codex)
+                    {
+                        return Err(Error::Invalid(
+                            "subscription accounts support Claude and Codex".into(),
+                        ));
+                    }
+                    Some(trimmed.to_string())
+                }
+            }
+            None => {
+                if provider_changed {
+                    None
+                } else {
+                    current_account.clone()
+                }
+            }
         };
-        let current = live.lock().session.provider;
-        if slug == live.lock().session.provider_slug() {
+        let account_changed = target_account != current_account;
+        if !provider_changed && !account_changed {
             return Ok(None);
-        }
-        let (provider, meta_slug) = self.resolve_target_provider(current, Some(slug))?;
-        if self.inner.drivers.create(provider).is_none() {
-            return Err(Error::Invalid(format!(
-                "no structured driver for provider '{}' yet",
-                provider.as_str()
-            )));
         }
         Ok(Some(Switch {
             provider,
-            slug: slug.to_string(),
+            slug,
             meta_slug,
+            account_id: target_account,
         }))
     }
 
@@ -299,10 +346,13 @@ impl AgentRuntime {
         st.fresh_starting = false;
         let handoff = st.handoff.take();
         if handoff.is_some() {
-            // The switch took: the thread runs on this provider from now on.
+            // The switch took: the thread runs on this provider/account from now on.
             let s = &st.session;
             let slug = (s.provider_slug() != s.provider.as_str()).then(|| s.provider_slug().into());
-            let _ = live.persist.send(PersistOp::Provider(s.provider, slug));
+            let account_id = s.account_id().map(str::to_string);
+            let _ = live
+                .persist
+                .send(PersistOp::Provider(s.provider, slug, account_id));
             let _ = live.persist.send(PersistOp::Model(s.model.clone()));
             let _ = live.persist.send(PersistOp::Effort(None));
             // The old agent's commands go unless the new one listed its own.

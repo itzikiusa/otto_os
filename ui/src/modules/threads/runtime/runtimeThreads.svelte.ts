@@ -40,13 +40,14 @@ export function confirmsEffort(provider?: string): boolean {
   return provider === 'grok' || provider === 'agy' || provider === 'opencode' || provider === 'muse' || provider === 'gemini';
 }
 
-function providerPatch(row: Pick<RuntimeSession, 'provider' | 'meta' | 'model'>, provider: RuntimeProvider, slug: string | undefined, model: string | null): Partial<Pick<RuntimeSession, 'provider' | 'meta' | 'model' | 'effort'>> {
-  const to = slug || provider;
-  if (row.provider === provider && sessionProviderSlug(row) === to) return {};
+function providerPatch(row: Pick<RuntimeSession, 'provider' | 'meta' | 'model'>, provider: RuntimeProvider, slug: string | undefined, model: string | null, accountId: string | null | undefined): Partial<Pick<RuntimeSession, 'provider' | 'meta' | 'model' | 'effort'>> {
+  const to = slug || provider, provChanged = row.provider !== provider || sessionProviderSlug(row) !== to;
+  const curAcc = typeof row.meta?.account_id === 'string' ? row.meta.account_id : '';
+  const nextAcc = accountId !== undefined ? (accountId ?? '') : (provChanged ? '' : curAcc);
+  if (!provChanged && nextAcc === curAcc) return {};
   const meta: Record<string, unknown> = { ...(row.meta ?? {}) };
-  if (to !== provider) meta.provider_slug = to;
-  else delete meta.provider_slug;
-  delete meta.account_id;
+  if (to !== provider) meta.provider_slug = to; else delete meta.provider_slug;
+  if (nextAcc) meta.account_id = nextAcc; else delete meta.account_id;
   return { provider, meta, model: model ?? undefined, effort: null };
 }
 
@@ -535,8 +536,8 @@ class RuntimeThreads {
         const status = SESSION_STATUS[ps.status];
         // A new turn clears how the last one ended (the daemon's rule for `last_turn_status`).
         const fresh = status === 'working' || status === 'starting' ? { last_turn_status: null, last_error_class: null } : {};
-        // A provider switch moves the row (title glyph, details card) to the new provider.
-        const moved = ps.provider ? providerPatch(row, ps.provider, ps.provider_slug, ps.model) : {};
+        // A provider or account switch moves the row (title glyph, account chip, details card).
+        const moved = ps.provider ? providerPatch(row, ps.provider, ps.provider_slug, ps.model, ps.account_id) : {};
         this.setRow({ ...row, ...fresh, ...moved, ...(ps.effort !== undefined ? { effort: ps.effort } : {}), status, background_tasks: ps.background_tasks ?? [], capabilities: ps.capabilities ?? row.capabilities, title: ps.title ?? row.title, last_active_at: ev.ts, last_sequence: ev.sequence });
       } else this.setRow({ ...row, last_active_at: ev.ts, last_sequence: ev.sequence });
     }

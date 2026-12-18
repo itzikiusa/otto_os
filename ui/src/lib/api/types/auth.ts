@@ -171,6 +171,9 @@ export interface MetaResp {
   runtime_capabilities?: Record<string, RuntimeCapabilities>;
   /** Canonical CLI family per provider slug (e.g. `{ claudework: "claude" }`). */
   provider_families?: Record<string, string>;
+  /** Custom providers marked `as_account: true`, mapped to their parent CLI
+   *  family (`slug -> family`, e.g. `{ "claude-work": "claude" }`). */
+  provider_account_parents?: Record<string, string>;
   /** Per enabled provider: whether a restart reopens its conversation
    *  (false: Muse, opencode → ask first). Absent on an older daemon. */
   provider_resumable?: Record<string, boolean>;

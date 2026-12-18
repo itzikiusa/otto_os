@@ -644,21 +644,22 @@ impl AgentRuntimeRepo {
         Ok(())
     }
 
-    /// A provider switch: the provider, and the named account's slug merged
-    /// into `meta.provider_slug`. Remove the previous provider's subscription
-    /// profile in the same write so a resumed thread keeps the new login.
+    /// A provider or account switch: the provider, the custom provider slug
+    /// (`meta.provider_slug`), and the subscription account (`meta.account_id`,
+    /// `None` clears it for the default login).
     pub async fn set_provider(
         &self,
         id: &Id,
         provider: RuntimeProvider,
         slug: Option<&str>,
+        account_id: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
             "UPDATE agent_runtime_sessions SET provider = ?, \
              meta = json_patch(COALESCE(meta, '{}'), ?) WHERE id = ?",
         )
         .bind(provider.as_str())
-        .bind(serde_json::json!({ "provider_slug": slug, "account_id": null }).to_string())
+        .bind(serde_json::json!({ "provider_slug": slug, "account_id": account_id }).to_string())
         .bind(id)
         .execute(&self.pool)
         .await

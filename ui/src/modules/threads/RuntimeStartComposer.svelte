@@ -19,7 +19,7 @@
     type EffortLevel,
     type InteractionMode,
   } from '../../lib/providerModels';
-  import { agentProviders, defaultAgentProvider, orderThreadHarnesses, providerReadiness, runtimeBaselineCaps } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, displayProvider, orderThreadHarnesses, providerReadiness, runtimeBaselineCaps, topLevelProviders } from '../../lib/providers';
   import { isImmediateSlashCommand, parseInteractiveSlashInput, type ComposerSlashCommand } from '../../lib/slashActions';
   import { auth } from '../../lib/stores/auth.svelte';
   import { composerViewState, getTransientComposerDraft, saveTransientComposerDraft } from '../../lib/stores/runtimeDraftCursor';
@@ -98,7 +98,8 @@
   }: Props = $props();
 
   const ready = (p: string): boolean => providerReadiness(p).available;
-  const harnesses = $derived(startHarnesses(orderThreadHarnesses(agentProviders()), runtimeOnly, (p) => isRuntimeProvider(p, auth.meta), ready));
+  const allHarnesses = $derived(startHarnesses(orderThreadHarnesses(agentProviders()), runtimeOnly, (p) => isRuntimeProvider(p, auth.meta), ready));
+  const harnesses = $derived(topLevelProviders(allHarnesses, auth.meta));
   const councilOn = $derived(allowCouncil && council.on);
   const councilReady = $derived(allowCouncil && council.ready);
   /** Send asks several agents (never while a flow takes the send). */
@@ -163,17 +164,19 @@
     if (key && key === hydratedKey) saveTransientComposerDraft(key, val);
     onpromptchange?.(val);
   });
+  const displayProv = $derived(displayProvider(provider, auth.meta));
   const agentLabel = $derived.by(() => {
     const meta = auth.meta;
     if (councilOn) return councilAgentLabel(meta);
-    const model = selectedModel ? formatModelLabel(provider, selectedModel, meta) : harnessLabel(provider);
+    const model = selectedModel ? formatModelLabel(provider, selectedModel, meta) : harnessLabel(displayProv);
     return takesEffort ? `${model} · ${selectedEffort ? formatEffortShort(selectedEffort) : 'Default effort'}` : model;
   });
 
   $effect(() => {
-    if (!provider || (harnesses.length > 0 && !harnesses.includes(provider))) {
+    if (!provider || (harnesses.length > 0 && !harnesses.includes(displayProv))) {
       const def = defaultProvider ?? defaultAgentProvider();
-      selectProvider(initialProvider(harnesses, def, ready) || (runtimeOnly ? '' : def));
+      const target = allHarnesses.includes(def) && ready(def) ? def : initialProvider(harnesses, displayProvider(def, auth.meta), ready) || (runtimeOnly ? '' : def);
+      selectProvider(target);
     }
   });
 
@@ -182,7 +185,7 @@
   let restoredScope = '';
   $effect(() => {
     const scope = rememberScope;
-    const offered = harnesses;
+    const offered = allHarnesses;
     if (!scope || scope === restoredScope || offered.length === 0) return;
     restoredScope = scope;
     const pick = readStartPick(startPickStore(), scope, offered, ready);
@@ -201,7 +204,9 @@
   function selectProvider(next: string): void {
     if (provider === next) return;
     provider = next;
-    accountId = readStartAccount(startPickStore(), next);
+    const parent = displayProvider(next, auth.meta);
+    const saved = next === parent ? readStartAccount(startPickStore(), parent) : '';
+    accountId = saved.startsWith('provider:') ? '' : saved;
     resetModel();
   }
   function resetModel(): void {
@@ -565,7 +570,7 @@
       class="nt-agent"
       class:nt-flow-off={flowActive}
       aria-haspopup="menu"
-      aria-label="Agent: {harnessLabel(provider)}, {agentLabel}{flowActive ? ' (not used by the flow)' : ''}"
+      aria-label="Agent: {harnessLabel(displayProv)}, {agentLabel}{flowActive ? ' (not used by the flow)' : ''}"
       title={flowActive ? 'The flow preset picks each role’s agent and model (Options › Edit preset); this agent isn’t used' : 'Harness, model and effort (/model · /effort)'}
       data-testid="picker-agent"
       onpointerenter={() => ModelPicker.prefetch()}
@@ -573,14 +578,14 @@
       aria-expanded={pickerOpen}
       onclick={openModelMenu}
     >
-      {#if hasProviderIcon(provider)}
-        <ProviderIcon {provider} size={14} />
+      {#if hasProviderIcon(displayProv)}
+        <ProviderIcon provider={displayProv} size={14} />
       {:else}
         <Icon name="terminal" size={14} />
       {/if}
       <span class="ellipsis">{agentLabel}</span>
     </button>
-    <StartAccountChip {provider} hidden={flowActive} disabled={busy} bind:value={accountId} onchange={resetModel} />
+    <StartAccountChip bind:provider hidden={flowActive} disabled={busy} bind:value={accountId} onchange={resetModel} />
     {#if accessShown}
       <span class="nt-access">
         <RuntimeAccessChip mode={accessMode!} agent={harnessLabel(provider)} cwd={cwd || pickerStart} disabled={busy} onpick={(m) => onaccess?.(m)} />
@@ -613,7 +618,7 @@
   <ModelPicker.component
     anchor={agentEl}
     providers={harnesses}
-    {provider}
+    provider={displayProv}
     {accountId}
     model={selectedModel}
     effort={selectedEffort}

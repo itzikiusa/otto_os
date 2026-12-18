@@ -10,6 +10,7 @@ interface ComposerContent {
   pickedMode: RuntimeDraftContent['access_mode'];
   freshContext: boolean;
   provider?: string | null;
+  accountId?: string | null;
 }
 
 /** Accessors retain Svelte tracking while exposing the wire format to the writer. */
@@ -27,6 +28,7 @@ export function composerContent(d: ComposerContent): RuntimeDraftContent {
     get access_mode() { return d.pickedMode; }, set access_mode(v) { d.pickedMode = v; },
     get fresh_context() { return d.freshContext; }, set fresh_context(v) { d.freshContext = v; },
     get provider() { return d.provider ?? null; }, set provider(v) { d.provider = v ?? null; },
+    get account_id() { return d.accountId ?? null; }, set account_id(v) { d.accountId = v ?? null; },
     get context() { return d.context; }, set context(v) { d.context = v; },
   };
 }
@@ -59,6 +61,7 @@ export function emptyDraft(): RuntimeDraftContent {
     access_mode: null,
     fresh_context: false,
     provider: null,
+    account_id: null,
     context: [],
   };
 }
@@ -75,6 +78,7 @@ function isEmptyDraftContent(d: RuntimeDraftContent | null | undefined): boolean
       d.context.length === 0 &&
       !d.fresh_context &&
       !d.provider &&
+      d.account_id == null &&
       !d.model &&
       !d.model_default &&
       d.effort == null &&
@@ -89,6 +93,7 @@ const DRAFT_KEYS: readonly (keyof RuntimeDraftContent)[] = [
   'access_mode',
   'fresh_context',
   'provider',
+  'account_id',
   'context',
 ];
 const copy = <T>(v: T): T => {
@@ -127,6 +132,7 @@ export function acknowledgeDraft(current: RuntimeDraftContent, sent: RuntimeDraf
   }
   if (current.fresh_context === sent.fresh_context) current.fresh_context = false;
   if (sent.provider && current.provider === sent.provider) current.provider = null;
+  if (sent.account_id != null && current.account_id === sent.account_id) current.account_id = null;
 }
 /** The daemon refuses a stored draft over 24 MiB of JSON (otto-state
  *  agent_runtime/drafts.rs) and its route body over 24 MiB (otto-agent-protocol

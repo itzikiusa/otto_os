@@ -15,8 +15,10 @@ import { auth } from './stores/auth.svelte';
 import { inferProviderFamily, KNOWN_AGENT_FAMILIES, SHELL_PROVIDER } from './providerRegistry.ts';
 
 export {
+  accountProvidersFor,
   attachmentSupport,
   capsOf,
+  displayProvider,
   harnessLabel,
   IDE_RUNTIME_PROVIDERS,
   inferProviderFamily,
@@ -24,6 +26,7 @@ export {
   isRuntimeProvider,
   KNOWN_AGENT_FAMILIES,
   orderThreadHarnesses,
+  providerAccountParent,
   providerSubtitle,
   resolveIdeHarnesses,
   resolveIdeInlineProviders,
@@ -32,6 +35,7 @@ export {
   sessionProviderSlug,
   SHELL_PROVIDER,
   takesFile,
+  topLevelProviders,
   type IdeRuntimeProvider,
   type TakesCaps,
 } from './providerRegistry.ts';

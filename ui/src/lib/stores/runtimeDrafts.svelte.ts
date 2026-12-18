@@ -9,6 +9,9 @@ export interface RuntimeComposerDraft {
   freshContext: boolean;
   /** An armed provider switch: the next message continues on this provider. */
   provider: string | null;
+  /** An armed account switch: `''` = default login, non-empty = named account,
+   *  `null` = unchanged (or default on a provider switch). */
+  accountId: string | null;
   context: RuntimeComposerContext[];
   recovered: boolean;
   saveStatus: 'loading' | 'saving' | 'saved' | 'error';
@@ -208,7 +211,7 @@ export class RuntimeDrafts {
   for(id: string): RuntimeComposerDraft {
     if (this.byId[id]) return this.byId[id];
     const blank: RuntimeComposerDraft = {
-      freshContext: false, provider: null, context: [], recovered: false, saveStatus: 'loading', saveError: null, attachError: null, retrySave: () => {}, flushSave: () => {},
+      freshContext: false, provider: null, accountId: null, context: [], recovered: false, saveStatus: 'loading', saveError: null, attachError: null, retrySave: () => {}, flushSave: () => {},
       text: '', images: [], model: undefined, effort: null, pickedMode: null,
       sending: false, reopening: false, stopping: false, awaitSeq: null, startError: null,
     };
