@@ -454,17 +454,22 @@ pub fn evaluation(handoff: Option<&str>, reply: &str) -> Option<Evaluation> {
 /// The completion review's prompt: the goal (criteria and instructions) and
 /// where its JSON goes.
 pub fn review_prompt(p: &CheckParams, handoff: &str) -> String {
-    let mut s = format!(
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(
+        criteria::COMPLETION_REVIEW_PROMPT.len() + 64 + p.criteria.len() * 64 + handoff.len(),
+    );
+    let _ = write!(
+        s,
         "{}\n\nThe goal's criteria:\n",
         criteria::COMPLETION_REVIEW_PROMPT
     );
     for c in &p.criteria {
-        s.push_str(&format!("- {}\n", c.text));
+        let _ = writeln!(s, "- {}", c.text);
     }
     if let Some(i) = &p.instructions {
-        s.push_str(&format!("\n{i}\n"));
+        let _ = writeln!(s, "\n{i}");
     }
-    s.push_str(&format!("\nWrite the JSON to {handoff}."));
+    let _ = write!(s, "\nWrite the JSON to {handoff}.");
     s
 }
 

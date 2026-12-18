@@ -36,7 +36,7 @@
 
   const next = $derived(validNext(route));
 
-  let status = $state<PhoneAccessStatus | null>(null);
+  let status = $state.raw<PhoneAccessStatus | null>(null);
   let loading = $state(true);
   let loadError = $state('');
   let deviceCount = $state(0);

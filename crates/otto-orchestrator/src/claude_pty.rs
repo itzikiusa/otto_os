@@ -609,7 +609,10 @@ pub fn completed_turn_count(jsonl: &str) -> usize {
 pub fn last_user_text(jsonl: &str) -> Option<String> {
     for line in jsonl.lines().rev() {
         let line = line.trim();
-        if line.is_empty() || !line.contains("\"user\"") {
+        if line.is_empty()
+            || !line.contains("\"user\"")
+            || (line.contains("\"tool_result\"") && !line.contains("\"text\""))
+        {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {

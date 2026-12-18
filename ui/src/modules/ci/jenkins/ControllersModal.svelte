@@ -48,7 +48,7 @@
   let error = $state('');
 
   const testRev = new Map<string, number>();
-  let tests = $state<Record<string, JenkinsTestResp | 'running'>>({});
+  let tests = $state.raw<Record<string, JenkinsTestResp | 'running'>>({});
 
   function openForm(c: JenkinsController | 'new'): void {
     editing = c;

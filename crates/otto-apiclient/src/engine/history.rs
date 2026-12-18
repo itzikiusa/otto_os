@@ -56,17 +56,15 @@ pub(crate) async fn record_history(
     if !history.request.is_object() {
         history.request = Value::Object(serde_json::Map::new());
     }
-    let request = history
-        .request
-        .as_object_mut()
-        .expect("history request normalized to an object");
-    request.insert(
-        "request_id".into(),
-        request_id.clone().map_or(Value::Null, Value::String),
-    );
-    request.entry("name").or_insert(Value::Null);
-    request.insert("source".into(), source.clone());
-    cap_history_request(request);
+    if let Some(request) = history.request.as_object_mut() {
+        request.insert(
+            "request_id".into(),
+            request_id.clone().map_or(Value::Null, Value::String),
+        );
+        request.entry("name").or_insert(Value::Null);
+        request.insert("source".into(), source.clone());
+        cap_history_request(request);
+    }
     cap_history_body(&mut history.response);
     let entry = repo.insert_history(history).await.ok()?;
     // Retention (runtime cap, no migration) runs OFF the response path and at

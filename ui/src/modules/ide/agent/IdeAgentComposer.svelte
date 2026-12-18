@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   // New-thread stage composer for `IdeAgentPanel.svelte` when `!ideAgent.sessionId`
   // (active runtime threads run directly inside `EmbeddedRuntimeThread.svelte`).
   // Provides 100% parity with `NewThreadStage.svelte` — unified `@` file/folder +
@@ -185,7 +186,7 @@
         cmdDismissed = true;
         return;
       }
-      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.isComposing)) {
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !isImeComposing(e))) {
         e.preventDefault();
         acceptSlashCmd(slashSuggestions[cmdIdx]);
         return;

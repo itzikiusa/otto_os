@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   // Workspace-wide Rename Symbol Modal (`⇧F6`), and the same preview for a language
   // server's multi-file edit (a refactor or source action) before it applies.
   import { announceShown } from '../../../lib/announce.svelte';
@@ -68,7 +69,7 @@
           placeholder="New identifier name…"
           bind:value={ide.renameState.newName}
           onkeydown={(e) => {
-            if (e.key === 'Enter' && !e.isComposing && !ide.renameState.loading && ide.renameState.newName.trim()) {
+            if (e.key === 'Enter' && !isImeComposing(e) && !ide.renameState.loading && ide.renameState.newName.trim()) {
               e.preventDefault();
               void runRenameAction(previewed ? 'apply' : 'preview');
             }

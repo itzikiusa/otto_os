@@ -155,7 +155,7 @@ fn backup(t: &LibrarySkillFile, prev: &str) -> io::Result<()> {
         ".{file}.bak-{}",
         Utc::now().format("%Y%m%dT%H%M%S%.6f")
     ));
-    std::fs::write(bak, prev)?;
+    otto_core::fs_atomic::write_atomic(&bak, prev.as_bytes())?;
     prune_baks(parent, &file, BAKS_KEPT);
     Ok(())
 }

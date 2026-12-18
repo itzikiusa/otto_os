@@ -322,8 +322,30 @@ pub async fn on_workflow_needs_you(
 
 /// First `max` chars of a (possibly long, multi-line) error, on one line.
 fn clip(s: &str, max: usize) -> String {
-    let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    otto_core::text::clip_chars(&one, max)
+    let limit = max.saturating_add(1);
+    let mut one = String::with_capacity(s.len().min(limit.saturating_mul(4)));
+    let mut chars = 0usize;
+    'outer: for word in s.split_whitespace() {
+        if chars > 0 {
+            if chars >= limit {
+                break;
+            }
+            one.push(' ');
+            chars += 1;
+        }
+        for ch in word.chars() {
+            if chars >= limit {
+                break 'outer;
+            }
+            one.push(ch);
+            chars += 1;
+        }
+    }
+    if chars > max {
+        otto_core::text::clip_chars(&one, max)
+    } else {
+        one
+    }
 }
 
 #[cfg(test)]

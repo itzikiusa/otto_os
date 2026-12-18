@@ -472,9 +472,12 @@ fn load_prefs(path: &Path) -> Prefs {
 }
 
 fn save_prefs(path: &Path, prefs: &Prefs) {
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, serde_json::to_vec_pretty(prefs).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+    let Ok(bytes) = serde_json::to_vec_pretty(prefs) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 

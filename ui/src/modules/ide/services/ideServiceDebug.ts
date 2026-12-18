@@ -25,7 +25,7 @@ const byRow = new Map<string, string>(((): [string, string][] => {
 let pending: { configId: string; before: Set<string> } | null = null;
 
 export function serviceDebugSessions(): ServiceDebugSession[] {
-  const stopping = ide.debugState.stopping;
+  const stoppingSet = new Set(ide.debugState.stopping);
   const out: ServiceDebugSession[] = [];
   for (const s of ide.debugHub.items) {
     if (s.state === 'exited') continue;
@@ -34,7 +34,7 @@ export function serviceDebugSessions(): ServiceDebugSession[] {
       pending = null;
       lsSet(ROWS_KEY, JSON.stringify(Object.fromEntries([...byRow].slice(-50))));
     }
-    out.push({ id: s.id, configId: s.config_id ?? byRow.get(s.id) ?? null, state: s.state, stopping: stopping.includes(s.id) });
+    out.push({ id: s.id, configId: s.config_id ?? byRow.get(s.id) ?? null, state: s.state, stopping: stoppingSet.has(s.id) });
   }
   return out;
 }

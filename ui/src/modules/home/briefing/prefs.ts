@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 import { formatDateTime, getDateTimeFormat } from '../../../lib/intlCache.ts';
 // Types, timezone/quiet-hours helpers, and opaque device-scoped preferences
 // for the opt-in Home Morning Briefing (X9/X10). Pure TS (Node unit-testable).
@@ -219,8 +220,8 @@ export function readBriefingPrefs(scope: BriefingScope, nowMs = Date.now(), fall
   const raw = lsGet(briefingStorageKey(scope));
   if (!raw) return base;
   try {
-    const p = JSON.parse(raw) as Record<string, unknown>;
-    if (!p || typeof p !== 'object' || Array.isArray(p)) return base;
+    const p = safeJsonParseObject<Record<string, unknown>>(raw, {});
+    if (Object.keys(p).length === 0) return base;
     const q = p.quietHours && typeof p.quietHours === 'object' ? (p.quietHours as Record<string, unknown>) : null;
     return {
       lastOpenedAt: typeof p.lastOpenedAt === 'number' && Number.isFinite(p.lastOpenedAt) && p.lastOpenedAt > 0 ? p.lastOpenedAt : null,

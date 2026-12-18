@@ -172,8 +172,20 @@ fn write_job(job: &Job) -> Result<(PathBuf, PathBuf), String> {
     let plist_path = job.updates.join(format!("{LABEL}.plist"));
     let log = job.updates.join(format!("finish-{}.log", chrono_stamp()));
     let write = |p: &Path, s: &str, mode: u32| -> std::io::Result<()> {
-        fs::write(p, s)?;
-        fs::set_permissions(p, fs::Permissions::from_mode(mode))
+        let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
+        if let Err(e) = fs::write(&tmp, s) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, p) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     };
     write(&script, SCRIPT, 0o700)
         .and_then(|_| write(&plist_path, &plist(job, &script, &log), 0o600))
@@ -219,10 +231,13 @@ fn chrono_stamp() -> String {
 }
 
 fn write_result(updates: &Path, r: &LastResult) {
+    let Ok(bytes) = serde_json::to_vec(r) else {
+        return;
+    };
     let path = result_path(updates);
-    let tmp = path.with_extension("json.tmp");
-    if fs::write(&tmp, serde_json::to_vec(r).unwrap_or_default()).is_ok() {
-        let _ = fs::rename(&tmp, &path);
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if fs::write(&tmp, &bytes).is_err() || fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
     }
 }
 

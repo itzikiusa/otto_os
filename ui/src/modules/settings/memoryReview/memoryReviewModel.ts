@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 import { getDateTimeFormat } from '../../../lib/intlCache.ts';
 // Reviewable engineering memory (backlog X7/X8). Pure rules over the existing
 // workspace memory API: which kinds of remembered material exist and who can
@@ -80,7 +81,7 @@ export function previewOf(s: Suggestion, workspaceName: string): string[] {
 export function provenanceOf(m: Pick<Memory, 'provenance_json' | 'source_kind' | 'source_ref' | 'created_at'>): string {
   let op = '';
   try {
-    const p = m.provenance_json ? JSON.parse(m.provenance_json) : null;
+    const p = m.provenance_json ? safeJsonParseObject<Record<string, unknown>>(m.provenance_json, {}) : null;
     if (p && typeof p === 'object' && typeof p.op === 'string') {
       const n = Array.isArray(p.sources) ? p.sources.length : Array.isArray(p.source_ids) ? p.source_ids.length : 0;
       op = p.op + (n ? ' of ' + n + (n === 1 ? ' memory' : ' memories') : '');

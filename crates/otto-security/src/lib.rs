@@ -21,6 +21,7 @@ pub mod review;
 pub mod routes_discovery;
 pub mod sarif;
 mod sast;
+pub mod sca_graph;
 pub mod schedule;
 pub mod secrets_scanner;
 mod service;

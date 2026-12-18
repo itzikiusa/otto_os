@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParseResult } from '../../lib/safeJson';
   // Schema version history + version diff panel. Shown inside SchemaTab when a
   // subject is selected. Fetches all registered versions and lets the operator
   // compare any two via the shared DiffView component (word-level diff).
@@ -67,7 +68,7 @@
   // Compatibility check against latest.
   let compatSchema = $state('');
   let compatLoading = $state(false);
-  let compatResult = $state<CompatCheckResp | null>(null);
+  let compatResult = $state.raw<CompatCheckResp | null>(null);
   let checkedSchema = $state<string | null>(null);
   let compatSeq = 0;
   const activeCompatResult = $derived(
@@ -116,11 +117,8 @@
   }
 
   function pretty(schema: string): string {
-    try {
-      return JSON.stringify(JSON.parse(schema), null, 2);
-    } catch {
-      return schema;
-    }
+    const parsed = safeJsonParseResult(schema);
+    return parsed.ok ? JSON.stringify(parsed.value, null, 2) : schema;
   }
 
   async function checkCompat() {

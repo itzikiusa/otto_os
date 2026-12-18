@@ -532,18 +532,25 @@ impl Archive {
                 .event_opens += 1;
         }
         file.seek(SeekFrom::Start(offset)).map_err(disk)?;
-        let mut events = vec![];
-        for line in BufReader::new(file.take(extent.saturating_sub(offset))).lines() {
-            let line = line.map_err(disk)?;
-            let event: RecapEvent = serde_json::from_str(&line).map_err(disk)?;
+        let cap = limit.clamp(1, 1000);
+        let mut events = Vec::with_capacity(cap.min(64));
+        let mut reader = BufReader::new(file.take(extent.saturating_sub(offset)));
+        let mut line = String::with_capacity(512);
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).map_err(disk)?;
+            if n == 0 {
+                break;
+            }
+            let event: RecapEvent = serde_json::from_str(line.trim_end()).map_err(disk)?;
             if event.seq > after {
                 events.push(event);
-                if events.len() >= limit.clamp(1, 1000) {
+                if events.len() >= cap {
                     break;
                 }
             }
         }
-        if events.len() < limit.clamp(1, 1000) {
+        if events.len() < cap {
             if let Some(gap) = recovery_gap.filter(|g| g.seq > after) {
                 events.push(gap);
             }

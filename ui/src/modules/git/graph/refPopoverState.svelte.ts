@@ -38,7 +38,8 @@ const PAD = 8;
  *  under the anchor, but at least ~a third of the window so a popover near the
  *  bottom edge flips up into the clamp instead of shrinking to nothing. */
 export function popoverMaxHeight(innerH: number, anchorY: number): number {
-  return Math.max(Math.round(innerH / 3), Math.min(innerH - 16, innerH - anchorY - 8 + 160), 160);
+  const cap = Math.max(40, innerH - 2 * PAD);
+  return Math.min(cap, Math.max(Math.round(innerH / 3), Math.min(cap, innerH - anchorY - PAD + 160), Math.min(160, cap)));
 }
 
 /** Clamp a measured popover into the viewport (mirrors ContextMenu): an anchor

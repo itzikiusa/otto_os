@@ -500,16 +500,21 @@ fn not_found_error(what: &str, reference: &str, entries: &[RepoEntry]) -> Error 
         ("Closest matches", near)
     };
     let more = pool.len().saturating_sub(MAX_LISTED);
-    let mut list = pool
-        .iter()
-        .take(MAX_LISTED)
-        .map(|e| format!("- {}", e.describe()))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let shown = pool.len().min(MAX_LISTED);
+    let mut list = String::with_capacity(shown * 64 + 64);
+    for (idx, e) in pool.iter().take(MAX_LISTED).enumerate() {
+        use std::fmt::Write as _;
+        if idx > 0 {
+            list.push('\n');
+        }
+        let _ = write!(list, "- {}", e.describe());
+    }
     if more > 0 {
-        list.push_str(&format!(
+        use std::fmt::Write as _;
+        let _ = write!(
+            list,
             "\n… and {more} more — call otto_list_repos for the full list"
-        ));
+        );
     }
     Error::NotFound(format!(
         "{what} (searched {} repos across every workspace you can read). {heading}:\n{list}\n\

@@ -9,6 +9,7 @@
 //   client-runtime/src/work-log/presentation.ts (`summarizeToolGroup`) — tool
 //   calls grouped under one summary line, approvals folded into their tool.
 
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 import type {
   ApprovalDecision,
   ApprovalOption,
@@ -681,7 +682,7 @@ export function plainToolError(raw: string): string {
   const t = raw.trim();
   if (t.startsWith('{')) {
     try {
-      const v = JSON.parse(t) as Record<string, unknown>;
+      const v = safeJsonParseObject<Record<string, unknown>>(t, {});
       const reason = [v.reason, v.message, v.error].find((x): x is string => typeof x === 'string' && x.trim() !== '');
       if (v.decision === 'denied') return `Not allowed${reason ? `: ${errorText(reason)}` : ''}`;
       if (reason) return errorText(reason);

@@ -1,5 +1,6 @@
 // The story Chat's cards and tab ids — small pure helpers shared by
 // RefineChat / ActionCard / ProductPage (and unit-tested on their own).
+import { safeJsonParseObject, safeJsonParseResult } from '../../lib/safeJson.ts';
 import { api } from '../../lib/api/client';
 import type { ApplyResult, DiscoveryAction, RefinementMessage } from './types';
 
@@ -19,12 +20,7 @@ export function canonicalProductTab(tab: string): string {
 /** Parse a Chat message's `meta_json` (tolerant: bad JSON → `{}`). */
 export function chatMessageMeta(message: Pick<RefinementMessage, 'meta_json'>): Record<string, unknown> {
   if (!message.meta_json) return {};
-  try {
-    const meta = JSON.parse(message.meta_json);
-    return meta && typeof meta === 'object' ? (meta as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
+  return safeJsonParseObject<Record<string, unknown>>(message.meta_json, {});
 }
 
 /** The appliable cards an agent message carries (`meta_json.actions`). */
@@ -47,11 +43,9 @@ export function chatMessageSuggestion(message: Pick<RefinementMessage, 'meta_jso
 export function proposalSummary(actionsJson: string | null): string {
   if (!actionsJson) return '';
   let actions: unknown;
-  try {
-    actions = JSON.parse(actionsJson);
-  } catch {
-    return '';
-  }
+  const parsed = safeJsonParseResult(actionsJson);
+  if (!parsed.ok) return '';
+  actions = parsed.value;
   if (!Array.isArray(actions)) return '';
   const parts: string[] = [];
   for (const a of actions as { type?: string; questions?: unknown[]; notes?: unknown[] }[]) {

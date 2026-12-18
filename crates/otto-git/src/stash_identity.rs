@@ -323,13 +323,17 @@ async fn cleanup(
     let deletes = blocking(move || {
         let pins = recover(&p, &c, &r)?;
         let repo = open(&p, &c)?;
-        let mut commands = String::from("start\n");
+        let mut commands = String::with_capacity(32 + pins.len() * 64);
+        commands.push_str("start\n");
         for (name, expected) in pins {
             match repo.find_reference(&name) {
                 Ok(reference)
-                    if reference.target().map(|id| id.to_string()) == Some(expected.clone()) =>
+                    if reference
+                        .target()
+                        .is_some_and(|id| id.to_string() == expected) =>
                 {
-                    commands.push_str(&format!("delete {name} {expected}\n"));
+                    use std::fmt::Write as _;
+                    let _ = writeln!(commands, "delete {name} {expected}");
                 }
                 Err(e) if e.code() == git2::ErrorCode::NotFound => {}
                 _ => {

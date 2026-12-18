@@ -27,6 +27,7 @@
 // Hall client; a document can never make the embed fetch an arbitrary URL.
 // Exported (static) sites will ship their own resolver via `resolve`.
 import type * as THREE_NS from 'three';
+import { createDimensionGuard, createRafCoalescer } from '../../../lib/rafCoalesce';
 import { fetchContent, getArtifact } from '../../../lib/api/design';
 import { cappedPixelRatio, demandLoop, lossBudget, onContextLost, releaseRenderer, watchVisibility, type DemandLoop } from '../../../lib/three/stage';
 import { parseOttoUri } from '../model';
@@ -419,18 +420,22 @@ function mountOnce(el: HTMLElement, opts: Scene3dEmbedOptions, lost: () => void)
     poses = statePoses(doc, shown, (c) => color(c, '#94a3b8'));
     applyPoses(poses);
 
+    const sizeChanged = createDimensionGuard();
     const resize = () => {
       if (!renderer || !camera) return;
       const w = Math.max(1, el.clientWidth);
       const h = Math.max(1, el.clientHeight);
+      if (!sizeChanged(w, h, window.devicePixelRatio || 1)) return;
       renderer.setSize(w, h, false);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       needsFrame = true;
       kick();
     };
-    ro = new ResizeObserver(resize);
+    const scheduleResize = createRafCoalescer(resize);
+    ro = new ResizeObserver(scheduleResize);
     ro.observe(el);
+    cleanups.push(() => scheduleResize.cancel());
     resize();
     cleanups.push(
       watchVisibility(el, (v) => {

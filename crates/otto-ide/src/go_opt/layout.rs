@@ -139,19 +139,28 @@ pub fn reorder_edit(src: &str, s: &ProbeStruct, order: &[usize]) -> Option<GoReo
         return None;
     }
     let lines: Vec<&str> = src.split('\n').collect();
-    let line = |n: u32| lines.get(n as usize - 1).copied();
-    let body = (s.open_line + 1..s.close_line)
+    let line = |n: u32| {
+        n.checked_sub(1)
+            .and_then(|idx| lines.get(idx as usize).copied())
+    };
+    let body = (s.open_line.saturating_add(1)..s.close_line)
         .map(line)
         .collect::<Option<Vec<_>>>()?;
     let block = |i: usize| -> Vec<&str> {
-        let from = if i == 0 {
-            s.open_line + 1
-        } else {
-            f[i - 1].end_line + 1
+        let Some(cur_field) = f.get(i) else {
+            return Vec::new();
         };
-        let mut b: Vec<&str> = (from..=f[i].end_line).filter_map(line).collect();
-        while b.first().is_some_and(|l| l.trim().is_empty()) {
-            b.remove(0);
+        let from = if i == 0 {
+            s.open_line.saturating_add(1)
+        } else {
+            f.get(i - 1).map_or(s.open_line.saturating_add(1), |prev| {
+                prev.end_line.saturating_add(1)
+            })
+        };
+        let mut b: Vec<&str> = (from..=cur_field.end_line).filter_map(line).collect();
+        let leading_empty = b.iter().take_while(|l| l.trim().is_empty()).count();
+        if leading_empty > 0 {
+            b.drain(..leading_empty);
         }
         b
     };

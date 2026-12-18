@@ -930,16 +930,26 @@ pub fn screen_parts(rows: &[String]) -> ScreenParts {
         j += 1;
     }
     let input = input_lines.join("\n").trim().to_string();
-    let status: Vec<String> = rows[j..]
+    let mut status = String::new();
+    for r in rows[j..]
         .iter()
         .map(|r| r.trim())
         .filter(|r| !r.is_empty() && !is_screen_rule(r) && !r.starts_with('╰'))
-        .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect();
+    {
+        if !status.is_empty() {
+            status.push_str(" · ");
+        }
+        for (idx, word) in r.split_whitespace().enumerate() {
+            if idx > 0 {
+                status.push(' ');
+            }
+            status.push_str(word);
+        }
+    }
     ScreenParts {
         draft,
         input,
-        status: status.join(" · "),
+        status,
     }
 }
 

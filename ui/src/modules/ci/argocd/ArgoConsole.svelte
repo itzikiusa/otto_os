@@ -75,7 +75,7 @@
   let tab = $state<ArgoTab>('resources');
   let closed = $state.raw<string[]>([]);
   let listScroll = $state(0);
-  let tabScroll = $state<Partial<Record<ArgoTab, number>>>({});
+  let tabScroll = $state.raw<Partial<Record<ArgoTab, number>>>({});
   let logPod = $state<string | null>(null);
   let phoneApp = $state(false);
 

@@ -807,11 +807,15 @@ pub fn parse_dotnet_deps(content: &str) -> Vec<IdeDepItem> {
         while let Some(rel) = lower_attrs[search_from..].find(&key) {
             let pos = search_from + rel;
             let prev_ok = pos == 0
-                || attrs.as_bytes()[pos - 1].is_ascii_whitespace()
-                || attrs.as_bytes()[pos - 1] == b'<';
+                || attrs
+                    .as_bytes()
+                    .get(pos - 1)
+                    .is_some_and(|&b| b.is_ascii_whitespace() || b == b'<');
             let val_start = pos + key.len();
             if prev_ok {
-                let rest = &attrs[val_start..];
+                let Some(rest) = attrs.get(val_start..) else {
+                    break;
+                };
                 let ws_len = rest.len() - rest.trim_start().len();
                 let trimmed = &rest[ws_len..];
                 if let Some(q) = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'') {

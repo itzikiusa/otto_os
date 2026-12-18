@@ -64,7 +64,14 @@ pub fn install(fresh: &Path, scratch: &Path, targets: &[PathBuf]) -> Result<(), 
         }
         if let Err(e) = std::fs::rename(&incoming, target) {
             // Put the previous version back rather than leave a hole.
-            let _ = std::fs::rename(&outgoing, target);
+            if let Err(rb_err) = std::fs::rename(&outgoing, target) {
+                tracing::error!(
+                    from = %outgoing.display(),
+                    to = %target.display(),
+                    error = %rb_err,
+                    "skill_bundle: rollback rename failed"
+                );
+            }
             return Err(format!("move in {}: {e}", target.display()));
         }
     }

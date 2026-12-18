@@ -623,11 +623,113 @@ fn engine_priority(engine: &str) -> u8 {
         "otto-gha" => 5,
         "gosec" => 6,
         "osv" | "osv-scanner" => 7,
-        "govulncheck" => 8,
-        "nuclei" => 9,
-        "owasp-zap" => 10,
-        _ => 11,
+        "cargo-audit" => 8,
+        "grype" => 9,
+        "govulncheck" => 10,
+        "nuclei" => 11,
+        "owasp-zap" => 12,
+        _ => 13,
     }
+}
+
+fn is_sca_manifest_path(norm_path: &str) -> bool {
+    let fname = norm_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(norm_path)
+        .to_ascii_lowercase();
+    matches!(
+        fname.as_str(),
+        "cargo.lock"
+            | "cargo.toml"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "package.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "go.mod"
+            | "go.sum"
+            | "poetry.lock"
+            | "uv.lock"
+            | "pyproject.toml"
+    ) || (fname.starts_with("requirements") && fname.ends_with(".txt"))
+}
+
+fn manifest_dir_key(norm_path: &str) -> String {
+    match norm_path.rsplit_once('/') {
+        Some((dir, _)) => dir.to_owned(),
+        None => String::new(),
+    }
+}
+
+/// Deterministic Union-Find for transitive SCA advisory alias closure
+/// (`CVE <-> GHSA <-> RUSTSEC <-> PYSEC <-> GO`), guarded by package compatibility
+/// so multi-package CVEs never collapse distinct dependencies.
+struct AdvisoryDsu {
+    parent: Vec<usize>,
+    pkg: Vec<Option<String>>,
+}
+
+impl AdvisoryDsu {
+    fn new(pkgs: Vec<Option<String>>) -> Self {
+        let n = pkgs.len();
+        Self {
+            parent: (0..n).collect(),
+            pkg: pkgs,
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn can_union(&mut self, a: usize, b: usize) -> bool {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return true;
+        }
+        packages_compatible(&self.pkg[ra], &self.pkg[rb])
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return;
+        }
+        // Always attach larger root under smaller root for deterministic component IDs.
+        let (keep, drop) = if ra < rb { (ra, rb) } else { (rb, ra) };
+        self.parent[drop] = keep;
+        if self.pkg[keep].is_none() {
+            self.pkg[keep] = self.pkg[drop].clone();
+        }
+    }
+}
+
+fn is_enriched_sca_fix(fix: &str) -> bool {
+    fix.starts_with("Upgrade direct dependency ")
+        || fix.starts_with("Review direct dependency ")
+        || fix.starts_with("Direct dependency:")
+        || fix.starts_with("Indirect dependency:")
+}
+
+fn prioritize_cves_first(ids: &mut Vec<String>) {
+    let mut cves = Vec::with_capacity(ids.len());
+    let mut others = Vec::new();
+    for id in ids.drain(..) {
+        if id.to_ascii_uppercase().starts_with("CVE-") {
+            cves.push(id);
+        } else {
+            others.push(id);
+        }
+    }
+    ids.extend(cves);
+    ids.extend(others);
 }
 
 fn strip_corroboration_footer(description: &str) -> String {
@@ -651,6 +753,14 @@ fn merge_fix(primary_fix: &mut String, secondary_fix: &str) {
     let pri = primary_fix.trim();
     if pri.is_empty() {
         *primary_fix = text(sec, MAX_FIX_LEN);
+        return;
+    }
+    // Prefer lockfile dependency-chain upgrade guidance over generic scanner hints.
+    if is_enriched_sca_fix(sec) && !is_enriched_sca_fix(pri) {
+        *primary_fix = text(sec, MAX_FIX_LEN);
+        return;
+    }
+    if is_enriched_sca_fix(pri) && !is_enriched_sca_fix(sec) {
         return;
     }
     if pri.eq_ignore_ascii_case(sec) || pri.contains(sec) {
@@ -746,10 +856,15 @@ fn merge_cluster(members: Vec<Finding>, stats: &mut ConsensusStats) -> Finding {
         }
 
         // CVE / advisory ID alias union (keeps CVEs first, merges GHSA/GO/RUSTSEC/PYSEC).
+        if primary.check == Check::Vulnerability {
+            let primary_rule = primary.rule.clone();
+            merge_advisory_ids(&mut primary.cve_ids, std::iter::once(primary_rule.as_str()));
+        }
         merge_advisory_ids(&mut primary.cve_ids, sec.cve_ids.iter().map(String::as_str));
         if sec.check == Check::Vulnerability {
             merge_advisory_ids(&mut primary.cve_ids, std::iter::once(sec.rule.as_str()));
         }
+        prioritize_cves_first(&mut primary.cve_ids);
 
         // Package metadata backfill.
         if primary.package_name.is_none() {
@@ -867,16 +982,93 @@ pub fn cluster_and_deduplicate(findings: &mut Vec<Finding>) -> ConsensusStats {
     // Precompute signatures once for O(1) cluster comparisons.
     let sigs: Vec<Signature> = findings.iter().map(Signature::from_finding).collect();
 
-    // Group indices by (normalized_root, normalized_path).
-    let mut buckets: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    // Partition SCA advisory findings (for transitive alias union-find) from
+    // line-anchored code/secret/misconfig findings.
+    let mut sca_buckets: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    let mut file_buckets: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
     for (idx, finding) in findings.iter().enumerate() {
-        let key = (normalize_root(&finding.root), normalize_path(&finding.path));
-        buckets.entry(key).or_default().push(idx);
+        let root_norm = normalize_root(&finding.root);
+        let path_norm = normalize_path(&finding.path);
+        if finding.check == Check::Vulnerability && !sigs[idx].advisories.is_empty() {
+            let scope = if is_sca_manifest_path(&path_norm) {
+                manifest_dir_key(&path_norm)
+            } else {
+                path_norm
+            };
+            sca_buckets.entry((root_norm, scope)).or_default().push(idx);
+        } else {
+            file_buckets
+                .entry((root_norm, path_norm))
+                .or_default()
+                .push(idx);
+        }
     }
 
-    // Build clusters deterministically inside each file bucket.
     let mut all_clusters: Vec<Vec<usize>> = Vec::with_capacity(findings.len());
-    for (_, mut indices) in buckets {
+
+    // 1. Transitive Advisory Alias Union-Find for SCA findings (`CVE <-> GHSA <->
+    //    RUSTSEC <-> PYSEC <-> GO`) across Trivy, OSV-Scanner, cargo-audit, Grype,
+    //    and Govulncheck.
+    for (_, mut indices) in sca_buckets {
+        indices.sort_unstable_by(|&a, &b| {
+            sigs[a]
+                .package
+                .cmp(&sigs[b].package)
+                .then_with(|| sigs[a].advisories.cmp(&sigs[b].advisories))
+                .then_with(|| findings[a].severity.cmp(&findings[b].severity))
+                .then_with(|| {
+                    engine_priority(&findings[a].engine).cmp(&engine_priority(&findings[b].engine))
+                })
+                .then_with(|| findings[a].fingerprint.cmp(&findings[b].fingerprint))
+        });
+
+        let pkgs: Vec<Option<String>> = indices.iter().map(|&i| sigs[i].package.clone()).collect();
+        let mut dsu = AdvisoryDsu::new(pkgs);
+
+        let mut fp_index: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let mut adv_index: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (pos, &idx) in indices.iter().enumerate() {
+            fp_index
+                .entry(findings[idx].fingerprint.as_str())
+                .or_default()
+                .push(pos);
+            for adv in &sigs[idx].advisories {
+                adv_index.entry(adv.as_str()).or_default().push(pos);
+            }
+        }
+
+        for positions in fp_index.values() {
+            for w in positions.windows(2) {
+                dsu.union(w[0], w[1]);
+            }
+        }
+        for positions in adv_index.values() {
+            if positions.len() < 2 {
+                continue;
+            }
+            for i in 0..positions.len() {
+                for j in (i + 1)..positions.len() {
+                    let a = positions[i];
+                    let b = positions[j];
+                    if dsu.find(a) != dsu.find(b) && dsu.can_union(a, b) {
+                        dsu.union(a, b);
+                    }
+                }
+            }
+        }
+
+        let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (pos, &idx) in indices.iter().enumerate() {
+            let root_id = dsu.find(pos);
+            grouped.entry(root_id).or_default().push(idx);
+        }
+        for (_, members) in grouped {
+            all_clusters.push(members);
+        }
+    }
+
+    // 2. Build clusters deterministically inside each non-SCA file bucket.
+    for (_, mut indices) in file_buckets {
         // Deterministic pre-sort so cluster formation does not depend on scanner order.
         indices.sort_unstable_by(|&a, &b| {
             let sa = sigs[a].span.unwrap_or((u64::MAX, u64::MAX));
@@ -1412,5 +1604,192 @@ mod tests {
         let stats = cluster_and_deduplicate(&mut findings);
         assert_eq!(findings.len(), 3);
         assert_eq!(stats.corroborated_findings, 3);
+    }
+
+    #[test]
+    fn transitive_advisory_union_find_merges_cve_ghsa_rustsec_across_four_scanners() {
+        // Disjoint endpoints (`trivy` only knows CVE, `cargo-audit` only knows RUSTSEC)
+        // linked transitively via `osv-scanner` (CVE + GHSA) and `grype` (GHSA + RUSTSEC).
+        let mut trivy = make_finding(
+            "trivy",
+            Check::Vulnerability,
+            Severity::High,
+            "Cargo.lock",
+            None,
+            "CVE-2025-1234",
+            &[],
+            &["CVE-2025-1234"],
+        );
+        trivy.package_name = Some("rustls".into());
+        trivy.installed_version = Some("0.22.3".into());
+
+        let mut cargo_audit = make_finding(
+            "cargo-audit",
+            Check::Vulnerability,
+            Severity::High,
+            "Cargo.lock",
+            Some(420),
+            "RUSTSEC-2025-0001",
+            &[],
+            &["RUSTSEC-2025-0001"],
+        );
+        cargo_audit.package_name = Some("rustls".into());
+        cargo_audit.fixed_version = Some("0.23.5".into());
+        cargo_audit.fix =
+            "Upgrade direct dependency reqwest@0.12.5 (brings in rustls@0.22.3 via app@0.1.0 -> reqwest@0.12.5 -> rustls@0.22.3; fixed in 0.23.5)."
+                .into();
+        cargo_audit.reachability = Some(Reachability {
+            state: ReachState::DependencyOnly,
+            steps: vec![
+                ReachStep {
+                    root_index: None,
+                    symbol: Some("app@0.1.0".into()),
+                    path: Some("Cargo.lock".into()),
+                    line: Some(10),
+                },
+                ReachStep {
+                    root_index: None,
+                    symbol: Some("reqwest@0.12.5".into()),
+                    path: Some("Cargo.lock".into()),
+                    line: Some(200),
+                },
+                ReachStep {
+                    root_index: None,
+                    symbol: Some("rustls@0.22.3".into()),
+                    path: Some("Cargo.lock".into()),
+                    line: Some(420),
+                },
+            ],
+            truncated: false,
+        });
+
+        let mut osv = make_finding(
+            "osv-scanner",
+            Check::Vulnerability,
+            Severity::High,
+            "Cargo.lock",
+            None,
+            "GHSA-xxxx-yyyy-zzzz",
+            &[],
+            &["CVE-2025-1234", "GHSA-xxxx-yyyy-zzzz"],
+        );
+        osv.package_name = Some("rustls".into());
+
+        let mut grype = make_finding(
+            "grype",
+            Check::Vulnerability,
+            Severity::Critical,
+            "Cargo.lock",
+            None,
+            "GHSA-xxxx-yyyy-zzzz",
+            &[],
+            &["GHSA-xxxx-yyyy-zzzz", "RUSTSEC-2025-0001"],
+        );
+        grype.package_name = Some("rustls".into());
+
+        // Forward order (with disjoint endpoints first to prove true union-find, not greedy).
+        let mut fwd = vec![
+            trivy.clone(),
+            cargo_audit.clone(),
+            osv.clone(),
+            grype.clone(),
+        ];
+        let stats_fwd = cluster_and_deduplicate(&mut fwd);
+        assert_eq!(fwd.len(), 1, "all 4 scanners must union transitively");
+        assert_eq!(stats_fwd.corroborated_findings, 1);
+
+        let f = &fwd[0];
+        assert_eq!(f.severity, Severity::Critical);
+        assert_eq!(f.cve_ids[0], "CVE-2025-1234", "CVE must be listed first");
+        assert!(f.cve_ids.contains(&"GHSA-xxxx-yyyy-zzzz".to_string()));
+        assert!(f.cve_ids.contains(&"RUSTSEC-2025-0001".to_string()));
+        assert_eq!(corroborated_engines(f).len(), 3);
+        assert!(f.description.contains("4 independent engines"));
+        assert_eq!(f.reachability.as_ref().unwrap().steps.len(), 3);
+        assert!(f.fix.contains("Upgrade direct dependency reqwest@0.12.5"));
+
+        // Reversed input order must yield the exact same deterministic finding.
+        let mut rev = vec![grype, osv, cargo_audit, trivy];
+        cluster_and_deduplicate(&mut rev);
+        assert_eq!(fwd, rev);
+    }
+
+    #[test]
+    fn union_find_merges_go_mod_and_go_sum_while_separating_distinct_packages() {
+        let mut go_trivy = make_finding(
+            "trivy",
+            Check::Vulnerability,
+            Severity::High,
+            "go.mod",
+            Some(7),
+            "CVE-2025-5678",
+            &[],
+            &["CVE-2025-5678", "GO-2025-0001"],
+        );
+        go_trivy.package_name = Some("golang.org/x/net".into());
+        go_trivy.reachability = Some(Reachability {
+            state: ReachState::Called,
+            steps: vec![ReachStep {
+                root_index: None,
+                symbol: Some("app.main".into()),
+                path: None,
+                line: None,
+            }],
+            truncated: false,
+        });
+
+        let mut go_osv = make_finding(
+            "osv-scanner",
+            Check::Vulnerability,
+            Severity::High,
+            "go.sum",
+            None,
+            "GO-2025-0001",
+            &[],
+            &["GO-2025-0001", "GHSA-1111-2222-3333"],
+        );
+        go_osv.package_name = Some("golang.org/x/net".into());
+
+        // Same CVE affecting two DIFFERENT packages in Cargo.lock must NOT collapse!
+        let mut pkg_a = make_finding(
+            "trivy",
+            Check::Vulnerability,
+            Severity::High,
+            "Cargo.lock",
+            Some(10),
+            "CVE-2025-9999",
+            &[],
+            &["CVE-2025-9999"],
+        );
+        pkg_a.package_name = Some("crate-a".into());
+
+        let mut pkg_b = make_finding(
+            "osv-scanner",
+            Check::Vulnerability,
+            Severity::High,
+            "Cargo.lock",
+            Some(50),
+            "CVE-2025-9999",
+            &[],
+            &["CVE-2025-9999"],
+        );
+        pkg_b.package_name = Some("crate-b".into());
+
+        let mut findings = vec![go_trivy, go_osv, pkg_a, pkg_b];
+        let stats = cluster_and_deduplicate(&mut findings);
+        assert_eq!(findings.len(), 3);
+        assert_eq!(stats.corroborated_findings, 1);
+
+        let x_net = findings
+            .iter()
+            .find(|f| f.package_name.as_deref() == Some("golang.org/x/net"))
+            .expect("x/net merged finding");
+        assert_eq!(
+            x_net.reachability.as_ref().unwrap().state,
+            ReachState::Called
+        );
+        assert!(x_net.cve_ids.contains(&"CVE-2025-5678".to_string()));
+        assert!(x_net.cve_ids.contains(&"GO-2025-0001".to_string()));
+        assert!(x_net.cve_ids.contains(&"GHSA-1111-2222-3333".to_string()));
     }
 }

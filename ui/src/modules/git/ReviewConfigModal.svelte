@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   import { newId } from '../../lib/id';
   // Shared review-agent configuration modal for BOTH PR ReviewPanel and
   // LocalReviewPanel so local-only repositories (and repos without PRs) can
@@ -496,7 +497,7 @@
               class="cfg-input"
               bind:value={presetNameDraft}
               placeholder="Preset name (e.g. Backend services)"
-              onkeydown={(e) => { if (e.key === 'Enter') void saveAsNamedPreset(); }}
+              onkeydown={(e) => { if (e.key === 'Enter' && !isImeComposing(e)) void saveAsNamedPreset(); }}
             />
             <button
               class="btn small primary"

@@ -656,10 +656,16 @@ impl Kubectl {
         tracing::debug!(program = %self.program, args = ?argv, "kubectl");
         match run(&self.program, &argv, &self.env, timeout, None).await {
             Err(e) if should_reauth(&e, self.reauth.is_some()) => {
-                tracing::info!("k8s: cached exec token rejected — dropping it and retrying once");
-                let fresh = (self.reauth.as_ref().expect("checked").0)().await?;
-                let argv = fresh.argv(args);
-                run(&fresh.program, &argv, &fresh.env, timeout, None).await
+                if let Some(reauth) = self.reauth.as_ref() {
+                    tracing::info!(
+                        "k8s: cached exec token rejected — dropping it and retrying once"
+                    );
+                    let fresh = (reauth.0)().await?;
+                    let argv = fresh.argv(args);
+                    run(&fresh.program, &argv, &fresh.env, timeout, None).await
+                } else {
+                    Err(e)
+                }
             }
             other => other,
         }
@@ -694,13 +700,19 @@ impl Kubectl {
         match auth_failure(&self.program, &out) {
             None => Ok(out),
             Some(e) if should_reauth(&e, self.reauth.is_some()) => {
-                tracing::info!("k8s: cached exec token rejected — dropping it and retrying once");
-                let fresh = (self.reauth.as_ref().expect("checked").0)().await?;
-                let argv = fresh.argv(args);
-                let out = run_raw(&fresh.program, &argv, &fresh.env, timeout, None).await?;
-                match auth_failure(&fresh.program, &out) {
-                    None => Ok(out),
-                    Some(e) => Err(e),
+                if let Some(reauth) = self.reauth.as_ref() {
+                    tracing::info!(
+                        "k8s: cached exec token rejected — dropping it and retrying once"
+                    );
+                    let fresh = (reauth.0)().await?;
+                    let argv = fresh.argv(args);
+                    let out = run_raw(&fresh.program, &argv, &fresh.env, timeout, None).await?;
+                    match auth_failure(&fresh.program, &out) {
+                        None => Ok(out),
+                        Some(e) => Err(e),
+                    }
+                } else {
+                    Err(e)
                 }
             }
             Some(e) => Err(e),
@@ -737,10 +749,16 @@ impl Kubectl {
         tracing::debug!(program = %self.program, args = ?argv, "kubectl (capped)");
         match once(&self.program, &argv, &self.env, timeout, cap).await {
             Err(e) if should_reauth(&e, self.reauth.is_some()) => {
-                tracing::info!("k8s: cached exec token rejected — dropping it and retrying once");
-                let fresh = (self.reauth.as_ref().expect("checked").0)().await?;
-                let argv = fresh.argv(args);
-                once(&fresh.program, &argv, &fresh.env, timeout, cap).await
+                if let Some(reauth) = self.reauth.as_ref() {
+                    tracing::info!(
+                        "k8s: cached exec token rejected — dropping it and retrying once"
+                    );
+                    let fresh = (reauth.0)().await?;
+                    let argv = fresh.argv(args);
+                    once(&fresh.program, &argv, &fresh.env, timeout, cap).await
+                } else {
+                    Err(e)
+                }
             }
             other => other,
         }
@@ -922,31 +940,46 @@ fn kubeconfig_api_prefix(
         return String::new();
     }
 
-    type ApiPrefixCache = Mutex<HashMap<(Vec<(PathBuf, u128)>, String), String>>;
+    type ApiPrefixKey = (Vec<(PathBuf, u128)>, String);
+    type ApiPrefixCache = Mutex<(u64, HashMap<ApiPrefixKey, (u64, String)>)>;
     static CACHE: OnceLock<ApiPrefixCache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let ctx_key = context_name.trim().to_string();
     let key = (existing.clone(), ctx_key.clone());
 
     {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = guard.get(&key) {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, map) = &mut *guard;
+        if let Some((used, cached)) = map.get_mut(&key) {
+            *tick = tick.wrapping_add(1);
+            *used = *tick;
             return cached.clone();
         }
     }
 
-    let yamls: Vec<String> = existing
-        .iter()
-        .filter_map(|(path, _)| std::fs::read_to_string(path).ok())
-        .collect();
+    let mut yamls = Vec::with_capacity(existing.len());
+    for (path, _) in &existing {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            yamls.push(raw);
+        }
+    }
     let prefix = server_path_prefix_from_yamls(&yamls, &ctx_key).unwrap_or_default();
 
     {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() > 128 {
-            guard.clear();
+        let (tick, map) = &mut *guard;
+        *tick = tick.wrapping_add(1);
+        let now_tick = *tick;
+        if map.len() >= 128 && !map.contains_key(&key) {
+            if let Some(lru) = map
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&lru);
+            }
         }
-        guard.insert(key, prefix.clone());
+        map.insert(key, (now_tick, prefix.clone()));
     }
     prefix
 }

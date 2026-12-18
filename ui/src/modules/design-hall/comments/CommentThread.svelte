@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   import { formatDateTime } from '../../../lib/intlCache';
   // One review thread in the Comments tab: the pin number, author, time and
   // the version it was made on ("made on v3" jumps there), the body and its
@@ -94,7 +95,7 @@
   }
 
   function onKey(e: KeyboardEvent, submit: () => void, cancel: () => void): void {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+    if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       submit();
     } else if (e.key === 'Escape') {

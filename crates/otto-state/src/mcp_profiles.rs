@@ -93,7 +93,9 @@ impl McpProfileRepo {
     /// name.
     pub async fn list(&self) -> Result<Vec<McpProfile>> {
         let rows = sqlx::query(
-            "SELECT * FROM mcp_profiles
+            "SELECT id, name, description, all_tools, groups_json, include_tools_json, \
+                    exclude_tools_json, builtin, locked, is_default, created_by, created_at, updated_at \
+             FROM mcp_profiles
              ORDER BY locked DESC, builtin DESC, name COLLATE NOCASE, id",
         )
         .fetch_all(&self.pool)
@@ -103,7 +105,11 @@ impl McpProfileRepo {
     }
 
     pub async fn get(&self, id: &str) -> Result<McpProfile> {
-        let r = sqlx::query("SELECT * FROM mcp_profiles WHERE id = ?")
+        let r = sqlx::query(
+            "SELECT id, name, description, all_tools, groups_json, include_tools_json, \
+                    exclude_tools_json, builtin, locked, is_default, created_by, created_at, updated_at \
+             FROM mcp_profiles WHERE id = ?",
+        )
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -115,7 +121,9 @@ impl McpProfileRepo {
     /// (the index allows zero defaults; the repo never leaves it so).
     pub async fn default_profile(&self) -> Result<McpProfile> {
         let r = sqlx::query(
-            "SELECT * FROM mcp_profiles WHERE is_default = 1 OR id = ?
+            "SELECT id, name, description, all_tools, groups_json, include_tools_json, \
+                    exclude_tools_json, builtin, locked, is_default, created_by, created_at, updated_at \
+             FROM mcp_profiles WHERE is_default = 1 OR id = ?
              ORDER BY is_default DESC LIMIT 1",
         )
         .bind(FULL_PROFILE_ID)
@@ -151,7 +159,9 @@ impl McpProfileRepo {
         } else {
             for (chunk_idx, chunk) in explicit_ids.chunks(500).enumerate() {
                 let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                    "SELECT * FROM mcp_profiles WHERE id IN (",
+                    "SELECT id, name, description, all_tools, groups_json, include_tools_json, \
+                            exclude_tools_json, builtin, locked, is_default, created_by, created_at, updated_at \
+                     FROM mcp_profiles WHERE id IN (",
                 );
                 let mut sep = qb.separated(", ");
                 for id in chunk {

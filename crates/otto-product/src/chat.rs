@@ -314,6 +314,13 @@ async fn read_inline_mockup_capped(path: &std::path::Path, max_chars: usize) -> 
     if !opened_meta.is_file() {
         return None;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return None;
+        }
+    }
     let byte_cap = max_chars.saturating_mul(4).saturating_add(4).min(64 * 1024) as u64;
     let mut buf = Vec::with_capacity((byte_cap as usize).min(16 * 1024));
     file.take(byte_cap).read_to_end(&mut buf).await.ok()?;

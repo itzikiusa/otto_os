@@ -86,8 +86,8 @@
   /** Picked connections, in pick order, and the scopes picked on each. */
   let order = $state.raw<string[]>([]);
   const orderSet = $derived(new Set(order));
-  let picks = $state<Record<string, string[]>>({});
-  let scopes = $state<Record<string, { value: string; label: string }[] | 'loading' | { error: string }>>({});
+  let picks = $state.raw<Record<string, string[]>>({});
+  let scopes = $state.raw<Record<string, { value: string; label: string }[] | 'loading' | { error: string }>>({});
 
   // Seed: the current connection + its active database.
   untrack(() => {
@@ -137,7 +137,7 @@
 
   // ClickHouse: one default for every target; per-target overrides from the preview.
   let clusterMode = $state<DbClusterMode>('auto');
-  let overrides = $state<Record<string, { mode: DbClusterMode; name?: string }>>({});
+  let overrides = $state.raw<Record<string, { mode: DbClusterMode; name?: string }>>({});
 
   const targets = $derived(buildTargets(order, picks, { mode: clusterMode }, overrides));
 

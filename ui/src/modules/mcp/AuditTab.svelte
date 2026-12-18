@@ -9,6 +9,7 @@
 </script>
 
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   import { formatBytes } from '../../lib/metric-format';
   import { untrack } from 'svelte';
   import { plural } from '../../lib/plural';
@@ -240,7 +241,7 @@
           bind:value={fTool}
           placeholder="Filter tool…"
           class="input mono filter-field"
-          onkeydown={(e) => e.key === 'Enter' && void load()}
+          onkeydown={(e) => e.key === 'Enter' && !isImeComposing(e) && void load()}
         />
         <select class="input filter-field" aria-label="Decision" bind:value={fDecision}>
           <option value="">All decisions</option>

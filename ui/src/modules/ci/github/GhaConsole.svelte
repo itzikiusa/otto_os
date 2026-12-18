@@ -189,7 +189,8 @@
   }
 
   // A repository's workflows are read when it is opened (all of them while the filter has text).
-  const wanted = $derived(q.trim() ? conn.repos : conn.repos.filter((r) => openRepos.includes(r) || r === sel?.repo));
+  const openRepoSet = $derived(new Set(openRepos));
+  const wanted = $derived(q.trim() ? conn.repos : conn.repos.filter((r) => openRepoSet.has(r) || r === sel?.repo));
   $effect(() => {
     const id = connId;
     const list = wanted;

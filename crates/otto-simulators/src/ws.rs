@@ -1199,10 +1199,12 @@ pub async fn serve_stream_socket(
     }
 
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(8);
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
+        const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
         while let Some(msg) = out_rx.recv().await {
-            if sink.send(msg).await.is_err() {
-                break;
+            match tokio::time::timeout(WS_WRITE_TIMEOUT, sink.send(msg)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => break,
             }
         }
     });
@@ -1252,17 +1254,18 @@ pub async fn serve_stream_socket(
     loop {
         tokio::select! {
             _ = ping_tick.tick() => {
-                if out_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
-                    break;
+                match out_tx.try_send(Message::Ping(Vec::new().into())) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                 }
             }
             verdict = recheck_rx.recv() => {
                 match verdict {
                     None | Some(None) => {
                         can_drive_flag.store(false, Ordering::Release);
-                        let _ = out_tx.send(Message::Text(
+                        let _ = out_tx.try_send(Message::Text(
                             ServerStreamMsg::Closed { reason: "revoked".into() }.to_json().into()
-                        )).await;
+                        ));
                         break;
                     }
                     Some(Some(still_drive)) => {
@@ -1302,7 +1305,12 @@ pub async fn serve_stream_socket(
     drop(in_tx);
     input_abort.abort();
     drop(out_tx);
-    let _ = writer.await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1337,13 +1345,11 @@ async fn handle_client_text(
         }
         Ok(drive_msg) if drive_msg.is_drive() => {
             if !can_drive {
-                let _ = out_tx
-                    .send(Message::Text(
-                        ServerStreamMsg::error("forbidden", "drive requires Browser:Edit")
-                            .to_json()
-                            .into(),
-                    ))
-                    .await;
+                let _ = out_tx.try_send(Message::Text(
+                    ServerStreamMsg::error("forbidden", "drive requires Browser:Edit")
+                        .to_json()
+                        .into(),
+                ));
             } else if let Err(mpsc::error::TrySendError::Full(_)) = in_tx.try_send(drive_msg) {
                 let _ = out_tx.try_send(Message::Text(
                     ServerStreamMsg::Warning {
@@ -1357,11 +1363,9 @@ async fn handle_client_text(
         }
         Ok(_) => {}
         Err(e) => {
-            let _ = out_tx
-                .send(Message::Text(
-                    ServerStreamMsg::error("invalid", e).to_json().into(),
-                ))
-                .await;
+            let _ = out_tx.try_send(Message::Text(
+                ServerStreamMsg::error("invalid", e).to_json().into(),
+            ));
         }
     }
 }
@@ -1419,30 +1423,48 @@ pub async fn serve_logs_socket(
         tokio::time::interval_at(now + Duration::from_secs(30), Duration::from_secs(30));
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    const WS_LOG_SEND_TIMEOUT: Duration = Duration::from_secs(10);
     loop {
         tokio::select! {
             line = handle.rx.recv() => {
                 let Some(raw) = line else {
-                    let _ = sink.send(Message::Text(
-                        LogServerMsg::Status {
-                            state: "ended".into(),
-                            detail: None,
-                        }
-                        .to_json()
-                        .into(),
-                    )).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        sink.send(Message::Text(
+                            LogServerMsg::Status {
+                                state: "ended".into(),
+                                detail: None,
+                            }
+                            .to_json()
+                            .into(),
+                        )),
+                    ).await;
                     break;
                 };
                 let entry = parse_log_line(&raw);
                 if !keep_log(&entry, min_level, filter_lc.as_deref()) {
                     continue;
                 }
-                if sink.send(Message::Text(entry.to_json().into())).await.is_err() {
+                if !matches!(
+                    tokio::time::timeout(
+                        WS_LOG_SEND_TIMEOUT,
+                        sink.send(Message::Text(entry.to_json().into())),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     break;
                 }
             }
             _ = ping_tick.tick() => {
-                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if !matches!(
+                    tokio::time::timeout(
+                        WS_LOG_SEND_TIMEOUT,
+                        sink.send(Message::Ping(Vec::new().into())),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     break;
                 }
             }
@@ -1460,7 +1482,7 @@ pub async fn serve_logs_socket(
         }
     }
     recheck_abort.abort();
-    let _ = sink.send(Message::Close(None)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), sink.send(Message::Close(None))).await;
 }
 
 /// Parse an Android `logcat -v time` or iOS `log stream --style compact` line

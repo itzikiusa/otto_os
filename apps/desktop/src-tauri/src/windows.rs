@@ -70,14 +70,25 @@ pub fn load(path: &Path) -> Registry {
         .unwrap_or_default()
 }
 
-/// Atomic save: write a sibling temp file, then rename over the target.
+/// Atomic save: write a unique sibling temp file, then rename over the target.
 pub fn save(path: &Path, reg: &Registry) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(reg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(reg).unwrap_or_default())?;
-    fs::rename(&tmp, path)
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+    if let Err(e) = fs::write(&tmp, &bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Clamp a frame onto the available monitors (each `(x, y, w, h)` in physical
@@ -981,5 +992,34 @@ mod tests {
             .collect();
         allowed.sort_unstable();
         assert_eq!(allowed, ["http://*", "https://*", "mailto:*"]);
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("otto-windows-atomic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("windows.json");
+        let reg = Registry {
+            next_id: 2,
+            windows: vec![WinFrame {
+                label: "main".into(),
+                x: 100,
+                y: 200,
+                w: 1280,
+                h: 800,
+                fullscreen: false,
+            }],
+        };
+        save(&path, &reg).expect("atomic save succeeds");
+        let loaded = load(&path);
+        assert_eq!(loaded, reg);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

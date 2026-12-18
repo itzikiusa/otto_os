@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Saved Queries + Query History sidebar body extracted from DatabasePage.svelte.
   import { focusOnMount } from '../../lib/focusOnMount';
   import { rowMenu } from '../../lib/rowMenu';
@@ -190,7 +191,7 @@
             bind:value={renameDraft}
             use:focusOnMount
             onkeydown={(e) => {
-              if (e.key === 'Enter' && !e.isComposing) void commitRename();
+              if (e.key === 'Enter' && !isImeComposing(e)) void commitRename();
               else if (e.key === 'Escape') cancelRename();
             }}
             onblur={() => void commitRename()}

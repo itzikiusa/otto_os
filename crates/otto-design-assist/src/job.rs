@@ -68,7 +68,9 @@ enum Proposal {
 
 async fn done_marker(dir: &FsPath) -> (PathBuf, String) {
     let path = dir.join(format!(".otto-design-done-{}.txt", new_id()));
-    let _ = tokio::fs::write(&path, "").await;
+    if let Err(e) = tokio::fs::write(&path, "").await {
+        tracing::warn!(path = %path.display(), error = %e, "failed to create design assist done marker");
+    }
     let line = format!(
         "\nLAST OF ALL — strictly after every other step above is complete — write your ONE-LINE \
          summary (with its [R…] citations) as plain text to this exact filesystem path: `{}`. \

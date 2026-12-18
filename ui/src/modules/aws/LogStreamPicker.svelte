@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { onDestroy, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
+  import { placeAnchored, type AnchorPlacement } from '../../lib/anchorPlace';
+  import { createRafCoalescer } from '../../lib/rafCoalesce';
   import { awsApi } from '../../lib/api/aws';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -25,6 +27,33 @@
   let seq = 0;
   let prefixTimer: ReturnType<typeof setTimeout> | null = null;
   let wrapEl = $state<HTMLDivElement | null>(null);
+  let triggerEl = $state<HTMLButtonElement | null>(null);
+  let popEl = $state<HTMLDivElement | null>(null);
+  let popPos = $state.raw<AnchorPlacement>({ top: 8, left: 8, maxH: 340 });
+
+  function updatePopPos(): void {
+    if (!triggerEl || !popEl) return;
+    const next = placeAnchored(triggerEl, popEl, { prefer: 'below', align: 'start', gap: 4 });
+    if (next.top !== popPos.top || next.left !== popPos.left || next.maxH !== popPos.maxH) {
+      popPos = next;
+    }
+  }
+
+  $effect(() => {
+    if (!open) return;
+    void streams.length;
+    void loading;
+    void error;
+    const schedule = createRafCoalescer(updatePopPos);
+    void tick().then(updatePopPos);
+    window.addEventListener('resize', schedule);
+    window.addEventListener('scroll', schedule, { capture: true, passive: true });
+    return () => {
+      schedule.cancel();
+      window.removeEventListener('resize', schedule);
+      window.removeEventListener('scroll', schedule, { capture: true });
+    };
+  });
 
   async function loadStreams(more = false): Promise<void> {
     if (!group) return;
@@ -109,6 +138,7 @@
 <div class="sp" bind:this={wrapEl}>
   <span class="lbl">Stream</span>
   <button
+    bind:this={triggerEl}
     type="button"
     class="btn small sp-trigger"
     aria-haspopup="listbox"
@@ -125,7 +155,15 @@
   </button>
 
   {#if open}
-    <div class="sp-pop" role="dialog" aria-label="Choose log stream">
+    <div
+      bind:this={popEl}
+      class="sp-pop"
+      role="dialog"
+      aria-label="Choose log stream"
+      style:top="{popPos.top}px"
+      style:left="{popPos.left}px"
+      style:max-block-size="{Math.min(340, popPos.maxH)}px"
+    >
       <div class="sp-search">
         <Icon name="search" size={12} />
         <input
@@ -190,11 +228,9 @@
   .sp-trigger { max-inline-size: 220px; display: inline-flex; align-items: center; gap: 6px; }
   .sp-val { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sp-pop {
-    position: absolute;
-    inset-block-start: calc(100% + 4px);
-    inset-inline-start: 0;
-    inline-size: min(320px, 85vw);
-    max-block-size: min(340px, 60vh);
+    position: fixed;
+    inline-size: min(320px, calc(100vw - 16px));
+    max-block-size: min(340px, calc(100vh - 16px));
     display: flex;
     flex-direction: column;
     background: var(--surface);

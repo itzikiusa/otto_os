@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createRafCoalescer } from '../../lib/rafCoalesce';
   import { projectSecurity } from './security/projectSecurity.svelte';
   import { onScratches } from './shell/ideScratches.svelte';
   import { ideGoOpt } from './goopt/ideGoOptState.svelte';
@@ -424,9 +425,10 @@
     if (!el || typeof ResizeObserver === 'undefined') { narrowSplit = false; return; }
     const update = () => { narrowSplit = isSplitVertical(el, ide.splitDirection, ideLayout.stack); };
     update();
-    const ro = new ResizeObserver(update);
+    const scheduleUpdate = createRafCoalescer(update);
+    const ro = new ResizeObserver(scheduleUpdate);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => { scheduleUpdate.cancel(); ro.disconnect(); };
   });
   const effectiveSplitDown = $derived(ide.splitDirection === 'down' || ideLayout.stack || narrowSplit);
 

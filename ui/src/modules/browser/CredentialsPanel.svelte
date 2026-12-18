@@ -109,7 +109,7 @@
 
   /** Field errors shown inline under each field (components.md: never a
    *  toast for a field error); a field's entry clears when it is edited. */
-  let fieldErrors = $state<Partial<Record<'domain' | 'username' | 'password', string>>>({});
+  let fieldErrors = $state.raw<Partial<Record<'domain' | 'username' | 'password', string>>>({});
 
   async function save(): Promise<void> {
     const errs: typeof fieldErrors = {};

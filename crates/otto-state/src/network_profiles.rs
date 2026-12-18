@@ -34,21 +34,29 @@ impl NetworkProfilesRepo {
         Self { pool }
     }
     pub async fn get(&self, id: &str) -> Result<NetworkProfile> {
-        row(&sqlx::query("SELECT * FROM network_profiles WHERE id=?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("network profile"))?)
+        row(&sqlx::query(
+            "SELECT id, workspace_id, name, ssh_connection_id, endpoints_json, archived, \
+                    version, created_by, created_at, updated_at \
+             FROM network_profiles WHERE id=?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("network profile"))?)
     }
     pub async fn list(&self, workspace: &Id) -> Result<Vec<NetworkProfile>> {
-        sqlx::query("SELECT * FROM network_profiles WHERE workspace_id=? ORDER BY name,id")
-            .bind(workspace)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("list network profiles"))?
-            .iter()
-            .map(row)
-            .collect()
+        sqlx::query(
+            "SELECT id, workspace_id, name, ssh_connection_id, endpoints_json, archived, \
+                    version, created_by, created_at, updated_at \
+             FROM network_profiles WHERE workspace_id=? ORDER BY name,id",
+        )
+        .bind(workspace)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list network profiles"))?
+        .iter()
+        .map(row)
+        .collect()
     }
     async fn validate_connection(&self, workspace: &Id, input: &NetworkProfileInput) -> Result<()> {
         input.validate()?;

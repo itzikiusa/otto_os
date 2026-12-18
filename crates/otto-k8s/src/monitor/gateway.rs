@@ -465,6 +465,7 @@ fn fingerprint(k: &Kubectl) -> String {
         s.push('=');
         s.push_str(b);
     }
+    use std::fmt::Write as _;
     for p in kubeconfig_files(k) {
         let m = std::fs::metadata(&p)
             .and_then(|m| m.modified())
@@ -472,7 +473,7 @@ fn fingerprint(k: &Kubectl) -> String {
             .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        s.push_str(&format!("\u{3}{}@{m}", p.display()));
+        let _ = write!(s, "\u{3}{}@{m}", p.display());
     }
     s
 }

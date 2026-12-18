@@ -151,10 +151,12 @@ impl Span {
     }
 
     fn time_filter(&self) -> String {
+        use std::fmt::Write as _;
         let col = if self.is_raw() { "ts" } else { "t" };
-        let mut s = format!("{col} >= toDateTime({})", self.from);
+        let mut s = String::with_capacity(64);
+        let _ = write!(s, "{col} >= toDateTime({})", self.from);
         if let Some(to) = self.to {
-            s.push_str(&format!(" AND {col} < toDateTime({to})"));
+            let _ = write!(s, " AND {col} < toDateTime({to})");
         }
         s
     }
@@ -241,27 +243,35 @@ pub fn is_counter(metric: &str) -> bool {
 }
 
 pub fn in_list(items: &[&str]) -> String {
-    items
-        .iter()
-        .map(|s| sql_str(s))
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut out = String::with_capacity(items.len().saturating_mul(16));
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&sql_str(s));
+    }
+    out
 }
 
 fn in_list_owned(items: &[String]) -> String {
-    items
-        .iter()
-        .map(|s| sql_str(s))
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut out = String::with_capacity(items.len().saturating_mul(16));
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&sql_str(s));
+    }
+    out
 }
 
 /// `ts >= now() - INTERVAL n SECOND AND ts < now() - INTERVAL m SECOND`
 /// (events — small enough to read raw).
 fn ts_range(back_secs: i64, until_secs: i64) -> String {
-    let mut s = format!("ts >= now() - INTERVAL {back_secs} SECOND");
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(72);
+    let _ = write!(s, "ts >= now() - INTERVAL {back_secs} SECOND");
     if until_secs > 0 {
-        s.push_str(&format!(" AND ts < now() - INTERVAL {until_secs} SECOND"));
+        let _ = write!(s, " AND ts < now() - INTERVAL {until_secs} SECOND");
     }
     s
 }

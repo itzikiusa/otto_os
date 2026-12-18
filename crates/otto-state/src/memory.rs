@@ -1606,13 +1606,18 @@ async fn fts_put_guarded(
         Ok(()) => true,
         Err(e) => {
             tracing::warn!(memory = mid, error = %e, "memory FTS write failed; reconciled on next start");
-            let _ = sqlx::query("ROLLBACK TO memory_fts")
+            if let Err(re) = sqlx::query("ROLLBACK TO memory_fts")
                 .execute(&mut *conn)
-                .await;
+                .await
+            {
+                tracing::warn!(memory = mid, error = %re, "memory FTS savepoint rollback failed");
+            }
             false
         }
     };
-    let _ = sqlx::query("RELEASE memory_fts").execute(&mut *conn).await;
+    if let Err(e) = sqlx::query("RELEASE memory_fts").execute(&mut *conn).await {
+        tracing::warn!(memory = mid, error = %e, "memory FTS savepoint release failed");
+    }
     ok
 }
 
@@ -1643,22 +1648,28 @@ async fn fts_state_write_clean_conn(
 /// index is already marked clean (`dirty = 0`). Leaves `dirty = 1` intact if
 /// a prior unindexed write or failed savepoint still needs reconciliation.
 async fn fts_state_advance_if_clean_conn(conn: &mut sqlx::SqliteConnection) {
-    let _ = sqlx::query(
+    if let Err(e) = sqlx::query(
         "UPDATE memories_fts_state
          SET row_count = (SELECT COUNT(*) FROM memories),
              max_updated_at = (SELECT IFNULL(MAX(updated_at), '') FROM memories)
          WHERE id = 1 AND dirty = 0",
     )
     .execute(&mut *conn)
-    .await;
+    .await
+    {
+        tracing::debug!(error = %e, "memories_fts_state advance skipped");
+    }
 }
 
 /// Mark the persistent FTS sync state dirty so the next startup warmup falls
 /// back to full corpus reconciliation.
 async fn fts_state_mark_dirty_conn(conn: &mut sqlx::SqliteConnection) {
-    let _ = sqlx::query("UPDATE memories_fts_state SET dirty = 1 WHERE id = 1")
+    if let Err(e) = sqlx::query("UPDATE memories_fts_state SET dirty = 1 WHERE id = 1")
         .execute(&mut *conn)
-        .await;
+        .await
+    {
+        tracing::warn!(error = %e, "memories_fts_state mark dirty failed");
+    }
 }
 
 impl MemoriesRepo {

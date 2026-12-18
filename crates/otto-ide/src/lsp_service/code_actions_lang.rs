@@ -327,12 +327,14 @@ pub(super) fn build_doc_comment_action(
     idx: usize,
     content: &str,
 ) -> Option<(String, String)> {
-    let line = lines[idx];
+    let line = *lines.get(idx)?;
     let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
     if idx > 0
-        && ["///", "//", "*/", "#"]
-            .iter()
-            .any(|p| lines[idx - 1].trim().starts_with(p))
+        && lines.get(idx - 1).is_some_and(|prev| {
+            ["///", "//", "*/", "#"]
+                .iter()
+                .any(|p| prev.trim().starts_with(p))
+        })
     {
         return None;
     }

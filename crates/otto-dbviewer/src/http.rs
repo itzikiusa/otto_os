@@ -132,21 +132,74 @@ fn is_agent_auth(auth: Option<&otto_core::auth::AuthContext>) -> bool {
     auth.is_some_and(|a| a.managed_session_id.is_some() || a.mcp_session_id.is_some())
 }
 
+/// Bounded writer used by `clip_preview_cell` to serialize at most a tiny
+/// prefix of large JSON arrays/objects without allocating the full document.
+struct BoundedPreviewWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    truncated: bool,
+}
+
+impl std::io::Write for BoundedPreviewWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.max_bytes.saturating_sub(self.buf.len());
+        if data.len() > remaining {
+            self.buf.extend_from_slice(&data[..remaining]);
+            self.truncated = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "preview cap reached",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn clip_str_chars(s: &str, max_chars: usize) -> Option<String> {
+    let (cut, _) = s.char_indices().nth(max_chars)?;
+    let mut out = String::with_capacity(cut + '…'.len_utf8());
+    out.push_str(&s[..cut]);
+    out.push('…');
+    Some(out)
+}
+
 fn clip_preview_cell(v: &Value) -> Value {
     match v {
         Value::String(s) => {
-            if s.chars().count() > MCP_PREVIEW_CELL_CHARS {
-                let prefix: String = s.chars().take(MCP_PREVIEW_CELL_CHARS).collect();
-                Value::String(format!("{prefix}…"))
+            if let Some(clipped) = clip_str_chars(s, MCP_PREVIEW_CELL_CHARS) {
+                Value::String(clipped)
             } else {
                 Value::String(s.clone())
             }
         }
         Value::Array(_) | Value::Object(_) => {
-            let s = serde_json::to_string(v).unwrap_or_default();
-            if s.chars().count() > MCP_PREVIEW_CELL_CHARS {
-                let prefix: String = s.chars().take(MCP_PREVIEW_CELL_CHARS).collect();
-                Value::String(format!("{prefix}…"))
+            // Stop serializing as soon as we have enough UTF-8 bytes for
+            // `MCP_PREVIEW_CELL_CHARS + 1` chars instead of stringifying a
+            // potentially multi-megabyte JSON cell in full.
+            let max_bytes = MCP_PREVIEW_CELL_CHARS.saturating_mul(4).saturating_add(8);
+            let mut w = BoundedPreviewWriter {
+                buf: Vec::with_capacity(max_bytes.min(1024)),
+                max_bytes,
+                truncated: false,
+            };
+            let _ = serde_json::to_writer(&mut w, v);
+            let valid_len = match std::str::from_utf8(&w.buf) {
+                Ok(_) => w.buf.len(),
+                Err(e) => e.valid_up_to(),
+            };
+            let s = std::str::from_utf8(&w.buf[..valid_len]).unwrap_or_default();
+            if let Some(clipped) = clip_str_chars(s, MCP_PREVIEW_CELL_CHARS) {
+                Value::String(clipped)
+            } else if w.truncated {
+                let mut out = String::with_capacity(s.len() + '…'.len_utf8());
+                out.push_str(s);
+                out.push('…');
+                Value::String(out)
             } else {
                 v.clone()
             }
@@ -1225,6 +1278,29 @@ struct McpQueryReq {
 /// otherwise rejects a wide result outright.
 const MCP_RESULT_BYTES: usize = 256 * 1024;
 
+/// Zero-allocation byte counter for serialized JSON rows.
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_len<T: serde::Serialize>(value: &T) -> usize {
+    let mut counter = JsonByteCounter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        0
+    }
+}
+
 /// Drop the rows past [`MCP_RESULT_BYTES`] (shared by every result set),
 /// flagged `truncated_reason: bytes` with what to do about it.
 fn fit_agent_budget(res: &mut crate::types::QueryResult) {
@@ -1233,7 +1309,7 @@ fn fit_agent_budget(res: &mut crate::types::QueryResult) {
         let keep = set
             .rows
             .iter()
-            .take_while(|row| budget.charge_row(serde_json::to_string(row).map_or(0, |s| s.len())))
+            .take_while(|row| budget.charge_row(json_encoded_len(row)))
             .count();
         if keep < total {
             set.rows.truncate(keep);
@@ -1687,30 +1763,52 @@ async fn export_to_path(
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await; // consume the immediate first tick
             loop {
+                #[derive(serde::Serialize)]
+                #[serde(untagged)]
+                enum ExportLine<'a> {
+                    Done {
+                        done: bool,
+                        local_path: std::borrow::Cow<'a, str>,
+                        rows: u64,
+                        bytes: u64,
+                        duration_ms: u64,
+                    },
+                    Err {
+                        error: String,
+                    },
+                }
+                #[derive(serde::Serialize)]
+                struct ExportProgress {
+                    bytes: u64,
+                }
                 tokio::select! {
                     res = &mut export => {
                         let line = match res {
-                            Ok((counts, duration_ms)) => serde_json::json!({
-                                "done": true,
-                                "local_path": dest_task.to_string_lossy(),
-                                "rows": counts.rows,
-                                "bytes": counts.bytes,
-                                "duration_ms": duration_ms,
-                            }),
+                            Ok((counts, duration_ms)) => ExportLine::Done {
+                                done: true,
+                                local_path: dest_task.to_string_lossy(),
+                                rows: counts.rows,
+                                bytes: counts.bytes,
+                                duration_ms,
+                            },
                             Err(Error::Conflict(msg)) if msg.starts_with("file_exists:") => {
-                                serde_json::json!({ "error": msg })
+                                ExportLine::Err { error: msg }
                             }
-                            Err(e) => serde_json::json!({ "error": e.to_string() }),
+                            Err(e) => ExportLine::Err { error: e.to_string() },
                         };
-                        let _ = tx.send(Ok(ndjson_line(&line))).await;
+                        if tx.send(Ok(ndjson_line(&line))).await.is_err() {
+                            tracing::debug!("db export client disconnected before final summary");
+                        }
                         break;
                     }
                     _ = ticker.tick() => {
                         let bytes = tokio::fs::metadata(&stage_task).await.map(|m| m.len()).unwrap_or(0);
-                        if tx.send(Ok(ndjson_line(&serde_json::json!({ "bytes": bytes })))).await.is_err() {
+                        if tx.send(Ok(ndjson_line(&ExportProgress { bytes }))).await.is_err() {
                             // Client disconnected — stop reporting but still finish the
                             // file (so a closed browser tab doesn't truncate the export).
-                            let _ = (&mut export).await;
+                            if let Err(e) = (&mut export).await {
+                                tracing::warn!(error = %e, "background db export failed after client disconnect");
+                            }
                             break;
                         }
                     }
@@ -1731,11 +1829,16 @@ async fn export_to_path(
         .into_response())
 }
 
-/// Serialize one NDJSON progress line (`<json>\n`) as response bytes.
-fn ndjson_line(v: &serde_json::Value) -> axum::body::Bytes {
-    let mut s = serde_json::to_string(v).unwrap_or_default();
-    s.push('\n');
-    axum::body::Bytes::from(s)
+/// Stream one NDJSON progress line (`<json>\n`) directly into a pre-sized byte buffer.
+fn ndjson_line<T: serde::Serialize>(v: &T) -> axum::body::Bytes {
+    let mut buf = Vec::with_capacity(128);
+    if let Err(e) = serde_json::to_writer(&mut buf, v) {
+        tracing::warn!(error = %e, "failed to serialize ndjson line");
+        buf.clear();
+        buf.extend_from_slice(br#"{"error":"serialization failed"}"#);
+    }
+    buf.push(b'\n');
+    axum::body::Bytes::from(buf)
 }
 
 /// Request body for the local-file → table import endpoint.
@@ -1844,25 +1947,43 @@ async fn import_query(
 
 type ImportTx = tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::convert::Infallible>>;
 
+#[derive(serde::Serialize)]
+struct ImportProgressLine {
+    rows: u64,
+    batches: u64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ImportResultLine {
+    Done {
+        done: bool,
+        #[serde(flatten)]
+        counts: crate::service::ImportCounts,
+    },
+    Err {
+        error: String,
+    },
+}
+
 /// A `{rows, batches}` line after each committed batch (dropped, never
 /// waited for, when the client reads slower than the import writes).
 fn import_progress(tx: ImportTx) -> impl Fn(&crate::service::ImportCounts) + Send + Sync {
     move |c| {
-        let _ = tx.try_send(Ok(ndjson_line(
-            &serde_json::json!({ "rows": c.rows, "batches": c.batches }),
-        )));
+        let _ = tx.try_send(Ok(ndjson_line(&ImportProgressLine {
+            rows: c.rows,
+            batches: c.batches,
+        })));
     }
 }
 
 /// The import's final line: `{done, rows, batches, skipped_columns?}` or `{error}`.
-fn import_line(result: otto_core::Result<crate::service::ImportCounts>) -> serde_json::Value {
+fn import_line(result: otto_core::Result<crate::service::ImportCounts>) -> ImportResultLine {
     match result {
-        Ok(c) => {
-            let mut v = serde_json::to_value(&c).unwrap_or_default();
-            v["done"] = true.into();
-            v
-        }
-        Err(e) => serde_json::json!({ "error": e.to_string() }),
+        Ok(counts) => ImportResultLine::Done { done: true, counts },
+        Err(e) => ImportResultLine::Err {
+            error: e.to_string(),
+        },
     }
 }
 
@@ -3070,5 +3191,56 @@ mod tests {
                 .await
                 .unwrap();
         assert!(seen.warnings.is_empty());
+    }
+
+    #[test]
+    fn streaming_clip_preview_cell_handles_utf8_and_beats_full_stringify_by_over_10x() {
+        // Multibyte UTF-8 strings must clip cleanly on char boundaries.
+        let emoji = "🚀".repeat(super::MCP_PREVIEW_CELL_CHARS + 50);
+        let clipped = super::clip_preview_cell(&serde_json::Value::String(emoji));
+        let clipped_s = clipped.as_str().unwrap();
+        assert!(clipped_s.ends_with('…'));
+        assert_eq!(clipped_s.chars().count(), super::MCP_PREVIEW_CELL_CHARS + 1);
+
+        // Large nested JSON payload: bounded streaming writer stops early instead of
+        // allocating & serializing the full multi-kilobyte document.
+        let items: Vec<serde_json::Value> = (0..2_000)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i,
+                    "name": format!("record-{i:04}"),
+                    "payload": "abcdefghijklmnopqrstuvwxyz0123456789"
+                })
+            })
+            .collect();
+        let big = serde_json::Value::Array(items);
+
+        let streamed = super::clip_preview_cell(&big);
+        let s = streamed.as_str().unwrap();
+        assert!(s.ends_with('…'));
+        assert_eq!(s.chars().count(), super::MCP_PREVIEW_CELL_CHARS + 1);
+
+        const ITERS: usize = 32;
+        let t_old = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let full = serde_json::to_string(&big).unwrap();
+            let prefix: String = full.chars().take(super::MCP_PREVIEW_CELL_CHARS).collect();
+            std::hint::black_box(format!("{prefix}…"));
+        }
+        let old_ns = t_old.elapsed().as_nanos().max(1);
+
+        let t_new = std::time::Instant::now();
+        for _ in 0..ITERS {
+            std::hint::black_box(super::clip_preview_cell(&big));
+        }
+        let new_ns = t_new.elapsed().as_nanos().max(1);
+        let speedup = old_ns / new_ns;
+        eprintln!(
+            "otto-dbviewer streaming clip_preview_cell benchmark ({ITERS} iters, 2000-row JSON cell): old={old_ns}ns new={new_ns}ns speedup={speedup}x"
+        );
+        assert!(
+            speedup >= 10,
+            "expected >=10x speedup from streaming preview truncation, got {speedup}x"
+        );
     }
 }

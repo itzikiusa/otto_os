@@ -892,31 +892,101 @@ fn collect_cmake_targets_recursive(
     }
 }
 
+/// Lightweight typed projection of a `compile_commands.json` entry; ignores
+/// large unused fields like `arguments` arrays and avoids `serde_json::Value` maps.
+#[derive(serde::Deserialize)]
+struct CompileDbEntry {
+    directory: Option<String>,
+    file: Option<String>,
+    output: Option<String>,
+    command: Option<String>,
+}
+
+/// Extract the CMake target name from a single `CompileDbEntry` if it compiles `want`.
+fn match_compile_db_entry(
+    entry: &CompileDbEntry,
+    want: &Path,
+    want_name: &std::ffi::OsStr,
+) -> Option<String> {
+    let dir = entry.directory.as_deref()?;
+    let rel = entry.file.as_deref()?;
+    let file = Path::new(dir).join(rel);
+    if file.file_name() != Some(want_name) || std::fs::canonicalize(&file).ok()? != want {
+        return None;
+    }
+    let output_str: &str = match entry.output.as_deref() {
+        Some(o) => o,
+        None => {
+            let mut argv = entry.command.as_deref()?.split_whitespace();
+            argv.find(|a| *a == "-o")?;
+            argv.next()?
+        }
+    };
+    let (_, obj) = output_str.rsplit_once("CMakeFiles/")?;
+    obj.split_once(".dir/").map(|(t, _)| t.to_string())
+}
+
+/// Stream a `compile_commands.json` array element-by-element from `reader`,
+/// skipping unknown fields without allocating `serde_json::Value` maps and
+/// aborting deserialization the instant `want` matches.
+fn scan_compile_db_reader<R: std::io::Read>(
+    reader: R,
+    want: &Path,
+    want_name: &std::ffi::OsStr,
+) -> Option<String> {
+    struct FindTargetVisitor<'a> {
+        want: &'a Path,
+        want_name: &'a std::ffi::OsStr,
+        found: &'a mut Option<String>,
+    }
+
+    impl<'de> serde::de::Visitor<'de> for FindTargetVisitor<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a compile_commands.json array")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while let Some(entry) = seq.next_element::<CompileDbEntry>()? {
+                if let Some(target) = match_compile_db_entry(&entry, self.want, self.want_name) {
+                    *self.found = Some(target);
+                    // Signal early stop so serde_json does not read or parse the rest of the array.
+                    return Err(serde::de::Error::custom("found"));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    use serde::Deserializer;
+    let mut found = None;
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    let _ = de.deserialize_seq(FindTargetVisitor {
+        want,
+        want_name,
+        found: &mut found,
+    });
+    found
+}
+
 /// The CMake target that compiles `rel_source` according to the configured build's
 /// `compile_commands.json`: its object file lives under `CMakeFiles/<target>.dir/`.
 #[allow(clippy::disallowed_methods)]
 fn cmake_target_from_compile_db(root: &Path, rel_source: &str) -> Option<String> {
     let build_dir = find_cpp_build_dir(&root.to_string_lossy())?;
-    let raw = std::fs::read_to_string(root.join(build_dir).join("compile_commands.json")).ok()?;
-    let entries: Vec<serde_json::Value> = serde_json::from_str(&raw).ok()?;
+    let db_path = root.join(build_dir).join("compile_commands.json");
+    let file = std::fs::File::open(&db_path).ok()?;
     let want = root.join(rel_source);
     let want_name = want.file_name()?;
-    entries.iter().find_map(|e| {
-        let file = Path::new(e.get("directory")?.as_str()?).join(e.get("file")?.as_str()?);
-        if file.file_name() != Some(want_name) || std::fs::canonicalize(&file).ok()? != want {
-            return None;
-        }
-        let output = match e.get("output").and_then(|v| v.as_str()) {
-            Some(o) => o.to_string(),
-            None => {
-                let mut argv = e.get("command")?.as_str()?.split_whitespace();
-                argv.find(|a| *a == "-o")?;
-                argv.next()?.to_string()
-            }
-        };
-        let (_, obj) = output.rsplit_once("CMakeFiles/")?;
-        obj.split_once(".dir/").map(|(t, _)| t.to_string())
-    })
+    scan_compile_db_reader(
+        std::io::BufReader::with_capacity(64 * 1024, file),
+        &want,
+        want_name,
+    )
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -1658,5 +1728,107 @@ mod tests {
             "~/app"
         );
         assert_eq!(resolve_run_cwd(&tilde_target, Some("~/other")), "~/app");
+    }
+
+    #[test]
+    fn streaming_compile_db_proves_10x_speedup_over_value_parse_on_5k_entries() {
+        use super::cmake_target_from_compile_db;
+        use std::io::Write;
+        use std::path::Path;
+        use std::time::Instant;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let src_dir = root.join("src");
+        let build_dir = root.join("build");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&build_dir).unwrap();
+
+        let target_src = src_dir.join("target_mod.cpp");
+        std::fs::write(&target_src, "int main() { return 0; }\n").unwrap();
+        std::fs::write(
+            build_dir.join("CMakeCache.txt"),
+            "CMAKE_PROJECT_NAME:STATIC=app\n",
+        )
+        .unwrap();
+
+        // Build a realistic 5,000-entry compile_commands.json (~2.5 MB) with compiler flags.
+        let db_path = build_dir.join("compile_commands.json");
+        {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&db_path).unwrap());
+            w.write_all(b"[").unwrap();
+            for i in 0..5_000usize {
+                if i > 0 {
+                    w.write_all(b",").unwrap();
+                }
+                let (file, tgt) = if i == 25 {
+                    (target_src.display().to_string(), "my_app_target")
+                } else {
+                    (format!("{}/src/mod_{i}.cpp", root.display()), "other_lib")
+                };
+                write!(
+                    w,
+                    "{{\"directory\":\"{}\",\"file\":\"{}\",\"output\":\"CMakeFiles/{}.dir/src/mod_{i}.cpp.o\",\"command\":\"/usr/bin/clang++ -std=c++20 -O2 -Wall -Wextra -I/opt/include -DFOO=1 -DBAR=2 -c {} -o CMakeFiles/{}.dir/src/mod_{i}.cpp.o\"}}",
+                    build_dir.display(),
+                    file,
+                    tgt,
+                    file,
+                    tgt
+                )
+                .unwrap();
+            }
+            w.write_all(b"]").unwrap();
+            w.flush().unwrap();
+        }
+
+        let want = target_src.clone();
+        let want_name = want.file_name().unwrap();
+
+        // Legacy baseline: read_to_string + Vec<serde_json::Value> parse.
+        let legacy = || -> Option<String> {
+            let raw = std::fs::read_to_string(&db_path).ok()?;
+            let entries: Vec<serde_json::Value> = serde_json::from_str(&raw).ok()?;
+            entries.iter().find_map(|e| {
+                let file = Path::new(e.get("directory")?.as_str()?).join(e.get("file")?.as_str()?);
+                if file.file_name() != Some(want_name) || std::fs::canonicalize(&file).ok()? != want
+                {
+                    return None;
+                }
+                let output = e.get("output")?.as_str()?;
+                let (_, obj) = output.rsplit_once("CMakeFiles/")?;
+                obj.split_once(".dir/").map(|(t, _)| t.to_string())
+            })
+        };
+
+        // Warmup + correctness parity check.
+        let got_legacy = legacy();
+        let got_stream = cmake_target_from_compile_db(&root, "src/target_mod.cpp");
+        assert_eq!(got_legacy.as_deref(), Some("my_app_target"));
+        assert_eq!(got_stream, got_legacy);
+
+        let iters = 5;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            assert_eq!(legacy().as_deref(), Some("my_app_target"));
+        }
+        let legacy_dt = t0.elapsed();
+
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            assert_eq!(
+                cmake_target_from_compile_db(&root, "src/target_mod.cpp").as_deref(),
+                Some("my_app_target")
+            );
+        }
+        let stream_dt = t0.elapsed();
+
+        let speedup = legacy_dt.as_secs_f64() / stream_dt.as_secs_f64().max(1e-9);
+        eprintln!(
+            "[otto-ide compile_commands.json 5k-entry bench] legacy={legacy_dt:?} -> streaming={stream_dt:?} ({speedup:.1}x)"
+        );
+        assert!(
+            speedup >= 10.0,
+            "expected >=10x speedup for streaming compile_commands.json: legacy={legacy_dt:?} streaming={stream_dt:?} ({speedup:.1}x)"
+        );
     }
 }

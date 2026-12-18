@@ -547,9 +547,10 @@ pub fn step_chat(
     } else if findings.is_empty() {
         msg.push_str("\nFindings: none 🎉");
     } else {
-        msg.push_str(&format!("\nFindings ({} open):", n("open")));
+        use std::fmt::Write as _;
+        let _ = write!(msg, "\nFindings ({} open):", n("open"));
         for b in findings.iter().filter_map(Value::as_str) {
-            msg.push_str(&format!("\n • {b}"));
+            let _ = write!(msg, "\n • {b}");
         }
     }
     msg

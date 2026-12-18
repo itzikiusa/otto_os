@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Create-PR sheet: source/target branch, title, markdown description.
   // The message can be drafted by an agent from the branch diff, and the branch
   // is pushed automatically (with --set-upstream) right before the PR is opened.
@@ -155,7 +156,7 @@
       e.preventDefault();
       e.stopPropagation();
       revSuggestions = [];
-    } else if (e.key === 'Enter' && revQuery.trim() !== '') {
+    } else if (e.key === 'Enter' && !isImeComposing(e) && revQuery.trim() !== '') {
       e.preventDefault();
       addReviewer((revOpen ? revSuggestions[revActive]?.name : undefined) ?? revQuery);
     } else if (e.key === 'Backspace' && revQuery === '' && reviewers.length > 0) {

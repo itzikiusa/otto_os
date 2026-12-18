@@ -1076,7 +1076,7 @@ impl MongoDriver {
                 let field = parsed
                     .distinct_field
                     .as_deref()
-                    .expect("validated distinct field");
+                    .ok_or_else(|| Error::Invalid("distinct field is required".into()))?;
                 let mut opts = mongodb::options::DistinctOptions::default();
                 opts.max_time = max_time_ms.map(|ms| std::time::Duration::from_millis(ms as u64));
                 opts.comment = comment_bson;
@@ -3809,8 +3809,9 @@ fn grid_json_len(value: &impl serde::Serialize) -> usize {
         }
     }
     let mut counter = Counter(0);
-    serde_json::to_writer(&mut counter, value)
-        .expect("JSON grid values serialize to a counting writer");
+    if serde_json::to_writer(&mut counter, value).is_err() {
+        return 0;
+    }
     counter.0
 }
 /// The overflow column for keys beyond [`MAX_DOC_COLUMNS`]. `$`-prefixed so it

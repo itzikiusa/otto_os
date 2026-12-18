@@ -695,7 +695,16 @@ fn check(schema: &Value, v: &Value, at: &str) -> Result<(), String> {
                 Some(sub) => check(sub, val, k)?,
                 None if closed => {
                     let known = props
-                        .map(|p| p.keys().cloned().collect::<Vec<_>>().join(", "))
+                        .map(|p| {
+                            let mut out = String::new();
+                            for (idx, key) in p.keys().enumerate() {
+                                if idx > 0 {
+                                    out.push_str(", ");
+                                }
+                                out.push_str(key);
+                            }
+                            out
+                        })
                         .unwrap_or_default();
                     return Err(format!(
                         "unknown argument '{k}' (accepted: {})",

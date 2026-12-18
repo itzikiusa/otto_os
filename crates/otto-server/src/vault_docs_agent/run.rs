@@ -49,14 +49,16 @@ pub(super) async fn run_docs(
     // this pre-created temp file; parsed tolerantly, with a before/after diff
     // of note paths under target_dir as the fallback.
     let results_path = std::env::temp_dir().join(format!("otto-vaultdocs-{run_id}.json"));
-    let _ = tokio::fs::write(&results_path, "").await;
+    if let Err(e) = tokio::fs::write(&results_path, "").await {
+        tracing::warn!(run_id = %run_id, path = %results_path.display(), error = %e, "vault_docs: seed results file failed");
+    }
     let results_str = results_path.to_string_lossy().to_string();
 
-    // Pre-trust every distinct provider on the vault root (mirrors product_run)
-    // so no session stalls on the interactive "trust this folder?" prompt.
+    // Pre-trust every distinct provider on the vault root off the async worker
+    // (mirrors product_run) so no session stalls on "trust this folder?".
     {
         let mut trusted = HashSet::<String>::new();
-        for p in writers
+        let providers: Vec<String> = writers
             .iter()
             .map(|w| w.provider.clone())
             .chain(std::iter::once(summarizer.provider.clone()))
@@ -66,11 +68,15 @@ pub(super) async fn run_docs(
                     .iter()
                     .map(|reviewer| reviewer.provider.clone()),
             )
-        {
-            if trusted.insert(p.clone()) {
-                otto_sessions::trust::ensure_trusted(&p, &vault.root_path);
+            .filter(|p| trusted.insert(p.clone()))
+            .collect();
+        let root = vault.root_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for p in providers {
+                otto_sessions::trust::ensure_trusted(&p, &root);
             }
-        }
+        })
+        .await;
     }
 
     // Baseline note-path snapshot under target_dir (the `written` fallback).

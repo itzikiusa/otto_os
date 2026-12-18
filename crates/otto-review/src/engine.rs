@@ -70,15 +70,18 @@ pub fn render_diff(diff: &otto_core::api::DiffResp, cap: usize) -> (String, bool
         out.push_str(&buf);
     }
     let partial = !omitted.is_empty() || diff.truncated == Some(true);
+    use std::fmt::Write as _;
     for (path, why) in &omitted {
-        out.push_str(&format!(
-            "--- a/{path}\n+++ b/{path}\n{DIFF_OMITTED_MARKER}{why} — read the file on disk)\n"
-        ));
+        let _ = writeln!(
+            out,
+            "--- a/{path}\n+++ b/{path}\n{DIFF_OMITTED_MARKER}{why} — read the file on disk)"
+        );
     }
     if diff.truncated == Some(true) && omitted.is_empty() {
-        out.push_str(&format!(
-            "{DIFF_OMITTED_MARKER}the provider truncated this diff — some files may be missing)\n"
-        ));
+        let _ = writeln!(
+            out,
+            "{DIFF_OMITTED_MARKER}the provider truncated this diff — some files may be missing)"
+        );
     }
     (out, partial)
 }

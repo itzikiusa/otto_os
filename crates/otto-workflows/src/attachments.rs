@@ -80,12 +80,7 @@ pub fn copy_into(
     }
     all.extend(out.iter().cloned());
     let json = serde_json::to_vec_pretty(&all).map_err(std::io::Error::other)?;
-    let part = context.join(format!("{ATTACHMENTS_FILE}.{}.part", otto_core::new_id()));
-    std::fs::write(&part, json)?;
-    if let Err(e) = std::fs::rename(&part, context.join(ATTACHMENTS_FILE)) {
-        let _ = std::fs::remove_file(&part);
-        return Err(e);
-    }
+    otto_core::fs_atomic::write_atomic(&context.join(ATTACHMENTS_FILE), &json)?;
     Ok(out)
 }
 
@@ -107,7 +102,7 @@ fn copy_one(
     if src.parent() != Some(tmp) || !meta.is_file() {
         return Err(not_ours());
     }
-    if copied >= MAX_FILES || *used + meta.len() > MAX_TOTAL_BYTES {
+    if copied >= MAX_FILES || used.saturating_add(meta.len()) > MAX_TOTAL_BYTES {
         return Err(OVER_LIMIT.into());
     }
     let safe = safe_name(&f.name);

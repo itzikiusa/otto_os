@@ -93,7 +93,8 @@ fn ack_reply(
                 if ahead == 1 { "" } else { "s" }
             );
             if let Some(g) = goals {
-                s.push_str(&format!(" Goals: {g}."));
+                use std::fmt::Write as _;
+                let _ = write!(s, " Goals: {g}.");
             }
             s
         }
@@ -417,33 +418,44 @@ pub fn wf_controls_help() -> String {
     s.push_str("\n```\n");
     s.push_str(WF_TRIGGER_FIELD_NOTES);
     s.push_str("\n\n*2. Control a running workflow* — reply in the run's thread:\n");
+    use std::fmt::Write as _;
     for op in WF_OPS {
-        let others: Vec<&str> = op
+        let _ = write!(
+            s,
+            "• *{}* — {} · e.g. {}",
+            op.canonical, op.description, op.example
+        );
+        let mut first = true;
+        for syn in op
             .synonyms
             .iter()
             .copied()
             .filter(|x| *x != op.canonical)
             .take(4)
-            .collect();
-        let also = if others.is_empty() {
-            String::new()
-        } else {
-            format!(" (also: {})", others.join(", "))
-        };
-        s.push_str(&format!(
-            "• *{}* — {} · e.g. {}{}\n",
-            op.canonical, op.description, op.example, also
-        ));
+        {
+            if first {
+                s.push_str(" (also: ");
+                first = false;
+            } else {
+                s.push_str(", ");
+            }
+            s.push_str(syn);
+        }
+        if !first {
+            s.push(')');
+        }
+        s.push('\n');
     }
-    s.trim_end().to_string()
+    let trimmed_len = s.trim_end().len();
+    s.truncate(trimmed_len);
+    s
 }
 
 /// Last 6 chars of a run id — a compact, human-referenceable tag that
 /// distinguishes concurrent runs of the same workflow in chat.
 fn short_id(id: &str) -> String {
-    let chars: Vec<char> = id.chars().collect();
-    let start = chars.len().saturating_sub(6);
-    chars[start..].iter().collect()
+    let start = id.char_indices().rev().nth(5).map_or(0, |(i, _)| i);
+    id[start..].to_string()
 }
 
 /// A parsed `Action: Workflow` command.
@@ -1533,17 +1545,12 @@ impl ChatTrigger<'_> {
                             break;
                         }
                         // First line of the description as a one-line hint.
-                        let hint = w
-                            .description
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
+                        use std::fmt::Write as _;
+                        let hint = w.description.lines().next().unwrap_or("").trim();
                         if hint.is_empty() {
-                            reply.push_str(&format!("• *{}*\n", w.name));
+                            let _ = writeln!(reply, "• *{}*", w.name);
                         } else {
-                            reply.push_str(&format!("• *{}* — {}\n", w.name, hint));
+                            let _ = writeln!(reply, "• *{}* — {hint}", w.name);
                         }
                     }
                 }

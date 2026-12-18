@@ -17,6 +17,7 @@
 </script>
 
 <script lang="ts">
+  import { safeJsonParseResult } from '../../../lib/safeJson';
   // A step's (or reviewer's) conversation (ux.md §4.4): the step's runtime
   // thread embedded READ-ONLY (no composer, no "Open in Threads"; its approval
   // and question cards stay answerable), or — once retention deleted the
@@ -113,8 +114,10 @@
     readRunContext(id, `.threads/${nid}-${att}.json`, ac.signal).then(
       (f) => {
         try {
-          const v = JSON.parse(f.content) as { items?: DigestItem[] } | DigestItem[];
-          items = Array.isArray(v) ? v : (v.items ?? []);
+          const res = safeJsonParseResult<{ items?: DigestItem[] } | DigestItem[]>(f.content);
+          if (!res.ok) throw res.error;
+          const v = res.value;
+          items = Array.isArray(v) ? v : (v && typeof v === 'object' && Array.isArray(v.items) ? v.items : []);
         } catch (e) {
           itemsError = loadErrorText(e);
         }

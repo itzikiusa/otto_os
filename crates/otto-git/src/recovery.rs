@@ -542,9 +542,12 @@ impl LocalGit {
                 }
             };
         if let Some(gd) = self.git_dir().await {
-            tokio::fs::write(gd.join("otto-bisect-output"), &output)
-                .await
-                .map_err(|e| Error::Internal(e.to_string()))?;
+            otto_core::fs_atomic::write_atomic_async(
+                &gd.join("otto-bisect-output"),
+                output.as_bytes(),
+            )
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
         }
         self.bisect_state().await
     }

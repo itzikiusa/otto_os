@@ -273,8 +273,9 @@ struct Saved {
 /// A finished build's outline, if its log file is the size it was parsed at.
 #[allow(clippy::disallowed_methods)]
 fn load_finished(log: &Path, outline_path: &Path) -> Option<(Outline, u64)> {
-    let bytes = std::fs::read(outline_path).ok()?;
-    let saved: Saved = serde_json::from_slice(&bytes).ok()?;
+    let file = std::fs::File::open(outline_path).ok()?;
+    let reader = std::io::BufReader::new(file);
+    let saved: Saved = serde_json::from_reader(reader).ok()?;
     let len = std::fs::metadata(log).ok()?.len();
     (saved.outline.finished && saved.outline.bytes == len).then_some((saved.outline, saved.fetched))
 }
@@ -336,7 +337,7 @@ pub async fn sync(
         e.carry.extend_from_slice(&chunk);
         let (used, clean) = clean_prefix(&e.carry, false);
         append(e, &mut writer, used, &clean).await?;
-        if e.fetched - start >= SYNC_MAX_BYTES || started.elapsed() >= SYNC_MAX_TIME {
+        if e.fetched.saturating_sub(start) >= SYNC_MAX_BYTES || started.elapsed() >= SYNC_MAX_TIME {
             break;
         }
     }
@@ -364,7 +365,7 @@ pub async fn sync(
         // assumes every CRLF was Jenkins' LF, which a Windows agent's own
         // CRLF is not), less what was held back.
         if let Some(t) = total {
-            e.fetched = t.saturating_sub(e.carry.len() as u64 - crlfs(&e.carry));
+            e.fetched = t.saturating_sub((e.carry.len() as u64).saturating_sub(crlfs(&e.carry)));
         }
         if !more {
             finish(e, root).await;
@@ -400,7 +401,9 @@ async fn append(
     if let Some(p) = e.parser.as_mut() {
         p.feed(clean);
     }
-    e.fetched += used as u64 - crlfs(&e.carry[..used]);
+    e.fetched = e
+        .fetched
+        .saturating_add((used as u64).saturating_sub(crlfs(&e.carry[..used])));
     e.carry.drain(..used);
     Ok(())
 }
@@ -417,10 +420,30 @@ async fn finish(e: &mut Entry, root: &Path) {
     };
     let (path, root, keep) = (e.outline_path.clone(), root.to_path_buf(), e.log.clone());
     let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(bytes) = serde_json::to_vec(&saved) {
-            let tmp = with_ext(&path, ".tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = with_ext(&path, &format!(".{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let file = std::fs::File::create(&tmp)?;
+            let mut writer = std::io::BufWriter::new(file);
+            serde_json::to_writer(&mut writer, &saved)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            writer.flush()?;
+            writer.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            Ok(())
+        })();
+        match write_res {
+            Ok(()) => {
+                if let Err(err) = std::fs::rename(&tmp, &path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    tracing::warn!(error = %err, path = %path.display(), "jenkins joblog: outline rename failed");
+                }
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                tracing::warn!(error = %err, path = %tmp.display(), "jenkins joblog: outline write failed");
             }
         }
         evict(&root, CAP_BYTES, &keep);

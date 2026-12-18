@@ -57,8 +57,10 @@ pub(super) fn at_planted_shafts(
         };
         actor.center[0] += point[0] - grip[0];
         actor.center[1] += point[2] - grip[2];
-        *spots.get_mut(it.id.as_str()).expect("placed planter") = actor;
-        carry(spots, groups, &[], &it.id, was);
+        if let Some(slot) = spots.get_mut(it.id.as_str()) {
+            *slot = actor;
+            carry(spots, groups, &[], &it.id, was);
+        }
 
         // Turn loose cloth away from the planter's face about the shaft,
         // preserving the measured contact with the fist.
@@ -92,11 +94,12 @@ pub(super) fn at_planted_shafts(
             }
             if weight > 0. && extent[0].hypot(extent[1]) / weight > 0.08 * post.size(1) {
                 let away = (point[0] - actor.center[0]).atan2(point[2] - actor.center[1]);
-                let turned = spots.get_mut(id.as_str()).expect("placed flag");
-                turned.rot_y = (away - extent[0].atan2(extent[1])).to_degrees();
-                let pivot = turned.to_world([x, post.b.min[1], z]);
-                turned.center[0] += point[0] - pivot[0];
-                turned.center[1] += point[2] - pivot[2];
+                if let Some(turned) = spots.get_mut(id.as_str()) {
+                    turned.rot_y = (away - extent[0].atan2(extent[1])).to_degrees();
+                    let pivot = turned.to_world([x, post.b.min[1], z]);
+                    turned.center[0] += point[0] - pivot[0];
+                    turned.center[1] += point[2] - pivot[2];
+                }
             }
         }
     }
@@ -177,8 +180,10 @@ pub(super) fn place_followers<'a>(
         let mesh_heading = rest_heading(plan, &it.id);
         me.rot_y = heading - mesh_heading;
         profiles.push((it.id.as_str(), mesh_heading));
-        *spots.get_mut(it.id.as_str()).expect("placed follower") = me;
-        carry(spots, groups, &[], &it.id, was);
+        if let Some(slot) = spots.get_mut(it.id.as_str()) {
+            *slot = me;
+            carry(spots, groups, &[], &it.id, was);
+        }
     }
     profiles
 }
@@ -193,20 +198,26 @@ fn place_at_instrument(
     instrument: &str,
     mut actor: Spot,
 ) {
-    let was = spots[musician];
+    let Some(&was) = spots.get(musician) else {
+        return;
+    };
     if groups
         .get(musician)
         .is_some_and(|kids| kids.iter().any(|id| id == instrument))
     {
-        let anchor = spots[instrument];
-        let shift = [0, 1].map(|k| was.center[k] - actor.center[k]);
-        let piece = spots.get_mut(instrument).expect("placed instrument");
-        piece.center = [0, 1].map(|k| anchor.center[k] + shift[k]);
-        actor.center = was.center;
-        carry(spots, groups, &[], instrument, anchor);
+        if let Some(&anchor) = spots.get(instrument) {
+            let shift = [0, 1].map(|k| was.center[k] - actor.center[k]);
+            if let Some(piece) = spots.get_mut(instrument) {
+                piece.center = [0, 1].map(|k| anchor.center[k] + shift[k]);
+            }
+            actor.center = was.center;
+            carry(spots, groups, &[], instrument, anchor);
+        }
     }
-    *spots.get_mut(musician).expect("placed musician") = actor;
-    carry(spots, groups, &[], musician, was);
+    if let Some(slot) = spots.get_mut(musician) {
+        *slot = actor;
+        carry(spots, groups, &[], musician, was);
+    }
 }
 
 /// Keep the drums within reach of the arms or held sticks that play them.
@@ -303,12 +314,12 @@ pub(super) fn at_percussion(
         }
         place_at_instrument(spots, groups, &it.id, id, actor);
         if lift > 0.0 {
-            let was = spots[it.id.as_str()];
-            spots
-                .get_mut(it.id.as_str())
-                .expect("placed musician")
-                .floor += lift;
-            carry(spots, groups, &[id], &it.id, was);
+            if let Some(&was) = spots.get(it.id.as_str()) {
+                if let Some(slot) = spots.get_mut(it.id.as_str()) {
+                    slot.floor += lift;
+                }
+                carry(spots, groups, &[id], &it.id, was);
+            }
         }
     }
 }
@@ -369,8 +380,12 @@ pub(super) fn at_microphones(
         let gap = (0.015 * h + 0.45 * mic.size(2)).clamp(0.01, 0.14);
         actor.center[0] += mount[0] - gap * yaw.sin() - mouth[0];
         actor.center[1] += mount[2] - gap * yaw.cos() - mouth[2];
-        *spots.get_mut(stand_id).expect("placed stand") = stand;
-        *spots.get_mut(id.as_str()).expect("placed microphone") = mic;
+        if let Some(slot) = spots.get_mut(stand_id) {
+            *slot = stand;
+        }
+        if let Some(slot) = spots.get_mut(id.as_str()) {
+            *slot = mic;
+        }
         place_at_instrument(spots, groups, &it.id, stand_id, actor);
     }
 }
@@ -489,8 +504,10 @@ pub(super) fn lean_against(
             .min_by(f64::total_cmp);
         if let Some(t) = hit {
             me.center = [me.center[0] + trace[0] * t, me.center[1] + trace[2] * t];
-            *spots.get_mut(m.item.as_str()).expect("placed character") = me;
-            carry(spots, groups, &[], &m.item, was);
+            if let Some(slot) = spots.get_mut(m.item.as_str()) {
+                *slot = me;
+                carry(spots, groups, &[], &m.item, was);
+            }
         }
     }
 }

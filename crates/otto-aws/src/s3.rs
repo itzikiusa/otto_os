@@ -1178,7 +1178,10 @@ where
         }
         // EOF only for a complete body — this is what lets `s3 cp` finish.
         drop(stdin);
-        let child = guard.child.as_mut().expect("child present until disarmed");
+        let child = guard
+            .child
+            .as_mut()
+            .ok_or_else(|| Error::Internal("aws s3 cp child missing".into()))?;
         let status = child
             .wait()
             .await

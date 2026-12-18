@@ -296,8 +296,11 @@ async fn canonical_blob_root(raw: &Path) -> Result<PathBuf> {
         .await
         .map_err(|e| Error::Internal(format!("blob root identity: {e}")))?;
     let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= 1024 {
-        map.clear();
+    if map.len() >= 1024 && !map.contains_key(raw) {
+        let doomed: Vec<_> = map.keys().take(128).cloned().collect();
+        for k in doomed {
+            map.remove(&k);
+        }
     }
     map.insert(raw.to_path_buf(), canon.clone());
     Ok(canon)

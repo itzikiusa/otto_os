@@ -253,7 +253,14 @@ pub(crate) async fn run_review_core(
             destination.to_string()
         };
         let causal = git.causal_review_diff(&target).await?;
-        user_ctx.push_str(&format!("\nCausal PR scope is immutable merge-base {} to reviewed HEAD {}. The complete diff is in the supplied file; read in chunks as needed. Target-tip commits and worktree dirt are excluded.\n", causal.base_sha, causal.head_sha));
+        {
+            use std::fmt::Write as _;
+            let _ = write!(
+                user_ctx,
+                "\nCausal PR scope is immutable merge-base {} to reviewed HEAD {}. The complete diff is in the supplied file; read in chunks as needed. Target-tip commits and worktree dirt are excluded.\n",
+                causal.base_sha, causal.head_sha
+            );
+        }
         diff_text = causal.text;
         (Some(causal.base_sha), Some(causal.head_sha))
     } else {
@@ -314,10 +321,14 @@ pub(crate) async fn run_review_core(
         .set_scope_plan(review_id, &scope_plan)
         .await?;
     cfg.agents = otto_review::scope::selected_agents(&scope_plan, &cfg);
-    user_ctx.push_str(&format!(
-        "\n## Assessed scope and exact selected lenses\n{}\n",
-        serde_json::to_string(&scope_plan).unwrap_or_default()
-    ));
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            user_ctx,
+            "\n## Assessed scope and exact selected lenses\n{}",
+            serde_json::to_string(&scope_plan).unwrap_or_default()
+        );
+    }
     // Execution mode: the caller's override (the run input, then the
     // `review_run` node) wins over the stored config, which wins over fan-out.
     // Every mode still runs through `reviewer_slots()` managed concurrency.

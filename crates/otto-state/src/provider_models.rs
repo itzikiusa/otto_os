@@ -109,10 +109,13 @@ impl ProviderModelsRepo {
     /// Every row, grouped by insert order within provider (rowid preserves the
     /// docs' order of appearance).
     pub async fn list_all(&self) -> Result<Vec<ProviderModel>> {
-        let rows = sqlx::query("SELECT * FROM provider_models ORDER BY provider, rowid")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("list provider models"))?;
+        let rows = sqlx::query(
+            "SELECT provider, model_id, label, notes, source, fetched_at \
+             FROM provider_models ORDER BY provider, rowid",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list provider models"))?;
         Ok(rows.iter().map(row_to_model).collect())
     }
 
@@ -140,11 +143,14 @@ impl ProviderModelsRepo {
 
     /// One provider's rows, in order of appearance.
     pub async fn list_for(&self, provider: &str) -> Result<Vec<ProviderModel>> {
-        let rows = sqlx::query("SELECT * FROM provider_models WHERE provider = ? ORDER BY rowid")
-            .bind(provider)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("list provider models"))?;
+        let rows = sqlx::query(
+            "SELECT provider, model_id, label, notes, source, fetched_at \
+             FROM provider_models WHERE provider = ? ORDER BY rowid",
+        )
+        .bind(provider)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list provider models"))?;
         Ok(rows.iter().map(row_to_model).collect())
     }
 

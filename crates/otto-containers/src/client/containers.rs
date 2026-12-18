@@ -335,9 +335,13 @@ impl DockerClient {
         if project_trimmed.is_empty() {
             return Err(Error::Invalid("project name cannot be empty".into()));
         }
-        let filter_json = serde_json::to_string(&json!({
-            "label": [format!("com.docker.compose.project={project_trimmed}")]
-        }))?;
+        #[derive(serde::Serialize)]
+        struct LabelFilter {
+            label: [String; 1],
+        }
+        let filter_json = serde_json::to_string(&LabelFilter {
+            label: [format!("com.docker.compose.project={project_trimmed}")],
+        })?;
         let path = format!(
             "{API_PREFIX}/containers/json?all=true&filters={}",
             encode_query_component(&filter_json)
@@ -427,7 +431,8 @@ impl DockerClient {
                     "since timestamp must be non-negative, got {ts}"
                 )));
             }
-            path.push_str(&format!("&since={ts}"));
+            use std::fmt::Write as _;
+            let _ = write!(path, "&since={ts}");
         }
         let mut collector = TailLogCollector::new(timestamps, capped_tail as usize, MAX_LOGS_BODY);
         let eof_reached = self

@@ -875,7 +875,14 @@ impl Library {
             ));
             fs::rename(&dest_root, &old_dir)?;
             if let Err(e) = fs::rename(&stage_dir, &dest_root) {
-                let _ = fs::rename(&old_dir, &dest_root);
+                if let Err(rb_err) = fs::rename(&old_dir, &dest_root) {
+                    tracing::error!(
+                        from = %old_dir.display(),
+                        to = %dest_root.display(),
+                        error = %rb_err,
+                        "skill import rollback rename failed"
+                    );
+                }
                 return Err(e);
             }
             stage_guard.0 = None;

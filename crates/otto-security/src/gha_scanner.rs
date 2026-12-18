@@ -1,7 +1,8 @@
 //! Fast, deterministic, zero-external-dependency GitHub Actions CI/CD
 //! supply-chain and injection scanner.
 //!
-//! Scans `.github/workflows/*.{yml,yaml}` files and catches:
+//! Scans `.github/workflows/*.{yml,yaml}`, composite actions
+//! (`.github/actions/**/action.{yml,yaml}`), and root `action.{yml,yaml}` files and catches:
 //! 1. **Script injection (`otto-gha-script-injection`, CWE-78 / CWE-94)**:
 //!    untrusted `${{ github.event.* }}` / `${{ github.head_ref }}` expressions
 //!    interpolated directly inside `run:` blocks.
@@ -42,6 +43,9 @@ pub const ENGINE_NAME: &str = "otto-gha";
 pub const ENGINE_VERSION: &str = "1.0.0";
 
 const MAX_WORKFLOW_BYTES: u64 = 1024 * 1024;
+const MAX_ACTION_DEPTH: usize = 8;
+const MAX_WORKFLOW_FILES_PER_ROOT: usize = 2_000;
+const MAX_GHA_FINDINGS: usize = crate::report::MAX_FINDINGS;
 
 /// Untrusted GitHub Actions expression prefixes/paths controlled by external
 /// contributors (PR authors, issue/comment authors, fork branches, commit msgs).
@@ -453,8 +457,8 @@ pub fn scan_content(root: &Path, rel_path: &str, content: &str) -> Vec<Finding> 
 
     let mut hits: Vec<GhaHit> = Vec::new();
     let mut seen: HashSet<(&'static str, u64)> = HashSet::new();
-    let mut push_hit = |hit: GhaHit| {
-        if seen.insert((hit.rule, hit.line)) {
+    let mut push_hit = |hits: &mut Vec<GhaHit>, hit: GhaHit| {
+        if hits.len() < MAX_GHA_FINDINGS && seen.insert((hit.rule, hit.line)) {
             hits.push(hit);
         }
     };
@@ -477,6 +481,9 @@ pub fn scan_content(root: &Path, rel_path: &str, content: &str) -> Vec<Finding> 
     };
 
     for (idx, &raw_line) in lines.iter().enumerate() {
+        if hits.len() >= MAX_GHA_FINDINGS {
+            break;
+        }
         let line_no = idx as u64 + 1;
         let trimmed = raw_line.trim();
         let indent = leading_indent(raw_line);
@@ -495,7 +502,7 @@ pub fn scan_content(root: &Path, rel_path: &str, content: &str) -> Vec<Finding> 
                         && (has_untrusted_expr
                             || references_any_shell_var(raw_line, &untrusted_env_vars))
                     {
-                        push_hit(GhaHit {
+                        push_hit(&mut hits, GhaHit {
                             rule: "otto-gha-env-injection",
                             title: "GitHub Actions $GITHUB_ENV / $GITHUB_PATH injection",
                             description: "Untrusted GitHub event data is written into $GITHUB_ENV or $GITHUB_PATH, enabling arbitrary environment variable injection or PATH hijacking in subsequent steps.",
@@ -506,7 +513,7 @@ pub fn scan_content(root: &Path, rel_path: &str, content: &str) -> Vec<Finding> 
                         });
                     }
                     if has_untrusted_expr {
-                        push_hit(GhaHit {
+                        push_hit(&mut hits, GhaHit {
                             rule: "otto-gha-script-injection",
                             title: "GitHub Actions script injection via untrusted event expression",
                             description: "An attacker-controlled GitHub event expression (${{ github.event.* }} / ${{ github.head_ref }}) is interpolated directly into a shell run: block, allowing arbitrary command execution.",
@@ -561,7 +568,7 @@ pub fn scan_content(root: &Path, rel_path: &str, content: &str) -> Vec<Finding> 
             {
                 untrusted_env_vars.insert(key.to_owned());
             } else if is_sensitive_env_key(key) && is_hardcoded_env_secret_value(val) {
-                push_hit(GhaHit {
+                push_hit(&mut hits, GhaHit {
                     rule: "otto-gha-hardcoded-secret",
                     title: "Hardcoded secret in GitHub Actions workflow env: block",
                     description: "A sensitive workflow env: variable is assigned a hardcoded literal value instead of referencing ${{ secrets.* }}. Secret values are redacted and never persisted.",
@@ -582,7 +589,7 @@ pub fn scan_content(root: &Path, rel_path: &str, content: &str) -> Vec<Finding> 
                 && val_lower == "write"
                 && PRIVILEGED_WRITE_SCOPES.contains(&key_lower.as_str())
             {
-                push_hit(GhaHit {
+                push_hit(&mut hits, GhaHit {
                     rule: "otto-gha-excessive-permissions",
                     title: "Overly permissive write permission with pull_request_target",
                     description: "A workflow triggered by pull_request_target grants write permissions (such as contents: write), exposing repository write tokens to untrusted pull requests.",
@@ -598,7 +605,7 @@ pub fn scan_content(root: &Path, rel_path: &str, content: &str) -> Vec<Finding> 
         // 4. Inside `actions/checkout` -> `with:` block: check `ref:` for pwn-request.
         if in_checkout_with.is_some() && !is_list_item {
             if key == "ref" && has_pr_target && is_untrusted_checkout_ref(val) {
-                push_hit(GhaHit {
+                push_hit(&mut hits, GhaHit {
                     rule: "otto-gha-pwn-request",
                     title: "Dangerous pull_request_target checkout of untrusted PR head",
                     description: "Workflow triggered by pull_request_target checks out untrusted pull request head code via actions/checkout with ref:, granting untrusted code access to repository secrets and write GITHUB_TOKEN.",
@@ -616,7 +623,7 @@ pub fn scan_content(root: &Path, rel_path: &str, content: &str) -> Vec<Finding> 
             "permissions" => {
                 let clean_val = unquote_yaml_scalar(val).trim().to_ascii_lowercase();
                 if clean_val == "write-all" {
-                    push_hit(GhaHit {
+                    push_hit(&mut hits, GhaHit {
                         rule: "otto-gha-excessive-permissions",
                         title: "Overly permissive GitHub Actions permissions: write-all",
                         description: "The workflow grants write-all permissions to GITHUB_TOKEN, violating the principle of least privilege.",
@@ -647,7 +654,7 @@ pub fn scan_content(root: &Path, rel_path: &str, content: &str) -> Vec<Finding> 
                     in_checkout_step = Some(step_ind);
                 }
                 if is_unpinned_uses(val) {
-                    push_hit(GhaHit {
+                    push_hit(&mut hits, GhaHit {
                         rule: "otto-gha-unpinned-action",
                         title: "Unpinned third-party GitHub Action (mutable tag or branch)",
                         description: "This workflow references an external GitHub Action by mutable tag or branch (e.g. @v3, @main) instead of an immutable 40-character commit SHA, creating a CI/CD supply-chain risk.",
@@ -679,7 +686,7 @@ pub fn scan_content(root: &Path, rel_path: &str, content: &str) -> Vec<Finding> 
                         && (has_untrusted_expr
                             || references_any_shell_var(val, &untrusted_env_vars))
                     {
-                        push_hit(GhaHit {
+                        push_hit(&mut hits, GhaHit {
                             rule: "otto-gha-env-injection",
                             title: "GitHub Actions $GITHUB_ENV / $GITHUB_PATH injection",
                             description: "Untrusted GitHub event data is written into $GITHUB_ENV or $GITHUB_PATH, enabling arbitrary environment variable injection or PATH hijacking in subsequent steps.",
@@ -690,7 +697,7 @@ pub fn scan_content(root: &Path, rel_path: &str, content: &str) -> Vec<Finding> 
                         });
                     }
                     if has_untrusted_expr {
-                        push_hit(GhaHit {
+                        push_hit(&mut hits, GhaHit {
                             rule: "otto-gha-script-injection",
                             title: "GitHub Actions script injection via untrusted event expression",
                             description: "An attacker-controlled GitHub event expression (${{ github.event.* }} / ${{ github.head_ref }}) is interpolated directly into a shell run: command, allowing arbitrary command execution.",
@@ -747,82 +754,194 @@ pub fn scan_content(root: &Path, rel_path: &str, content: &str) -> Vec<Finding> 
         .collect()
 }
 
+fn is_action_manifest_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("action.yml") || name.eq_ignore_ascii_case("action.yaml")
+        })
+}
+
 fn collect_workflow_files(
     root: &Path,
     settings: &ScanSettings,
     cancel: &CancellationToken,
 ) -> otto_core::Result<Vec<(String, PathBuf)>> {
     let workflows_dir = root.join(".github").join("workflows");
-    if !workflows_dir.is_dir() {
+    let actions_dir = root.join(".github").join("actions");
+    let root_action_yml = root.join("action.yml");
+    let root_action_yaml = root.join("action.yaml");
+
+    let has_root_action = std::fs::symlink_metadata(&root_action_yml).is_ok_and(|m| m.is_file())
+        || std::fs::symlink_metadata(&root_action_yaml).is_ok_and(|m| m.is_file());
+    if !workflows_dir.is_dir() && !actions_dir.is_dir() && !has_root_action {
         return Ok(Vec::new());
     }
+
     let effective_excludes = settings.effective_excludes_for_root(root);
     let exclude_set = crate::incremental::exclude_globs_for_patterns(&effective_excludes)?;
-    let mut files = Vec::new();
-    let mut builder = WalkBuilder::new(&workflows_dir);
-    builder
-        .hidden(false)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .follow_links(false)
-        .max_depth(Some(1));
-    for entry in builder.build().flatten() {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_rel: HashSet<String> = HashSet::new();
+    let mut try_push = |files: &mut Vec<(String, PathBuf)>, abs: PathBuf| {
+        if files.len() >= MAX_WORKFLOW_FILES_PER_ROOT {
+            return;
+        }
+        let Some(rel) = relative_path(&abs.to_string_lossy(), root) else {
+            return;
+        };
+        if exclude_set.is_match(Path::new(&rel)) {
+            return;
+        }
+        if seen_rel.insert(rel.clone()) {
+            files.push((rel, abs));
+        }
+    };
+
+    // 1. `.github/workflows/*.{yml,yaml}` (top level only, per GitHub Actions spec).
+    if workflows_dir.is_dir() {
+        let mut builder = WalkBuilder::new(&workflows_dir);
+        builder
+            .hidden(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .follow_links(false)
+            .max_depth(Some(1));
+        for entry in builder.build().flatten() {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            if files.len() >= MAX_WORKFLOW_FILES_PER_ROOT {
+                break;
+            }
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let abs = entry.path().to_path_buf();
+            let is_yaml = abs.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
+            });
+            if !is_yaml {
+                continue;
+            }
+            try_push(&mut files, abs);
+        }
+    }
+
+    // 2. Composite actions under `.github/actions/**/action.{yml,yaml}`.
+    if actions_dir.is_dir() && files.len() < MAX_WORKFLOW_FILES_PER_ROOT {
+        let mut builder = WalkBuilder::new(&actions_dir);
+        builder
+            .hidden(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .follow_links(false)
+            .max_depth(Some(MAX_ACTION_DEPTH));
+        for entry in builder.build().flatten() {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            if files.len() >= MAX_WORKFLOW_FILES_PER_ROOT {
+                break;
+            }
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let abs = entry.path().to_path_buf();
+            if is_action_manifest_name(&abs) {
+                try_push(&mut files, abs);
+            }
+        }
+    }
+
+    // 3. Repository-root composite action (`action.yml` / `action.yaml`).
+    for candidate in [root_action_yml, root_action_yaml] {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
+        if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
+            try_push(&mut files, candidate);
         }
-        let abs = entry.path().to_path_buf();
-        let is_yaml = abs
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"));
-        if !is_yaml {
-            continue;
-        }
-        let Some(rel) = relative_path(&abs.to_string_lossy(), root) else {
-            continue;
-        };
-        if exclude_set.is_match(Path::new(&rel)) {
-            continue;
-        }
-        files.push((rel, abs));
     }
+
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
 }
 
-/// Returns `true` when at least one `.github/workflows/*.{yml,yaml}` file exists
-/// under any of `roots` (async, non-blocking via `tokio::fs::read_dir`).
+/// Returns `true` when at least one `.github/workflows/*.{yml,yaml}`,
+/// `.github/actions/**/action.{yml,yaml}`, or root `action.{yml,yaml}` file exists
+/// under any of `roots` (async, non-blocking via `tokio::fs`).
 pub async fn has_workflow_files(roots: &[PathBuf]) -> bool {
     for root in roots {
-        let dir = root.join(".github").join("workflows");
-        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
-            continue;
-        };
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            let is_yaml = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
-                });
-            if is_yaml && entry.file_type().await.is_ok_and(|ft| ft.is_file()) {
+        // Root composite action (`action.yml` / `action.yaml`).
+        for name in ["action.yml", "action.yaml"] {
+            if tokio::fs::symlink_metadata(root.join(name))
+                .await
+                .is_ok_and(|m| m.is_file())
+            {
                 return true;
+            }
+        }
+
+        // `.github/workflows/*.{yml,yaml}`
+        let dir = root.join(".github").join("workflows");
+        if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                let is_yaml = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
+                    });
+                if is_yaml && entry.file_type().await.is_ok_and(|ft| ft.is_file()) {
+                    return true;
+                }
+            }
+        }
+
+        // `.github/actions/**/action.{yml,yaml}` (bounded BFS)
+        let actions_dir = root.join(".github").join("actions");
+        if tokio::fs::metadata(&actions_dir)
+            .await
+            .is_ok_and(|m| m.is_dir())
+        {
+            let mut queue: std::collections::VecDeque<(PathBuf, usize)> =
+                std::collections::VecDeque::new();
+            queue.push_back((actions_dir, 0));
+            let mut visited_dirs = 0usize;
+            while let Some((cur, depth)) = queue.pop_front() {
+                if visited_dirs >= 256 {
+                    break;
+                }
+                visited_dirs += 1;
+                let Ok(mut entries) = tokio::fs::read_dir(&cur).await else {
+                    continue;
+                };
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let Ok(ft) = entry.file_type().await else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    if ft.is_file() && is_action_manifest_name(&path) {
+                        return true;
+                    } else if ft.is_dir() && depth + 1 < MAX_ACTION_DEPTH {
+                        queue.push_back((path, depth + 1));
+                    }
+                }
             }
         }
     }
     false
 }
 
-/// Scan `.github/workflows/*.{yml,yaml}` across all `roots`.
+/// Scan `.github/workflows/*.{yml,yaml}`, `.github/actions/**/action.{yml,yaml}`,
+/// and root `action.{yml,yaml}` across all `roots`.
 ///
-/// Returns `Ok(None)` when no workflow files exist across `roots` so callers
+/// Returns `Ok(None)` when no workflow or action files exist across `roots` so callers
 /// do not emit a spurious `otto-gha` `EngineRun` for repositories without
-/// GitHub Actions workflows.
+/// GitHub Actions workflows or composite actions.
 pub fn scan_roots_blocking(
     roots: &[PathBuf],
     settings: &ScanSettings,
@@ -836,6 +955,9 @@ pub fn scan_roots_blocking(
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
+        if findings.len() >= MAX_GHA_FINDINGS {
+            break;
+        }
         let files = collect_workflow_files(root, settings, cancel)?;
         if files.is_empty() {
             continue;
@@ -844,6 +966,9 @@ pub fn scan_roots_blocking(
         for (rel, abs) in files {
             if cancel.is_cancelled() {
                 return Err(cancelled());
+            }
+            if findings.len() >= MAX_GHA_FINDINGS {
+                break;
             }
             let Ok(meta) = std::fs::metadata(&abs) else {
                 continue;
@@ -854,7 +979,12 @@ pub fn scan_roots_blocking(
             let Ok(content) = std::fs::read_to_string(&abs) else {
                 continue;
             };
-            findings.extend(scan_content(root, &rel, &content));
+            let remaining = MAX_GHA_FINDINGS.saturating_sub(findings.len());
+            findings.extend(
+                scan_content(root, &rel, &content)
+                    .into_iter()
+                    .take(remaining),
+            );
         }
     }
 
@@ -1097,6 +1227,85 @@ jobs:
         assert!(
             res.is_none(),
             "must not emit EngineRun when no .github/workflows exist"
+        );
+    }
+
+    #[tokio::test]
+    async fn scans_nested_github_composite_actions_and_root_action_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested_dir = dir.path().join(".github").join("actions").join("release");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(
+            nested_dir.join("action.yml"),
+            r#"
+name: Release Composite Action
+runs:
+  using: composite
+  steps:
+    - uses: third-party/upload-action@v2
+    - shell: bash
+      run: echo "${{ github.event.pull_request.title }}"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("action.yaml"),
+            r#"
+name: Root Action
+runs:
+  using: composite
+  steps:
+    - uses: acme/setup-tool@main
+"#,
+        )
+        .unwrap();
+
+        let roots = vec![dir.path().to_path_buf()];
+        assert!(
+            has_workflow_files(&roots).await,
+            "has_workflow_files must detect composite actions without .github/workflows"
+        );
+
+        let settings = ScanSettings::default();
+        let cancel = CancellationToken::new();
+        let (_run, findings) = scan_roots_blocking(&roots, &settings, &cancel)
+            .unwrap()
+            .expect("must scan composite actions");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.path == ".github/actions/release/action.yml"
+                    && f.rule == "otto-gha-script-injection"),
+            "expected script injection in nested composite action: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.path == ".github/actions/release/action.yml"
+                    && f.rule == "otto-gha-unpinned-action"),
+            "expected unpinned action in nested composite action: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.path == "action.yaml" && f.rule == "otto-gha-unpinned-action"),
+            "expected unpinned action in root action.yaml: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn enforces_max_findings_cap_on_pathological_workflow() {
+        let mut yml = String::from(
+            "name: Huge\non: push\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n",
+        );
+        for i in 0..(MAX_GHA_FINDINGS + 500) {
+            yml.push_str(&format!("      - uses: org/action-{i}@v1\n"));
+        }
+        let hits = scan(&yml);
+        assert_eq!(
+            hits.len(),
+            MAX_GHA_FINDINGS,
+            "pathological workflow must be capped at MAX_GHA_FINDINGS"
         );
     }
 }

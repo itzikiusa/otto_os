@@ -60,7 +60,7 @@
   let { tileMenuItem }: { tileMenuItem?: MenuItem } = $props();
   const query = $derived(agentsInboxState.query);
   const sel = new ListSelection();
-  let bulkFailed = $state<{ action: 'archive' | 'delete'; ids: string[] } | null>(null);
+  let bulkFailed = $state.raw<{ action: 'archive' | 'delete'; ids: string[] } | null>(null);
   let bulkBusy = $state(false);
   let shareId = $state<string | null>(null);
   let removedOpen = $state(false);

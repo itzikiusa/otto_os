@@ -121,7 +121,7 @@
   const head = $derived<DesignVersion | null>(detail?.head ?? null);
   const project = $derived(library.projectOf(artifact?.project_id));
   /** Seqs of OTHER artifacts' versions that links pin (resolved lazily below). */
-  let pinnedSeqs = $state<Record<string, number>>({});
+  let pinnedSeqs = $state.raw<Record<string, number>>({});
   const ownSeq = $derived(seqLookup(versions));
   const seqOf = $derived((vid: string): number | null => ownSeq(vid) ?? pinnedSeqs[vid] ?? null);
   const split = $derived(artifact ? splitLinks(artifact.id, links?.links ?? [], links?.artifacts ?? [], storyLabel) : { uses: [], usedIn: [] });

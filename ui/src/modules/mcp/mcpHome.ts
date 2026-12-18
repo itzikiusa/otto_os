@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from '../../lib/safeJson.ts';
 import { getNumberFormat } from '../../lib/intlCache.ts';
 // The MCP Control Plane's landing in words (pure; unit/mcpHome.test.ts): what
 // waits on a person (approval rows) and, when nothing does, four sentences —
@@ -61,7 +62,7 @@ export function argsLine(a: Pick<ApprovalLike, 'tool' | 'args_redacted_json'>): 
   const parts: string[] = [];
   if (a.tool) parts.push(a.tool);
   try {
-    const args = JSON.parse(a.args_redacted_json) as Record<string, unknown>;
+    const args = safeJsonParseObject<Record<string, unknown>>(a.args_redacted_json, {});
     for (const [k, v] of Object.entries(args ?? {})) {
       if (parts.length >= 4) break;
       if (typeof v === 'string' && v && v.length <= 40 && !OPAQUE_ID.test(v)) parts.push(`${k} ${v}`);

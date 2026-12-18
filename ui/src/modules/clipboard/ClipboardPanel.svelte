@@ -27,7 +27,7 @@
 
   const KIND_ICON: Record<ClipKind, IconName> = { text: 'text', link: 'link', file: 'file', image: 'image' };
 
-  let status = $state<ClipStatus | null>(null);
+  let status = $state.raw<ClipStatus | null>(null);
   let loadError = $state('');
   let query = $state('');
   let kind = $state<ClipKind | ''>('');

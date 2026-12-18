@@ -255,9 +255,9 @@ fn graph_rules<'a>(graph: &'a WorkflowGraph, successors: &Adjacency<'a>, push: &
     let mut downstream_cache: HashMap<&str, HashSet<&str>> = HashMap::new();
     for (from, steps) in continuers {
         for (j, &b) in steps.iter().enumerate().skip(1) {
-            let up = upstream_cache
-                .get(b)
-                .expect("continuing node cached upstream set");
+            let Some(up) = upstream_cache.get(b) else {
+                continue;
+            };
             let down = downstream_cache
                 .entry(b)
                 .or_insert_with(|| reachable(b, successors));

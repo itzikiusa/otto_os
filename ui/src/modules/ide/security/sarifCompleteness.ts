@@ -16,6 +16,7 @@ export function sarifCompleteness(sarif: unknown): { incomplete: boolean; reason
   if (!Array.isArray(runs) || runs.length === 0) return { incomplete: true, reasons: ['The SARIF report has no runs.'] };
   let incomplete = false;
   const reasons: string[] = [];
+  const seenReasons = new Set<string>();
   for (const raw of runs as SarifRunShape[]) {
     const run = raw ?? {};
     if (run.properties?.ottoIncomplete === true || !Array.isArray(run.results)) incomplete = true;
@@ -23,7 +24,10 @@ export function sarifCompleteness(sarif: unknown): { incomplete: boolean; reason
       if (invocation?.executionSuccessful === false) incomplete = true;
       for (const note of Array.isArray(invocation?.toolExecutionNotifications) ? invocation.toolExecutionNotifications : []) {
         const text = note?.message?.text;
-        if (note?.level === 'error' && typeof text === 'string' && text && !reasons.includes(text)) reasons.push(text);
+        if (note?.level === 'error' && typeof text === 'string' && text && !seenReasons.has(text)) {
+          seenReasons.add(text);
+          reasons.push(text);
+        }
       }
     }
   }

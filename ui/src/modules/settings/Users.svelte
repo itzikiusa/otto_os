@@ -287,16 +287,13 @@
     }
   }
 
-  async function loadUsers(): Promise<void> {
-    loading = true;
+  let usersSeq = 0; async function loadUsers(): Promise<void> {
+    const seq = ++usersSeq; loading = true;
     try {
-      users = await api.get<User[]>('/users');
-      loadError = '';
-    } catch (e) {
-      loadError = loadErrorText(e);
-    } finally {
-      loading = false;
-    }
+      const next = await api.get<User[]>('/users');
+      if (seq === usersSeq) { users = next; loadError = ''; }
+    } catch (e) { if (seq === usersSeq) loadError = loadErrorText(e); }
+    finally { if (seq === usersSeq) loading = false; }
   }
 
   function openCreate(): void {

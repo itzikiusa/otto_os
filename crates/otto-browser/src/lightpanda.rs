@@ -234,7 +234,9 @@ fn spawn_log_rotator(log_path: PathBuf, cap: u64) -> JoinHandle<()> {
 /// generation is kept once the log passes [`LOG_CAP_BYTES`].
 fn open_log(log_path: &Path) -> std::io::Result<std::fs::File> {
     if std::fs::metadata(log_path).is_ok_and(|m| m.len() > LOG_CAP_BYTES) {
-        let _ = std::fs::rename(log_path, log_path.with_extension("log.1"));
+        if let Err(e) = std::fs::rename(log_path, log_path.with_extension("log.1")) {
+            tracing::warn!(path = %log_path.display(), error = %e, "browser: lightpanda log rotation failed");
+        }
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)

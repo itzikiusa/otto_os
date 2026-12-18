@@ -1226,19 +1226,16 @@ async fn build_table_snapshot(
     let (totals, rst) = (totals?, rst?);
 
     let mut rows: BTreeMap<RowKey, Row> = BTreeMap::new();
-    let ensure = |rows: &mut BTreeMap<RowKey, Row>, k: RowKey| {
-        rows.entry(k.clone()).or_insert_with(|| Row {
-            cluster_id: k.0.clone(),
-            namespace: k.1.clone(),
-            workload: k.2.clone(),
-            pod: k.3.clone(),
-            ..Default::default()
-        });
+    let new_row = |k: &RowKey| Row {
+        cluster_id: k.0.clone(),
+        namespace: k.1.clone(),
+        workload: k.2.clone(),
+        pod: k.3.clone(),
+        ..Default::default()
     };
 
     for (k, t) in &totals {
-        ensure(&mut rows, k.clone());
-        let row = rows.get_mut(k).expect("ensured");
+        let row = rows.entry(k.clone()).or_insert_with(|| new_row(k));
         row.pods_n = t.pods;
         row.mem_last = t.mem_last;
         // A workload row's mean is the mean workload TOTAL per cycle (a sum
@@ -1257,8 +1254,7 @@ async fn build_table_snapshot(
     }
     for r in &rst {
         let k = row_key(r, g);
-        ensure(&mut rows, k.clone());
-        let row = rows.get_mut(&k).expect("ensured");
+        let row = rows.entry(k).or_insert_with_key(new_row);
         row.pods.insert(str_of(r, "pod").to_string());
         let n = f64_of(r, "n") as u32;
         match (str_of(r, "kind"), str_of(r, "class")) {

@@ -543,20 +543,28 @@ fn apply_replacement(
         }
     }
 
-    check_budget(out.len(), text.len() - last_end)?;
-    out.push_str(&text[last_end..]);
-    let ls = first_line_start.unwrap_or(0);
+    check_budget(out.len(), text.len().saturating_sub(last_end))?;
+    if let Some(tail) = text.get(last_end..) {
+        out.push_str(tail);
+    }
+    let ls = first_line_start.unwrap_or(0).min(out.len());
     let out_bytes = out.as_bytes();
-    let out_le_raw = out_bytes[ls..]
-        .iter()
-        .position(|&b| b == b'\n')
+    let out_le_raw = out_bytes
+        .get(ls..)
+        .and_then(|slice| slice.iter().position(|&b| b == b'\n'))
         .map_or(out.len(), |rel| ls + rel);
-    let out_le = if out_le_raw > ls && out_bytes[out_le_raw - 1] == b'\r' {
+    let out_le = if out_le_raw > ls && out_bytes.get(out_le_raw - 1) == Some(&b'\r') {
         out_le_raw - 1
     } else {
         out_le_raw
     };
-    let sample_after = out[ls..out_le].trim().chars().take(180).collect();
+    let sample_after = out
+        .get(ls..out_le)
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(180)
+        .collect();
     Ok(Some((out, count, sample_before, sample_after)))
 }
 

@@ -282,7 +282,8 @@ impl Collector {
             }}
         });
         let path = dir.join("collector.json");
-        tokio::fs::write(&path, serde_json::to_vec(&config)?).await?;
+        let bytes = serde_json::to_vec(&config)?;
+        write_atomic_async(&path, &bytes).await?;
         let log = open_log(dir).await?;
         let child = Command::new(bin)
             .arg("--config")
@@ -324,6 +325,27 @@ impl Collector {
         bail!("collector readiness timed out")
     }
 }
+/// Write `bytes` atomically to `path` via a sibling temp file + rename so a
+/// crash mid-write never leaves a truncated collector config or digest stamp.
+async fn write_atomic_async(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!(
+        "tmp.{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    if let Err(e) = tokio::fs::write(&tmp, bytes).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e).with_context(|| format!("write temp file {}", tmp.display()));
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
+    }
+    Ok(())
+}
+
 /// `telemetry/collector.log`, rotated to `collector.log.1` once it exceeds
 /// [`LOG_LIMIT`]; at most two bounded files ever exist.
 async fn open_log(dir: &Path) -> Result<std::fs::File> {
@@ -334,14 +356,17 @@ async fn open_log(dir: &Path) -> Result<std::fs::File> {
     {
         tokio::fs::rename(&path, dir.join("collector.log.1")).await?;
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path).context("open collector log")
+    tokio::task::spawn_blocking(move || {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path).context("open collector log")
+    })
+    .await?
 }
 /// Copy-truncate `path` once it passes `cap`: its contents replace
 /// `<name>.1` and the live file is cut to zero IN PLACE. The child holds an
@@ -535,7 +560,7 @@ async fn download_and_extract_archive(
     }
     let path = bin.to_path_buf();
     let digest = tokio::task::spawn_blocking(move || hash_file(&path)).await??;
-    tokio::fs::write(stamp, digest).await?;
+    write_atomic_async(stamp, digest.as_bytes()).await?;
     tokio::fs::remove_file(archive).await?;
     cleanup.disarm();
     Ok(())

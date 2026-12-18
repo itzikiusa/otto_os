@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   import { formatNumber } from '../../../lib/intlCache';
   // The build's log (design §4): the structured view — stages → typed blocks
   // → lines, loaded lazily from the daemon's outline (log/logModel) and
@@ -171,7 +172,7 @@
     reveal(h.line, h.stage, h.block, true);
   }
   function onFindKey(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && !e.isComposing) {
+    if (e.key === 'Enter' && !isImeComposing(e)) {
       e.preventDefault();
       clearTimeout(findTimer);
       if (findText.trim() !== (model.search?.q ?? '')) onFind();

@@ -86,9 +86,9 @@ impl IdePluginRegistry {
         let dir_name = dir.file_name().and_then(|n| n.to_str());
         let direct = dir.join(MANIFEST_FILE);
         if direct.is_file() {
-            let raw = std::fs::read_to_string(&direct)
+            let file = std::fs::File::open(&direct)
                 .map_err(|e| Error::Invalid(format!("read {}: {e}", direct.display())))?;
-            let val: serde_json::Value = serde_json::from_str(&raw)
+            let val: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(file))
                 .map_err(|e| Error::Invalid(format!("parse {}: {e}", direct.display())))?;
             let flex: FlexibleManifest = parse_flexible_manifest(&val)
                 .map_err(|e| Error::Invalid(format!("parse {}: {e}", direct.display())))?;
@@ -121,10 +121,11 @@ impl IdePluginRegistry {
 
         let sidecar = dir.join(SIDECAR_MANIFEST_FILE);
         if sidecar.is_file() {
-            let raw = std::fs::read_to_string(&sidecar)
+            let file = std::fs::File::open(&sidecar)
                 .map_err(|e| Error::Invalid(format!("read {}: {e}", sidecar.display())))?;
-            let env: SidecarManifestEnvelope = serde_json::from_str(&raw)
-                .map_err(|e| Error::Invalid(format!("parse {}: {e}", sidecar.display())))?;
+            let env: SidecarManifestEnvelope =
+                serde_json::from_reader(std::io::BufReader::new(file))
+                    .map_err(|e| Error::Invalid(format!("parse {}: {e}", sidecar.display())))?;
             let Some(ide) = env.ide else {
                 return Ok(None);
             };
@@ -202,8 +203,7 @@ pub(super) fn write_normalized_manifest_if_needed(dest: &Path, info: &IdePluginI
             author: info.author.clone(),
             contributions: info.contributions.clone(),
         };
-        let raw = serde_json::to_string_pretty(&normalized)?;
-        std::fs::write(&ide_manifest_path, raw)
+        crate::atomic_fs::atomic_write_json(&ide_manifest_path, &normalized, true)
             .map_err(|e| Error::Internal(format!("write normalized manifest: {e}")))?;
     }
     Ok(())

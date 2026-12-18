@@ -83,7 +83,7 @@
   let firstCommand = $state(existing?.first_command ?? '');
   let busy         = $state(false);
   let saveError    = $state<string | null>(null);
-  let fieldErrors  = $state<Record<string, string>>({});
+  let fieldErrors  = $state.raw<Record<string, string>>({});
   // ── Environment + write guardrail ──────────────────────────────────────────
   // `prod` connections (and any read-only profile) refuse writes/DDL in the DB
   // Explorer unless the user types a confirmation — see the database module.

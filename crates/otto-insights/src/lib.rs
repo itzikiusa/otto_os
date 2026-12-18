@@ -180,6 +180,7 @@ pub fn write_config(dir: &Path, cfg: &InsightsConfig) -> std::io::Result<()> {
 /// process shares (data-integrity-6-04). With one fixed temp name two
 /// concurrent saves interleave their writes into one torn file; the second
 /// rename then fails.
+#[cfg(test)]
 fn unique_temp(path: &Path) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -188,16 +189,9 @@ fn unique_temp(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Write `bytes` to `path` through a [`unique_temp`] + rename.
+/// Write `bytes` to `path` atomically (`temp + sync_all + rename`).
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temp = unique_temp(path);
-    if let Err(e) = std::fs::write(&temp, bytes) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(e);
-    }
-    std::fs::rename(&temp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
-    })
+    otto_core::fs_atomic::write_atomic(path, bytes)
 }
 
 // ---------------------------------------------------------------------------

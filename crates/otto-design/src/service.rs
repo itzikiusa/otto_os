@@ -106,8 +106,11 @@ async fn canonical_design_root(raw: &Path) -> Result<PathBuf> {
         .await
         .map_err(|e| Error::Internal(format!("design root identity: {e}")))?;
     let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= 1024 {
-        map.clear();
+    if map.len() >= 1024 && !map.contains_key(raw) {
+        let doomed: Vec<_> = map.keys().take(128).cloned().collect();
+        for k in doomed {
+            map.remove(&k);
+        }
     }
     map.insert(raw.to_path_buf(), canon.clone());
     Ok(canon)
@@ -1447,7 +1450,8 @@ impl DesignService {
                 if bytes.len() > MAX_THUMB_BYTES {
                     return Err(Error::PayloadTooLarge("thumbnail exceeds 2 MB".into()));
                 }
-                let png = format::spec("png").expect("png is a known format");
+                let png = format::spec("png")
+                    .ok_or_else(|| Error::Internal("png format spec unavailable".into()))?;
                 format::validate(png, &bytes)?;
                 Ok(bytes)
             };
@@ -1462,7 +1466,9 @@ impl DesignService {
         // A replaced thumbnail is a cache, not history (S7-04): GC it like
         // `set_thumbnail` does, once nothing references it any more.
         if let Some(old) = prev_thumb.filter(|o| updated.thumb_blob.as_ref() != Some(o)) {
-            let _ = self.gc_blobs(vec![old]).await;
+            if let Err(e) = self.gc_blobs(vec![old]).await {
+                tracing::warn!(artifact_id = %updated.id, error = %e, "failed to gc replaced thumbnail blob");
+            }
         }
         if updated.status != prev_status {
             let (kind, payload) = if updated.status == "shipped" {

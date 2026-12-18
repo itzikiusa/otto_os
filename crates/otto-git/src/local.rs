@@ -1811,7 +1811,7 @@ impl LocalGit {
     pub async fn worktree_attach(&self, path: &str, branch: &str) -> Result<()> {
         Self::guard_ref(path)?;
         Self::guard_ref(branch)?;
-        self.run(&["worktree", "add", "--force", path, branch])
+        self.run(&["worktree", "add", "--force", "--", path, branch])
             .await?;
         Ok(())
     }
@@ -1830,7 +1830,7 @@ impl LocalGit {
         Self::guard_ref(path)?;
         Self::guard_ref(branch)?;
         Self::guard_ref(base)?;
-        self.run(&["worktree", "add", "--force", "-B", branch, path, base])
+        self.run(&["worktree", "add", "--force", "-B", branch, "--", path, base])
             .await?;
         Ok(())
     }
@@ -1903,7 +1903,7 @@ impl LocalGit {
             Self::guard_ref(base)?;
             // The existence probe can fail or race another creator. `-b`
             // refuses an existing branch atomically; `-B` would reset its work.
-            self.run(&["worktree", "add", "-b", branch, path, base])
+            self.run(&["worktree", "add", "-b", branch, "--", path, base])
                 .await?;
         }
         Ok(true)

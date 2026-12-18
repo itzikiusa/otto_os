@@ -27,10 +27,16 @@ pub(super) async fn resolve_shell_adapter(
 
     let mut want_zsh = req.language.eq_ignore_ascii_case("zsh") || program.ends_with(".zsh");
     if !want_zsh && req.target.kind == IdeTargetKind::Local {
-        if let Ok(head) = tokio::fs::read_to_string(&program).await {
-            if let Some(first_line) = head.lines().next() {
-                if first_line.starts_with("#!") && first_line.contains("zsh") {
-                    want_zsh = true;
+        // Read only the first 512 bytes for the shebang instead of loading the full script.
+        use tokio::io::AsyncReadExt;
+        if let Ok(file) = tokio::fs::File::open(&program).await {
+            let mut head_bytes = Vec::with_capacity(256);
+            if file.take(512).read_to_end(&mut head_bytes).await.is_ok() {
+                let head = String::from_utf8_lossy(&head_bytes);
+                if let Some(first_line) = head.lines().next() {
+                    if first_line.starts_with("#!") && first_line.contains("zsh") {
+                        want_zsh = true;
+                    }
                 }
             }
         }

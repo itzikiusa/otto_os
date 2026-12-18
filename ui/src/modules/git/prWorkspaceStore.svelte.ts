@@ -5,6 +5,7 @@
 // which one is in front, outlives a reload and a repo-tab switch, so it lives
 // here (persisted per repo) rather than in the component. A PR deep link
 // (#/git/<repo>/pr/<n>) opens its PR here; GitPage then drops the route.
+import { safeJsonParseObject } from '../../lib/safeJson';
 import { prTabsAfterClose, prTabsAfterOpen, type PrTabs } from './prTabs';
 import { bindPullRequestSelection } from '../../lib/prSelection';
 
@@ -14,7 +15,7 @@ export const MAX_PR_TABS = 12;
 
 function load(): Record<string, PrTabs> {
   try {
-    const raw = JSON.parse(localStorage.getItem(KEY) ?? '{}') as Record<string, PrTabs>;
+    const raw = safeJsonParseObject<Record<string, PrTabs>>(localStorage.getItem(KEY), {});
     const out: Record<string, PrTabs> = {};
     for (const [repo, t] of Object.entries(raw ?? {})) {
       if (!t || !Array.isArray(t.open)) continue;

@@ -789,7 +789,21 @@ impl MediaService {
                         .await;
                     return;
                 }
-                let prev = output.take().expect("an earlier stage produced output");
+                let Some(prev) = output.take() else {
+                    if let Err(e) = self
+                        .store
+                        .finish_3d_job_terminal(
+                            &job.id,
+                            "failed",
+                            "Failed",
+                            Some("pipeline stage missing previous mesh output"),
+                        )
+                        .await
+                    {
+                        tracing::warn!(job_id = %job.id, error = %e, "failed to mark 3d job failed");
+                    }
+                    return;
+                };
                 req.pipeline_stage = stage.clone();
                 req.source_mesh_format = Some(prev.format);
                 req.source_mesh_bytes = Some(prev.bytes);
@@ -914,7 +928,21 @@ impl MediaService {
             }
             output = Some(out);
         }
-        let output = output.expect("every job runs at least one stage");
+        let Some(output) = output else {
+            if let Err(e) = self
+                .store
+                .finish_3d_job_terminal(
+                    &job.id,
+                    "failed",
+                    "Failed",
+                    Some("3D job produced no stage output"),
+                )
+                .await
+            {
+                tracing::warn!(job_id = %job.id, error = %e, "failed to mark empty 3d job failed");
+            }
+            return;
+        };
         let size_bytes = output.bytes.len() as i64;
         let (saved_artifact_id, saved_version_id) = saved.unzip();
 

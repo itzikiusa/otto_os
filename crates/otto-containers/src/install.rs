@@ -837,7 +837,11 @@ async fn sign_for_virtualization_with_timeout(
         "ad-hoc virtualization signing",
     )
     .await;
-    let _ = fs::remove_file(&plist).await;
+    if let Err(e) = fs::remove_file(&plist).await {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(path = %plist.display(), error = %e, "failed to remove temporary entitlements plist");
+        }
+    }
     let out = sign_res?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);

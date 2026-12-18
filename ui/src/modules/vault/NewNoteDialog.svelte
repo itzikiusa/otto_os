@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // New-note dialog: name + folder + (OKF vaults) a concept-template picker.
   import { vault } from './vault.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -61,7 +62,7 @@
         aria-label="Note name"
         disabled={creating}
         onkeydown={(e) => {
-          if (e.key === 'Enter') void create();
+          if (e.key === 'Enter' && !isImeComposing(e)) void create();
         }}
       />
       {#if vault.current?.okf}

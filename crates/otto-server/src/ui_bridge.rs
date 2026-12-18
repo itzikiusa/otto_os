@@ -712,7 +712,8 @@ impl UiBridge {
                             self.cancel(id, "timeout", None);
                             let mut msg = "the Otto window did not finish the command in time".to_string();
                             if let Some(n) = note {
-                                msg.push_str(&format!(" (last progress: {n})"));
+                                use std::fmt::Write as _;
+                                let _ = write!(msg, " (last progress: {n})");
                             }
                             return Err(UiError::new("timeout", msg));
                         }

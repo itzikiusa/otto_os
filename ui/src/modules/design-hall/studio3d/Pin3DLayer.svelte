@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   // Projected 3D pin markers + hovered polygon readout + docked 3D polygon
   // comment composer layered over the Three.js viewport.
   import { untrack } from 'svelte';
@@ -64,7 +65,7 @@
   }
 
   function onComposerKey(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+    if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       void submit();
     } else if (e.key === 'Escape') {

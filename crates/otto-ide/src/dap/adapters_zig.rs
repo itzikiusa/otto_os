@@ -146,12 +146,12 @@ fn ensure_zig_formatters_script(data_dir: &Path) -> Option<PathBuf> {
         .map(|s| s == ZIG_LLDB_FORMATTERS_PY)
         .unwrap_or(false);
     if !up_to_date {
-        std::fs::write(&script_path, ZIG_LLDB_FORMATTERS_PY).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o600));
-        }
+        crate::atomic_fs::atomic_write_bytes_mode(
+            &script_path,
+            ZIG_LLDB_FORMATTERS_PY.as_bytes(),
+            Some(0o600),
+        )
+        .ok()?;
     }
     Some(script_path)
 }
@@ -1448,13 +1448,11 @@ pub(crate) fn prepare_local_zig_build_runner(zig_bin: &str, cache_dir: &Path) ->
     h.update(patched.as_bytes());
     let key = hex::encode(h.finalize());
     let dir = cache_dir.join("zig-build-runners");
-    let _ = std::fs::create_dir_all(&dir);
     let key_prefix = key.get(..16).unwrap_or(&key);
     let dest = dir.join(format!("runner-{key_prefix}.zig"));
     if !dest.is_file() {
-        let tmp = dir.join(format!(".runner-{key_prefix}.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, patched.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &dest);
+        if let Err(e) = crate::atomic_fs::atomic_write_bytes(&dest, patched.as_bytes()) {
+            tracing::debug!(error = %e, path = %dest.display(), "zig runner cache write failed");
         }
     }
     dest.is_file().then_some(dest)

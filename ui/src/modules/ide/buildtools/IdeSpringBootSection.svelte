@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   // Collapsible Spring Boot Actuator & DevTools inspector inside the Build Tool Window.
   import Badge from '../../../lib/components/Badge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -151,7 +152,7 @@
           placeholder="http://127.0.0.1:8080/actuator"
           disabled={disabled}
           bind:value={actuatorUrl}
-          onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing) void refreshActuator(); }}
+          onkeydown={(e) => { if (e.key === 'Enter' && !isImeComposing(e)) void refreshActuator(); }}
         />
         <button type="button" class="btn small ghost" disabled={disabled || loading} onclick={() => void refreshActuator()}>
           {loading ? '…' : 'Poll'}

@@ -421,7 +421,7 @@
 
   // ── Column widths (auto widths: grid-format.ts `autoWidthCh`) ─────────────────
   /** Drag-overridden widths, keyed by column index (handles duplicate names cleanly). */
-  let colWidths = $state<Record<number, number>>({});
+  let colWidths = $state.raw<Record<number, number>>({});
 
   const autoWidths = $derived.by<number[]>(() =>
     result ? result.columns.map((c, i) => autoWidthCh(c, liveRows, i, mini)) : [],

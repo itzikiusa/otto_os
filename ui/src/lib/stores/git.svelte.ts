@@ -73,7 +73,7 @@ class GitStore {
   /** Most-recently-closed repo tabs (for Reopen closed tab in tab menu & ⌘K). */
   closedRepoTabs: ClosedRepoTab[] = $state.raw([]);
   activeRepoId: string | null = $state(null);
-  subTab: Record<string, string> = $state({});
+  subTab: Record<string, string> = $state.raw({});
   /** True once the page has loaded the global repo list at least once. */
   allReposLoaded = $state(false);
   /** Last failed {@link loadAllRepos} (human text). While set, `allRepos` is the

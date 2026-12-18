@@ -43,7 +43,8 @@
   const LinkEditor = lazyComponent(() => import('./LinkEditor.svelte'));
 
   // svelte-ignore state_referenced_locally
-  let picked = $state<string[]>(getEnvViewState(controller, job).compare);
+  let picked = $state.raw<string[]>(getEnvViewState(controller, job).compare);
+  const pickedSet = $derived(new Set(picked));
   let editing = $state(false);
   let scroller = $state<HTMLDivElement>();
 
@@ -145,7 +146,7 @@
           </div>
         {/if}
         {#each data.rows as r (r.name)}
-          {@const on = picked.includes(r.name)}
+          {@const on = pickedSet.has(r.name)}
           {@const state = liveOf?.(r)}
           {@const own = r.changed ?? r.commit}
           {@const who = changeBy({ ...r, source: r.source ?? srcCommits[r.source_commit ?? ''] })}

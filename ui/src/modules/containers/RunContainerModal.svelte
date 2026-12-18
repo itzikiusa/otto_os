@@ -41,7 +41,7 @@
   let autoRemove = $state(false);
   let pullIfMissing = $state(true);
   let submitting = $state(false);
-  let fieldErrors = $state<Record<string, string>>({});
+  let fieldErrors = $state.raw<Record<string, string>>({});
   let suggestion = $state<RunSuggestion | null>(null);
   const canUse = $derived(
     !!suggestion &&

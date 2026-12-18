@@ -541,7 +541,13 @@ fn replace_tree(dest: &Path, fill: impl FnOnce(&Path) -> io::Result<()>) -> io::
     };
     if let Err(e) = std::fs::rename(&fresh, dest) {
         if had_old {
-            let _ = std::fs::rename(&old, dest);
+            if let Err(rb_err) = std::fs::rename(&old, dest) {
+                eprintln!(
+                    "otto-skills: rollback rename {} -> {} failed: {rb_err}",
+                    old.display(),
+                    dest.display()
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(&fresh);
         return Err(e);
@@ -603,12 +609,8 @@ fn seed_dir(src: &Dir<'_>, dest: &Path) -> io::Result<()> {
             continue;
         };
         let out = dest.join(name);
-        std::fs::write(&out, file.contents())?;
-        #[cfg(unix)]
-        if out.extension().and_then(|e| e.to_str()) == Some("sh") {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755))?;
-        }
+        let mode = (out.extension().and_then(|e| e.to_str()) == Some("sh")).then_some(0o755);
+        otto_core::fs_atomic::write_atomic_mode(&out, file.contents(), mode)?;
     }
     for sub in src.dirs() {
         let Some(name) = sub.path().file_name() else {

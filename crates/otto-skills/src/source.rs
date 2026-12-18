@@ -98,7 +98,22 @@ pub fn read_skill_file_capped(path: &Path) -> Result<String> {
     }
     let file =
         std::fs::File::open(path).map_err(|e| Error::Internal(format!("read skill file: {e}")))?;
-    let mut bytes = Vec::with_capacity((sym.len() as usize).min(MAX_SKILL_FILE_BYTES as usize));
+    let opened = file
+        .metadata()
+        .map_err(|e| Error::Internal(format!("stat opened skill file: {e}")))?;
+    if !opened.is_file() {
+        return Err(Error::Forbidden("skill file must be a regular file".into()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (sym.dev(), sym.ino()) != (opened.dev(), opened.ino()) {
+            return Err(Error::Forbidden(
+                "skill file changed during open (possible symlink swap)".into(),
+            ));
+        }
+    }
+    let mut bytes = Vec::with_capacity((opened.len() as usize).min(MAX_SKILL_FILE_BYTES as usize));
     file.take(MAX_SKILL_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| Error::Internal(format!("read skill file: {e}")))?;

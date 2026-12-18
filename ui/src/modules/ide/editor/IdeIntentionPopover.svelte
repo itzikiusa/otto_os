@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   // GoLand / IntelliJ `⌥⏎` Intention & Quick-Fix Popover with Live `- / +` Diff Preview
   // AND 4-Mode Dependency Update Preview on manifest files (`go.mod`, `pom.xml`, etc.).
   // Deterministic fixes apply concrete code edits in `<5ms` (undoable with `⌘Z`), never forcing Agent!
@@ -420,7 +421,7 @@
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePopover(true); }
     else if (e.key === 'ArrowDown') { e.preventDefault(); selectedIdx = (selectedIdx + 1) % Math.max(1, rows.length); scrollSelectedIntoView(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); selectedIdx = (selectedIdx - 1 + rows.length) % Math.max(1, rows.length); scrollSelectedIntoView(); }
-    else if (e.key === 'Enter' && activeRow && !activeRow.disabled) { e.preventDefault(); activeRow.run(); }
+    else if (e.key === 'Enter' && !isImeComposing(e) && activeRow && !activeRow.disabled) { e.preventDefault(); activeRow.run(); }
   }
 
   $effect(() => {

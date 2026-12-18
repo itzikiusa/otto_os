@@ -5,6 +5,7 @@
   // a filter row; scenes grouped into folding SECTIONS (a folder path like
   // "Platform/Staging"), rows on the shared row look (F2 / double-click
   // rename, ⋯ / right-click / long-press: rename, move, duplicate, delete).
+  import { safeJsonParse } from '../../lib/safeJson';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
@@ -121,12 +122,7 @@
     e?.stopPropagation();
     try {
       const row = await api.get<CanvasScene>(`/canvas/scenes/${encodeURIComponent(s.id)}?files=ref`);
-      let doc: unknown;
-      try {
-        doc = JSON.parse(row.doc_json);
-      } catch {
-        doc = undefined;
-      }
+      const doc: unknown = safeJsonParse(row.doc_json, undefined);
       await api.post(`/workspaces/${encodeURIComponent(row.workspace_id)}/canvas/scenes`, {
         title: `${row.title} (copy)`,
         doc,

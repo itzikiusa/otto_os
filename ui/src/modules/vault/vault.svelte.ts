@@ -1,3 +1,4 @@
+import { safeJsonParseArray, safeJsonParseObject } from '../../lib/safeJson';
 import { vaultConflictKind } from './vaultConflict';
 import { passages } from './passages.svelte';
 import {
@@ -318,10 +319,8 @@ class VaultStore {
     lsSet(LAST_VAULT_KEY, String(v.id));
     this.viewMode = parseVaultViewMode(lsGet(`${VIEW_MODE_KEY}:${v.id}`));
     this.editing = this.viewMode !== 'read';
-    try {
-      const saved = JSON.parse(lsGet(`${RECENTS_KEY}:${v.id}`) ?? '[]');
-      if (Array.isArray(saved)) this.recentPaths = saved.filter((x): x is string => typeof x === 'string');
-    } catch { /* ignore corrupt recents */ }
+    const savedRecents = safeJsonParseArray<unknown>(lsGet(`${RECENTS_KEY}:${v.id}`), []);
+    this.recentPaths = savedRecents.filter((x): x is string => typeof x === 'string');
     void this.refreshStatus();
     void this.refreshDocsRuns();
     void this.loadTags();
@@ -744,7 +743,7 @@ class VaultStore {
       this.activeHeadingId = '';
       try {
         this.flushDraft(); // a debounced draft of this note must be on disk first
-        const saved = JSON.parse(lsGet(this.draftKey(id, path)) ?? 'null');
+        const saved = safeJsonParseObject<{ content?: unknown; hash?: unknown }>(lsGet(this.draftKey(id, path)), {});
         if (saved && typeof saved.content === 'string' && saved.content !== n.raw) {
           this.draft = saved.content;
           this.dirty = true;
@@ -870,8 +869,7 @@ class VaultStore {
 
   private async restoreView(): Promise<void> {
     if (!this.current) return;
-    let saved: { tabs?: unknown; active?: unknown; mode?: unknown; graphLocal?: unknown; historyPath?: unknown; historySince?: unknown } = {};
-    try { saved = JSON.parse(lsGet(this.viewKey()) ?? '{}'); } catch { /* start clean */ }
+    const saved = safeJsonParseObject<{ tabs?: unknown; active?: unknown; mode?: unknown; graphLocal?: unknown; historyPath?: unknown; historySince?: unknown }>(lsGet(this.viewKey()), {});
     const tabs = (Array.isArray(saved.tabs) ? saved.tabs : []).filter((t): t is VaultTab =>
       !!t && typeof t === 'object' && ((t as VaultTab).kind === 'note' || (t as VaultTab).kind === 'file') && typeof (t as VaultTab).path === 'string');
     this.tabs = tabs;

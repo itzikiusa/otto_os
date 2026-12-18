@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Workspace Target & Remote SSH Development modal for the Otto Full IDE.
   // Switches seamlessly between Local Workspaces and saved SSH hosts from Connections,
   // with live remote directory browsing via `/ide/fs/tree?kind=ssh&connection_id=...`.
@@ -488,7 +489,7 @@
                     placeholder="/home/deploy/app"
                     bind:value={remotePath}
                     onkeydown={(e) => {
-                      if (e.key === 'Enter' && !e.isComposing) {
+                      if (e.key === 'Enter' && !isImeComposing(e)) {
                         e.preventDefault();
                         void browseRemoteDirectory();
                       }

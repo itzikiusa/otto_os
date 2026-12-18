@@ -71,7 +71,7 @@
   let pickingFile = $state(false);
   let importing = $state(false);
   // Streamed result: the final {done…}/{error} line, surfaced in the live region.
-  let progress = $state<ImportResult | null>(null);
+  let progress = $state.raw<ImportResult | null>(null);
   // In-flight stream controller — the footer Cancel aborts it while importing.
   let importAbort: AbortController | null = null;
   function cleanupImport(): void {

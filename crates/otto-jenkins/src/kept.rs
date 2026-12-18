@@ -130,16 +130,31 @@ pub async fn put(c: &JenkinsClient, key: &str, body: &[u8], immutable: bool) {
     if !immutable && is_build(group) && sealed(c, group).is_some() {
         return;
     }
-    let mut raw = format!("{} {key}\n", u8::from(immutable)).into_bytes();
+    let prefix = format!("{} {key}\n", u8::from(immutable));
+    let mut raw = Vec::with_capacity(prefix.len().saturating_add(body.len()));
+    raw.extend_from_slice(prefix.as_bytes());
     raw.extend_from_slice(body);
-    let tmp = path.with_extension("tmp");
+    let seq = PUTS.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
     if let Some(dir) = path.parent() {
-        let _ = tokio::fs::create_dir_all(dir).await;
+        if let Err(e) = tokio::fs::create_dir_all(dir).await {
+            tracing::debug!(error = %e, dir = %dir.display(), "jenkins kept: create_dir_all failed");
+            return;
+        }
     }
-    if tokio::fs::write(&tmp, &raw).await.is_ok() {
-        let _ = tokio::fs::rename(&tmp, &path).await;
+    match tokio::fs::write(&tmp, &raw).await {
+        Ok(()) => {
+            if let Err(e) = tokio::fs::rename(&tmp, &path).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                tracing::debug!(error = %e, path = %path.display(), "jenkins kept: rename failed");
+            }
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            tracing::debug!(error = %e, path = %tmp.display(), "jenkins kept: write failed");
+        }
     }
-    if PUTS.fetch_add(1, Ordering::Relaxed) % PRUNE_EVERY == PRUNE_EVERY - 1 {
+    if seq % PRUNE_EVERY == PRUNE_EVERY - 1 {
         tokio::task::spawn_blocking(prune);
     }
 }
@@ -171,8 +186,33 @@ pub fn seal(c: &JenkinsClient, build: &str, started: i64) {
         Some(_) => drop_group(c, build),
         None => {}
     }
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join("sealed"), started.to_string());
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(error = %e, dir = %dir.display(), "jenkins kept: create_dir_all failed");
+        return;
+    }
+    // Atomic write via same-directory temp file + sync + rename.
+    let sealed_path = dir.join("sealed");
+    let seq = PUTS.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("sealed.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(started.to_string().as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    match write_res {
+        Ok(()) => {
+            if let Err(e) = std::fs::rename(&tmp, &sealed_path) {
+                let _ = std::fs::remove_file(&tmp);
+                tracing::warn!(error = %e, path = %sealed_path.display(), "jenkins kept: seal rename failed");
+            }
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            tracing::warn!(error = %e, path = %tmp.display(), "jenkins kept: seal write failed");
+        }
+    }
 }
 
 /// Remove copies older than [`MAX_AGE`], then the oldest past [`CAP_BYTES`].

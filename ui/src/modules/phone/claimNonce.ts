@@ -2,6 +2,7 @@
 // sessionStorage so a reload (or a lost claim response) retries the SAME
 // idempotent claim instead of burning the one-time code with a fresh nonce.
 // Plain-Node importable for unit tests.
+import { safeJsonParseObject } from '../../lib/safeJson.ts';
 import { newId } from '../../lib/id.ts';
 
 export type NonceStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -23,7 +24,7 @@ export function claimNonceFor(code: string, s?: NonceStorage | null, make: () =>
   try {
     const raw = st?.getItem(KEY);
     if (raw) {
-      const v = JSON.parse(raw) as { code?: unknown; nonce?: unknown };
+      const v = safeJsonParseObject<{ code?: unknown; nonce?: unknown }>(raw, {});
       if (v && v.code === code && typeof v.nonce === 'string' && v.nonce.length >= 16) return v.nonce;
     }
   } catch {

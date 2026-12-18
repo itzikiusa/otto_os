@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Quick Mongo filter bar: type a `{ field: value }` object, press Enter, and
   // the active `db.<coll>.find(...)` is rewritten with it (Replace = new
   // filter, AND = merged into the existing one) and run — the one-line answer
@@ -97,7 +98,7 @@
   }
 
   function onKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && !e.isComposing) {
+    if (e.key === 'Enter' && !isImeComposing(e)) {
       e.preventDefault();
       submit();
     } else if (e.key === 'Escape' && text) {

@@ -112,7 +112,7 @@
     const minTop =
       caretSide === 'top' ? EDGE : Math.max(2, Math.min(EDGE, r.top + r.height / 2 - CARET_MIN));
     top = Math.min(Math.max(top, minTop), Math.max(minTop, vh - EDGE - 200));
-    const maxHeight = Math.min(vh * 0.72, vh - top - EDGE);
+    const maxHeight = Math.max(40, Math.min(vh * 0.72, vh - top - EDGE));
     const anchor =
       caretSide === 'top' ? r.left + r.width / 2 - left : r.top + r.height / 2 - top;
     pos = { top, left, width, maxHeight, anchor };

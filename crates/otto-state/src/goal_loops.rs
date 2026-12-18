@@ -762,17 +762,18 @@ impl GoalLoopsRepo {
         if loops.is_empty() {
             return Ok(loops);
         }
-        let now = fmt(Utc::now());
+        let now_dt = Utc::now();
+        let now = fmt(now_dt);
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(dberr("begin goal-loop boot sweep"))?;
         for l in &loops {
             let elapsed = l
                 .run_started_at
-                .map(|started| interrupted_window_secs(started, l.updated_at, Utc::now()))
+                .map(|started| interrupted_window_secs(started, l.updated_at, now_dt))
                 .unwrap_or(0);
-            let mut tx = self
-                .pool
-                .begin()
-                .await
-                .map_err(dberr("begin goal-loop boot sweep"))?;
             sqlx::query(
                 "UPDATE goal_loops SET status = 'paused', error = ?,
                  elapsed_secs = elapsed_secs + ?, run_started_at = NULL,
@@ -786,19 +787,27 @@ impl GoalLoopsRepo {
             .execute(&mut *tx)
             .await
             .map_err(dberr("fail running goal loop"))?;
-            sqlx::query(
-                "UPDATE goal_loop_iterations SET status = 'error', finished_at = COALESCE(finished_at, ?)
-                 WHERE loop_id = ? AND status NOT IN ('done','error','stopped')",
-            )
-            .bind(&now)
-            .bind(&l.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("fail running goal-loop iterations"))?;
-            tx.commit()
-                .await
-                .map_err(dberr("commit goal-loop boot sweep"))?;
         }
+        // Batch iteration status updates across all interrupted loops (chunks of 400).
+        for chunk in loops.chunks(400) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "UPDATE goal_loop_iterations SET status = 'error', finished_at = COALESCE(finished_at, ",
+            );
+            qb.push_bind(&now);
+            qb.push(") WHERE status NOT IN ('done','error','stopped') AND loop_id IN (");
+            let mut sep = qb.separated(", ");
+            for l in chunk {
+                sep.push_bind(&l.id);
+            }
+            qb.push(")");
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("fail running goal-loop iterations"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(dberr("commit goal-loop boot sweep"))?;
         Ok(loops)
     }
 }

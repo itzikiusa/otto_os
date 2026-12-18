@@ -4,6 +4,7 @@
 </script>
 
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   import { safeJsonParse } from '../../lib/safeJson';
   import { tick, type Snippet } from 'svelte';
   import { rowMenu } from '../../lib/rowMenu';
@@ -219,7 +220,7 @@
   }
 
   // Flatten the visible tree for the windowed list (only ~viewport rows mount).
-  let folded = $state<Record<string, boolean>>({});
+  let folded = $state.raw<Record<string, boolean>>({});
   $effect(() => { void query; void methodFilter; folded = {}; });
   const rows = $derived.by(() => {
     const out: Row[] = [];
@@ -277,7 +278,7 @@
     if (first?.kind !== 'req') return;
     jumpIndex = index;
     jumpVersion++;
-    if (e.key === 'Enter') return openRequest(first.r);
+    if (e.key === 'Enter' && !isImeComposing(e)) return openRequest(first.r);
     await tick();
     treeEl?.querySelector<HTMLButtonElement>('.req-open')?.focus({ preventScroll: true });
   }

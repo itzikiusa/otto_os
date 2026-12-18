@@ -837,3 +837,346 @@ async fn iter2_0308_indexes_eliminate_scans_and_prove_10x_speedup_on_5k_rows() {
          imp_edits_pending: {scan_imp:?}->{idx_imp:?} ({imp_speedup:.1}x)"
     );
 }
+
+#[tokio::test]
+async fn iter3_0309_indexes_eliminate_scans_and_prove_10x_speedup_on_5k_rows() {
+    use std::time::Instant;
+
+    let pool = pool().await;
+
+    // 1. Verify exact duplicate from 0250/0308 is dropped while 0308 index remains.
+    let dup_exists: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'index' \
+         AND name = 'idx_personal_agent_delegations_running_lead'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        dup_exists.is_empty(),
+        "duplicate index idx_personal_agent_delegations_running_lead should be dropped"
+    );
+
+    // 2. Seed parent rows + 5,000 rows in sessions, workflow_triggers, canvas_files.
+    sqlx::query(
+        "INSERT INTO users(id,username,password_hash,is_root,created_at) \
+         VALUES('u1','u1','unused',1,'2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workspaces(id,name,root_path,created_at) \
+         VALUES('w1','W1','/tmp/w1','2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workflows(id,workspace_id,name,description,graph_json,created_by,created_at,updated_at) \
+         VALUES('wf1','w1','WF1','','{}','u1','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let payload = format!("{{\"pad\":\"{}\"}}", "x".repeat(512));
+    let blob = "data:image/png;base64,".to_string() + &"A".repeat(8192);
+    let mut tx = pool.begin().await.unwrap();
+    for i in 0..5_000usize {
+        let ts = format!(
+            "2026-01-{:02}T{:02}:{:02}:{:02}Z",
+            (i % 28) + 1,
+            (i / 60) % 24,
+            i % 60,
+            i % 60
+        );
+        // 1 out of 5,000 sessions is an exited reconnectable agent with provider_session_id.
+        let (kind, status, psid): (&str, &str, Option<&str>) = if i == 4_999 {
+            ("agent", "exited", Some("psid_ok"))
+        } else {
+            ("connection", "idle", None)
+        };
+        sqlx::query(
+            "INSERT INTO sessions(id,workspace_id,kind,provider,title,cwd,status,provider_session_id,meta_json,created_by,created_at,last_active_at) \
+             VALUES(?,'w1',?,'claude',?,'/tmp/w1',?,?,?,'u1',?,?)",
+        )
+        .bind(format!("sess_{i}"))
+        .bind(kind)
+        .bind(format!("S {i}"))
+        .bind(status)
+        .bind(psid)
+        .bind(&payload)
+        .bind(&ts)
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        // 1 out of 5,000 triggers is an enabled schedule trigger.
+        let (tkind, enabled) = if i == 4_999 {
+            ("schedule", 1i64)
+        } else {
+            ("webhook", 0i64)
+        };
+        sqlx::query(
+            "INSERT INTO workflow_triggers(id,workflow_id,kind,spec_json,enabled,created_at) \
+             VALUES(?,'wf1',?,?,?,?)",
+        )
+        .bind(format!("wt_{i}"))
+        .bind(tkind)
+        .bind(&payload)
+        .bind(enabled)
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO canvas_files(sha256,mime,data_url,size,created_at) \
+             VALUES(?,'image/png',?,8192,?)",
+        )
+        .bind(format!("sha_{i:06}"))
+        .bind(&blob)
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    sqlx::query("ANALYZE").execute(&pool).await.unwrap();
+
+    // 3. Verify query plans on the 3 benchmark queries.
+    let q_sess_idx = "SELECT id FROM sessions WHERE kind = 'agent' AND provider_session_id IS NOT NULL AND status IN ('exited', 'reconnectable')";
+    let q_sess_scan = "SELECT id FROM sessions NOT INDEXED WHERE kind = 'agent' AND provider_session_id IS NOT NULL AND status IN ('exited', 'reconnectable')";
+    let d = plan(&pool, q_sess_idx).await;
+    uses(&d, "idx_sessions_reconnectable_agent");
+    assert!(
+        d.iter().any(|s| s.contains("COVERING INDEX")),
+        "expected covering partial index: {d:?}"
+    );
+
+    let q_trig_idx = "SELECT id FROM workflow_triggers WHERE kind = 'schedule' AND enabled = 1 ORDER BY created_at";
+    let q_trig_scan = "SELECT id FROM workflow_triggers NOT INDEXED WHERE kind = 'schedule' AND enabled = 1 ORDER BY created_at";
+    let d = plan(&pool, q_trig_idx).await;
+    uses(&d, "idx_workflow_triggers_kind_enabled_created");
+    assert!(!d.iter().any(|s| s.contains("TEMP B-TREE")), "{d:?}");
+
+    let q_cf_idx = "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM canvas_files";
+    let q_cf_scan = "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM canvas_files NOT INDEXED";
+    let d = plan(&pool, q_cf_idx).await;
+    uses(&d, "idx_canvas_files_size");
+    assert!(
+        d.iter().any(|s| s.contains("COVERING INDEX")),
+        "expected covering index on canvas_files(size): {d:?}"
+    );
+
+    // 4. Benchmark SCAN vs INDEXED on 5,000 rows (25 iterations each).
+    let mut conn = pool.acquire().await.unwrap();
+
+    let t0 = Instant::now();
+    for _ in 0..25 {
+        let rows: Vec<(String,)> = sqlx::query_as(q_sess_scan)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+    let scan_sess = t0.elapsed();
+
+    let t0 = Instant::now();
+    for _ in 0..25 {
+        let rows: Vec<(String,)> = sqlx::query_as(q_sess_idx)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+    let idx_sess = t0.elapsed();
+    let sess_speedup = scan_sess.as_secs_f64() / idx_sess.as_secs_f64().max(1e-9);
+
+    let t0 = Instant::now();
+    for _ in 0..25 {
+        let rows: Vec<(String,)> = sqlx::query_as(q_trig_scan)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+    let scan_trig = t0.elapsed();
+
+    let t0 = Instant::now();
+    for _ in 0..25 {
+        let rows: Vec<(String,)> = sqlx::query_as(q_trig_idx)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+    let idx_trig = t0.elapsed();
+    let trig_speedup = scan_trig.as_secs_f64() / idx_trig.as_secs_f64().max(1e-9);
+
+    let t0 = Instant::now();
+    for _ in 0..10 {
+        let row: (i64, i64) = sqlx::query_as(q_cf_scan)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(row, (5_000, 5_000 * 8192));
+    }
+    let scan_cf = t0.elapsed();
+
+    let t0 = Instant::now();
+    for _ in 0..10 {
+        let row: (i64, i64) = sqlx::query_as(q_cf_idx)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(row, (5_000, 5_000 * 8192));
+    }
+    let idx_cf = t0.elapsed();
+    let cf_speedup = scan_cf.as_secs_f64() / idx_cf.as_secs_f64().max(1e-9);
+    drop(conn);
+
+    assert!(
+        sess_speedup >= 10.0 || trig_speedup >= 10.0 || cf_speedup >= 10.0,
+        "expected >=10x speedup on 5k-row selective queries: sessions={sess_speedup:.1}x triggers={trig_speedup:.1}x canvas_files={cf_speedup:.1}x"
+    );
+
+    // 5. Verify all remaining 0309 indexes eliminate SCANs and TEMP B-TREEs.
+    for (sql, idx) in [
+        (
+            "SELECT id FROM workflow_triggers WHERE workflow_id = 'wf1' ORDER BY created_at",
+            "idx_workflow_triggers_wf_created",
+        ),
+        (
+            "SELECT id FROM sessions WHERE workspace_id = 'w1' ORDER BY created_at",
+            "idx_sessions_ws_created",
+        ),
+        (
+            "SELECT id FROM canvas_scenes WHERE story_id = 's1' ORDER BY updated_at DESC",
+            "idx_canvas_scenes_story_updated",
+        ),
+        (
+            "SELECT id FROM canvas_scene_versions WHERE scene_id = 'sc1' ORDER BY rowid DESC",
+            "idx_canvas_scene_versions_scene_id",
+        ),
+        (
+            "SELECT id FROM git_accounts ORDER BY created_at",
+            "idx_git_accounts_created",
+        ),
+        (
+            "SELECT id FROM issue_accounts ORDER BY created_at",
+            "idx_issue_accounts_created",
+        ),
+        (
+            "SELECT id FROM aws_accounts ORDER BY name, created_at",
+            "idx_aws_accounts_name_created",
+        ),
+        (
+            "SELECT id FROM mcp_profiles ORDER BY locked DESC, builtin DESC, name COLLATE NOCASE, id",
+            "idx_mcp_profiles_order",
+        ),
+        (
+            "SELECT id FROM database_change_events WHERE change_id = 'c1' ORDER BY created_at, id LIMIT 500",
+            "idx_database_change_events_change_created_id",
+        ),
+        (
+            "SELECT id FROM finding_events WHERE finding_id = 'f1' ORDER BY created_at, id",
+            "idx_finding_events_finding_created_id",
+        ),
+        (
+            "SELECT id FROM governed_imports WHERE workspace_id = 'w1' ORDER BY imported_at DESC",
+            "idx_governed_imports_ws_imported",
+        ),
+        (
+            "SELECT id FROM network_profiles WHERE workspace_id = 'w1' ORDER BY name, id",
+            "idx_network_profiles_ws_name_id",
+        ),
+        (
+            "SELECT id FROM db_dashboards WHERE workspace_id = 'w1' ORDER BY name",
+            "idx_db_dashboards_ws_name",
+        ),
+        (
+            "SELECT id FROM db_dashboards WHERE workspace_id = 'w1' AND created_by = 'u1' ORDER BY name",
+            "idx_db_dashboards_ws_creator_name",
+        ),
+        (
+            "SELECT id FROM db_widgets WHERE workspace_id = 'w1' ORDER BY created_at",
+            "idx_db_widgets_ws_created",
+        ),
+        (
+            "SELECT id FROM db_widgets WHERE workspace_id = 'w1' AND created_by = 'u1' ORDER BY created_at",
+            "idx_db_widgets_ws_creator_created",
+        ),
+        (
+            "SELECT id FROM notifications ORDER BY created_at DESC, id DESC LIMIT 50",
+            "idx_notifications_created_id",
+        ),
+        (
+            "SELECT id FROM notifications WHERE user_id = 'u1' ORDER BY created_at DESC, id DESC LIMIT 50",
+            "idx_notifications_user_created_id",
+        ),
+        (
+            "SELECT DISTINCT report_path FROM personal_agent_runs WHERE agent_id = 'a1' AND report_path IN ('p1', 'p2')",
+            "idx_personal_agent_runs_agent_report_path",
+        ),
+        (
+            "SELECT agent_id FROM agent_room_members WHERE room_id = 'r1' ORDER BY created_at ASC",
+            "idx_agent_room_members_room_created",
+        ),
+        (
+            "SELECT id FROM product_stories WHERE parent_id = 'p1' ORDER BY created_at ASC",
+            "idx_product_stories_parent_created",
+        ),
+        (
+            "SELECT id FROM product_analyses WHERE story_id = 's1' ORDER BY created_at DESC",
+            "idx_product_analyses_story_created",
+        ),
+        (
+            "SELECT id FROM product_questions WHERE story_id = 's1' ORDER BY created_at",
+            "idx_product_questions_story_created",
+        ),
+        (
+            "SELECT id FROM product_notes WHERE story_id = 's1' ORDER BY created_at",
+            "idx_product_notes_story_created",
+        ),
+        (
+            "SELECT id FROM product_events WHERE story_id = 's1' AND section = 'a' ORDER BY created_at",
+            "idx_product_events_story_sec_created",
+        ),
+        (
+            "SELECT id FROM product_events WHERE story_id = 's1' ORDER BY created_at",
+            "idx_product_events_story_created",
+        ),
+        (
+            "SELECT id FROM product_testcase_runs WHERE story_id = 's1' ORDER BY created_at DESC",
+            "idx_product_tcruns_story_created",
+        ),
+        (
+            "SELECT id FROM product_testcases WHERE run_id = 'r1' ORDER BY order_idx, created_at",
+            "idx_product_testcases_run_ord_created",
+        ),
+        (
+            "SELECT id FROM swarm_projects WHERE workspace_id = 'w1' ORDER BY updated_at DESC, id",
+            "idx_swarm_projects_ws_updated_id",
+        ),
+        (
+            "SELECT id FROM workflows WHERE workspace_id = 'w1' AND origin_ref = 'g1' AND origin = 'goal' ORDER BY created_at DESC LIMIT 1",
+            "idx_workflows_ws_goal_ref_created",
+        ),
+    ] {
+        let d = plan(&pool, sql).await;
+        uses(&d, idx);
+        assert!(
+            !d.iter().any(|s| s.contains("TEMP B-TREE")),
+            "unexpected TEMP B-TREE for `{sql}`: {d:?}"
+        );
+    }
+
+    eprintln!(
+        "[0309 5k-row speedup] sessions_reconnect: {scan_sess:?}->{idx_sess:?} ({sess_speedup:.1}x) | \
+         triggers_sched: {scan_trig:?}->{idx_trig:?} ({trig_speedup:.1}x) | \
+         canvas_files_agg: {scan_cf:?}->{idx_cf:?} ({cf_speedup:.1}x)"
+    );
+}

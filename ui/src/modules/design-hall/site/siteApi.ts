@@ -4,6 +4,7 @@
 // themes it, the 3D artifacts it embeds, the images it shows).
 // Contract: docs/contracts/api.md § "Site Studio".
 
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 import { api, authedResponse, authedText } from '../../../lib/api/client';
 import * as design from '../../../lib/api/design';
 import type {
@@ -119,7 +120,7 @@ export async function resolveBrand(opts: { projectKitId: string | null; docBrand
       const text = d.content == null || d.content_truncated
         ? (await design.fetchContent(kitId, { asText: true, version })).text
         : d.content;
-      parsed = text ? JSON.parse(text) : null;
+      parsed = text ? safeJsonParse(text, null) : null;
     } catch {
       parsed = null;
     }

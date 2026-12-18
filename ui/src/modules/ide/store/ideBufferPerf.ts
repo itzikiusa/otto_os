@@ -352,10 +352,9 @@ export class IdeBufferPerfController {
     return prev.seq;
   }
   cancelHiddenLoads(host: IdeBufferHost): void {
-    for (const map of [this.gutterJobs, this.symbolJobs]) {
-      for (const p of [...map.keys()]) {
-        if (p !== host.activePath && p !== host.splitPath && host.tabs.some((t) => t.path === p)) this.cancelJob(map, p);
-      }
+    const openTabPaths = new Set(host.tabs.map((t) => t.path));
+    for (const map of [this.gutterJobs, this.symbolJobs]) for (const p of [...map.keys()]) {
+      if (p !== host.activePath && p !== host.splitPath && openTabPaths.has(p)) this.cancelJob(map, p);
     }
   }
   evictPaths(host: IdeBufferHost, paths: Iterable<string>, clearProblems = true): void {

@@ -19,14 +19,29 @@ const parentOf = (r: ThreadRow): string | null => {
 /** The open (not closed) threads opened from `id`, their own children
  *  included, each once, nearest first. */
 export function openDescendants<R extends ThreadRow>(rows: readonly R[], id: string): R[] {
+  const childrenByParent = new Map<string, R[]>();
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const p = parentOf(r);
+    if (!p) continue;
+    let list = childrenByParent.get(p);
+    if (!list) {
+      list = [];
+      childrenByParent.set(p, list);
+    }
+    list.push(r);
+  }
   const out: R[] = [];
   const seen = new Set([id]);
   let frontier = [id];
   while (frontier.length) {
     const next: string[] = [];
-    for (const r of rows) {
-      const p = parentOf(r);
-      if (p && frontier.includes(p) && !seen.has(r.id)) {
+    for (let i = 0; i < frontier.length; i++) {
+      const kids = childrenByParent.get(frontier[i]);
+      if (!kids) continue;
+      for (let j = 0; j < kids.length; j++) {
+        const r = kids[j];
+        if (seen.has(r.id)) continue;
         seen.add(r.id);
         next.push(r.id);
         if (r.status !== 'closed') out.push(r);

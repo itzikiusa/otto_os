@@ -737,6 +737,8 @@ impl McpToolsRepo {
                 },
             );
         }
+        let mut to_insert: Vec<(String, &DiscoveredTool, String, String, bool, String)> =
+            Vec::new();
         for t in tools {
             let schema = serde_json::to_string(&t.input_schema).unwrap_or_else(|_| "{}".into());
             let annot = serde_json::to_string(&t.annotations).unwrap_or_else(|_| "{}".into());
@@ -782,21 +784,39 @@ impl McpToolsRepo {
                     } else {
                         (false, String::new())
                     };
-                    sqlx::query(
-                        "INSERT INTO mcp_tools (id, server_id, name, title, description, input_schema_json, annotations_json, risk_label, injection_risk, mutating, supports_dry_run, enabled, require_approval, risk_overridden, reviewed_hash, created_at, updated_at)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
-                    )
-                    .bind(new_id()).bind(server_id).bind(&t.name).bind(&t.title).bind(&t.description)
-                    .bind(&schema).bind(&annot).bind(&t.risk_label).bind(&t.injection_risk)
-                    .bind(t.mutating as i64).bind(t.supports_dry_run as i64)
-                    .bind(enabled as i64)
-                    // Dangerous tools default to require_approval on first discovery.
-                    .bind((t.risk_label == "dangerous") as i64)
-                    .bind(&reviewed)
-                    .bind(&now).bind(&now)
-                    .execute(&mut *tx).await.map_err(dberr("insert mcp tool"))?;
+                    to_insert.push((new_id(), t, schema, annot, enabled, reviewed));
                 }
             }
+        }
+        // Batch new tool inserts (16 binds per row -> 50 rows = 800 binds < SQLite 999 limit).
+        for chunk in to_insert.chunks(50) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO mcp_tools (id, server_id, name, title, description, input_schema_json, annotations_json, risk_label, injection_risk, mutating, supports_dry_run, enabled, require_approval, risk_overridden, reviewed_hash, created_at, updated_at) ",
+            );
+            qb.push_values(chunk, |mut b, (id, t, schema, annot, enabled, reviewed)| {
+                b.push_bind(id)
+                    .push_bind(server_id)
+                    .push_bind(&t.name)
+                    .push_bind(&t.title)
+                    .push_bind(&t.description)
+                    .push_bind(schema)
+                    .push_bind(annot)
+                    .push_bind(&t.risk_label)
+                    .push_bind(&t.injection_risk)
+                    .push_bind(i64::from(t.mutating))
+                    .push_bind(i64::from(t.supports_dry_run))
+                    .push_bind(i64::from(*enabled))
+                    // Dangerous tools default to require_approval on first discovery.
+                    .push_bind(i64::from(t.risk_label == "dangerous"))
+                    .push("0")
+                    .push_bind(reviewed)
+                    .push_bind(&now)
+                    .push_bind(&now);
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("insert mcp tools"))?;
         }
         tx.commit().await.map_err(dberr("commit mcp tools"))?;
         Ok(())

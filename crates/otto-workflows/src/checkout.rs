@@ -364,20 +364,27 @@ impl CheckoutOutput {
 
     /// The step file: the rows as a table, then the final `repos.json`.
     pub fn step_file(&self) -> String {
-        let mut md = String::from(
+        use std::fmt::Write as _;
+        let mut md = String::with_capacity(256 + self.rows.len() * 128);
+        md.push_str(
             "| Repo | PR | Via | Source | Destination | Merge base | HEAD | Ahead | Files |\n\
              |---|---|---|---|---|---|---|---|---|\n",
         );
         for r in &self.rows {
-            let pr = match (r.pr, &r.url) {
-                (Some(n), Some(u)) => format!("[#{n}]({u})"),
-                (Some(n), None) => format!("#{n}"),
-                _ => "—".into(),
-            };
             let via = serde_json::to_value(r.via).ok();
-            md.push_str(&format!(
-                "| {} | {pr} | {} | {} | {} | {} | {} | {} | {} |\n",
-                r.repo,
+            let _ = write!(md, "| {} | ", r.repo);
+            match (r.pr, &r.url) {
+                (Some(n), Some(u)) => {
+                    let _ = write!(md, "[#{n}]({u})");
+                }
+                (Some(n), None) => {
+                    let _ = write!(md, "#{n}");
+                }
+                _ => md.push('—'),
+            }
+            let _ = writeln!(
+                md,
+                " | {} | {} | {} | {} | {} | {} | {} |",
                 via.as_ref().and_then(Value::as_str).unwrap_or_default(),
                 r.source,
                 r.dest,
@@ -385,16 +392,23 @@ impl CheckoutOutput {
                 short(&r.head),
                 r.ahead,
                 r.files_changed
-            ));
+            );
         }
         for u in &self.unresolved {
-            md.push_str(&format!("\n⚠ {}: {}", u.repo, u.reason));
+            let _ = write!(md, "\n⚠ {}: {}", u.repo, u.reason);
             if !u.candidates.is_empty() {
-                md.push_str(&format!(" ({})", u.candidates.join(", ")));
+                md.push_str(" (");
+                for (idx, c) in u.candidates.iter().enumerate() {
+                    if idx > 0 {
+                        md.push_str(", ");
+                    }
+                    md.push_str(c);
+                }
+                md.push(')');
             }
         }
         let repos = serde_json::to_string_pretty(&self.repos).unwrap_or_default();
-        md.push_str(&format!("\n\n`repos.json`:\n\n```json\n{repos}\n```\n"));
+        let _ = write!(md, "\n\n`repos.json`:\n\n```json\n{repos}\n```\n");
         md
     }
 }

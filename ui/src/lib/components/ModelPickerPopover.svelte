@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { createRafCoalescer } from '../rafCoalesce';
+  import { isImeComposing } from '../safeNum';
   import { safeJsonParse } from '../safeJson';
   // One model panel (T3 Code's composer model chip): a thin provider rail
   // (★ favorites, then each harness), the provider's models with search,
@@ -272,9 +274,11 @@
     window.addEventListener('keydown', onWinKey, true);
     // The panel grows after it opens (models load, the reasoning row appears for the picked
     // model): re-place on every size change so it never ends below the window.
-    const grown = typeof ResizeObserver === 'undefined' || !panelEl ? null : new ResizeObserver(() => place());
+    const schedulePlace = createRafCoalescer(place);
+    const grown = typeof ResizeObserver === 'undefined' || !panelEl ? null : new ResizeObserver(schedulePlace);
     if (grown && panelEl) grown.observe(panelEl);
     return () => {
+      schedulePlace.cancel();
       grown?.disconnect();
       window.removeEventListener('resize', onResize);
       window.removeEventListener('keydown', onWinKey, true);
@@ -288,7 +292,7 @@
   });
 
   function onSearchKeydown(e: KeyboardEvent): void {
-    if (e.isComposing || selectableItems.length === 0) return;
+    if (isImeComposing(e) || selectableItems.length === 0) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       const count = selectableItems.length;
@@ -299,7 +303,7 @@
       });
       return;
     }
-    if (e.key === 'Enter' && !e.isComposing) {
+    if (e.key === 'Enter' && !isImeComposing(e)) {
       const target = selectableItems[Math.min(Math.max(activeIdx, 0), selectableItems.length - 1)];
       if (target) {
         e.preventDefault();

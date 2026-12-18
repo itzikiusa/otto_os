@@ -1,4 +1,6 @@
 // Saved CloudWatch Logs Insights queries (per-account localStorage helper).
+import { safeJsonParseArray } from '../../lib/safeJson.ts';
+
 export interface SavedInsightsQuery {
   name: string;
   query: string;
@@ -6,9 +8,11 @@ export interface SavedInsightsQuery {
 
 export function readSavedQueries(key: string): SavedInsightsQuery[] {
   try {
-    const raw = localStorage.getItem(key);
-    const v = raw ? JSON.parse(raw) : [];
-    return Array.isArray(v) ? v.filter((x) => x && typeof x.name === 'string' && typeof x.query === 'string') : [];
+    const v = safeJsonParseArray<unknown>(localStorage.getItem(key), []);
+    return v.filter(
+      (x): x is SavedInsightsQuery =>
+        Boolean(x) && typeof x === 'object' && typeof (x as SavedInsightsQuery).name === 'string' && typeof (x as SavedInsightsQuery).query === 'string',
+    );
   } catch {
     return [];
   }

@@ -58,9 +58,15 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
     }
     let rel = req.repo.clone().unwrap_or_default();
     let Some(state) = repo.repos.get(&rel) else {
+        let mut names = String::new();
+        for (idx, key) in repo.repos.keys().enumerate() {
+            if idx > 0 {
+                names.push_str(", ");
+            }
+            names.push_str(key);
+        }
         return Err(Error::Invalid(format!(
-            "name the repository of this pull request, one of: {}",
-            repo.repos.keys().cloned().collect::<Vec<_>>().join(", ")
+            "name the repository of this pull request, one of: {names}"
         )));
     };
     let (root, base, clean_head) = (

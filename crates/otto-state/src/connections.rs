@@ -152,15 +152,18 @@ impl ConnectionsRepo {
         Ok(rows_to_connections(&rows))
     }
 
-    /// Record that a connection was opened right now (best-effort; ignores
-    /// errors so a missing column on a not-yet-migrated DB doesn't break opens).
+    /// Record that a connection was opened right now (best-effort; logs errors
+    /// at debug so a missing column on a not-yet-migrated DB doesn't break opens).
     pub async fn stamp_opened(&self, id: &Id) {
         let now = fmt(Utc::now());
-        let _ = sqlx::query("UPDATE connections SET last_opened_at = ? WHERE id = ?")
+        if let Err(e) = sqlx::query("UPDATE connections SET last_opened_at = ? WHERE id = ?")
             .bind(&now)
             .bind(id)
             .execute(&self.pool)
-            .await;
+            .await
+        {
+            tracing::debug!(connection_id = %id, error = %e, "connections: stamp_opened failed");
+        }
     }
 
     /// Toggle the `pinned` flag for a connection.

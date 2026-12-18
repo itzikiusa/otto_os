@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   // Integrated Git Log + File History / Blame view for the IDE bottom dock.
   // Reuses Otto's shared `DiffViewer.svelte`, `BlamePanel.svelte`, and `diff-load.ts`.
   import { api, isAbortError } from '../../../lib/api/client';
@@ -331,7 +332,7 @@
           dir="ltr"
           aria-label="Line number to jump to in editor"
           bind:value={jumpLineInput}
-          onkeydown={(e) => e.key === 'Enter' && !e.isComposing && jumpToEditorLine()}
+          onkeydown={(e) => e.key === 'Enter' && !isImeComposing(e) && jumpToEditorLine()}
         />
         <button type="button" class="btn small ghost" onclick={jumpToEditorLine}>
           <Icon name="external" size={12} />

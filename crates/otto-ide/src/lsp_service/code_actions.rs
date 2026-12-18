@@ -141,7 +141,7 @@ pub(crate) fn compute_minimal_text_edit(
     let mut rep_end = rep_bytes.len();
     while orig_end > prefix
         && rep_end > prefix
-        && orig_bytes[orig_end - 1] == rep_bytes[rep_end - 1]
+        && orig_bytes.get(orig_end - 1) == rep_bytes.get(rep_end - 1)
     {
         orig_end -= 1;
         rep_end -= 1;

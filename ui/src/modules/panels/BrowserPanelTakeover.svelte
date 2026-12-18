@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   import { tick } from 'svelte';
   import { focusOnMount } from '../../lib/focusOnMount';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -224,7 +225,7 @@
   }
 
   function popoverKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && !e.isComposing && (e.ctrlKey || e.metaKey)) addAnnotation();
+    if (e.key === 'Enter' && !isImeComposing(e) && (e.ctrlKey || e.metaKey)) addAnnotation();
   }
 
   async function sendToAgent(): Promise<void> {

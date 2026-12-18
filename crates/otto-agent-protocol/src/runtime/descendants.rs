@@ -48,7 +48,13 @@ pub(super) fn parse(table: &str) -> Vec<Row> {
             let pid = f.next()?.parse().ok()?;
             let ppid = f.next()?.parse().ok()?;
             let pgid = f.next()?.parse().ok()?;
-            let started = f.collect::<Vec<_>>().join(" ");
+            let mut started = String::new();
+            for (idx, part) in f.enumerate() {
+                if idx > 0 {
+                    started.push(' ');
+                }
+                started.push_str(part);
+            }
             (!started.is_empty()).then_some(Row {
                 pid,
                 ppid,

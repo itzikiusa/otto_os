@@ -423,7 +423,16 @@ pub(crate) fn parse_blocks(lines: &[String], depth: usize) -> Vec<Block> {
 
 /// Parse a list starting at `lines[start]`; returns it and the next line index.
 fn parse_list(lines: &[String], start: usize, depth: usize) -> (List, usize) {
-    let first = list_marker(&lines[start]).expect("caller checked the marker");
+    let Some(first) = lines.get(start).and_then(|l| list_marker(l)) else {
+        return (
+            List {
+                ordered: false,
+                start: 1,
+                items: Vec::new(),
+            },
+            start,
+        );
+    };
     let base = indent(&lines[start]);
     let mut list = List {
         ordered: first.ordered,
@@ -431,7 +440,7 @@ fn parse_list(lines: &[String], start: usize, depth: usize) -> (List, usize) {
         items: Vec::new(),
     };
     let mut i = start;
-    while let Some(m) = list_marker(&lines[i]) {
+    while let Some(m) = lines.get(i).and_then(|l| list_marker(l)) {
         let ind = indent(&lines[i]);
         if m.ordered != list.ordered || ind > base + 1 || ind + 1 < base {
             break;
@@ -454,7 +463,9 @@ fn parse_list(lines: &[String], start: usize, depth: usize) -> (List, usize) {
             }
             let ind_j = indent(l);
             if ind_j > base {
-                body.push(l[ind_j.min(m.content_col)..].to_string());
+                let cut = ind_j.min(m.content_col);
+                let tail = l.get(cut..).unwrap_or_else(|| l.trim_start());
+                body.push(tail.to_string());
             } else if !starts_block(lines, j) && body.last().is_some_and(|b| !b.trim().is_empty()) {
                 // Lazy paragraph continuation.
                 body.push(l.trim().to_string());
@@ -1042,5 +1053,20 @@ mod link_scheme_tests {
             "single-pass normalize took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn parse_list_handles_out_of_bounds_and_multibyte_continuations_safely() {
+        let lines = vec!["plain text".to_string()];
+        let (empty, next) = parse_list(&lines, 99, 0);
+        assert!(empty.items.is_empty());
+        assert_eq!(next, 99);
+        let (not_list, next2) = parse_list(&lines, 0, 0);
+        assert!(not_list.items.is_empty());
+        assert_eq!(next2, 0);
+
+        let md = "- item\n  🚀 multibyte continuation\n- second";
+        let blocks = parse_blocks(&normalize(md), 0);
+        assert_eq!(blocks.len(), 1);
     }
 }

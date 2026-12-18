@@ -1,4 +1,5 @@
 import { getCollator } from '../../lib/intlCache.ts';
+import { safeJsonParseObject } from '../../lib/safeJson.ts';
 import type { Repo, Session } from '../../lib/api/types';
 import type { InboxClass } from '../../lib/statusWords';
 
@@ -16,16 +17,12 @@ export function agentsInboxPrefsKey(userId: string | null | undefined): string {
 }
 
 export function parseAgentsInboxPreferences(raw: string | null): AgentsInboxPreferences {
-  try {
-    const saved = JSON.parse(raw ?? 'null') as Partial<AgentsInboxPreferences> | null;
-    return {
-      groupBy: saved?.groupBy === 'status' || saved?.groupBy === 'none' ? saved.groupBy : 'workspace',
-      collapsed: Array.isArray(saved?.collapsed) ? saved.collapsed.filter((id) => typeof id === 'string') : [],
-      hideThreads: saved?.hideThreads === true,
-    };
-  } catch {
-    return { groupBy: 'workspace', collapsed: [], hideThreads: false };
-  }
+  const saved = safeJsonParseObject<Record<string, unknown>>(raw, {});
+  return {
+    groupBy: saved.groupBy === 'status' || saved.groupBy === 'none' ? saved.groupBy : 'workspace',
+    collapsed: Array.isArray(saved.collapsed) ? saved.collapsed.filter((id): id is string => typeof id === 'string') : [],
+    hideThreads: saved.hideThreads === true,
+  };
 }
 
 /** Return structured runtime threads for the Agents inbox, or an empty list

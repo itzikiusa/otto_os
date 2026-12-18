@@ -124,12 +124,15 @@ fn load_config(app: &AppHandle) -> Config {
 /// lose every chord.
 fn save_config(app: &AppHandle, cfg: &Config) {
     let Some(dir) = config_dir(app) else { return };
-    let _ = fs::create_dir_all(&dir);
+    if let Err(e) = fs::create_dir_all(&dir) {
+        eprintln!("shortcuts: create_dir_all failed: {e}");
+        return;
+    }
     let path = dir.join("shortcuts.json");
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     if let Ok(raw) = serde_json::to_vec_pretty(cfg) {
-        if fs::write(&tmp, raw).is_ok() {
-            let _ = fs::rename(&tmp, &path);
+        if fs::write(&tmp, raw).is_err() || fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
         }
     }
 }

@@ -289,25 +289,47 @@ pub async fn assist(
         .await
         .unwrap_or_else(|e| format!("(schema unavailable — use ./q to introspect: {e})"));
     let active_db = node_label(node.as_deref());
-    let _ = tokio::fs::write(dir.join("SCHEMA.md"), &schema_md).await;
-    let _ = tokio::fs::write(
-        dir.join("CONTEXT.md"),
-        build_context_md(&conn.name, engine.as_str(), &active_db, &req.question, mode),
-    )
-    .await;
+    if let Err(e) =
+        otto_core::fs_atomic::write_atomic_async(&dir.join("SCHEMA.md"), schema_md.as_bytes()).await
+    {
+        tracing::warn!(assist_id = %assist_id, error = %e, "db_assist: write SCHEMA.md failed");
+    }
+    let context_md = build_context_md(&conn.name, engine.as_str(), &active_db, &req.question, mode);
+    if let Err(e) =
+        otto_core::fs_atomic::write_atomic_async(&dir.join("CONTEXT.md"), context_md.as_bytes())
+            .await
+    {
+        tracing::warn!(assist_id = %assist_id, error = %e, "db_assist: write CONTEXT.md failed");
+    }
     if mode == "investigate" {
         if let Some(rc) = req.result_context.as_deref() {
-            let _ = tokio::fs::write(dir.join("RESULT.md"), build_result_md(rc)).await;
+            let result_md = build_result_md(rc);
+            if let Err(e) = otto_core::fs_atomic::write_atomic_async(
+                &dir.join("RESULT.md"),
+                result_md.as_bytes(),
+            )
+            .await
+            {
+                tracing::warn!(assist_id = %assist_id, error = %e, "db_assist: write RESULT.md failed");
+            }
         }
     }
     let q_path = dir.join("q");
-    let _ =
-        write_private_executable(&q_path, &q_script_body(daemon_port(), &assist_id, &key)).await;
+    if let Err(e) =
+        write_private_executable(&q_path, &q_script_body(daemon_port(), &assist_id, &key)).await
+    {
+        tracing::warn!(assist_id = %assist_id, error = %e, "db_assist: write q helper failed");
+    }
 
     let dir_str = dir.to_string_lossy().to_string();
-    // RC1 fix: trust the dir BEFORE the turn so the PTY never stalls on the
-    // first-run folder-trust dialog.
-    otto_sessions::trust::ensure_trusted(&provider, &dir_str);
+    // RC1 fix: trust the dir BEFORE the turn (offloaded off the async worker) so
+    // the PTY never stalls on the first-run folder-trust dialog.
+    let trust_provider = provider.clone();
+    let trust_dir = dir_str.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        otto_sessions::trust::ensure_trusted(&trust_provider, &trust_dir);
+    })
+    .await;
 
     let answer_path = dir.join("ANSWER.sql");
     let note_path = dir.join("NOTE.txt");

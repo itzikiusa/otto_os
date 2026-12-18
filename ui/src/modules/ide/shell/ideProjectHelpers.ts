@@ -260,11 +260,13 @@ export function normalizeBreakpointsMap(
     if (!Array.isArray(list) || list.length === 0) continue;
     const normPath = resolvePath(rawKey);
     const merged = [...(out[normPath] ?? [])];
+    const seenLines = new Set(merged.map((x) => x.line));
     for (let i = 0; i < list.length; i++) {
       const bp = list[i];
       if (!bp || typeof bp.line !== 'number') continue;
       const line = Math.max(1, Math.floor(bp.line));
-      if (!merged.some((x) => x.line === line)) {
+      if (!seenLines.has(line)) {
+        seenLines.add(line);
         merged.push({ ...bp, path: normPath, line, enabled: bp.enabled !== false });
       }
     }

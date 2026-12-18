@@ -182,7 +182,7 @@ class Router {
    *  {@link setPrepare}), else null. The sidebar shows it as pending after a
    *  short delay (perf F7) — on a slow link a tap otherwise did nothing
    *  visible until the chunk arrived. */
-  pendingTarget: string[] | null = $state(null);
+  pendingTarget: string[] | null = $state.raw(null);
 
   /** navigation history of hashes; `index` points at the current entry. */
   private stack: string[] = $state([]);

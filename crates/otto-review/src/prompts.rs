@@ -120,7 +120,10 @@ where
     futures_util::future::join_all(prepared.iter().map(|(i, _, _, prompt)| {
         let path = crate::session::prompt_path(review_id, *i);
         async move {
-            let _ = tokio::fs::write(path, prompt).await;
+            if let Err(e) = otto_core::fs_atomic::write_atomic_async(&path, prompt.as_bytes()).await
+            {
+                tracing::warn!(review = %review_id, agent = *i, path = %path.display(), "could not write agent prompt file: {e}");
+            }
         }
     }))
     .await;

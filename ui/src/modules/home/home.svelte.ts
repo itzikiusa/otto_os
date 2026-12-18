@@ -6,6 +6,7 @@
 // through the daemon. WHICH space is active lives in the shared spaces store
 // (lib/stores/spaces.svelte.ts) so the floating bar's 01–04 and Home agree.
 
+import { safeJsonParseArray } from '../../lib/safeJson';
 import { HOME_KINDS, isHomeKind, kindDef, type HomeBoxKind } from '../../lib/home/kinds';
 import type { Feature } from '../../lib/api/types';
 import { spaces } from '../../lib/stores/spaces.svelte';
@@ -82,8 +83,8 @@ function loadViews(): HomeView[] {
   const raw = lsGet(LS.views);
   if (!raw) return [];
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
+    const parsed = safeJsonParseArray<unknown>(raw, []);
+    if (parsed.length === 0) return [];
     const views: HomeView[] = [];
     // Keyed lists and agent lookups require unique ids across the layout.
     const seen = new Set<string>();

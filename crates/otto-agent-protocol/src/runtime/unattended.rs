@@ -206,19 +206,33 @@ fn request_text(st: &State, r: &RuntimeRequest) -> (AttentionKind, String) {
 /// What a person answered, in words.
 fn answer_text(r: &RuntimeRequest) -> Option<String> {
     if let Some(answers) = &r.answers {
-        let line = |a: &QuestionAnswer| {
-            let (qid, v) = match a {
-                QuestionAnswer::Single { question_id, value } => (question_id, value.clone()),
-                QuestionAnswer::Multi {
-                    question_id,
-                    values,
-                } => (question_id, values.join(", ")),
-                QuestionAnswer::Text { question_id, text } => (question_id, text.clone()),
+        let mut out = String::with_capacity(answers.len() * 48);
+        for (idx, a) in answers.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            let qid = match a {
+                QuestionAnswer::Single { question_id, .. }
+                | QuestionAnswer::Multi { question_id, .. }
+                | QuestionAnswer::Text { question_id, .. } => question_id,
             };
             let q = r.questions.iter().find(|q| &q.id == qid);
-            format!("{}: {v}", q.map_or(qid.as_str(), |q| q.prompt.trim()))
-        };
-        return Some(answers.iter().map(line).collect::<Vec<_>>().join("\n"));
+            out.push_str(q.map_or(qid.as_str(), |q| q.prompt.trim()));
+            out.push_str(": ");
+            match a {
+                QuestionAnswer::Single { value, .. } => out.push_str(value),
+                QuestionAnswer::Text { text, .. } => out.push_str(text),
+                QuestionAnswer::Multi { values, .. } => {
+                    for (j, val) in values.iter().enumerate() {
+                        if j > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(val);
+                    }
+                }
+            }
+        }
+        return Some(out);
     }
     r.decision.map(|d| {
         match d {

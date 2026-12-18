@@ -59,11 +59,11 @@
   let catLoading = $state(false);
   let catError = $state('');
   let treeFilter = $state('');
-  let openDbs = $state<Record<string, boolean>>({});
-  let openTables = $state<Record<string, boolean>>({});
-  let tablesLoading = $state<Record<string, number>>({});
+  let openDbs = $state.raw<Record<string, boolean>>({});
+  let openTables = $state.raw<Record<string, boolean>>({});
+  let tablesLoading = $state.raw<Record<string, number>>({});
   /** A database whose table list failed: shown inline under it, with Retry. */
-  let tablesError = $state<Record<string, string>>({});
+  let tablesError = $state.raw<Record<string, string>>({});
 
   // Editor state — the SQL text is remembered per account. The view is
   // remounted per account (AwsPage {#key}s on account+service), so reading the
@@ -102,7 +102,7 @@
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   const running = $derived(qstate === 'QUEUED' || qstate === 'RUNNING' || submitting);
   /** Lazily loaded workgroup details (`${account.id}:${rq}:${wgName}`) so catalog startup skips 20 GetWorkGroup calls. */
-  let wgDetails = $state<Record<string, { output_location?: string | null; loaded: boolean }>>({});
+  let wgDetails = $state.raw<Record<string, { output_location?: string | null; loaded: boolean }>>({});
   const wgDetailKey = (name: string): string => `${account.id}:${rq}:${name}`;
   function workgroupLabel(w: AthenaWorkgroup): string {
     const d = wgDetails[wgDetailKey(w.name)];

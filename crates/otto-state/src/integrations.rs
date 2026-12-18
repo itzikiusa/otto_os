@@ -81,7 +81,9 @@ impl IntegrationsRepo {
     /// List all integrations for a workspace.
     pub async fn list(&self, workspace_id: &Id) -> Result<Vec<Integration>> {
         let rows = sqlx::query(
-            "SELECT * FROM workspace_integrations WHERE workspace_id = ? ORDER BY channel",
+            "SELECT workspace_id, channel, enabled, bot_token_ref, app_token_ref, allowed_users, \
+                    open_to_all, agent_reply, reply_instructions, channel_id, preferred_cli, updated_at \
+             FROM workspace_integrations WHERE workspace_id = ? ORDER BY channel",
         )
         .bind(workspace_id)
         .fetch_all(&self.pool)
@@ -95,7 +97,9 @@ impl IntegrationsRepo {
     /// Get one integration row including the token refs (internal use).
     async fn get_row(&self, workspace_id: &Id, channel: Channel) -> Result<Option<IntegrationRow>> {
         let result = sqlx::query(
-            "SELECT * FROM workspace_integrations WHERE workspace_id = ? AND channel = ?",
+            "SELECT workspace_id, channel, enabled, bot_token_ref, app_token_ref, allowed_users, \
+                    open_to_all, agent_reply, reply_instructions, channel_id, preferred_cli, updated_at \
+             FROM workspace_integrations WHERE workspace_id = ? AND channel = ?",
         )
         .bind(workspace_id)
         .bind(channel.as_str())
@@ -213,7 +217,9 @@ impl IntegrationsRepo {
     /// List all enabled integrations across ALL workspaces (used by ChannelManager on startup).
     pub async fn list_all_enabled(&self) -> Result<Vec<Integration>> {
         let rows = sqlx::query(
-            "SELECT * FROM workspace_integrations WHERE enabled = 1 ORDER BY workspace_id, channel",
+            "SELECT workspace_id, channel, enabled, bot_token_ref, app_token_ref, allowed_users, \
+                    open_to_all, agent_reply, reply_instructions, channel_id, preferred_cli, updated_at \
+             FROM workspace_integrations WHERE enabled = 1 ORDER BY workspace_id, channel",
         )
         .fetch_all(&self.pool)
         .await

@@ -433,8 +433,7 @@ impl IdePluginRegistry {
         }
         std::fs::create_dir_all(&dest)
             .map_err(|e| Error::Internal(format!("create plugin dir: {e}")))?;
-        let json = serde_json::to_string_pretty(&manifest)?;
-        std::fs::write(dest.join(MANIFEST_FILE), json)
+        crate::atomic_fs::atomic_write_json(&dest.join(MANIFEST_FILE), &manifest, true)
             .map_err(|e| Error::Internal(format!("write manifest: {e}")))?;
         Ok(manifest.slug)
     }
@@ -571,26 +570,17 @@ impl IdePluginRegistry {
 
     fn load_state(&self) -> PersistedPluginState {
         let state_path = self.plugins_dir.join(STATE_FILE);
-        std::fs::read_to_string(state_path)
+        std::fs::File::open(state_path)
             .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .and_then(|f| serde_json::from_reader(std::io::BufReader::new(f)).ok())
             .unwrap_or_default()
     }
 
     #[allow(clippy::disallowed_methods)]
     fn save_state(&self, state: &PersistedPluginState) -> Result<()> {
-        use std::io::Write;
-        std::fs::create_dir_all(&self.plugins_dir)
-            .map_err(|e| Error::Internal(format!("create ide-plugins dir: {e}")))?;
         let state_path = self.plugins_dir.join(STATE_FILE);
-        let raw = serde_json::to_string_pretty(state)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.plugins_dir)
-            .map_err(|e| Error::Internal(format!("create plugin state tmp: {e}")))?;
-        tmp.write_all(raw.as_bytes())
-            .map_err(|e| Error::Internal(format!("write plugin state tmp: {e}")))?;
-        let _ = tmp.as_file().sync_all();
-        tmp.persist(&state_path)
-            .map_err(|e| Error::Internal(format!("save plugin state: {}", e.error)))?;
+        crate::atomic_fs::atomic_write_json(&state_path, state, true)
+            .map_err(|e| Error::Internal(format!("save plugin state: {e}")))?;
         Ok(())
     }
 }

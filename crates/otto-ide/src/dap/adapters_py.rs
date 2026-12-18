@@ -88,9 +88,11 @@ pub(super) async fn resolve_python_adapter(
             .map(|c| format!("cell{c}"))
             .unwrap_or_else(|| "all".into());
         let py_path = nb_dir.join(format!("nb_{cell_suffix}_{h:016x}.py"));
-        tokio::fs::write(&py_path, &extracted).await.map_err(|e| {
-            Error::Internal(format!("could not write extracted notebook script: {e}"))
-        })?;
+        crate::atomic_fs::atomic_write_bytes_async(py_path.clone(), extracted.into_bytes())
+            .await
+            .map_err(|e| {
+                Error::Internal(format!("could not write extracted notebook script: {e}"))
+            })?;
         (py_path.to_string_lossy().into_owned(), rest_args)
     } else {
         (raw_program, req.launch.args.clone())

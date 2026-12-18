@@ -580,7 +580,7 @@ fn gradle_module_classpath(
 }}
 "#
     );
-    if let Err(e) = fs::write(&init_script, init_body) {
+    if let Err(e) = crate::atomic_fs::atomic_write_bytes(&init_script, init_body.as_bytes()) {
         return Some(Err(Error::Internal(format!(
             "write gradle classpath init script: {e}"
         ))));
@@ -1292,7 +1292,9 @@ pub(super) fn run_javac(
             first_lines(&combined)
         )));
     }
-    let _ = fs::write(&stamp_file, &stamp);
+    if let Err(e) = crate::atomic_fs::atomic_write_bytes(&stamp_file, stamp.as_bytes()) {
+        tracing::debug!(error = %e, path = %stamp_file.display(), "java workspace: failed to write javac stamp");
+    }
     Ok(())
 }
 

@@ -82,7 +82,7 @@
 
   // Step 2 — scan of one tool or a picked file.
   let activeSource = $state<ImportSource | null>(null);
-  let activeSourceStatus = $state<SourceStatus | null>(null);
+  let activeSourceStatus = $state.raw<SourceStatus | null>(null);
   let fileName = $state<string | null>(null);
   let fileInput = $state<HTMLInputElement | null>(null);
   let retryLoad: (() => Promise<ImportScanResult>) | null = null;
@@ -104,7 +104,7 @@
   let targets = $state<string[]>([]);
   /** A created row's environment: Production when its name or host reads as prod, so prod arrives guarded. */
   let envs = $state<Environment[]>([]);
-  let rowOutcomes = $state<Record<number, ImportRowOutcome>>({});
+  let rowOutcomes = $state.raw<Record<number, ImportRowOutcome>>({});
   let importBanner = $state('');
   let filterQuery = $state('');
   let targetSectionId = $state('');

@@ -303,7 +303,7 @@ pub async fn upload_attachment(
         .map_err(|e| ApiError(Error::Internal(format!("create attachment dir: {e}"))))?;
     let full = otto_core::paths::confine_join(ctx.data_dir(), &rel)
         .ok_or_else(|| ApiError(Error::Invalid(format!("unsafe story id {sid}"))))?;
-    tokio::fs::write(&full, &bytes)
+    otto_core::fs_atomic::write_atomic_async(&full, &bytes)
         .await
         .map_err(|e| ApiError(Error::Internal(format!("write attachment: {e}"))))?;
 
@@ -431,11 +431,25 @@ pub async fn serve_attachment(
     let file = tokio::fs::File::open(&full)
         .await
         .map_err(|_| ApiError(Error::NotFound(format!("attachment file {aid}"))))?;
-    let len = file
+    let opened_meta = file
         .metadata()
         .await
-        .map_err(|_| ApiError(Error::NotFound(format!("attachment file {aid}"))))?
-        .len();
+        .map_err(|_| ApiError(Error::NotFound(format!("attachment file {aid}"))))?;
+    if !opened_meta.is_file() {
+        return Err(ApiError(Error::Forbidden(
+            "attachment file must be a regular file".into(),
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (sym.dev(), sym.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return Err(ApiError(Error::Forbidden(
+                "attachment file changed during open".into(),
+            )));
+        }
+    }
+    let len = opened_meta.len();
     let stream = futures_util::stream::try_unfold(file, |mut f| async move {
         use tokio::io::AsyncReadExt;
         let mut buf = bytes::BytesMut::with_capacity(64 * 1024);

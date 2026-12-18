@@ -245,12 +245,17 @@ async fn metered_turn(
             "parent_tool_use_id": null,
         });
         // A CLI that died at start-up closes stdin; its stderr says why.
-        let _ = stdin.write_all(format!("{user}\n").as_bytes()).await;
-        let _ = stdin.flush().await;
+        if let Ok(mut wire) = serde_json::to_vec(&user) {
+            wire.push(b'\n');
+            if let Err(e) = stdin.write_all(&wire).await {
+                tracing::debug!(error = %e, "headless claude: stdin write failed (child may have exited early)");
+            }
+            let _ = stdin.flush().await;
+        }
         let mut streamed = String::new();
         let mut model = String::new();
         // Bytes, not `lines()`: one non-UTF-8 byte must not end the read.
-        let (mut out, mut buf) = (BufReader::new(stdout), Vec::new());
+        let (mut out, mut buf) = (BufReader::new(stdout), Vec::with_capacity(4096));
         // A line is capped: past it, the rest reads as junk lines and is skipped.
         while (&mut out)
             .take(MAX_LINE)
@@ -258,7 +263,10 @@ async fn metered_turn(
             .await
             .is_ok_and(|n| n > 0)
         {
-            let msg = serde_json::from_str::<Value>(&String::from_utf8_lossy(&buf));
+            let msg = match std::str::from_utf8(&buf) {
+                Ok(s) => serde_json::from_str::<Value>(s),
+                Err(_) => serde_json::from_str::<Value>(&String::from_utf8_lossy(&buf)),
+            };
             buf.clear();
             let Ok(msg) = msg else {
                 continue;
@@ -375,14 +383,24 @@ where
     Fut: std::future::Future<Output = Value> + Send + 'static,
 {
     use futures_util::StreamExt;
+    #[derive(serde::Serialize)]
+    struct DeltaLine<'a> {
+        delta: &'a str,
+    }
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let deltas = tx.clone();
     let turn = run(Box::new(move |t: &str| {
-        let _ = deltas.send(format!("{}\n", json!({ "delta": t })));
+        if let Ok(mut s) = serde_json::to_string(&DeltaLine { delta: t }) {
+            s.push('\n');
+            let _ = deltas.send(s);
+        }
     }));
     let last = async move {
         let line = turn.await;
-        let _ = tx.send(format!("{line}\n"));
+        if let Ok(mut s) = serde_json::to_string(&line) {
+            s.push('\n');
+            let _ = tx.send(s);
+        }
         None
     };
     let rx = futures_util::stream::unfold(rx, |mut rx| async move {

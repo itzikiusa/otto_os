@@ -381,34 +381,50 @@ fn notify(output: &mut impl Write, method: &str, params: Value) {
 fn write_message(output: &mut impl Write, msg: &Value) {
     let body = msg.to_string();
     // A closed stdout means the client is gone; the next read ends the loop.
-    let _ = write!(output, "Content-Length: {}\r\n\r\n{body}", body.len());
-    let _ = output.flush();
+    if let Err(e) =
+        write!(output, "Content-Length: {}\r\n\r\n{body}", body.len()).and_then(|()| output.flush())
+    {
+        tracing::debug!(error = %e, "jenkins lsp: write_message failed");
+    }
 }
 
+/// Maximum LSP JSON-RPC frame body size (32 MiB) to prevent OOM on malformed headers.
+const MAX_LSP_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
 /// One `Content-Length`-framed JSON message; `None` at the end of input.
-/// A frame whose body is not JSON is skipped.
+/// A frame whose body is not JSON or exceeds [`MAX_LSP_FRAME_BYTES`] is skipped/rejected.
 fn read_message(input: &mut impl BufRead) -> Option<Value> {
+    let mut line = String::new();
     loop {
         let mut len: Option<usize> = None;
         loop {
-            let mut line = String::new();
+            line.clear();
             if input.read_line(&mut line).ok()? == 0 {
                 return None;
             }
-            let line = line.trim_end();
-            if line.is_empty() {
+            let trimmed = line.trim_end();
+            if trimmed.is_empty() {
                 if len.is_some() {
                     break;
                 }
                 continue;
             }
-            if let Some((k, v)) = line.split_once(':') {
+            if let Some((k, v)) = trimmed.split_once(':') {
                 if k.eq_ignore_ascii_case("content-length") {
                     len = v.trim().parse().ok();
                 }
             }
         }
-        let mut body = vec![0u8; len?];
+        let body_len = len?;
+        if body_len > MAX_LSP_FRAME_BYTES {
+            tracing::warn!(
+                body_len,
+                max = MAX_LSP_FRAME_BYTES,
+                "jenkins lsp: rejecting oversized frame"
+            );
+            return None;
+        }
+        let mut body = vec![0u8; body_len];
         input.read_exact(&mut body).ok()?;
         if let Ok(v) = serde_json::from_slice(&body) {
             return Some(v);
@@ -501,6 +517,17 @@ mod tests {
             + "Content-Length: 3\r\n\r\nnot";
         assert_eq!(
             serve(&mut std::io::BufReader::new(input.as_bytes()), &mut out),
+            1
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn rejects_oversized_content_length_without_oom() {
+        let mut out = Vec::new();
+        let huge = format!("Content-Length: {}\r\n\r\n{{}}", MAX_LSP_FRAME_BYTES + 1);
+        assert_eq!(
+            serve(&mut std::io::BufReader::new(huge.as_bytes()), &mut out),
             1
         );
         assert!(out.is_empty());

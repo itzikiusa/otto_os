@@ -129,17 +129,23 @@ impl ProductAttachmentRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<Option<ProductAttachment>> {
-        let row = sqlx::query("SELECT * FROM product_attachments WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("get attachment"))?;
+        let row = sqlx::query(
+            "SELECT id, story_id, workspace_id, filename, mime, size_bytes, sha256, \
+                    storage_path, kind, source, meta_json, created_by, created_at, updated_at \
+             FROM product_attachments WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("get attachment"))?;
         row.as_ref().map(row_to_attachment).transpose()
     }
 
     pub async fn list_for_story(&self, story_id: &Id) -> Result<Vec<ProductAttachment>> {
         let rows = sqlx::query(
-            "SELECT * FROM product_attachments WHERE story_id = ? ORDER BY created_at ASC",
+            "SELECT id, story_id, workspace_id, filename, mime, size_bytes, sha256, \
+                    storage_path, kind, source, meta_json, created_by, created_at, updated_at \
+             FROM product_attachments WHERE story_id = ? ORDER BY created_at ASC",
         )
         .bind(story_id)
         .fetch_all(&self.pool)

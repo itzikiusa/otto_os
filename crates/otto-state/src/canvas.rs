@@ -714,15 +714,18 @@ impl CanvasRepo {
             // INSERT OR IGNOREd files, if new, go with it).
             return Ok(false);
         }
-        for sha in &ext.refs {
-            sqlx::query(
-                "INSERT OR IGNORE INTO canvas_version_files (version_id, sha256) VALUES (?, ?)",
-            )
-            .bind(vid)
-            .bind(sha)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("insert canvas version file"))?;
+        // Batch version-file references in chunks of 400 (800 binds < SQLite's 999 bind limit).
+        for chunk in ext.refs.chunks(400) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT OR IGNORE INTO canvas_version_files (version_id, sha256) ",
+            );
+            qb.push_values(chunk, |mut b, sha| {
+                b.push_bind(vid).push_bind(sha);
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("insert canvas version files"))?;
         }
         tx.commit().await.map_err(dberr("canvas snapshot commit"))?;
         Ok(true)

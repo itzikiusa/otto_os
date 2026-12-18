@@ -269,19 +269,33 @@ pub fn arg_str_allow_empty(args: &Value, key: &str) -> Result<String, Error> {
 /// {session_id:".."}` → `POST /api/v1/message`); those dots are encoded as
 /// `%252E`, which the route decodes to a literal, unmatched `%2E` id.
 /// Shared with the stdio bridge (`ottod mcp-tools`). Pure — unit-tested.
-pub fn seg(s: &str) -> String {
+fn push_seg(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     if !s.is_empty() && s.bytes().all(|b| b == b'.') {
-        return "%252E".repeat(s.len());
+        out.reserve(s.len() * 5);
+        for _ in 0..s.len() {
+            out.push_str("%252E");
+        }
+        return;
     }
-    let mut out = String::with_capacity(s.len());
+    out.reserve(s.len());
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
         }
     }
+}
+
+pub fn seg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_seg(&mut out, s);
     out
 }
 
@@ -311,16 +325,34 @@ pub fn u64_lenient(v: &Value) -> Option<u64> {
 /// bool, append `&key=value` (strings percent-encoded). Returns the string with
 /// the leading `&` stripped so callers can place it right after `?`.
 pub fn opt_query(args: &Value, pairs: &[(&str, &str)]) -> String {
+    use std::fmt::Write as _;
     let mut q = String::new();
     for (key, arg) in pairs {
         match args.get(arg) {
-            Some(Value::String(s)) if !s.is_empty() => q.push_str(&format!("&{key}={}", seg(s))),
-            Some(Value::Number(n)) => q.push_str(&format!("&{key}={n}")),
-            Some(Value::Bool(b)) => q.push_str(&format!("&{key}={b}")),
+            Some(Value::String(s)) if !s.is_empty() => {
+                if !q.is_empty() {
+                    q.push('&');
+                }
+                q.push_str(key);
+                q.push('=');
+                push_seg(&mut q, s);
+            }
+            Some(Value::Number(n)) => {
+                if !q.is_empty() {
+                    q.push('&');
+                }
+                let _ = write!(q, "{key}={n}");
+            }
+            Some(Value::Bool(b)) => {
+                if !q.is_empty() {
+                    q.push('&');
+                }
+                let _ = write!(q, "{key}={b}");
+            }
             _ => {}
         }
     }
-    q.trim_start_matches('&').to_string()
+    q
 }
 
 /// `otto.design_resolve_comment`'s `resolved`: true unless `false` (or the
@@ -393,24 +425,30 @@ impl SelfCall {
 fn issue_route(tool: &str, args: &Value) -> Result<SelfCall, Error> {
     Ok(match tool {
         "search_issues" => {
+            use std::fmt::Write as _;
             let acc = arg_str(args, "account_id")?;
-            let mut path = format!("/api/v1/issue/search?account_id={}", seg(&acc));
+            let mut path = String::with_capacity(64 + acc.len());
+            path.push_str("/api/v1/issue/search?account_id=");
+            push_seg(&mut path, &acc);
             if let Some(q) = args.get("query").and_then(Value::as_str) {
-                path.push_str(&format!("&q={}", seg(q)));
+                path.push_str("&q=");
+                push_seg(&mut path, q);
             }
             if let Some(p) = args
                 .get("project")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                path.push_str(&format!("&project={}", seg(p)));
+                path.push_str("&project=");
+                push_seg(&mut path, p);
             }
             if let Some(j) = args
                 .get("jql")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
-                path.push_str(&format!("&jql={}", seg(j)));
+                path.push_str("&jql=");
+                push_seg(&mut path, j);
             }
             // Linear IssueFilter: an object, or the same JSON already as text.
             let filter = match args.get("filter") {
@@ -419,13 +457,14 @@ fn issue_route(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 _ => None,
             };
             if let Some(f) = filter {
-                path.push_str(&format!("&filter={}", seg(&f)));
+                path.push_str("&filter=");
+                push_seg(&mut path, &f);
             }
             if let Some(n) = args.get("start_at").and_then(u64_lenient) {
-                path.push_str(&format!("&start_at={n}"));
+                let _ = write!(path, "&start_at={n}");
             }
             if let Some(n) = args.get("limit").and_then(u64_lenient) {
-                path.push_str(&format!("&limit={n}"));
+                let _ = write!(path, "&limit={n}");
             }
             SelfCall::get(path)
         }
@@ -2930,10 +2969,8 @@ pub async fn self_get_text(
     }
     // As in `parse_self`: a 2xx whose body broke off mid-read is NOT "the pod
     // printed nothing" — an agent investigating an incident would trust it.
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| Error::Upstream(format!("{status}: reading the response failed: {e}")))?;
+    // Bounded via `read_self_ok_body` so a runaway text response cannot OOM.
+    let text = read_self_ok_body(resp, status).await?;
     let n = text.chars().count();
     let (text, truncated) = if n > MAX_TEXT_CHARS {
         let start = text
@@ -2967,5 +3004,79 @@ mod thread_alias_tests {
         assert!(thread_alias("otto.list_sessions", &args, true).is_none());
         // The stdio spelling too.
         assert!(thread_alias("otto_open_session", &args, true).is_some());
+    }
+
+    #[test]
+    fn seg_and_opt_query_parity_and_microbench() {
+        fn legacy_seg(s: &str) -> String {
+            if !s.is_empty() && s.bytes().all(|b| b == b'.') {
+                return "%252E".repeat(s.len());
+            }
+            let mut out = String::with_capacity(s.len());
+            for b in s.bytes() {
+                match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        out.push(b as char)
+                    }
+                    _ => out.push_str(&format!("%{b:02X}")),
+                }
+            }
+            out
+        }
+        fn legacy_opt_query(args: &Value, pairs: &[(&str, &str)]) -> String {
+            let mut q = String::new();
+            for (key, arg) in pairs {
+                match args.get(arg) {
+                    Some(Value::String(s)) if !s.is_empty() => {
+                        q.push_str(&format!("&{key}={}", legacy_seg(s)))
+                    }
+                    Some(Value::Number(n)) => q.push_str(&format!("&{key}={n}")),
+                    Some(Value::Bool(b)) => q.push_str(&format!("&{key}={b}")),
+                    _ => {}
+                }
+            }
+            q.trim_start_matches('&').to_string()
+        }
+
+        let args = json!({
+            "query": "project = GS AND status in (\"In Progress\", \"Code Review\") AND summary ~ \"foo/bar?baz=1&x=2\"",
+            "jql": "updated >= -7d ORDER BY priority DESC, created ASC",
+            "project": "GS/Platform & Core",
+            "limit": 100,
+            "include_archived": true
+        });
+        let pairs = [
+            ("q", "query"),
+            ("jql", "jql"),
+            ("project", "project"),
+            ("limit", "limit"),
+            ("archived", "include_archived"),
+        ];
+        assert_eq!(seg(".."), legacy_seg(".."));
+        assert_eq!(seg("a/b c?d=1&e=2#f"), legacy_seg("a/b c?d=1&e=2#f"));
+        assert_eq!(opt_query(&args, &pairs), legacy_opt_query(&args, &pairs));
+
+        let iters = 20_000;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(legacy_opt_query(
+                std::hint::black_box(&args),
+                std::hint::black_box(&pairs),
+            ));
+        }
+        let legacy_dur = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(opt_query(
+                std::hint::black_box(&args),
+                std::hint::black_box(&pairs),
+            ));
+        }
+        let fast_dur = t1.elapsed();
+        let speedup = legacy_dur.as_secs_f64() / fast_dur.as_secs_f64().max(1e-9);
+        eprintln!(
+            "BENCH opt_query+seg ({iters} iters): legacy={legacy_dur:?} fast={fast_dur:?} speedup={speedup:.2}x"
+        );
     }
 }

@@ -799,7 +799,7 @@ fn write_file_atomic_sync(path: &std::path::Path, bytes: &[u8]) -> std::io::Resu
     }
 
     let mut file = options.open(&tmp)?;
-    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
         return Err(e);

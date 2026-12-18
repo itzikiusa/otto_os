@@ -234,8 +234,8 @@ fn record(a: &Args, out: &mut String) -> Result<u8, String> {
             format!("outputs/{i:03}.stdout"),
             format!("outputs/{i:03}.stderr"),
         );
-        std::fs::write(dir.join(&stdout), &first.stdout).map_err(io)?;
-        std::fs::write(dir.join(&stderr), &first.stderr).map_err(io)?;
+        otto_core::fs_atomic::write_atomic(&dir.join(&stdout), &first.stdout).map_err(io)?;
+        otto_core::fs_atomic::write_atomic(&dir.join(&stderr), &first.stderr).map_err(io)?;
         if let Some(r) = &reason {
             problems.push(format!("unstable {}: {r}", spec.name));
         }
@@ -262,7 +262,7 @@ fn record(a: &Args, out: &mut String) -> Result<u8, String> {
         cases,
     };
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("manifest.json"), &bytes).map_err(io)?;
+    otto_core::fs_atomic::write_atomic(&dir.join("manifest.json"), &bytes).map_err(io)?;
 
     let stable = manifest.cases.iter().filter(|c| c.stable).count();
     list(out, &problems);

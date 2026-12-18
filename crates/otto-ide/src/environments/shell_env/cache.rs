@@ -126,8 +126,9 @@ pub(super) fn load_cached_shell_env(
     cache_path: &Path,
     expected_fp: &str,
 ) -> Option<CachedShellEnvDisk> {
-    let raw = fs::read(cache_path).ok()?;
-    let mut disk: CachedShellEnvDisk = serde_json::from_slice(&raw).ok()?;
+    let file = fs::File::open(cache_path).ok()?;
+    let mut disk: CachedShellEnvDisk =
+        serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
     if disk.version != CACHE_SCHEMA_VERSION || disk.fingerprint != expected_fp {
         return None;
     }

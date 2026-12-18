@@ -13,11 +13,55 @@ use std::time::Duration;
 
 use otto_core::{Error, Result};
 
-/// Bounded cache of SSRF-guarded HTTP clients keyed by `(allow_local_network, timeout_ms)`.
+/// Bounded LRU cache of SSRF-guarded HTTP clients keyed by `(allow_local_network, timeout_ms)`.
 /// Reusing `reqwest::Client` avoids rebuilding TLS root stores and dropping
 /// keep-alive connection pools on every 3D / TTS provider request.
 const CLIENT_CACHE_MAX: usize = 16;
-static HTTP_CLIENT_CACHE: OnceLock<Mutex<HashMap<(bool, u128), reqwest::Client>>> = OnceLock::new();
+
+#[derive(Default)]
+struct HttpClientPool {
+    tick: u64,
+    entries: HashMap<(bool, u128), (u64, reqwest::Client)>,
+}
+
+impl HttpClientPool {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get(&mut self, key: &(bool, u128)) -> Option<reqwest::Client> {
+        let tick = self.next_tick();
+        if let Some((used, c)) = self.entries.get_mut(key) {
+            *used = tick;
+            Some(c.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: (bool, u128), client: reqwest::Client) -> reqwest::Client {
+        let tick = self.next_tick();
+        if let Some((used, existing)) = self.entries.get_mut(&key) {
+            *used = tick;
+            return existing.clone();
+        }
+        if self.entries.len() >= CLIENT_CACHE_MAX {
+            if let Some(lru) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&lru);
+            }
+        }
+        self.entries.insert(key, (tick, client.clone()));
+        client
+    }
+}
+
+static HTTP_CLIENT_CACHE: OnceLock<Mutex<HttpClientPool>> = OnceLock::new();
 
 /// Validate a configured provider endpoint URL before saving or calling it.
 pub fn validate_endpoint_url(
@@ -56,11 +100,11 @@ pub fn validate_endpoint_url(
 /// and `timeout`.
 pub fn build_http_client(allow_local_network: bool, timeout: Duration) -> Result<reqwest::Client> {
     let key = (allow_local_network, timeout.as_millis());
-    let cache = HTTP_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = HTTP_CLIENT_CACHE.get_or_init(|| Mutex::new(HttpClientPool::default()));
     {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = guard.get(&key) {
-            return Ok(c.clone());
+            return Ok(c);
         }
     }
     let builder = if allow_local_network {
@@ -92,14 +136,8 @@ pub fn build_http_client(allow_local_network: bool, timeout: Duration) -> Result
         .user_agent("Otto-Media/1.0")
         .build()
         .map_err(|e| Error::Internal(format!("build guarded HTTP client: {e}")))?;
-    {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= CLIENT_CACHE_MAX && !guard.contains_key(&key) {
-            guard.clear();
-        }
-        guard.insert(key, client.clone());
-    }
-    Ok(client)
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(guard.insert(key, client))
 }
 
 /// Read an HTTP response body up to `max_bytes`, aborting early if exceeded.
@@ -182,5 +220,27 @@ mod tests {
         assert!(validate_endpoint_url("http://192.168.1.50:8080/generate", true, true).is_err());
         assert!(validate_endpoint_url("https://api.example.com/v1/3d", true, false).is_ok());
         assert!(validate_endpoint_url("file:///etc/passwd", false, true).is_err());
+    }
+
+    #[test]
+    fn http_client_pool_lru_evicts_only_oldest_entry() {
+        let mut pool = HttpClientPool::default();
+        let template = reqwest::Client::new();
+        for i in 0..CLIENT_CACHE_MAX {
+            pool.insert((false, i as u128), template.clone());
+        }
+        // Touch key 0 so key 1 becomes the LRU entry.
+        assert!(pool.get(&(false, 0)).is_some());
+        pool.insert((false, 999), template);
+        assert_eq!(pool.entries.len(), CLIENT_CACHE_MAX);
+        assert!(
+            !pool.entries.contains_key(&(false, 1)),
+            "key 1 should be evicted"
+        );
+        assert!(
+            pool.entries.contains_key(&(false, 0)),
+            "touched key 0 stays warm"
+        );
+        assert!(pool.entries.contains_key(&(false, 999)), "new key inserted");
     }
 }

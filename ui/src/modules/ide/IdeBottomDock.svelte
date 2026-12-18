@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createRafCoalescer } from '../../lib/rafCoalesce';
   import { projectSecurity } from './security/projectSecurity.svelte';
   // Collapsible, height-resizable (120px..85vh), maximizable IDE Bottom Tool Dock
   // hosting Terminal, Problems, Git and Run, plus Debug, Usages and DB Watch while they
@@ -75,9 +76,10 @@
   $effect(() => {
     const col = shellEl?.parentElement;
     if (!col || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => (colH = col.clientHeight));
+    const scheduleColH = createRafCoalescer(() => { const h = col.clientHeight; if (h !== colH) colH = h; });
+    const ro = new ResizeObserver(scheduleColH);
     ro.observe(col);
-    return () => ro.disconnect();
+    return () => { scheduleColH.cancel(); ro.disconnect(); };
   });
   const dockMax = $derived(dockMaxFor(colH, winH, DOCK_MIN));
   const maxTargetH = $derived(Math.min(dockMax, Math.max(460, Math.round(winH * 0.78))));

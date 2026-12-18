@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   import { getCollator } from '../../lib/intlCache';
   const ALLOWED_IDS_COLLATOR = getCollator();
   // Settings → Channels: the allowed-users list as a LIST (one row per id,
@@ -112,7 +113,7 @@
         if (typed.split(/[\s,]+/).every((t) => t === '' || /^[A-Za-z0-9_-]{4,}$/.test(t))) addTyped();
       }}
       onkeydown={(e) => {
-        if (e.key === 'Enter' && !e.isComposing) {
+        if (e.key === 'Enter' && !isImeComposing(e)) {
           e.preventDefault();
           addTyped();
         }

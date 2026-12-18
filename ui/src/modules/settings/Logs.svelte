@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   import { getNumberFormat } from '../../lib/intlCache';
   import { plural } from '../../lib/plural';
   import { pollWhileVisible } from '../../lib/poll';
@@ -456,7 +457,7 @@
             max={MAX_LINES}
             bind:value={tailLines}
             title="Up to 5,000 lines — press Enter or Refresh to apply"
-            onkeydown={(e) => e.key === 'Enter' && !e.isComposing && refreshFull()}
+            onkeydown={(e) => e.key === 'Enter' && !isImeComposing(e) && refreshFull()}
           />
         </label>
       {/if}

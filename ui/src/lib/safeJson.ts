@@ -32,7 +32,7 @@ export function safeJsonParseWith<T>(
 }
 
 /** Parse a JSON string into a plain object, returning `fallback` when missing, invalid, null, array, or primitive. */
-export function safeJsonParseObject<T extends Record<string, unknown>>(
+export function safeJsonParseObject<T extends object>(
   raw: string | null | undefined,
   fallback: T,
 ): T {

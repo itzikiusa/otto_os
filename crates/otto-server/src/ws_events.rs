@@ -416,7 +416,13 @@ async fn handle_events(
     }
     drop(ev_tx);
     drop(ctrl_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    let mut writer = writer;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
     if let Some((conn, _)) = &ui {
         ctx.ui_bridge.unregister(conn);
     }

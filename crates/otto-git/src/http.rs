@@ -1336,7 +1336,9 @@ async fn clone_into_workspace(
         ));
     }
     // The chosen parent must exist for `git clone <url> <dest>` to succeed.
-    let _ = tokio::fs::create_dir_all(&base).await;
+    tokio::fs::create_dir_all(&base)
+        .await
+        .map_err(|e| Error::Internal(format!("create clone parent directory {base}: {e}")))?;
     if tokio::fs::metadata(&dest).await.is_ok() {
         return Err(Error::Conflict(format!(
             "destination already exists: {}",

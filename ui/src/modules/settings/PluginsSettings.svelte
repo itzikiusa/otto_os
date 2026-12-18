@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   import { getDateTimeFormat } from '../../lib/intlCache';
   const PLUG_DATE_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric' });
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -263,7 +264,7 @@
       aria-invalid={installError ? 'true' : undefined}
       aria-describedby={installError ? 'plugin-install-err' : undefined}
       oninput={() => (installError = '')}
-      onkeydown={(e) => e.key === 'Enter' && !e.isComposing && void install()}
+      onkeydown={(e) => e.key === 'Enter' && !isImeComposing(e) && void install()}
     />
     <button class="btn" onclick={() => (pickerOpen = true)} title="Browse for a local plugin folder on this Mac">
       <Icon name="folder" size={13} /> Browse…

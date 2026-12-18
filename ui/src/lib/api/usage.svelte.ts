@@ -42,7 +42,7 @@ class UsageStore {
   installing = $state(false);
   saving = $state(false);
   /** Usage budgets (caps + live spend status). Null until loaded. */
-  budgets: UsageBudgetStatus | null = $state(null);
+  budgets: UsageBudgetStatus | null = $state.raw(null);
   savingBudgets = $state(false);
   budgetsAt = $state<number | null>(null);
   budgetHistory = $state.raw<UsageSummary['daily_models']>();

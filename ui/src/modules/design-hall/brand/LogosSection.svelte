@@ -33,8 +33,8 @@
   // Object URLs of uploaded logo images, by artifact id.
   // Loading and failures are tracked separately so transient errors stay retryable.
   let urls = $state<Record<string, string>>({});
-  let failed = $state<Record<string, string>>({});
-  let loadingIds = $state<Record<string, boolean>>({});
+  let failed = $state.raw<Record<string, string>>({});
+  let loadingIds = $state.raw<Record<string, boolean>>({});
   const inFlight = new Set<string>();
   let alive = true;
   const wanted = $derived(

@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   import { shortenHomePath } from '../../../lib/homePath';
   // Lazy-loaded Workspace & Named Multi-Repo Project switcher popover.
   import { onMount, tick } from 'svelte';
   import { lsGet } from '../../../lib/storage';
   import { loadProjMod } from '../store/ideLazyModules';
+  import { createRafCoalescer } from '../../../lib/rafCoalesce';
   import { placeAnchored, type AnchorPlacement } from '../../../lib/anchorPlace';
   import Badge from '../../../lib/components/Badge.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
@@ -136,10 +138,11 @@
   // WebKit can apply styles after the list is populated. Observe the entire
   // result stack so changes above the selected row also trigger a recheck.
   function observeResults(stack: HTMLElement) {
-    const observer = new ResizeObserver(revealChoice);
+    const scheduleReveal = createRafCoalescer(revealChoice);
+    const observer = new ResizeObserver(scheduleReveal);
     observer.observe(stack);
     if (stack.parentElement) observer.observe(stack.parentElement);
-    return { destroy: () => observer.disconnect() };
+    return { destroy: () => { scheduleReveal.cancel(); observer.disconnect(); } };
   }
 
   function branchForRoot(rootPath: string): string | null {
@@ -182,7 +185,7 @@
       const next = e.key === 'ArrowDown' ? kbIndex + 1 : Math.max(0, kbIndex) - 1 + total;
       highlighted = flatPickItems[next % total];
       void tick().then(revealChoice);
-    } else if (e.key === 'Enter' && !e.isComposing && total > 0) {
+    } else if (e.key === 'Enter' && !isImeComposing(e) && total > 0) {
       e.preventDefault();
       activateFlatIndex(kbIndex);
     }
@@ -223,7 +226,7 @@
 
   $effect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
+      if (e.key === 'Escape' && !isImeComposing(e) && e.keyCode !== 229) {
         e.stopPropagation();
         closePopover(true);
       }

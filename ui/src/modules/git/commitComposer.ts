@@ -12,6 +12,7 @@
 // Kept apart from the git store on purpose: this is composer state, not
 // repo/fetch state.
 
+import { safeJsonParseObject } from '../../lib/safeJson.ts';
 import { api, postNdjsonStream } from '../../lib/api/client';
 import { toasts } from '../../lib/toast.svelte';
 import { onWipEnd } from '../../lib/wipEnd';
@@ -48,7 +49,9 @@ function entries(repoId: string): Stored[] {
   try {
     const raw = localStorage.getItem(key(repoId)) ?? sessionStorage.getItem(key(repoId));
     if (!raw) return [];
-    const { others, ...first } = JSON.parse(raw) as Stored & { others?: Stored[] };
+    const parsed = safeJsonParseObject<Record<string, unknown>>(raw, {});
+    if (Object.keys(parsed).length === 0) return [];
+    const { others, ...first } = parsed as unknown as Stored & { others?: Stored[] };
     return [first, ...(Array.isArray(others) ? others : [])]
       .filter((v) => v && (typeof v.at !== 'number' || Date.now() - v.at <= DRAFT_TTL_MS))
       .map((v) => ({

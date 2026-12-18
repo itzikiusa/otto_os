@@ -1,6 +1,7 @@
 // Pod HTTP actions (K-3) — pure helpers shared by PodHttpPanel and its unit
 // tests: the built-in Spring Boot actuator presets, `{{var}}` templates, the
 // console-kind → workload-kind mapping and the default port guess.
+import { safeJsonParseResult } from '../../lib/safeJson.ts';
 import type { ApiBodyMode, ApiKeyVal, K8sPodHttpMethod, K8sResourceKind } from '../../lib/api/types';
 import type { ApiDraft } from '../../lib/stores/apiClient/model';
 import { newId } from '../../lib/id.ts';
@@ -164,11 +165,8 @@ export function defaultPort(manifest: unknown): number {
 export function prettyBody(body: string): string {
   const t = body.trim();
   if (!t.startsWith('{') && !t.startsWith('[')) return body;
-  try {
-    return JSON.stringify(JSON.parse(t), null, 2);
-  } catch {
-    return body;
-  }
+  const parsed = safeJsonParseResult(t);
+  return parsed.ok ? JSON.stringify(parsed.value, null, 2) : body;
 }
 
 export interface PodHttpToApiDraftInput {

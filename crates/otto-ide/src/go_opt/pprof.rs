@@ -414,7 +414,10 @@ pub fn list_profiles(dir: &Path) -> Vec<GoProfileMeta> {
     let mut out: Vec<GoProfileMeta> = rd
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .filter_map(|e| {
+            let f = std::fs::File::open(e.path()).ok()?;
+            serde_json::from_reader(std::io::BufReader::new(f)).ok()
+        })
         .collect();
     out.sort_by(|a, b| {
         b.created_at
@@ -652,8 +655,8 @@ pub async fn capture(
         created_at: now_ms,
         bytes,
     };
-    let json = serde_json::to_vec_pretty(&meta).map_err(|e| Error::Internal(e.to_string()))?;
-    (tokio::fs::write(dir.join(format!("{id}.json")), json).await)
+    crate::atomic_fs::atomic_write_json_async(dir.join(format!("{id}.json")), meta.clone(), true)
+        .await
         .map_err(|e| Error::Internal(format!("write profile record: {e}")))?;
     let d = dir.to_path_buf();
     let _ = tokio::task::spawn_blocking(move || prune(&d)).await;

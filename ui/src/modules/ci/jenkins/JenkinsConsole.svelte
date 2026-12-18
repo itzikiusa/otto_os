@@ -278,13 +278,12 @@
     await loadJob(undefined, opts?.restoring, false);
   }
 
-  async function loadJob(pick?: number, restoring = false, buildPrestarted = false): Promise<void> {
-    const id = ctrl.id;
-    const full = selected;
+  let jobSeq = 0; async function loadJob(pick?: number, restoring = false, buildPrestarted = false): Promise<void> {
+    const id = ctrl.id, full = selected, seq = ++jobSeq;
     if (!full || (buildPrestarted && Date.now() - (mem.jobs.get(full)?.at ?? 0) < FRESH_MS)) return; // seen moments ago
     try {
       const v = await jenkinsExtApi.job(id, full, freshJob(id, full));
-      if (!mounted || ctrl.id !== id || selected !== full) return;
+      if (!mounted || seq !== jobSeq || ctrl.id !== id || selected !== full) return;
       jobView = v;
       keepJob(mem, full, v);
       mem.readAt = Date.now();
@@ -332,12 +331,11 @@
   }
 
   async function loadJobBuilds(): Promise<void> {
-    const id = ctrl.id;
-    const full = selected;
+    const id = ctrl.id, full = selected, seq = ++jobSeq;
     if (!full) return;
     try {
       const v = await jenkinsExtApi.job(id, full, freshJob(id, full));
-      if (mounted && ctrl.id === id && selected === full) {
+      if (mounted && seq === jobSeq && ctrl.id === id && selected === full) {
         jobView = v;
         keepJob(mem, full, v);
         void historyStore.open(id, full, () => isCtrl(id)() && selected === full, false);

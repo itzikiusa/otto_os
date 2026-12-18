@@ -360,17 +360,33 @@ fn build_metrics_payload(points: &[ResourcePoint]) -> OtlpMetricsPayload<'_> {
     }
 }
 
-/// Direct OTLP/HTTP JSON serialization without building an intermediate `Value` DOM.
+/// Direct OTLP/HTTP JSON serialization into a pre-sized buffer without
+/// building an intermediate `Value` DOM or repeatedly reallocating.
 pub(crate) fn traces_bytes(spans: &[SpanRecord]) -> Vec<u8> {
-    serde_json::to_vec(&build_traces_payload(spans)).unwrap_or_default()
+    let mut buf = Vec::with_capacity(spans.len().saturating_mul(384).max(512));
+    if serde_json::to_writer(&mut buf, &build_traces_payload(spans)).is_ok() {
+        buf
+    } else {
+        Vec::new()
+    }
 }
 
 pub(crate) fn errors_bytes(spans: &[SpanRecord]) -> Vec<u8> {
-    serde_json::to_vec(&build_errors_payload(spans)).unwrap_or_default()
+    let mut buf = Vec::with_capacity(spans.len().saturating_mul(320).max(512));
+    if serde_json::to_writer(&mut buf, &build_errors_payload(spans)).is_ok() {
+        buf
+    } else {
+        Vec::new()
+    }
 }
 
 pub(crate) fn metrics_bytes(points: &[ResourcePoint]) -> Vec<u8> {
-    serde_json::to_vec(&build_metrics_payload(points)).unwrap_or_default()
+    let mut buf = Vec::with_capacity(points.len().saturating_mul(192).max(512));
+    if serde_json::to_writer(&mut buf, &build_metrics_payload(points)).is_ok() {
+        buf
+    } else {
+        Vec::new()
+    }
 }
 
 /// OTLP has no "cancelled" code: cancelled and unset both export as code 0

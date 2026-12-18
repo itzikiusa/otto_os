@@ -2,6 +2,7 @@
 // "Start thread" action). One-shot with a 5-minute TTL so stale payloads never
 // hijack a later visit to Threads.
 
+import { safeJsonParseObject } from '../../lib/safeJson.ts';
 export const THREAD_DRAFT_HANDOFF_KEY = 'otto.thread_draft_handoff';
 const MAX_AGE_MS = 5 * 60_000;
 
@@ -24,7 +25,7 @@ export function consumeThreadDraftHandoff(
     return null;
   }
   try {
-    const parsed = JSON.parse(raw) as { draft?: unknown; workspaceId?: unknown; ts?: unknown };
+    const parsed = safeJsonParseObject<{ draft?: unknown; workspaceId?: unknown; ts?: unknown }>(raw, {});
     if (typeof parsed.draft !== 'string' || !parsed.draft.trim()) return null;
     if (typeof parsed.ts === 'number' && now - parsed.ts > MAX_AGE_MS) return null;
     const workspaceId = typeof parsed.workspaceId === 'string' && parsed.workspaceId.trim() ? parsed.workspaceId : null;

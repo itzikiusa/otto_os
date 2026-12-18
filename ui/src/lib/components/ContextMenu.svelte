@@ -9,6 +9,7 @@
   import { tick, untrack } from 'svelte';
   import Icon, { asIcon } from './Icon.svelte';
   import { announceShown } from '../announce.svelte';
+  import { createRafCoalescer } from '../rafCoalesce';
   import { ctxMenu, type MenuItem } from '../contextmenu.svelte';
   import { backCloses } from '../backCloses';
   import { focusMenuTarget, menuPointer, titleIfClipped, whenMenuPositioned } from '../menuLayoutReady';
@@ -245,12 +246,13 @@
     viewport?.addEventListener('resize', onResize);
     viewport?.addEventListener('scroll', onResize);
     // Menu rows and icons can finish loading after the initial placement.
-    const bounds = new ResizeObserver(() => {
+    const schedulePlace = createRafCoalescer(() => {
       if (ready && ctxMenu.open) {
         place();
         if (openSubIndex >= 0) onMenuScroll();
       }
     });
+    const bounds = new ResizeObserver(schedulePlace);
     const cancelPlacement = whenMenuPositioned(() => menuEl, async (el) => {
       place();
       bounds.observe(el);
@@ -260,6 +262,7 @@
       else focusAt(0, menuEl, true);
     });
     return () => {
+      schedulePlace.cancel();
       bounds.disconnect();
       cancelPlacement();
       cancelSubTimers();

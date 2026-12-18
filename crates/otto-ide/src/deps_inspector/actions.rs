@@ -336,9 +336,9 @@ pub async fn run_deps_action_scoped(
                 }
             }
             if count > 0 {
-                fs::write(manifest_path, &text).map_err(|e| {
-                    Error::Internal(format!("write {}: {e}", manifest_path.display()))
-                })?;
+                crate::atomic_fs::atomic_write_bytes(manifest_path, text.as_bytes()).map_err(
+                    |e| Error::Internal(format!("write {}: {e}", manifest_path.display())),
+                )?;
             }
             (true, format!("Updated {count} dependencies"))
         }
@@ -365,7 +365,7 @@ pub async fn run_deps_action_scoped(
                     Error::Invalid(format!("dependency '{m}' not found in {fname}"))
                 }
             })?;
-            fs::write(manifest_path, &updated)
+            crate::atomic_fs::atomic_write_bytes(manifest_path, updated.as_bytes())
                 .map_err(|e| Error::Internal(format!("write {}: {e}", manifest_path.display())))?;
             (true, format!("Updated {m} to {v}"))
         }
@@ -424,7 +424,7 @@ async fn run_go_mod_deps_action(
             let raw = fs::read_to_string(manifest_path)
                 .map_err(|e| Error::Internal(format!("read go.mod: {e}")))?;
             let merged = merge_go_mod_requires(&raw);
-            fs::write(manifest_path, &merged)
+            crate::atomic_fs::atomic_write_bytes(manifest_path, merged.as_bytes())
                 .map_err(|e| Error::Internal(format!("write go.mod: {e}")))?;
             Ok((true, "Merged require directives".into()))
         }
@@ -438,7 +438,7 @@ async fn run_go_mod_deps_action(
                 let raw = fs::read_to_string(manifest_path)
                     .map_err(|e| Error::Internal(format!("read go.mod: {e}")))?;
                 if let Some(updated) = bump_go_mod_in_place(&raw, m, v) {
-                    fs::write(manifest_path, updated)
+                    crate::atomic_fs::atomic_write_bytes(manifest_path, updated.as_bytes())
                         .map_err(|e| Error::Internal(format!("write go.mod: {e}")))?;
                 }
             }

@@ -1,4 +1,4 @@
-import { api } from '../../lib/api/client';
+import { api } from '../../lib/api/client'; import { safeJsonParseObject } from '../../lib/safeJson';
 import { onLive } from '../../lib/live';
 import { winKey } from '../../lib/win';
 import { worktreeProjects } from './worktreeProjects.svelte';
@@ -21,12 +21,7 @@ const MAX_PEER_EVENTS = 80;
 const clampSplitRatio = (pct: number): number => Math.max(25, Math.min(75, Math.round(pct)));
 function readThreadsPrefs(): PersistedThreadsPrefs {
   if (typeof localStorage === 'undefined') return {};
-  try {
-    const raw = localStorage.getItem(THREADS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? (parsed as PersistedThreadsPrefs) : {};
-  } catch { return {}; }
+  try { return safeJsonParseObject<PersistedThreadsPrefs>(localStorage.getItem(THREADS_STORAGE_KEY), {}); } catch { return {}; }
 }
 
 class ThreadsStore {
@@ -502,10 +497,10 @@ class ThreadsStore {
         if (extra) this.paneIds = [this.paneIds[0], extra];
       }
     } else if (mode === 'grid' && this.paneIds.length < 3) {
-      const next = [...this.paneIds];
+      const next = [...this.paneIds], seen = new Set(next);
       for (const id of candidateIds) {
         if (next.length >= 3) break;
-        if (!next.includes(id)) next.push(id);
+        if (!seen.has(id)) { seen.add(id); next.push(id); }
       }
       this.paneIds = next;
     }

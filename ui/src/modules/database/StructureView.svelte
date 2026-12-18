@@ -302,7 +302,7 @@
   // Per-key sort direction (Mongo). Only meaningful for a COMPOUND index whose
   // sort mixes directions — but the builder previously hard-coded `1`, so there
   // was no way to express `{ brand: 1, whenUpdated: -1 }` at all.
-  let idxDirs = $state<Record<string, 1 | -1>>({});
+  let idxDirs = $state.raw<Record<string, 1 | -1>>({});
   function idxDirOf(c: string): 1 | -1 {
     return idxDirs[c] ?? 1;
   }

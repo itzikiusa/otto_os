@@ -23,12 +23,13 @@
     const p = linkPreview.current;
     if (!p) return '';
     const vw = window.innerWidth, vh = window.innerHeight;
-    const w = Math.min(320, vw - 16);
-    const left = Math.max(8, Math.min(p.x, vw - w - 8));
-    const maxH = Math.max(80, Math.min(360, vh - 16));
+    const w = Math.max(120, Math.min(320, vw - 16));
+    const left = Math.max(8, Math.min(p.x, Math.max(8, vw - w - 8)));
+    const maxH = Math.max(40, Math.min(360, vh - 16));
     const height = Math.min(h, maxH);
     let top = p.y;
     if (top + height > vh - 8) top = p.top - 6 - height >= 8 ? p.top - 6 - height : Math.max(8, vh - height - 8);
+    top = Math.max(8, Math.min(top, Math.max(8, vh - height - 8)));
     return `left:${left}px;top:${top}px;width:${w}px;max-height:${maxH}px`;
   });
 </script>

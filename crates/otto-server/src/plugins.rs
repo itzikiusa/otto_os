@@ -295,9 +295,17 @@ where
 {
     otto_core::supervise::spawn_boxed(async move {
         use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut lines = BufReader::new(pipe).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            push_plugin_log(&logs, &slug, stream, &line);
+        let mut reader = BufReader::new(pipe);
+        let mut line = String::with_capacity(256);
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                    push_plugin_log(&logs, &slug, stream, trimmed);
+                }
+            }
         }
     });
 }
@@ -392,7 +400,9 @@ impl PluginManager {
         let port = free_port().ok_or("no free loopback port")?;
         otto_netguard::register_daemon_port(port); // allow-local API calls can't reach it
         let data_dir = self.data_dir.join("plugins").join(&p.slug);
-        let _ = tokio::fs::create_dir_all(&data_dir).await;
+        if let Err(e) = tokio::fs::create_dir_all(&data_dir).await {
+            tracing::warn!(plugin = %p.slug, path = %data_dir.display(), error = %e, "plugins: create data_dir failed");
+        }
 
         let runtime_token = mint_plugin_token();
         let mut cmd = Command::new(prog);

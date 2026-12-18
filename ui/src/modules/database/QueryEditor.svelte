@@ -232,7 +232,7 @@
   // FIRST time a script is detected so a missing mongosh becomes an inline
   // install hint here, before the run — never a surprise run-time error.
   const isMongoshScript = $derived(analysis.script);
-  let mongoshInfo = $state<MongoshInfo | null>(null);
+  let mongoshInfo = $state.raw<MongoshInfo | null>(null);
   /** Why the probe itself failed (a timeout, a 403, an unreachable daemon) —
    *  kept apart from `mongoshInfo` so a failed CHECK never reads as "mongosh
    *  is not installed" and tells the person to install what they may have. */
@@ -1137,14 +1137,14 @@
       el.style.maxWidth = `${Math.max(160, vw - pad * 2)}px`;
       const base = el.getBoundingClientRect();
       const below = vh - base.top - pad;
-      let dx = 0, dy = 0;
+      let dx = 0, dy = 0, availH = Math.max(40, vh - pad * 2);
       if (below < 140 && base.top > below) {
-        const maxH = Math.max(80, Math.min(vh - pad * 2, base.top - pad * 2));
+        const maxH = Math.max(40, Math.min(availH, Math.max(40, base.top - pad * 2)));
         el.style.maxHeight = `${maxH}px`;
         const h = Math.min(el.scrollHeight, maxH);
         dy = Math.max(pad - base.top, -(h + (kbdWrapEl?.offsetHeight ?? 24) + 12));
       } else {
-        el.style.maxHeight = `${Math.max(80, Math.min(vh - pad * 2, below))}px`;
+        el.style.maxHeight = `${Math.max(40, Math.min(availH, Math.max(40, below)))}px`;
       }
       const r = el.getBoundingClientRect();
       if (r.right > vw - pad) dx = vw - pad - r.right;

@@ -1162,9 +1162,7 @@ impl CursorStore {
             .map(|(k, v)| (k.as_str(), floor(k, *v)))
             .collect();
         let json = serde_json::to_string(&floored).map_err(std::io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, json.as_bytes())?;
-        std::fs::rename(&tmp, &self.path)?;
+        otto_core::fs_atomic::write_atomic(&self.path, json.as_bytes())?;
         match std::fs::remove_file(self.log_path()) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1617,9 +1615,7 @@ impl CodexCounterStore {
             order: self.lru.ordered_keys(),
         })
         .map_err(std::io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, json.as_bytes())?;
-        std::fs::rename(&tmp, &self.path)?;
+        otto_core::fs_atomic::write_atomic(&self.path, json.as_bytes())?;
         Ok(())
     }
 }
@@ -1950,17 +1946,14 @@ impl SeenKeys {
         let mut json = String::with_capacity(self.set.len() * 35 + 2);
         json.push('[');
         for (i, h) in self.set.iter().enumerate() {
+            use std::fmt::Write as _;
             if i > 0 {
                 json.push(',');
             }
-            json.push('"');
-            json.push_str(&encode_seen_entry(*h));
-            json.push('"');
+            let _ = write!(json, "\"{h:032x}\"");
         }
         json.push(']');
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, json.as_bytes())?;
-        std::fs::rename(&tmp, &self.path)?;
+        otto_core::fs_atomic::write_atomic(&self.path, json.as_bytes())?;
         match std::fs::remove_file(self.log_path()) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

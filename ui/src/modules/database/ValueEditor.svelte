@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Inline typed editor for ONE leaf value in the Vertical view: a kind picker
   // (pre-selected from the stored value) + the text input, validated per kind
   // on commit. Enter commits, Escape cancels, focus leaving the editor commits
@@ -105,7 +106,7 @@
     if (tv) finish(tv);
   }
   function onKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && !e.isComposing) {
+    if (e.key === 'Enter' && !isImeComposing(e)) {
       e.preventDefault();
       save();
     } else if (e.key === 'Escape') {

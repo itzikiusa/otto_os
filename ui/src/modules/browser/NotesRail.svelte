@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // The marks list — the body of the Browser's "Marks" Detail pane: one row
   // per DOM annotation ("mark") on the currently-open page, newest last. A thin renderer over `browser.annotations` — mutation
   // (edit comment / delete / send-to-session) goes through the `browser`
@@ -133,7 +134,7 @@
                   rows="2"
                   onkeydown={(e) => {
                     if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
-                    else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void saveEdit(a.id); }
+                    else if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void saveEdit(a.id); }
                   }}
                 ></textarea>
                 <div class="edit-actions">

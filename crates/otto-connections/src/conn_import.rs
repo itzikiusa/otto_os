@@ -219,10 +219,12 @@ pub fn navicat_encrypt(plain: &str) -> String {
     let n = plain.len();
     let mut buf = vec![0u8; n + 16 - n % 16];
     buf[..n].copy_from_slice(plain.as_bytes());
-    let ct = cbc::Encryptor::<aes::Aes128>::new(NCX_KEY.into(), NCX_IV.into())
+    match cbc::Encryptor::<aes::Aes128>::new(NCX_KEY.into(), NCX_IV.into())
         .encrypt_padded::<Pkcs7>(&mut buf, n)
-        .expect("buffer holds the padded text");
-    hex::encode_upper(ct)
+    {
+        Ok(ct) => hex::encode_upper(ct),
+        Err(_) => String::new(),
+    }
 }
 
 /// One connection that failed to create.

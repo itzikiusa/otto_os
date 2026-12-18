@@ -196,9 +196,9 @@ fn trust_key(project_key: &str, spec_dir: &Path, bytes: &[u8]) -> String {
 }
 
 fn read_trusted(data_dir: &Path) -> Vec<String> {
-    std::fs::read(data_dir.join(TRUST_FILE))
+    std::fs::File::open(data_dir.join(TRUST_FILE))
         .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|f| serde_json::from_reader(std::io::BufReader::new(f)).ok())
         .unwrap_or_default()
 }
 
@@ -213,8 +213,7 @@ pub fn record_kernel_trust(data_dir: &Path, key: &str) -> otto_core::Result<()> 
         return Ok(());
     }
     keys.push(key.to_string());
-    let body = serde_json::to_vec(&keys).map_err(|e| otto_core::Error::Internal(e.to_string()))?;
-    std::fs::write(data_dir.join(TRUST_FILE), body)
+    crate::atomic_fs::atomic_write_json(&data_dir.join(TRUST_FILE), &keys, false)
         .map_err(|e| otto_core::Error::Internal(format!("save kernel trust: {e}")))
 }
 

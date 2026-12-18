@@ -7,6 +7,8 @@
   see them as typing.
 -->
 <script lang="ts">
+  import { createRafCoalescer } from '../rafCoalesce';
+  import { isImeComposing } from '../safeNum';
   import { EmoticonConverter, shortcodeQuery, type EmojiEdit } from '../emojiInput';
   import { emojiPickerRows, emojiTableLoaded, loadEmojiTable, searchEmojiShortcodes, type EmojiSuggestion } from '../emojiShortcodes';
   import { ctxMenu } from '../contextmenu.svelte';
@@ -19,7 +21,7 @@
 
   const id = $props.id();
   const converter = new EmoticonConverter();
-  let query = $state<{ start: number; query: string } | null>(null);
+  let query = $state.raw<{ start: number; query: string } | null>(null);
   let dismissedAt = $state(-1);
   let active = $state(0);
   let tableReady = $state(emojiTableLoaded());
@@ -49,26 +51,37 @@
   function clamp(pop: HTMLElement) {
     const anchor = pop.parentElement!;
     const view = window.visualViewport;
+    let lastMax = -1;
+    let lastAfter: boolean | null = null;
     const fit = () => {
       const rect = anchor.getBoundingClientRect();
       const top = view?.offsetTop ?? 0;
       const above = rect.top - top - 12;
       const below = top + (view?.height ?? window.innerHeight) - rect.bottom - 12;
       const after = above < 100 && below > above;
-      pop.classList.toggle('ea-below', after);
-      pop.style.maxBlockSize = `${Math.max(0, Math.min(220, after ? below : above))}px`;
+      const nextMax = Math.floor(Math.max(0, Math.min(220, after ? below : above)));
+      if (after !== lastAfter) {
+        lastAfter = after;
+        pop.classList.toggle('ea-below', after);
+      }
+      if (nextMax !== lastMax) {
+        lastMax = nextMax;
+        pop.style.maxBlockSize = `${nextMax}px`;
+      }
     };
-    const resize = new ResizeObserver(fit);
+    const schedule = createRafCoalescer(fit);
+    const resize = new ResizeObserver(schedule);
     resize.observe(anchor);
     fit();
-    window.addEventListener('resize', fit);
-    view?.addEventListener('resize', fit);
-    view?.addEventListener('scroll', fit);
+    window.addEventListener('resize', schedule);
+    view?.addEventListener('resize', schedule);
+    view?.addEventListener('scroll', schedule);
     return { destroy() {
+      schedule.cancel();
       resize.disconnect();
-      window.removeEventListener('resize', fit);
-      view?.removeEventListener('resize', fit);
-      view?.removeEventListener('scroll', fit);
+      window.removeEventListener('resize', schedule);
+      view?.removeEventListener('resize', schedule);
+      view?.removeEventListener('scroll', schedule);
     } };
   }
 
@@ -152,7 +165,7 @@
         dismissedAt = query?.start ?? -1;
         return true;
       }
-      if ((e.key === 'Tab' && !e.shiftKey) || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey)) {
+      if ((e.key === 'Tab' && !e.shiftKey) || (e.key === 'Enter' && !isImeComposing(e) && !e.shiftKey && !e.metaKey && !e.ctrlKey)) {
         e.preventDefault();
         accept(items[active]);
         return true;

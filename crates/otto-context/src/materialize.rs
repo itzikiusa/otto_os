@@ -884,7 +884,14 @@ fn swap_staged_dir(staged: &Path, dest_dir: &Path) -> std::io::Result<()> {
         }
         Err(e) => {
             if let Some(old) = backup {
-                let _ = fs::rename(&old, dest_dir);
+                if let Err(rb_err) = fs::rename(&old, dest_dir) {
+                    tracing::error!(
+                        from = %old.display(),
+                        to = %dest_dir.display(),
+                        error = %rb_err,
+                        "materialize: swap_staged_dir rollback rename failed"
+                    );
+                }
             }
             let _ = fs::remove_dir_all(staged);
             Err(e)
@@ -1031,7 +1038,9 @@ fn execute(plan: ProviderPlan) -> MaterializeProviderResult {
                     match copy_dir_all(lib_dir, &stage_dir) {
                         Ok(copied) => {
                             if let Some((ref stamp, _)) = fp {
-                                let _ = fs::write(stage_dir.join(SKILL_STAMP_FILE), stamp);
+                                if let Err(e) = fs::write(stage_dir.join(SKILL_STAMP_FILE), stamp) {
+                                    tracing::warn!(skill = %skill.name, error = %e, "write skill stamp failed");
+                                }
                             }
                             if let Err(e) = swap_staged_dir(&stage_dir, dest_dir) {
                                 tracing::warn!(skill = %skill.name, error = %e, "swap staged skill dir failed");
@@ -1075,7 +1084,9 @@ fn execute(plan: ProviderPlan) -> MaterializeProviderResult {
                         tracing::warn!(path = %staged_file.display(), error = %e, "write skill failed");
                         continue;
                     }
-                    let _ = fs::write(stage_dir.join(SKILL_STAMP_FILE), "body:v1\n");
+                    if let Err(e) = fs::write(stage_dir.join(SKILL_STAMP_FILE), "body:v1\n") {
+                        tracing::warn!(skill = %skill.name, error = %e, "write skill body stamp failed");
+                    }
                     if let Err(e) = swap_staged_dir(&stage_dir, dest_dir) {
                         tracing::warn!(skill = %skill.name, error = %e, "swap staged skill body failed");
                     } else {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // The bottom terminal drawer under the stage (T3): plain project shells in
   // the thread's folder, as tabs, with New, Split (two side by side) and Kill.
   // Its shells are ordinary shell sessions tagged `meta.threads_terminal`, so
@@ -225,7 +226,7 @@
               oninput={() => (renameError = null)}
               onblur={() => { if (!renameError) void commitRenameTab(t); }}
               onkeydown={(e) => {
-                if (e.key === 'Enter') { e.preventDefault(); void commitRenameTab(t); }
+                if (e.key === 'Enter' && !isImeComposing(e)) { e.preventDefault(); void commitRenameTab(t); }
                 else if (e.key === 'Escape') { e.preventDefault(); cancelRenameTab(t.id); }
               }}
             />

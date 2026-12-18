@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Full-screen guest view for a scoped share link (#/s/<sessionId>).
   // No rail, no navigator, no right panel — just the session header + terminal.
   //
@@ -375,7 +376,7 @@
 
   // Allow submitting OTP form via Enter key.
   function onOtpKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter') void submitOtp();
+    if (e.key === 'Enter' && !isImeComposing(e)) void submitOtp();
   }
 </script>
 

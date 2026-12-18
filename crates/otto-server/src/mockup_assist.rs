@@ -365,16 +365,9 @@ fn claim_mockup(id: &str) -> ApiResult<AssistClaim> {
 }
 
 async fn write_source(path: &std::path::Path, bytes: &[u8]) -> otto_core::Result<()> {
-    let temporary = path.with_extension(format!("{}.tmp", otto_core::new_id()));
-    let result = async {
-        tokio::fs::write(&temporary, bytes).await?;
-        tokio::fs::rename(&temporary, path).await
-    }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&temporary).await;
-    }
-    result.map_err(|e| Error::Internal(format!("write mockup source: {e}")))
+    otto_core::fs_atomic::write_atomic_async(path, bytes)
+        .await
+        .map_err(|e| Error::Internal(format!("write mockup source: {e}")))
 }
 
 /// Resolve the artifact we're going to edit. Either an existing `mockup_id`
@@ -482,7 +475,22 @@ async fn cleanup(ctx: &ServerCtx, att: &ProductAttachment) {
 /// "unusable", and callers keep the prior source.
 async fn read_text_capped(path: &std::path::Path) -> Option<String> {
     use tokio::io::AsyncReadExt;
+    let meta = tokio::fs::symlink_metadata(path).await.ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
     let file = tokio::fs::File::open(path).await.ok()?;
+    let opened = file.metadata().await.ok()?;
+    if !opened.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+            return None;
+        }
+    }
     let mut bytes = Vec::new();
     file.take(otto_product::media::MAX_RAW_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -525,7 +533,9 @@ async fn resolve_source(
         return after;
     }
     if let Some(src) = extract_fenced(raw, format.fence_lang()) {
-        let _ = tokio::fs::write(work_file, &src).await;
+        if let Err(e) = write_source(work_file, src.as_bytes()).await {
+            tracing::warn!(path = %work_file.display(), error = %e, "mockup_assist: persist fenced fallback failed");
+        }
         return src;
     }
     current.to_string()

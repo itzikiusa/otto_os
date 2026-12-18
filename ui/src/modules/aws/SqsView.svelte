@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getDateTimeFormat, getNumberFormat } from '../../lib/intlCache';
+  import { safeJsonParse } from '../../lib/safeJson';
   import { rowMenu } from '../../lib/rowMenu';
   import Badge from '../../lib/components/Badge.svelte';
   import { plural } from '../../lib/plural';
@@ -65,7 +66,7 @@
   let selectedUrl = $state<string | null>(null);
   const selected = $derived(queues?.find((q) => q.url === selectedUrl) ?? null);
   const attrs = $derived(selectedUrl ? (aws.sqsAttrs[selectedUrl] ?? null) : null);
-  let attrStatus = $state<Record<string, { loading: boolean; error: string }>>({});
+  let attrStatus = $state.raw<Record<string, { loading: boolean; error: string }>>({});
   const selectedAttrState = $derived(selectedUrl ? (attrStatus[selectedUrl] ?? null) : null);
   const attrMgr = new SqsAttrManager({
     fetch: (id, url, rg) => awsApi.sqsAttributes(id, url, rg || undefined, aws.inventorySignal(id)),
@@ -258,11 +259,7 @@
   }
 
   function parsedBody(m: SqsMessage): unknown {
-    try {
-      return JSON.parse(m.body);
-    } catch {
-      return undefined;
-    }
+    return safeJsonParse<unknown>(m.body, undefined);
   }
 
   // ── send ──

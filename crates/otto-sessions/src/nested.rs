@@ -346,7 +346,13 @@ pub fn parse_process_table(out: &str, now: SystemTime) -> Vec<ProcInfo> {
             let pid: u32 = fields.next()?.parse().ok()?;
             let ppid: u32 = fields.next()?.parse().ok()?;
             let elapsed = parse_ps_etime(fields.next()?)?;
-            let args = fields.collect::<Vec<_>>().join(" ");
+            let mut args = String::new();
+            for (idx, part) in fields.enumerate() {
+                if idx > 0 {
+                    args.push(' ');
+                }
+                args.push_str(part);
+            }
             Some(ProcInfo {
                 pid,
                 ppid,

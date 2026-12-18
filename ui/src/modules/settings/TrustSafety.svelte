@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getDateTimeFormat } from '../../lib/intlCache';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import { latestOnly } from '../../lib/latest';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { sectionLabel } from './sections';
@@ -27,6 +28,7 @@
   import { daemonStatus } from './daemonStatus.svelte';
 
   const PAGE_SIZE = 100;
+  const auditWin = new ListWindow('tbody tr:not(.tw-spacer)', { min: 200, rowH: 34, overscan: 15 });
 
   // The actions we audit today; drives the filter dropdown. Free-form on the
   // wire, so an unknown action still renders — this is just the curated list.
@@ -56,6 +58,7 @@
   let postureError = $state('');
 
   let entries: AuditEntry[] = $state.raw([]);
+  const auditRange = $derived(auditWin.range(entries.length));
   let total = $state(0);
   let logLoading = $state(true);
   let logError = $state('');
@@ -416,7 +419,7 @@
         />
       {/if}
     {:else}
-      <table class="audit-table">
+      <table class="audit-table" {@attach auditWin.attach}>
         <thead>
           <tr>
             <th class="col-time" scope="col">Time</th>
@@ -429,7 +432,8 @@
           </tr>
         </thead>
         <tbody>
-          {#each entries as e (e.id)}
+          {#if auditRange.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="7" style:block-size="{auditRange.top}px"></td></tr>{/if}
+          {#each entries.slice(auditRange.start, auditRange.end) as e (e.id)}
             {@const detail = detailText(e)}
             <tr>
               <td class="col-time mono">{fmtTime(e.ts)}</td>
@@ -452,6 +456,7 @@
               </td>
             </tr>
           {/each}
+          {#if auditRange.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="7" style:block-size="{auditRange.bottom}px"></td></tr>{/if}
         </tbody>
       </table>
     {/if}
@@ -461,6 +466,7 @@
 
 <style>
   .checks { margin: 12px 16px; color: var(--warning); }
+  .tw-spacer td { padding: 0; border: 0; }
   /* Section chrome: shared PageHeader bar + scrolling PageBody. */
   .settings-section {
     display: flex;

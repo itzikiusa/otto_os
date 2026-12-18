@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   import { safeJsonParse } from '../../../lib/safeJson';
   // Live Simulator / Emulator Mirror & Control Stage inside Otto Browser.
   // Streams frames over `WS /ws/simulators/{id}/stream` (binary envelope via
@@ -233,6 +234,7 @@
       rafId = requestAnimationFrame(() => {
         rafId = 0;
         const r = c.getBoundingClientRect();
+        if (r.width === box.width && r.height === box.height) return;
         box = { width: r.width, height: r.height };
         draw();
       });
@@ -655,7 +657,7 @@
         placeholder="Type text to send to {dev.name}…"
         aria-label="Text to send to simulator"
         onkeydown={(e) => {
-          if (e.key === 'Enter') {
+          if (e.key === 'Enter' && !isImeComposing(e)) {
             e.preventDefault();
             void doSendText();
           } else if (e.key === 'Escape') {

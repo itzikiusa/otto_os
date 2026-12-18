@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from '../../lib/safeJson.ts';
 import type { RoomAction, RoomCredential, RoomEvent } from '../../lib/api/room-types';
 import type { Transcript } from '../../lib/api/types';
 import { roomSocketAddress } from './room-state.ts';
@@ -99,7 +100,7 @@ export class RoomClient {
       maxBytes: 1024 * 1024, silenceMs: 10000, heartbeatMs: 5000, heartbeat: JSON.stringify({type: 'heartbeat'} satisfies RoomAction),
       // Explicit retry remains available; automatic retries are bounded by server credential expiry.
       maxAttempts: 6, backoff: attempt => Math.min(30000, 1000 * 2 ** attempt),
-      parse: data => { try { return JSON.parse(data) as RoomEvent; } catch { return null; } },
+      parse: data => { const ev = safeJsonParseObject<Record<string, unknown>>(data, {}); return typeof ev.type === 'string' ? (ev as unknown as RoomEvent) : null; },
       connectedBy: event => event.type === 'snapshot',
       endedBy: event => event.type === 'ended',
       onEvent: event,

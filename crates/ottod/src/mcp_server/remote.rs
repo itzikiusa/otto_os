@@ -239,9 +239,19 @@ impl Client {
             }
             _ => return Err("Remote Otto MCP request failed. Check the server and profile."),
         }
-        let mut body = Vec::new();
+        if let Some(cl) = response.content_length() {
+            if cl > MAX_RESPONSE_BYTES as u64 {
+                return Err("Remote Otto MCP response exceeded 32 MiB");
+            }
+        }
+        let mut body = Vec::with_capacity(
+            response
+                .content_length()
+                .map(|n| (n as usize).min(1024 * 1024))
+                .unwrap_or(0),
+        );
         while let Some(chunk) = response.chunk().await.map_err(|_| BAD_RESPONSE)? {
-            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
                 return Err("Remote Otto MCP response exceeded 32 MiB");
             }
             body.extend_from_slice(&chunk);

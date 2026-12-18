@@ -137,7 +137,7 @@
     if (resolved) {
       for (const s of resolved.series) {
         for (const v of s.values) {
-          if (Number.isNaN(v)) continue;
+          if (!Number.isFinite(v)) continue;
           if (v < lo) lo = v;
           if (v > hi) hi = v;
         }
@@ -154,7 +154,7 @@
   function y(v: number): number {
     const span = H - PAD.t - PAD.b;
     const { lo, hi } = domain;
-    const val = Number.isNaN(v) ? 0 : v;
+    const val = Number.isFinite(v) ? v : 0;
     return PAD.t + span - (span * (val - lo)) / (hi - lo);
   }
   /** y of the zero line — the baseline; bars grow from here in both directions. */

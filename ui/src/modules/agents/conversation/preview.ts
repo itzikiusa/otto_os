@@ -2,6 +2,8 @@
 // file renders AS, and the parsers behind the rendered views (CSV/TSV table,
 // pretty JSON). Kept DOM-free so they are unit-testable.
 
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
+
 export type PreviewKind = 'markdown' | 'html' | 'svg' | 'image' | 'json' | 'csv' | 'tsv' | 'code';
 
 const IMAGE = /\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i;
@@ -112,11 +114,8 @@ export function parseDelimited(text: string, sep: ',' | '\t', maxRows = TABLE_MA
 
 /** Pretty-printed JSON, or null when the text does not parse. */
 export function prettyJson(text: string): string | null {
-  try {
-    return JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    return null;
-  }
+  const parsed = safeJsonParseResult(text);
+  return parsed.ok ? JSON.stringify(parsed.value, null, 2) : null;
 }
 
 /** The file's name and the folder it sits in. */

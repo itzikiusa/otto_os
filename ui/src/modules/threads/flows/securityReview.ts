@@ -84,17 +84,19 @@ export function profileState(p: SecurityAuthProfile): StatusMeta {
 export function startBlock(cfg: SecurityRunConfig, targets: SecurityTarget[], now = Date.now()): string | null {
   if (!cfg.checks.length && !cfg.targets.length) return 'Pick at least one check.';
   if (!cfg.targets.length && cfg.checks.some((c) => LIVE.has(c))) return 'Live checks need a target: add one, or turn live checks off.';
+  const targetById = new Map(targets.map((x) => [x.id, x]));
   for (const rt of cfg.targets) {
-    const t = targets.find((x) => x.id === rt.target_id);
+    const t = targetById.get(rt.target_id);
     if (!t) return 'A picked target was deleted: pick it again.';
     if (!isConfirmed(t, now)) {
       return t.confirmation ? `The confirmation of ${t.name} expired: confirm it again.` : `${t.name} is not confirmed: review and confirm its addresses.`;
     }
     if (rt.secondary && !rt.primary) return `${t.name}: pick a main account before a second one.`;
     if (rt.primary && rt.primary === rt.secondary) return `${t.name}: the second account must be a different one.`;
+    const profileById = new Map(t.profiles.map((x) => [x.id, x]));
     for (const id of [rt.primary, rt.secondary]) {
       if (!id) continue;
-      const p = t.profiles.find((x) => x.id === id);
+      const p = profileById.get(id);
       if (!p) return `${t.name}: a picked account was deleted.`;
       if (!p.has_secret) return `${p.name} on ${t.name} has no secret: enter it.`;
       if (p.last_login && !p.last_login.ok) return `Login failed for ${p.name} on ${t.name}: fix the account and test it again.`;
@@ -105,10 +107,12 @@ export function startBlock(cfg: SecurityRunConfig, targets: SecurityTarget[], no
 
 /** What the run will send where: one line per target, for the outward-facing confirmation. */
 export function outwardLines(cfg: SecurityRunConfig, targets: SecurityTarget[]): string[] {
+  const targetById = new Map(targets.map((x) => [x.id, x]));
   return cfg.targets.flatMap((rt) => {
-    const t = targets.find((x) => x.id === rt.target_id);
+    const t = targetById.get(rt.target_id);
     if (!t) return [];
-    const accounts = [rt.primary, rt.secondary].map((id) => t.profiles.find((p) => p.id === id)?.name).filter(Boolean);
+    const profileById = new Map(t.profiles.map((p) => [p.id, p]));
+    const accounts = [rt.primary, rt.secondary].map((id) => (id ? profileById.get(id)?.name : undefined)).filter(Boolean);
     return [
       [
         `${t.name}: ${t.base_url}`,

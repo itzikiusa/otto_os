@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Browser tab: a real inline browser with TABS. Each tab is its own native
   // child webview (Tauri), so switching tabs is instant and preserves the page's
   // scroll/form/login state. A `window.open()` / `target=_blank` inside a tab is
@@ -285,7 +286,7 @@
   }
 
   function onEnter(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && !e.isComposing) load(urlInput);
+    if (e.key === 'Enter' && !isImeComposing(e)) load(urlInput);
   }
 
   function toggleTakeover(): void {

@@ -383,12 +383,15 @@ async fn ensure_scratch_repo() -> Result<String> {
     }
 
     if !has_head_commit(&path).await {
-        let _ = tokio::fs::write(
-            dir.join("README.md"),
-            "# Otto Skills Evaluator scratch repo\n\nOtto creates git worktrees here to run skill \
+        if let Err(e) = otto_core::fs_atomic::write_atomic_async(
+            &dir.join("README.md"),
+            b"# Otto Skills Evaluator scratch repo\n\nOtto creates git worktrees here to run skill \
              evaluations when the workspace root is not a git repository. Safe to delete.\n",
         )
-        .await;
+        .await
+        {
+            tracing::warn!(path = %dir.display(), error = %e, "skill_eval: write scratch README failed");
+        }
         let _ = otto_git::hardened_command()
             .arg("-C")
             .arg(&path)
@@ -437,13 +440,20 @@ async fn resolve_base_repo(ws_root: &str) -> Result<(String, bool)> {
 
 /// Create a detached worktree at `dest` checked out at `base_ref`.
 async fn add_worktree(repo_path: &str, base_ref: &str, dest: &Path) -> Result<()> {
+    if base_ref.starts_with('-') {
+        return Err(Error::Invalid(format!(
+            "invalid git base ref: {base_ref:?}"
+        )));
+    }
     if let Some(parent) = dest.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| Error::Internal(format!("create worktree parent: {e}")))?;
     }
     let out = otto_git::hardened_command()
         .arg("-C")
         .arg(repo_path)
-        .args(["worktree", "add", "--detach"])
+        .args(["worktree", "add", "--detach", "--"])
         .arg(dest)
         .arg(base_ref)
         .output()
@@ -848,10 +858,13 @@ fn unified_diff(old: &str, new: &str, context_lines: usize) -> String {
                 .unwrap_or(1),
             None => 1,
         };
-        out.push_str(&format!(
-            "@@ -{},{} +{},{} @@\n",
-            old_start, old_count, new_start, new_count
-        ));
+        {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                out,
+                "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
+            );
+        }
         for op in slice {
             match op {
                 Op::Keep(ai, _) => {
@@ -1830,8 +1843,12 @@ fn best_iter(history: &[(u32, String, f64)]) -> u32 {
 /// Write the skill copy into the worktree so the agent can discover it.
 fn install_skill(worktree: &Path, skill_name: &str, body: &str) {
     let dir = worktree.join(".claude").join("skills").join(skill_name);
-    if std::fs::create_dir_all(&dir).is_ok() {
-        let _ = std::fs::write(dir.join("SKILL.md"), body);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(skill = %skill_name, path = %dir.display(), error = %e, "skill_eval: create skill dir failed");
+        return;
+    }
+    if let Err(e) = otto_core::fs_atomic::write_atomic(&dir.join("SKILL.md"), body.as_bytes()) {
+        tracing::warn!(skill = %skill_name, path = %dir.display(), error = %e, "skill_eval: write SKILL.md failed");
     }
 }
 
@@ -1926,16 +1943,19 @@ fn build_improver_prompt(
     findings: &[(String, EvalFinding)],
     out: &Path,
 ) -> String {
-    let mut iters = String::new();
+    use std::fmt::Write as _;
+    let mut iters = String::with_capacity(history.len() * 512);
     for (i, body, score) in history {
-        iters.push_str(&format!(
+        let _ = write!(
+            iters,
             "----- iteration {i} (score {score:.0}) — SKILL.md -----\n{body}\n\n"
-        ));
+        );
     }
-    let mut found = String::new();
+    let mut found = String::with_capacity(findings.len() * 128);
     for (dim, f) in findings {
-        found.push_str(&format!(
-            "- [{}] ({}) {} → fix: {}\n",
+        let _ = writeln!(
+            found,
+            "- [{}] ({}) {} → fix: {}",
             dim,
             f.severity,
             f.issue,
@@ -1944,7 +1964,7 @@ fn build_improver_prompt(
             } else {
                 &f.suggestion
             }
-        ));
+        );
     }
     if found.is_empty() {
         found.push_str("(no findings)\n");
@@ -1970,22 +1990,26 @@ fn build_improver_prompt(
 }
 
 fn build_summary(skill: &str, history: &[(u32, String, f64)], best_i: u32, best_s: f64) -> String {
-    let mut s = format!(
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(160 + history.len() * 16);
+    let _ = write!(
+        s,
         "Evaluated skill '{skill}' across {} iteration{}. ",
         history.len(),
         if history.len() == 1 { "" } else { "s" }
     );
-    let trail: Vec<String> = history
-        .iter()
-        .map(|(i, _, sc)| format!("iter {i}: {sc:.0}"))
-        .collect();
-    s.push_str(&trail.join(", "));
-    s.push_str(&format!(". Best: iteration {best_i} (score {best_s:.0})."));
+    for (idx, (i, _, sc)) in history.iter().enumerate() {
+        if idx > 0 {
+            s.push_str(", ");
+        }
+        let _ = write!(s, "iter {i}: {sc:.0}");
+    }
+    let _ = write!(s, ". Best: iteration {best_i} (score {best_s:.0}).");
     if history.len() > 1 {
         let first = history.first().map(|(_, _, sc)| *sc).unwrap_or(0.0);
         let delta = best_s - first;
         if delta > 0.5 {
-            s.push_str(&format!(" Improvement of +{delta:.0} over the baseline."));
+            let _ = write!(s, " Improvement of +{delta:.0} over the baseline.");
         } else if delta < -0.5 {
             s.push_str(" The baseline skill scored best; later edits did not help.");
         } else {

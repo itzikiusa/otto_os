@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // 1-click "Create Product story from note…" — creates a Product draft story
   // seeded with the note's title, body, and `otto://vault/<id>/<path>` back-link,
   // then navigates straight to `#/product/<id>`.
@@ -121,7 +122,7 @@
           bind:value={title}
           disabled={creating}
           placeholder="Story title"
-          onkeydown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void submit(); } }}
+          onkeydown={(e) => { if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void submit(); } }}
         />
       </div>
       <label class="cs-check">

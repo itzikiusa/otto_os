@@ -4,6 +4,7 @@
 // escaped `\n\n` strings never render as a giant raw-JSON wall or jump around.
 // Ordinary replies and non-Flow JSON pass through untouched.
 
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 const FLOW_KEYS = new Set([
   'summary',
   'tasks',
@@ -192,11 +193,8 @@ function formatCompleteEnvelope(obj: Record<string, unknown>, streaming: boolean
 }
 
 function parseEnvelope(src: string): Record<string, unknown> | null {
-  try {
-    return JSON.parse(src) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
+  const parsed = safeJsonParseResult(src);
+  return parsed.ok && parsed.value !== null && typeof parsed.value === 'object' && !Array.isArray(parsed.value) ? (parsed.value as Record<string, unknown>) : null;
 }
 
 /** Keep the last complete top-level section and the summary text in flight. */

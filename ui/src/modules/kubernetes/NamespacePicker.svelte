@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Namespace combobox: type to filter, "All namespaces" pinned first, arrow
   // keys + Enter/Esc. The popup is `position: fixed`, CLAMPED into the viewport
   // and height-capped (scrolls) so a cluster with hundreds of namespaces stays
@@ -113,7 +114,7 @@
   }
 
   function onKey(e: KeyboardEvent): void {
-    if (!open && (e.key === 'ArrowDown' || e.key === 'Enter')) {
+    if (!open && (e.key === 'ArrowDown' || (e.key === 'Enter' && !isImeComposing(e)))) {
       e.preventDefault();
       void show();
       return;

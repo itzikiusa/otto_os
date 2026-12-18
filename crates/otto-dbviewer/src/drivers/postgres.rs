@@ -1889,9 +1889,12 @@ fn session_setup_sql(schema: Option<&str>, timeout_ms: Option<u64>) -> String {
 /// its scope in the same simple-protocol round trip (both revert with the
 /// transaction), instead of three separate trips.
 fn governed_begin_sql(schema: Option<&str>, timeout_ms: Option<u64>) -> String {
-    let mut sql = format!("BEGIN READ ONLY; {}", search_path_sql(schema));
+    use std::fmt::Write as _;
+    let mut sql = String::with_capacity(96);
+    sql.push_str("BEGIN READ ONLY; ");
+    sql.push_str(&search_path_sql(schema));
     if let Some(ms) = timeout_ms.filter(|ms| *ms > 0) {
-        sql.push_str(&format!("; SET LOCAL statement_timeout = {ms}"));
+        let _ = write!(sql, "; SET LOCAL statement_timeout = {ms}");
     }
     sql
 }
@@ -1934,9 +1937,13 @@ async fn acquire_session(
 /// and only then returns to the pool.
 fn reset_timeout_in_background(mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>) {
     tokio::spawn(async move {
-        let _ = sqlx::raw_sql("RESET statement_timeout")
+        if let Err(e) = sqlx::raw_sql("RESET statement_timeout")
             .execute(&mut *conn)
-            .await;
+            .await
+        {
+            tracing::warn!(error = %e, "postgres RESET statement_timeout failed; dropping connection instead of returning to pool");
+            let _ = conn.detach().close().await;
+        }
     });
 }
 

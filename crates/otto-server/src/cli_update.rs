@@ -437,10 +437,7 @@ fn build_body(outcomes: &[UpdateOutcome], reload: Option<ReloadTally>) -> String
             );
         }
         if t.deferred > 0 {
-            body.push_str(&format!(
-                "; {} busy session(s) reload when idle",
-                t.deferred
-            ));
+            let _ = write!(body, "; {} busy session(s) reload when idle", t.deferred);
         }
         body.push('.');
     }

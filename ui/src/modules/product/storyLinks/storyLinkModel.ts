@@ -9,6 +9,7 @@
 // re-checked against the live repository list (a repository that is gone or
 // no longer visible shows as a lost link, never as a silent re-match).
 
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 export type RepoRef = { id: string; workspace_id: string; name: string; path: string; remote_url: string | null };
 export type JiraBranch = { name: string; url: string; repo: string };
 export type JiraPr = { id: string; name: string; url: string; status: string; repo: string };
@@ -47,7 +48,7 @@ export function repoAddress(url: string | null | undefined): string | null {
 export function correctionsOf(raw: string | null): Corrections {
   if (!raw) return {};
   try {
-    const v = JSON.parse(raw) as { v?: number; entries?: Record<string, unknown> };
+    const v = safeJsonParseObject<{ v?: number; entries?: Record<string, unknown> }>(raw, {});
     if (v?.v !== 1 || !v.entries || typeof v.entries !== 'object') return {};
     const out: Corrections = {};
     for (const [k, c] of Object.entries(v.entries).slice(0, 200)) {

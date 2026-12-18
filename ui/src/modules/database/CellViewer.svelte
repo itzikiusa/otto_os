@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   import { formatDateTime, formatNumber } from '../../lib/intlCache';
   import { formatBytes } from '../../lib/metric-format';
   import { focusOnMount } from '../../lib/focusOnMount';
@@ -279,7 +280,7 @@
           use:focusOnMount
           onkeydown={(e) => {
             if (e.key === 'Escape') { e.stopPropagation(); flow.closeViewer(); } // a changed draft is parked (C-277)
-            if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey)) flow.saveViewerEdit();
+            if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) flow.saveViewerEdit();
           }}
         ></textarea>
         <div id="cv-error" class="cv-err" role="alert">{flow.viewerErr ?? ''}</div>

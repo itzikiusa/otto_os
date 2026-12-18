@@ -227,11 +227,14 @@ impl NotificationsRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<Notice> {
-        let r = sqlx::query("SELECT * FROM notifications WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("notification"))?;
+        let r = sqlx::query(
+            "SELECT id, created_at, read, kind, severity, title, body, source_key, action_json \
+             FROM notifications WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("notification"))?;
         row_to_notice(&r)
     }
 
@@ -242,7 +245,8 @@ impl NotificationsRepo {
         let rows = match access {
             NoticeAccess::All => {
                 sqlx::query(
-                    "SELECT * FROM notifications
+                    "SELECT id, created_at, read, kind, severity, title, body, source_key, action_json \
+                     FROM notifications
                      ORDER BY created_at DESC, id DESC LIMIT ?",
                 )
                 .bind(limit)
@@ -254,11 +258,15 @@ impl NotificationsRepo {
                 // merged, instead of an OR filter (MULTI-INDEX OR + temp
                 // B-tree sort over every visible row).
                 sqlx::query(
-                    "SELECT * FROM (SELECT * FROM notifications WHERE user_id IS NULL
-                                    ORDER BY created_at DESC, id DESC LIMIT ?)
+                    "SELECT id, created_at, read, kind, severity, title, body, source_key, action_json \
+                     FROM (SELECT id, created_at, read, kind, severity, title, body, source_key, action_json \
+                           FROM notifications WHERE user_id IS NULL
+                           ORDER BY created_at DESC, id DESC LIMIT ?)
                      UNION ALL
-                     SELECT * FROM (SELECT * FROM notifications WHERE user_id = ?
-                                    ORDER BY created_at DESC, id DESC LIMIT ?)
+                     SELECT id, created_at, read, kind, severity, title, body, source_key, action_json \
+                     FROM (SELECT id, created_at, read, kind, severity, title, body, source_key, action_json \
+                           FROM notifications WHERE user_id = ?
+                           ORDER BY created_at DESC, id DESC LIMIT ?)
                      ORDER BY created_at DESC, id DESC LIMIT ?",
                 )
                 .bind(limit)

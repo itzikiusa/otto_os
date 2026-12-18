@@ -1,7 +1,7 @@
 //! Device ID parsing, URL validation, localhost port extraction, binary
 //! screencast frame envelope, and PNG/JPEG header dimension parsing.
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use super::{Orientation, Platform, FRAME_VERSION};
@@ -176,13 +176,16 @@ pub struct SimFrameHeader {
 }
 
 /// Encode a binary frame: `[version: u8 = 1][header_len: u32 BE][JSON header][image bytes]`.
+/// Streams the JSON header directly into the output buffer (single allocation,
+/// zero intermediate header copy).
 pub fn encode_frame(header: &SimFrameHeader, image_bytes: &[u8]) -> Vec<u8> {
-    let header_json = serde_json::to_vec(header).unwrap_or_default();
-    let header_len = header_json.len() as u32;
-    let mut out = Vec::with_capacity(5 + header_json.len() + image_bytes.len());
-    out.push(FRAME_VERSION);
-    out.extend_from_slice(&header_len.to_be_bytes());
-    out.extend_from_slice(&header_json);
+    let mut out = Vec::with_capacity(5 + 160 + image_bytes.len());
+    out.extend_from_slice(&[FRAME_VERSION, 0, 0, 0, 0]);
+    if serde_json::to_writer(&mut out, header).is_err() {
+        out.truncate(5);
+    }
+    let header_len = u32::try_from(out.len().saturating_sub(5)).unwrap_or(u32::MAX);
+    out[1..5].copy_from_slice(&header_len.to_be_bytes());
     out.extend_from_slice(image_bytes);
     out
 }
@@ -190,14 +193,7 @@ pub fn encode_frame(header: &SimFrameHeader, image_bytes: &[u8]) -> Vec<u8> {
 /// Encode a binary frame directly into an immutable `Bytes` buffer so shared
 /// stream viewers can clone the envelope without copying payload bytes.
 pub fn encode_frame_bytes(header: &SimFrameHeader, image_bytes: &[u8]) -> Bytes {
-    let header_json = serde_json::to_vec(header).unwrap_or_default();
-    let header_len = header_json.len() as u32;
-    let mut out = BytesMut::with_capacity(5 + header_json.len() + image_bytes.len());
-    out.put_u8(FRAME_VERSION);
-    out.put_u32(header_len);
-    out.extend_from_slice(&header_json);
-    out.extend_from_slice(image_bytes);
-    out.freeze()
+    Bytes::from(encode_frame(header, image_bytes))
 }
 
 /// Decode a binary frame encoded by [`encode_frame`].

@@ -1022,7 +1022,11 @@ impl KafkaClient {
                 Some(consumer)
             } else {
                 pool.push_back((group.to_string(), consumer));
-                (pool.len() > GROUP_POOL_MAX).then(|| pool.pop_front().unwrap().1)
+                if pool.len() > GROUP_POOL_MAX {
+                    pool.pop_front().map(|(_, c)| c)
+                } else {
+                    None
+                }
             }
         };
         if let Some(evicted) = evicted {

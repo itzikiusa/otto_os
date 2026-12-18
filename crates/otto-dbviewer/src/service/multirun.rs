@@ -50,7 +50,9 @@ impl CompiledTemplate {
                 .params
                 .iter()
                 .find(|p| p.name == v.name)
-                .expect("combo names come from params");
+                .ok_or_else(|| {
+                    Error::Invalid(format!("unknown multi-run parameter '{}'", v.name))
+                })?;
             values.insert(
                 v.name.clone(),
                 params::render_value(&v.name, &v.value, p.var_type, p.escape, self.engine)?,
@@ -318,7 +320,8 @@ impl DbViewerService {
             }
             conns.push(conn);
         }
-        let engine = engine.expect("at least one target");
+        let engine =
+            engine.ok_or_else(|| Error::Invalid("at least one target is required".into()))?;
 
         // Placeholders: every one referenced needs a value; a swept parameter
         // the script never uses would just repeat the same statement.
@@ -761,7 +764,8 @@ impl DbViewerService {
             }
             conns.push(conn);
         }
-        let engine = engine.expect("at least one target");
+        let engine =
+            engine.ok_or_else(|| Error::Invalid("at least one target is required".into()))?;
         let mode = PlaceholderMode::for_engine(engine);
         let placeholders = params::placeholder_names(template_sql, mode);
         let param_names: std::collections::HashSet<&str> =

@@ -2752,32 +2752,36 @@ impl Driver for ClickhouseDriver {
         req: &ObjectSearchReq,
     ) -> Result<ObjectSearchResult> {
         // `system.tables` is a single cheap catalog read covering every database.
+        use std::fmt::Write as _;
         let limit = req.capped();
-        let mut sql = format!(
+        let escaped_q = esc(&req.q);
+        let mut sql = String::with_capacity(280 + escaped_q.len().saturating_mul(2));
+        let _ = write!(
+            sql,
             "SELECT database, name, engine FROM system.tables \
-             WHERE positionCaseInsensitive(name, '{}') > 0 \
-             AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')",
-            esc(&req.q)
+             WHERE positionCaseInsensitive(name, '{escaped_q}') > 0 \
+             AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')"
         );
         if !req.all_schemas() {
-            sql.push_str(&format!(
+            let _ = write!(
+                sql,
                 " AND database = '{}'",
                 esc(req.schema.as_deref().unwrap_or(""))
-            ));
+            );
         }
         // Relevance (C-316): names that start with the term, then the shortest
         // (an exact match first), so the cap keeps the best hits.
-        sql.push_str(&format!(
-            " ORDER BY startsWith(lowerUTF8(name), lowerUTF8('{}')) DESC, lengthUTF8(name), name, \
+        let _ = write!(
+            sql,
+            " ORDER BY startsWith(lowerUTF8(name), lowerUTF8('{escaped_q}')) DESC, lengthUTF8(name), name, \
              database LIMIT {}",
-            esc(&req.q),
             limit + 1
-        ));
+        );
         let rows = self.query_rows(cfg, &sql).await?;
 
         let truncated = rows.data.len() > limit;
         let mut schemas: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut hits = Vec::new();
+        let mut hits = Vec::with_capacity(rows.data.len().min(limit));
         for row in rows.data.iter().take(limit) {
             let db = row.first().and_then(Value::as_str).unwrap_or("");
             let name = row.get(1).and_then(Value::as_str).unwrap_or("");

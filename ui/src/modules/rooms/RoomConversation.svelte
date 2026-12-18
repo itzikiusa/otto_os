@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // The shared session's Chat view inside a room: the same turn rendering as
   // the owner's ConversationView, read through the room capability
   // (`/room-transcript/…`, never owner auth). Everyone admitted reads it; the
@@ -288,7 +289,7 @@
       e.preventDefault();
       e.stopPropagation();
       void interrupt();
-    } else if (e.key === 'Enter' && !e.shiftKey) {
+    } else if (e.key === 'Enter' && !isImeComposing(e) && !e.shiftKey) {
       e.preventDefault();
       void submit();
     }

@@ -32,6 +32,9 @@ const MAX_UNKNOWN_BRANCH_DEPTH: u8 = 4;
 const MAX_POLY_EVAL_DEPTH: u16 = 160;
 const MAX_POLY_GUARD_DEPTH: u8 = 64;
 const MAX_POLY_STEPS: u32 = 1_500;
+/// Node cap for the linear standalone-detector fallback pass when abstract
+/// interpretation exhausts `MAX_POLY_STEPS` or `MAX_POLY_EVAL_DEPTH`.
+const MAX_STANDALONE_SCAN_NODES: usize = 60_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PolyLang {
@@ -1004,6 +1007,7 @@ struct PolyEvaluator<'a> {
     eval_depth: u16,
     in_loop_depth: u8,
     steps: u32,
+    budget_exhausted: bool,
     analysis: MethodAnalysis,
     /// Tracks C# local `XmlDocument` variables configured with an active `XmlResolver` (XXE).
     unsafe_xml_docs: HashSet<String>,
@@ -1042,6 +1046,7 @@ impl<'a> PolyEvaluator<'a> {
             eval_depth: 0,
             in_loop_depth: 0,
             steps: 0,
+            budget_exhausted: false,
             analysis: MethodAnalysis::default(),
             unsafe_xml_docs: HashSet::new(),
             var_types: HashMap::new(),
@@ -1070,6 +1075,9 @@ impl<'a> PolyEvaluator<'a> {
         self.seed_params(fn_node, &mut env);
         if let Some(body) = fn_node.child_by_field_name("body") {
             let _ = self.exec_stmt(body, &mut env);
+            if self.budget_exhausted {
+                self.scan_standalone_sinks_fallback(body, true);
+            }
         }
         self.flush_pending_rust_sql_sinks();
         self.analysis
@@ -1079,6 +1087,9 @@ impl<'a> PolyEvaluator<'a> {
         self.fn_text = self.text(node);
         let mut env = Env::default();
         let _ = self.exec_stmt(node, &mut env);
+        if self.budget_exhausted {
+            self.scan_standalone_sinks_fallback(node, false);
+        }
         self.flush_pending_rust_sql_sinks();
         self.analysis
     }
@@ -1099,6 +1110,359 @@ impl<'a> PolyEvaluator<'a> {
         } else {
             self.pending_rust_sql_format_sinks.clear();
         }
+    }
+
+    /// Evaluates a pure syntactic literal without mutating state or consuming
+    /// abstract-interpretation step budget (used by the standalone fallback pass).
+    fn eval_literal_only(&self, node: Node<'a>, depth: u8) -> AbstractValue {
+        if depth > 4 {
+            return AbstractValue::Unknown;
+        }
+        match node.kind() {
+            "parenthesized_expression" => node
+                .named_child(0)
+                .map(|c| self.eval_literal_only(c, depth + 1))
+                .unwrap_or(AbstractValue::Unknown),
+            "number" | "int_literal" | "integer_literal" | "number_literal" => {
+                parse_java_int(self.text(node))
+                    .map(AbstractValue::ConstInt)
+                    .unwrap_or(AbstractValue::Clean)
+            }
+            "float_literal" | "null" | "nil" | "undefined" | "null_literal" => AbstractValue::Clean,
+            "true" | "boolean_literal" => AbstractValue::ConstBool(self.text(node) == "true"),
+            "false" => AbstractValue::ConstBool(false),
+            "string"
+            | "string_literal"
+            | "interpreted_string_literal"
+            | "raw_string_literal"
+            | "verbatim_string_literal" => parse_poly_string(self.text(node))
+                .map(AbstractValue::ConstStr)
+                .unwrap_or(AbstractValue::Clean),
+            "identifier" => match self.text(node) {
+                "true" => AbstractValue::ConstBool(true),
+                "false" => AbstractValue::ConstBool(false),
+                _ => AbstractValue::Unknown,
+            },
+            _ => AbstractValue::Unknown,
+        }
+    }
+
+    fn literal_arg_list(&self, arg_list: Option<Node<'a>>) -> Vec<AbstractValue> {
+        let Some(al) = arg_list else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut c = al.walk();
+        for ch in al.named_children(&mut c) {
+            if matches!(ch.kind(), "argument" | "spread_element") {
+                let inner = ch
+                    .child_by_field_name("expression")
+                    .or_else(|| ch.named_child(0))
+                    .unwrap_or(ch);
+                out.push(self.eval_literal_only(inner, 0));
+            } else {
+                out.push(self.eval_literal_only(ch, 0));
+            }
+        }
+        out
+    }
+
+    /// Linear, O(N) fallback scan over `root` executed ONLY when abstract interpretation
+    /// hits `MAX_POLY_STEPS` or `MAX_POLY_EVAL_DEPTH`.
+    ///
+    /// Guarantees that standalone, taint-independent AST security detectors (ReDoS,
+    /// JWT `alg: 'none'`, hardcoded JWT secret, unverified `jwt.decode`, Rust
+    /// `danger_accept_invalid_certs`, weak hashes, direct `__proto__` pollution, etc.)
+    /// are NEVER suppressed in giant functions.
+    fn scan_standalone_sinks_fallback(&mut self, root: Node<'a>, skip_nested_fns: bool) {
+        use super::frameworks::{self, SinkArgScope};
+
+        let mut seen: HashSet<(u64, &'static str)> = self
+            .analysis
+            .detected_sinks
+            .iter()
+            .map(|s| (s.line, s.rule_id))
+            .collect();
+        let mut emit = |sinks: &mut Vec<SinkObservation>, obs: SinkObservation| {
+            if seen.insert((obs.line, obs.rule_id)) {
+                sinks.push(obs);
+            }
+        };
+
+        let mut new_sinks: Vec<SinkObservation> = Vec::new();
+        let mut stack: Vec<Node<'a>> = vec![root];
+        let mut visited = 0usize;
+
+        while let Some(node) = stack.pop() {
+            visited += 1;
+            if visited > MAX_STANDALONE_SCAN_NODES {
+                break;
+            }
+            if skip_nested_fns && node.id() != root.id() && is_function_node(node.kind()) {
+                continue;
+            }
+
+            let line = self.line_of(node);
+            match node.kind() {
+                "regex"
+                    if matches!(
+                        self.lang,
+                        PolyLang::JavaScript
+                            | PolyLang::TypeScript
+                            | PolyLang::Tsx
+                            | PolyLang::Svelte
+                    ) =>
+                {
+                    let raw = self.text(node);
+                    let pat = node
+                        .child_by_field_name("pattern")
+                        .map(|n| self.text(n))
+                        .unwrap_or_else(|| {
+                            raw.strip_prefix('/')
+                                .and_then(|rest| rest.rsplit_once('/').map(|(p, _)| p))
+                                .unwrap_or(raw)
+                        });
+                    if frameworks::js_ts::has_nested_quantifier_redos(pat) {
+                        emit(
+                            &mut new_sinks,
+                            SinkObservation {
+                                line,
+                                cwe: "CWE-1333",
+                                rule_id: "otto.verifier.js.redos",
+                                message: "Regular expression literal contains nested quantifiers vulnerable to ReDoS.",
+                            },
+                        );
+                    }
+                }
+                "assignment_expression"
+                    if matches!(
+                        self.lang,
+                        PolyLang::JavaScript
+                            | PolyLang::TypeScript
+                            | PolyLang::Tsx
+                            | PolyLang::Svelte
+                    ) =>
+                {
+                    let lhs = node
+                        .child_by_field_name("left")
+                        .map(|n| self.text(n))
+                        .unwrap_or("");
+                    let rhs = node
+                        .child_by_field_name("right")
+                        .map(|n| self.text(n))
+                        .unwrap_or("");
+                    if let Some(hit) = frameworks::js_ts::match_jsts_assignment_sink(lhs, rhs) {
+                        if hit.cwe == "CWE-1321" {
+                            emit(
+                                &mut new_sinks,
+                                SinkObservation {
+                                    line,
+                                    cwe: hit.cwe,
+                                    rule_id: hit.rule_id,
+                                    message: hit.message,
+                                },
+                            );
+                        }
+                    }
+                }
+                "new_expression" | "object_creation_expression" => {
+                    let ty = node
+                        .child_by_field_name("type")
+                        .or_else(|| node.child_by_field_name("constructor"))
+                        .map(|n| self.text(n))
+                        .unwrap_or("");
+                    let arg_node = node.child_by_field_name("arguments");
+                    let args = self.literal_arg_list(arg_node);
+                    let raw_args = self.raw_arg_texts(arg_node);
+                    let hit = match self.lang {
+                        PolyLang::JavaScript
+                        | PolyLang::TypeScript
+                        | PolyLang::Tsx
+                        | PolyLang::Svelte => {
+                            let short_ty = ty.rsplit('.').next().unwrap_or(ty).trim();
+                            frameworks::js_ts::match_jsts_sink(ty, short_ty, &args, self.text(node))
+                        }
+                        PolyLang::CSharp => {
+                            let short_ty = ty.rsplit('.').next().unwrap_or(ty).trim();
+                            frameworks::csharp::match_cs_sink(
+                                ty,
+                                short_ty,
+                                Some(short_ty),
+                                &args,
+                                &raw_args,
+                            )
+                        }
+                        PolyLang::C | PolyLang::Cpp => {
+                            let short_ty = ty.rsplit(['.', ':']).next().unwrap_or(ty).trim();
+                            frameworks::c_cpp::match_c_sink(ty, short_ty, &args, &raw_args)
+                        }
+                        _ => None,
+                    };
+                    if let Some(hit) = hit {
+                        if hit.scope == SinkArgScope::Unconditional {
+                            emit(
+                                &mut new_sinks,
+                                SinkObservation {
+                                    line,
+                                    cwe: hit.cwe,
+                                    rule_id: hit.rule_id,
+                                    message: hit.message,
+                                },
+                            );
+                        }
+                    }
+                }
+                "call_expression" | "invocation_expression" | "macro_invocation" => {
+                    let func_node = node
+                        .child_by_field_name("function")
+                        .or_else(|| node.child_by_field_name("macro"))
+                        .or_else(|| node.named_child(0));
+                    let func_txt = func_node.map(|n| self.text(n)).unwrap_or("");
+                    let mname = extract_method_name(func_txt);
+                    let raw_arg_node = node.child_by_field_name("arguments").or_else(|| {
+                        if node.kind() == "macro_invocation" {
+                            let mut mc = node.walk();
+                            let found = node
+                                .named_children(&mut mc)
+                                .find(|ch| ch.kind() == "token_tree");
+                            found
+                        } else {
+                            None
+                        }
+                    });
+                    let args = self.literal_arg_list(raw_arg_node);
+                    let raw_args = self.raw_arg_texts(raw_arg_node);
+                    let raw_call_txt = self.text(node);
+                    let is_macro = node.kind() == "macro_invocation";
+
+                    // JS/TS unverified `jwt.decode(...)` without `jwt.verify(...)` in enclosing function.
+                    if matches!(
+                        self.lang,
+                        PolyLang::JavaScript
+                            | PolyLang::TypeScript
+                            | PolyLang::Tsx
+                            | PolyLang::Svelte
+                    ) && mname == "decode"
+                        && (func_txt == "jwt.decode"
+                            || func_txt == "jsonwebtoken.decode"
+                            || func_txt.ends_with(".jwt.decode"))
+                        && !self.fn_text.contains(".verify(")
+                        && !self.fn_text.contains("jwtVerify(")
+                    {
+                        emit(
+                            &mut new_sinks,
+                            SinkObservation {
+                                line,
+                                cwe: "CWE-347",
+                                rule_id: "otto.verifier.js.jwt-unverified-decode",
+                                message: "JWT decoded with jwt.decode() without cryptographic signature verification; use jwt.verify().",
+                            },
+                        );
+                    } else {
+                        let hit = match self.lang {
+                            PolyLang::Go => {
+                                frameworks::go::match_go_sink(func_txt, mname, &raw_args)
+                            }
+                            PolyLang::JavaScript
+                            | PolyLang::TypeScript
+                            | PolyLang::Tsx
+                            | PolyLang::Svelte => {
+                                if self.uses_svelte_catalog() {
+                                    if frameworks::svelte::is_svelte_safe_call(func_txt, mname) {
+                                        None
+                                    } else {
+                                        frameworks::svelte::match_svelte_sink(
+                                            func_txt,
+                                            mname,
+                                            &args,
+                                            raw_call_txt,
+                                        )
+                                        .or_else(|| {
+                                            frameworks::js_ts::match_jsts_sink(
+                                                func_txt,
+                                                mname,
+                                                &args,
+                                                raw_call_txt,
+                                            )
+                                        })
+                                    }
+                                } else {
+                                    frameworks::js_ts::match_jsts_sink(
+                                        func_txt,
+                                        mname,
+                                        &args,
+                                        raw_call_txt,
+                                    )
+                                }
+                            }
+                            PolyLang::Rust => frameworks::rust::match_rust_sink(
+                                func_txt, mname, &raw_args, is_macro,
+                            ),
+                            PolyLang::CSharp => {
+                                let recv_ident = func_txt.split('.').next().unwrap_or("").trim();
+                                let recv_type = self.var_types.get(recv_ident).map(String::as_str);
+                                frameworks::csharp::match_cs_sink(
+                                    func_txt, mname, recv_type, &args, &raw_args,
+                                )
+                            }
+                            PolyLang::C | PolyLang::Cpp => {
+                                frameworks::c_cpp::match_c_sink(func_txt, mname, &args, &raw_args)
+                            }
+                            PolyLang::Zig => None,
+                        };
+                        if let Some(hit) = hit {
+                            if self.lang == PolyLang::Rust
+                                && hit.rule_id == "otto.verifier.rust.unsafe-transmute"
+                            {
+                                let has_size_guard = self.fn_text.contains("size_of")
+                                    || self.fn_text.contains("align_of");
+                                let arg_is_literal =
+                                    args.first().is_some_and(AbstractValue::is_always_safe);
+                                if !has_size_guard && !arg_is_literal {
+                                    emit(
+                                        &mut new_sinks,
+                                        SinkObservation {
+                                            line,
+                                            cwe: hit.cwe,
+                                            rule_id: hit.rule_id,
+                                            message: hit.message,
+                                        },
+                                    );
+                                }
+                            } else if self.lang == PolyLang::Rust
+                                && hit.cwe == "CWE-295"
+                                && matches!(
+                                    mname,
+                                    "danger_accept_invalid_certs"
+                                        | "danger_accept_invalid_hostnames"
+                                )
+                                && matches!(args.first(), Some(AbstractValue::ConstBool(false)))
+                            {
+                                // Safe `danger_accept_invalid_certs(false)`.
+                            } else if hit.scope == SinkArgScope::Unconditional {
+                                emit(
+                                    &mut new_sinks,
+                                    SinkObservation {
+                                        line,
+                                        cwe: hit.cwe,
+                                        rule_id: hit.rule_id,
+                                        message: hit.message,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                stack.push(ch);
+            }
+        }
+
+        self.analysis.detected_sinks.extend(new_sinks);
     }
 
     fn uses_svelte_catalog(&self) -> bool {
@@ -1415,6 +1779,7 @@ impl<'a> PolyEvaluator<'a> {
         self.steps = self.steps.saturating_add(1);
         if self.steps > MAX_POLY_STEPS {
             self.analysis.incomplete = true;
+            self.budget_exhausted = true;
             true
         } else {
             false
@@ -1453,6 +1818,7 @@ impl<'a> PolyEvaluator<'a> {
     fn exec_stmt(&mut self, node: Node<'a>, env: &mut Env) -> FlowAction {
         if self.eval_depth >= MAX_POLY_EVAL_DEPTH || self.expired() {
             self.analysis.incomplete = true;
+            self.budget_exhausted = true;
             return FlowAction::Continue;
         }
         self.eval_depth += 1;
@@ -2462,6 +2828,7 @@ impl<'a> PolyEvaluator<'a> {
     fn eval_expr(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
         if self.eval_depth >= MAX_POLY_EVAL_DEPTH || self.expired() {
             self.analysis.incomplete = true;
+            self.budget_exhausted = true;
             return AbstractValue::Unknown;
         }
         self.eval_depth += 1;
@@ -4990,5 +5357,79 @@ mod tests {
             a.detected_sinks
         );
         assert!(!line_all_safe(&a, 3, CWE_MASK_SQLI));
+    }
+
+    #[test]
+    fn step_budget_exhaustion_never_suppresses_standalone_ast_detectors_js_and_rust() {
+        // Build a giant JS function that exceeds MAX_POLY_STEPS (1,500) before reaching
+        // standalone security detectors (ReDoS, JWT alg:'none', hardcoded JWT secret, jwt.decode).
+        let mut js = String::from("function giantHandler(token, payload) {\n  let acc = 0;\n");
+        for i in 0..600 {
+            js.push_str(&format!("  acc = acc + {i} + 1;\n"));
+        }
+        js.push_str(
+            r#"
+  const evilRe = /(a+)+$/;
+  jwt.verify(token, key, { algorithms: ['none'] });
+  jwt.sign(payload, "super-hardcoded-jwt-secret-key-12345");
+  return acc;
+}
+"#,
+        );
+        let js_a = analyze_single(PolyLang::JavaScript, &js);
+        assert!(
+            js_a.incomplete,
+            "giant JS function should exhaust MAX_POLY_STEPS and set incomplete=true"
+        );
+        assert!(
+            js_a.detected_sinks
+                .iter()
+                .any(|s| s.rule_id == "otto.verifier.js.redos"),
+            "ReDoS must still fire after step budget exhaustion: {:?}",
+            js_a.detected_sinks
+        );
+        assert!(
+            js_a.detected_sinks
+                .iter()
+                .any(|s| s.rule_id == "otto.verifier.js.jwt-alg-none"),
+            "JWT alg:none must still fire after step budget exhaustion: {:?}",
+            js_a.detected_sinks
+        );
+        assert!(
+            js_a.detected_sinks
+                .iter()
+                .any(|s| s.rule_id == "otto.verifier.js.jwt-hardcoded-secret"),
+            "Hardcoded JWT secret must still fire after step budget exhaustion: {:?}",
+            js_a.detected_sinks
+        );
+
+        // Giant Rust function exceeding MAX_POLY_STEPS before `danger_accept_invalid_certs(true)`.
+        let mut rs = String::from("fn giant_client() {\n    let mut n = 0;\n");
+        for i in 0..600 {
+            rs.push_str(&format!("    n = n + {i} + 1;\n"));
+        }
+        rs.push_str(
+            r#"
+    let _safe = reqwest::Client::builder().danger_accept_invalid_certs(false).build();
+    let _unsafe = reqwest::Client::builder().danger_accept_invalid_certs(true).build();
+}
+"#,
+        );
+        let rs_a = analyze_single(PolyLang::Rust, &rs);
+        assert!(
+            rs_a.incomplete,
+            "giant Rust function should exhaust MAX_POLY_STEPS"
+        );
+        let tls_hits: Vec<&SinkObservation> = rs_a
+            .detected_sinks
+            .iter()
+            .filter(|s| s.cwe == "CWE-295")
+            .collect();
+        assert_eq!(
+            tls_hits.len(),
+            1,
+            "danger_accept_invalid_certs(true) must fire (and (false) must stay TN): {:?}",
+            rs_a.detected_sinks
+        );
     }
 }

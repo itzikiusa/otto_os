@@ -3,6 +3,7 @@
 // and kept in localStorage — the most recent LAYOUT_CAP tables only. An ad-hoc
 // query (join, expression, Mongo, Redis) gets no key and keeps the per-tab,
 // in-memory layout.
+import { safeJsonParseArray } from '../../lib/safeJson.ts';
 import type { DbEngine } from '../../lib/api/types';
 import { parseSimpleSelect, scopeDatabase } from './edit-sql';
 
@@ -28,8 +29,7 @@ export function tableLayoutKey(
 
 function load(store: Storage): [string, GridLayout][] {
   try {
-    const v = JSON.parse(store.getItem(STORE) ?? '[]');
-    return Array.isArray(v) ? v : [];
+    return safeJsonParseArray<[string, GridLayout]>(store.getItem(STORE), []);
   } catch {
     return [];
   }

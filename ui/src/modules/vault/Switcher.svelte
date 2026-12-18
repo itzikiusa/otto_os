@@ -135,7 +135,7 @@
       e.preventDefault();
       sel = visibleCount - 1;
       if (typeof document !== 'undefined') document.getElementById(`vs-opt-${sel}`)?.scrollIntoView({ block: 'nearest' });
-    } else if (e.key === 'Enter') {
+    } else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       if (e.shiftKey) createFromQuery(true);
       else if (loading || lookupError || resolvedQuery !== query) return;

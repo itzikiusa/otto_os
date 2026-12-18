@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   import { formatDateTime } from '../../lib/intlCache';
   import { scrollBehavior } from '../../lib/motion';
   import { plural } from '../../lib/plural';
@@ -373,7 +374,7 @@
       if (!dirty || apiClient.running) return;
       e.preventDefault();
       void save();
-    } else if (e.key === 'Enter') {
+    } else if (e.key === 'Enter' && !isImeComposing(e)) {
       if (steps.length === 0 || apiClient.running) return;
       e.preventDefault();
       void run();

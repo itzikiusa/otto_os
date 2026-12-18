@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParseResult } from '../../lib/safeJson';
   // The MCP Control Plane's landing (#/mcp): what needs you first — each
   // waiting approval as an inbox row (who asks, the request in words, what it
   // will do) with Approve as the one primary and Deny beside it — and, when
@@ -148,11 +149,8 @@
   );
   const word = (a: McpApproval) => waitingWord([a.kind === 'human_ask' ? 'question' : 'tool_call']);
   function prettyArgs(json: string): string {
-    try {
-      return JSON.stringify(JSON.parse(json), null, 2);
-    } catch {
-      return json;
-    }
+    const parsed = safeJsonParseResult(json);
+    return parsed.ok ? JSON.stringify(parsed.value, null, 2) : json;
   }
 </script>
 

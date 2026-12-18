@@ -172,7 +172,7 @@
   const needsApproval = $derived(!!head && !!artifact && head.id !== artifact.approved_version_id);
 
   // ── Used in (a plain impact listing) ──────────────────────────────────────
-  let usage = $state<BrandImpactResp | null>(null);
+  let usage = $state.raw<BrandImpactResp | null>(null);
   let usageLoading = $state(false);
   let usageError = $state<string | null>(null);
   let usageTimer: ReturnType<typeof setTimeout> | null = null;
@@ -215,7 +215,7 @@
   const kitRules = $derived(rulesForKit(rules, doc));
 
   // ── Live impact of the unsaved changes (debounced) ────────────────────────
-  let draftImpact = $state<BrandImpactResp | null>(null);
+  let draftImpact = $state.raw<BrandImpactResp | null>(null);
   let impactFor = $state('');
   let impactLoading = $state(false);
   let impactError = $state<string | null>(null);

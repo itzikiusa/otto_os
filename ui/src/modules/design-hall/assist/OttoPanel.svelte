@@ -106,11 +106,11 @@
   let text = $state('');
   let applying = $state<string | null>(null);
   /** version id → reason label (this person's 👎 on a variant). */
-  let rejected = $state<Record<string, string>>({});
+  let rejected = $state.raw<Record<string, string>>({});
   let dismissed = $state<Set<string>>(new Set());
   let keptCurrent = $state<Set<string>>(new Set());
   let appliedNote = $state<string | null>(null);
-  let ruleTexts = $state<Record<string, string>>({});
+  let ruleTexts = $state.raw<Record<string, string>>({});
   /** Findings a fix turn was started for (posted as `a11y_fix` when it lands). */
   const pendingFix = new Map<string, Finding[]>();
 

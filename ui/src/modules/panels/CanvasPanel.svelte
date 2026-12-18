@@ -5,6 +5,7 @@
 </script>
 
 <script lang="ts">
+  import { safeJsonParseObject } from '../../lib/safeJson';
   import { untrack } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
   // Per-session Canvas references: the scenes attached to the focused agent
@@ -137,12 +138,8 @@
     try {
       const scene = await api.get<CanvasScene>(`/canvas/scenes/${encodeURIComponent(ref.id)}`);
       if (isStale()) return;
-      let doc: CanvasDoc | null = null;
-      try {
-        doc = JSON.parse(scene.doc_json) as CanvasDoc;
-      } catch {
-        doc = null;
-      }
+      const parsedDoc = safeJsonParseObject<Record<string, unknown>>(scene.doc_json, {});
+      const doc = Object.keys(parsedDoc).length ? (parsedDoc as unknown as CanvasDoc) : null;
       if (!doc || typeof doc.source !== 'string') {
         previews = { ...previews, [ref.id]: { key, error: 'No renderable source' } };
         return;

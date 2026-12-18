@@ -163,12 +163,12 @@ fn ensure_cpp_formatters_script(data_dir: &Path) -> Option<PathBuf> {
         .map(|s| s == CPP_LLDB_FORMATTERS_PY)
         .unwrap_or(false);
     if !up_to_date {
-        std::fs::write(&script_path, CPP_LLDB_FORMATTERS_PY).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o600));
-        }
+        crate::atomic_fs::atomic_write_bytes_mode(
+            &script_path,
+            CPP_LLDB_FORMATTERS_PY.as_bytes(),
+            Some(0o600),
+        )
+        .ok()?;
     }
     Some(script_path)
 }

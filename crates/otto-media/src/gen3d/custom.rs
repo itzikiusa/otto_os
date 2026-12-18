@@ -221,8 +221,18 @@ impl Gen3dDriver for CustomCliDriver {
                     .unwrap_or_default();
                 let name = inputs.file_name().unwrap_or_default().to_string_lossy();
                 manifest["finish"]["inputs"] = json!(name);
-                let sidecar = format!("{}.manifest.json", mesh.display());
-                let _ = tokio::fs::write(sidecar, manifest.to_string()).await;
+                let sidecar = std::path::PathBuf::from(format!("{}.manifest.json", mesh.display()));
+                let sidecar_tmp =
+                    std::path::PathBuf::from(format!("{}.manifest.json.tmp", mesh.display()));
+                if let Ok(bytes) = serde_json::to_vec(&manifest) {
+                    if let Err(e) = tokio::fs::write(&sidecar_tmp, &bytes).await {
+                        let _ = tokio::fs::remove_file(&sidecar_tmp).await;
+                        tracing::warn!(path = %sidecar.display(), error = %e, "failed to stage custom 3d sidecar manifest");
+                    } else if let Err(e) = tokio::fs::rename(&sidecar_tmp, &sidecar).await {
+                        let _ = tokio::fs::remove_file(&sidecar_tmp).await;
+                        tracing::warn!(path = %sidecar.display(), error = %e, "failed to commit custom 3d sidecar manifest");
+                    }
+                }
             }
         }
         let workdir = provider
@@ -255,10 +265,17 @@ impl Gen3dDriver for CustomCliDriver {
                 copy_dir(&inputs, &keep.join("finish")).await.map_err(|e| {
                     Error::Internal(format!("keep the draft's finishing inputs: {e}"))
                 })?;
-                let kept = manifest.clone().unwrap_or_default().to_string();
-                tokio::fs::write(keep.join("manifest.json"), kept)
+                let kept = serde_json::to_vec(&manifest.clone().unwrap_or_default())
+                    .map_err(|e| Error::Internal(format!("serialize draft manifest: {e}")))?;
+                let manifest_path = keep.join("manifest.json");
+                let manifest_tmp = keep.join("manifest.json.tmp");
+                tokio::fs::write(&manifest_tmp, &kept)
                     .await
-                    .map_err(|e| Error::Internal(format!("keep the draft's manifest: {e}")))?;
+                    .map_err(|e| Error::Internal(format!("stage the draft's manifest: {e}")))?;
+                if let Err(e) = tokio::fs::rename(&manifest_tmp, &manifest_path).await {
+                    let _ = tokio::fs::remove_file(&manifest_tmp).await;
+                    return Err(Error::Internal(format!("keep the draft's manifest: {e}")));
+                }
             }
         }
         Ok(Gen3dOutput {

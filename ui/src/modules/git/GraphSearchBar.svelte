@@ -1,5 +1,6 @@
 <script lang="ts">
   import { formatDate } from '../../lib/intlCache';
+  import { createRafCoalescer } from '../../lib/rafCoalesce';
   // Commit search above the graph. ⌘/Ctrl+F focuses the box; typing runs
   // `log --all --grep=<q>` (or `--author`, a path, `-S`) on the daemon after a 250 ms
   // debounce, and clicking a hit asks the graph to select that commit through
@@ -58,7 +59,8 @@
     if (!rootEl) return;
     const vv = window.visualViewport;
     const bottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
-    listMaxH = Math.max(0, Math.min(480, bottom - rootEl.getBoundingClientRect().bottom - 12));
+    const next = Math.max(0, Math.min(480, Math.floor(bottom - rootEl.getBoundingClientRect().bottom - 12)));
+    if (next !== listMaxH) listMaxH = next;
   }
   $effect(() => {
     if (!listOpen || !rootEl) return;
@@ -66,19 +68,21 @@
     const outside = (event: PointerEvent) => {
       if (!event.composedPath().includes(root)) hideResults();
     };
-    const observer = new ResizeObserver(measureListMaxH);
+    const scheduleMeasure = createRafCoalescer(measureListMaxH);
+    const observer = new ResizeObserver(scheduleMeasure);
     observer.observe(root);
     measureListMaxH();
     const vv = window.visualViewport;
-    vv?.addEventListener('resize', measureListMaxH);
-    vv?.addEventListener('scroll', measureListMaxH);
-    window.addEventListener('resize', measureListMaxH);
+    vv?.addEventListener('resize', scheduleMeasure);
+    vv?.addEventListener('scroll', scheduleMeasure);
+    window.addEventListener('resize', scheduleMeasure);
     window.addEventListener('pointerdown', outside, true);
     return () => {
+      scheduleMeasure.cancel();
       observer.disconnect();
-      vv?.removeEventListener('resize', measureListMaxH);
-      vv?.removeEventListener('scroll', measureListMaxH);
-      window.removeEventListener('resize', measureListMaxH);
+      vv?.removeEventListener('resize', scheduleMeasure);
+      vv?.removeEventListener('scroll', scheduleMeasure);
+      window.removeEventListener('resize', scheduleMeasure);
       window.removeEventListener('pointerdown', outside, true);
     };
   });

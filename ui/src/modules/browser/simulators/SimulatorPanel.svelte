@@ -34,7 +34,7 @@
   let loading = $state(true);
   let error = $state('');
   /** Per-platform listing failures: those devices are missing, not absent. */
-  let platformErrors = $state<Partial<Record<SimPlatform, string>>>({});
+  let platformErrors = $state.raw<Partial<Record<SimPlatform, string>>>({});
   let busyId = $state<string | null>(null);
 
   let showCreate = $state(false);

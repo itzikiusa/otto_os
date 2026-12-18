@@ -115,17 +115,23 @@ impl ProductMockupRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<Option<MockupAnnotation>> {
-        let row = sqlx::query("SELECT * FROM product_mockup_annotations WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("get annotation"))?;
+        let row = sqlx::query(
+            "SELECT id, attachment_id, story_id, workspace_id, x_pct, y_pct, body, \
+                    resolved, author_id, created_at, updated_at \
+             FROM product_mockup_annotations WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("get annotation"))?;
         row.as_ref().map(row_to_annotation).transpose()
     }
 
     pub async fn list_for_attachment(&self, attachment_id: &Id) -> Result<Vec<MockupAnnotation>> {
         let rows = sqlx::query(
-            "SELECT * FROM product_mockup_annotations WHERE attachment_id = ? ORDER BY created_at ASC",
+            "SELECT id, attachment_id, story_id, workspace_id, x_pct, y_pct, body, \
+                    resolved, author_id, created_at, updated_at \
+             FROM product_mockup_annotations WHERE attachment_id = ? ORDER BY created_at ASC",
         )
         .bind(attachment_id)
         .fetch_all(&self.pool)

@@ -35,7 +35,7 @@
   let durationSecs = $state(3600);
 
   // ── email sender state (needed to warn when no verified sender exists) ────────
-  let emailSender = $state<EmailSenderResp | null>(null);
+  let emailSender = $state.raw<EmailSenderResp | null>(null);
   let emailSenderLoading = $state(true);
 
   // ── minted-link state (shown after POST) ────────────────────────────────────
@@ -60,7 +60,7 @@
 
   // ── busy flags ────────────────────────────────────────────────────────────────
   let generating = $state(false);
-  let revoking = $state<Record<string, boolean>>({});
+  let revoking = $state.raw<Record<string, boolean>>({});
   let revokingAll = $state(false);
   let destroyed = false;
   let sharesAbort: AbortController | null = null;

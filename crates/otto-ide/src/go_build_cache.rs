@@ -259,9 +259,10 @@ pub async fn ensure_go_binary(req: GoBuildRequest<'_>) -> Result<GoCachedArtifac
     tmp_guard.0 = None;
     match stamp {
         Some(stamp) => {
-            let tmp_stamp = cache_dir.join(format!("{cache_key}.stamp.tmp.{nonce}"));
-            if fs::write(&tmp_stamp, format!("{stamp}\n")).is_ok() {
-                let _ = fs::rename(&tmp_stamp, &stamp_path);
+            if let Err(e) =
+                crate::atomic_fs::atomic_write_bytes(&stamp_path, format!("{stamp}\n").as_bytes())
+            {
+                tracing::debug!(error = %e, path = %stamp_path.display(), "go build cache: stamp write failed");
             }
         }
         // No stamp: the next launch must rebuild rather than trust an old one.

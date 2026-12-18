@@ -1,3 +1,4 @@
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 import { getCollator } from '../../../lib/intlCache.ts';
 // An approval-gated MCP call from a thread's own agent — an `otto.*` tool
 // or a governed server's tool waiting on an `mcp_approvals` card — as a
@@ -53,11 +54,8 @@ export function askSentence(a: Pick<McpApproval, 'kind' | 'server_id' | 'server_
 export function argsText(json: string): string | null {
   const raw = json.trim();
   if (!raw || raw === '{}' || raw === 'null') return null;
-  try {
-    return JSON.stringify(JSON.parse(raw), null, 2);
-  } catch {
-    return raw;
-  }
+  const parsed = safeJsonParseResult(raw);
+  return parsed.ok ? JSON.stringify(parsed.value, null, 2) : raw;
 }
 
 /** The dock row for a card. "Always" (a workspace auto-approve rule) is

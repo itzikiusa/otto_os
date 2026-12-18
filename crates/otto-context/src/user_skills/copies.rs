@@ -103,13 +103,13 @@ pub fn tree_hash(dir: &Path) -> io::Result<String> {
     let mut files = Vec::new();
     collect(dir, dir, &mut files)?;
     files.sort();
-    let mut manifest = String::new();
+    let mut manifest = String::with_capacity(files.len() * 96);
     for (rel, path) in files {
         let bytes = fs::read(&path)?;
-        manifest.push_str(&format!(
-            "{rel}\0{}\n",
-            otto_core::text::bytes_sha256(&bytes)
-        ));
+        manifest.push_str(&rel);
+        manifest.push('\0');
+        manifest.push_str(&otto_core::text::bytes_sha256(&bytes));
+        manifest.push('\n');
     }
     Ok(otto_core::text::content_sha256(&manifest))
 }
@@ -200,7 +200,9 @@ pub(super) fn replace_owned(
             Ok((target, true)) => {
                 // `dest` is gone; on a failed rename put the person's tree back.
                 if let Err(e) = fs::rename(&fresh, dest) {
-                    let _ = fs::rename(&target, dest);
+                    if let Err(rb_err) = fs::rename(&target, dest) {
+                        tracing::error!(from = %target.display(), to = %dest.display(), error = %rb_err, "user_skills: rollback rename failed");
+                    }
                     let _ = fs::remove_dir_all(&fresh);
                     return Err(e);
                 }
@@ -261,7 +263,9 @@ fn swap(fresh: &Path, dest: &Path) -> io::Result<()> {
         let _ = fs::remove_dir_all(fresh);
     })?;
     if let Err(e) = fs::rename(fresh, dest) {
-        let _ = fs::rename(&old, dest);
+        if let Err(rb_err) = fs::rename(&old, dest) {
+            tracing::error!(from = %old.display(), to = %dest.display(), error = %rb_err, "user_skills: swap rollback rename failed");
+        }
         let _ = fs::remove_dir_all(fresh);
         return Err(e);
     }

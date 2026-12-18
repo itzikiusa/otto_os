@@ -84,7 +84,8 @@ pub fn verdict(review: &Review, findings: &[Finding]) -> Verdict {
         .filter(|c| c.state != CommentState::Declined && is_unverified(&c.body))
         .count();
     if unverified > 0 {
-        summary.push_str(&format!(" · {unverified} unverified"));
+        use std::fmt::Write as _;
+        let _ = write!(summary, " · {unverified} unverified");
     }
     Verdict {
         verdict: Some(verdict.into()),

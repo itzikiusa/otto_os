@@ -63,7 +63,13 @@ fn remember_workgroup(a: &AwsAccountRow, region: Option<&str>, wg: &Workgroup) {
     if map.len() >= WORKGROUP_CACHE_MAX && !map.contains_key(&key) {
         map.retain(|_, (at, _)| at.elapsed() < WORKGROUP_CACHE_TTL);
         if map.len() >= WORKGROUP_CACHE_MAX {
-            map.clear();
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
         }
     }
     map.insert(key, (Instant::now(), wg.clone()));
@@ -88,7 +94,13 @@ fn remember_exec_stats(a: &AwsAccountRow, region: Option<&str>, qid: &str, stats
     if map.len() >= EXEC_STATS_CACHE_MAX && !map.contains_key(&key) {
         map.retain(|_, (at, _)| at.elapsed() < EXEC_STATS_CACHE_TTL);
         if map.len() >= EXEC_STATS_CACHE_MAX {
-            map.clear();
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
         }
     }
     map.insert(key, (Instant::now(), stats.clone()));

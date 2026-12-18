@@ -376,7 +376,11 @@ impl LocalGit {
     /// conflicts, so merge/commit or merge/abort brings it back (G-257).
     pub(crate) async fn park_autostash(&self, sha: &str, origin: &str) {
         if let Some(gd) = self.git_dir().await {
-            let _ = tokio::fs::write(gd.join(PARKED_AUTOSTASH), format!("{sha}\n{origin}")).await;
+            let path = gd.join(PARKED_AUTOSTASH);
+            let body = format!("{sha}\n{origin}");
+            if let Err(e) = otto_core::fs_atomic::write_atomic_async(&path, body.as_bytes()).await {
+                tracing::warn!(path = %path.display(), error = %e, "git: failed to persist parked autostash");
+            }
         }
     }
 

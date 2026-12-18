@@ -263,7 +263,7 @@ impl<W: Write> ExportSink<W> {
             | ExportFormat::CsvWithNames
             | ExportFormat::Tsv
             | ExportFormat::TsvWithNames => {
-                let delim = self.format.delimiter().expect("delimited format") as u8;
+                let delim = self.format.delimiter().unwrap_or(',') as u8;
                 self.scratch.clear();
                 for (i, v) in row.iter().enumerate() {
                     if i > 0 {
@@ -278,7 +278,7 @@ impl<W: Write> ExportSink<W> {
             }
             ExportFormat::Ndjson => {
                 self.scratch.clear();
-                write_json_row(&mut self.scratch, &self.json_keys, &self.columns, row);
+                write_json_row(&mut self.scratch, &self.json_keys, &self.columns, row)?;
                 self.scratch.push(b'\n');
                 let len = self.scratch.len();
                 self.out.write_all(&self.scratch)?;
@@ -293,7 +293,7 @@ impl<W: Write> ExportSink<W> {
                 if self.json_any {
                     self.scratch.push(b',');
                 }
-                write_json_row(&mut self.scratch, &self.json_keys, &self.columns, row);
+                write_json_row(&mut self.scratch, &self.json_keys, &self.columns, row)?;
                 let len = self.scratch.len();
                 self.out.write_all(&self.scratch)?;
                 self.counts.bytes += len as u64;
@@ -464,7 +464,12 @@ fn write_guarded_escaped_value(out: &mut Vec<u8>, v: &Value, format: ExportForma
 
 /// Stream a JSON row object directly into `out` without allocating an
 /// intermediate `serde_json::Map` or cloning values.
-fn write_json_row(out: &mut Vec<u8>, json_keys: &[Vec<u8>], columns: &[String], row: &[Value]) {
+fn write_json_row(
+    out: &mut Vec<u8>,
+    json_keys: &[Vec<u8>],
+    columns: &[String],
+    row: &[Value],
+) -> std::io::Result<()> {
     out.push(b'{');
     for (i, name) in columns.iter().enumerate() {
         if i > 0 {
@@ -473,13 +478,16 @@ fn write_json_row(out: &mut Vec<u8>, json_keys: &[Vec<u8>], columns: &[String], 
         if let Some(key_bytes) = json_keys.get(i) {
             out.extend_from_slice(key_bytes);
         } else {
-            let _ = serde_json::to_writer(&mut *out, name);
+            serde_json::to_writer(&mut *out, name)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             out.push(b':');
         }
         let val = row.get(i).unwrap_or(&Value::Null);
-        let _ = serde_json::to_writer(&mut *out, val);
+        serde_json::to_writer(&mut *out, val)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     }
     out.push(b'}');
+    Ok(())
 }
 
 /// Bytes an [`ExportWriter`] collects before it hands a chunk to its consumer.
@@ -708,6 +716,22 @@ pub async fn scope_export_overwrite<F: std::future::Future>(overwrite: bool, f: 
     EXPORT_OVERWRITE.scope(overwrite, f).await
 }
 
+fn remove_if_exists_sync(path: &std::path::Path, label: &str) {
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(path = %path.display(), error = %e, "failed to clean up {label}");
+        }
+    }
+}
+
+async fn remove_if_exists_async(path: &std::path::Path, label: &str) {
+    if let Err(e) = tokio::fs::remove_file(path).await {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(path = %path.display(), error = %e, "failed to clean up {label}");
+        }
+    }
+}
+
 /// Atomically publish `stage` onto `dest` without clobbering an existing file.
 /// Uses `hard_link` + `remove_file` (falling back to `O_CREAT | O_EXCL` copy if
 /// the filesystem does not support hard links) so concurrent exports or external
@@ -715,7 +739,7 @@ pub async fn scope_export_overwrite<F: std::future::Future>(overwrite: bool, f: 
 fn publish_no_clobber_sync(stage: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
     match std::fs::hard_link(stage, dest) {
         Ok(()) => {
-            let _ = std::fs::remove_file(stage);
+            remove_if_exists_sync(stage, "staged export file");
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
@@ -732,18 +756,18 @@ fn publish_no_clobber_sync(stage: &std::path::Path, dest: &std::path::Path) -> s
             let mut src = match std::fs::File::open(stage) {
                 Ok(f) => f,
                 Err(open_err) => {
-                    let _ = std::fs::remove_file(dest);
+                    remove_if_exists_sync(dest, "partial export destination");
                     return Err(open_err);
                 }
             };
             if let Err(copy_err) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.flush()) {
                 drop(dst);
-                let _ = std::fs::remove_file(dest);
+                remove_if_exists_sync(dest, "partial export destination");
                 return Err(copy_err);
             }
             drop(src);
             drop(dst);
-            let _ = std::fs::remove_file(stage);
+            remove_if_exists_sync(stage, "staged export file");
             Ok(())
         }
         Err(e) => Err(e),
@@ -786,7 +810,7 @@ pub async fn finalize_staged_export_with_overwrite(
             match res {
                 Ok(()) => Ok(counts),
                 Err(e) => {
-                    let _ = tokio::fs::remove_file(stage).await;
+                    remove_if_exists_async(stage, "failed staged export").await;
                     Err(
                         if e.kind() == std::io::ErrorKind::AlreadyExists && !overwrite {
                             otto_core::Error::Conflict(format!(
@@ -804,7 +828,7 @@ pub async fn finalize_staged_export_with_overwrite(
             }
         }
         Err(e) => {
-            let _ = tokio::fs::remove_file(stage).await;
+            remove_if_exists_async(stage, "aborted staged export").await;
             Err(e)
         }
     }

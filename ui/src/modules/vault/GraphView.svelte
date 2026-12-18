@@ -17,7 +17,7 @@
   // filter toggle a pure in-browser index walk: no refetch, no relayout stall.
   import { vaultGraph, vaultSwitcher, type VaultGraphQuery } from '../../lib/api/vault';
   import type { VaultGraphPayload, VaultSwitchHit } from '../../lib/api/types';
-  import { vault } from './vault.svelte';
+  import { vault } from './vault.svelte'; import { safeJsonParseObject } from '../../lib/safeJson';
   import Icon from '../../lib/components/Icon.svelte';
   import GraphOverlay from './GraphOverlay.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -743,7 +743,7 @@
     try {
       const raw = localStorage.getItem(`${FILTER_KEY}.${v.id}`);
       if (!raw) return;
-      const s = JSON.parse(raw) as Partial<{
+      const s = safeJsonParseObject<Record<string, unknown>>(raw, {}) as Partial<{
         services: string[]; types: string[]; tags: string[]; anchors: string[];
         hops: number; rollup: 'none' | 'service' | 'type'; colorBy: 'service' | 'type';
       }>;

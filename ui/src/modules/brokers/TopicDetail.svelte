@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { announce } from '../../lib/announce.svelte'; import { formatNumber } from '../../lib/intlCache';
+  import { announce } from '../../lib/announce.svelte'; import { formatNumber } from '../../lib/intlCache'; import { safeJsonParseArray, safeJsonParseResult } from '../../lib/safeJson';
   import Badge from '../../lib/components/Badge.svelte';
   import { plural } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
@@ -419,8 +419,7 @@
   $effect(() => {
     const key = tplStorageKey;
     try {
-      const raw = localStorage.getItem(key);
-      templates = raw ? (JSON.parse(raw) as ProduceTemplate[]) : [];
+      templates = safeJsonParseArray<ProduceTemplate>(localStorage.getItem(key), []);
     } catch {
       templates = [];
     }
@@ -498,12 +497,10 @@
   const produceJsonState = $derived(getProduceJsonState(pValueMode, pValueBase64, pValue));
   function formatProduceJson() {
     if (pValueMode !== 'payload' || pValueBase64 || !pValue.trim()) return;
-    try {
-      pValue = JSON.stringify(JSON.parse(pValue), null, 2);
+      const parsedVal = safeJsonParseResult(pValue);
+      if (!parsedVal.ok) { pValueErr = parsedVal.error instanceof Error ? `Invalid JSON: ${parsedVal.error.message}` : 'Invalid JSON'; return; }
+      pValue = JSON.stringify(parsedVal.value, null, 2);
       pValueErr = null;
-    } catch (e) {
-      pValueErr = e instanceof Error ? `Invalid JSON: ${e.message}` : 'Invalid JSON';
-    }
   }
   function onProduceKeydown(e: KeyboardEvent) {
     if (!isScopedProduceShortcut(e, true)) return;

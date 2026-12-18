@@ -363,7 +363,9 @@ pub(super) async fn run_reviewer_slot(runner: Arc<dyn ReviewTurnRunner>, args: R
                 results_path.clone(),
             );
             async move {
-                let _ = tokio::fs::write(&results_path, "").await;
+                if let Err(e) = tokio::fs::write(&results_path, "").await {
+                    tracing::warn!(path = %results_path.display(), error = %e, "vault_docs: reset reviewer results file failed");
+                }
                 let turn = runner.run_turn(request, Box::new(on_ready)).await;
                 let _ = tokio::fs::remove_file(&done_path).await;
                 let (_reply, sid) = turn?;
@@ -533,7 +535,9 @@ pub(super) async fn run_revision_turn(
             };
             let (runner, result_path) = (Arc::clone(&runner), result_path.clone());
             async move {
-                let _ = tokio::fs::write(&result_path, "").await;
+                if let Err(e) = tokio::fs::write(&result_path, "").await {
+                    tracing::warn!(path = %result_path.display(), error = %e, "vault_docs: reset revision results file failed");
+                }
                 let turn = runner.run_turn(request, Box::new(on_ready)).await;
                 let _ = tokio::fs::remove_file(done_path).await;
                 turn?;

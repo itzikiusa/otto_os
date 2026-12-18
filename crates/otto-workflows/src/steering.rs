@@ -71,13 +71,8 @@ pub fn queue(dir: &Path, raw: &str, by: &str) -> Result<Vec<Note>> {
 
 fn write_queue(dir: &Path, notes: &[Note]) -> Result<()> {
     let bytes = serde_json::to_vec(notes).map_err(|e| Error::Internal(e.to_string()))?;
-    let tmp = dir.join(format!("{FILE}.tmp.{}", otto_core::new_id()));
-    std::fs::write(&tmp, bytes)
-        .and_then(|()| std::fs::rename(&tmp, dir.join(FILE)))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            Error::Internal(format!("write steering notes: {e}"))
-        })
+    otto_core::fs_atomic::write_atomic(&dir.join(FILE), &bytes)
+        .map_err(|e| Error::Internal(format!("write steering notes: {e}")))
 }
 
 pub struct Claim {

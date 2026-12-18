@@ -832,6 +832,29 @@ impl SecurityScans {
             )
             .await?;
         }
+        if findings
+            .iter()
+            .any(|f| f.check == crate::Check::Vulnerability)
+            && !roots.is_empty()
+        {
+            let roots_owned = roots.to_vec();
+            let mut moved_findings = std::mem::take(&mut findings);
+            let (enriched_findings, sca_stats) = tokio::task::spawn_blocking(move || {
+                let stats =
+                    crate::sca_graph::enrich_sca_findings(&roots_owned, &mut moved_findings);
+                (moved_findings, stats)
+            })
+            .await
+            .map_err(|_| Error::Internal("SCA dependency-graph worker stopped".into()))?;
+            findings = enriched_findings;
+            tracing::debug!(
+                lockfiles_parsed = sca_stats.lockfiles_parsed,
+                findings_enriched = sca_stats.findings_enriched,
+                lines_backfilled = sca_stats.lines_backfilled,
+                elapsed_us = sca_stats.elapsed_us,
+                "SCA lockfile dependency-path enrichment complete"
+            );
+        }
         let consensus_stats = crate::consensus::cluster_and_deduplicate(&mut findings);
         tracing::debug!(
             input = consensus_stats.input_findings,

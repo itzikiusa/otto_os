@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Run-time prompt for query variables that have no value yet (`:name` /
   // `{name}` / `{{name}}`): one row per missing name with the same value +
   // type + escape controls as the editor's variables bar. Enter (or Run)
@@ -36,7 +37,7 @@
     onsubmit(drafts);
   }
   function onKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && !e.isComposing) {
+    if (e.key === 'Enter' && !isImeComposing(e)) {
       e.preventDefault();
       submit();
     }

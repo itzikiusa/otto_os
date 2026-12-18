@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from '../../lib/safeJson.ts';
 import { formatDate } from '../../lib/intlCache.ts';
 // Live hydration for `![[otto://design/<id>]]` and `![[otto://canvas/<id>]]`
 // transclusion cards in Vault's reading view. Fetches metadata & thumbnails
@@ -75,12 +76,8 @@ export function hydrateOttoTransclusions(host: HTMLElement): () => void {
           const scene = await api.get<CanvasScene>(`/canvas/scenes/${encodeURIComponent(id)}?files=ref`);
           if (!alive || !card.isConnected) return;
           let docFormat = '';
-          try {
-            const parsed = JSON.parse(scene.doc_json) as { format?: unknown };
-            if (typeof parsed?.format === 'string') docFormat = parsed.format;
-          } catch {
-            /* opaque/invalid doc_json */
-          }
+          const parsed = safeJsonParseObject<{ format?: unknown }>(scene.doc_json, {});
+          if (typeof parsed.format === 'string') docFormat = parsed.format;
           if (titleEl) titleEl.textContent = scene.title || id;
           if (statusEl) statusEl.textContent = formatCanvasLabel(docFormat);
           if (metaEl) {

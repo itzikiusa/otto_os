@@ -975,22 +975,27 @@ pub fn to_blender_script(scene: &Scene3d) -> String {
             ambient += l.intensity.unwrap_or(1.0);
         }
     }
-    py.push_str(&format!(
-        "set_world(({}, {}, {}), {})\n",
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        py,
+        "set_world(({}, {}, {}), {})",
         num(br),
         num(bg),
         num(bb),
         num(ambient.max(0.05))
-    ));
+    );
 
     // Camera.
     match &scene.camera {
-        Some(c) => py.push_str(&format!(
-            "add_camera({}, {}, {})\n",
-            vec3(&c.position),
-            vec3(&c.target),
-            num(c.fov.unwrap_or(50.0))
-        )),
+        Some(c) => {
+            let _ = writeln!(
+                py,
+                "add_camera({}, {}, {})",
+                vec3(&c.position),
+                vec3(&c.target),
+                num(c.fov.unwrap_or(50.0))
+            );
+        }
         None => py.push_str("add_camera((6.0, 5.0, 8.0), (0.0, 1.0, 0.0), 50.0)\n"),
     }
 
@@ -1003,8 +1008,9 @@ pub fn to_blender_script(scene: &Scene3d) -> String {
             LightKind::Ambient | LightKind::Hemisphere => continue,
         };
         let (r, g, b) = rgb(l.color.as_deref().unwrap_or("#ffffff"));
-        py.push_str(&format!(
-            "add_light({}, \"{}\", {}, {}, {}, ({}, {}, {}), {})\n",
+        let _ = writeln!(
+            py,
+            "add_light({}, \"{}\", {}, {}, {}, ({}, {}, {}), {})",
             py_str(&l.id),
             kind,
             vec3(&l.position.unwrap_or([5.0, 10.0, 5.0])),
@@ -1014,7 +1020,7 @@ pub fn to_blender_script(scene: &Scene3d) -> String {
             num(g),
             num(b),
             py_bool(l.shadow.unwrap_or(true))
-        ));
+        );
     }
 
     // Objects.
@@ -1031,11 +1037,15 @@ pub fn to_blender_script(scene: &Scene3d) -> String {
             ObjectKind::Group => "group",
         };
         let name = o.name.as_deref().unwrap_or(&o.id);
-        let m = o.material.clone().unwrap_or_default();
-        let (cr, cg, cb) = rgb(export_color(m.color.as_deref(), "#cbd5e1"));
-        let (er, eg, eb) = rgb(export_color(m.emissive.as_deref(), "#000000"));
-        py.push_str(&format!(
-            "add_object({}, {}, \"{}\", {}, {}, {}, dict(color=({}, {}, {}), metalness={}, roughness={}, opacity={}, emissive=({}, {}, {}), wireframe={}), text={}, visible={})\n",
+        let m = o.material.as_ref();
+        let (cr, cg, cb) = rgb(export_color(m.and_then(|m| m.color.as_deref()), "#cbd5e1"));
+        let (er, eg, eb) = rgb(export_color(
+            m.and_then(|m| m.emissive.as_deref()),
+            "#000000",
+        ));
+        let _ = writeln!(
+            py,
+            "add_object({}, {}, \"{}\", {}, {}, {}, dict(color=({}, {}, {}), metalness={}, roughness={}, opacity={}, emissive=({}, {}, {}), wireframe={}), text={}, visible={})",
             py_str(&o.id),
             py_str(name),
             kind,
@@ -1045,27 +1055,33 @@ pub fn to_blender_script(scene: &Scene3d) -> String {
             num(cr),
             num(cg),
             num(cb),
-            num(m.metalness.unwrap_or(0.0)),
-            num(m.roughness.unwrap_or(0.6)),
-            num(m.opacity.unwrap_or(1.0)),
+            num(m.and_then(|m| m.metalness).unwrap_or(0.0)),
+            num(m.and_then(|m| m.roughness).unwrap_or(0.6)),
+            num(m.and_then(|m| m.opacity).unwrap_or(1.0)),
             num(er),
             num(eg),
             num(eb),
-            py_bool(m.wireframe.unwrap_or(false)),
+            py_bool(m.and_then(|m| m.wireframe).unwrap_or(false)),
             py_str(o.text.as_deref().unwrap_or("")),
             py_bool(o.visible.unwrap_or(true)),
-        ));
+        );
     }
 
     // Groups → empties with parented children.
     for g in &scene.groups {
-        let children: Vec<String> = g.children.iter().map(|c| py_str(c)).collect();
-        py.push_str(&format!(
-            "add_group({}, {}, [{}])\n",
+        let _ = write!(
+            py,
+            "add_group({}, {}, [",
             py_str(&g.id),
             py_str(g.name.as_deref().unwrap_or(&g.id)),
-            children.join(", ")
-        ));
+        );
+        for (idx, c) in g.children.iter().enumerate() {
+            if idx > 0 {
+                py.push_str(", ");
+            }
+            py.push_str(&py_str(c));
+        }
+        py.push_str("])\n");
     }
 
     py.push_str(EPILOGUE);

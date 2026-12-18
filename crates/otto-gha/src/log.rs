@@ -592,8 +592,12 @@ async fn fetch(
         if let Ok(bytes) = serde_json::to_vec(&saved) {
             let tmp = with_ext(&stem_c, ".tmp");
             #[allow(clippy::disallowed_methods)]
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+            if let Err(e) = std::fs::write(&tmp, bytes) {
+                tracing::warn!(path = %tmp.display(), error = %e, "failed to stage GitHub Actions log outline");
+                let _ = std::fs::remove_file(&tmp);
+            } else if let Err(e) = std::fs::rename(&tmp, &path) {
+                tracing::warn!(path = %path.display(), error = %e, "failed to commit GitHub Actions log outline");
+                let _ = std::fs::remove_file(&tmp);
             }
         }
         cache::evict(&root_c, cache::CAP_BYTES, &with_ext(&stem_c, ".log"));

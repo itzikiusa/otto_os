@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParseArray, safeJsonParseObject } from '../../lib/safeJson';
   // Tiled view: every active session in the workspace shown at once (loom-style).
   // Auto-flowing grid; the focused tile is the one that keyboard input / new
   // commands target.
@@ -119,8 +120,7 @@
   const tracksKey = (): string => winKey(`otto_tile_tracks_${ws.currentId ?? 'scratch'}`);
   function loadTracks(): Record<string, Tracks> {
     try {
-      const raw = JSON.parse(localStorage.getItem(tracksKey()) ?? '{}') as Record<string, Tracks>;
-      return raw && typeof raw === 'object' ? raw : {};
+      return safeJsonParseObject<Record<string, Tracks>>(localStorage.getItem(tracksKey()), {});
     } catch {
       return {};
     }
@@ -348,7 +348,8 @@
   const pinKey = (): string => winKey(`otto_tiled_pinned_${ws.currentId ?? ''}`);
   function loadPinned(): Set<string> {
     try {
-      return new Set(JSON.parse(localStorage.getItem(pinKey()) ?? '[]') as string[]);
+      const arr = safeJsonParseArray<unknown>(localStorage.getItem(pinKey()), []);
+      return new Set(arr.filter((v): v is string => typeof v === 'string'));
     } catch {
       return new Set();
     }

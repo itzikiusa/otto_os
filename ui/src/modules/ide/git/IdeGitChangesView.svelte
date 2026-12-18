@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   // GoLand-style Local Changes inside the IDE Git dock: a list pane (Staged and
   // Changes sections, the commit composer as its footer) beside Otto's real
   // `DiffViewer.svelte` (hunk-level stage/unstage/discard).
@@ -247,7 +248,7 @@
   }
 
   function onComposerKeydown(e: KeyboardEvent): void {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.isComposing) {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !isImeComposing(e)) {
       e.preventDefault();
       void submitCommit();
     }

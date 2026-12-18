@@ -1188,10 +1188,11 @@ fn dress(plan: &Plan, set: &Setting, near: &[Model], back: &[&Model], doc: &mut 
         extra.push(obj);
     }
     let all = union(&boxes.values().copied().collect::<Vec<_>>());
-    let objs = doc["objects"].as_array_mut().expect("a scene has objects");
-    // The ground plane goes: the environment's ground (or none) replaces it.
-    objs.retain(|o| !(o["id"] == "ground" && o["type"] == "plane"));
-    objs.extend(extra);
+    if let Some(objs) = doc["objects"].as_array_mut() {
+        // The ground plane goes: the environment's ground (or none) replaces it.
+        objs.retain(|o| !(o["id"] == "ground" && o["type"] == "plane"));
+        objs.extend(extra);
+    }
 
     let mut l = look(set);
     if set.indoor

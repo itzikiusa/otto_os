@@ -125,7 +125,9 @@ async fn run_thread(
     } = run;
     let out_path = report_path(cwd, run_id);
     if let Some(p) = out_path.parent() {
-        let _ = tokio::fs::create_dir_all(p).await;
+        if let Err(e) = tokio::fs::create_dir_all(p).await {
+            tracing::warn!(run_id = %run_id, path = %p.display(), error = %e, "personal_agent_threads: create report dir failed");
+        }
     }
     let _ = tokio::fs::remove_file(&out_path).await;
     let augmented = ctx.augment_report_prompt(prompt, &out_path.to_string_lossy());

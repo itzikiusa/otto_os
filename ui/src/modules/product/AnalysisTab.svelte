@@ -1,7 +1,7 @@
 <script lang="ts">
   // Analysis tab — multi-provider per-lens config, summarizer select, live polling.
   const ANALYSIS_COLLATOR = getCollator(); import { rel } from '../../lib/stores/now.svelte';
-  import type { Poller } from '../../lib/poll'; import { getCollator } from '../../lib/intlCache';
+  import type { Poller } from '../../lib/poll'; import { getCollator } from '../../lib/intlCache'; import { safeJsonParseObject } from '../../lib/safeJson';
   import { pageLiveQuery } from '../../lib/pagePoll.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import { untrack } from 'svelte';
   import { product } from '../../lib/stores/product.svelte';
@@ -411,7 +411,7 @@
 
   function parseFindings(json: string | null): Findings | null {
     if (!json) return null;
-    try { return JSON.parse(json) as Findings; } catch { return null; }
+    const p = safeJsonParseObject<Record<string, unknown>>(json, {}); return Object.keys(p).length ? (p as unknown as Findings) : null;
   }
 
   function toggleCollapse(key: string): void {

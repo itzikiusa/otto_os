@@ -46,7 +46,7 @@
   let error = $state('');
 
   const testRev = new Map<string, number>();
-  let tests = $state<Record<string, ArgoCdTestResp | 'running'>>({});
+  let tests = $state.raw<Record<string, ArgoCdTestResp | 'running'>>({});
 
   function openForm(c: ArgoCdConnection | 'new'): void {
     editing = c;

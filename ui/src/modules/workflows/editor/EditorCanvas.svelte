@@ -8,7 +8,7 @@
   import { onDestroy, onMount, tick } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
-  import { rafCoalesce } from '../../../lib/rafCoalesce';
+  import { createRafCoalescer, rafCoalesce } from '../../../lib/rafCoalesce';
   import type { Connection, NodeTypeSpec, WorkflowGraph, WorkflowNode, WorkflowTrigger } from '../../../lib/api/types';
   import { nodeSideEffect } from '../sideEffects';
   import { autoLayout, openZoom, CARD_H, CARD_W } from './autoLayout';
@@ -246,9 +246,10 @@
   onMount(() => {
     void tick().then(fitInitial);
     if (!surface || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(syncViewport);
+    const scheduleSync = createRafCoalescer(syncViewport);
+    const ro = new ResizeObserver(scheduleSync);
     ro.observe(surface);
-    return () => ro.disconnect();
+    return () => { scheduleSync.cancel(); ro.disconnect(); };
   });
 
   function zoomBy(f: number): void {

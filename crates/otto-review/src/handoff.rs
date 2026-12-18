@@ -25,7 +25,9 @@ pub const PASTE_INLINE_MAX: usize = 16 * 1024;
 /// must not look like a result either: no JSON. If the file cannot be
 /// written the prompt is pasted whole, as before.
 pub fn typed_prompt(full: &str, file: &Path, extra: &str) -> String {
-    if full.len() <= PASTE_INLINE_MAX || std::fs::write(file, full).is_err() {
+    if full.len() <= PASTE_INLINE_MAX
+        || otto_core::fs_atomic::write_atomic(file, full.as_bytes()).is_err()
+    {
         return full.to_string();
     }
     format!(

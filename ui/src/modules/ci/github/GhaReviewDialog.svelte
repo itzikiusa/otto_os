@@ -26,12 +26,13 @@
   let { conn, run, jobs, pending, canAnswer, onclose, ondone }: Props = $props();
   const uid = $props.id();
 
-  let picked = $state<number[]>(untrack(() => pending.filter((p) => p.current_user_can_approve).map((p) => p.environment.id)));
+  let picked = $state.raw<number[]>(untrack(() => pending.filter((p) => p.current_user_can_approve).map((p) => p.environment.id)));
+  const pickedSet = $derived(new Set(picked));
   let comment = $state('');
   let typed = $state('');
   let busy = $state(false);
 
-  const chosen = $derived(pending.filter((p) => p.current_user_can_approve && picked.includes(p.environment.id)));
+  const chosen = $derived(pending.filter((p) => p.current_user_can_approve && pickedSet.has(p.environment.id)));
   const production = $derived(chosen.some((p) => p.production));
   const typedOk = $derived(!production || typed.trim() === run.name);
   const done = $derived(jobs.filter((j) => j.status === 'completed'));
@@ -92,7 +93,7 @@
         <legend>Environments</legend>
         {#each pending as p (p.environment.id)}
           <label class="env" class:prod={p.production}>
-            <input type="checkbox" checked={p.current_user_can_approve && picked.includes(p.environment.id)} disabled={!canAnswer || busy || !p.current_user_can_approve} onchange={(e) => toggle(p.environment.id, e.currentTarget.checked)} />
+            <input type="checkbox" checked={p.current_user_can_approve && pickedSet.has(p.environment.id)} disabled={!canAnswer || busy || !p.current_user_can_approve} onchange={(e) => toggle(p.environment.id, e.currentTarget.checked)} />
             <span class="env-name">{p.environment.name}{p.production && p.environment.name.toLowerCase() !== 'production' ? ' · production' : ''}</span>
             <span class="hint">{p.current_user_can_approve ? (p.reviewers.length ? `Reviewers: ${p.reviewers.map((r) => r.name).join(', ')}` : '') : 'Your account can’t approve this one'}</span>
           </label>

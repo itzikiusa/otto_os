@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { VAULT_INT_FMT } from './graphTruncation';
   // Non-markdown file viewer for the vault center pane — "prebuilt viewers"
   // for everything agents drop next to the notes: OpenAPI specs (json/yaml)
@@ -78,7 +79,7 @@
     const text = vault.fileText;
     if (text == null) return null;
     try {
-      if (ext === 'json') return JSON.parse(text) as unknown;
+      if (ext === 'json') { const r = safeJsonParseResult(text); return r.ok ? r.value : undefined; }
       if (ext === 'yaml' || ext === 'yml') return parseYaml(text) as unknown;
     } catch {
       /* malformed — fall through to the code view */
@@ -245,7 +246,9 @@
       bigFormatTimer = null;
       if (path !== targetPath || vault.fileText !== text) return;
       try {
-        bigPretty = JSON.stringify(JSON.parse(text), null, 2);
+        const r = safeJsonParseResult(text);
+        if (!r.ok) throw r.error;
+        bigPretty = JSON.stringify(r.value, null, 2);
       } catch (e) {
         bigPrettyError = loadErrorText(e);
       } finally {

@@ -139,19 +139,9 @@ pub async fn write_report(abs: &std::path::Path, report: &str) -> Result<()> {
             .await
             .map_err(|e| Error::Internal(format!("create report dir: {e}")))?;
     }
-    let file_name = abs
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("report.md");
-    let tmp = abs.with_file_name(format!(".{file_name}.{}.tmp", otto_core::new_id()));
-    if let Err(e) = tokio::fs::write(&tmp, report).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(Error::Internal(format!("write report: {e}")));
-    }
-    if let Err(e) = tokio::fs::rename(&tmp, abs).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(Error::Internal(format!("publish report: {e}")));
-    }
+    otto_core::fs_atomic::write_atomic_async(abs, report.as_bytes())
+        .await
+        .map_err(|e| Error::Internal(format!("publish report: {e}")))?;
     Ok(())
 }
 

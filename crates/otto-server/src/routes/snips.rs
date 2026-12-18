@@ -236,7 +236,9 @@ async fn load_snip(ctx: &ServerCtx, id: &str) -> Result<Snip, Error> {
         .map_err(|_| Error::NotFound(format!("snip {id}")))?;
     let mut snip: Snip =
         serde_json::from_slice(&raw).map_err(|e| Error::Internal(format!("snip sidecar: {e}")))?;
-    snip.has_annotated = annotated_path(ctx, id)?.exists();
+    snip.has_annotated = tokio::fs::try_exists(annotated_path(ctx, id)?)
+        .await
+        .unwrap_or(false);
     snip.path = png_path(ctx, id)?.to_string_lossy().into_owned();
     Ok(snip)
 }
@@ -249,7 +251,7 @@ pub(crate) async fn store_snip(ctx: &ServerCtx, bytes: &[u8], source: &str) -> R
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| Error::Internal(format!("create snips dir: {e}")))?;
-    tokio::fs::write(png_path(ctx, &id)?, bytes)
+    otto_core::fs_atomic::write_atomic_async(&png_path(ctx, &id)?, bytes)
         .await
         .map_err(|e| Error::Internal(format!("write snip: {e}")))?;
     let snip = Snip {
@@ -263,7 +265,7 @@ pub(crate) async fn store_snip(ctx: &ServerCtx, bytes: &[u8], source: &str) -> R
     };
     let sidecar = serde_json::to_vec(&snip)
         .map_err(|e| Error::Internal(format!("encode snip sidecar: {e}")))?;
-    tokio::fs::write(sidecar_path(ctx, &id)?, sidecar)
+    otto_core::fs_atomic::write_atomic_async(&sidecar_path(ctx, &id)?, &sidecar)
         .await
         .map_err(|e| Error::Internal(format!("write snip sidecar: {e}")))?;
     prune_old(ctx).await;
@@ -675,7 +677,7 @@ pub async fn save_annotated(
     let snip = load_snip(&ctx, &id).await.map_err(ApiError)?;
     let bytes = body_png(&headers, body).await.map_err(ApiError)?;
     let path = annotated_path(&ctx, &snip.id).map_err(ApiError)?;
-    tokio::fs::write(&path, &bytes)
+    otto_core::fs_atomic::write_atomic_async(&path, &bytes)
         .await
         .map_err(|e| ApiError(Error::Internal(format!("write annotated snip: {e}"))))?;
     let copied = copy_png_to_clipboard(&ctx, &path).await;

@@ -617,14 +617,18 @@ pub async fn enable(cli: &dyn TailscaleCli) -> Result<PhoneAccessStatus, String>
                 Ok(()) => {
                     // HTTPS works: drop a leftover plain-HTTP entry of Otto's.
                     if view.otto.iter().any(|m| m.1 == 80 && !m.2) {
-                        let _ = serve_off(cli, 80, false).await;
+                        if let Err(e) = serve_off(cli, 80, false).await {
+                            tracing::warn!(error = %e, "failed to remove leftover tailscale HTTP serve entry");
+                        }
                     }
                     let fresh = status_fresh(cli).await;
                     cli.store_status(&fresh);
                     return Ok(fresh);
                 }
                 Err(e) => {
-                    let _ = serve_off(cli, 443, true).await;
+                    if let Err(off_err) = serve_off(cli, 443, true).await {
+                        tracing::warn!(error = %off_err, "failed to roll back tailscale HTTPS serve entry after probe failure");
+                    }
                     e
                 }
             },
@@ -642,7 +646,9 @@ pub async fn enable(cli: &dyn TailscaleCli) -> Result<PhoneAccessStatus, String>
     }
     if let Err(e) = cli.probe(false, &name, &ip, 80).await {
         if created_http {
-            let _ = serve_off(cli, 80, false).await;
+            if let Err(off_err) = serve_off(cli, 80, false).await {
+                tracing::warn!(error = %off_err, "failed to roll back tailscale HTTP serve entry after probe failure");
+            }
         }
         cli.invalidate_status();
         return Err(format!(

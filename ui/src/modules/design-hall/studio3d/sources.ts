@@ -9,6 +9,7 @@
 //     (`brand_kit_id`), else the first `otto-brand` kit of its project, else of
 //     its workspace (Brand Kit v1 owns the kit editor;
 //     `token:color.<name>` resolution is `scene3d/tokens.ts`).
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 import { authedBlobUrl } from '../../../lib/api/client';
 import { fetchContent, getArtifact, listArtifacts } from '../../../lib/api/design';
 import type { DesignArtifact } from '../../../lib/api/types';
@@ -240,11 +241,9 @@ export async function loadBrandKit(
   if (!kit.head_version_id) return null;
   const c = await fetchContent(kit.id, { version: version ?? undefined, asText: true });
   let doc: unknown = null;
-  try {
-    doc = JSON.parse(c.text ?? '');
-  } catch {
-    return null;
-  }
+  const parsedDoc = safeJsonParseResult(c.text);
+  if (!parsedDoc.ok) return null;
+  doc = parsedDoc.value;
   const seq = c.seq ?? kit.head_seq;
   return {
     artifact: kit,

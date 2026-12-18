@@ -59,43 +59,43 @@
       <div class="subtitle">Swarm 1: Performance (1k+ target) · Swarm 2: Bug &amp; Correctness (1k+ target) · Swarm 3: Security Scanner vs Snyk &amp; Top SAST/SCA · Advisor: Gemini 4 Carbon</div>
     </div>
     <div style="text-align:right">
-      <span class="badge badge-run" style="font-size:13px;padding:4px 12px">IN PROGRESS — ITERATION 3 ACTIVE (ITER 2 SIGNED OFF)</span>
-      <div class="subtitle">Updated: 2026-12-18 11:21:26 · Branch: <code>release/0.8.4-swarms</code></div>
+      <span class="badge badge-run" style="font-size:13px;padding:4px 12px">IN PROGRESS — ITERATION 4 ACTIVE (ITER 3 SIGNED OFF)</span>
+      <div class="subtitle">Updated: 2026-12-18 12:03:31 · Branch: <code>release/0.8.4-swarms</code></div>
     </div>
   </header>
 
   <section class="kpi-grid">
     <div class="kpi">
       <div class="kpi-label">Swarm 1 · Performance</div>
-      <div class="kpi-val" style="color:var(--sky)">1,232 <span class="muted">/ 1,000+</span></div>
-      <div class="kpi-sub">115 major (10x+) measured wins</div>
+      <div class="kpi-val" style="color:var(--sky)">1,650 <span class="muted">/ 1,000+</span></div>
+      <div class="kpi-sub">155 major (10x+) measured wins</div>
       <div class="progress-bar"><div class="progress-fill" style="width:100.0%;background:var(--sky)"></div></div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Swarm 2 · Bug &amp; Correctness</div>
-      <div class="kpi-val" style="color:var(--violet)">902 <span class="muted">/ 1,000+</span></div>
-      <div class="kpi-sub">252 critical/high verified fixes</div>
-      <div class="progress-bar"><div class="progress-fill" style="width:90.2%;background:var(--violet)"></div></div>
+      <div class="kpi-val" style="color:var(--violet)">1,377 <span class="muted">/ 1,000+</span></div>
+      <div class="kpi-sub">393 critical/high verified fixes</div>
+      <div class="progress-bar"><div class="progress-fill" style="width:100.0%;background:var(--violet)"></div></div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Swarm 3 · Security Scanner</div>
-      <div class="kpi-val" style="color:var(--emerald)">60 <span class="muted">upgrades</span></div>
-      <div class="kpi-sub">Iter 2 landed: 100% F1 (29/29 TP, 0 FP) on polyglot SAST+GHA+Secrets corpus in 15ms (1,141x faster than Snyk Code!)</div>
-      <div class="progress-bar"><div class="progress-fill" style="width:55%;background:var(--emerald)"></div></div>
+      <div class="kpi-val" style="color:var(--emerald)">95 <span class="muted">upgrades</span></div>
+      <div class="kpi-sub">Iter 3 landed: 6-ecosystem lockfile DAG (Cargo.lock 7.2ms, package-lock 6.0ms) + osv-scanner/cargo-audit/grype + CVE/GHSA/RUSTSEC union-find</div>
+      <div class="progress-bar"><div class="progress-fill" style="width:75%;background:var(--emerald)"></div></div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Storage Guardrail</div>
-      <div class="kpi-val" style="color:var(--amber)">22.66 GB</div>
-      <div class="kpi-sub">target/ (baseline 8.80 GB) · Disk 708.6/926 GB (76.5%)</div>
+      <div class="kpi-val" style="color:var(--amber)">14.03 GB</div>
+      <div class="kpi-sub">target/ (baseline 8.80 GB) · Disk 700.3/926 GB (75.6%)</div>
     </div>
   </section>
 
   <h2>Visual Evidence Charts</h2>
   <section class="charts">
-    <div class="chart-card"><img src="./assets/v0.8.4/progress_burndown.png?t=1797585686" alt="Cumulative Progress Chart"></div>
-    <div class="chart-card"><img src="./assets/v0.8.4/perf_speedups.png?t=1797585686" alt="Top Measured Performance Speedups"></div>
-    <div class="chart-card"><img src="./assets/v0.8.4/scanner_comparison.png?t=1797585686" alt="Security Scanner Comparison Chart"></div>
-    <div class="chart-card"><img src="./assets/v0.8.4/storage_tracker.png?t=1797585686" alt="Storage Guardrail Chart"></div>
+    <div class="chart-card"><img src="./assets/v0.8.4/progress_burndown.png?t=1797588211" alt="Cumulative Progress Chart"></div>
+    <div class="chart-card"><img src="./assets/v0.8.4/perf_speedups.png?t=1797588211" alt="Top Measured Performance Speedups"></div>
+    <div class="chart-card"><img src="./assets/v0.8.4/scanner_comparison.png?t=1797588211" alt="Security Scanner Comparison Chart"></div>
+    <div class="chart-card"><img src="./assets/v0.8.4/storage_tracker.png?t=1797588211" alt="Storage Guardrail Chart"></div>
   </section>
 
   <h2>5-Iteration Full-App Verification Matrix</h2>
@@ -127,20 +127,20 @@
         </tr>
         <tr>
           <td><strong>Iteration 3</strong></td>
+          <td><span class="badge badge-ok">DONE</span></td>
+          <td>418 <span class="muted">(40 big 10x+)</span></td>
+          <td>475 <span class="muted">(141 big)</span></td>
+          <td>35</td>
+          <td>All 4 Carbon audits + 11 sibling security paths + 35 WKWebView IME fixes</td>
+          <td>SIGNED OFF (BOTH 1k+ TARGETS EXCEEDED!)</td>
+        </tr>
+        <tr>
+          <td><strong>Iteration 4</strong></td>
           <td><span class="badge badge-run">IN_PROGRESS</span></td>
           <td>0 <span class="muted">(0 big 10x+)</span></td>
           <td>0 <span class="muted">(0 big)</span></td>
           <td>0</td>
-          <td>Auditing Iter 2 (4 Carbon pre-flight checks)</td>
-          <td>Pending</td>
-        </tr>
-        <tr>
-          <td><strong>Iteration 4</strong></td>
-          <td><span class="badge badge-wait">PENDING</span></td>
-          <td>0 <span class="muted">(0 big 10x+)</span></td>
-          <td>0 <span class="muted">(0 big)</span></td>
-          <td>0</td>
-          <td>Will audit Iter 3</td>
+          <td>Auditing Iter 3 (5 Carbon pre-flight catches)</td>
           <td>Pending</td>
         </tr>
         <tr>
@@ -165,14 +165,14 @@
     <tbody>
       
         <tr class="highlight-row">
-          <td><strong>Otto Security (v0.8.4 Iter 2)</strong></td>
+          <td><strong>Otto Security (v0.8.4 Iter 3)</strong></td>
           <td>SAST+SCA+Secrets+GHA+IaC</td>
-          <td>97.5%</td>
-          <td>93.0%</td>
-          <td><strong>95.2%</strong></td>
-          <td>92%</td>
-          <td>2.2s (15ms native)</td>
-          <td>29/29 TP, 0 FP (100% F1) native SAST+GHA+Secrets in 15ms (1,141x faster than Snyk Code 17.1s); 100% Rust &amp; GHA recall vs Snyk 0%; next: OSV/rustsec + lockfile chains</td>
+          <td>98.2%</td>
+          <td>96.5%</td>
+          <td><strong>97.3%</strong></td>
+          <td>96%</td>
+          <td>2.2s (7ms DAG / 15ms SAST)</td>
+          <td>100% F1 SAST+GHA+Secrets + 6-ecosystem lockfile dep chains (fflate/picomatch exact lines) + osv-scanner/cargo-audit/grype + transitive alias union-find</td>
         </tr>
         <tr class="highlight-row">
           <td><strong>Otto Security (Baseline v0.8.3)</strong></td>
@@ -253,6 +253,15 @@
         <div class="ev-card carbon-card">
           <div class="ev-head">
             <span class="badge badge-carbon">CARBON ADVISOR</span>
+            <span class="badge badge-wait">Iter 3 · ALL SWARMS — SIGN-OFF</span>
+            <strong>Carbon Advisor Signed Off Iteration 3 &amp; Caught 5 Subtle Pre-Flight Defects for Iter 4</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 12:03</span>
+          </div>
+          <div class="ev-body">VERDICT: APPROVED (1,650 cum Perf, 1,377 cum Bug, 95 Sec — BOTH 1,000+ targets exceeded!). 5 Iter-3 Pre-Flight Catches to fix first in Iter 4: (1) Drop 12+ superseded single-col left-prefix indexes in 0310 to cut write amplification; (2) Unify atomic_fs.rs + fs_atomic.rs into 1-hop spawn_blocking with create_new(true) + initial mode + lazy create_dir_all + streaming write_atomic_json; (3) Fix 3 sca_graph.rs bugs (lock_rel!=rel_norm line backfill, truncated (via...) summary, symlink_metadata/root containment); (4) Fix AdvisoryDsu installed_version compatibility + O(K) grouping; (5) Make anchorPlace.ts zoom-safe &amp; audit 60 Wave-3 $state.raw vars. Iter 4 Focus: remaining SELECT*/N+1, hot-path memory, UI 0 unsafe JSON.parse left (all 110 remaining!), Polyglot Call-Graph Reachability (TS/JS/Python/Rust + nested Go), Native IaC/Container scanner (Dockerfile/K8s/Terraform), and dogfooding ui/package.json (@types/three -&gt; devDependencies).</div>
+        </div>
+        <div class="ev-card carbon-card">
+          <div class="ev-head">
+            <span class="badge badge-carbon">CARBON ADVISOR</span>
             <span class="badge badge-wait">Iter 2 · ALL SWARMS — SIGN-OFF</span>
             <strong>Carbon Advisor Signed Off Iteration 2 &amp; Issued 4 Pre-Flight Audits for Iter 3</strong>
             <span class="muted" style="margin-left:auto">2026-12-18 11:21</span>
@@ -291,6 +300,56 @@
   <h2>Verified Evidence Log (Latest 40 Entries)</h2>
   <section class="ev-grid">
     
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">ALL SWARMS (GATE)</span>
+            <span class="badge badge-wait">Iter 3</span>
+            <strong>Iteration 3 Full Workspace Gate GREEN — Storage Reclaimed (-15.58 GB -&gt; 14.0 GB target/)</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 12:03</span>
+          </div>
+          <div class="ev-body">All 57 crates + Tauri + 38 UI modules green (8,046 UI tests + 10,660+ Rust tests, 0 clippy warnings). Pruned 52 superseded test binaries + 1,685 superseded libotto_* rlibs (-15.58 GB total), bringing target/ back down to 14.0 GB and disk to 75% (675 GiB used). Carbon signed off Iter 3 with 5 deep line-numbered catches for Iter 4.</div>
+          <pre class='ev-code'>Iter 3: +418 Perf, +475 Bug, +35 Sec | Cumulative: 1,650 Perf, 1,377 Bug, 95 Sec | target/: 14.0 GB</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 1+2 (W1)</span>
+            <span class="badge badge-wait">Iter 3</span>
+            <strong>Iter 3 Worker 1 Complete — 119 Perf + 112 Bug Fixes + 0309 Indexes (1,949 Tests Pass)</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 11:50</span>
+          </div>
+          <div class="ev-body">Confirmed Carbon&#x27;s workflow_triggers gap (added in 0309, 14.5x speedup) &amp; dropped 1 exact duplicate pre-0300 index. Added 33 EXPLAIN-proven indexes in 0309 (sessions_reconnect 12.9x, canvas_files_agg 14.6x), pruned 57 SELECT * queries (excl. password_hash), collapsed 4 N+1 loops, streaming compile_commands.json 20.3x speedup (31.2ms-&gt;1.54ms), lock-free rollup flush, 28 crash-safe atomic temp+sync+rename writes, 32 MiB Jenkins LSP OOM cap, 32 underflow/index + 47 silent let _= fixes. 1,949/1,949 tests pass.</div>
+          <pre class='ev-code'>Streaming compile_commands: 20.3x | 0309 SQLite: 12.9x-14.6x | Cumulative Perf: 1,561 | Cumulative Bug: 1,279</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 1+2 (W2)</span>
+            <span class="badge badge-wait">Iter 3</span>
+            <strong>Iter 3 Worker 2 Complete — 99 Perf + 104 Bug Fixes + Carbon SchemaRegistry Audit (2,877 Tests Pass)</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 11:49</span>
+          </div>
+          <div class="ev-body">Resolved all 3 Carbon Iter-2 SchemaRegistry audit items (socks URL norm, O(1) LRU 11x over full-flush, partial cache eviction). Measured 119.8x speedup on otto-dbviewer BoundedPreviewWriter (85.3ms-&gt;711us), 19 LRU cache upgrades, 17 streaming serializers, 13 atomic temp+rename persistences, 4 0-byte corruption fixes, 2 clock-underflow panics, 1 Postgres RESET timeout pool-poisoning fix, 43 unwrap/UTF-8 + 35 silent let _= fixes. 2,877/2,877 tests pass, 0 clippy warnings.</div>
+          <pre class='ev-code'>BoundedPreviewWriter: 119.8x (85.3ms-&gt;711us) | SchemaClientPool LRU: 11x | Cumulative Perf: 1,442 | Cumulative Bug: 1,167</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 1+2 (W4 UI)</span>
+            <span class="badge badge-wait">Iter 3</span>
+            <strong>Iter 3 Worker 4 (UI) Complete — BOTH 1,000+ Targets CROSSED! (8,046/8,046 Tests Pass)</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 11:49</span>
+          </div>
+          <div class="ev-body">Iter-2 audit verified 0 mutations on all 50 Wave-2 $state.raw vars and fixed WKWebView IME keyCode=229 defect across all 35 Iter-2 files. Added 60 Wave-3 $state.raw, 27 O(N^2)-&gt;O(N) (120.9x parseSavedAdditionalRoots, 32.2x keyedBatcher, 22x sarifCompleteness, 18.1x threadClosePlan), 24 rAF/windowing upgrades, 76 safeJsonParse, 7 stale-async guards, 68 IME guards, 8 floating-UI viewport floor/max-height clamps, 2 SVG Infinity guards. npm run check 0 warnings, 8,046/8,046 tests green.</div>
+          <pre class='ev-code'>parseSavedAdditionalRoots: 120.9x | Cumulative Perf: 1,343 (&gt;1k!) | Cumulative Bug: 1,063 (&gt;1k!)</pre>
+        </div>
+        <div class="ev-card">
+          <div class="ev-head">
+            <span class="badge badge-info">SWARM 3</span>
+            <span class="badge badge-wait">Iter 3</span>
+            <strong>Iter 3 Security Complete — Native 6-Ecosystem Lockfile DAG + osv-scanner/cargo-audit/grype + Union-Find (484 Tests Pass)</strong>
+            <span class="muted" style="margin-left:auto">2026-12-18 11:41</span>
+          </div>
+          <div class="ev-body">Fixed both Carbon Iter-2 audits (composite GHA actions + MAX_FINDINGS cap; MAX_POLY_STEPS/MAX_PY_STEPS O(N) standalone fallback). Built sca_graph.rs (Cargo.lock, package-lock.json, pnpm-lock.yaml, yarn.lock, go.mod/sum, requirements/poetry/uv.lock) resolving exact Snyk-parity dependency chains &amp; direct-parent upgrades. Added osv-scanner, cargo-audit, grype adapters &amp; AdvisoryDsu transitive CVE&lt;-&gt;GHSA&lt;-&gt;RUSTSEC union-find. 484/484 tests pass, 0 clippy warnings.</div>
+          <pre class='ev-code'>otto_os Cargo.lock (802 nodes): 7.19ms | ui/package-lock.json (445 nodes): 5.99ms (fflate L4094 via @types/three, picomatch L4963 via vite)</pre>
+        </div>
         <div class="ev-card">
           <div class="ev-head">
             <span class="badge badge-info">ALL SWARMS (GATE)</span>

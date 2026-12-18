@@ -386,7 +386,9 @@ pub fn sso_tokens_in(dir: &Path) -> HashMap<String, (DateTime<Utc>, bool)> {
     {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= 16 && !guard.contains_key(dir) {
-            guard.clear();
+            if let Some(victim) = guard.keys().next().cloned() {
+                guard.remove(&victim);
+            }
         }
         guard.insert(
             dir.to_path_buf(),

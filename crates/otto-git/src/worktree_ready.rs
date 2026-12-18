@@ -239,17 +239,25 @@ async fn run_setup_within(
         .process_group(0)
         .spawn()
         .map_err(|e| Error::Internal(format!("couldn't start the setup: {e}")))?;
-    // Both pipes, line by line, into one channel (closed when both end).
-    let (tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+    // Both pipes, line by line, into one bounded channel (backpressure on chatty scripts; closed when both end).
+    let (tx, mut lines) = tokio::sync::mpsc::channel::<String>(256);
     fn pump(
         r: impl tokio::io::AsyncRead + Unpin + Send + 'static,
-        tx: tokio::sync::mpsc::UnboundedSender<String>,
+        tx: tokio::sync::mpsc::Sender<String>,
     ) {
         tokio::spawn(async move {
-            let mut r = BufReader::new(r).lines();
-            while let Ok(Some(l)) = r.next_line().await {
-                if tx.send(l).is_err() {
-                    break;
+            let mut reader = BufReader::new(r);
+            let mut line = String::with_capacity(256);
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        if tx.send(trimmed.to_owned()).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -309,7 +317,8 @@ async fn run_setup_within(
         child.wait().await.ok()
     };
     if timed_out {
-        tail.push_str(&format!("timed out after {} min", timeout.as_secs() / 60));
+        use std::fmt::Write as _;
+        let _ = write!(tail, "timed out after {} min", timeout.as_secs() / 60);
     }
     let start = tail.len().saturating_sub(OUTPUT_TAIL);
     let start = (start..tail.len())

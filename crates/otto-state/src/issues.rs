@@ -89,30 +89,41 @@ impl IssuesRepo {
     }
 
     pub async fn get_account(&self, id: &Id) -> Result<IssueAccount> {
-        let r = sqlx::query("SELECT * FROM issue_accounts WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("issue account"))?;
+        let r = sqlx::query(
+            "SELECT id, user_id, provider, label, username, token_ref, api_base_url, \
+                    token_expires_at, created_at \
+             FROM issue_accounts WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("issue account"))?;
         row_to_account(&r)
     }
 
     pub async fn list_accounts(&self, user_id: &Id) -> Result<Vec<IssueAccount>> {
-        let rows =
-            sqlx::query("SELECT * FROM issue_accounts WHERE user_id = ? ORDER BY created_at")
-                .bind(user_id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("issue accounts"))?;
+        let rows = sqlx::query(
+            "SELECT id, user_id, provider, label, username, token_ref, api_base_url, \
+                        token_expires_at, created_at \
+                 FROM issue_accounts WHERE user_id = ? ORDER BY created_at",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("issue accounts"))?;
         Ok(rows.iter().filter_map(listable).collect())
     }
 
     /// Every issue account across all users. Used by the credential monitor.
     pub async fn list_all_accounts(&self) -> Result<Vec<IssueAccount>> {
-        let rows = sqlx::query("SELECT * FROM issue_accounts ORDER BY created_at")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("issue accounts"))?;
+        let rows = sqlx::query(
+            "SELECT id, user_id, provider, label, username, token_ref, api_base_url, \
+                    token_expires_at, created_at \
+             FROM issue_accounts ORDER BY created_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("issue accounts"))?;
         Ok(rows.iter().filter_map(listable).collect())
     }
 

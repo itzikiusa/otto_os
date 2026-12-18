@@ -128,13 +128,17 @@ fn unique_store_tmp(path: &std::path::Path) -> PathBuf {
 }
 
 fn save_store_at(path: &std::path::Path, s: &Store) {
+    let Ok(bytes) = serde_json::to_vec_pretty(s) else {
+        return;
+    };
     if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
+        if let Err(e) = fs::create_dir_all(dir) {
+            eprintln!("popout: create_dir_all failed: {e}");
+            return;
+        }
     }
     let tmp = unique_store_tmp(path);
-    if fs::write(&tmp, serde_json::to_vec_pretty(s).unwrap_or_default()).is_ok()
-        && fs::rename(&tmp, path).is_err()
-    {
+    if fs::write(&tmp, &bytes).is_err() || fs::rename(&tmp, path).is_err() {
         let _ = fs::remove_file(&tmp);
     }
 }
@@ -144,7 +148,7 @@ fn remember_at(path: &std::path::Path, route: &str, frame: WinFrame) {
     if guard.as_ref().is_none_or(|(p, _)| p != path) {
         *guard = Some((path.to_path_buf(), load_store_at(path)));
     }
-    let (_, s) = guard.as_mut().expect("cached popout store initialized");
+    let (_, s) = guard.get_or_insert_with(|| (path.to_path_buf(), load_store_at(path)));
     s.frames.insert(route.to_string(), frame);
     s.order.retain(|r| r != route);
     s.order.push(route.to_string());

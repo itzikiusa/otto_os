@@ -7,6 +7,7 @@
 //! intelligence (`lsp_service`), "Share with Friends" live collaborative
 //! sessions (`collab`), and zero-rebuild runtime IDE plugins (`plugins`).
 
+pub(crate) mod atomic_fs;
 pub mod build_tools;
 pub mod collab;
 pub mod dap;

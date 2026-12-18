@@ -25,7 +25,14 @@ const ACCEPT: &str = "Accept as known issue";
 
 /// A gate check command, whitespace-normalized, as one excused failure.
 fn gate_key(command: &str) -> String {
-    command.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(command.len());
+    for (idx, word) in command.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

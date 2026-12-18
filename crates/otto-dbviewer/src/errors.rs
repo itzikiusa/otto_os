@@ -279,7 +279,8 @@ pub fn mongo_message(e: &mongodb::error::Error) -> String {
                 Some(first) => {
                     let mut out = first.message.trim().to_string();
                     if errs.len() > 1 {
-                        out.push_str(&format!(" (+{} more)", errs.len() - 1));
+                        use std::fmt::Write as _;
+                        let _ = write!(out, " (+{} more)", errs.len() - 1);
                     }
                     push_tag(&mut out, "CODE", Some(&first.code.to_string()));
                     out

@@ -445,11 +445,15 @@ impl<V: Clone> TtlCache<V> {
 /// operations, prunes (`OFFSET 5000`) every 64 inserts instead of every query,
 /// and provides a fast [`HistoryWriter::flush`] hook for `list_history*` so
 /// immediate read-after-write callers and tests stay 100% consistent.
+/// Bounded capacity for background query-history writes so a runaway query
+/// burst cannot grow RAM without limit.
+const HISTORY_QUEUE_CAP: usize = 2048;
+
 pub(super) struct HistoryWriter {
     repo: otto_state::DbExplorerRepo,
     pool: otto_state::DbPool,
     pending: Arc<std::sync::atomic::AtomicUsize>,
-    tx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<HistoryMsg>>>,
+    tx: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<HistoryMsg>>>,
 }
 
 pub(super) struct HistoryRecord {
@@ -495,7 +499,7 @@ impl HistoryWriter {
         }
     }
 
-    fn ensure_sender(&self) -> Option<tokio::sync::mpsc::UnboundedSender<HistoryMsg>> {
+    fn ensure_sender(&self) -> Option<tokio::sync::mpsc::Sender<HistoryMsg>> {
         let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = guard.as_ref() {
             if !tx.is_closed() {
@@ -503,7 +507,7 @@ impl HistoryWriter {
             }
         }
         let handle = tokio::runtime::Handle::try_current().ok()?;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HistoryMsg>();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<HistoryMsg>(HISTORY_QUEUE_CAP);
         let repo = self.repo.clone();
         let pool = self.pool.clone();
         let pending = Arc::clone(&self.pending);
@@ -516,7 +520,7 @@ impl HistoryWriter {
                         let run_full = inserts.is_multiple_of(64)
                             || may_need_credential_redaction(&rec.statement);
                         if run_full {
-                            let _ = repo
+                            if let Err(e) = repo
                                 .add_history(
                                     &rec.conn_id,
                                     &rec.user_id,
@@ -527,11 +531,18 @@ impl HistoryWriter {
                                     rec.error.as_deref(),
                                     rec.origin,
                                 )
-                                .await;
+                                .await
+                            {
+                                tracing::warn!(
+                                    conn_id = %rec.conn_id,
+                                    error = %e,
+                                    "failed to record db query history"
+                                );
+                            }
                         } else {
                             let id = otto_core::new_id();
                             let now = chrono::Utc::now().to_rfc3339();
-                            let _ = sqlx::query(
+                            if let Err(e) = sqlx::query(
                                 "INSERT INTO db_query_history (id, connection_id, user_id, statement, ok, duration_ms,
                                                                row_count, error, origin, created_at)
                                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -547,7 +558,14 @@ impl HistoryWriter {
                             .bind(rec.origin)
                             .bind(&now)
                             .execute(&pool)
-                            .await;
+                            .await
+                            {
+                                tracing::warn!(
+                                    conn_id = %rec.conn_id,
+                                    error = %e,
+                                    "failed to insert db query history"
+                                );
+                            }
                         }
                         pending.fetch_sub(1, std::sync::atomic::Ordering::Release);
                     }
@@ -565,9 +583,10 @@ impl HistoryWriter {
         if let Some(tx) = self.ensure_sender() {
             self.pending
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            if tx.send(HistoryMsg::Write(rec)).is_err() {
+            if let Err(e) = tx.try_send(HistoryMsg::Write(rec)) {
                 self.pending
                     .fetch_sub(1, std::sync::atomic::Ordering::Release);
+                tracing::warn!(error = %e, "db query history queue full or closed; dropping entry");
             }
         }
     }
@@ -587,7 +606,7 @@ impl HistoryWriter {
         };
         if let Some(tx) = tx {
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-            if tx.send(HistoryMsg::Flush(done_tx)).is_ok() {
+            if tx.send(HistoryMsg::Flush(done_tx)).await.is_ok() {
                 let _ = done_rx.await;
             }
         }

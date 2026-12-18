@@ -39,7 +39,7 @@ export class ApiExecute {
   constructor(private readonly host: ExecuteHost) {}
 
   /** Runtime/session variables (set by scripts or by hand) sent as overrides. */
-  private runtimeScopes: Record<string, Record<string, string>> = $state({});
+  private runtimeScopes: Record<string, Record<string, string>> = $state.raw({});
   get runtimeVars(): Record<string, string> { return this.runtimeScopes[this.host.wsId() ?? ''] ?? {}; }
   set runtimeVars(vars: Record<string, string>) {
     const id = this.host.wsId();

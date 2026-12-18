@@ -424,10 +424,8 @@ impl ArtifactFilter {
     /// Append the filter's WHERE clauses (each prefixed `AND`) + args.
     fn push_where(&self, sql: &mut String, args: &mut Vec<Arg>) {
         if let Some(ws) = &self.workspaces {
-            sql.push_str(&format!(
-                " AND a.workspace_id IN ({})",
-                placeholders(ws.len())
-            ));
+            use std::fmt::Write as _;
+            let _ = write!(sql, " AND a.workspace_id IN ({})", placeholders(ws.len()));
             args.extend(ws.iter().map(|w| Arg::S(w.clone())));
         }
         if let Some(p) = &self.project_id {
@@ -711,10 +709,8 @@ impl Store {
             if ws.is_empty() {
                 return Ok(vec![]);
             }
-            sql.push_str(&format!(
-                " AND p.workspace_id IN ({})",
-                placeholders(ws.len())
-            ));
+            use std::fmt::Write as _;
+            let _ = write!(sql, " AND p.workspace_id IN ({})", placeholders(ws.len()));
             args.extend(ws.iter().map(|w| Arg::S(w.clone())));
         }
         if !include_archived {
@@ -2274,18 +2270,17 @@ impl Store {
             if ws.is_empty() {
                 return Ok(vec![]);
             }
-            sql.push_str(&format!(
-                " AND workspace_id IN ({})",
-                placeholders(ws.len())
-            ));
+            use std::fmt::Write as _;
+            let _ = write!(sql, " AND workspace_id IN ({})", placeholders(ws.len()));
             args.extend(ws.iter().map(|w| Arg::S(w.clone())));
         }
         if let Some(id_list) = ids {
             if id_list.is_empty() {
                 return Ok(vec![]);
             }
+            use std::fmt::Write as _;
             let capped: Vec<&str> = id_list.iter().take(200).map(|s| s.as_str()).collect();
-            sql.push_str(&format!(" AND id IN ({})", placeholders(capped.len())));
+            let _ = write!(sql, " AND id IN ({})", placeholders(capped.len()));
             args.extend(capped.into_iter().map(|id| Arg::S(id.to_string())));
         }
         if let Some(a) = artifact_id {
@@ -2698,8 +2693,9 @@ impl Store {
             art_enrich_joins!(),
             " WHERE design_search_fts MATCH ?"
         ));
+        use std::fmt::Write as _;
         f.push_where(&mut sql, &mut args);
-        sql.push_str(&format!(" ORDER BY {STATUS_ORDER}, rank LIMIT ? OFFSET ?"));
+        let _ = write!(sql, " ORDER BY {STATUS_ORDER}, rank LIMIT ? OFFSET ?");
         args.push(Arg::I(limit));
         args.push(Arg::I(offset));
         let rows = bind_args(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &args)
@@ -2728,10 +2724,12 @@ impl Store {
         let mut sql = format!(
             "{ART_SELECT} WHERE (a.title LIKE ? ESCAPE '\\' OR a.tags_json LIKE ? ESCAPE '\\')"
         );
+        use std::fmt::Write as _;
         f.push_where(&mut sql, &mut args);
-        sql.push_str(&format!(
+        let _ = write!(
+            sql,
             " ORDER BY {STATUS_ORDER}, a.updated_at DESC LIMIT ? OFFSET ?"
-        ));
+        );
         args.push(Arg::I(limit));
         args.push(Arg::I(offset));
         let rows = bind_args(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &args)

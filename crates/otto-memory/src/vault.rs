@@ -429,16 +429,33 @@ fn existing_export(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// Maximum single `.md` note size read during vault directory import (8 MiB).
+const MAX_NOTE_READ_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Read every `.md` note in a directory into `NewMemory` candidates.
 /// Blocking: async callers run it via `spawn_blocking`.
+/// Skips symlinks and oversized files so a hostile/corrupt vault cannot OOM or escape.
 #[allow(clippy::disallowed_methods)] // sync by contract (see above)
 pub fn read_dir_notes(dir: &Path) -> Result<Vec<NewMemory>> {
+    use std::io::Read;
     let mut out = Vec::new();
+    let mut buf = String::new();
     for entry in std::fs::read_dir(dir).map_err(io)? {
         let p = entry.map_err(io)?.path();
         if p.extension().and_then(|e| e.to_str()) == Some("md") {
-            let content = std::fs::read_to_string(&p).map_err(io)?;
-            if let Some(nm) = parse_to_new(&content) {
+            let meta = match std::fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if !meta.file_type().is_file() || meta.len() > MAX_NOTE_READ_BYTES {
+                continue;
+            }
+            let file = std::fs::File::open(&p).map_err(io)?;
+            buf.clear();
+            std::io::BufReader::new(file.take(MAX_NOTE_READ_BYTES))
+                .read_to_string(&mut buf)
+                .map_err(io)?;
+            if let Some(nm) = parse_to_new(&buf) {
                 out.push(nm);
             }
         }

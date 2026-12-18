@@ -45,7 +45,8 @@ pub fn mark_running(data_dir: &Path, pid: u32, now: SystemTime) -> Option<String
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if let Err(e) = std::fs::write(&path, format!("pid={pid} started_unix={started}\n")) {
+    let marker = format!("pid={pid} started_unix={started}\n");
+    if let Err(e) = otto_core::fs_atomic::write_atomic(&path, marker.as_bytes()) {
         tracing::warn!("cannot write {}: {e}", path.display());
     }
     previous.map(|s| s.trim().to_string())

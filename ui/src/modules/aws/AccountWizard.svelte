@@ -82,7 +82,7 @@
   let busy = $state(false);
   let error = $state('');
   let saved = $state<AwsAccount | null>(null);
-  let testResult = $state<AwsTestResp | null>(null);
+  let testResult = $state.raw<AwsTestResp | null>(null);
   let testing = $state(false);
 
   $effect(() => {

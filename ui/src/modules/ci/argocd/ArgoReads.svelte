@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParseObject, safeJsonParseResult } from '../../../lib/safeJson';
   // The Argo CD application tabs read on demand (DESIGN §8 "Reads", §11 "Nothing
   // runs for a tab that is not shown"): Diff (live against desired, per
   // resource), Events, Logs (one pod's last lines) and Manifest (the desired
@@ -81,18 +82,17 @@
   function pretty(s: string | undefined): string {
     if (!s) return '';
     try {
-      return JSON.stringify(JSON.parse(s), null, 2);
+      const parsed = safeJsonParseResult(s);
+      return parsed.ok ? JSON.stringify(parsed.value, null, 2) : s;
     } catch {
       return s;
     }
   }
   function title(s: string): string {
-    try {
-      const o = JSON.parse(s) as { kind?: string; metadata?: { name?: string; namespace?: string } };
-      return `${o.kind ?? '?'} ${o.metadata?.namespace ? `${o.metadata.namespace}/` : ''}${o.metadata?.name ?? ''}`;
-    } catch {
-      return 'Manifest';
-    }
+    const o = safeJsonParseObject<{ kind?: string; metadata?: { name?: string; namespace?: string } } | Record<string, unknown>>(s, {});
+    if (!('kind' in o) && !('metadata' in o)) return 'Manifest';
+    const meta = o.metadata as { name?: string; namespace?: string } | undefined;
+    return `${String(o.kind ?? '?')} ${meta?.namespace ? `${meta.namespace}/` : ''}${meta?.name ?? ''}`;
   }
   const toggle = (i: number) => {
     const next = new Set(open);

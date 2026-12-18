@@ -99,7 +99,7 @@
   // into a batch — "2 codex and 3 claude and 1 shell" in one go, which until
   // now was only reachable by typing it at the command palette or repeating
   // this sheet once per session.
-  let counts = $state<Record<string, number>>({});
+  let counts = $state.raw<Record<string, number>>({});
   // Model pinned for THIS session only ('' = provider default). Reset on
   // provider switch — model ids are provider-specific.
   let model = $state('');

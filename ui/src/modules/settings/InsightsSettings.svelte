@@ -128,19 +128,24 @@
   });
 
   let loaded = false;
+  let loadSeq = 0;
   async function load(): Promise<void> {
     if (loaded) return;
+    const seq = ++loadSeq;
     loaded = true;
     loading = true;
     loadError = '';
     try {
-      cfg = await insightsApi.getConfig();
-      modelDraft = cfg.model || '';
+      const next = await insightsApi.getConfig();
+      if (seq !== loadSeq) return;
+      cfg = next;
+      modelDraft = next.model || '';
     } catch (e) {
+      if (seq !== loadSeq) return;
       loaded = false; // let Retry load again
       loadError = insightsReadError('schedule', e);
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 

@@ -46,7 +46,7 @@
   }: Props = $props();
 
   let platform = $state<SimPlatform>('ios');
-  let catalog = $state<SimCatalogResp | null>(null);
+  let catalog = $state.raw<SimCatalogResp | null>(null);
   let loading = $state(true);
   let error = $state('');
   let creating = $state(false);

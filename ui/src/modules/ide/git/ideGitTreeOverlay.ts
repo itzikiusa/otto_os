@@ -66,10 +66,15 @@ export function treeAliasRoot(repoPath: string, alias: string): string | null {
 }
 
 export function treeRepoPrefixes(repo: Pick<IdeTreeGitRepoInput, 'path' | 'aliases'>): string[] {
-  const prefixes = [gitTreeKey(repo.path)];
+  const first = gitTreeKey(repo.path);
+  const prefixes = [first];
+  const seen = new Set<string>([first]);
   for (const alias of repo.aliases) {
     const p = treeAliasRoot(repo.path, alias);
-    if (p && !prefixes.includes(p)) prefixes.push(p);
+    if (p && !seen.has(p)) {
+      seen.add(p);
+      prefixes.push(p);
+    }
   }
   return prefixes;
 }
@@ -79,11 +84,15 @@ export function buildIdeTreeGitOverlay(repos: readonly IdeTreeGitRepoInput[], pr
   const files = new Map<string, IdeGitLetter>();
   const dirtyDirs = new Set<string>();
   const loadedRoots: string[] = [];
+  const loadedRootSet = new Set<string>();
   for (const repo of repos) {
     if (!repo.changes) continue;
     const prefixes = treeRepoPrefixes(repo);
     for (const root of prefixes) {
-      if (!loadedRoots.includes(root)) loadedRoots.push(root);
+      if (!loadedRootSet.has(root)) {
+        loadedRootSet.add(root);
+        loadedRoots.push(root);
+      }
       for (const ch of repo.changes) {
         const rel = ch.path.replace(/^\/+/, '').replace(/\/+$/, '');
         if (!rel) continue;

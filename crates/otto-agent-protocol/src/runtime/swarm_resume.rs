@@ -112,9 +112,10 @@ impl AgentRuntime {
             let (key, revision) = {
                 let st = live.lock();
                 let Some(key) = board_key(&st) else { return };
-                let revision = AcpDriver::swarm_revision(
-                    st.proc.as_ref().expect("board process").driver.as_ref(),
-                );
+                let Some(proc) = st.proc.as_ref() else {
+                    return;
+                };
+                let revision = AcpDriver::swarm_revision(proc.driver.as_ref());
                 (key, revision)
             };
             let read_native = key.1.clone();
@@ -138,7 +139,10 @@ impl AgentRuntime {
                 .iter()
                 .map(|(name, card, _)| (name.clone(), card.clone()))
                 .collect();
-            let driver = st.proc.as_mut().expect("board process").driver.as_mut();
+            let Some(proc) = st.proc.as_mut() else {
+                return;
+            };
+            let driver = proc.driver.as_mut();
             let step = match AcpDriver::reconcile_swarm_board(driver, &board, revision) {
                 Ok(Some(step)) => step,
                 Ok(None) => continue,

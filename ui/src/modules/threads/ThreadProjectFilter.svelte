@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // The sidebar's project filter (T3): "Search projects…", "Group by project"
   // (folders instead of one inbox list, remembered here), All projects, then
   // each project with a check (multi-select), a pin star and a ⚙ for the
@@ -99,7 +100,7 @@
       const cur = rows.indexOf(document.activeElement as HTMLButtonElement);
       const next = cur < 0 ? (e.key === 'ArrowDown' ? 0 : rows.length - 1) : (cur + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length;
       rows[next]?.focus();
-    } else if (e.key === 'Enter' && document.activeElement === searchEl && shown.length > 0) {
+    } else if (e.key === 'Enter' && !isImeComposing(e) && document.activeElement === searchEl && shown.length > 0) {
       e.preventDefault();
       threads.toggleProjectFilter(shown[0].key);
     }

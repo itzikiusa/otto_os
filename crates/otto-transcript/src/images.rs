@@ -68,11 +68,9 @@ impl ImageStore {
             tracing::debug!(%id, "transcript image: base64 decode failed");
             return id;
         };
-        if let Err(e) = std::fs::create_dir_all(&self.dir).and_then(|_| {
-            let tmp = self.dir.join(format!("{id}.tmp"));
-            std::fs::write(&tmp, &bytes)?;
-            std::fs::rename(&tmp, &path)
-        }) {
+        if let Err(e) = std::fs::create_dir_all(&self.dir)
+            .and_then(|_| otto_core::fs_atomic::write_atomic(&path, &bytes))
+        {
             tracing::debug!(%id, "transcript image: write failed: {e}");
         }
         id
@@ -85,11 +83,9 @@ impl ImageStore {
         if path.is_file() {
             return id;
         }
-        if let Err(e) = std::fs::create_dir_all(&self.dir).and_then(|_| {
-            let tmp = self.dir.join(format!("{id}.tmp"));
-            std::fs::write(&tmp, bytes)?;
-            std::fs::rename(&tmp, &path)
-        }) {
+        if let Err(e) = std::fs::create_dir_all(&self.dir)
+            .and_then(|_| otto_core::fs_atomic::write_atomic(&path, bytes))
+        {
             tracing::debug!(%id, "transcript image: write failed: {e}");
         }
         id

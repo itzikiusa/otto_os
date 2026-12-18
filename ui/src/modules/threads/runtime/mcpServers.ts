@@ -62,8 +62,9 @@ export function mcpServerRows(
   // Governed servers reach the agent as tools of Otto's own server.
   const otto = servers.find((s) => s.source === 'otto' && s.name === 'otto');
   const ottoUp = !!otto && (otto.state === 'connected' || otto.state === 'added' || otto.state === 'starting');
+  const serverNames = new Set(servers.map((s) => s.name));
   for (const g of governed) {
-    if (servers.some((s) => s.name === g.name)) continue;
+    if (serverNames.has(g.name)) continue;
     const via = `Through Otto · ${g.tools} ${g.tools === 1 ? 'tool' : 'tools'}`;
     const row = (status: string, tone: McpTone, reason: string | null) => rows.push({ name: g.name, from: via, status, tone, reason, rank: 2 });
     if (!ottoUp) row('Not available', 'warning', 'It reaches the agent through Otto’s tools, which this thread doesn’t have');

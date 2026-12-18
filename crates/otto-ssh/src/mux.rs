@@ -142,8 +142,10 @@ pub(crate) fn sweep_dead_mux_dirs(parent: &Path) {
         let Some(pid) = name.to_str().and_then(|n| n.strip_prefix("omux-")) else {
             continue;
         };
-        let alive = pid.parse::<u32>().is_err()
-            || pid == std::process::id().to_string()
+        let Ok(pid_num) = pid.parse::<u32>() else {
+            continue;
+        };
+        let alive = pid_num == std::process::id()
             || std::process::Command::new("kill")
                 .args(["-0", pid])
                 .stdin(quiet())

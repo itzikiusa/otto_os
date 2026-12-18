@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createRafCoalescer } from '../../lib/rafCoalesce';
   import { getDateTimeFormat } from '../../lib/intlCache';
   // Outputs — the artifacts an agent session produced (files written, PRs,
   // images, reports, URLs) folded from its transcript, with inline preview,
@@ -243,12 +244,13 @@
       event.stopPropagation();
     };
     node.addEventListener('keydown', onKey);
-    const resize = new ResizeObserver(update);
-    const content = new MutationObserver(update);
+    const scheduleUpdate = createRafCoalescer(update);
+    const resize = new ResizeObserver(scheduleUpdate);
+    const content = new MutationObserver(scheduleUpdate);
     resize.observe(node);
     content.observe(node, { childList: true, subtree: true, characterData: true });
     update();
-    return { destroy() { resize.disconnect(); content.disconnect(); node.removeEventListener('keydown', onKey); } };
+    return { destroy() { scheduleUpdate.cancel(); resize.disconnect(); content.disconnect(); node.removeEventListener('keydown', onKey); } };
   }
 
   function downloadName(a: Artifact): string {

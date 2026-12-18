@@ -231,7 +231,7 @@ pub async fn restore_mcp_profile(
     if local.get::<i64, _>("locked") == 0 && local.get::<i64, _>("pristine") != 0 {
         let text = |c: &str| row.get(c).and_then(Value::as_str).unwrap_or("").to_owned();
         // A name taken by another local profile keeps the local preset as is.
-        let _ = sqlx::query(
+        if let Err(e) = sqlx::query(
             "UPDATE mcp_profiles SET name = ?, description = ?, all_tools = ?,
                  groups_json = ?, include_tools_json = ?, exclude_tools_json = ?,
                  updated_at = ?
@@ -246,7 +246,10 @@ pub async fn restore_mcp_profile(
         .bind(text("updated_at"))
         .bind(id)
         .execute(&mut *conn)
-        .await;
+        .await
+        {
+            tracing::debug!(profile_id = %id, error = %e, "restore_mcp_profile: kept local preset on update conflict");
+        }
     }
     Ok(ProfileRestore::MergedBuiltin)
 }

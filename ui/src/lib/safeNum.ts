@@ -42,6 +42,8 @@ export function clampPct(value: number): number {
 }
 
 /** True when a KeyboardEvent is part of an active IME composition session (CJK / dead keys). */
-export function isImeComposing(e: Pick<KeyboardEvent, 'isComposing'> & { keyCode?: number }): boolean {
-  return Boolean(e.isComposing) || e.keyCode === 229;
+export function isImeComposing(
+  e: Pick<KeyboardEvent, 'isComposing'> & { keyCode?: number; key?: string },
+): boolean {
+  return Boolean(e.isComposing) || e.keyCode === 229 || e.key === 'Process';
 }

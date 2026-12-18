@@ -152,10 +152,17 @@ impl Log {
         if let Some(dir) = self.marker.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(
-            &self.marker,
-            format!("pid={} started={}", std::process::id(), now()),
-        );
+        let marker_tmp = self
+            .marker
+            .with_extension(format!("tmp.{}", std::process::id()));
+        let marker_body = format!("pid={} started={}", std::process::id(), now());
+        if let Err(e) = std::fs::write(&marker_tmp, &marker_body) {
+            let _ = std::fs::remove_file(&marker_tmp);
+            eprintln!("lifecycle: failed to stage launch marker: {e}");
+        } else if let Err(e) = std::fs::rename(&marker_tmp, &self.marker) {
+            let _ = std::fs::remove_file(&marker_tmp);
+            eprintln!("lifecycle: failed to commit launch marker: {e}");
+        }
         note
     }
 

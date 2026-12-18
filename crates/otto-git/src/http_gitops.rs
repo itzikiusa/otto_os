@@ -174,19 +174,36 @@ pub(super) async fn repo_worktree_setup(
     let (name, command) = setup_of(&s, &main)
         .await
         .ok_or_else(|| Error::NotFound("worktree setup".into()))?;
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    #[derive(serde::Serialize)]
+    struct NdjsonLine<'a> {
+        line: &'a str,
+    }
+    fn encode_ndjson<T: serde::Serialize>(v: &T) -> axum::body::Bytes {
+        let mut buf = serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec());
+        buf.push(b'\n');
+        axum::body::Bytes::from(buf)
+    }
+
     let (tx, lines) = tokio::sync::mpsc::unbounded_channel::<String>();
     let (done_tx, done) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
+    let handle = AbortOnDrop(tokio::spawn(async move {
         let _ = done_tx.send(run_setup(&name, &command, &want, Some(tx)).await);
-    });
-    let ndjson = |v: serde_json::Value| axum::body::Bytes::from(format!("{v}\n"));
+    }));
     // Every progress line, then (once the sender is gone) the result.
-    let body =
-        futures_util::stream::unfold((lines, Some(done)), move |(mut lines, done)| async move {
+    // Dropping the stream on client disconnect aborts the background setup task.
+    let body = futures_util::stream::unfold(
+        (lines, Some(done), handle),
+        move |(mut lines, done, handle)| async move {
             if let Some(l) = lines.recv().await {
                 return Some((
-                    Ok::<_, std::convert::Infallible>(ndjson(serde_json::json!({ "line": l }))),
-                    (lines, done),
+                    Ok::<_, std::convert::Infallible>(encode_ndjson(&NdjsonLine { line: &l })),
+                    (lines, done, handle),
                 ));
             }
             let last = match done?.await {
@@ -194,8 +211,9 @@ pub(super) async fn repo_worktree_setup(
                 Ok(Err(e)) => serde_json::json!({ "error": e.to_string() }),
                 Err(_) => serde_json::json!({ "error": "the setup stopped unexpectedly" }),
             };
-            Some((Ok(ndjson(last)), (lines, None)))
-        });
+            Some((Ok(encode_ndjson(&last)), (lines, None, handle)))
+        },
+    );
     Ok(axum::response::Response::builder()
         .header(
             axum::http::header::CONTENT_TYPE,

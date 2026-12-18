@@ -480,18 +480,8 @@ pub async fn write(
             let _ =
                 history.record_bytes_sync(&root, &full, old, "saved", "Before agent write", true);
         }
-        let tmp = full.with_file_name(format!(
-            ".{}.otto-tmp",
-            full.file_name()
-                .map(|n| n.to_string_lossy())
-                .unwrap_or_default()
-        ));
-        std::fs::write(&tmp, content.as_bytes())
-            .and_then(|()| std::fs::rename(&tmp, &full))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                Error::Internal(format!("write: {e}"))
-            })?;
+        crate::atomic_fs::atomic_write_bytes(&full, content.as_bytes())
+            .map_err(|e| Error::Internal(format!("write: {e}")))?;
         let _ = history.record_bytes_sync(
             &root,
             &full,
