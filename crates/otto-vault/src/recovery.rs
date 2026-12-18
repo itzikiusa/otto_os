@@ -684,8 +684,17 @@ impl VaultEngine {
         })
         .await?;
         if let Ok(mut m) = open_revisions().lock() {
-            if m.len() > OPEN_REVISIONS_CAP {
+            if m.len() >= OPEN_REVISIONS_CAP {
                 m.retain(|_, open| open.opened.elapsed().as_secs() < COALESCE_SECS);
+                if m.len() >= OPEN_REVISIONS_CAP {
+                    if let Some(oldest_key) = m
+                        .iter()
+                        .min_by_key(|(_, open)| open.opened)
+                        .map(|(k, _)| k.clone())
+                    {
+                        m.remove(&oldest_key);
+                    }
+                }
             }
             m.insert(
                 (root.to_string(), pending.revision.path.clone()),

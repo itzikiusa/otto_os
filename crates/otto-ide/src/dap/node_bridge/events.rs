@@ -144,16 +144,20 @@ pub(super) async fn handle_node_cdp_msg<W: AsyncWrite + Unpin>(
                     .first()
                     .map(|cf| mapped::frame_position(st, cf))
                     .unwrap_or((None, 1, 1));
-                let has_bp_at_entry = top_path.is_some_and(|top_path| {
-                    let top_canon = std::fs::canonicalize(&top_path).ok();
-                    st.user_bps.iter().any(|(bp_file, bps)| {
-                        let same_file = bp_file == &top_path
-                            || top_canon.as_ref().is_some_and(|tc| {
-                                std::fs::canonicalize(bp_file).ok().as_ref() == Some(tc)
-                            });
-                        same_file && bps.iter().any(|b| u64::from(b.line) == top_line)
-                    })
-                });
+                let has_bp_at_entry = match top_path {
+                    Some(top_path) => {
+                        let top_canon = tokio::fs::canonicalize(&top_path).await.ok();
+                        st.user_bps.iter().any(|(bp_file, bps)| {
+                            let same_file = bp_file == &top_path
+                                || top_canon.as_ref().is_some_and(|tc| {
+                                    st.user_bp_canon.get(bp_file).and_then(|opt| opt.as_ref())
+                                        == Some(tc)
+                                });
+                            same_file && bps.iter().any(|b| u64::from(b.line) == top_line)
+                        })
+                    }
+                    None => false,
+                };
                 if !has_bp_at_entry {
                     let cid = st.alloc_cdp();
                     ws.send_json(&json!({ "id": cid, "method": "Debugger.resume" }))

@@ -128,7 +128,9 @@ impl JiraClient {
         if status.as_u16() == 401 || rate_limit_wait(status.as_u16(), resp.headers()).is_some() {
             return Err(self.t.fail(resp, &what).await);
         }
-        let text = resp.text().await.unwrap_or_default();
+        let text = otto_netguard::read_text_capped(resp, crate::atlassian::JSON_BODY_CAP)
+            .await
+            .map_err(|e| Error::Upstream(format!("{what}: {e}")))?;
         let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
         Ok((status, body))
     }
@@ -515,7 +517,9 @@ impl JiraClient {
                 jira_error_text(&body)
             )));
         }
-        let text = resp.text().await.unwrap_or_default();
+        let text = otto_netguard::read_text_capped(resp, crate::atlassian::JSON_BODY_CAP)
+            .await
+            .map_err(|e| Error::Upstream(format!("jira create_issue: {e}")))?;
         let body: Value = serde_json::from_str(&text).unwrap_or(Value::String(text));
         let key = body["key"]
             .as_str()

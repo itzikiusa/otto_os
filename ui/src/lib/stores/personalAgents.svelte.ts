@@ -94,7 +94,7 @@ class PersonalAgentsStore {
   private agentReads = latestByKey<string>();
   private agentRevision = 0;
   private detailsRequest = 0;
-  private autonomyRequests = new Map<string, number>();
+  private autonomyRequests = new Map<string, number>(); private delegationRequests = new Map<string, number>();
   private scheduleRequests = new Map<string, number>();
   private runRequests = new Map<string, number>();
   /** Rooms whose held feed may have a hole (a WS gap, or events skipped while
@@ -234,14 +234,14 @@ class PersonalAgentsStore {
 
   async loadDelegations(agentId: string): Promise<void> {
     try {
+      const request = ++this.detailsRequest;
+      this.delegationRequests.set(agentId, request);
       const list = await personalAgentsApi.delegations(agentId);
+      if (this.delegationRequests.get(agentId) !== request) return;
       this.delegationsByAgent = { ...this.delegationsByAgent, [agentId]: list };
-    } catch {
-      /* Shown as "no delegated work" until the next event retries. */
-    }
+    } catch { /* Shown as "no delegated work" until the next event retries. */ }
   }
 
-  /** Earliest next_run_at across an agent's enabled schedules (card display). */
   /** A routine whose time has come but the scheduler's minute tick hasn't
    *  started it yet (or whose finished run hasn't refreshed next_run_at) —
    *  bounded to 3 min past due so a stale next-run can't pin it. */
@@ -400,7 +400,7 @@ class PersonalAgentsStore {
     this.agentRevision++;
     this.agentReads.cancel(id);
     this.scheduleRequests.delete(id);
-    this.autonomyRequests.delete(id);
+    this.autonomyRequests.delete(id); this.delegationRequests.delete(id);
     this.runRequests.delete(id);
     delete this.runningByAgent[id];
     agentRunsWorking.set(id, false);

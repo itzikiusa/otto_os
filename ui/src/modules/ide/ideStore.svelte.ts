@@ -108,7 +108,7 @@ class IdeStore {
   searchTruncated = $state(false);
   searchLoading = $state(false);
   searchError = $state<string | null>(null);
-  replacePreview = $state<IdeReplaceResp | null>(null);
+  replacePreview = $state.raw<IdeReplaceResp | null>(null);
   replaceLoading = $state(false);
 
   settingsOpen = $state(false);

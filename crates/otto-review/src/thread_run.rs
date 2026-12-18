@@ -509,8 +509,7 @@ pub async fn run_agent_thread(
     failure: &std::sync::Mutex<Option<String>>,
 ) -> RunOutcome {
     let path = crate::session::findings_path(review_id, agent_index);
-    let _ = std::fs::remove_file(&path);
-    crate::session::remove_lens_findings_files(review_id, agent_index);
+    crate::session::clear_agent_findings_async(review_id.to_string(), agent_index).await;
     let prompt =
         crate::session::typed_reviewer_prompt(base_prompt, &path.to_string_lossy(), prompt_file);
     let mut meta =

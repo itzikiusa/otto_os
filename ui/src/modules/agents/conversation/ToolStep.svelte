@@ -51,7 +51,7 @@
   // An over-cap live delta ships this result as a short preview
   // (`result.elided`); the full stored output is fetched the first time the
   // step is expanded (SA-04 — the view used to re-fetch the whole page).
-  let full = $state<ToolResult | null>(null);
+  let full = $state.raw<ToolResult | null>(null);
   let fullFor = $state<string | null>(null);
   let fullState = $state<'idle' | 'loading' | 'error'>('idle');
   let fullError = $state('');

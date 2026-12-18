@@ -63,7 +63,8 @@ impl<'a> CodexFolder<'a> {
                 new_era: false,
                 has_agent_msg_events: false,
                 has_user_msg_events: false,
-                turns_by_id: HashMap::new(),
+                turn_user_idx: HashMap::new(),
+                turn_asst_idx: HashMap::new(),
                 cur_asst: None,
                 completed_asst: None,
                 last_tokens: None,
@@ -312,8 +313,10 @@ struct CodexState<'a> {
     new_era: bool,
     has_agent_msg_events: bool,
     has_user_msg_events: bool,
-    /// New era: `<turn_id>:u` / `<turn_id>:a` → turn index.
-    turns_by_id: HashMap<String, usize>,
+    /// New era: `<turn_id>` → user / assistant turn index (split to avoid
+    /// allocating `format!("{tid}:u")` / `format!("{tid}:a")` on every lookup).
+    turn_user_idx: HashMap<String, usize>,
+    turn_asst_idx: HashMap<String, usize>,
     /// Old era: the assistant turn currently being appended to.
     cur_asst: Option<usize>,
     /// Old-era replay of a completion before the next prompt.
@@ -474,16 +477,25 @@ impl CodexState<'_> {
 
     /// New era: the turn for `<turn_id>:<suffix>`, created on first use.
     fn turn_for(&mut self, turn_id: &str, role: Role, ts: Option<String>, idx: usize) -> usize {
-        let key = format!("{turn_id}:{}", if role == Role::User { "u" } else { "a" });
-        if let Some(&t) = self.turns_by_id.get(&key) {
+        let existing = if role == Role::User {
+            self.turn_user_idx.get(turn_id).copied()
+        } else {
+            self.turn_asst_idx.get(turn_id).copied()
+        };
+        if let Some(t) = existing {
             self.f.touch(t, idx);
             return t;
         }
+        let key = format!("{turn_id}:{}", if role == Role::User { "u" } else { "a" });
         let model = (role == Role::Assistant)
             .then(|| self.f.model.clone())
             .flatten();
-        let t = self.f.new_turn(key.clone(), role, ts, model, idx);
-        self.turns_by_id.insert(key, t);
+        let t = self.f.new_turn(key, role, ts, model, idx);
+        if role == Role::User {
+            self.turn_user_idx.insert(turn_id.to_string(), t);
+        } else {
+            self.turn_asst_idx.insert(turn_id.to_string(), t);
+        }
         t
     }
 
@@ -569,13 +581,10 @@ impl CodexState<'_> {
                 let needs_reply = aborted || last.is_some() || self.f.pending_usage.is_some();
                 let t = if self.new_era {
                     str_of(p, "turn_id").and_then(|tid| {
-                        self.turns_by_id
-                            .get(&format!("{tid}:a"))
-                            .copied()
-                            .or_else(|| {
-                                needs_reply
-                                    .then(|| self.turn_for(tid, Role::Assistant, ts.clone(), idx))
-                            })
+                        self.turn_asst_idx.get(tid).copied().or_else(|| {
+                            needs_reply
+                                .then(|| self.turn_for(tid, Role::Assistant, ts.clone(), idx))
+                        })
                     })
                 } else {
                     self.cur_asst

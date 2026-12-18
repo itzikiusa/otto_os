@@ -541,7 +541,7 @@ pub(crate) fn might_contain_rust_sink(src: &str) -> bool {
 }
 
 pub(crate) fn rust_sink_lines(src: &str) -> Vec<u64> {
-    super::sink_lines_for_ac(src, &super::cached_ac(RUST_SINK_TOKENS))
+    super::sink_lines_for_ac(src, super::cached_ac(RUST_SINK_TOKENS))
 }
 
 /// Matches a Rust framework security sink. Macro invocations (`sqlx::query!`,

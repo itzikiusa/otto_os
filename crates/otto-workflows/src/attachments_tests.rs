@@ -219,3 +219,75 @@ fn the_per_run_cap_is_ten_files_and_fifty_mib() {
     assert!(refs[0].path.is_some());
     assert_eq!(refs[1].error.as_deref(), Some(OVER_LIMIT));
 }
+
+#[test]
+fn concurrent_copy_into_retains_all_manifest_entries_and_caps_long_names() {
+    let ctx = tempfile::tempdir().unwrap();
+    let long_name = format!("{}.txt", "a".repeat(300));
+    let safe = safe_name(&long_name);
+    assert!(safe.len() <= MAX_SAFE_NAME_BYTES, "len={}", safe.len());
+    assert!(safe.ends_with(".txt"), "ext preserved: {safe}");
+
+    let l = Listener::default();
+    let long_f = l.downloaded(&long_name, b"long-ok");
+    let refs = copy_into(ctx.path(), &[long_f], AttachmentSource::Start).unwrap();
+    assert!(refs[0].path.is_some(), "{refs:?}");
+
+    // Concurrent copy_into calls on the same context directory retain every entry.
+    let ctx_path = ctx.path().to_path_buf();
+    let mut handles = Vec::new();
+    let mut temp_paths = Vec::new();
+    for i in 0..6 {
+        let p = std::env::temp_dir().join(format!("otto-slack-conc-{}-{i}", otto_core::new_id()));
+        std::fs::write(&p, format!("body-{i}")).unwrap();
+        temp_paths.push(p.clone());
+        let f = InboundAttachment {
+            name: format!("c{i}.txt"),
+            mime: "text/plain".into(),
+            size_bytes: 6,
+            path: Some(p),
+            error: None,
+        };
+        let cp = ctx_path.clone();
+        handles.push(std::thread::spawn(move || {
+            copy_into(&cp, &[f], AttachmentSource::Steer).unwrap()
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    for p in temp_paths {
+        let _ = std::fs::remove_file(p);
+    }
+    let all = read(ctx.path());
+    assert_eq!(all.len(), 7, "1 initial + 6 concurrent entries");
+    assert!(all.iter().all(|a| a.path.is_some()));
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_copy_unlinks_orphan_dest_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let ctx = tempfile::tempdir().unwrap();
+    let src = std::env::temp_dir().join(format!("otto-slack-unreadable-{}", otto_core::new_id()));
+    std::fs::write(&src, b"secret").unwrap();
+    // Make source unreadable (mode 0000) so `File::open(&src)` fails after `dest` is created.
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let f = InboundAttachment {
+        name: "unreadable.txt".into(),
+        mime: "text/plain".into(),
+        size_bytes: 6,
+        path: Some(src.clone()),
+        error: None,
+    };
+    let refs = copy_into(ctx.path(), &[f], AttachmentSource::Start).unwrap();
+    let _ = std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o600));
+    let _ = std::fs::remove_file(&src);
+    // When running as root, mode 0000 may still be readable; only assert orphan cleanup on error.
+    if refs[0].error.is_some() {
+        assert!(
+            !ctx.path().join("attachments/unreadable.txt").exists(),
+            "failed copy must not leave an orphan 0-byte dest file"
+        );
+    }
+}

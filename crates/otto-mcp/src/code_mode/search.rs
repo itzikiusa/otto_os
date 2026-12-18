@@ -80,11 +80,62 @@ struct Document<'a> {
     text: String,
 }
 
+struct RequestMeta<'d> {
+    key: &'d str,
+    parts: Vec<&'d str>,
+    route: bool,
+    ui: bool,
+    name: Vec<&'d str>,
+    hint_concepts: Vec<&'static str>,
+    group_concepts: Vec<&'d str>,
+}
+
 impl<'a> Document<'a> {
     fn fields_str(&self) -> &str {
         self.fields
             .get_or_init(|| self.schema.to_string().to_lowercase())
             .as_str()
+    }
+
+    fn prepare_request(&self) -> RequestMeta<'_> {
+        let key = canonical(&self.name);
+        let parts: Vec<&str> = words(key).collect();
+        let route = key.starts_with("rest_");
+        let ui = key.starts_with("ui_");
+        let mut name: Vec<&str> = parts.iter().map(|p| concept(p)).collect();
+        if key.starts_with("ui_pa_") {
+            name.extend(["personal", "agent"]);
+        }
+        if route {
+            // Route parameter names such as "id" are implementation details.
+            // Compare supplied values to wildcard positions, never their text.
+            if let Some(path) = self.text.split_whitespace().nth(1) {
+                name.truncate(2);
+                for segment in path.split('/') {
+                    if segment.starts_with('{') {
+                        name.push("*");
+                    } else {
+                        name.extend(words(segment).map(concept));
+                    }
+                }
+            }
+        }
+        let hints = if route {
+            route::service_aliases(&name)
+        } else {
+            keywords(key)
+        };
+        let hint_concepts = words(hints).map(concept).collect();
+        let group_concepts = words(&self.group).map(concept).collect();
+        RequestMeta {
+            key,
+            parts,
+            route,
+            ui,
+            name,
+            hint_concepts,
+            group_concepts,
+        }
     }
 
     fn weight(&self, term: &str) -> usize {
@@ -119,11 +170,11 @@ impl<'a> Document<'a> {
         0
     }
 
-    fn request_score(&self, q: &Query<'_>) -> usize {
-        let key = canonical(&self.name);
-        let parts: Vec<_> = words(key).collect();
+    fn request_score(&self, meta: &RequestMeta<'_>, q: &Query<'_>) -> usize {
+        let key = meta.key;
+        let parts = &meta.parts;
         // Keep adjacent words and repetitions for a spelled-out identifier.
-        if !parts.is_empty() && q.words == parts && !(key == "query_db" && q.db_read) {
+        if !parts.is_empty() && q.words == *parts && !(key == "query_db" && q.db_read) {
             return 50_000;
         }
         if parts.len() == q.words.len()
@@ -137,37 +188,15 @@ impl<'a> Document<'a> {
             // Retain the structure of an identifier with a spelling mistake.
             return 20_000;
         }
-        let route = key.starts_with("rest_");
-        let ui = key.starts_with("ui_");
+        let route = meta.route;
+        let ui = meta.ui;
         // This stub only exists while the session lacks the owner's grant.
         // Never substitute a background write for an explicit UI request.
         if key == "ui_request_control" && (q.screen || q.control) {
             return 10_000;
         }
-        let mut name: Vec<_> = parts.iter().map(|p| concept(p)).collect();
-        if key.starts_with("ui_pa_") {
-            name.extend(["personal", "agent"]);
-        }
+        let name = &meta.name;
         let terms = q.terms.as_slice();
-        if route {
-            // Route parameter names such as "id" are implementation details.
-            // Compare supplied values to wildcard positions, never their text.
-            if let Some(path) = self.text.split_whitespace().nth(1) {
-                name.truncate(2);
-                for segment in path.split('/') {
-                    if segment.starts_with('{') {
-                        name.push("*");
-                    } else {
-                        name.extend(words(segment).map(concept));
-                    }
-                }
-            }
-        }
-        let hints = if route {
-            route::service_aliases(&name)
-        } else {
-            keywords(key)
-        };
         let mut score = 0;
         let mut hits = 0;
         let mut strong = false;
@@ -186,11 +215,11 @@ impl<'a> Document<'a> {
                             .iter()
                             .any(|p| concept(p) == term && q.words.contains(p)),
                     )
-            } else if words(hints).map(concept).any(|w| w == term) {
+            } else if meta.hint_concepts.contains(&term) {
                 95
             } else if route && name.iter().skip(2).any(|w| route::related(w, term)) {
                 90
-            } else if words(&self.group).any(|w| concept(w) == term) {
+            } else if meta.group_concepts.contains(&term) {
                 60
             } else if term.len() > 2 && name.iter().any(|w| w.contains(term)) {
                 65
@@ -230,7 +259,7 @@ impl<'a> Document<'a> {
             score += 80;
         }
         if route {
-            score += route::bonus(&name, q);
+            score += route::bonus(name, q);
             if direct >= 2 && !q.screen {
                 score += 20;
             }
@@ -306,7 +335,7 @@ impl<'a> Document<'a> {
         }
         score
     }
-    fn score(&self, q: &Query<'_>, mode: &Match) -> usize {
+    fn score(&self, q: &Query<'_>, mode: &Match, meta: Option<&RequestMeta<'_>>) -> usize {
         if q.raw == self.name || q.raw == canonical(&self.name) {
             return 100_000;
         }
@@ -314,7 +343,11 @@ impl<'a> Document<'a> {
             return 0;
         }
         if *mode == Match::Auto {
-            return self.request_score(q);
+            if let Some(m) = meta {
+                return self.request_score(m, q);
+            }
+            let owned = self.prepare_request();
+            return self.request_score(&owned, q);
         }
         let mut total = 0;
         for term in &q.words {
@@ -422,9 +455,10 @@ pub(super) fn rank(tools: Vec<Value>, f: Filter) -> Value {
                     .unwrap_or_default()
                     .to_lowercase(),
             };
+            let meta = (f.r#match == Match::Auto).then(|| doc.prepare_request());
             let mut high = 0;
             for (q, top) in qs.iter().zip(&mut best) {
-                let score = doc.score(q, &f.r#match);
+                let score = doc.score(q, &f.r#match, meta.as_ref());
                 high = high.max(score);
                 let candidate = (Reverse(score), name);
                 if score > 0 && top.is_none_or(|prev| candidate < prev) {

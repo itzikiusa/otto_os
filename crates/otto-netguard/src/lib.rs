@@ -606,6 +606,66 @@ pub fn guarded_client_builder() -> reqwest::ClientBuilder {
         .redirect(guarded_redirect_policy())
 }
 
+/// Shared, cached guarded `reqwest::Client` with a 30-second request timeout.
+/// Reuses system TLS roots and connection pools across calls instead of
+/// rebuilding a client per request.
+pub fn shared_guarded_client_30s() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            guarded_client_builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+}
+
+/// Stream a `reqwest::Response` body into bytes while enforcing a hard
+/// `max_bytes` cap on both declared `Content-Length` and streamed chunks.
+pub async fn read_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "response body exceeds {max_bytes}-byte limit ({len} bytes)"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response body exceeds {max_bytes}-byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Stream a `reqwest::Response` body into UTF-8 text while enforcing a hard
+/// `max_bytes` cap.
+pub async fn read_text_capped(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
+    let bytes = read_bytes_capped(resp, max_bytes).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Format a URL for logging without leaking userinfo (username/password),
+/// query parameters, or fragments.
+pub fn redact_url_for_log(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Allow-local mode: the API client's per-workspace "Private addresses: allowed"
 // opt-in. Loopback / RFC1918 / ULA / CGNAT targets are reachable (a dev server
@@ -1610,5 +1670,62 @@ mod tests {
             vec![SocketAddr::new("8.8.8.8".parse().unwrap(), 443)]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn shared_guarded_client_30s_succeeds_and_redact_url_strips_secrets() {
+        assert!(shared_guarded_client_30s().is_ok());
+        assert_eq!(
+            redact_url_for_log("https://user:s3cr3t@host.example:8443/api/v1?token=abc#frag"),
+            "https://host.example:8443/api/v1"
+        );
+        assert_eq!(redact_url_for_log("not a url"), "<invalid-url>");
+    }
+
+    #[tokio::test]
+    async fn read_bytes_and_text_capped_enforce_limits() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn serve_once(raw: &'static [u8]) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(raw).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            format!("http://{addr}/")
+        }
+
+        let client = reqwest::Client::new();
+        let ok_url =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                .await;
+        let resp = client.get(&ok_url).send().await.unwrap();
+        assert_eq!(read_text_capped(resp, 5).await.unwrap(), "hello");
+
+        let big_cl = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+        )
+        .await;
+        let resp = client.get(&big_cl).send().await.unwrap();
+        assert!(read_bytes_capped(resp, 5)
+            .await
+            .unwrap_err()
+            .contains("exceeds 5-byte limit"));
+
+        let big_chunked = serve_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n",
+        )
+        .await;
+        let resp = client.get(&big_chunked).send().await.unwrap();
+        assert!(read_text_capped(resp, 5)
+            .await
+            .unwrap_err()
+            .contains("exceeds 5-byte limit"));
     }
 }

@@ -196,9 +196,7 @@ impl Collector {
         if recover {
             recover_unlocked(dir, owner_lock.clone()).await?;
         }
-        let health_port = port()?;
-        let metrics_port = port()?;
-        let port = port()?;
+        let (health_port, metrics_port, port) = three_ports()?;
         let endpoint = format!("http://127.0.0.1:{port}");
         let mut exporters = serde_json::Map::new();
         for (signal, days) in [
@@ -349,10 +347,15 @@ impl Drop for LogRotator {
     }
 }
 
-fn port() -> Result<u16> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port())
+fn three_ports() -> Result<(u16, u16, u16)> {
+    let l1 = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let l2 = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let l3 = std::net::TcpListener::bind("127.0.0.1:0")?;
+    Ok((
+        l1.local_addr()?.port(),
+        l2.local_addr()?.port(),
+        l3.local_addr()?.port(),
+    ))
 }
 fn distribution() -> Result<(&'static str, &'static str)> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -918,5 +921,12 @@ mod archive_cleanup_tests {
             !archive.exists(),
             "archive must be removed on extract error"
         );
+    }
+
+    #[test]
+    fn three_ports_returns_distinct_nonzero_ports() {
+        let (p1, p2, p3) = three_ports().expect("bind 3 ephemeral ports");
+        assert!(p1 != 0 && p2 != 0 && p3 != 0);
+        assert!(p1 != p2 && p2 != p3 && p1 != p3);
     }
 }

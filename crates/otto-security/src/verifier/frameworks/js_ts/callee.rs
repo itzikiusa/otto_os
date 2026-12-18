@@ -29,7 +29,17 @@ pub(super) struct Callee {
 
 impl Callee {
     pub(super) fn parse(txt: &str) -> Self {
-        let mut s = squash_ws(txt).replace("?.", ".").replace("!.", ".");
+        let mut s = if txt.bytes().any(|b| b.is_ascii_whitespace()) {
+            squash_ws(txt)
+        } else {
+            txt.to_owned()
+        };
+        if s.contains("?.") {
+            s = s.replace("?.", ".");
+        }
+        if s.contains("!.") {
+            s = s.replace("!.", ".");
+        }
         if s.starts_with("new ") {
             s.replace_range(..4, "");
         }
@@ -39,10 +49,11 @@ impl Callee {
         }
         let segs = split_top_level(&s, '.');
         let bases = segs.iter().map(|g| seg_base(g).to_owned()).collect();
+        let lower = s.to_ascii_lowercase();
         Self {
             segs,
             bases,
-            lower: s.to_ascii_lowercase(),
+            lower,
             had_this,
         }
     }

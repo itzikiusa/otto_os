@@ -418,5 +418,5 @@ pub(crate) fn might_contain_cs_sink(src: &str) -> bool {
 }
 
 pub(crate) fn cs_sink_lines(src: &str) -> Vec<u64> {
-    super::sink_lines_for_ac(src, &super::cached_ac(SINK_TOKENS))
+    super::sink_lines_for_ac(src, super::cached_ac(SINK_TOKENS))
 }

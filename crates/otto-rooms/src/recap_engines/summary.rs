@@ -105,13 +105,12 @@ pub async fn summarize(events: &[Value], images: &[PathBuf]) -> Result<SummaryDr
             "Capture some session activity before generating a recap".into(),
         ));
     }
-    let mut text = String::new();
+    let mut buf = Vec::new();
     let mut ids = HashSet::new();
     for event in events {
         if let Some(id) = event.get("seq").and_then(Value::as_u64) {
             ids.insert(id);
         }
-        let mut readable = event.clone();
         if let Some(encoded) = event
             .pointer("/payload/data_base64")
             .and_then(Value::as_str)
@@ -120,6 +119,7 @@ pub async fn summarize(events: &[Value], images: &[PathBuf]) -> Result<SummaryDr
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(encoded)
                 .map_err(|_| Error::Invalid("A terminal event has invalid saved bytes".into()))?;
+            let mut readable = event.clone();
             if let Some(payload) = readable.get_mut("payload").and_then(Value::as_object_mut) {
                 payload.remove("data_base64");
                 payload.insert(
@@ -127,15 +127,17 @@ pub async fn summarize(events: &[Value], images: &[PathBuf]) -> Result<SummaryDr
                     Value::String(String::from_utf8_lossy(&bytes).into_owned()),
                 );
             }
+            serde_json::to_writer(&mut buf, &readable)
+                .map_err(|e| Error::Internal(e.to_string()))?;
+        } else {
+            serde_json::to_writer(&mut buf, event).map_err(|e| Error::Internal(e.to_string()))?;
         }
-        text.push_str(
-            &serde_json::to_string(&readable).map_err(|e| Error::Internal(e.to_string()))?,
-        );
-        text.push('\n');
-        if text.len() > CHUNK_BYTES * MAX_CHUNKS {
+        buf.push(b'\n');
+        if buf.len() > CHUNK_BYTES * MAX_CHUNKS {
             return Err(Error::Invalid("This archive is too large for one recap request. The full transcript is preserved; export it to summarize selected sections.".into()));
         }
     }
+    let text = String::from_utf8(buf).map_err(|e| Error::Internal(e.to_string()))?;
     let selected: Vec<PathBuf> = if images.len() <= MAX_IMAGES {
         images.to_vec()
     } else {
@@ -154,15 +156,25 @@ pub async fn summarize(events: &[Value], images: &[PathBuf]) -> Result<SummaryDr
     let mut current = chunks::split(&text, CHUNK_BYTES);
     let mut first = true;
     loop {
-        let mut drafts = Vec::new();
-        for (index, part) in current.iter().enumerate() {
-            let images = if first && index == 0 {
-                selected.as_slice()
-            } else {
-                &[]
-            };
-            drafts.push(infer(part, images, &ids).await?);
-        }
+        use futures_util::stream::{self, StreamExt};
+        let futs: Vec<_> = current
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                let chunk_images = if first && index == 0 {
+                    selected.as_slice()
+                } else {
+                    &[]
+                };
+                infer(part, chunk_images, &ids)
+            })
+            .collect();
+        let mut drafts: Vec<SummaryDraft> = stream::iter(futs)
+            .buffered(4)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
         if drafts.len() == 1 {
             let mut result = drafts.remove(0);
             result.coverage.push(format!("Processed {} saved events. Visual analysis used {} of {} screen samples plus all captured OCR text. Sampling can miss changes between frames.",events.len(),selected.len(),images.len()));

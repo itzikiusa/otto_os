@@ -197,6 +197,25 @@ pub(crate) const CATALOG_FRAMEWORKS: &[&str] = &[
     "ldap-escape",
 ];
 
+/// Zero-alloc call-level prefilter built once from [`JSTS_SINK_TOKENS`] (with
+/// leading `.` and trailing `(` stripped so bare callee/method slices match).
+fn jsts_call_ac() -> &'static aho_corasick::AhoCorasick {
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| {
+        let pats: Vec<&str> = JSTS_SINK_TOKENS
+            .iter()
+            .filter_map(|&t| {
+                let s = t.trim_start_matches('.').trim_end_matches('(');
+                (!s.is_empty()).then_some(s)
+            })
+            .collect();
+        aho_corasick::AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(pats)
+            .expect("static JSTS call prefilter builds")
+    })
+}
+
 /// Matches a JS/TS/Angular framework security sink. `args` are the evaluated positional arguments;
 /// `raw_call_txt` is the call (or argument-list) source text, used for option / content-type /
 /// tagged-template inspection. Returns `None` for safe or unmodeled callees.
@@ -206,6 +225,13 @@ pub(crate) fn match_jsts_sink(
     args: &[AbstractValue],
     raw_call_txt: &str,
 ) -> Option<FrameworkSinkHit> {
+    let ac = jsts_call_ac();
+    if !ac.is_match(func_txt)
+        && (mname.is_empty() || !ac.is_match(mname))
+        && !ac.is_match(raw_call_txt)
+    {
+        return None;
+    }
     let c = Callee::parse(func_txt);
     let m = method_or(&c, mname);
     sinks_extra::command_sink(&c, m)
@@ -401,5 +427,5 @@ pub(crate) fn might_contain_jsts_sink(src: &str) -> bool {
 }
 
 pub(crate) fn jsts_sink_lines(src: &str) -> Vec<u64> {
-    super::sink_lines_for_ac(src, &super::cached_ac(JSTS_SINK_TOKENS))
+    super::sink_lines_for_ac(src, super::cached_ac(JSTS_SINK_TOKENS))
 }

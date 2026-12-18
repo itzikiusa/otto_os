@@ -287,9 +287,11 @@
   let routedAutomation: string | null = null;
   $effect(() => {
     const [mod, sub, id] = router.parts;
-    if (mod !== 'api' || sub !== 'automation' || !id || id === routedAutomation) return;
-    routedAutomation = id;
-    untrack(() => void showAutomations().then(() => openAutomation(id)));
+    if (mod !== 'api' || sub !== 'automation' || !id) { routedAutomation = null; return; }
+    if (id === routedAutomation) return;
+    routedAutomation = id; let stale = false;
+    untrack(() => void showAutomations().then(() => { if (!stale) openAutomation(id); }));
+    return () => { stale = true; };
   });
   let routedReq: string | null = null;
   $effect(() => {

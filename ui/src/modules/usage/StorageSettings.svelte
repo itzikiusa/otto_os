@@ -7,6 +7,7 @@
   import { announceShown } from '../../lib/announce.svelte';
   import { formatBytes, formatCount } from '../../lib/metric-format';
   import { pluralNoun } from '../../lib/plural';
+  import { INT_FMT } from '../../lib/dateFmt';
   import { usage, type UsageStatus } from '../../lib/api/usage.svelte';
 
   let { status, onclose }: { status: UsageStatus; onclose: () => void } = $props();
@@ -57,7 +58,7 @@
   <div class="engine-meta">
     <span>ClickHouse <span class="mono">{status.version ?? '—'}</span></span>
     <span class="ellip-any" title={status.data_dir}>Data: <span class="mono">{status.data_dir}</span></span>
-    <span title="{status.usage_rows.toLocaleString()} usage rows · {status.metric_rows.toLocaleString()} metric rows">
+    <span title="{INT_FMT.format(status.usage_rows)} usage rows · {INT_FMT.format(status.metric_rows)} metric rows">
       On disk: {formatBytes(status.disk_bytes)} ({formatCount(status.usage_rows)} {pluralNoun(status.usage_rows, 'row', 'rows')})
     </span>
     <span>Kept for {status.retention_days} days</span>

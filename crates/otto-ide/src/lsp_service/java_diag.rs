@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::java_workspace::{global_jdk_index, JavaWorkspaceGraph};
+use crate::java_workspace::global_jdk_index;
 use crate::types::{IdeDiagnostic, IdeQuickFix, IdeTextEdit};
 
 use super::java_diag_index::{collect_same_package_types, load_or_build_java_project_index};
@@ -262,6 +262,7 @@ pub(crate) fn analyze_java_diagnostics(
 
     let project_idx = load_or_build_java_project_index(project_roots, env_map);
     let ws = &project_idx.ws;
+    let source_roots = ws.all_source_roots(true);
     let jdk = global_jdk_index(preferred_java_home);
     let jdk = jdk.as_ref();
     let ext_classes = &project_idx.ext_classes;
@@ -391,11 +392,12 @@ pub(crate) fn analyze_java_diagnostics(
     // A wildcard from such a package may supply any simple name, so step 5 can't judge.
     let unknown_wildcard = build_managed
         && imports.iter().any(|i| {
-            i.is_wildcard && !resolve_java_import_exists(i, ws, jdk, ext_classes, ext_packages)
+            i.is_wildcard
+                && !resolve_java_import_exists(i, &source_roots, jdk, ext_classes, ext_packages)
         });
     for imp in &imports {
-        let exists =
-            build_managed || resolve_java_import_exists(imp, ws, jdk, ext_classes, ext_packages);
+        let exists = build_managed
+            || resolve_java_import_exists(imp, &source_roots, jdk, ext_classes, ext_packages);
         if !exists {
             unresolved_import_lines.insert(imp.line_num);
             if !imp.is_wildcard && !imp.is_static {
@@ -510,6 +512,7 @@ pub(crate) fn analyze_java_diagnostics(
         let current_pkg = pkg_decl.as_ref().map(|(_, p)| p.as_str()).unwrap_or("");
         let same_pkg_types = collect_same_package_types(path, current_pkg, ws);
         let mut emitted_type_spans = HashSet::new();
+        let mut scope_cache: HashMap<&str, bool> = HashMap::new();
 
         for (idx, code_ln) in code_lines.iter().enumerate() {
             let ln = (idx + 1) as u32;
@@ -530,20 +533,23 @@ pub(crate) fn analyze_java_diagnostics(
                 if !is_explicitly_unresolved && !is_pascal_type_candidate {
                     return;
                 }
-                if !is_explicitly_unresolved
-                    && is_type_in_scope(
-                        tok,
-                        &declared_types,
-                        &declared_vars,
-                        &resolved_imported_types,
-                        &same_pkg_types,
-                        &wildcard_packages,
-                        ws,
-                        jdk,
-                        ext_classes,
-                    )
-                {
-                    return;
+                if !is_explicitly_unresolved {
+                    let in_scope = *scope_cache.entry(tok).or_insert_with(|| {
+                        is_type_in_scope(
+                            tok,
+                            &declared_types,
+                            &declared_vars,
+                            &resolved_imported_types,
+                            &same_pkg_types,
+                            &wildcard_packages,
+                            &source_roots,
+                            jdk,
+                            ext_classes,
+                        )
+                    });
+                    if in_scope {
+                        return;
+                    }
                 }
 
                 let start_col = code_ln[..byte_start].encode_utf16().count() as u32 + 1;
@@ -664,7 +670,7 @@ fn parse_java_import_line(raw: &str, trimmed: &str, line_num: u32) -> Option<Par
 
 fn resolve_java_import_exists(
     imp: &ParsedJavaImport,
-    ws: &JavaWorkspaceGraph,
+    source_roots: &[PathBuf],
     jdk: &crate::java_workspace::JdkClassIndex,
     ext_classes: &HashSet<String>,
     ext_packages: &HashSet<String>,
@@ -683,19 +689,13 @@ fn resolve_java_import_exists(
                 return true;
             }
             let rel_java = format!("{}.java", prefix.replace('.', "/"));
-            return ws
-                .all_source_roots(true)
-                .iter()
-                .any(|sr| sr.join(&rel_java).is_file());
+            return source_roots.iter().any(|sr| sr.join(&rel_java).is_file());
         }
         if jdk.packages.contains(prefix) || ext_packages.contains(prefix) {
             return true;
         }
         let rel = prefix.replace('.', "/");
-        return ws
-            .all_source_roots(true)
-            .iter()
-            .any(|sr| sr.join(&rel).is_dir());
+        return source_roots.iter().any(|sr| sr.join(&rel).is_dir());
     }
 
     if KNOWN_LOMBOK_CLASSES.contains(&fqn) {
@@ -731,7 +731,7 @@ fn resolve_java_import_exists(
         }
         let rel_java = format!("{}.java", cand.replace('.', "/"));
         let rel_kt = format!("{}.kt", cand.replace('.', "/"));
-        for sr in ws.all_source_roots(true) {
+        for sr in source_roots {
             if sr.join(&rel_java).is_file() || sr.join(&rel_kt).is_file() {
                 return true;
             }
@@ -748,7 +748,7 @@ fn is_type_in_scope(
     resolved_imported_types: &HashSet<String>,
     same_pkg_types: &HashSet<String>,
     wildcard_packages: &[String],
-    ws: &JavaWorkspaceGraph,
+    source_roots: &[PathBuf],
     jdk: &crate::java_workspace::JdkClassIndex,
     ext_classes: &HashSet<String>,
 ) -> bool {
@@ -770,11 +770,7 @@ fn is_type_in_scope(
             return true;
         }
         let rel = format!("{}.java", fqn.replace('.', "/"));
-        if ws
-            .all_source_roots(true)
-            .iter()
-            .any(|sr| sr.join(&rel).is_file())
-        {
+        if source_roots.iter().any(|sr| sr.join(&rel).is_file()) {
             return true;
         }
     }

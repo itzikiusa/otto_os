@@ -10,6 +10,7 @@ import { router } from './router.svelte';
 import { embedChrome } from './stores/embedChrome.svelte';
 import {
   SIDE_NS,
+  isSameOrigin,
   paneKey,
   readHostMsg,
   targetOrigin,
@@ -115,7 +116,7 @@ export function startGuest(hooks: GuestHooks): () => void {
     }
   };
   const onMessage = (e: MessageEvent): void => {
-    if (!isNativePane && e.source === window.parent) receive(e.data);
+    if (!isNativePane && e.source === window.parent && isSameOrigin(e.origin)) receive(e.data);
   };
   let stopped = false;
   let unlisten: (() => void) | undefined;

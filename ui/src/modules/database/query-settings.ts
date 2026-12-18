@@ -142,7 +142,7 @@ export function refreshTick(): void {
     return;
   }
   const t = database.tab;
-  const hidden = document.hidden || router.module !== 'database';
+  const hidden = (typeof document !== 'undefined' && (document.hidden || document.visibilityState === 'hidden')) || router.module !== 'database';
   const step = refreshStep(t, { hidden, pendingEdits: database.livePendingEdits, sinceMs: Date.now() - (lastRefresh.get(t) ?? 0) });
   if (step === 'stop' && t.refreshEvery) {
     t.refreshEvery = null;

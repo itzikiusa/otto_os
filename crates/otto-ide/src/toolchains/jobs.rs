@@ -90,13 +90,13 @@ impl ToolchainManager {
             target_arch: platform.arch.as_str().to_string(),
             status: IdeInstallJobStatus::Running,
             progress_pct: 5,
-            log_lines: vec![format!(
+            log_lines: std::collections::VecDeque::from([format!(
                 "Starting {} ({:?}) install for {}-{}...",
                 eco.display_name(),
                 req.component,
                 platform.os.as_str(),
                 platform.arch.as_str()
-            )],
+            )]),
             installed_path: None,
             error: None,
         };
@@ -147,9 +147,9 @@ impl ToolchainManager {
             let text = line.into();
             if !text.trim().is_empty() {
                 if entry.log_lines.len() >= MAX_JOB_LOGS {
-                    entry.log_lines.remove(0);
+                    entry.log_lines.pop_front();
                 }
-                entry.log_lines.push(text);
+                entry.log_lines.push_back(text);
             }
         }
     }
@@ -161,13 +161,15 @@ impl ToolchainManager {
                     entry.status = IdeInstallJobStatus::Done;
                     entry.progress_pct = 100;
                     entry.installed_path = Some(path.clone());
-                    entry.log_lines.push(format!("Completed cleanly: {path}"));
+                    entry
+                        .log_lines
+                        .push_back(format!("Completed cleanly: {path}"));
                 }
                 Err(err) => {
                     tracing::warn!(job_id, error = %err, "IDE toolchain install job failed");
                     entry.status = IdeInstallJobStatus::Error;
                     entry.error = Some(err.clone());
-                    entry.log_lines.push(format!("ERROR: {err}"));
+                    entry.log_lines.push_back(format!("ERROR: {err}"));
                 }
             }
             entry.log_lines.shrink_to_fit();

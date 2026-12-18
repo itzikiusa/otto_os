@@ -82,16 +82,17 @@ impl JavaWorkspaceGraph {
     }
 
     pub fn all_source_roots(&self, include_tests: bool) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
         let mut out = Vec::new();
         for m in &self.modules {
             for s in &m.main_src_dirs {
-                if s.is_dir() && !out.contains(s) {
+                if seen.insert(s.as_path()) && s.is_dir() {
                     out.push(s.clone());
                 }
             }
             if include_tests {
                 for s in &m.test_src_dirs {
-                    if s.is_dir() && !out.contains(s) {
+                    if seen.insert(s.as_path()) && s.is_dir() {
                         out.push(s.clone());
                     }
                 }

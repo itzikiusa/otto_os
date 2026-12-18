@@ -51,6 +51,32 @@ pub async fn detect_ios(
     (resolved, readiness)
 }
 
+/// Sync filesystem prelude for iOS detection (offloaded to `spawn_blocking` by
+/// [`crate::service::SimulatorsService`]).
+pub(crate) struct IosFsProbe {
+    pub xcode_app: Option<PathBuf>,
+    pub xcode_downloading: Option<PathBuf>,
+    pub xcrun: Option<PathBuf>,
+    pub idb: Option<PathBuf>,
+}
+
+pub(crate) fn probe_ios_fs(probe: &dyn HostProbe) -> IosFsProbe {
+    let apps_entries = probe.list_dir(Path::new("/Applications"));
+    let xcode_app = find_xcode_app(probe, &apps_entries);
+    let xcode_downloading = find_xcode_downloading(probe, &apps_entries);
+    let xcrun = probe.which("xcrun").or_else(|| {
+        let p = PathBuf::from("/usr/bin/xcrun");
+        probe.is_executable(&p).then_some(p)
+    });
+    let idb = find_idb(probe);
+    IosFsProbe {
+        xcode_app,
+        xcode_downloading,
+        xcrun,
+        idb,
+    }
+}
+
 /// Probe iOS Simulator / Xcode state in a single parallel wave, returning the
 /// parsed `xcrun simctl list -j` payload so [`crate::service::SimulatorsService`]
 /// can seed both its iOS device cache and catalog cache with zero extra spawns.
@@ -62,14 +88,24 @@ pub(crate) async fn detect_ios_with_payload(
     PlatformReadiness,
     Option<crate::ios::SimctlListPayload>,
 ) {
-    let apps_entries = probe.list_dir(Path::new("/Applications"));
-    let xcode_app = find_xcode_app(probe, &apps_entries);
-    let xcode_downloading = find_xcode_downloading(probe, &apps_entries);
-    let xcrun = probe.which("xcrun").or_else(|| {
-        let p = PathBuf::from("/usr/bin/xcrun");
-        probe.is_executable(&p).then_some(p)
-    });
-    let idb = find_idb(probe);
+    let fs = probe_ios_fs(probe);
+    detect_ios_with_fs_and_payload(runner, fs).await
+}
+
+pub(crate) async fn detect_ios_with_fs_and_payload(
+    runner: &dyn CommandRunner,
+    fs: IosFsProbe,
+) -> (
+    ResolvedIosTools,
+    PlatformReadiness,
+    Option<crate::ios::SimctlListPayload>,
+) {
+    let IosFsProbe {
+        xcode_app,
+        xcode_downloading,
+        xcrun,
+        idb,
+    } = fs;
 
     let (developer_dir, xcode_version, mut sim) = tokio::join!(
         probe_developer_dir(runner),

@@ -23,6 +23,7 @@
   } from '../../lib/api/types';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { isHttpUrl } from '../../lib/safeUrl';
   import { findingBus } from '../../lib/events.svelte';
   import FindingActions from './FindingActions.svelte';
   import ProofPackView from './ProofPackView.svelte';
@@ -422,7 +423,7 @@
             {#if f.linked_commit}<Badge tone="ok" label={`commit ${f.linked_commit.slice(0, 9)}`} />{/if}
             {#if f.linked_test}<Badge tone="ok" label="Test" title={f.linked_test} />{/if}
             {#if f.jira_key}
-              {#if f.jira_url}
+              {#if isHttpUrl(f.jira_url)}
                 <a class="chip fb-artifact fb-jira" href={f.jira_url} target="_blank" rel="noreferrer">{f.jira_key}</a>
               {:else}
                 <Badge tone="ok" label={f.jira_key} />

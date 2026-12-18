@@ -179,26 +179,25 @@ pub(crate) fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 
 /// Cached Aho-Corasick automaton keyed by `('static slice ptr, len)` so large
 /// language sink tables (118–463 tokens) scan in one O(N) linear pass instead
-/// of K separate `str::contains` scans.
-pub(crate) fn cached_ac(
-    needles: &'static [&'static str],
-) -> std::sync::Arc<aho_corasick::AhoCorasick> {
+/// of K separate `str::contains` scans. Returns `&'static AhoCorasick` to avoid
+/// per-file `Arc::clone` atomic traffic across parallel scanner threads.
+pub(crate) fn cached_ac(needles: &'static [&'static str]) -> &'static aho_corasick::AhoCorasick {
     use std::collections::HashMap;
-    use std::sync::{Arc, OnceLock, RwLock};
-    type AcCache = HashMap<(usize, usize), Arc<aho_corasick::AhoCorasick>>;
+    use std::sync::{OnceLock, RwLock};
+    type AcCache = HashMap<(usize, usize), &'static aho_corasick::AhoCorasick>;
     static CACHE: OnceLock<RwLock<AcCache>> = OnceLock::new();
     let map = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     let key = (needles.as_ptr() as usize, needles.len());
     if let Ok(guard) = map.read() {
-        if let Some(ac) = guard.get(&key) {
-            return Arc::clone(ac);
+        if let Some(&ac) = guard.get(&key) {
+            return ac;
         }
     }
-    let built = Arc::new(
+    let built: &'static aho_corasick::AhoCorasick = Box::leak(Box::new(
         aho_corasick::AhoCorasick::new(needles).expect("static framework sink tokens build"),
-    );
+    ));
     if let Ok(mut guard) = map.write() {
-        return Arc::clone(guard.entry(key).or_insert_with(|| Arc::clone(&built)));
+        return guard.entry(key).or_insert(built);
     }
     built
 }
@@ -220,7 +219,7 @@ pub(crate) fn sink_lines_for_ac(source: &str, ac: &aho_corasick::AhoCorasick) ->
     for m in ac.find_iter(source) {
         let start = m.start();
         if start > cursor {
-            line_no += bytes[cursor..start].iter().filter(|&&b| b == b'\n').count() as u64;
+            line_no += memchr::memchr_iter(b'\n', &bytes[cursor..start]).count() as u64;
             cursor = start;
         }
         if line_no != last_pushed {

@@ -142,8 +142,8 @@ class CreateStore {
     error: null,
     checked: false,
   });
-  jobs = $state<Record<string, Media3dJob>>({});
-  productions = $state<Record<string, LiveProduction>>({});
+  jobs = $state.raw<Record<string, Media3dJob>>({});
+  productions = $state.raw<Record<string, LiveProduction>>({});
   /** Each production's one time left: the server's estimate, counted down between its changes. */
   eta = $state<Record<string, Eta>>({});
   /** Finished creations already opened (they leave the "In progress" strip). */
@@ -204,21 +204,34 @@ class CreateStore {
   }
 
   async stop(jobId: string): Promise<void> {
-    this.jobs[jobId] = await mapi.cancel3dJob(jobId);
+    const canceled = await mapi.cancel3dJob(jobId);
+    this.jobs = { ...this.jobs, [jobId]: canceled };
   }
 
-  activeJobForArtifact(artifactId: string): Media3dJob | null {
-    let newest: Media3dJob | null = null;
+  private readonly activeJobByArtifact = $derived.by(() => {
+    const byArtifact = new Map<string, Media3dJob>();
     for (const j of Object.values(this.jobs)) {
       if (!ACTIVE.has(j.status)) continue;
-      if (j.target_artifact_id !== artifactId && j.artifact_id !== artifactId) continue;
-      if (!newest || j.created_at > newest.created_at) newest = j;
+      const a = j.target_artifact_id;
+      const b = j.artifact_id;
+      if (a) {
+        const cur = byArtifact.get(a);
+        if (!cur || j.created_at > cur.created_at) byArtifact.set(a, j);
+      }
+      if (b && b !== a) {
+        const cur = byArtifact.get(b);
+        if (!cur || j.created_at > cur.created_at) byArtifact.set(b, j);
+      }
     }
-    return newest;
+    return byArtifact;
+  });
+
+  activeJobForArtifact(artifactId: string): Media3dJob | null {
+    return this.activeJobByArtifact.get(artifactId) ?? null;
   }
 
   track(job: Media3dJob): void {
-    this.jobs[job.id] = job;
+    this.jobs = { ...this.jobs, [job.id]: job };
     this.jobFails.delete(job.id);
     this.jobNextPollAt.delete(job.id);
     this.jobPoll ??= pollWhileVisible(() => this.pollJobs(), { ms: 2000, immediate: false });
@@ -226,7 +239,7 @@ class CreateStore {
 
   async refreshJob(jobId: string): Promise<Media3dJob> {
     const j = await mapi.get3dJob(jobId);
-    this.jobs[jobId] = j;
+    this.jobs = { ...this.jobs, [jobId]: j };
     this.jobFails.delete(jobId);
     this.jobNextPollAt.delete(jobId);
     if (ACTIVE.has(j.status)) this.track(j);
@@ -253,7 +266,7 @@ class CreateStore {
             this.jobFails.delete(j.id);
             this.jobNextPollAt.delete(j.id);
             const settled: Media3dJob = { ...j, status: 'failed', error: loadErrorText(e) };
-            this.jobs[j.id] = settled;
+            this.jobs = { ...this.jobs, [j.id]: settled };
             await this.settle(settled);
           } else {
             this.jobFails.set(j.id, fails);
@@ -294,15 +307,17 @@ class CreateStore {
     // It counts down only while it is being made (not planned, not waiting for its turn), from when that started.
     const making = (x: LiveProduction | undefined) => x?.status === 'running' && !(x.queue_position ?? 0);
     const was = making(this.productions[p.id]);
-    this.productions[p.id] = p;
+    this.productions = { ...this.productions, [p.id]: p };
     if (typeof p.eta_secs === 'number') this.eta[p.id] = nextEta(was && making(p) ? (this.eta[p.id] ?? null) : null, p.eta_secs, Date.now());
   }
 
+  private readonly sortedProductions = $derived.by(() =>
+    Object.values(this.productions).sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0)),
+  );
+
   /** The creations to show under "In progress" (every workspace): planning, waiting or making, and finished ones not opened yet. */
   inProgress(): LiveProduction[] {
-    return Object.values(this.productions)
-      .filter((p) => this.wanted(p))
-      .sort((a, b) => a.created_at.localeCompare(b.created_at));
+    return this.sortedProductions.filter((p) => this.wanted(p));
   }
 
   private wanted(p: Pick<Production, 'id' | 'status' | 'updated_at'>): boolean {

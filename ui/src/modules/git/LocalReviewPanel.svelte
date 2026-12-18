@@ -38,7 +38,7 @@
   interface Props { repoId: string; }
   let { repoId }: Props = $props();
 
-  let refs: RefsResp | null = $state(null);
+  let refs: RefsResp | null = $state.raw(null);
   let refsLoading = $state(true);
   let selectedBase = $state('');
   let review: Review | null = $state(null);

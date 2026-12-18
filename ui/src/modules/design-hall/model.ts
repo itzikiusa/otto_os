@@ -364,7 +364,7 @@ export function splitLinks(
       usedIn.push({ link, other, label: other ? other.title : 'An artifact you can’t view' });
     }
   }
-  const order = (r: LinkRow) => LINEAGE_ORDER.indexOf(r.link.rel as DesignLinkRel);
+  const order = (r: LinkRow) => LINEAGE_RANK.get(r.link.rel as DesignLinkRel) ?? -1;
   uses.sort((a, b) => order(a) - order(b) || a.label.localeCompare(b.label));
   usedIn.sort((a, b) => order(a) - order(b) || a.label.localeCompare(b.label));
   return { uses, usedIn };
@@ -385,6 +385,7 @@ export const LINEAGE_ORDER: DesignLinkRel[] = [
   'exported_to',
   'created_in',
 ];
+const LINEAGE_RANK = new Map<DesignLinkRel, number>(LINEAGE_ORDER.map((rel, i) => [rel, i]));
 
 export interface LineageEntry {
   rel: DesignLinkRel | string;
@@ -407,8 +408,7 @@ export function buildLineage(
   uses: LinkRow[],
   seqOf: (versionId: string) => number | null = () => null,
 ): LineageEntry[] {
-  const rank = new Map<DesignLinkRel, number>(LINEAGE_ORDER.map((rel, i) => [rel, i]));
-  const rows = [...uses].sort((a, b) => (rank.get(a.link.rel as DesignLinkRel) ?? -1) - (rank.get(b.link.rel as DesignLinkRel) ?? -1));
+  const rows = [...uses].sort((a, b) => (LINEAGE_RANK.get(a.link.rel as DesignLinkRel) ?? -1) - (LINEAGE_RANK.get(b.link.rel as DesignLinkRel) ?? -1));
   let n = 0;
   return rows.map((r) => {
     const cited = r.link.rel === 'derived_from' || r.link.rel === 'references';
@@ -472,23 +472,18 @@ export interface ProjectStats {
 }
 
 export function projectStats(p: DesignProject, all: DesignArtifact[]): ProjectStats {
-  const mine = all
-    .filter((a) => a.project_id === p.id && a.status !== 'archived')
-    .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-  const studios: DesignStudio[] = [];
-  for (const a of mine) if (!studios.includes(a.studio)) studios.push(a.studio);
-  const count = (s: DesignStatus) => mine.filter((a) => a.status === s).length;
+  const mine = all.filter((a) => a.project_id === p.id && a.status !== 'archived').sort((a, b) => (b.updated_at > a.updated_at ? 1 : b.updated_at < a.updated_at ? -1 : 0));
+  const studioSet = new Set<DesignStudio>();
+  let review = 0, draft = 0, approved = 0, shipped = 0;
+  for (const a of mine) {
+    studioSet.add(a.studio);
+    if (a.status === 'review') review++;
+    else if (a.status === 'draft') draft++;
+    else if (a.status === 'approved') approved++;
+    else if (a.status === 'shipped') shipped++;
+  }
   const newest = mine[0]?.updated_at ?? '';
-  return {
-    artifacts: mine.length,
-    studios,
-    review: count('review'),
-    draft: count('draft'),
-    approved: count('approved'),
-    shipped: count('shipped'),
-    mosaic: mine.slice(0, 4),
-    updatedAt: newest > p.updated_at ? newest : p.updated_at,
-  };
+  return { artifacts: mine.length, studios: [...studioSet], review, draft, approved, shipped, mosaic: mine.slice(0, 4), updatedAt: newest > p.updated_at ? newest : p.updated_at };
 }
 
 /** The status summary line on a project card ("1 in review · 2 drafts"). */
@@ -510,18 +505,18 @@ export function filterProjects(
 ): DesignProject[] {
   const live = projects.filter((p) => !p.archived);
   switch (filter) {
-    case 'mine':
-      return live.filter(
-        (p) =>
-          p.created_by === meId ||
-          artifacts.some((a) => a.project_id === p.id && a.created_by === meId),
-      );
+    case 'mine': {
+      const myProjects = new Set<string>();
+      for (const a of artifacts) if (a.project_id && a.created_by === meId) myProjects.add(a.project_id);
+      return live.filter((p) => p.created_by === meId || myProjects.has(p.id));
+    }
     case 'epic':
-      return live
-        .filter((p) => !!p.epic_story_id)
-        .sort((a, b) => (a.epic_story_id ?? '').localeCompare(b.epic_story_id ?? ''));
-    case 'shipped':
-      return live.filter((p) => artifacts.some((a) => a.project_id === p.id && a.status === 'shipped'));
+      return live.filter((p) => !!p.epic_story_id).sort((a, b) => (a.epic_story_id ?? '').localeCompare(b.epic_story_id ?? ''));
+    case 'shipped': {
+      const shippedProjects = new Set<string>();
+      for (const a of artifacts) if (a.project_id && a.status === 'shipped') shippedProjects.add(a.project_id);
+      return live.filter((p) => shippedProjects.has(p.id));
+    }
     default:
       return live;
   }
@@ -571,18 +566,12 @@ export function epicTree(hits: DesignSearchHit[], stories: StoryRef[]): EpicRow[
       counts.set(sid, c);
     }
   }
+  const childCounts = new Map<string, number>();
+  for (const s of stories) if (s.parent_id) childCounts.set(s.parent_id, (childCounts.get(s.parent_id) ?? 0) + 1);
   const rows = new Map<string, EpicRow>();
   const rowFor = (epic: StoryRef): EpicRow => {
     let r = rows.get(epic.id);
-    if (!r) {
-      r = {
-        story: epic,
-        own: {},
-        children: [],
-        childCount: stories.filter((s) => s.parent_id === epic.id).length,
-      };
-      rows.set(epic.id, r);
-    }
+    if (!r) { r = { story: epic, own: {}, children: [], childCount: childCounts.get(epic.id) ?? 0 }; rows.set(epic.id, r); }
     return r;
   };
   for (const [sid, c] of counts) {

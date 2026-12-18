@@ -39,6 +39,7 @@ fn catalog_http_client() -> Result<&'static reqwest::Client, String> {
     CLIENT
         .get_or_init(|| {
             otto_netguard::guarded_client_builder()
+                .https_only(true)
                 .timeout(FETCH_TIMEOUT)
                 .user_agent("otto-model-catalog")
                 .build()
@@ -58,7 +59,7 @@ async fn guarded_fetch_text(url: &str) -> Result<String, String> {
     if !resp.status().is_success() {
         return Err(format!("{url}: HTTP {}", resp.status()));
     }
-    resp.text().await.map_err(|e| e.to_string())
+    otto_netguard::read_text_capped(resp, 8 * 1024 * 1024).await
 }
 
 async fn docs_scrape(provider: &str) -> Option<Result<Vec<(String, String)>, String>> {
@@ -473,5 +474,19 @@ mod tests {
             "disabled provider filtered"
         );
         assert!(!grouped.contains_key("codex"), "disabled builtin filtered");
+    }
+
+    #[tokio::test]
+    async fn catalog_client_rejects_plain_http() {
+        let client = catalog_http_client().unwrap();
+        let err = client
+            .get("http://8.8.8.8/api.json")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            err.is_builder() || err.to_string().contains("https"),
+            "{err}"
+        );
     }
 }

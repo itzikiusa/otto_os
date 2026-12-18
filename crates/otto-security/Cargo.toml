@@ -7,6 +7,7 @@ description = "Confined, resource-governed security scans for local IDE projects
 
 [dependencies]
 aho-corasick = "1.1"
+memchr = "2"
 base64 = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = "0.10.4"

@@ -3,6 +3,12 @@
 
 export const INT_FMT = new Intl.NumberFormat();
 
+export const HMS_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  hour: 'numeric',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
 const LOCAL_DT_FMT = new Intl.DateTimeFormat(undefined, {
   year: 'numeric',
   month: 'numeric',

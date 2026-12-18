@@ -16,6 +16,7 @@ class BranchPrs {
    *  "no PR" there means "can't look", which the surface says. */
   private unlinked = $state<Record<string, boolean>>({});
   private inflight = new Set<string>();
+  private genByKey = new Map<string, number>();
   private accountProviders: Set<GitProviderKind> | null = null;
   private accountsFetchedAt = 0;
   private accountsInflight: Promise<Set<GitProviderKind>> | null = null;
@@ -53,6 +54,9 @@ class BranchPrs {
       return;
     }
     const key = `${repo.id}:${branch}`;
+    this.genByKey.set(key, (this.genByKey.get(key) ?? 0) + 1);
+    this.failedAt.delete(key);
+    this.inflight.delete(key);
     const next = { ...this.byKey };
     delete next[key];
     this.byKey = next;
@@ -94,6 +98,7 @@ class BranchPrs {
 
   private async load(repo: Repo, branch: string, key: string): Promise<void> {
     if (key in this.byKey || this.inflight.has(key)) return;
+    const gen = this.genByKey.get(key) ?? 0;
     this.inflight.add(key);
     let pr: PrSummary | null = null;
     let unlinked = false;
@@ -113,12 +118,14 @@ class BranchPrs {
         pr = r.items.find((p) => p.source_branch === branch) ?? null;
       }
     } catch {
+      if ((this.genByKey.get(key) ?? 0) !== gen) return;
       this.failedAt.set(key, Date.now());
       setTimeout(() => this.retryTick++, FAILED_RETRY_MS);
       return;
     } finally {
-      this.inflight.delete(key);
+      if ((this.genByKey.get(key) ?? 0) === gen) this.inflight.delete(key);
     }
+    if ((this.genByKey.get(key) ?? 0) !== gen) return;
     this.failedAt.delete(key);
     if (unlinked) this.unlinked = { ...this.unlinked, [key]: true };
     this.byKey = { ...this.byKey, [key]: pr };

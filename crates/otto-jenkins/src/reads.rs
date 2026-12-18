@@ -395,20 +395,32 @@ async fn workspace_file(
     if let Some(s) = session.filter(|s| &s.workspace_id == ws_id && !s.cwd.is_empty()) {
         bases.insert(0, PathBuf::from(s.cwd));
     }
-    let wanted = bases[0].join(path); // an absolute `path` replaces the base
-    let found = tokio::task::spawn_blocking(move || {
-        bases
+    let path_owned = path.to_string();
+    let is_root = auth.effective_user.is_root;
+    let found = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let found = bases
             .iter()
-            .find_map(|b| otto_core::paths::resolves_under(b, &wanted))
-            .filter(|f| f.is_file())
+            .find_map(|b| {
+                let candidate = b.join(&path_owned);
+                otto_core::paths::resolves_under(b, &candidate).filter(|f| f.is_file())
+            })
+            .ok_or_else(|| {
+                Error::Forbidden(format!(
+                    "{path_owned} is not a file inside the workspace or the session's folder"
+                ))
+            })?;
+        if !is_root
+            && (otto_core::secret_paths::is_denied_file(&found)
+                || otto_core::secret_paths::in_protected_dir(&found))
+        {
+            return Err(Error::Forbidden(format!(
+                "{path_owned} is a protected secret file"
+            )));
+        }
+        Ok(found)
     })
     .await
-    .map_err(|e| Error::Internal(format!("resolve {path}: {e}")))?
-    .ok_or_else(|| {
-        Error::Forbidden(format!(
-            "{path} is not a file inside the workspace or the session's folder"
-        ))
-    })?;
+    .map_err(|e| Error::Internal(format!("resolve {path}: {e}")))??;
     let len = tokio::fs::metadata(&found)
         .await
         .map_err(|e| Error::Invalid(format!("{path}: {e}")))?
@@ -611,5 +623,86 @@ mod tests {
         flatten(tree, "svc", &mut svc);
         assert_eq!(svc.len(), 2);
         assert_eq!(svc[1].color.as_deref(), Some("blue"));
+    }
+
+    #[tokio::test]
+    async fn workspace_file_blocks_secret_files_for_non_root_and_falls_back_to_ws_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("subdir");
+        tokio::fs::create_dir_all(&sub).await.unwrap();
+        tokio::fs::write(dir.path().join("Jenkinsfile"), "pipeline {}")
+            .await
+            .unwrap();
+        tokio::fs::write(dir.path().join(".env"), "SECRET=1")
+            .await
+            .unwrap();
+
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(true);
+        let pool = otto_state::DbPool::from(
+            sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .unwrap(),
+        );
+        otto_state::migrator().run(&pool).await.unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, created_at) VALUES ('u1', 'bob', '', ?)",
+        )
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO workspaces (id, name, root_path, created_at) VALUES ('w1', 'ws', ?, ?)",
+        )
+        .bind(dir.path().to_string_lossy().as_ref())
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ('w1', 'u1', 'viewer')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions (id, workspace_id, kind, provider, title, status, cwd, created_by, created_at, last_active_at) \
+             VALUES ('s1', 'w1', 'agent', 'claude', 't', 'running', ?, 'u1', ?, ?)",
+        )
+        .bind(sub.to_string_lossy().as_ref())
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let user = otto_core::domain::User {
+            id: "u1".into(),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            is_root: false,
+            disabled: false,
+            created_at: chrono::Utc::now(),
+        };
+        let mut auth = AuthContext::automation(&user, "test");
+        auth.managed_session_id = Some("s1".into());
+
+        // Non-root caller cannot read `.env`.
+        let err = workspace_file(&pool, &auth, ".env", Some(&Id::from("w1")))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Forbidden(_)), "{err:?}");
+
+        // Relative "Jenkinsfile" in workspace root resolves even when session.cwd is <ws>/subdir.
+        let (found, text) = workspace_file(&pool, &auth, "Jenkinsfile", Some(&Id::from("w1")))
+            .await
+            .unwrap();
+        assert_eq!(text, "pipeline {}");
+        assert!(found.ends_with("Jenkinsfile"));
     }
 }

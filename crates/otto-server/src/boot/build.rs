@@ -319,23 +319,24 @@ fn improve_engine(
 /// OTTO_MEMORY_REMOTE_URL is set (so a team shares one memory across
 /// machines); optionally with an Obsidian-vault write-through.
 fn memory_service(pool: &DbPool) -> Arc<otto_memory::MemoryService> {
-    let memory = match std::env::var("OTTO_MEMORY_REMOTE_URL") {
-        Ok(url) if !url.trim().is_empty() => {
-            let token = std::env::var("OTTO_MEMORY_REMOTE_TOKEN").unwrap_or_default();
-            tracing::info!("memory: shared remote backend at {url}");
-            Arc::new(otto_memory::MemoryService::remote(pool.clone(), url, token))
-        }
-        _ => Arc::new(otto_memory::MemoryService::with_defaults(pool.clone())),
-    };
-    // Optional Obsidian-vault write-through (git-shareable notes). Wrap only the
-    // local service; a remote-backed one writes notes on the host instead.
-    match std::env::var("OTTO_MEMORY_VAULT_DIR") {
-        Ok(dir) if !dir.trim().is_empty() && std::env::var("OTTO_MEMORY_REMOTE_URL").is_err() => {
-            tracing::info!("memory: vault write-through at {dir}");
-            Arc::new(otto_memory::MemoryService::with_defaults(pool.clone()).with_vault(dir))
-        }
-        _ => memory,
+    if let Some(url) = std::env::var("OTTO_MEMORY_REMOTE_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+    {
+        let token = std::env::var("OTTO_MEMORY_REMOTE_TOKEN").unwrap_or_default();
+        let safe = otto_netguard::redact_url_for_log(&url);
+        tracing::info!("memory: shared remote backend at {safe}");
+        return Arc::new(otto_memory::MemoryService::remote(pool.clone(), url, token));
     }
+    let local = otto_memory::MemoryService::with_defaults(pool.clone());
+    if let Some(dir) = std::env::var("OTTO_MEMORY_VAULT_DIR")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+    {
+        tracing::info!("memory: vault write-through at {dir}");
+        return Arc::new(local.with_vault(dir));
+    }
+    Arc::new(local)
 }
 
 /// Runtime custom-plugin supervisor. Plugins live under $OTTO_PLUGINS_HOME (or

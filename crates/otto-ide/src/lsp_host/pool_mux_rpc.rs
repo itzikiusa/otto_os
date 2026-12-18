@@ -1161,7 +1161,8 @@ impl Mux {
                             return true;
                         }
                         let needs_go_rewrite = self.key.ssh.is_none()
-                            && servers::normalize_lsp_lang(&self.key.lang) == "go";
+                            && servers::normalize_lsp_lang(&self.key.lang) == "go"
+                            && is_gopls_build_tag_exclusion_msg(text);
                         if !needs_go_rewrite {
                             let shared = Utf8Bytes::from(text);
                             self.broadcast_shared(&targets, shared);

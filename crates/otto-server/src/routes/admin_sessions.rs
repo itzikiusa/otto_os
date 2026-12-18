@@ -16,7 +16,7 @@
 //! Admin)`) for that — the handlers add **no** extra `require_root`, by design.
 //!
 //! ## Live-state enrichment
-//! [`overview_rows`] reads the persisted rows across every workspace — only
+//! [`SessionsRepo::list_admin_page`] reads the persisted rows across every workspace — only
 //! the columns the overview shows, never `meta_json` (backend-performance-5-04);
 //! each is enriched with the in-memory truth from the `SessionManager`
 //! (`is_live`, `attached_count`) and the owner's username (resolved once via a
@@ -99,13 +99,14 @@ pub async fn list_sessions<C: AdminSessionsCtx>(
         Some(c) => Some(parse_cursor(c)?),
         None => None,
     };
-    let mut sessions = overview_rows(
-        &ctx.sessions_repo().pool(),
-        q.include_archived,
-        after,
-        limit + 1,
-    )
-    .await?;
+    let mut sessions = ctx
+        .sessions_repo()
+        .list_admin_page(
+            q.include_archived,
+            after.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+            (limit + 1) as i64,
+        )
+        .await?;
     let next_cursor = (sessions.len() > limit).then(|| {
         sessions.truncate(limit);
         sessions
@@ -174,66 +175,6 @@ fn parse_cursor(c: &str) -> ApiResult<(String, String)> {
                 "malformed sessions cursor".into(),
             ))
         })
-}
-
-/// The persisted part of one overview row.
-struct OverviewRow {
-    id: String,
-    created_at: String,
-    workspace_id: String,
-    created_by: String,
-    kind: String,
-    provider: String,
-    title: String,
-    status: String,
-}
-
-impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for OverviewRow {
-    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> std::result::Result<Self, sqlx::Error> {
-        use sqlx::Row;
-        Ok(Self {
-            id: row.try_get("id")?,
-            created_at: row.try_get("created_at")?,
-            workspace_id: row.try_get("workspace_id")?,
-            created_by: row.try_get("created_by")?,
-            kind: row.try_get("kind")?,
-            provider: row.try_get("provider")?,
-            title: row.try_get("title")?,
-            status: row.try_get("status")?,
-        })
-    }
-}
-
-/// One page of sessions, newest first by `(created_at, id)` — keyset-paged
-/// after `after` — projected to the overview's columns: no `meta_json`
-/// decode per row. Unarchived only unless `include_archived` (the archived
-/// history is the bulk of the table — backend-performance-6-05).
-async fn overview_rows(
-    pool: &otto_state::DbPool,
-    include_archived: bool,
-    after: Option<(String, String)>,
-    limit: usize,
-) -> ApiResult<Vec<OverviewRow>> {
-    let (at, id) = after.unzip();
-    sqlx::query_as::<_, OverviewRow>(
-        "SELECT id, created_at, workspace_id, created_by, kind, provider, title, status \
-         FROM sessions WHERE (? OR archived = 0) \
-         AND (? IS NULL OR created_at < ? OR (created_at = ? AND id < ?)) \
-         ORDER BY created_at DESC, id DESC LIMIT ?",
-    )
-    .bind(include_archived)
-    .bind(&at)
-    .bind(&at)
-    .bind(&at)
-    .bind(&id)
-    .bind(limit as i64)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| {
-        crate::error::ApiError(otto_core::Error::Internal(format!(
-            "admin sessions overview: {e}"
-        )))
-    })
 }
 
 /// `POST /api/v1/admin/sessions/{id}/terminate`

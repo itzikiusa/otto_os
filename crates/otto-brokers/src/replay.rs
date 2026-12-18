@@ -78,7 +78,10 @@ where
     // The intent row already exists during the audit await. Cancellation
     // here must mark it interrupted even with no sends to checkpoint yet.
     on_start(replay_id.clone()).await;
-    let mut evidence_json: Vec<serde_json::Value> = Vec::with_capacity(messages.len());
+    // Append-only JSON array buffer (`[...`) so checkpoints and the final write
+    // never re-clone or re-serialize prior acknowledgements.
+    let mut evidence_json = Vec::with_capacity(messages.len().saturating_mul(96).max(2));
+    evidence_json.push(b'[');
     for mut m in messages {
         let key_preview = m.key.as_deref().and_then(|k| {
             std::str::from_utf8(k).ok().map(|s| {
@@ -114,7 +117,10 @@ where
                     target_offset: resp.offset,
                 };
                 if tracked {
-                    evidence_json.push(serde_json::to_value(&item).unwrap_or_default());
+                    if evidence_json.len() > 1 {
+                        evidence_json.push(b',');
+                    }
+                    let _ = serde_json::to_writer(&mut evidence_json, &item);
                 }
                 evidence.push(item);
             }
@@ -130,17 +136,15 @@ where
             if let Some(ops) = ops {
                 // A missed checkpoint only widens the gap an interruption
                 // could lose; the final write below still reports failure.
+                evidence_json.push(b']');
+                let json_str = std::str::from_utf8(&evidence_json).unwrap_or("[]");
                 if let Err(e) = ops
-                    .update_replay(
-                        &replay_id,
-                        evidence.len() as i64,
-                        serde_json::Value::Array(evidence_json.clone()),
-                        "running",
-                    )
+                    .update_replay_json(&replay_id, evidence.len() as i64, json_str, "running")
                     .await
                 {
                     tracing::warn!(replay = %replay_id, error = %e, "replay evidence checkpoint failed");
                 }
+                evidence_json.pop();
             }
         }
     }
@@ -150,11 +154,13 @@ where
     guard.status = if error.is_some() { "failed" } else { "done" };
     let mut evidence_saved = false;
     if let (true, Some(ops)) = (tracked, ops) {
+        evidence_json.push(b']');
+        let json_str = std::str::from_utf8(&evidence_json).unwrap_or("[]");
         match ops
-            .update_replay(
+            .update_replay_json(
                 &replay_id,
                 guard.evidence.len() as i64,
-                serde_json::Value::Array(evidence_json),
+                json_str,
                 guard.status,
             )
             .await

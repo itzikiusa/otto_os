@@ -304,8 +304,14 @@ async fn list_apps(
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice)
         .iter()
+        .filter(|v| {
+            matches_name(
+                v.pointer("/metadata/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )
+        })
         .map(apps::app_row)
-        .filter(|a| matches_name(&a.name))
         .collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(Json(rows))

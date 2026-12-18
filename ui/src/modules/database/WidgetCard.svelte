@@ -36,7 +36,7 @@
   let ranKey = '';
   let okAt = 0;
 
-  let result = $state<QueryResult | null>(null);
+  let result = $state.raw<QueryResult | null>(null);
   let loading = $state(false);
   // Failure message rendered IN the card — a banner over the last good chart
   // when one exists (the chart is never wiped by a failed refresh).

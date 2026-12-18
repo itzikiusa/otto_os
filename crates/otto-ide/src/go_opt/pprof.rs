@@ -445,18 +445,54 @@ pub fn prune(dir: &Path) {
 
 fn pprof_url(raw: &str, kind: GoProfileKind) -> Result<String> {
     let url = raw.trim();
-    let parsed = reqwest::Url::parse(url).map_err(|e| Error::Invalid(format!("bad URL: {e}")))?;
+    let mut parsed =
+        reqwest::Url::parse(url).map_err(|e| Error::Invalid(format!("bad URL: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(Error::Invalid("the profile URL must be http(s)".into()));
     }
+    otto_netguard::precheck_url_allow_local(parsed.as_str()).map_err(Error::Invalid)?;
     if parsed.path().contains("/debug/pprof/") {
-        return Ok(url.to_string());
+        return Ok(parsed.to_string());
     }
-    Ok(format!(
-        "{}/debug/pprof/{}",
-        url.trim_end_matches('/'),
-        kind.endpoint()
-    ))
+    let base_path = parsed.path().trim_end_matches('/');
+    let new_path = format!("{base_path}/debug/pprof/{}", kind.endpoint());
+    parsed.set_path(&new_path);
+    Ok(parsed.to_string())
+}
+
+/// Per-capture temp directory guard for `PPROF_TMPDIR`: cleans up ONLY its own
+/// `.tmp-<id>` directory on drop/finish so concurrent captures never clobber
+/// each other.
+struct CaptureTmpGuard {
+    dir: Option<PathBuf>,
+}
+
+impl CaptureTmpGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir: Some(dir) }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.as_deref().expect("CaptureTmpGuard active")
+    }
+
+    async fn cleanup(mut self) {
+        if let Some(p) = self.dir.take() {
+            let _ = tokio::fs::remove_dir_all(p).await;
+        }
+    }
+}
+
+impl Drop for CaptureTmpGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.dir.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::fs::remove_dir_all(p).await;
+                });
+            }
+        }
+    }
 }
 
 fn label_of(source: &GoProfileSource) -> String {
@@ -505,7 +541,7 @@ pub async fn capture(
     let id = uuid::Uuid::new_v4().simple().to_string();
     let out_path = dir.join(format!("{id}.pb.gz"));
     let mut env = env.clone();
-    let (args, cwd, timeout, scratch) = match &source {
+    let (args, cwd, timeout, scratch, pprof_tmp_guard) = match &source {
         GoProfileSource::Test {
             run,
             bench,
@@ -545,10 +581,19 @@ pub async fn capture(
                 scratch.to_string_lossy().into_owned(),
                 pattern.into(),
             ]);
-            (a, module_dir.to_path_buf(), GO_OPT_TIMEOUT, Some(scratch))
+            (
+                a,
+                module_dir.to_path_buf(),
+                GO_OPT_TIMEOUT,
+                Some(scratch),
+                None,
+            )
         }
         GoProfileSource::Url { url, seconds } => {
             let url = pprof_url(url, kind)?;
+            otto_netguard::check_url_allow_local(&url)
+                .await
+                .map_err(Error::Invalid)?;
             let secs = seconds.unwrap_or(30).clamp(1, 600);
             let mut a: Vec<String> = ["tool", "pprof", "-proto", "-output"]
                 .map(String::from)
@@ -559,15 +604,18 @@ pub async fn capture(
             }
             a.push(url);
             // pprof also saves every fetched profile under $HOME/pprof unless told otherwise.
+            // Use a per-capture directory so concurrent captures never wipe each other.
+            let pprof_tmp = CaptureTmpGuard::new(dir.join(format!(".tmp-{id}")));
             env.insert(
                 "PPROF_TMPDIR".into(),
-                dir.join(".tmp").to_string_lossy().into_owned(),
+                pprof_tmp.path().to_string_lossy().into_owned(),
             );
             (
                 a,
                 dir.to_path_buf(),
                 Duration::from_secs(u64::from(secs) + 120),
                 None,
+                Some(pprof_tmp),
             )
         }
     };
@@ -575,7 +623,9 @@ pub async fn capture(
     if let Some(s) = scratch {
         let _ = tokio::fs::remove_file(s).await;
     }
-    let _ = tokio::fs::remove_dir_all(dir.join(".tmp")).await;
+    if let Some(tmp_guard) = pprof_tmp_guard {
+        tmp_guard.cleanup().await;
+    }
     let out = res?;
     let bytes = tokio::fs::metadata(&out_path)
         .await
@@ -657,4 +707,53 @@ pub async fn view(
         top,
         flame,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pprof_url_blocks_metadata_ips_and_preserves_query_string() {
+        assert!(pprof_url(
+            "http://169.254.169.254/latest/meta-data",
+            GoProfileKind::Heap
+        )
+        .is_err());
+        assert!(pprof_url("http://[fe80::1]/debug/pprof/heap", GoProfileKind::Heap).is_err());
+
+        let got = pprof_url("http://127.0.0.1:6060?foo=1", GoProfileKind::Heap).unwrap();
+        assert_eq!(got, "http://127.0.0.1:6060/debug/pprof/heap?foo=1");
+
+        let explicit = pprof_url(
+            "http://127.0.0.1:6060/debug/pprof/profile?seconds=5",
+            GoProfileKind::Cpu,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit,
+            "http://127.0.0.1:6060/debug/pprof/profile?seconds=5"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_capture_tmp_guards_are_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let g1 = CaptureTmpGuard::new(dir.path().join(".tmp-cap1"));
+        let g2 = CaptureTmpGuard::new(dir.path().join(".tmp-cap2"));
+        tokio::fs::create_dir_all(g1.path()).await.unwrap();
+        tokio::fs::create_dir_all(g2.path()).await.unwrap();
+        tokio::fs::write(g2.path().join("in-flight.pb.gz"), b"data")
+            .await
+            .unwrap();
+
+        g1.cleanup().await;
+        assert!(!dir.path().join(".tmp-cap1").exists());
+        assert!(
+            g2.path().join("in-flight.pb.gz").exists(),
+            "finishing capture 1 must leave capture 2's PPROF_TMPDIR intact"
+        );
+        g2.cleanup().await;
+        assert!(!dir.path().join(".tmp-cap2").exists());
+    }
 }

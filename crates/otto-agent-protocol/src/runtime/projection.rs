@@ -291,10 +291,7 @@ impl Projection {
             }
             _ => {
                 self.streaming_text_stats.remove(&id);
-                let lines = (
-                    paging::estimate_item_lines(&item, false),
-                    paging::estimate_item_lines(&item, true),
-                );
+                let lines = paging::estimate_item_lines_pair(&item);
                 self.item_lines.insert(id.clone(), lines);
             }
         }

@@ -1121,18 +1121,17 @@ impl UsageTailer {
             #[cfg(unix)]
             let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
             let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-            let mut unique = |files: Vec<(PathBuf, u64)>, out: &mut Vec<(PathBuf, u64)>| {
-                for (path, size) in files {
+            let mut unique = |files: Vec<ScannedFile>, out: &mut Vec<(PathBuf, u64)>| {
+                for (path, size, ino) in files {
                     #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::MetadataExt;
-                        if let Ok(meta) = std::fs::metadata(&path) {
-                            if seen_inodes.insert((meta.dev(), meta.ino())) {
-                                out.push((path, size));
-                            }
-                            continue;
+                    if let Some(dev_ino) = ino {
+                        if seen_inodes.insert(dev_ino) {
+                            out.push((path, size));
                         }
+                        continue;
                     }
+                    #[cfg(not(unix))]
+                    let _ = ino;
                     let identity = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                     if seen_paths.insert(identity) {
                         out.push((path, size));
@@ -1141,10 +1140,10 @@ impl UsageTailer {
             };
             let (mut claude, mut codex) = (Vec::new(), Vec::new());
             for root in roots.claude_dirs() {
-                unique(list_claude_files_under(root), &mut claude);
+                unique(list_claude_files_under_with_ino(root), &mut claude);
             }
             for root in roots.codex_dirs() {
-                unique(list_codex_files_under(root), &mut codex);
+                unique(list_codex_files_under_with_ino(root), &mut codex);
             }
             (claude, codex)
         })
@@ -1904,10 +1903,15 @@ fn blocking_io<R>(f: impl FnOnce() -> R) -> R {
 /// runtime.
 #[cfg(test)]
 fn list_claude_files(home: &Path) -> Vec<(PathBuf, u64)> {
-    list_claude_files_under(&home.join(".claude/projects"))
+    list_claude_files_under_with_ino(&home.join(".claude/projects"))
+        .into_iter()
+        .map(|(p, sz, _)| (p, sz))
+        .collect()
 }
 
-fn list_claude_files_under(root: &Path) -> Vec<(PathBuf, u64)> {
+type ScannedFile = (PathBuf, u64, Option<(u64, u64)>);
+
+fn list_claude_files_under_with_ino(root: &Path) -> Vec<ScannedFile> {
     let mut out = Vec::new();
     for project in read_subdirs(root) {
         out.extend(read_files_with_ext(&project, "jsonl", |_| true));
@@ -1936,9 +1940,18 @@ fn claude_session_stem(file: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// All codex rollout files under one sessions root, with their sizes:
-/// `<root>/*/*/*/rollout-*.jsonl`. Blocking — call off the runtime.
+#[cfg(test)]
 fn list_codex_files_under(root: &Path) -> Vec<(PathBuf, u64)> {
+    list_codex_files_under_with_ino(root)
+        .into_iter()
+        .map(|(p, sz, _)| (p, sz))
+        .collect()
+}
+
+/// All codex rollout files under one sessions root, with their sizes and unix
+/// `(dev, ino)` identity: `<root>/*/*/*/rollout-*.jsonl`. Blocking — call off
+/// the runtime.
+fn list_codex_files_under_with_ino(root: &Path) -> Vec<ScannedFile> {
     let mut out = Vec::new();
     for y in read_subdirs(root) {
         for m in read_subdirs(&y) {
@@ -1968,11 +1981,7 @@ fn read_subdirs(dir: &Path) -> Vec<PathBuf> {
 /// Files in `dir` with the given extension whose name passes `name_ok`, with
 /// their sizes (non-recursive; empty on any error; unstat-able files skipped).
 #[allow(clippy::disallowed_methods)] // sync helper: list_claude_files/list_codex_files only run inside spawn_blocking
-fn read_files_with_ext(
-    dir: &Path,
-    ext: &str,
-    name_ok: impl Fn(&str) -> bool,
-) -> Vec<(PathBuf, u64)> {
+fn read_files_with_ext(dir: &Path, ext: &str, name_ok: impl Fn(&str) -> bool) -> Vec<ScannedFile> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -1991,9 +2000,19 @@ fn read_files_with_ext(
             {
                 return None;
             }
-            // `metadata` follows symlinks like the old `tokio::fs::metadata`.
-            let len = std::fs::metadata(&p).ok()?.len();
-            Some((p, len))
+            // `metadata` follows symlinks like the old `tokio::fs::metadata`,
+            // and extracts `(dev, ino)` in the same syscall so `unique` skips a
+            // second stat per file.
+            let meta = std::fs::metadata(&p).ok()?;
+            let len = meta.len();
+            #[cfg(unix)]
+            let ino = {
+                use std::os::unix::fs::MetadataExt;
+                Some((meta.dev(), meta.ino()))
+            };
+            #[cfg(not(unix))]
+            let ino = None;
+            Some((p, len, ino))
         })
         .collect()
 }

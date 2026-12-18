@@ -191,6 +191,36 @@ pub async fn stats(pool: &DbPool) -> Result<DbStats> {
     })
 }
 
+/// RAII guard for a pooled SQLite connection whose `busy_timeout` has been
+/// temporarily lowered. If dropped without [`Self::disarm`] (e.g. future
+/// cancellation or mid-checkpoint error), detaches and closes the connection
+/// so the pool never hands out a connection stuck at `CHECKPOINT_BUSY_MS`.
+struct BusyTimeoutGuard {
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Sqlite>>,
+}
+
+impl BusyTimeoutGuard {
+    fn new(conn: sqlx::pool::PoolConnection<sqlx::Sqlite>) -> Self {
+        Self { conn: Some(conn) }
+    }
+
+    fn conn_mut(&mut self) -> &mut sqlx::SqliteConnection {
+        self.conn.as_mut().expect("BusyTimeoutGuard active")
+    }
+
+    fn disarm(mut self) {
+        let _ = self.conn.take();
+    }
+}
+
+impl Drop for BusyTimeoutGuard {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let _ = conn.detach();
+        }
+    }
+}
+
 /// Hourly maintenance. Every step is best-effort-safe: none rewrites the
 /// file or changes its mode. Defaults to a non-blocking `PASSIVE` WAL
 /// checkpoint so active readers/writers never stall; pass `idle = true` via
@@ -216,15 +246,16 @@ pub async fn hourly_for_idle(pool: &DbPool, idle: bool) -> Result<MaintenanceRep
         // TRUNCATE resets the WAL to zero bytes when idle; it returns busy=1 if
         // a reader still pins the log — then a PASSIVE checkpoint copies what it
         // can. A short per-connection busy timeout prevents parking the writer.
-        let mut conn = pool.acquire().await.map_err(dberr("checkpoint: acquire"))?;
+        let conn = pool.acquire().await.map_err(dberr("checkpoint: acquire"))?;
+        let mut guard = BusyTimeoutGuard::new(conn);
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA busy_timeout = {CHECKPOINT_BUSY_MS}"
         )))
-        .execute(&mut *conn)
+        .execute(guard.conn_mut())
         .await
         .map_err(dberr("checkpoint: busy_timeout"))?;
         let res = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .fetch_one(&mut *conn)
+            .fetch_one(guard.conn_mut())
             .await;
         let busy: i64 = match &res {
             Ok(row) => row.try_get(0).unwrap_or(0),
@@ -233,16 +264,17 @@ pub async fn hourly_for_idle(pool: &DbPool, idle: bool) -> Result<MaintenanceRep
         if busy != 0 {
             report.checkpoint_fell_back = true;
             let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
-                .execute(&mut *conn)
+                .execute(guard.conn_mut())
                 .await;
         }
         // Always restore before the connection returns to the pool.
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA busy_timeout = {NORMAL_BUSY_MS}"
         )))
-        .execute(&mut *conn)
+        .execute(guard.conn_mut())
         .await
         .map_err(dberr("checkpoint: busy_timeout restore"))?;
+        guard.disarm();
     }
     if pragma_i64(pool, "auto_vacuum").await? == AUTO_VACUUM_INCREMENTAL {
         let before = pragma_i64(pool, "freelist_count").await?;
@@ -1084,5 +1116,40 @@ mod tests {
         let expected_after = stats(&pool).await.unwrap();
         assert_eq!(expected_after.auto_vacuum, AUTO_VACUUM_INCREMENTAL);
         assert_eq!(read_sqlite_header_stats(&db_path), Some(expected_after));
+    }
+
+    #[tokio::test]
+    async fn busy_timeout_guard_detaches_on_drop_without_poisoning_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = SqliteConnectOptions::new()
+            .filename(dir.path().join("guard.db"))
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::from_millis(NORMAL_BUSY_MS as u64));
+        let pool: DbPool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap()
+            .into();
+
+        {
+            let conn = pool.acquire().await.unwrap();
+            let mut guard = BusyTimeoutGuard::new(conn);
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "PRAGMA busy_timeout = {CHECKPOINT_BUSY_MS}"
+            )))
+            .execute(guard.conn_mut())
+            .await
+            .unwrap();
+            // Simulate cancellation by dropping guard without disarming.
+        }
+
+        let mut fresh = pool.acquire().await.unwrap();
+        let timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+            .fetch_one(&mut *fresh)
+            .await
+            .unwrap();
+        assert_eq!(timeout, NORMAL_BUSY_MS);
     }
 }

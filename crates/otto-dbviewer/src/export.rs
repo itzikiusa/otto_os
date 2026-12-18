@@ -531,37 +531,34 @@ impl ExportWriter {
 
     /// Hand the filled chunk to the consumer, waiting while the channel is
     /// full. A no-op below [`EXPORT_CHUNK_BYTES`] and for `Direct`.
-    pub fn pace<'a>(
-        &'a mut self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            match self {
-                Self::Channel { buf, tx } if buf.len() >= EXPORT_CHUNK_BYTES => {
-                    let chunk = std::mem::replace(buf, Vec::with_capacity(EXPORT_CHUNK_BYTES));
-                    tx.send(chunk).await.map_err(|_| closed())
-                }
-                Self::Masked(inner) => inner.pace().await,
-                _ => Ok(()),
+    pub async fn pace(&mut self) -> std::io::Result<()> {
+        let mut cur = self;
+        while let Self::Masked(inner) = cur {
+            cur = inner;
+        }
+        match cur {
+            Self::Channel { buf, tx } if buf.len() >= EXPORT_CHUNK_BYTES => {
+                let chunk = std::mem::replace(buf, Vec::with_capacity(EXPORT_CHUNK_BYTES));
+                tx.send(chunk).await.map_err(|_| closed())
             }
-        })
+            _ => Ok(()),
+        }
     }
 
     /// Hand over whatever is left (the last, short chunk) / flush `Direct`.
-    pub fn close<'a>(
-        &'a mut self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            match self {
-                // A successful empty export must still create a staging file.
-                // Drivers that fail before writing drop the channel without
-                // closing it, leaving any existing destination untouched.
-                Self::Channel { buf, tx } => {
-                    tx.send(std::mem::take(buf)).await.map_err(|_| closed())
-                }
-                Self::Direct(w) => w.flush(),
-                Self::Masked(inner) => inner.close().await,
-            }
-        })
+    pub async fn close(&mut self) -> std::io::Result<()> {
+        let mut cur = self;
+        while let Self::Masked(inner) = cur {
+            cur = inner;
+        }
+        match cur {
+            // A successful empty export must still create a staging file.
+            // Drivers that fail before writing drop the channel without
+            // closing it, leaving any existing destination untouched.
+            Self::Channel { buf, tx } => tx.send(std::mem::take(buf)).await.map_err(|_| closed()),
+            Self::Direct(w) => w.flush(),
+            Self::Masked(_) => unreachable!(),
+        }
     }
 }
 

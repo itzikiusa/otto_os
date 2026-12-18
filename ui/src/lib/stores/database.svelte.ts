@@ -355,7 +355,7 @@ export class DatabaseStore {
   // ── Query plan (Explain) ──────────────────────────────────────────────────
   // A normalized query plan from the engine's native EXPLAIN, shown in a
   // collapsible tree panel beside the results. Null when the panel is closed.
-  queryPlan: DbQueryPlan | null = $state(null);
+  queryPlan: DbQueryPlan | null = $state.raw(null);
   planOpen = $state(false);
 
   // ── DB Assistant (./database/assist.svelte.ts) ───────────────────────────

@@ -606,21 +606,21 @@ pub fn parse_k9s_version(stdout: &str) -> Option<String> {
     (first.starts_with('v') && first.len() < 32).then(|| first.to_string())
 }
 
-/// [`verify`], remembered per binary (symlinks resolved) + mtime: the
-/// Kubernetes page shows a skeleton until `/k8s/status` answers, and its two
-/// version spawns cost ~135 ms of that on every visit. An install / upgrade
-/// changes the mtime or, for a Homebrew / Nix symlink (Nix store files all
-/// carry the same mtime), the resolved path.
-async fn cached_verify(tool: Tool, path: &Path) -> Option<String> {
+fn verify_cache_key(path: &Path) -> Option<(PathBuf, std::time::SystemTime)> {
+    std::fs::canonicalize(path)
+        .and_then(|p| Ok((std::fs::metadata(&p)?.modified()?, p)))
+        .ok()
+        .map(|(t, p)| (p, t))
+}
+
+async fn cached_verify_with_key(
+    tool: Tool,
+    path: &Path,
+    key: Option<(PathBuf, std::time::SystemTime)>,
+) -> Option<String> {
     type Seen = Mutex<HashMap<(PathBuf, std::time::SystemTime), String>>;
     static SEEN: OnceLock<Seen> = OnceLock::new();
     let seen = SEEN.get_or_init(Default::default);
-    // Keyed on the RESOLVED path: a Nix upgrade swaps the profile symlink to
-    // a new store path whose files all carry the same epoch mtime.
-    let key = std::fs::canonicalize(path)
-        .and_then(|p| Ok((std::fs::metadata(&p)?.modified()?, p)))
-        .ok()
-        .map(|(t, p)| (p, t));
     if let Some(v) = key.as_ref().and_then(|k| seen.lock().ok()?.get(k).cloned()) {
         return Some(v);
     }
@@ -631,11 +631,30 @@ async fn cached_verify(tool: Tool, path: &Path) -> Option<String> {
     v
 }
 
+#[cfg(test)]
+async fn cached_verify(tool: Tool, path: &Path) -> Option<String> {
+    let owned = path.to_path_buf();
+    let key = tokio::task::spawn_blocking(move || verify_cache_key(&owned))
+        .await
+        .ok()
+        .flatten();
+    cached_verify_with_key(tool, path, key).await
+}
+
 /// `ToolStatus` for `tool`: located path + version (or `installed: false`).
 pub async fn tool_status(tool: Tool, data_dir: &Path) -> ToolStatus {
-    match locate(tool, data_dir) {
-        Some(p) => {
-            let version = cached_verify(tool, &p).await;
+    let data_dir = data_dir.to_path_buf();
+    let located = tokio::task::spawn_blocking(move || {
+        let p = locate(tool, &data_dir)?;
+        let key = verify_cache_key(&p);
+        Some((p, key))
+    })
+    .await
+    .ok()
+    .flatten();
+    match located {
+        Some((p, key)) => {
+            let version = cached_verify_with_key(tool, &p, key).await;
             ToolStatus {
                 installed: version.is_some(),
                 version,

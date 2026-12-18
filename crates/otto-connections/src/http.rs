@@ -1034,17 +1034,15 @@ async fn sftp_read(
         .filter(|p| !p.is_empty())
         .ok_or_else(|| ApiErr(Error::Invalid("'path' is required".into())))?;
 
-    // Download to a private temp file, then read+cap it locally. All local
-    // file work stays off the async workers (tokio::fs / spawn_blocking).
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "otto-sftp-read-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    tokio::fs::create_dir_all(&tmp_dir)
-        .await
-        .map_err(|e| ApiErr(Error::Internal(format!("create temp dir: {e}"))))?;
-    let tmp_file = tmp_dir.join("file");
+    // Download to a private (0700) RAII temp directory so request cancellation
+    // or timeout always cleans up the downloaded file on Drop.
+    let tmp_dir = tokio::task::spawn_blocking(|| {
+        tempfile::Builder::new().prefix("otto-sftp-read-").tempdir()
+    })
+    .await
+    .map_err(|e| ApiErr(Error::Internal(format!("create temp dir: {e}"))))?
+    .map_err(|e| ApiErr(Error::Internal(format!("create temp dir: {e}"))))?;
+    let tmp_file = tmp_dir.path().join("file");
     let tmp_str = tmp_file.to_string_lossy().into_owned();
 
     let result = fetch_preview(&sftp, remote, &tmp_str, SFTP_READ_CAP).await;
@@ -1059,8 +1057,7 @@ async fn sftp_read(
                 .map(|(text, over)| (text, over || stopped))
         }
     };
-    // Always clean up the temp dir, success or not.
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    let _ = tokio::task::spawn_blocking(move || drop(tmp_dir)).await;
     let (text, truncated) = resp?;
     ctx.connections()
         .authorize(&id, &user.id, "sftp_read")
@@ -1468,5 +1465,28 @@ mod tests {
             assert!(!log.contains("get\n@ls"), "{log}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sftp_read_tempdir_is_0700_and_cleaned_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::Builder::new()
+            .prefix("otto-sftp-read-")
+            .tempdir()
+            .unwrap();
+        let path = tmp.path().to_path_buf();
+        let file = path.join("file");
+        tokio::fs::write(&file, b"secret remote file")
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "temp dir must be owner-only 0700");
+        drop(tmp);
+        assert!(
+            !path.exists() && !file.exists(),
+            "Drop must remove temp dir and file"
+        );
     }
 }

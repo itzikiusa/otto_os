@@ -306,10 +306,10 @@
     if (!nativeBrowserAvailable || !activeLive || !liveHostEl) return;
     const id = activeLive.id;
     const _z = ui.zoom;
-    let rafId = 0;
+    let rafId = 0, lastBounds = '';
     const sync = (): void => {
       if (rafId) return;
-      rafId = requestAnimationFrame(() => { rafId = 0; const r = hostRect(); if (r) void nativeBrowser.bounds(id, r); });
+      rafId = requestAnimationFrame(() => { rafId = 0; const r = hostRect(); if (!r) return; const k = `${Math.round(r.x)},${Math.round(r.y)},${Math.round(r.width)},${Math.round(r.height)}`; if (k !== lastBounds) { lastBounds = k; void nativeBrowser.bounds(id, r); } });
     };
     const ro = new ResizeObserver(sync);
     ro.observe(liveHostEl);

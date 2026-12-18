@@ -459,9 +459,10 @@ impl SlackApi {
                 .get("x-oauth-scopes")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            let val: Value = resp
-                .json()
+            let bytes = otto_netguard::read_bytes_capped(resp, crate::slack::CHANNEL_BODY_CAP)
                 .await
+                .map_err(|e| SlackError::new(method, e))?;
+            let val: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| SlackError::new(method, "invalid JSON response"))?;
             return decode_body(method, val).map(|v| (v, scopes));
         }

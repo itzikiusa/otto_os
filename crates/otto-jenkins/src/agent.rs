@@ -88,16 +88,26 @@ async fn job_route(
         builds::list_builds(&c, &q.job, RECENT)
     );
     let builds = builds?;
-    let mut waiting = Vec::new();
-    for b in builds.iter().filter(|b| b.building).take(WAITING_CHECKED) {
-        let inputs = inputs::pending(&c, &ctl, &q.job, b.number).await?;
-        if !inputs.is_empty() {
-            waiting.push(WaitingBuild {
-                number: b.number,
-                inputs,
-            });
-        }
-    }
+    let waiting_res = futures_util::future::try_join_all(
+        builds
+            .iter()
+            .filter(|b| b.building)
+            .take(WAITING_CHECKED)
+            .map(|b| {
+                let number = b.number;
+                let (c, ctl, job) = (&c, &ctl, &q.job);
+                async move {
+                    let inputs = inputs::pending(c, ctl, job, number).await?;
+                    Ok::<_, crate::client::JenkinsError>((number, inputs))
+                }
+            }),
+    )
+    .await?;
+    let waiting: Vec<WaitingBuild> = waiting_res
+        .into_iter()
+        .filter(|(_, inputs)| !inputs.is_empty())
+        .map(|(number, inputs)| WaitingBuild { number, inputs })
+        .collect();
     Ok(Json(AgentJob {
         job: q.job,
         controller: ctl.name.clone(),

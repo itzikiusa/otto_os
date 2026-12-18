@@ -1161,9 +1161,12 @@ fn lookup_failure_status(e: &Error) -> StatusCode {
 }
 
 fn problem(status: StatusCode, e: &Error) -> Response {
+    if matches!(e, Error::Internal(_)) {
+        tracing::error!("ws terminal error: {e}");
+    }
     let body = Problem {
         code: e.code().to_string(),
-        message: e.to_string(),
+        message: e.public_message(),
     };
     (status, Json(body)).into_response()
 }
@@ -1289,6 +1292,16 @@ async fn ws_auth_gate(
             scope.role == WorkspaceRole::Editor
         }
         None => {
+            // Require active workspace membership (Viewer+) before owner-or-admin
+            // so a creator removed from a workspace cannot attach via WS.
+            if let Err(e) = st
+                .ctx
+                .roles()
+                .check(&user, &session.workspace_id, WorkspaceRole::Viewer)
+                .await
+            {
+                return problem(StatusCode::FORBIDDEN, &e);
+            }
             // Owner-or-admin gate (#L9): only the creator, a workspace Admin, or
             // root may attach. Workspace Viewers/Editors who are not the owner
             // are refused here, before the WS upgrade.
@@ -5024,5 +5037,26 @@ mod lookup_status_tests {
         buf.clear();
         assert!(buf.is_empty());
         assert!(buf.push(b"after-clear".to_vec(), true, None));
+    }
+
+    #[tokio::test]
+    async fn problem_scrubs_internal_detail_and_strips_public_sentinel() {
+        use axum::body::to_bytes;
+        let resp = problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &Error::Internal("/secret/db/path".into()),
+        );
+        let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let msg = v["message"].as_str().unwrap_or("");
+        assert!(!msg.contains("/secret/db/path"), "leaked internal: {msg}");
+
+        let resp2 = problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &Error::internal_public("friendly error"),
+        );
+        let bytes2 = to_bytes(resp2.into_body(), 4096).await.unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(v2["message"].as_str(), Some("friendly error"));
     }
 }

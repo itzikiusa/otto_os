@@ -120,17 +120,13 @@ impl TargetSpec {
         if !path.starts_with('/') || path.starts_with("//") {
             return Err(refuse("a path starts with a single '/'"));
         }
-        let lower = path.to_ascii_lowercase();
-        if path
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-            || path.contains('#')
-            || lower.contains("%2f")
-            || lower.contains("%5c")
-        {
-            return Err(refuse(
-                "control characters, spaces, '\\', '#', '%2f' and '%5c' are not allowed",
-            ));
+        if path.chars().any(|c| c.is_control() || c.is_whitespace()) || path.contains('#') {
+            return Err(refuse("control characters, spaces and '#' are not allowed"));
+        }
+        let path_only = path.split_once('?').map_or(path, |(p, _)| p);
+        let path_lower = path_only.to_ascii_lowercase();
+        if path_only.contains('\\') || path_lower.contains("%2f") || path_lower.contains("%5c") {
+            return Err(refuse("'\\', '%2f' and '%5c' are not allowed in the path"));
         }
         let base = Url::parse(&self.base_url).map_err(|_| refuse("the base URL is invalid"))?;
         let url = Url::parse(&format!("{}{path}", base.origin().ascii_serialization()))
@@ -507,4 +503,63 @@ pub(crate) async fn set_confirmation(
     .await
     .map_err(db_error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_spec(base_url: &str) -> TargetSpec {
+        TargetSpec {
+            name: "test".into(),
+            base_url: base_url.into(),
+            environment: Environment::Staging,
+            allow_private: true,
+            allowed_methods: vec!["GET".into()],
+            unsafe_methods_ok: false,
+            path_excludes: vec![],
+            rate_rps: 10.0,
+            max_concurrency: 2,
+            request_budget: 100,
+            ..TargetSpec::default()
+        }
+    }
+
+    #[test]
+    fn scoped_url_allows_encoded_slashes_in_query_but_rejects_in_path() {
+        let spec = test_spec("https://app.example.com");
+        let u1 = spec.scoped_url("/login?next=%2Fhome", true).unwrap();
+        assert_eq!(u1.as_str(), "https://app.example.com/login?next=%2Fhome");
+
+        let u2 = spec.scoped_url("/files?p=..%2Fetc%2Fpasswd", true).unwrap();
+        assert_eq!(
+            u2.as_str(),
+            "https://app.example.com/files?p=..%2Fetc%2Fpasswd"
+        );
+
+        let u3 = spec.scoped_url("/files?p=..%5Cwindows", true).unwrap();
+        assert_eq!(u3.as_str(), "https://app.example.com/files?p=..%5Cwindows");
+
+        // Encoded slash / backslash in path segment itself must still be rejected.
+        assert!(matches!(
+            spec.scoped_url("/api/%2e%2e%2fadmin", true),
+            Err(Error::Forbidden(_))
+        ));
+        assert!(matches!(
+            spec.scoped_url("/api/a%2fb", true),
+            Err(Error::Forbidden(_))
+        ));
+        assert!(matches!(
+            spec.scoped_url("/api/a%5cb", true),
+            Err(Error::Forbidden(_))
+        ));
+        assert!(matches!(
+            spec.scoped_url("/api/a\\b", true),
+            Err(Error::Forbidden(_))
+        ));
+        assert!(matches!(
+            spec.scoped_url("/api/ok#frag", true),
+            Err(Error::Forbidden(_))
+        ));
+    }
 }

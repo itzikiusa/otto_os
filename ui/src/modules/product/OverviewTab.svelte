@@ -1,8 +1,8 @@
 <script lang="ts">
   const OV_DATE_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric' });
-  const OV_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtOvDate = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : OV_DATE_FMT.format(d); };
-  const fmtOvFull = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : OV_FULL_FMT.format(d); };
+  import { fmtLocalDateTime } from '../../lib/dateFmt';
+  import { isHttpUrl } from '../../lib/safeUrl';
   import { rel } from '../../lib/stores/now.svelte';
   import { formatBytes } from '../../lib/metric-format';
   import { plural } from '../../lib/plural';
@@ -179,6 +179,8 @@
     viewingVersion = null;
     versionError = null;
     versionsLoaded = false;
+    ++versionSeq;
+    versionLoading = false;
     // The keyed tab already owns a fresh JiraIssue. Reset would discard its first read.
     editingTitle = false;
     titleDraft = '';
@@ -523,7 +525,7 @@
         {#if story.issue_type}
           <Badge label={story.issue_type} />
         {/if}
-        {#if story.url}
+        {#if isHttpUrl(story.url)}
           <a class="source-link mono" href={story.url} target="_blank" rel="noopener noreferrer" title="Open in source">
             {story.source_key}
             <Icon name="external" size={12} />
@@ -678,7 +680,7 @@
             {#if viewingVersion}
               <div class="version-banner">
                 Viewing v{viewingVersion.version_no} ({kindLabel(viewingVersion.kind)})
-                — {fmtOvFull(viewingVersion.created_at)}
+                — {fmtLocalDateTime(viewingVersion.created_at)}
                 {#if viewingVersion.change_notes}
                   <span class="change-notes">· {viewingVersion.change_notes}</span>
                 {/if}
@@ -751,7 +753,7 @@
                         <div class="comment-item">
                           <div class="comment-meta">
                             <span class="comment-author">{comment.author}</span>
-                            <span class="comment-date" title={fmtOvFull(comment.created)}>{rel(comment.created)}</span>
+                            <span class="comment-date" title={fmtLocalDateTime(comment.created)}>{rel(comment.created)}</span>
                           </div>
                           <div class="comment-body md-body">{@html renderMarkdown(comment.body_md)}</div>
                         </div>
@@ -800,7 +802,7 @@
                         <div class="history-entry">
                           <div class="history-meta">
                             <span class="history-author">{entry.author}</span>
-                            <span class="history-date" title={fmtOvFull(entry.created)}>{rel(entry.created)}</span>
+                            <span class="history-date" title={fmtLocalDateTime(entry.created)}>{rel(entry.created)}</span>
                           </div>
                           {#each entry.items as item, j (j)}
                             <div class="history-change">
@@ -926,7 +928,7 @@
         {#if viewingVersion}
           <div class="version-banner">
             Viewing v{viewingVersion.version_no} ({kindLabel(viewingVersion.kind)})
-            — {fmtOvFull(viewingVersion.created_at)}
+            — {fmtLocalDateTime(viewingVersion.created_at)}
             {#if viewingVersion.change_notes}
               <span class="change-notes">· {viewingVersion.change_notes}</span>
             {/if}

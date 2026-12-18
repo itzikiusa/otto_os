@@ -325,9 +325,13 @@
     liveId = canvas.currentId;
     // Opening Code or resizing a split pane changes the preview's viewport.
     // Keep the automatic fit until the user deliberately pans or zooms.
-    const observer = new ResizeObserver(() => { if (!userAdjusted && svgHtml) pz.fit(); });
+    let rafId = 0;
+    const observer = new ResizeObserver(() => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => { rafId = 0; if (!userAdjusted && svgHtml) pz.fit(); });
+    });
     if (surface) observer.observe(surface);
-    return () => observer.disconnect();
+    return () => { if (rafId) cancelAnimationFrame(rafId); observer.disconnect(); };
   });
   onDestroy(() => {
     ++renderToken;

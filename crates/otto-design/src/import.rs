@@ -798,12 +798,10 @@ async fn sync_scene(
 pub async fn startup(svc: DesignService) {
     // Subscribe BEFORE the catch-up pass so nothing saved meanwhile is missed.
     let live = svc.subscribe();
-    let had_rows = svc
-        .store()
-        .all_artifact_ids()
+    let had_rows: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM design_artifacts)")
+        .fetch_one(svc.store().pool())
         .await
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
+        .unwrap_or(0);
     let fts_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = 'design_search_fts'")
             .fetch_one(svc.store().pool())
@@ -811,7 +809,7 @@ pub async fn startup(svc: DesignService) {
             .unwrap_or(0);
     if !svc.store().ensure_fts().await {
         tracing::warn!("design: FTS5 unavailable — design search falls back to LIKE");
-    } else if fts_before == 0 && had_rows {
+    } else if fts_before == 0 && had_rows != 0 {
         // The index is new but artifacts exist: backfill it once.
         if let Ok(ids) = svc.store().all_artifact_ids().await {
             for id in ids {

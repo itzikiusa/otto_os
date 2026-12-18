@@ -26,6 +26,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// no cap, an unreachable host hung every memory call — including the recall
 /// step at session start — for as long as the OS kept the socket trying.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum 2xx JSON response body buffered from a remote memory host (16 MiB).
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum non-2xx error body preview reflected into `Error::Upstream` (8 KiB).
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 
 pub struct RemoteClient {
     base: String,
@@ -47,6 +51,7 @@ impl RemoteClient {
         let http = reqwest::Client::builder()
             .connect_timeout(connect)
             .timeout(request)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|e| {
                 tracing::warn!("remote memory: http client without timeouts: {e}");
@@ -299,14 +304,73 @@ fn send_error(e: reqwest::Error) -> Error {
     }
 }
 
+async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(Error::Upstream(format!(
+                "remote memory response exceeded {max_bytes} byte limit"
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| Error::Upstream(format!("remote memory read: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(Error::Upstream(format!(
+                "remote memory response exceeded {max_bytes} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_error_preview(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if chunk.len() > remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+        if buf.len() >= max_bytes {
+            truncated = true;
+            break;
+        }
+    }
+    let mut s = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        s.push_str("...[truncated]");
+    }
+    s
+}
+
 async fn decode<R: DeserializeOwned>(resp: reqwest::Response) -> Result<R> {
+    decode_with_cap(resp, MAX_RESPONSE_BYTES).await
+}
+
+async fn decode_with_cap<R: DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<R> {
     let status = resp.status();
+    if status.is_redirection() {
+        return Err(Error::Upstream(format!(
+            "remote memory unexpected redirect {status}"
+        )));
+    }
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_error_preview(resp, MAX_ERROR_BODY_BYTES).await;
         return Err(Error::Upstream(format!("remote memory {status}: {body}")));
     }
-    resp.json::<R>()
-        .await
+    let bytes = read_body_capped(resp, max_bytes).await?;
+    serde_json::from_slice::<R>(&bytes)
         .map_err(|e| Error::Upstream(format!("remote memory decode: {e}")))
 }
 
@@ -356,5 +420,61 @@ mod tests {
             ),
             "http://host:7700/api/v1/workspaces/w%2F..%2Fadmin%3Fx%3D1%23f/memories/a%2Fb%3Fc%3D2"
         );
+    }
+
+    #[tokio::test]
+    async fn refuses_redirects_without_following() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = RemoteClient::with_timeouts(
+            format!("http://{addr}"),
+            "secret-tok".into(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        let err = client.get("ws", "m1").await.unwrap_err();
+        assert!(matches!(err, Error::Upstream(_)), "{err:?}");
+        assert!(err.to_string().contains("redirect"), "{err}");
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_response_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let payload = vec![b'a'; 2048];
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&payload).await;
+            }
+        });
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap();
+        let err = decode_with_cap::<serde_json::Value>(resp, 512)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Upstream(_)), "{err:?}");
+        assert!(err.to_string().contains("512 byte limit"), "{err}");
+        let _ = server.await;
     }
 }

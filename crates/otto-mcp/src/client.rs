@@ -138,11 +138,16 @@ impl StderrTail {
     fn spawn(mut stderr: tokio::process::ChildStderr, env: &BTreeMap<String, String>) -> Self {
         use tokio::io::AsyncReadExt;
         let (done, drained) = tokio::sync::watch::channel(false);
+        // Short values ("1", "true") would redact ordinary words. Sort longest
+        // first so a short secret (e.g. "prod") never partially redacts a longer
+        // one ("prod-9f8e7d6c") and leaves the suffix exposed.
+        let mut secrets: Vec<String> = env.values().filter(|v| v.len() >= 4).cloned().collect();
+        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        secrets.dedup();
         let tail = Self {
             buf: Default::default(),
             drained,
-            // Short values ("1", "true") would redact ordinary words.
-            secrets: std::sync::Arc::new(env.values().filter(|v| v.len() >= 4).cloned().collect()),
+            secrets: std::sync::Arc::new(secrets),
         };
         let buf = std::sync::Arc::clone(&tail.buf);
         tokio::spawn(async move {
@@ -687,26 +692,46 @@ async fn open_stdio(
 /// server they named blocked a legitimate workflow (desktop apps and dev
 /// servers expose MCP on localhost) without stopping anyone. A HOSTNAME keeps
 /// the full connect-time guard, so a rebinding name still cannot pivot inward.
+fn local_http_client() -> Result<reqwest::Client, String> {
+    static LOCAL_HTTP: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    LOCAL_HTTP
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                // A corporate proxy cannot reach this machine's loopback/LAN.
+                .no_proxy()
+                .timeout(OP_TIMEOUT)
+                .redirect(same_origin_redirects(true))
+                .build()
+                .map_err(|e| format!("http client: {e}"))
+        })
+        .clone()
+}
+
+fn guarded_http_client() -> Result<reqwest::Client, String> {
+    static GUARDED_HTTP: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    GUARDED_HTTP
+        .get_or_init(|| {
+            otto_netguard::guarded_client_builder()
+                .timeout(OP_TIMEOUT)
+                .redirect(same_origin_redirects(false))
+                .build()
+                .map_err(|e| format!("http client: {e}"))
+        })
+        .clone()
+}
+
 async fn http_client_for(url: &str) -> Result<reqwest::Client, String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid url: {e}"))?;
     if otto_netguard::is_explicit_local_target(&parsed) {
-        return reqwest::Client::builder()
-            // A corporate proxy cannot reach this machine's loopback/LAN.
-            .no_proxy()
-            .timeout(OP_TIMEOUT)
-            .redirect(same_origin_redirects(true))
-            .build()
-            .map_err(|e| format!("http client: {e}"));
+        return local_http_client();
     }
     // Up front for a clean error (and to vet an IP-literal host); the guarded
     // resolver then vets every name AT CONNECT TIME — the addresses it checks
     // are the ones dialled, so DNS cannot rebind between check and connect.
     otto_netguard::check_url(url).await?;
-    otto_netguard::guarded_client_builder()
-        .timeout(OP_TIMEOUT)
-        .redirect(same_origin_redirects(false))
-        .build()
-        .map_err(|e| format!("http client: {e}"))
+    guarded_http_client()
 }
 
 /// SSRF-validate the URL, build the client and initialize.
@@ -2234,7 +2259,7 @@ done
     }
 
     fn stdio_client_with(extra: &[(&str, String)]) -> McpClient {
-        let mut env = BTreeMap::new();
+        let mut env: BTreeMap<String, String> = BTreeMap::new();
         env.insert("LC_ALL".into(), "C".into());
         env.insert(
             "PATH".into(),
@@ -2384,6 +2409,31 @@ done
             spawns(&log),
             1,
             "fallback must reuse the existing stdio process"
+        );
+    }
+
+    #[test]
+    fn stderr_tail_redacts_longer_secret_before_shorter_prefix() {
+        let mut env: BTreeMap<String, String> = BTreeMap::new();
+        env.insert("API_ENV".into(), "prod".into());
+        env.insert("API_TOKEN".into(), "prod-9f8e7d6c".into());
+        let mut secrets: Vec<String> = env.values().filter(|v| v.len() >= 4).cloned().collect();
+        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        secrets.dedup();
+        let (_tx, drained) = tokio::sync::watch::channel(true);
+        let tail = StderrTail {
+            buf: std::sync::Arc::new(std::sync::Mutex::new(
+                b"auth failed token=prod-9f8e7d6c env=prod"
+                    .iter()
+                    .copied()
+                    .collect(),
+            )),
+            drained,
+            secrets: std::sync::Arc::new(secrets),
+        };
+        assert_eq!(
+            tail.render().as_deref(),
+            Some("auth failed token=[redacted] env=[redacted]")
         );
     }
 }

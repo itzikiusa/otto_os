@@ -41,45 +41,74 @@ pub async fn ensure_path_in_workspace(
     }
     // A path that does not exist yet is judged by its deepest existing
     // ancestor (canonical) plus the rest — so it may not climb out with `..`.
-    let canonicalized = std::fs::canonicalize(path);
-    if canonicalized.is_err() && path.components().any(|c| c == Component::ParentDir) {
+    // Offload synchronous `std::fs::canonicalize` / `is_dir` probes off the Tokio worker.
+    let expanded_owned = expanded.clone();
+    let ws_root_owned = ws_root.to_string();
+    let repos_owned: Vec<(String, String)> = repos.to_vec();
+    let (parent_dir_missing, existed, target, root, matched_repo, is_existing_dir) =
+        tokio::task::spawn_blocking(move || {
+            let path = Path::new(&expanded_owned);
+            let canonicalized = std::fs::canonicalize(path);
+            let parent_dir_missing =
+                canonicalized.is_err() && path.components().any(|c| c == Component::ParentDir);
+            let existed = canonicalized.is_ok();
+            let target = match canonicalized {
+                Ok(p) => p,
+                Err(_) => {
+                    let mut base = path.to_path_buf();
+                    let mut rest = Vec::new();
+                    let canon = loop {
+                        if let Ok(c) = std::fs::canonicalize(&base) {
+                            break c;
+                        }
+                        match (base.file_name().map(|n| n.to_os_string()), base.parent()) {
+                            (Some(name), Some(parent)) => {
+                                rest.push(name);
+                                base = parent.to_path_buf();
+                            }
+                            _ => break base,
+                        }
+                    };
+                    rest.iter().rev().fold(canon, |acc, n| acc.join(n))
+                }
+            };
+            let root = std::fs::canonicalize(&ws_root_owned)
+                .unwrap_or_else(|_| PathBuf::from(&ws_root_owned));
+            let target_s = target.to_string_lossy().into_owned();
+            let matched_repo = match_repo_path(&target_s, &repos_owned).is_some();
+            let is_existing_dir = existing_host_folder(path, existed, &target);
+            (
+                parent_dir_missing,
+                existed,
+                target,
+                root,
+                matched_repo,
+                is_existing_dir,
+            )
+        })
+        .await
+        .map_err(|e| otto_core::Error::Internal(format!("resolve workflow dir join: {e}")))?;
+    let _ = existed;
+    if parent_dir_missing {
         return Err(run_location_error(
             allow_existing_host_folder,
             format!("working directory '{raw}' may not contain '..'"),
             ws_root,
         ));
     }
-    let existed = canonicalized.is_ok();
-    let target = match canonicalized {
-        Ok(p) => p,
-        Err(_) => {
-            let mut base = path.to_path_buf();
-            let mut rest = Vec::new();
-            let canon = loop {
-                if let Ok(c) = std::fs::canonicalize(&base) {
-                    break c;
-                }
-                match (base.file_name().map(|n| n.to_os_string()), base.parent()) {
-                    (Some(name), Some(parent)) => {
-                        rest.push(name);
-                        base = parent.to_path_buf();
-                    }
-                    _ => break base,
-                }
-            };
-            rest.iter().rev().fold(canon, |acc, n| acc.join(n))
-        }
-    };
-    let root = std::fs::canonicalize(ws_root).unwrap_or_else(|_| PathBuf::from(ws_root));
-    if target.starts_with(&root) {
+    if target.starts_with(&root) || matched_repo {
         return Ok(());
     }
     let target_s = target.to_string_lossy().into_owned();
-    if match_repo_path(&target_s, repos).is_some() {
-        return Ok(());
-    }
     if let Some(main) = git_main_worktree(&target_s).await {
-        if match_repo_path(&main, repos).is_some() {
+        let repos_owned: Vec<(String, String)> = repos.to_vec();
+        let main_matched =
+            tokio::task::spawn_blocking(move || match_repo_path(&main, &repos_owned).is_some())
+                .await
+                .map_err(|e| {
+                    otto_core::Error::Internal(format!("match worktree repo join: {e}"))
+                })?;
+        if main_matched {
             return Ok(());
         }
     }
@@ -88,7 +117,7 @@ pub async fn ensure_path_in_workspace(
     // in a registered repo or the workspace root above. `/` stays refused
     // here; session spawn has its own cwd guard for `$HOME` and Otto's data
     // dir.
-    if allow_existing_host_folder && existing_host_folder(path, existed, &target) {
+    if allow_existing_host_folder && is_existing_dir {
         return Ok(());
     }
     Err(run_location_error(

@@ -12,6 +12,8 @@ import { toastError } from '../../toastError';
 import { saveFlag } from '../dbPrefs.svelte';
 import type { DatabaseStore } from '../database.svelte';
 
+const SCHEMA_COLLATOR = new Intl.Collator();
+
 /** The DatabaseStore members this part reads and calls (its whole contract with the façade). */
 export type SchemaTreeHost = Pick<
   DatabaseStore,
@@ -378,7 +380,7 @@ export class DbSchemaTreeStore {
     const cur = this.loadPins();
     const next = cur.some((p) => p.id === node.id)
       ? cur.filter((p) => p.id !== node.id)
-      : [...cur, { id: node.id, label: node.label, kind: node.kind, has_children: node.has_children }].sort((a, b) => a.label.localeCompare(b.label));
+      : [...cur, { id: node.id, label: node.label, kind: node.kind, has_children: node.has_children }].sort((a, b) => SCHEMA_COLLATOR.compare(a.label, b.label));
     const key = this.pinKey();
     try {
       if (key) localStorage.setItem(key, JSON.stringify(next));
@@ -516,8 +518,7 @@ export class DbSchemaTreeStore {
     for (const kids of folderKids) {
       for (const k of kids) pushNode(k);
     }
-    const collator = new Intl.Collator();
-    out.sort((a, b) => collator.compare(a.label, b.label));
+    out.sort((a, b) => SCHEMA_COLLATOR.compare(a.label, b.label));
     this.db.builderTablesCache.set(dbPath, out);
     this.db.builderTablesCache = new Map(this.db.builderTablesCache);
     return out;

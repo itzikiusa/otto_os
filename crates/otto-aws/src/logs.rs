@@ -246,12 +246,17 @@ pub fn validate_insights(req: &InsightsReq) -> Result<()> {
         ));
     }
     no_control("query", &req.query.replace(['\n', '\r'], " "), 10_000)?;
+    if req.start < 0 {
+        return Err(Error::Invalid(
+            "the time range start must be a non-negative Unix timestamp".into(),
+        ));
+    }
     if req.end <= req.start {
         return Err(Error::Invalid(
             "the time range is empty — the end must be after the start".into(),
         ));
     }
-    if req.end - req.start > INSIGHTS_MAX_RANGE_MS {
+    if req.end.saturating_sub(req.start) > INSIGHTS_MAX_RANGE_MS {
         return Err(Error::Invalid(
             "the Insights time range is capped at 31 days — narrow it (every scanned byte is billed)"
                 .into(),
@@ -891,5 +896,16 @@ mod tests {
             .contains("31 days"));
         assert!(validate_query_id("12ab-34cd").is_ok());
         assert!(validate_query_id("x y").is_err());
+
+        // Overflow / negative start timestamps must fail cleanly without panic or wraparound.
+        for (start, end) in [(i64::MIN, 1), (-1, i64::MAX), (-1000, 0)] {
+            let mut bad = ok.clone();
+            bad.start = start;
+            bad.end = end;
+            assert!(
+                matches!(validate_insights(&bad), Err(Error::Invalid(_))),
+                "({start}, {end}) must be rejected"
+            );
+        }
     }
 }

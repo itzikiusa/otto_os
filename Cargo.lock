@@ -4358,6 +4358,7 @@ dependencies = [
  "serde_json",
  "shell-words",
  "sqlx",
+ "tempfile",
  "tokio",
  "tower",
  "tracing",
@@ -4903,6 +4904,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -4944,6 +4946,7 @@ version = "0.7.0"
 dependencies = [
  "bytes",
  "libc",
+ "memchr",
  "otto-core",
  "portable-pty",
  "regex",
@@ -5001,6 +5004,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "futures-util",
  "hmac",
  "http",
  "objc2",
@@ -5040,6 +5044,7 @@ dependencies = [
  "hex",
  "ignore",
  "libc",
+ "memchr",
  "otto-core",
  "otto-netguard",
  "otto-sandbox",
@@ -5414,6 +5419,7 @@ dependencies = [
  "axum",
  "axum-server",
  "dirs",
+ "futures-util",
  "libc",
  "otto-agent-protocol",
  "otto-core",

@@ -354,14 +354,14 @@ pub async fn import_curl(
 // Postman account sync
 // ===========================================================================
 
-/// Keychain ref holding the user's Postman API key (blob key `api_key`) when
-/// they opt into "remember" — resyncs then need no key re-entry.
+/// Keychain ref prefix holding a user's Postman API key (blob key `api_key`)
+/// when they opt into "remember" — scoped per user so one user's key is never
+/// loaded or overwritten by another user.
 const POSTMAN_SECRET_REF: &str = "apiclient-postman";
 
-/// Hard cap on fetched collections/environments per sync — the Postman API is
-/// rate-limited (~60 req/min on free plans; one call per item), so an
-/// unbounded account would stall the request and burn the quota.
-const POSTMAN_SYNC_MAX: usize = 200;
+fn postman_secret_ref(user_id: &str) -> String {
+    format!("{POSTMAN_SECRET_REF}-{user_id}")
+}
 
 #[derive(Debug, Deserialize)]
 pub struct PostmanSyncReq {
@@ -373,11 +373,7 @@ pub struct PostmanSyncReq {
     pub remember: bool,
 }
 
-#[derive(Debug, serde::Serialize)]
-pub struct PostmanSyncFailure {
-    pub name: String,
-    pub error: String,
-}
+pub use otto_apiclient::postman::PostmanSyncFailure;
 
 #[derive(Debug, serde::Serialize)]
 pub struct PostmanSyncResult {
@@ -391,42 +387,10 @@ pub struct PostmanSyncResult {
     pub remembered: bool,
 }
 
-/// One authenticated GET against the Postman API, JSON-decoded. Errors carry
-/// the Postman error message when the body has one (their 4xx bodies do).
-async fn postman_get(client: &reqwest::Client, key: &str, url: &str) -> Result<Value, String> {
-    // The API key rides the request header — refuse anything but TLS so an
-    // interpolated uid can never downgrade the transport.
-    if !url.starts_with("https://") {
-        return Err("postman api url must be https".into());
-    }
-    let resp = client
-        .get(url)
-        .header("x-api-key", key)
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
-    let status = resp.status();
-    let body: Value = resp.json().await.unwrap_or(Value::Null);
-    if !status.is_success() {
-        let msg = body
-            .pointer("/error/message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        return Err(if msg.is_empty() {
-            format!("HTTP {status}")
-        } else {
-            format!("HTTP {status}: {msg}")
-        });
-    }
-    Ok(body)
-}
-
 /// `POST /workspaces/{wid}/api-client/postman/sync` — fetch EVERY collection
 /// and environment from the user's Postman ACCOUNT (api.getpostman.com) in one
-/// shot, so nothing has to be exported file-by-file. Returns the raw Postman
-/// documents; the UI funnels them through its existing import pipeline (same
-/// mapping as file import — one parser, no drift). The fixed public host is
-/// daemon-chosen (never user input), so the SSRF guard does not apply.
+/// shot. Returns the raw Postman documents; the UI funnels them through its
+/// existing import pipeline.
 pub async fn postman_sync(
     Path(wid): Path<Id>,
     State(ctx): State<ServerCtx>,
@@ -435,8 +399,9 @@ pub async fn postman_sync(
 ) -> ApiResult<Json<PostmanSyncResult>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
 
-    // Resolve the key: explicit in the request, else the remembered one.
-    let stored = api_secrets::load_blob_async(&ctx.secrets, POSTMAN_SECRET_REF).await;
+    // Resolve the key: explicit in the request, else this user's remembered one.
+    let secret_ref = postman_secret_ref(&user.id);
+    let stored = api_secrets::load_blob_async(&ctx.secrets, &secret_ref).await;
     let key = match req
         .api_key
         .as_deref()
@@ -451,93 +416,23 @@ pub async fn postman_sync(
         })?,
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| ApiError(Error::Internal(format!("http client: {e}"))))?;
-
-    // Listing first — an invalid key fails fast here with Postman's message.
-    let listing = postman_get(&client, &key, "https://api.getpostman.com/collections")
+    let export = otto_apiclient::postman::sync_account(&key)
         .await
-        .map_err(|e| ApiError(Error::Upstream(format!("Postman API: {e}"))))?;
-
-    let mut collections = Vec::new();
-    let mut environments = Vec::new();
-    let mut failed = Vec::new();
-
-    let listed = listing["collections"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if listed.len() > POSTMAN_SYNC_MAX {
-        failed.push(PostmanSyncFailure {
-            name: format!("(cap) {} more collections", listed.len() - POSTMAN_SYNC_MAX),
-            error: format!("sync fetches at most {POSTMAN_SYNC_MAX} per run"),
-        });
-    }
-    let fetch_batch = |listed: Vec<Value>, kind: &'static str, field: &'static str| {
-        let (client, key) = (client.clone(), key.clone());
-        async move {
-            use futures_util::stream::{self, StreamExt};
-            let mut ok = Vec::new();
-            let mut err = Vec::new();
-            let futs = listed.into_iter().take(POSTMAN_SYNC_MAX).map(|item| {
-                let uid = item["uid"].as_str().unwrap_or_default().to_string();
-                let name = item["name"].as_str().unwrap_or(&uid).to_string();
-                let (client, key) = (client.clone(), key.clone());
-                async move {
-                    let url = format!("https://api.getpostman.com/{kind}/{uid}");
-                    (name, postman_get(&client, &key, &url).await)
-                }
-            });
-            let mut s = stream::iter(futs).buffer_unordered(8);
-            while let Some((name, res)) = s.next().await {
-                match res {
-                    Ok(mut v) => match v.get_mut(field) {
-                        Some(x) => ok.push(x.take()),
-                        None => err.push(PostmanSyncFailure {
-                            name,
-                            error: format!("response had no '{field}'"),
-                        }),
-                    },
-                    Err(error) => err.push(PostmanSyncFailure { name, error }),
-                }
-            }
-            (ok, err)
-        }
-    };
-    let (cols, col_err) = fetch_batch(listed, "collections", "collection").await;
-    collections.extend(cols);
-    failed.extend(col_err);
-    match postman_get(&client, &key, "https://api.getpostman.com/environments").await {
-        Ok(listing) => {
-            let listed = listing["environments"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            let (envs, env_err) = fetch_batch(listed, "environments", "environment").await;
-            environments.extend(envs);
-            failed.extend(env_err);
-        }
-        Err(error) => failed.push(PostmanSyncFailure {
-            name: "(environments)".into(),
-            error,
-        }),
-    }
+        .map_err(|e| ApiError(Error::Upstream(e)))?;
 
     // Remember the key only after it proved valid (the listing succeeded).
     let mut remembered = stored.contains_key("api_key");
     if req.remember && req.api_key.is_some() {
         let mut blob = BTreeMap::new();
         blob.insert("api_key".to_string(), key);
-        api_secrets::store_blob_async(&ctx.secrets, POSTMAN_SECRET_REF, &blob).await?;
+        api_secrets::store_blob_async(&ctx.secrets, &secret_ref, &blob).await?;
         remembered = true;
     }
 
     Ok(Json(PostmanSyncResult {
-        collections,
-        environments,
-        failed,
+        collections: export.collections,
+        environments: export.environments,
+        failed: export.failed,
         remembered,
     }))
 }
@@ -622,6 +517,9 @@ pub async fn oauth2_token(
     Json(req): Json<OAuth2TokenReq>,
 ) -> ApiResult<Json<Value>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
+    otto_netguard::precheck_url_allow_local(&req.token_url)
+        .and_then(|()| otto_netguard::require_tls_or_loopback(&req.token_url))
+        .map_err(|m| ApiError(Error::Invalid(m)))?;
 
     // Secret ↔ host binding: a stored client_secret / password /
     // refresh_token belongs to the token endpoint saved on its request — the

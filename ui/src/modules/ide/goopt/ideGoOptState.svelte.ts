@@ -162,6 +162,7 @@ class IdeGoOptState {
     this.profiles = (this.profiles ?? []).filter((p) => p.id !== id);
     if (this.view.profileId === id) {
       this.profileView = null;
+      this.profileLoading = false;
       this.#viewKey = '';
       this.#viewSeq++;
       this.patch({ profileId: null, sampleIndex: null, flameZoom: [] });

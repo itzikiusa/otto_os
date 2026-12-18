@@ -233,7 +233,9 @@ impl TelegramAdapter {
         resp: reqwest::Response,
     ) -> anyhow::Result<TgResponse<T>> {
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| self.scrub(e))?;
+        let bytes = otto_netguard::read_bytes_capped(resp, crate::slack::CHANNEL_BODY_CAP)
+            .await
+            .map_err(|e| anyhow::anyhow!(redact_token(e, &self.token)))?;
         match serde_json::from_slice::<TgResponse<T>>(&bytes) {
             Ok(mut tg) => {
                 if !status.is_success() && tg.ok {
@@ -715,18 +717,22 @@ async fn poll_once(
         }
     };
 
-    let tg: TgResponse<Vec<TgUpdate>> = match resp.json().await {
-        Ok(v) => v,
-        Err(e) => {
-            if cancel.load(Ordering::Relaxed) {
-                return Poll::Cancelled;
+    let tg: TgResponse<Vec<TgUpdate>> =
+        match otto_netguard::read_bytes_capped(resp, crate::slack::CHANNEL_BODY_CAP)
+            .await
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Poll::Cancelled;
+                }
+                let why = redact_token(&e, token);
+                error!("telegram getUpdates parse: {why}");
+                health.failed(&format!("Unreadable reply from Telegram: {why}"), false);
+                return Poll::Failed;
             }
-            let why = redact_token(&e, token);
-            error!("telegram getUpdates parse: {why}");
-            health.failed(&format!("Unreadable reply from Telegram: {why}"), false);
-            return Poll::Failed;
-        }
-    };
+        };
 
     // A respawn (config edit / disable) may have cancelled us while the
     // request was held open: hand these updates to the next generation

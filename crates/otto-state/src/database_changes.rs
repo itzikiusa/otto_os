@@ -339,29 +339,29 @@ impl DatabaseChangesRepo {
         self.attempts(&old.id).await
     }
     pub async fn attempts(&self, id: &str) -> Result<Vec<ChangeAttempt>> {
-        Ok(
-            sqlx::query(
-                "SELECT * FROM database_change_attempts WHERE change_id=? ORDER BY ordinal",
-            )
-            .bind(id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db)?
-            .into_iter()
-            .map(|r| ChangeAttempt {
-                id: r.get("id"),
-                change_id: r.get("change_id"),
-                connection_id: r.get("connection_id"),
-                node: r.get("node"),
-                state: r.get("state"),
-                executor_id: r.get("executor_id"),
-                ordinal: r.get("ordinal"),
-                summary: r.get("summary"),
-                started_at: r.get("started_at"),
-                finished_at: r.get("finished_at"),
-            })
-            .collect(),
+        Ok(sqlx::query(
+            "SELECT id, change_id, connection_id, node, state, executor_id, \
+                        ordinal, summary, started_at, finished_at \
+                 FROM database_change_attempts WHERE change_id=? ORDER BY ordinal",
         )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?
+        .into_iter()
+        .map(|r| ChangeAttempt {
+            id: r.get("id"),
+            change_id: r.get("change_id"),
+            connection_id: r.get("connection_id"),
+            node: r.get("node"),
+            state: r.get("state"),
+            executor_id: r.get("executor_id"),
+            ordinal: r.get("ordinal"),
+            summary: r.get("summary"),
+            started_at: r.get("started_at"),
+            finished_at: r.get("finished_at"),
+        })
+        .collect())
     }
     pub async fn start_attempt(&self, id: &str) -> Result<()> {
         let n=sqlx::query("UPDATE database_change_attempts SET state='running',started_at=? WHERE id=? AND state='queued' AND EXISTS(SELECT 1 FROM database_changes c WHERE c.id=change_id AND c.status='running' AND c.cancellation_requested=0)")

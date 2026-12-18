@@ -41,9 +41,9 @@ const MAX_REMEMBERED: usize = 200;
 
 /// label → route of every open pop-out.
 static OPEN: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
-/// Serializes read-modify-write persistence on `popouts.json` across debounced
-/// async `schedule_save` tasks and main-thread close requests.
-static STORE_LOCK: Mutex<()> = Mutex::new(());
+/// Serializes and caches `popouts.json` across debounced async `schedule_save`
+/// tasks and main-thread reads/close requests.
+static STORE_LOCK: Mutex<Option<(PathBuf, Store)>> = Mutex::new(None);
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
 static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -140,8 +140,11 @@ fn save_store_at(path: &std::path::Path, s: &Store) {
 }
 
 fn remember_at(path: &std::path::Path, route: &str, frame: WinFrame) {
-    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut s = load_store_at(path);
+    let mut guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.as_ref().is_none_or(|(p, _)| p != path) {
+        *guard = Some((path.to_path_buf(), load_store_at(path)));
+    }
+    let (_, s) = guard.as_mut().expect("cached popout store initialized");
     s.frames.insert(route.to_string(), frame);
     s.order.retain(|r| r != route);
     s.order.push(route.to_string());
@@ -149,7 +152,7 @@ fn remember_at(path: &std::path::Path, route: &str, frame: WinFrame) {
         let old = s.order.remove(0);
         s.frames.remove(&old);
     }
-    save_store_at(path, &s);
+    save_store_at(path, s);
 }
 
 fn remember(route: &str, frame: WinFrame) {
@@ -157,8 +160,15 @@ fn remember(route: &str, frame: WinFrame) {
 }
 
 fn remembered(route: &str) -> Option<WinFrame> {
-    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    load_store_at(&store_path()).frames.get(route).cloned()
+    let path = store_path();
+    let mut guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.as_ref().is_none_or(|(p, _)| p != &path) {
+        let loaded = load_store_at(&path);
+        *guard = Some((path, loaded));
+    }
+    guard
+        .as_ref()
+        .and_then(|(_, s)| s.frames.get(route).cloned())
 }
 
 /// Capture the live frame even on a close request. The editor may still
@@ -195,7 +205,16 @@ pub fn schedule_save(app: &AppHandle, label: &str) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(400)).await;
         if SAVE_GEN.load(Ordering::SeqCst) == gen {
-            save_frame(&app, &label);
+            let route = with_open(|o| o.get(&label).cloned());
+            let frame = app.get_window(&label).as_ref().and_then(live_frame);
+            if let (Some(route), Some(frame)) = (route, frame) {
+                if !frame.fullscreen {
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        remember(&route, frame);
+                    })
+                    .await;
+                }
+            }
         }
     });
 }

@@ -89,6 +89,35 @@ pub struct UsageAttrRow {
     pub provider_session_id: Option<String>,
 }
 
+/// Minimal read-only projection for the admin sessions overview
+/// (`GET /api/v1/admin/sessions`) — avoids decoding `meta_json` per row.
+#[derive(Debug, Clone)]
+pub struct AdminSessionOverviewRow {
+    pub id: String,
+    pub created_at: String,
+    pub workspace_id: String,
+    pub created_by: String,
+    pub kind: String,
+    pub provider: String,
+    pub title: String,
+    pub status: String,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for AdminSessionOverviewRow {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> std::result::Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            created_at: row.try_get("created_at")?,
+            workspace_id: row.try_get("workspace_id")?,
+            created_by: row.try_get("created_by")?,
+            kind: row.try_get("kind")?,
+            provider: row.try_get("provider")?,
+            title: row.try_get("title")?,
+            status: row.try_get("status")?,
+        })
+    }
+}
+
 /// Which rows a filtered listing may see in ONE workspace: all of them (root /
 /// workspace Admin) or only `owner`'s (the owner-scoped non-admin view, #L1).
 #[derive(Debug, Clone)]
@@ -427,6 +456,86 @@ impl SessionsRepo {
             .await
             .map_err(dberr("session"))?;
         row_to_session(&r)
+    }
+
+    /// Batch-fetch sessions by id in chunked `WHERE id IN (...)` queries, keyed
+    /// by session id. Missing ids are omitted.
+    pub async fn get_many(&self, ids: &[Id]) -> Result<std::collections::HashMap<Id, Session>> {
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in ids.chunks(ID_CHUNK) {
+            let mut q =
+                sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT * FROM sessions WHERE id IN (");
+            let mut sep = q.separated(", ");
+            for id in chunk {
+                sep.push_bind(id.clone());
+            }
+            q.push(")");
+            let rows = q
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("sessions get_many"))?;
+            for r in &rows {
+                let s = row_to_session(r)?;
+                out.insert(s.id.clone(), s);
+            }
+        }
+        Ok(out)
+    }
+
+    /// One keyset-paged slice of sessions for the admin overview, newest first
+    /// by `(created_at DESC, id DESC)`, projected without `meta_json`.
+    /// Split into 4 index-friendly branches matching `idx_sessions_unarch_created_id`
+    /// and `idx_sessions_created_id`.
+    pub async fn list_admin_page(
+        &self,
+        include_archived: bool,
+        after: Option<(&str, &str)>,
+        limit: i64,
+    ) -> Result<Vec<AdminSessionOverviewRow>> {
+        let rows = match (include_archived, after) {
+            (false, None) => sqlx::query_as::<_, AdminSessionOverviewRow>(
+                "SELECT id, created_at, workspace_id, created_by, kind, provider, title, status \
+                     FROM sessions WHERE archived = 0 \
+                     ORDER BY created_at DESC, id DESC LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await,
+            (false, Some((at, id))) => sqlx::query_as::<_, AdminSessionOverviewRow>(
+                "SELECT id, created_at, workspace_id, created_by, kind, provider, title, status \
+                     FROM sessions WHERE archived = 0 AND (created_at, id) < (?, ?) \
+                     ORDER BY created_at DESC, id DESC LIMIT ?",
+            )
+            .bind(at)
+            .bind(id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await,
+            (true, None) => sqlx::query_as::<_, AdminSessionOverviewRow>(
+                "SELECT id, created_at, workspace_id, created_by, kind, provider, title, status \
+                     FROM sessions \
+                     ORDER BY created_at DESC, id DESC LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await,
+            (true, Some((at, id))) => sqlx::query_as::<_, AdminSessionOverviewRow>(
+                "SELECT id, created_at, workspace_id, created_by, kind, provider, title, status \
+                     FROM sessions WHERE (created_at, id) < (?, ?) \
+                     ORDER BY created_at DESC, id DESC LIMIT ?",
+            )
+            .bind(at)
+            .bind(id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await,
+        }
+        .map_err(dberr("admin sessions overview"))?;
+        Ok(rows)
     }
 
     pub async fn list_by_workspace(&self, ws: &Id) -> Result<Vec<Session>> {

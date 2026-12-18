@@ -39,10 +39,10 @@ class CanvasStore {
   listError = $state<string | null>(null);
 
   currentId = $state<string | null>(null);
-  scene = $state<Scene | null>(null);
+  scene = $state.raw<Scene | null>(null);
   /** Raw parsed doc for the open scene — Excalidraw `{elements,appState,files}`
    *  (the embedded editor reads this for initialData and writes it back). */
-  rawDoc = $state<unknown>(null);
+  rawDoc = $state.raw<unknown>(null);
   /** The managed Otto session backing this scene's agent generation — resumed
    *  across "Ask AI" turns so the agent keeps refining the SAME source file. */
   sessionId = $state<string | null>(null);

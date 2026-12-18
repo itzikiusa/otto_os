@@ -243,10 +243,10 @@
     void previous;
     void follow;
     void timestamps;
-    const active = isPageActive();
-    if (!active && follow) {
+    if (follow && !isPageActive()) {
       abort?.abort();
       abort = null;
+      streaming = false;
       return;
     }
     untrack(() => void start());

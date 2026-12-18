@@ -1,6 +1,7 @@
 //! RFC 6455 loopback WebSocket client and `node --inspect-brk=127.0.0.1:0` process spawner
 //! for the built-in Node.js / V8 Inspector-to-DAP bridge.
 
+use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::time::Duration;
 
@@ -21,13 +22,26 @@ const MAX_HANDSHAKE_LINES: usize = 64;
 const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
 const MAX_DISCOVER_BYTES: u64 = 1024 * 1024;
 
+const MAX_PENDING_PONGS: usize = 16;
+
+/// Event produced by cancel-safe [`InspectorWs::next_event`].
+pub(super) enum CdpEvent {
+    Json(Value),
+    /// A WebSocket Ping arrived; its Pong payload is queued in `pending_pongs`
+    /// and must be flushed outside `select!` via [`InspectorWs::flush_pongs`].
+    Ping,
+}
+
 pub(super) struct InspectorWs {
     reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
     writer: tokio::net::tcp::OwnedWriteHalf,
     /// Bytes read but not yet framed, and the fragments of the message being
-    /// assembled: kept here so a cancelled [`Self::next_json`] loses nothing.
+    /// assembled: kept here so a cancelled [`Self::next_event`] loses nothing.
     rx: Vec<u8>,
     message: Vec<u8>,
+    /// Queued Pong payloads buffered during cancel-safe reads so `next_event`
+    /// never writes to `writer` inside `tokio::select!`.
+    pending_pongs: VecDeque<Vec<u8>>,
 }
 
 impl InspectorWs {
@@ -96,6 +110,7 @@ impl InspectorWs {
                         writer,
                         rx: Vec::new(),
                         message: Vec::new(),
+                        pending_pongs: VecDeque::new(),
                     });
                 }
             }
@@ -108,7 +123,15 @@ impl InspectorWs {
             .map_err(|_| Error::Upstream("V8 inspector handshake timed out".into()))?
     }
 
+    pub async fn flush_pongs(&mut self) -> io::Result<()> {
+        while let Some(payload) = self.pending_pongs.pop_front() {
+            Self::write_masked_frame(&mut self.writer, 0x8a, &payload).await?;
+        }
+        Ok(())
+    }
+
     pub async fn send_json(&mut self, val: &Value) -> io::Result<()> {
+        self.flush_pongs().await?;
         let payload = serde_json::to_vec(val)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
         Self::write_masked_frame(&mut self.writer, 0x81, &payload).await
@@ -143,16 +166,21 @@ impl InspectorWs {
         writer.flush().await
     }
 
-    /// Next CDP message, `None` once the inspector closes. Cancel-safe: the bridge
-    /// polls it inside `select!`, and a frame split across TCP reads stays buffered
-    /// when another branch wins (dropping it mid-frame desynced the stream, so the
-    /// bridge never saw `Debugger.paused` and the debuggee hung at its first break).
-    pub async fn next_json(&mut self) -> io::Result<Option<Value>> {
+    /// Next CDP event, `None` once the inspector closes. Strictly cancel-safe:
+    /// only awaits `reader.read_buf` and never writes to `writer` (WebSocket
+    /// Pings are queued into `pending_pongs` and flushed outside `select!`).
+    pub async fn next_event(&mut self) -> io::Result<Option<CdpEvent>> {
         loop {
             while let Some((fin, opcode, payload)) = self.take_frame()? {
                 match opcode {
                     0x8 => return Ok(None),
-                    0x9 => Self::write_masked_frame(&mut self.writer, 0x8a, &payload).await?,
+                    0x9 => {
+                        if self.pending_pongs.len() >= MAX_PENDING_PONGS {
+                            self.pending_pongs.pop_front();
+                        }
+                        self.pending_pongs.push_back(payload);
+                        return Ok(Some(CdpEvent::Ping));
+                    }
                     0x0 | 0x1 => {
                         if self.message.len().saturating_add(payload.len())
                             > wire::MAX_MESSAGE_BYTES
@@ -166,9 +194,11 @@ impl InspectorWs {
                         self.message.extend_from_slice(&payload);
                         if fin {
                             let msg = std::mem::take(&mut self.message);
-                            return serde_json::from_slice(&msg).map(Some).map_err(|e| {
-                                io::Error::new(ErrorKind::InvalidData, format!("cdp json: {e}"))
-                            });
+                            return serde_json::from_slice(&msg)
+                                .map(|v| Some(CdpEvent::Json(v)))
+                                .map_err(|e| {
+                                    io::Error::new(ErrorKind::InvalidData, format!("cdp json: {e}"))
+                                });
                         }
                     }
                     _ => {}
@@ -177,6 +207,19 @@ impl InspectorWs {
             // `read_buf` is cancel-safe: no bytes are consumed unless it returns.
             if !matches!(self.reader.read_buf(&mut self.rx).await, Ok(n) if n > 0) {
                 return Ok(None);
+            }
+        }
+    }
+
+    /// Next CDP JSON message, buffering any incoming Pings without writing to
+    /// `writer` so `next_json` remains cancel-safe inside `select!`.
+    #[cfg(test)]
+    pub async fn next_json(&mut self) -> io::Result<Option<Value>> {
+        loop {
+            match self.next_event().await? {
+                Some(CdpEvent::Json(v)) => return Ok(Some(v)),
+                Some(CdpEvent::Ping) => continue,
+                None => return Ok(None),
             }
         }
     }
@@ -590,6 +633,61 @@ mod tests {
             "unexpected err: {err}"
         );
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn ping_buffered_in_cancel_safe_read_flushes_cleanly_before_outbound_json() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = BufReader::new(&mut sock);
+            let mut line = String::new();
+            while req.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .await
+                .unwrap();
+            // Send a Ping frame (`0x89`) with payload "hi".
+            sock.write_all(&[0x89, 2, b'h', b'i']).await.unwrap();
+            // Read back the client's Pong (`0x8a`) + outbound JSON text frame (`0x81`).
+            async fn read_masked_frame(sock: &mut TcpStream) -> (u8, Vec<u8>) {
+                let mut hdr = [0u8; 2];
+                sock.read_exact(&mut hdr).await.unwrap();
+                let opcode = hdr[0] & 0x0f;
+                assert_ne!(hdr[1] & 0x80, 0, "client frames must be masked");
+                let len = (hdr[1] & 0x7f) as usize;
+                let mut mask = [0u8; 4];
+                sock.read_exact(&mut mask).await.unwrap();
+                let mut data = vec![0u8; len];
+                sock.read_exact(&mut data).await.unwrap();
+                for (i, b) in data.iter_mut().enumerate() {
+                    *b ^= mask[i & 3];
+                }
+                (opcode, data)
+            }
+            let pong = read_masked_frame(&mut sock).await;
+            let text = read_masked_frame(&mut sock).await;
+            (pong, text)
+        });
+
+        let mut ws = InspectorWs::connect(port, "/x").await.unwrap();
+        // Cancel `next_json` after the Ping arrives (no JSON frame follows yet).
+        tokio::select! {
+            got = ws.next_json() => panic!("ping alone must not yield JSON: {got:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+        }
+        // Flushing outbound JSON must flush the buffered Pong first, cleanly framed.
+        ws.send_json(&serde_json::json!({"id": 1, "method": "Debugger.resume"}))
+            .await
+            .unwrap();
+        let ((pong_op, pong_body), (text_op, text_body)) = server.await.unwrap();
+        assert_eq!(pong_op, 0x0a);
+        assert_eq!(pong_body, b"hi");
+        assert_eq!(text_op, 0x01);
+        let parsed: Value = serde_json::from_slice(&text_body).unwrap();
+        assert_eq!(parsed["method"], "Debugger.resume");
     }
 }
 

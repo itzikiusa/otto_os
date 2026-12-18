@@ -454,15 +454,41 @@ impl DbViewerService {
         // mutations whatever the confirmation (they go through the reviewed-
         // change flow) — say so in the preview instead of failing at run time.
         if !spec.read_only {
+            let mut target_writes = vec![false; targets.len()];
+            for r in &runs {
+                if r.is_write {
+                    target_writes[r.target] = true;
+                }
+            }
+            let mut unique_guarded: Vec<&Id> = Vec::new();
+            let mut seen_guarded = std::collections::HashSet::new();
             for (ti, t) in targets.iter().enumerate() {
-                let writes = runs.iter().any(|r| r.target == ti && r.is_write);
+                if target_writes[ti]
+                    && !t.read_only
+                    && t.guarded
+                    && seen_guarded.insert(&t.connection_id)
+                {
+                    unique_guarded.push(&t.connection_id);
+                }
+            }
+            let enforced_flags =
+                futures_util::future::try_join_all(unique_guarded.iter().map(|cid| async move {
+                    Ok::<_, Error>((*cid, self.is_enforced(cid).await?))
+                }))
+                .await?;
+            let enforced_ids: std::collections::HashSet<&Id> = enforced_flags
+                .into_iter()
+                .filter_map(|(cid, enforced)| enforced.then_some(cid))
+                .collect();
+            for (ti, t) in targets.iter().enumerate() {
+                let writes = target_writes[ti];
                 if writes && t.read_only {
                     warnings.push(format!(
                         "{}: read-only connection — its writes are refused, and no \
                          confirmation lifts that (turn off Read-only in its settings)",
                         t.label
                     ));
-                } else if writes && t.guarded && self.is_enforced(&t.connection_id).await? {
+                } else if writes && t.guarded && enforced_ids.contains(&t.connection_id) {
                     warnings.push(format!(
                         "{}: access-enforced {} connection — its writes will be refused \
                          (production / read-only changes need an approved reviewed change)",

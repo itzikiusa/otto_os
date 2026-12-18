@@ -88,7 +88,7 @@
   let compareVersion = $state<number | null>(null);
   let focusRequest = $state<{ id: string; seq: number } | null>(null);
   let focusSeq = 0;
-  let copiedNode = $state<WorkflowNode | null>(null);
+  let copiedNode = $state.raw<WorkflowNode | null>(null);
   let histVer = $state(0);
   const history = new GraphHistory(50);
   const canUndo = $derived((void histVer, history.canUndo));
@@ -113,11 +113,13 @@
   }
 
   async function reloadTriggers(): Promise<void> {
+    const id = workflowId, seq = ++triggersSeq;
     triggersError = null;
     try {
-      triggers = await api.get<WorkflowTrigger[]>(`/workflows/${encodeURIComponent(workflowId)}/triggers`);
+      const next = await api.get<WorkflowTrigger[]>(`/workflows/${encodeURIComponent(id)}/triggers`);
+      if (seq === triggersSeq && workflowId === id) triggers = next;
     } catch (e) {
-      triggersError = loadErrorText(e);
+      if (seq === triggersSeq && workflowId === id) triggersError = loadErrorText(e);
     }
   }
   async function load(): Promise<void> {
@@ -469,9 +471,9 @@
   let versionsError = $state<string | null>(null);
   let versionsMoreError = $state<string | null>(null);
   let versionsLoadingMore = $state(false);
-  let versionsMore = $state(false), versionsSeq = 0;
+  let versionsMore = $state(false), versionsSeq = 0, triggersSeq = 0;
   const VERSION_PAGE = 30;
-  $effect(() => { void workflowId; versionsSeq++; });
+  $effect(() => { void workflowId; versionsSeq++; triggersSeq++; });
   async function openVersions(before?: number): Promise<void> {
     const targetId = workflowId, seq = ++versionsSeq;
     panel = 'versions'; versionsError = null;

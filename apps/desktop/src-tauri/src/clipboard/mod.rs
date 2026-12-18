@@ -289,7 +289,23 @@ fn spawn_saver() {
 }
 
 fn forget_images(dir: &Path, gone: &[Entry]) {
-    for e in gone.iter().filter(|e| e.kind == Kind::Image) {
+    let live_ids: std::collections::HashSet<String> = {
+        let g = STORE.lock().unwrap_or_else(|p| p.into_inner());
+        g.as_ref()
+            .filter(|s| s.dir == dir)
+            .map(|s| {
+                s.entries
+                    .iter()
+                    .filter(|e| e.kind == Kind::Image)
+                    .map(|e| e.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for e in gone
+        .iter()
+        .filter(|e| e.kind == Kind::Image && !live_ids.contains(&e.id))
+    {
         let _ = fs::remove_file(image_path(dir, &e.id, false));
         let _ = fs::remove_file(image_path(dir, &e.id, true));
     }
@@ -413,6 +429,7 @@ fn capture_snapshot(snap: mac::Snapshot, source: Option<history::Source>) -> Res
         count: 1,
         pinned: false,
     };
+    let mut created_image_files = false;
     let entry = if !snap.files.is_empty() {
         let text = snap.files.join("\n");
         base(
@@ -445,6 +462,7 @@ fn capture_snapshot(snap: mac::Snapshot, source: Option<history::Source>) -> Res
                 let _ = fs::remove_file(&full);
                 return Ok(false);
             }
+            created_image_files = true;
         }
         let size = fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
         Entry {
@@ -455,12 +473,24 @@ fn capture_snapshot(snap: mac::Snapshot, source: Option<history::Source>) -> Res
     } else {
         return Ok(false); // skipped by policy, or nothing we record
     };
-    let (dir_for_forget, gone) = with_store(|s| {
+    let rejected_entry = created_image_files.then(|| entry.clone());
+    let (dir_for_forget, gone, recorded) = with_store(|s| {
+        // Re-check active capture under the store lock so a concurrent
+        // disable/pause never lets an in-flight snapshot slip into history.
+        if !(s.settings.enabled && !s.settings.paused) {
+            return (s.dir.clone(), Vec::new(), false);
+        }
         history::record(&mut s.entries, entry);
         let gone = history::prune(&mut s.entries, now);
         schedule_save(s, true, false, false);
-        (s.dir.clone(), gone)
+        (s.dir.clone(), gone, true)
     })?;
+    if !recorded {
+        if let Some(discarded) = rejected_entry {
+            forget_images(&dir_for_forget, &[discarded]);
+        }
+        return Ok(false);
+    }
     if !gone.is_empty() {
         forget_images(&dir_for_forget, &gone);
     }
@@ -588,6 +618,40 @@ pub fn clipboard_status() -> Result<Status, String> {
     status()
 }
 
+fn apply_settings_update(
+    s: &mut Store,
+    enabled: Option<bool>,
+    paused: Option<bool>,
+    pb_snapshot: Option<(isize, mac::Access)>,
+) -> (u64, Option<(PathBuf, Vec<Entry>)>) {
+    let was_active = s.settings.enabled && !s.settings.paused;
+    let mut cleared_files = None;
+    if let Some(on) = enabled {
+        s.settings = Settings {
+            enabled: on,
+            paused: false,
+        };
+        if !on {
+            cleared_files = Some(take_entries_for_clear(s));
+        }
+    }
+    if let Some(p) = paused {
+        s.settings.paused = p;
+    }
+    let now_active = s.settings.enabled && !s.settings.paused;
+    if !was_active && now_active {
+        // Apply the pre-snapshotted changeCount atomically with activating
+        // capture so poll_once never observes capture==true with a stale count.
+        if let Some((count, access)) = pb_snapshot {
+            s.change_count = count;
+            s.access = access;
+        }
+    }
+    let cleared = cleared_files.is_some();
+    let save_gen = schedule_save(s, cleared, true, true);
+    (save_gen, cleared_files)
+}
+
 /// Turn capture on/off (off deletes the history) or pause/resume it.
 #[tauri::command]
 pub async fn clipboard_set(
@@ -595,26 +659,18 @@ pub async fn clipboard_set(
     enabled: Option<bool>,
     paused: Option<bool>,
 ) -> Result<Status, String> {
-    let (became_active, save_gen, cleared_files) = with_store(|s| {
-        let was_active = s.settings.enabled && !s.settings.paused;
-        let mut cleared_files = None;
-        if let Some(on) = enabled {
-            s.settings = Settings {
-                enabled: on,
-                paused: false,
-            };
-            if !on {
-                cleared_files = Some(take_entries_for_clear(s));
-            }
-        }
-        if let Some(p) = paused {
-            s.settings.paused = p;
-        }
-        let cleared = cleared_files.is_some();
-        let save_gen = schedule_save(s, cleared, true, true);
-        let now_active = s.settings.enabled && !s.settings.paused;
-        (!was_active && now_active, save_gen, cleared_files)
-    })?;
+    // Snapshot the pasteboard changeCount BEFORE enabling/resuming capture so
+    // anything copied while disabled or paused is never retroactively captured.
+    let pb_snapshot = if enabled == Some(true) || paused == Some(false) {
+        on_main(&app, || {
+            let pb = NSPasteboard::generalPasteboard();
+            (pb.changeCount(), mac::access(&pb))
+        })
+    } else {
+        None
+    };
+    let (save_gen, cleared_files) =
+        with_store(|s| apply_settings_update(s, enabled, paused, pb_snapshot))?;
     let cleared = cleared_files.is_some();
     tauri::async_runtime::spawn_blocking(move || {
         if let Some((dir, gone)) = cleared_files {
@@ -624,19 +680,6 @@ pub async fn clipboard_set(
     })
     .await
     .map_err(|e| e.to_string())??;
-    if became_active {
-        // Snapshot the current pasteboard changeCount before waking the watcher
-        // so content copied while disabled or paused is never retroactively captured.
-        if let Some((count, access)) = on_main(&app, || {
-            let pb = NSPasteboard::generalPasteboard();
-            (pb.changeCount(), mac::access(&pb))
-        }) {
-            let _ = with_store(|s| {
-                s.change_count = count;
-                s.access = access;
-            });
-        }
-    }
     WAKE.notify_all();
     status()
 }
@@ -668,13 +711,16 @@ pub fn clipboard_open_settings(pane: String) -> Result<(), String> {
         "paste" => "Privacy_Pasteboard",
         _ => return Err("unknown settings pane".into()),
     };
-    Command::new("/usr/bin/open")
+    let mut child = Command::new("/usr/bin/open")
         .arg(format!(
             "x-apple.systempreferences:com.apple.preference.security?{anchor}"
         ))
         .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -881,6 +927,27 @@ pub fn clipboard_delete(webview: tauri::Webview, id: String) -> Result<(), Strin
 mod tests {
     use super::*;
 
+    static TEST_STORE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn init_test_store(dir: &Path, settings: Settings, change_count: isize) {
+        let mut g = STORE.lock().unwrap_or_else(|p| p.into_inner());
+        *g = Some(Store {
+            dir: dir.to_path_buf(),
+            settings,
+            entries: Vec::new(),
+            access: mac::Access::Allowed,
+            change_count,
+            target: None,
+            history_dirty: false,
+            settings_dirty: false,
+            flush_now: false,
+            save_gen: 0,
+            flushed_gen: 0,
+            history_ok_gen: 0,
+            settings_ok_gen: 0,
+        });
+    }
+
     #[test]
     fn private_files_and_folders_are_owner_only() {
         let dir = std::env::temp_dir().join(format!("otto-clip-{}", std::process::id()));
@@ -918,6 +985,7 @@ mod tests {
 
     #[test]
     fn wait_for_save_blocks_until_generation_persists_and_surfaces_errors() {
+        let _test_guard = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = std::env::temp_dir().join(format!("otto-clip-dur-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         private_dir(&dir).unwrap();
@@ -970,6 +1038,79 @@ mod tests {
             wait_for_save(bad_gen, true, false).is_err(),
             "failed persistence must not acknowledge success"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_updates_change_count_atomically_and_guards_mid_flight_capture_and_images() {
+        let _test_guard = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("otto-clip-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        private_dir(&dir.join("images")).unwrap();
+
+        // (a) Pause -> copy secret (changeCount advances 1 -> 5) -> resume updates
+        // change_count atomically inside the same lock acquisition.
+        init_test_store(
+            &dir,
+            Settings {
+                enabled: true,
+                paused: true,
+            },
+            1,
+        );
+        with_store(|s| {
+            apply_settings_update(s, None, Some(false), Some((5, mac::Access::Allowed)));
+            assert!(s.settings.enabled && !s.settings.paused);
+            assert_eq!(s.change_count, 5);
+        })
+        .unwrap();
+
+        // (b) capture_snapshot drops results when capture is paused/disabled mid-flight.
+        with_store(|s| {
+            s.settings.paused = true;
+        })
+        .unwrap();
+        let snap = mac::Snapshot {
+            text: Some("secret-copied-while-paused".into()),
+            files: Vec::new(),
+            image: None,
+        };
+        assert!(!capture_snapshot(snap, None).unwrap());
+        assert!(with_store(|s| s.entries.is_empty()).unwrap());
+
+        // (c) forget_images spares image files whose content-addressed id is live in STORE.
+        let img_entry = Entry {
+            id: "deadbeef".into(),
+            kind: Kind::Image,
+            text: String::new(),
+            width: 1,
+            height: 1,
+            size: 4,
+            source: None,
+            first_ms: 0,
+            last_ms: 0,
+            count: 1,
+            pinned: false,
+        };
+        let full = image_path(&dir, "deadbeef", false);
+        let thumb = image_path(&dir, "deadbeef", true);
+        write_private(&full, b"png").unwrap();
+        write_private(&thumb, b"png").unwrap();
+        with_store(|s| {
+            s.entries.push(img_entry.clone());
+        })
+        .unwrap();
+        forget_images(&dir, std::slice::from_ref(&img_entry));
+        assert!(full.exists() && thumb.exists(), "live image must be spared");
+
+        // Once removed from STORE, forget_images unlinks both files.
+        with_store(|s| {
+            s.entries.clear();
+        })
+        .unwrap();
+        forget_images(&dir, &[img_entry]);
+        assert!(!full.exists() && !thumb.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

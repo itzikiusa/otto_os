@@ -121,12 +121,10 @@ impl RingBuffer {
                     scan = &scan[..scan.len() - 1];
                 }
             }
-            for (off, &b) in scan.iter().enumerate().rev() {
-                if b == b'\n' {
-                    seen_lines += 1;
-                    if seen_lines >= lines {
-                        return pos_start + off + 1;
-                    }
+            for off in memchr::memrchr_iter(b'\n', scan) {
+                seen_lines += 1;
+                if seen_lines >= lines {
+                    return pos_start + off + 1;
                 }
             }
             pos_end = pos_start;
@@ -166,11 +164,7 @@ impl RingBuffer {
         }
         let mut newlines = 0usize;
         for idx in 0..self.chunks.len() {
-            newlines += self
-                .chunk_slice(idx)
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count();
+            newlines += memchr::memchr_iter(b'\n', self.chunk_slice(idx)).count();
         }
         let ends_nl = self
             .chunks

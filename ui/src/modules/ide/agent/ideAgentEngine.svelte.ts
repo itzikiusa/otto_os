@@ -46,6 +46,7 @@ class IdeAgentEngine implements IdeAgentEngineBridge {
   private stopTargetWatch: (() => void) | null = null;
   private lastTargetKey = '';
   private inflightWsLoads = new Map<string, Promise<void>>();
+  private selectSeq = 0;
 
   constructor() {
     void ideAgentState.ensureSessionPort().then((b) => {
@@ -494,17 +495,19 @@ class IdeAgentEngine implements IdeAgentEngineBridge {
   }
 
   async selectSession(id: string | null): Promise<void> {
+    const seq = ++this.selectSeq;
     this.error = null;
     this.sessionId = id;
     this.syncSubscriptions();
     if (!id) return;
     try {
       const meta = await loadSelectedIdeSessionMeta(id);
-      if (!meta) return;
+      if (!meta || seq !== this.selectSeq || this.sessionId !== id) return;
       this.provider = meta.provider;
       if (meta.model !== undefined) this.model = meta.model;
       if (meta.accessMode) this.runtimeAccessMode = meta.accessMode;
     } catch (e) {
+      if (seq !== this.selectSeq || this.sessionId !== id) return;
       this.error = loadErrorText(e);
     }
   }

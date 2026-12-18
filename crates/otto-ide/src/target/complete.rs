@@ -131,8 +131,11 @@ pub(super) fn score_candidate(
     if query_lower.is_empty() {
         return Some(if is_dir { 520 } else { 500 });
     }
-    let name_lower = name.to_ascii_lowercase();
-    let rel_lower = rel_path.to_ascii_lowercase();
+    let name_lower: std::borrow::Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    };
     let dir_bonus = if is_dir { 15 } else { 0 };
     if name_lower == query_lower {
         return Some(1000 + dir_bonus);
@@ -140,19 +143,26 @@ pub(super) fn score_candidate(
     if name_lower.starts_with(query_lower) {
         return Some(820 + dir_bonus - (name.len() as i32).min(40));
     }
-    if name_lower.contains(&format!("_{query_lower}"))
-        || name_lower.contains(&format!("-{query_lower}"))
-        || name_lower.contains(&format!(".{query_lower}"))
-    {
-        return Some(680 + dir_bonus);
+    let mut matched_in_name = false;
+    let name_bytes = name_lower.as_bytes();
+    for (idx, _) in name_lower.match_indices(query_lower) {
+        matched_in_name = true;
+        if idx > 0 && matches!(name_bytes[idx - 1], b'_' | b'-' | b'.') {
+            return Some(680 + dir_bonus);
+        }
     }
-    if name_lower.contains(query_lower) {
+    if matched_in_name {
         return Some(540 + dir_bonus - (name.len() as i32).min(40));
     }
+    let rel_lower: std::borrow::Cow<'_, str> = if rel_path.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(rel_path.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(rel_path)
+    };
     if rel_lower.contains(query_lower) {
         return Some(360 + dir_bonus - (rel_path.len() as i32).min(60));
     }
-    if query_lower.len() >= 2 && is_subsequence(query_lower.as_bytes(), name_lower.as_bytes()) {
+    if query_lower.len() >= 2 && is_subsequence(query_lower.as_bytes(), name_bytes) {
         return Some(180 + dir_bonus - (name.len() as i32).min(40));
     }
     None

@@ -455,10 +455,17 @@ impl LocalGit {
         let mut rows = crate::parse::parse_worktree_list(&out);
         // Canonical compare, as `worktree_create` does: a symlinked prefix or
         // a trailing slash still names the same worktree (G-300).
-        let want = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
-        let Some(i) = rows.iter().position(|w| {
-            std::fs::canonicalize(&w.path).unwrap_or_else(|_| PathBuf::from(&w.path)) == want
-        }) else {
+        let path_owned = PathBuf::from(path);
+        let row_paths: Vec<PathBuf> = rows.iter().map(|w| PathBuf::from(&w.path)).collect();
+        let matched = tokio::task::spawn_blocking(move || {
+            let want = std::fs::canonicalize(&path_owned).unwrap_or(path_owned);
+            row_paths
+                .into_iter()
+                .position(|p| std::fs::canonicalize(&p).unwrap_or(p) == want)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("worktree_inspect join: {e}")))?;
+        let Some(i) = matched else {
             return Err(Error::Invalid(format!(
                 "'{path}' is not a worktree of this repo"
             )));
@@ -781,6 +788,104 @@ fn status_word(code: &str) -> &'static str {
         Some('T') => "type-changed",
         _ => "changed",
     }
+}
+
+/// Status summary for a local backup Git repository, collected in 2 concurrent
+/// `git` subprocesses (`status --porcelain=v2 --branch` + `remote`) instead of
+/// 6 serial invocations.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BackupRepoStatus {
+    pub repo_path: String,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: u64,
+    pub behind: u64,
+    pub dirty: bool,
+    pub remotes: Vec<String>,
+}
+
+/// Parse `git status --porcelain=v2 --branch` output into its branch/dirty parts.
+fn parse_backup_status_v2(
+    porcelain: &str,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    u64,
+    u64,
+    bool,
+) {
+    let mut head = None;
+    let mut branch = None;
+    let mut upstream = None;
+    let mut ahead = 0u64;
+    let mut behind = 0u64;
+    let mut dirty = false;
+    for line in porcelain.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.oid ") {
+            if rest != "(initial)" && !rest.is_empty() {
+                head = Some(rest.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.head ") {
+            if rest != "(detached)" && !rest.is_empty() {
+                branch = Some(rest.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.upstream ") {
+            if !rest.is_empty() {
+                upstream = Some(rest.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            let mut it = rest.split_whitespace();
+            if let Some(a) = it.next().and_then(|s| s.strip_prefix('+')) {
+                ahead = a.parse().unwrap_or(0);
+            }
+            if let Some(b) = it.next().and_then(|s| s.strip_prefix('-')) {
+                behind = b.parse().unwrap_or(0);
+            }
+        } else if !line.starts_with("# ") && !line.is_empty() {
+            dirty = true;
+        }
+    }
+    (head, branch, upstream, ahead, behind, dirty)
+}
+
+/// Inspect a local backup repository's HEAD, branch, upstream ahead/behind,
+/// dirty state, and remotes via 2 concurrent hardened `git` calls.
+pub async fn backup_repo_status(repo: &Path) -> Result<BackupRepoStatus> {
+    let git_status = LocalGit::new(repo);
+    let git_remote = LocalGit::new(repo);
+    let status_args = [
+        "--literal-pathspecs",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+    ];
+    let remote_args = [
+        "--literal-pathspecs",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "remote",
+    ];
+    let (status_res, remotes_res) = tokio::join!(
+        git_status.run_automation(&status_args, false),
+        git_remote.run_automation(&remote_args, false),
+    );
+    let status_out = status_res?;
+    let remotes_out = remotes_res?;
+    let (head, branch, upstream, ahead, behind, dirty) = parse_backup_status_v2(&status_out);
+    Ok(BackupRepoStatus {
+        repo_path: repo.display().to_string(),
+        head,
+        branch,
+        upstream,
+        ahead,
+        behind,
+        dirty,
+        remotes: remotes_out.lines().map(str::to_owned).collect(),
+    })
 }
 
 /// A hidden sibling of `src` (same parent ⇒ same volume ⇒ rename is atomic).

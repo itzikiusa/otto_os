@@ -14,11 +14,12 @@ const SEV_RANK: Record<FindingSeverity, number> = {
   low: 3,
   info: 4,
 };
+const PATH_COLLATOR = new Intl.Collator();
 const sevRank = (s: FindingSeverity): number => SEV_RANK[s] ?? 5;
 
 /** Severity first (critical → info), then file, then line. */
 export function bySeverity(a: Finding, b: Finding): number {
-  return sevRank(a.severity) - sevRank(b.severity) || (a.path ?? '').localeCompare(b.path ?? '') || (a.line ?? 0) - (b.line ?? 0);
+  return sevRank(a.severity) - sevRank(b.severity) || PATH_COLLATOR.compare(a.path ?? '', b.path ?? '') || (a.line ?? 0) - (b.line ?? 0);
 }
 
 export interface FindingGroup {
@@ -44,7 +45,7 @@ export function groupFindings(findings: Finding[], by: GroupBy): FindingGroup[] 
   const keys = [...groups.keys()].sort((a, b) =>
     by === 'severity'
       ? sevRank(a as FindingSeverity) - sevRank(b as FindingSeverity)
-      : a === '' ? 1 : b === '' ? -1 : a.localeCompare(b),
+      : a === '' ? 1 : b === '' ? -1 : PATH_COLLATOR.compare(a, b),
   );
   return keys.map((key) => {
     const items = groups.get(key) ?? [];

@@ -422,9 +422,14 @@ impl CommandRunner for SystemCommandRunner {
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
-        let _child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             otto_core::Error::Upstream(format!("failed to spawn {}: {e}", spec.program))
         })?;
+        // Reap the detached child when it eventually exits so Unix never keeps
+        // a `<defunct>` zombie entry around in the daemon's process table.
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
         Ok(())
     }
 
@@ -895,5 +900,54 @@ pub mod fake {
             stdout: Vec::new(),
             stderr: stderr.into(),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_detached_reaps_exited_child_without_zombie() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let runner = SystemCommandRunner;
+        runner
+            .spawn_detached(CmdSpec::new(
+                "/bin/sh",
+                [
+                    "-c".to_string(),
+                    format!("echo $$ > '{}'", pid_file.display()),
+                ],
+            ))
+            .await
+            .unwrap();
+        let mut pid = None;
+        for _ in 0..40 {
+            if let Ok(s) = tokio::fs::read_to_string(&pid_file).await {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    pid = Some(trimmed.to_string());
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let pid = pid.expect("detached child should write its pid");
+        // Wait briefly for the spawned reaper task to `wait()` the exited child.
+        let mut reaped = false;
+        for _ in 0..40 {
+            let out = tokio::process::Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .await
+                .unwrap();
+            let stat = String::from_utf8_lossy(&out.stdout);
+            if stat.trim().is_empty() {
+                reaped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            reaped,
+            "detached child pid {pid} should be reaped, not zombie"
+        );
     }
 }

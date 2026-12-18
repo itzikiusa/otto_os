@@ -671,7 +671,17 @@ pub fn validate_image_ref(reference: &str) -> Result<()> {
             "image reference is empty or too long".into(),
         ));
     }
-    if s.starts_with('-') || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if s.starts_with('-')
+        || s.starts_with('/')
+        || s.ends_with('/')
+        || s.contains("..")
+        || s.contains('\\')
+        || s.contains('?')
+        || s.contains('#')
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+        || s.split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
         return Err(Error::Invalid(format!("invalid image reference: `{s}`")));
     }
     Ok(())
@@ -809,5 +819,27 @@ mod tests {
         assert_eq!(resp.lines[0].text, "line-2");
         assert_eq!(resp.lines[1].text, "line-3");
         task.abort();
+    }
+
+    #[test]
+    fn validate_image_ref_rejects_path_traversal_and_query_delimiters() {
+        for bad in [
+            "a/../../containers/abc",
+            "../info",
+            "nginx?force=1",
+            "nginx#frag",
+            "a\\b",
+            "/nginx",
+            "nginx/",
+            "a//b",
+            "a/./b",
+        ] {
+            assert!(
+                matches!(validate_image_ref(bad), Err(Error::Invalid(_))),
+                "{bad:?} must be rejected"
+            );
+        }
+        assert!(validate_image_ref("ghcr.io/org/app:1.2@sha256:deadbeef").is_ok());
+        assert!(validate_image_ref("nginx:alpine").is_ok());
     }
 }

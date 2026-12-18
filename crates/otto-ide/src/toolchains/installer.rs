@@ -124,7 +124,14 @@ pub(super) async fn download_https_to_file_capped(
     let (mut received, mut last_pct) = (0u64, base_pct);
 
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| format!("stream error: {e}"))?;
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err(format!("stream error: {e}"));
+            }
+        };
         let next_received = received.saturating_add(bytes.len() as u64);
         if next_received > max_bytes {
             drop(file);
@@ -132,11 +139,15 @@ pub(super) async fn download_https_to_file_capped(
             return Err(format!("download exceeded {max_bytes} byte limit ({url})"));
         }
         hasher.update(&bytes);
-        file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+        if let Err(e) = file.write_all(&bytes).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(e.to_string());
+        }
         received = next_received;
         if total > 0 {
-            let pct = (base_pct + ((received as f64 / total as f64) * 35.0) as u8).min(90);
-            if pct >= last_pct + 10 {
+            let pct = download_progress_pct(base_pct, received, total);
+            if pct >= last_pct.saturating_add(10) {
                 last_pct = pct;
                 mgr.log_progress(
                     job_id,
@@ -150,7 +161,11 @@ pub(super) async fn download_https_to_file_capped(
             }
         }
     }
-    file.flush().await.map_err(|e| e.to_string())?;
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(dest).await;
+        return Err(e.to_string());
+    }
     drop(file);
 
     let actual_hex = hex::encode(hasher.finalize());
@@ -164,6 +179,53 @@ pub(super) async fn download_https_to_file_capped(
             base_pct.saturating_add(36).min(92),
             format!("Verified SHA-256 checksum ({}…)", &actual_hex[..12]),
         );
+    }
+    Ok(())
+}
+
+pub(crate) fn download_progress_pct(base_pct: u8, received: u64, total: u64) -> u8 {
+    if total == 0 {
+        return base_pct.min(90);
+    }
+    let delta = (((received as f64 / total as f64) * 35.0).clamp(0.0, 35.0)) as u8;
+    base_pct.saturating_add(delta).min(90)
+}
+
+/// Create a job-namespaced staging directory alongside `dest` so failed
+/// extractions never destroy an existing installed SDK.
+fn job_staging_dir(dest: &Path, job_id: &str) -> PathBuf {
+    let base_name = dest.file_name().and_then(|s| s.to_str()).unwrap_or("sdk");
+    dest.with_file_name(format!(".staging-{base_name}-{job_id}"))
+}
+
+/// Atomically replace `dest` with verified `staging`, restoring any previous
+/// `dest` on rename failure.
+async fn swap_staging_into_dest(staging: &Path, dest: &Path) -> std::result::Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let backup = dest.with_file_name(format!(
+        ".backup-{}-{}",
+        dest.file_name().and_then(|s| s.to_str()).unwrap_or("sdk"),
+        otto_core::new_id()
+    ));
+    let had_existing = tokio::fs::try_exists(dest).await.unwrap_or(false);
+    if had_existing {
+        let _ = tokio::fs::remove_dir_all(&backup).await;
+        tokio::fs::rename(dest, &backup)
+            .await
+            .map_err(|e| format!("backup existing sdk: {e}"))?;
+    }
+    if let Err(e) = tokio::fs::rename(staging, dest).await {
+        if had_existing {
+            let _ = tokio::fs::rename(&backup, dest).await;
+        }
+        return Err(format!("install sdk swap failed: {e}"));
+    }
+    if had_existing {
+        let _ = tokio::fs::remove_dir_all(&backup).await;
     }
     Ok(())
 }
@@ -292,16 +354,17 @@ pub(super) async fn install_local_sdk(
     let exp_sha = entry.sha256.as_deref();
     match eco {
         EcosystemKind::Java => {
-            let archive = tmp.join(format!("temurin-{}.tar.gz", entry.version));
+            let archive = tmp.join(format!("temurin-{}-{job_id}.tar.gz", entry.version));
             download_https_to_file(mgr, job_id, &entry.url, &archive, exp_sha, 15).await?;
             let dest = root
                 .join("java/jdks")
                 .join(format!("jdk-{}", entry.version));
-            let _ = tokio::fs::remove_dir_all(&dest).await;
-            tokio::fs::create_dir_all(&dest)
+            let staging = job_staging_dir(&dest, job_id);
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            tokio::fs::create_dir_all(&staging)
                 .await
                 .map_err(|e| e.to_string())?;
-            run_local_cmd(
+            let extract_res = run_local_cmd(
                 mgr,
                 job_id,
                 50,
@@ -310,12 +373,24 @@ pub(super) async fn install_local_sdk(
                     "-xzf",
                     &archive.to_string_lossy(),
                     "-C",
-                    &dest.to_string_lossy(),
+                    &staging.to_string_lossy(),
                 ],
                 &[],
             )
-            .await?;
+            .await;
             let _ = tokio::fs::remove_file(&archive).await;
+            if let Err(e) = extract_res {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(e);
+            }
+            if resolve_java_home_dir(&staging).is_none() {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err("JDK archive missing bin/java".into());
+            }
+            if let Err(e) = swap_staging_into_dest(&staging, &dest).await {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(e);
+            }
             let jh = resolve_java_home_dir(&dest).ok_or("JDK archive missing bin/java")?;
             make_executable(&jh.join("bin/java"))?;
             relink_current(&root.join("java/current"), &jh);
@@ -323,14 +398,15 @@ pub(super) async fn install_local_sdk(
             Ok(jh.to_string_lossy().into_owned())
         }
         EcosystemKind::Go => {
-            let archive = tmp.join(format!("go-{}.tar.gz", entry.version));
+            let archive = tmp.join(format!("go-{}-{job_id}.tar.gz", entry.version));
             download_https_to_file(mgr, job_id, &entry.url, &archive, exp_sha, 15).await?;
             let dest = root.join("go/sdks").join(&entry.version);
-            let _ = tokio::fs::remove_dir_all(&dest).await;
-            tokio::fs::create_dir_all(&dest)
+            let staging = job_staging_dir(&dest, job_id);
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            tokio::fs::create_dir_all(&staging)
                 .await
                 .map_err(|e| e.to_string())?;
-            run_local_cmd(
+            let extract_res = run_local_cmd(
                 mgr,
                 job_id,
                 50,
@@ -339,12 +415,24 @@ pub(super) async fn install_local_sdk(
                     "-xzf",
                     &archive.to_string_lossy(),
                     "-C",
-                    &dest.to_string_lossy(),
+                    &staging.to_string_lossy(),
                 ],
                 &[],
             )
-            .await?;
+            .await;
             let _ = tokio::fs::remove_file(&archive).await;
+            if let Err(e) = extract_res {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(e);
+            }
+            if !staging.join("go/bin/go").is_file() {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err("Go archive missing go/bin/go".into());
+            }
+            if let Err(e) = swap_staging_into_dest(&staging, &dest).await {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(e);
+            }
             let goroot = dest.join("go");
             make_executable(&goroot.join("bin/go"))?;
             relink_current(&root.join("go/current"), &goroot);
@@ -352,9 +440,12 @@ pub(super) async fn install_local_sdk(
             Ok(goroot.to_string_lossy().into_owned())
         }
         EcosystemKind::Rust => {
-            let init_bin = tmp.join("rustup-init");
+            let init_bin = tmp.join(format!("rustup-init-{job_id}"));
             download_https_to_file(mgr, job_id, &entry.url, &init_bin, exp_sha, 15).await?;
-            make_executable(&init_bin)?;
+            if let Err(e) = make_executable(&init_bin) {
+                let _ = tokio::fs::remove_file(&init_bin).await;
+                return Err(e);
+            }
             let (rh, ch) = (root.join("rust/rustup"), root.join("rust/cargo"));
             tokio::fs::create_dir_all(&rh)
                 .await
@@ -362,7 +453,7 @@ pub(super) async fn install_local_sdk(
             tokio::fs::create_dir_all(&ch)
                 .await
                 .map_err(|e| e.to_string())?;
-            run_local_cmd(
+            let run_res = run_local_cmd(
                 mgr,
                 job_id,
                 52,
@@ -375,8 +466,9 @@ pub(super) async fn install_local_sdk(
                 ],
                 &[("RUSTUP_HOME", &rh), ("CARGO_HOME", &ch)],
             )
-            .await?;
+            .await;
             let _ = tokio::fs::remove_file(&init_bin).await;
+            run_res?;
             run_local_cmd(
                 mgr,
                 job_id,
@@ -389,14 +481,15 @@ pub(super) async fn install_local_sdk(
             Ok(ch.to_string_lossy().into_owned())
         }
         EcosystemKind::Zig => {
-            let archive = tmp.join(format!("zig-{}.tar.xz", entry.version));
+            let archive = tmp.join(format!("zig-{}-{job_id}.tar.xz", entry.version));
             download_https_to_file(mgr, job_id, &entry.url, &archive, exp_sha, 15).await?;
             let dest = root.join("zig/sdks").join(&entry.version);
-            let _ = tokio::fs::remove_dir_all(&dest).await;
-            tokio::fs::create_dir_all(&dest)
+            let staging = job_staging_dir(&dest, job_id);
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            tokio::fs::create_dir_all(&staging)
                 .await
                 .map_err(|e| e.to_string())?;
-            run_local_cmd(
+            let extract_res = run_local_cmd(
                 mgr,
                 job_id,
                 50,
@@ -406,12 +499,24 @@ pub(super) async fn install_local_sdk(
                     &archive.to_string_lossy(),
                     "--strip-components=1",
                     "-C",
-                    &dest.to_string_lossy(),
+                    &staging.to_string_lossy(),
                 ],
                 &[],
             )
-            .await?;
+            .await;
             let _ = tokio::fs::remove_file(&archive).await;
+            if let Err(e) = extract_res {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(e);
+            }
+            if super::discovery::zig_bin_in_home(&staging).is_none() {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err("Zig archive missing zig executable".into());
+            }
+            if let Err(e) = swap_staging_into_dest(&staging, &dest).await {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(e);
+            }
             let zig_bin = super::discovery::zig_bin_in_home(&dest)
                 .ok_or("Zig archive missing zig executable")?;
             make_executable(&zig_bin)?;
@@ -421,14 +526,15 @@ pub(super) async fn install_local_sdk(
         }
         EcosystemKind::Cpp => super::llvm_install::install_llvm_local(mgr, job_id, root, entry).await,
         EcosystemKind::Kotlin => {
-            let archive = tmp.join(format!("kotlin-compiler-{}.zip", entry.version));
+            let archive = tmp.join(format!("kotlin-compiler-{}-{job_id}.zip", entry.version));
             download_https_to_file(mgr, job_id, &entry.url, &archive, exp_sha, 15).await?;
             let dest = root.join("kotlin/sdks").join(&entry.version);
-            let _ = tokio::fs::remove_dir_all(&dest).await;
-            tokio::fs::create_dir_all(&dest)
+            let staging = job_staging_dir(&dest, job_id);
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            tokio::fs::create_dir_all(&staging)
                 .await
                 .map_err(|e| e.to_string())?;
-            run_local_cmd(
+            let extract_res = run_local_cmd(
                 mgr,
                 job_id,
                 50,
@@ -438,12 +544,26 @@ pub(super) async fn install_local_sdk(
                     "-o",
                     &archive.to_string_lossy(),
                     "-d",
-                    &dest.to_string_lossy(),
+                    &staging.to_string_lossy(),
                 ],
                 &[],
             )
-            .await?;
+            .await;
             let _ = tokio::fs::remove_file(&archive).await;
+            if let Err(e) = extract_res {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(e);
+            }
+            let staged_ok = staging.join("kotlinc/bin/kotlinc").is_file()
+                || staging.join("bin/kotlinc").is_file();
+            if !staged_ok {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err("Kotlin compiler archive missing bin/kotlinc".into());
+            }
+            if let Err(e) = swap_staging_into_dest(&staging, &dest).await {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(e);
+            }
             let home = if dest.join("kotlinc/bin/kotlinc").is_file() {
                 dest.join("kotlinc")
             } else {
@@ -458,14 +578,15 @@ pub(super) async fn install_local_sdk(
             Ok(home.to_string_lossy().into_owned())
         }
         EcosystemKind::Dotnet => {
-            let archive = tmp.join(format!("dotnet-sdk-{}.tar.gz", entry.version));
+            let archive = tmp.join(format!("dotnet-sdk-{}-{job_id}.tar.gz", entry.version));
             download_https_to_file(mgr, job_id, &entry.url, &archive, exp_sha, 15).await?;
             let dest = root.join("dotnet/sdks").join(&entry.version);
-            let _ = tokio::fs::remove_dir_all(&dest).await;
-            tokio::fs::create_dir_all(&dest)
+            let staging = job_staging_dir(&dest, job_id);
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            tokio::fs::create_dir_all(&staging)
                 .await
                 .map_err(|e| e.to_string())?;
-            run_local_cmd(
+            let extract_res = run_local_cmd(
                 mgr,
                 job_id,
                 50,
@@ -474,12 +595,24 @@ pub(super) async fn install_local_sdk(
                     "-xzf",
                     &archive.to_string_lossy(),
                     "-C",
-                    &dest.to_string_lossy(),
+                    &staging.to_string_lossy(),
                 ],
                 &[],
             )
-            .await?;
+            .await;
             let _ = tokio::fs::remove_file(&archive).await;
+            if let Err(e) = extract_res {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(e);
+            }
+            if super::discovery::dotnet_bin_in_root(&staging).is_none() {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(".NET SDK archive missing dotnet executable".into());
+            }
+            if let Err(e) = swap_staging_into_dest(&staging, &dest).await {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(e);
+            }
             let dotnet_bin = super::discovery::dotnet_bin_in_root(&dest)
                 .ok_or(".NET SDK archive missing dotnet executable")?;
             make_executable(&dotnet_bin)?;
@@ -496,14 +629,15 @@ pub(super) async fn install_local_sdk(
             Ok(dest.to_string_lossy().into_owned())
         }
         EcosystemKind::Node => {
-            let archive = tmp.join(format!("node-{}.tar.gz", entry.version));
+            let archive = tmp.join(format!("node-{}-{job_id}.tar.gz", entry.version));
             download_https_to_file(mgr, job_id, &entry.url, &archive, exp_sha, 15).await?;
             let dest = root.join("node/sdks").join(&entry.version);
-            let _ = tokio::fs::remove_dir_all(&dest).await;
-            tokio::fs::create_dir_all(&dest)
+            let staging = job_staging_dir(&dest, job_id);
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            tokio::fs::create_dir_all(&staging)
                 .await
                 .map_err(|e| e.to_string())?;
-            run_local_cmd(
+            let extract_res = run_local_cmd(
                 mgr,
                 job_id,
                 50,
@@ -513,12 +647,24 @@ pub(super) async fn install_local_sdk(
                     &archive.to_string_lossy(),
                     "--strip-components=1",
                     "-C",
-                    &dest.to_string_lossy(),
+                    &staging.to_string_lossy(),
                 ],
                 &[],
             )
-            .await?;
+            .await;
             let _ = tokio::fs::remove_file(&archive).await;
+            if let Err(e) = extract_res {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(e);
+            }
+            if !staging.join("bin/node").is_file() {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err("Node archive missing bin/node".into());
+            }
+            if let Err(e) = swap_staging_into_dest(&staging, &dest).await {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(e);
+            }
             make_executable(&dest.join("bin/node"))?;
             relink_current(&root.join("node/current"), &dest);
             run_local_cmd(mgr, job_id, 58, &dest.join("bin/node"), &["--version"], &[]).await?;
@@ -706,4 +852,51 @@ fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_progress_pct_clamps_when_received_exceeds_total() {
+        assert_eq!(download_progress_pct(15, 0, 100), 15);
+        assert_eq!(download_progress_pct(15, 50, 100), 32);
+        assert_eq!(download_progress_pct(15, 1000, 10), 50);
+        assert_eq!(download_progress_pct(250, u64::MAX, 1), 90);
+        assert_eq!(download_progress_pct(15, 10, 0), 15);
+    }
+
+    #[tokio::test]
+    async fn staging_swap_replaces_existing_sdk_and_failed_staging_preserves_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("go/sdks/1.24.0");
+        tokio::fs::create_dir_all(&dest).await.unwrap();
+        tokio::fs::write(dest.join("sentinel"), b"old-sdk")
+            .await
+            .unwrap();
+
+        // A failed swap (missing staging dir) must keep the existing SDK intact.
+        let missing_staging = job_staging_dir(&dest, "job-bad");
+        assert!(swap_staging_into_dest(&missing_staging, &dest)
+            .await
+            .is_err());
+        assert_eq!(
+            tokio::fs::read(dest.join("sentinel")).await.unwrap(),
+            b"old-sdk"
+        );
+
+        // A valid staging dir atomically replaces dest and removes backup.
+        let ok_staging = job_staging_dir(&dest, "job-ok");
+        tokio::fs::create_dir_all(&ok_staging).await.unwrap();
+        tokio::fs::write(ok_staging.join("sentinel"), b"new-sdk")
+            .await
+            .unwrap();
+        swap_staging_into_dest(&ok_staging, &dest).await.unwrap();
+        assert_eq!(
+            tokio::fs::read(dest.join("sentinel")).await.unwrap(),
+            b"new-sdk"
+        );
+        assert!(!ok_staging.exists());
+    }
 }

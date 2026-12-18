@@ -1036,7 +1036,10 @@ fn compare(a: &Value, b: &Value) -> Result<std::cmp::Ordering, ExprError> {
 
 fn contains(hay: &Value, needle: &Value) -> bool {
     match hay {
-        Value::String(s) => s.contains(&stringify(needle)),
+        Value::String(s) => match needle {
+            Value::Null | Value::Array(_) | Value::Object(_) => false,
+            _ => s.contains(&stringify(needle)),
+        },
         Value::Array(a) => a.iter().any(|e| json_eq(e, needle)),
         Value::Object(m) => match needle {
             Value::String(k) => m.contains_key(k),
@@ -1121,6 +1124,15 @@ mod tests {
         assert_eq!(ev("s contains 'world'", &c), json!(true));
         assert_eq!(ev("2 in arr", &c), json!(true));
         assert_eq!(ev("obj contains 'x'", &c), json!(true));
+        // B2-RC-05: null / missing / non-scalar needles never match strings,
+        // while explicit empty string still matches.
+        assert_eq!(ev("s contains missing", &c), json!(false));
+        assert_eq!(ev("missing in s", &c), json!(false));
+        assert_eq!(ev("s contains null", &c), json!(false));
+        assert_eq!(ev("s contains obj", &c), json!(false));
+        assert_eq!(ev("s contains arr", &c), json!(false));
+        assert_eq!(ev("'abc' contains ''", &c), json!(true));
+        assert_eq!(ev("'abc' contains 'b'", &c), json!(true));
     }
 
     #[test]

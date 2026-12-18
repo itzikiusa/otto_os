@@ -391,6 +391,7 @@ impl ReqwestFetcher {
     /// rather than ever falling back to an unhardened `reqwest::Client::default()`.
     pub fn new() -> Result<Self, reqwest::Error> {
         let client = otto_netguard::guarded_client_builder()
+            .https_only(true)
             .connect_timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self { client })
@@ -835,6 +836,20 @@ mod tests {
     fn reqwest_fetcher_new_returns_result_with_guarded_client() {
         let fetcher = ReqwestFetcher::new();
         assert!(fetcher.is_ok(), "guarded client builder should succeed");
+    }
+
+    #[tokio::test]
+    async fn reqwest_fetcher_rejects_plain_http_urls() {
+        let fetcher = ReqwestFetcher::new().unwrap();
+        let err = fetcher
+            .open("http://8.8.8.8/chrome.zip")
+            .await
+            .err()
+            .expect("plain http download URL must be rejected");
+        assert!(
+            err.to_ascii_lowercase().contains("https") || err.contains("builder"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

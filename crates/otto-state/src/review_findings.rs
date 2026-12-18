@@ -534,20 +534,31 @@ impl ReviewFindingsRepo {
     /// Legacy reviews have only the board projection. Preserve the current
     /// human disposition while reading machine evidence as it was observed.
     pub async fn observations(&self, review: &str) -> Result<Vec<Finding>> {
-        let rows = sqlx::query("SELECT r.*, o.observation FROM review_occurrences o JOIN review_findings r ON r.id=o.finding_id WHERE o.review_id=? AND o.active=1 ORDER BY o.rowid")
-            .bind(review).fetch_all(&self.pool).await.map_err(dberr("read review evidence"))?;
+        let rows = sqlx::query(
+            "SELECT r.status, r.reviewer, r.approval_decision, r.approved_by, \
+                    r.approved_at, r.linked_commit, r.linked_test, o.observation \
+             FROM review_occurrences o \
+             JOIN review_findings r ON r.id = o.finding_id \
+             WHERE o.review_id = ? AND o.active = 1 \
+             ORDER BY o.rowid",
+        )
+        .bind(review)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("read review evidence"))?;
         rows.iter()
             .map(|row| {
-                let live = Self::row_to_full(row)?;
+                let status_raw: String =
+                    row.try_get("status").unwrap_or_else(|_| "open".to_string());
                 let mut f: Finding = serde_json::from_str(row.get("observation"))
                     .map_err(|e| Error::Internal(e.to_string()))?;
-                f.status = live.status;
-                f.reviewer = live.reviewer;
-                f.approval_decision = live.approval_decision;
-                f.approved_by = live.approved_by;
-                f.approved_at = live.approved_at;
-                f.linked_commit = live.linked_commit;
-                f.linked_test = live.linked_test;
+                f.status = FindingStatus::parse(&status_raw).unwrap_or(FindingStatus::Open);
+                f.reviewer = row.try_get("reviewer").unwrap_or_default();
+                f.approval_decision = row.try_get("approval_decision").ok().flatten();
+                f.approved_by = row.try_get("approved_by").ok().flatten();
+                f.approved_at = row.try_get("approved_at").ok().flatten();
+                f.linked_commit = row.try_get("linked_commit").ok().flatten();
+                f.linked_test = row.try_get("linked_test").ok().flatten();
                 Ok(f)
             })
             .collect()

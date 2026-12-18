@@ -336,8 +336,7 @@ fn add_diagnostic_quick_fixes(
                     }
                 }
             }
-            let mut without: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
-            let removed = without.remove(idx);
+            let removed = lines[idx];
             out.push(make_action(
                 path,
                 content,
@@ -345,7 +344,7 @@ fn add_diagnostic_quick_fixes(
                 "Remove unused statement / import",
                 "quickfix",
                 format!("- {}", removed.trim()),
-                join_preserving_nl(&without, content),
+                remove_line_preserving_nl(lines, idx, content),
             ));
         }
     }
@@ -384,8 +383,7 @@ fn add_manifest_version_actions(
             return;
         };
         let bumped = format!("{}.{}.{}", &cap[1], &cap[2], next_patch);
-        let mut updated: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
-        updated[idx] = format!("{}{}{}", &cur[..m.start()], bumped, &cur[m.end()..]);
+        let replaced_line = format!("{}{}{}", &cur[..m.start()], bumped, &cur[m.end()..]);
         out.push(make_action(
             path,
             content,
@@ -393,9 +391,46 @@ fn add_manifest_version_actions(
             format!("Bump dependency version {} -> {bumped}", m.as_str()),
             "quickfix",
             format!("{} -> {bumped}", m.as_str()),
-            join_preserving_nl(&updated, content),
+            replace_line_preserving_nl(lines, idx, &replaced_line, content),
         ));
     }
+}
+
+/// Remove line `idx` in a single allocation without cloning every line into `Vec<String>`.
+fn remove_line_preserving_nl(lines: &[&str], idx: usize, orig: &str) -> String {
+    let eol = crate::text_pos::detect_eol(orig);
+    let mut out = String::with_capacity(orig.len());
+    let mut first = true;
+    for (i, &l) in lines.iter().enumerate() {
+        if i == idx {
+            continue;
+        }
+        if !first {
+            out.push_str(eol);
+        }
+        first = false;
+        out.push_str(l);
+    }
+    if orig.ends_with('\n') && !out.is_empty() {
+        out.push_str(eol);
+    }
+    out
+}
+
+/// Replace line `idx` with `replacement` in a single allocation.
+fn replace_line_preserving_nl(lines: &[&str], idx: usize, replacement: &str, orig: &str) -> String {
+    let eol = crate::text_pos::detect_eol(orig);
+    let mut out = String::with_capacity(orig.len() + replacement.len());
+    for (i, &l) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push_str(eol);
+        }
+        out.push_str(if i == idx { replacement } else { l });
+    }
+    if orig.ends_with('\n') && !out.is_empty() {
+        out.push_str(eol);
+    }
+    out
 }
 
 pub(super) fn build_organize_imports_action(

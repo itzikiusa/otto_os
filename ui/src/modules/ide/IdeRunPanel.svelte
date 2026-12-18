@@ -61,7 +61,7 @@
   let listMode = $state<'tests' | 'coverage'>('tests');
   let liveNow = $state(Date.now());
   /** A past session from the test history, shown instead of the run's own results. */
-  let historySession = $state<IdeTestSession | null>(null); let historySelectSeq = 0;
+  let historySession = $state.raw<IdeTestSession | null>(null); let historySelectSeq = 0;
   const phone = $derived(viewport.navDrawer);
   let phoneOpen = $state(false);
 

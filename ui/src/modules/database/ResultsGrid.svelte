@@ -20,7 +20,7 @@
 <script lang="ts">
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { formatBytes } from '../../lib/metric-format';
-  import { plural, pluralNoun } from '../../lib/plural';
+  import { plural, pluralNoun } from '../../lib/plural'; import { INT_FMT } from '../../lib/dateFmt';
   // Result view orchestrator (GridView / JsonView / VerticalView) with
   // toolbar search, copy/export, quick-filter chips, selection, pending edits and footer.
   import { onDestroy, untrack } from 'svelte';
@@ -245,7 +245,7 @@
   const emptyResultLabel = $derived(
     result?.message ??
       (result?.rows_affected != null
-        ? `${result.rows_affected.toLocaleString()} ${pluralNoun(result.rows_affected, 'row')} affected`
+        ? `${INT_FMT.format(result.rows_affected)} ${pluralNoun(result.rows_affected, 'row')} affected`
         : result
           ? offset > 0 ? 'No more rows' : 'No rows returned'
           : 'Statement OK'),
@@ -1023,7 +1023,7 @@
     }
     void copyWithToast(`${qid(engine, col.name)} IN (${literals.join(', ')})`, [
       'Copied',
-      `${literals.length.toLocaleString()} distinct values as IN (…)`,
+      `${INT_FMT.format(literals.length)} distinct values as IN (…)`,
     ]);
   }
 
@@ -1101,7 +1101,7 @@
   /** Run `work` behind a "Preparing…" toast when the export is large. */
   async function withProgress<T>(what: string, work: () => Promise<T>): Promise<T> {
     const big = exportRows().length > CHUNKED_FROM;
-    const id = big ? toasts.info(`Preparing ${what}…`, `${exportRows().length.toLocaleString()} rows`) : null;
+    const id = big ? toasts.info(`Preparing ${what}…`, `${INT_FMT.format(exportRows().length)} rows`) : null;
     try {
       return await work();
     } finally {
@@ -1204,7 +1204,7 @@
   }
   const copyScopeCount = $derived(exportRows().length);
   const copyScopeLabel = $derived(
-    `${copyScopeCount.toLocaleString()} ${resultScope.filtered ? 'filtered ' : ''}${pluralNoun(copyScopeCount, 'row')}`,
+    `${INT_FMT.format(copyScopeCount)} ${resultScope.filtered ? 'filtered ' : ''}${pluralNoun(copyScopeCount, 'row')}`,
   );
   async function copyAs(kind: 'csv' | 'json' | 'markdown' | 'columns'): Promise<void> {
     if (kind !== 'columns' && filterStale) return;
@@ -1523,7 +1523,7 @@
         {#if rs.errored}<span class="rg-seg-dot" aria-hidden="true"></span>{/if}
         {resultSetLabel(rs.statement, i)}
         <span class="rg-seg-meta">
-          ({rs.errored ? 'err' : rs.columns.length > 0 ? rs.stats.row_count.toLocaleString() : rs.rows_affected != null ? `${rs.rows_affected.toLocaleString()} aff` : 'ok'})
+          ({rs.errored ? 'err' : rs.columns.length > 0 ? INT_FMT.format(rs.stats.row_count) : rs.rows_affected != null ? `${INT_FMT.format(rs.rows_affected)} aff` : 'ok'})
         </span>
         {#if rs.errored}<span class="sr-only">, failed</span>{/if}
       </button>
@@ -1537,7 +1537,7 @@
       <li><button class="rg-msg" class:err={rs.errored} onclick={() => { resultIdx = i; showMessages = false; const l = statementLine(database.tab?.statement ?? '', statement ?? '', i, splitModeFor(engine)); if (l) onrevealline?.(l); }}>
         <strong>{resultSetLabel(rs.statement, i)}</strong>
         <span class="mono rg-msg-stmt">{rs.statement}</span>
-        <span class="rg-seg-meta">{rs.errored ? 'failed' : rs.columns.length > 0 ? plural(rs.stats.row_count, 'row') : rs.rows_affected != null ? `${rs.rows_affected.toLocaleString()} affected` : 'ok'} · {rs.stats.duration_ms.toLocaleString()} ms</span>
+        <span class="rg-seg-meta">{rs.errored ? 'failed' : rs.columns.length > 0 ? plural(rs.stats.row_count, 'row') : rs.rows_affected != null ? `${INT_FMT.format(rs.rows_affected)} affected` : 'ok'} · {INT_FMT.format(rs.stats.duration_ms)} ms</span>
         {#if rs.errored && rs.message}<span class="mono rg-msg-err">{rs.message}</span>{/if}
       </button></li>
     {/each}
@@ -1571,7 +1571,7 @@
       <EmptyState
         icon="refresh"
         title="Result released to save memory"
-        body={`${releasedRows(resultProp).toLocaleString()} rows were dropped while this tab was in the background. ${rerunSafe ? 'Re-run the query to bring them back.' : 'It ran a batch or a write: run it again from the editor.'}`}
+        body={`${INT_FMT.format(releasedRows(resultProp))} rows were dropped while this tab was in the background. ${rerunSafe ? 'Re-run the query to bring them back.' : 'It ran a batch or a write: run it again from the editor.'}`}
         actionLabel={hosted && rerunSafe ? 'Re-run' : undefined}
         actionIcon="play"
         onaction={() => void database.rerunReleased()}
@@ -1866,13 +1866,13 @@
       <!-- Status bar: one fixed-height line. Late-arriving facts (the edit
            probe's verdict) land in its trailing slot without moving anything. -->
       <div class="grid-foot">
-        {#if filterStale}<span>Filtering {liveRows.length.toLocaleString()} {pluralNoun(liveRows.length, 'row')}…</span>
+        {#if filterStale}<span>Filtering {INT_FMT.format(liveRows.length)} {pluralNoun(liveRows.length, 'row')}…</span>
         {:else if resultScope.filtered && showPager && pageRowCount > 0}
-          <span><strong>{viewRows.length.toLocaleString()}</strong> shown from rows {pageFrom.toLocaleString()}–{pageTo.toLocaleString()}</span>
+          <span><strong>{INT_FMT.format(viewRows.length)}</strong> shown from rows {INT_FMT.format(pageFrom)}–{INT_FMT.format(pageTo)}</span>
         {:else if resultScope.filtered}
-          <span><strong>{viewRows.length.toLocaleString()}</strong> of {liveRows.length.toLocaleString()} {pluralNoun(liveRows.length, 'row')}{filteringBusy ? ' (filtering…)' : ''}</span>
+          <span><strong>{INT_FMT.format(viewRows.length)}</strong> of {INT_FMT.format(liveRows.length)} {pluralNoun(liveRows.length, 'row')}{filteringBusy ? ' (filtering…)' : ''}</span>
         {:else}
-          <span><strong>{result.stats.row_count.toLocaleString()}</strong> {pluralNoun(result.stats.row_count, 'row')}</span>
+          <span><strong>{INT_FMT.format(result.stats.row_count)}</strong> {pluralNoun(result.stats.row_count, 'row')}</span>
         {/if}
         {#if mode === 'grid' && hiddenNow.length}
           <button type="button" class="foot-stats hidden-count" aria-haspopup="menu" title="Choose which columns to show"
@@ -1901,26 +1901,26 @@
             }} />
         {/if}
         <span class="dot">·</span>
-        <span>{result.stats.duration_ms.toLocaleString()} ms</span>
+        <span>{INT_FMT.format(result.stats.duration_ms)} ms</span>
         {#if result.stats.bytes_read != null}
           <span class="dot">·</span>
           <span>{formatBytes(result.stats.bytes_read)} read</span>
         {/if}
         {#if result.rows_affected != null}
           <span class="dot">·</span>
-          <span>{result.rows_affected.toLocaleString()} affected</span>
+          <span>{INT_FMT.format(result.rows_affected)} affected</span>
         {/if}
         {#if result.truncated && result.truncated_reason === 'bytes'}
           <span
             class="trunc-badge"
             title="The response reached the 32 MB size budget. Narrow the query to retrieve omitted data."
-            >first {result.stats.row_count.toLocaleString()} rows (32 MB budget)</span
+            >first {INT_FMT.format(result.stats.row_count)} rows (32 MB budget)</span
           >
         {:else if result.truncated}
           <span
             class="trunc-badge"
             title="Row cap reached — more rows exist. Raise the row limit or narrow the query to fetch more."
-            >capped at {result.stats.row_count.toLocaleString()}</span
+            >capped at {INT_FMT.format(result.stats.row_count)}</span
           >
         {/if}
         {#if showPager}
@@ -1929,7 +1929,7 @@
             <button class="pg-btn" disabled={offset <= 0} onclick={() => database.runPage(-1)} title="Previous page" aria-label="Previous page"><Icon name="chevronLeft" size={12} />Prev</button>
             <input dir="ltr" class="pg-num mono" inputmode="numeric" size="3" value={Math.floor(offset / pageSize) + 1} aria-label="Page" title="Page: type a number, then Enter"
               onkeydown={(e) => { const p = Number(e.currentTarget.value); if (e.key === 'Enter' && Number.isSafeInteger(p) && p >= 1) void (e.preventDefault(), database.runPage({ page: p })); }} />
-            <span class="pg-range mono">rows {pageFrom.toLocaleString()}–{pageTo.toLocaleString()}</span>
+            <span class="pg-range mono">rows {INT_FMT.format(pageFrom)}–{INT_FMT.format(pageTo)}</span>
             <button class="pg-btn" disabled={!hasNextPage} onclick={() => database.runPage(1)} title="Next page" aria-label="Next page">Next<Icon name="chevronRight" size={12} /></button>
             {#if !hasOrderBy}<span class="pg-unordered" title="Without an ORDER BY, row order can shift between pages">unordered</span>{/if}
           </span>

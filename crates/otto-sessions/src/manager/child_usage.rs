@@ -235,20 +235,29 @@ impl SessionManager {
             })
             .collect();
 
-        // Load live sessions once per entry (skipping non-agents).
+        // Batch-load all live sessions in one query (C2-03), keeping both Agent
+        // and Shell sessions so CLIs invoked inside Otto shell terminals are
+        // attributed too (B2-RC-13).
+        let ids: Vec<Id> = entries.iter().map(|e| e.id.clone()).collect();
+        let fetched = self.repo.get_many(&ids).await.unwrap_or_default();
         let mut sessions_by_id: HashMap<Id, otto_core::domain::Session> =
             HashMap::with_capacity(entries.len());
         let mut fd_pids: HashSet<u32> = HashSet::new();
         let mut cwd_pids: HashSet<u32> = HashSet::new();
         for e in &entries {
-            let Ok(session) = self.repo.get(&e.id).await else {
+            let Some(session) = fetched.get(&e.id) else {
                 continue;
             };
-            if session.kind != SessionKind::Agent {
+            if !is_usage_tracked_kind(session.kind) {
                 continue;
             }
-            let primary_family = self.cli_family(&session.provider);
-            if session.provider_session_id.is_none()
+            let primary_family = if session.kind == SessionKind::Agent {
+                self.cli_family(&session.provider)
+            } else {
+                String::new()
+            };
+            if session.kind == SessionKind::Agent
+                && session.provider_session_id.is_none()
                 && matches!(primary_family.as_str(), "agy" | "codex")
             {
                 fd_pids.insert(e.root_pid);
@@ -262,7 +271,7 @@ impl SessionManager {
                     cwd_pids.insert(proc.pid);
                 }
             }
-            sessions_by_id.insert(e.id.clone(), session);
+            sessions_by_id.insert(e.id.clone(), session.clone());
         }
 
         if fd_pids.is_empty() && cwd_pids.is_empty() {
@@ -310,16 +319,27 @@ impl SessionManager {
             let Some(session) = sessions_by_id.get(&e.id) else {
                 continue;
             };
-            let primary_family = self.cli_family(&session.provider);
+            let primary_family = if session.kind == SessionKind::Agent {
+                self.cli_family(&session.provider)
+            } else {
+                String::new()
+            };
+            let mut own_psid = session.provider_session_id.clone();
 
-            // (1) Live primary open-FD capture for uncaptured `agy`/`codex` sessions.
-            if session.provider_session_id.is_none()
+            // (1) Live primary open-FD capture for uncaptured `agy`/`codex` agent sessions.
+            if session.kind == SessionKind::Agent
+                && own_psid.is_none()
                 && matches!(primary_family.as_str(), "agy" | "codex")
             {
-                let mut found_ids = extract_ids(e.root_pid, &primary_family);
+                let fam_static: &'static str = if primary_family == "agy" {
+                    "agy"
+                } else {
+                    "codex"
+                };
+                let mut found_ids = extract_ids(e.root_pid, fam_static);
                 for (proc, fam) in &e.descendants {
-                    if *fam == primary_family.as_str() {
-                        for cid in extract_ids(proc.pid, &primary_family) {
+                    if *fam == fam_static {
+                        for cid in extract_ids(proc.pid, fam_static) {
                             if !found_ids.contains(&cid) {
                                 found_ids.push(cid);
                             }
@@ -327,7 +347,14 @@ impl SessionManager {
                     }
                 }
                 if let Some(psid) = self
-                    .pick_unclaimed_primary_id(&e.id, &primary_family, &session.cwd, &found_ids)
+                    .pick_unclaimed_primary_id(
+                        &e.id,
+                        fam_static,
+                        &session.cwd,
+                        &found_ids,
+                        &mut claimed_base,
+                        &mut claimed_by_family,
+                    )
                     .await
                 {
                     let _guard = self.codex_capture_lock.lock().await;
@@ -338,13 +365,20 @@ impl SessionManager {
                             persist_transcript_path(
                                 &self.repo,
                                 &e.id,
-                                &primary_family,
+                                fam_static,
                                 &session.cwd,
                                 &psid,
                                 self.transcript_roots_for(session),
                             )
                             .await;
                             self.capture_probes.remove(&e.id);
+                            if let Some(base) = claimed_base.as_mut() {
+                                base.insert(psid.clone());
+                            }
+                            if let Some(set) = claimed_by_family.get_mut(fam_static) {
+                                set.insert(psid.clone());
+                            }
+                            own_psid = Some(psid.clone());
                             recorded += 1;
                             tracing::info!(
                                 session = %e.id,
@@ -361,13 +395,12 @@ impl SessionManager {
             if e.descendants.is_empty() {
                 continue;
             }
-            let own_psid = session.provider_session_id.as_deref();
             let codex_root = self.codex_root_for(session);
             let transcript_roots = self.transcript_roots_for(session);
 
             for (proc, child_family) in e.descendants {
                 for cid in extract_ids(proc.pid, child_family) {
-                    if own_psid == Some(cid.as_str()) {
+                    if should_skip_child_id(own_psid.as_deref(), &cid) {
                         continue;
                     }
                     if self
@@ -501,18 +534,9 @@ impl SessionManager {
         // Resolve unambiguous single-owner child `codex` / `codex exec` groups.
         if codex_by_cwd.values().any(Option::is_some) {
             let mut claimed: HashSet<String> = self
-                .repo
-                .provider_session_ids()
+                .ensure_claimed_for_family(&mut claimed_base, &mut claimed_by_family, "codex")
                 .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            claimed.extend(
-                self.repo
-                    .linked_provider_session_ids("codex")
-                    .await
-                    .unwrap_or_default(),
-            );
+                .clone();
             let default_root = codex_sessions_root();
             for (cwd, group) in codex_by_cwd {
                 let Some(group) = group else { continue };
@@ -595,26 +619,18 @@ impl SessionManager {
     async fn pick_unclaimed_primary_id(
         &self,
         _session_id: &Id,
-        family: &str,
+        family: &'static str,
         _cwd: &str,
         found_ids: &[String],
+        claimed_base: &mut Option<HashSet<String>>,
+        claimed_by_family: &mut HashMap<&'static str, HashSet<String>>,
     ) -> Option<String> {
         if found_ids.is_empty() {
             return None;
         }
-        let mut claimed: HashSet<String> = self
-            .repo
-            .provider_session_ids()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        claimed.extend(
-            self.repo
-                .linked_provider_session_ids(family)
-                .await
-                .unwrap_or_default(),
-        );
+        let claimed = self
+            .ensure_claimed_for_family(claimed_base, claimed_by_family, family)
+            .await;
         let unclaimed: Vec<&String> = found_ids
             .iter()
             .filter(|id| !claimed.contains(id.as_str()))
@@ -625,6 +641,20 @@ impl SessionManager {
             None
         }
     }
+}
+
+/// Session kinds eligible for nested-CLI usage attribution (agent sessions,
+/// plain shell terminals which use `SessionKind::Agent`, and local connection
+/// terminals where a person invokes `claude`/`codex`/`agy`).
+fn is_usage_tracked_kind(kind: SessionKind) -> bool {
+    matches!(kind, SessionKind::Agent | SessionKind::Connection)
+}
+
+/// Skip recording a descendant provider session id when it equals the parent's
+/// own primary provider session id (including one captured earlier in the same
+/// tick).
+fn should_skip_child_id(own_psid: Option<&str>, cid: &str) -> bool {
+    own_psid == Some(cid)
 }
 
 #[cfg(test)]
@@ -678,5 +708,19 @@ mod tests {
         )
         .unwrap();
         assert!(codex_any_top_level_rollout_match(&sub_path, "/tmp/review").is_none());
+    }
+
+    #[test]
+    fn shell_sessions_are_usage_tracked_and_fresh_primary_id_is_not_relinked_as_child() {
+        assert!(is_usage_tracked_kind(SessionKind::Agent));
+        assert!(is_usage_tracked_kind(SessionKind::Connection));
+
+        // When step (1) captures `psid` in the same tick, `own_psid` updates to
+        // `Some(psid)` so step (2) skips recording it as a child link.
+        let mut own_psid: Option<String> = None;
+        assert!(!should_skip_child_id(own_psid.as_deref(), "psid-1"));
+        own_psid = Some("psid-1".into());
+        assert!(should_skip_child_id(own_psid.as_deref(), "psid-1"));
+        assert!(!should_skip_child_id(own_psid.as_deref(), "child-2"));
     }
 }

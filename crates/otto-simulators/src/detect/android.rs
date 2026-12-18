@@ -14,13 +14,21 @@ use crate::types::{
 
 use super::ResolvedAndroidTools;
 
-/// Probe Android SDK / Emulator / ADB state on the host.
-pub async fn detect_android(
-    runner: &dyn CommandRunner,
+/// Sync filesystem prelude for Android detection (offloaded to `spawn_blocking`
+/// by [`crate::service::SimulatorsService`]).
+pub(crate) struct AndroidFsProbe {
+    pub studio_app: Option<PathBuf>,
+    pub sdk_root: Option<PathBuf>,
+    pub adb: Option<PathBuf>,
+    pub emulator: Option<PathBuf>,
+    pub avdmanager: Option<PathBuf>,
+    pub sdkmanager: Option<PathBuf>,
+}
+
+pub(crate) fn probe_android_fs(
     probe: &dyn HostProbe,
-    adb_lock: &Mutex<()>,
     managed_android_sdk: Option<&Path>,
-) -> (ResolvedAndroidTools, PlatformReadiness) {
+) -> AndroidFsProbe {
     let studio_app = {
         let p = PathBuf::from("/Applications/Android Studio.app");
         probe.path_exists(&p).then_some(p)
@@ -53,6 +61,40 @@ pub async fn detect_android(
         ],
         "sdkmanager",
     );
+    AndroidFsProbe {
+        studio_app,
+        sdk_root,
+        adb,
+        emulator,
+        avdmanager,
+        sdkmanager,
+    }
+}
+
+/// Probe Android SDK / Emulator / ADB state on the host.
+pub async fn detect_android(
+    runner: &dyn CommandRunner,
+    probe: &dyn HostProbe,
+    adb_lock: &Mutex<()>,
+    managed_android_sdk: Option<&Path>,
+) -> (ResolvedAndroidTools, PlatformReadiness) {
+    let fs = probe_android_fs(probe, managed_android_sdk);
+    detect_android_with_fs(runner, adb_lock, fs).await
+}
+
+pub(crate) async fn detect_android_with_fs(
+    runner: &dyn CommandRunner,
+    adb_lock: &Mutex<()>,
+    fs: AndroidFsProbe,
+) -> (ResolvedAndroidTools, PlatformReadiness) {
+    let AndroidFsProbe {
+        studio_app,
+        sdk_root,
+        adb,
+        emulator,
+        avdmanager,
+        sdkmanager,
+    } = fs;
 
     let (adb_version, avd_count, connected_count) = tokio::join!(
         probe_adb_version(runner, adb.as_deref()),

@@ -25,10 +25,7 @@ pub(in crate::workflow_engine) async fn execute(
         .await
         .map_err(otto_core::Error::Upstream)?;
     // Guarded resolver pins the vetted address (no DNS rebinding).
-    let client = otto_netguard::guarded_client_builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| otto_core::Error::Internal(e.to_string()))?;
+    let client = otto_netguard::shared_guarded_client_30s().map_err(otto_core::Error::Internal)?;
     let mut rb = client.request(method.parse().unwrap_or(reqwest::Method::GET), url);
     if let Some(body) = p.get("body") {
         if !body.is_null() {

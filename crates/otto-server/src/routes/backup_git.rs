@@ -295,62 +295,11 @@ async fn canonical_repo(path: &str) -> ApiResult<PathBuf> {
     let root = git(&path, &["rev-parse", "--show-toplevel"]).await?;
     std::fs::canonicalize(root.strip_suffix("\n").unwrap_or(&root)).map_err(internal)
 }
-#[derive(Debug, Serialize)]
-pub struct GitStatus {
-    repo_path: String,
-    head: Option<String>,
-    branch: Option<String>,
-    upstream: Option<String>,
-    ahead: u64,
-    behind: u64,
-    dirty: bool,
-    remotes: Vec<String>,
-}
+pub type GitStatus = otto_git::BackupRepoStatus;
 async fn status(repo: &Path) -> ApiResult<GitStatus> {
-    let head = git(repo, &["rev-parse", "--verify", "HEAD"])
+    otto_git::backup_repo_status(repo)
         .await
-        .ok()
-        .map(|s| s.trim().to_owned());
-    let branch = git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .await
-        .ok()
-        .map(|s| s.trim().to_owned());
-    let upstream = git(
-        repo,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-    )
-    .await
-    .ok()
-    .map(|s| s.trim().to_owned());
-    let counts = if upstream.is_some() {
-        git(
-            repo,
-            &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
-        )
-        .await?
-    } else {
-        String::new()
-    };
-    let mut counts = counts.split_whitespace().filter_map(|s| s.parse().ok());
-    Ok(GitStatus {
-        repo_path: repo.display().to_string(),
-        head,
-        branch,
-        upstream,
-        ahead: counts.next().unwrap_or(0),
-        behind: counts.next().unwrap_or(0),
-        dirty: !git(repo, &["status", "--porcelain"]).await?.is_empty(),
-        remotes: git(repo, &["remote"])
-            .await?
-            .lines()
-            .map(str::to_owned)
-            .collect(),
-    })
+        .map_err(|error| conflict(otto_core::redact::redact_text(&error.to_string()).value))
 }
 #[derive(Debug, Serialize)]
 struct FileChange {

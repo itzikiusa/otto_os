@@ -659,7 +659,7 @@ pub(crate) fn might_contain_go_sink(src: &str) -> bool {
 }
 
 pub(crate) fn go_sink_lines(src: &str) -> Vec<u64> {
-    super::sink_lines_for_ac(src, &super::cached_ac(GO_SINK_TOKENS))
+    super::sink_lines_for_ac(src, super::cached_ac(GO_SINK_TOKENS))
 }
 
 /// Matches a Go framework security sink. `args_txt` holds the source text of each positional

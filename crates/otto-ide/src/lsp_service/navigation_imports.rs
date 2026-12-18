@@ -260,6 +260,9 @@ pub(super) fn find_js_import_sources_for_symbol(
 ) -> Vec<(Option<String>, String)> {
     let mut out = Vec::new();
     let lookup = qualifier.unwrap_or(symbol);
+    let pat_star = qualifier.map(|_| format!("* as {lookup}"));
+    let pat_import = format!("import {lookup}");
+    let pat_const = format!("const {lookup}");
     for raw in content.lines() {
         let t = raw.trim();
         if !t.starts_with("import ") && !t.starts_with("export ") && !t.contains("require(") {
@@ -268,11 +271,11 @@ pub(super) fn find_js_import_sources_for_symbol(
         let Some(spec) = extract_last_quoted(t) else {
             continue;
         };
-        if qualifier.is_some()
-            && (t.contains(&format!("* as {lookup}")) || t.contains(&format!("import {lookup}")))
-        {
-            out.push((Some(symbol.to_string()), spec));
-            continue;
+        if let Some(ref star) = pat_star {
+            if t.contains(star.as_str()) || t.contains(pat_import.as_str()) {
+                out.push((Some(symbol.to_string()), spec));
+                continue;
+            }
         }
         if let Some(brace_s) = t.find('{') {
             if let Some(brace_e) = t[brace_s..].find('}') {
@@ -287,8 +290,7 @@ pub(super) fn find_js_import_sources_for_symbol(
                     }
                 }
             }
-        } else if t.contains(&format!("import {lookup}")) || t.contains(&format!("const {lookup}"))
-        {
+        } else if t.contains(pat_import.as_str()) || t.contains(pat_const.as_str()) {
             out.push((Some(symbol.to_string()), spec));
         }
     }

@@ -10,6 +10,7 @@
   import { toastError } from '../../lib/toastError';
   import { toasts } from '../../lib/toast.svelte';
   import { rel } from '../../lib/stores/now.svelte';
+  import { isHttpUrl } from '../../lib/safeUrl';
   import { sessionState } from '../../lib/status';
   import { sessionWord } from '../../lib/statusWords';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -326,7 +327,7 @@
         </div>
         {#if attachedIssue}
           <div class="issue-head">
-            {#if attachedIssue.url}
+            {#if isHttpUrl(attachedIssue.url)}
               <a class="issue-key" href={attachedIssue.url} target="_blank" rel="noopener noreferrer" title="Open in browser">
                 {attachedIssue.key}
                 <Icon name="external" size={12} />

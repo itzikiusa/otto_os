@@ -271,6 +271,9 @@ fn sweep_stale_attachments(dir: &std::path::Path, max_age: Duration) -> usize {
 /// `ratelimited` and reads the delay back with `mirror::retry_after_hint`, so a
 /// rate-limited final reply is re-posted instead of silently lost. (It used to
 /// surface as reqwest's generic "429 Too Many Requests" with no delay.)
+/// Hard cap on Slack/channel JSON response bodies (16 MiB).
+pub(crate) const CHANNEL_BODY_CAP: usize = 16 * 1024 * 1024;
+
 pub(crate) async fn api_json(
     resp: reqwest::Response,
     method: &str,
@@ -283,7 +286,11 @@ pub(crate) async fn api_json(
         );
         anyhow::bail!("slack {method}: ratelimited (retry after {secs}s)");
     }
-    let val: serde_json::Value = resp.error_for_status()?.json().await?;
+    let resp = resp.error_for_status()?;
+    let bytes = otto_netguard::read_bytes_capped(resp, CHANNEL_BODY_CAP)
+        .await
+        .map_err(|e| anyhow::anyhow!("slack {method}: {e}"))?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes)?;
     if !val["ok"].as_bool().unwrap_or(false) {
         let err = val["error"].as_str().unwrap_or("unknown");
         anyhow::bail!("slack {method}: {err}");
@@ -1392,7 +1399,15 @@ async fn open_socket_mode_connection(
             "Slack rate-limited the Socket Mode connect (apps.connections.open)".into(),
         ));
     }
-    let val: serde_json::Value = resp.json().await.map_err(|e| {
+    let bytes = otto_netguard::read_bytes_capped(resp, CHANNEL_BODY_CAP)
+        .await
+        .map_err(|e| {
+            error!("slack: apps.connections.open read failed: {e}");
+            transient(format!(
+                "Unreadable reply from Slack (apps.connections.open): {e}"
+            ))
+        })?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
         error!("slack: apps.connections.open parse failed: {e}");
         transient(format!(
             "Unreadable reply from Slack (apps.connections.open): {e}"
@@ -2525,5 +2540,31 @@ mod tests {
             "message": { "edited": { "ts": "1700000005.000100" } }
         });
         assert!(is_human_edit(&valid_edit));
+    }
+
+    #[tokio::test]
+    async fn api_json_rejects_oversized_response_body_without_full_buffering() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let declared = CHANNEL_BODY_CAP + 1024;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+            }
+        });
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/api/chat.postMessage"))
+            .send()
+            .await
+            .unwrap();
+        let err = api_json(resp, "chat.postMessage").await.unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
     }
 }

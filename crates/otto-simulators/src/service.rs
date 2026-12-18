@@ -207,13 +207,29 @@ impl SimulatorsService {
         let dev_start_gen = self.device_cache_gen.load(Ordering::Acquire);
         let cat_start_gen = self.catalog_cache_gen.load(Ordering::Acquire);
         let managed = self.installer.managed_sdk_dir();
+        let probe_for_fs = self.probe.clone();
+        let managed_for_fs = managed.clone();
+        let (ios_fs, android_fs) = tokio::task::spawn_blocking(move || {
+            let ios = crate::detect::ios::probe_ios_fs(probe_for_fs.as_ref());
+            let android = crate::detect::android::probe_android_fs(
+                probe_for_fs.as_ref(),
+                Some(&managed_for_fs),
+            );
+            (ios, android)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                crate::detect::ios::probe_ios_fs(self.probe.as_ref()),
+                crate::detect::android::probe_android_fs(self.probe.as_ref(), Some(&managed)),
+            )
+        });
         let ((ios_tools, ios, simctl_payload), (android_tools, android)) = tokio::join!(
-            crate::detect::ios::detect_ios_with_payload(self.runner.as_ref(), self.probe.as_ref()),
-            crate::detect::android::detect_android(
+            crate::detect::ios::detect_ios_with_fs_and_payload(self.runner.as_ref(), ios_fs),
+            crate::detect::android::detect_android_with_fs(
                 self.runner.as_ref(),
-                self.probe.as_ref(),
                 self.adb_start_lock.as_ref(),
-                Some(&managed),
+                android_fs,
             ),
         );
         let fresh = HostDiscovery {

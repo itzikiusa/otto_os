@@ -43,7 +43,7 @@
   const AUTO_MS = 60_000;
 
   let range = $state<MetricsRange>('1h');
-  let resp = $state<MetricsResp | null>(null);
+  let resp = $state.raw<MetricsResp | null>(null);
   let loading = $state(false);
   let error = $state('');
   let denied = $state(false);

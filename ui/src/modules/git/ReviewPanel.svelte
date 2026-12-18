@@ -1,6 +1,6 @@
 <script lang="ts">
   import { registry } from '../../lib/commands.svelte';
-  import { plural } from '../../lib/plural';
+  import { plural } from '../../lib/plural'; import { fmtLocalDateTime } from '../../lib/dateFmt';
   // AI review panel: start review agents, refresh via WS reviewBus (no poll),
   // approve/decline individual draft comments. Supports live per-agent progress
   // cards, a configure-agents modal, and a merge-readiness panel.
@@ -981,7 +981,7 @@
             <div class="rp-comment-head">
               <span class="severity-chip sev-{c.severity}">{c.severity}</span>
               <AgentChip title={draftedBy ? `Drafted by ${draftedBy.provider}${draftedBy.model ? ` · ${draftedBy.model}` : ''}` : 'Drafted by review agent'} />
-              <span class="rp-comment-time dim" title={new Date(review.created_at).toLocaleString()}>{timeAgo(review.created_at)}</span>
+              <span class="rp-comment-time dim" title={fmtLocalDateTime(review.created_at)}>{timeAgo(review.created_at)}</span>
               {#if c.path !== null}
                 <button type="button" class="mono rp-loc rp-loc-btn" dir="ltr" title="Open {c.path}{c.line !== null ? `:${c.line}` : ''} in Files tab (Shift-click to copy)" onclick={(e) => openLoc(e, c.path!, c.line)}>{c.path}{c.line !== null ? `:${c.line}` : ''}</button>
               {/if}
@@ -1143,7 +1143,7 @@
                         <div class="rp-comment-head">
                           <span class="severity-chip sev-{c.severity}">{c.severity}</span>
                           <AgentChip title="Drafted by review agent" />
-                          <span class="rp-comment-time dim" title={new Date(run.created_at).toLocaleString()}>{timeAgo(run.created_at)}</span>
+                          <span class="rp-comment-time dim" title={fmtLocalDateTime(run.created_at)}>{timeAgo(run.created_at)}</span>
                           {#if c.path !== null}
                             <button type="button" class="mono rp-loc rp-loc-btn" dir="ltr" title="Open {c.path}{c.line !== null ? `:${c.line}` : ''} in Files tab (Shift-click to copy)" onclick={(e) => openLoc(e, c.path!, c.line)}>{c.path}{c.line !== null ? `:${c.line}` : ''}</button>
                           {/if}

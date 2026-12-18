@@ -41,7 +41,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { kindLabel, runStateLabel, severityLabel } from '../../lib/labels';
-  import { rel } from '../../lib/stores/now.svelte';
+  import { rel } from '../../lib/stores/now.svelte'; import { fmtLocalDateTime } from '../../lib/dateFmt';
   import Badge from '../../lib/components/Badge.svelte';
   import type { BadgeTone } from '../../lib/status';
   import { DOCS_TEMPLATES } from './docsTemplates';
@@ -144,14 +144,14 @@
   ]);
 
   // Skill viewer — chips are clickable so what gets injected is inspectable.
-  let skillView = $state<{ name: string; body: string } | null>(null);
+  let skillView = $state<{ name: string; body: string } | null>(null), skillViewSeq = 0;
+  $effect(() => () => { skillViewSeq++; });
   async function viewSkill(name: string): Promise<void> {
+    const seq = ++skillViewSeq;
     try {
       const s = await contextApi.getSkill(name);
-      skillView = { name, body: s.body };
-    } catch (e) {
-      toastError('Couldn’t open the skill', e);
-    }
+      if (seq === skillViewSeq) skillView = { name, body: s.body };
+    } catch (e) { if (seq === skillViewSeq) toastError('Couldn’t open the skill', e); }
   }
 
   const providers = $derived(agentProviders());
@@ -1089,7 +1089,7 @@
               <span class="run-row-text">
                 {r.kind === 'refine' ? `${r.note_path} — ${r.prompt}` : r.prompt}
               </span>
-              <span class="run-row-when" title={new Date(r.started_at).toLocaleString()}>{rel(r.started_at)}</span>
+              <span class="run-row-when" title={fmtLocalDateTime(r.started_at)}>{rel(r.started_at)}</span>
             </button>
             {#if !isActive(r)}
               <button
@@ -1109,7 +1109,7 @@
 </div>
 
 {#if skillView}
-  <Modal title="Skill {skillView.name}" width={760} onclose={() => (skillView = null)}>
+  <Modal title="Skill {skillView.name}" width={760} onclose={() => { skillViewSeq++; skillView = null; }}>
     <pre class="skill-body">{skillView.body}</pre>
   </Modal>
 {/if}

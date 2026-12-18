@@ -76,8 +76,16 @@ impl UsageEngine {
              WHERE workspace_id = '{ext_esc}' AND session_id = '{sid_esc}' \
              SETTINGS mutations_sync = 1"
         );
-        let _ = ch.exec(&upd_legacy).await;
-        let _ = ch.exec(&upd_durable).await;
+        if !run_reattribute_updates(
+            raw_session_id,
+            workspace_id,
+            ch.exec(&upd_legacy),
+            ch.exec(&upd_durable),
+        )
+        .await
+        {
+            return None;
+        }
         mark_dates_dirty(&self.dirty_rollup_dates, dates);
         self.usage_gen.fetch_add(1, Ordering::AcqRel);
         self.totals_cache.lock().await.clear();
@@ -85,5 +93,66 @@ impl UsageEngine {
             sc.clear();
         }
         Some(updated_days)
+    }
+}
+
+/// Execute both ClickHouse `ALTER TABLE ... UPDATE` mutations and return `false`
+/// if either fails so the caller leaves the session uncached and retries later.
+async fn run_reattribute_updates<F1, F2, E>(
+    raw_session_id: &str,
+    workspace_id: &str,
+    legacy: F1,
+    durable: F2,
+) -> bool
+where
+    F1: std::future::Future<Output = std::result::Result<(), E>>,
+    F2: std::future::Future<Output = std::result::Result<(), E>>,
+    E: std::fmt::Display,
+{
+    if let Err(e) = legacy.await {
+        tracing::warn!(
+            session_id = raw_session_id,
+            workspace_id,
+            "usage reattribute: usage_events update failed (will retry): {e}"
+        );
+        return false;
+    }
+    if let Err(e) = durable.await {
+        tracing::warn!(
+            session_id = raw_session_id,
+            workspace_id,
+            "usage reattribute: usage_events_durable update failed (will retry): {e}"
+        );
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn transient_update_error_returns_false_then_retry_succeeds() {
+        let first = run_reattribute_updates(
+            "s1",
+            "ws1",
+            async { Err::<(), &str>("transient ch timeout") },
+            async { Ok::<(), &str>(()) },
+        )
+        .await;
+        assert!(!first, "legacy table failure must signal retry");
+
+        let second = run_reattribute_updates("s1", "ws1", async { Ok::<(), &str>(()) }, async {
+            Err::<(), &str>("durable table failure")
+        })
+        .await;
+        assert!(!second, "durable table failure must signal retry");
+
+        let ok = run_reattribute_updates("s1", "ws1", async { Ok::<(), &str>(()) }, async {
+            Ok::<(), &str>(())
+        })
+        .await;
+        assert!(ok, "both updates succeeding returns true");
     }
 }

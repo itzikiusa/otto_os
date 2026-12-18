@@ -486,6 +486,6 @@ pub(crate) fn might_contain_c_sink(src: &str) -> bool {
 pub(crate) fn c_sink_lines(src: &str) -> Vec<u64> {
     crate::verifier::frameworks::sink_lines_for_ac(
         src,
-        &crate::verifier::frameworks::cached_ac(SINK_TOKENS),
+        crate::verifier::frameworks::cached_ac(SINK_TOKENS),
     )
 }

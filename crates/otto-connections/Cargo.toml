@@ -29,6 +29,7 @@ roxmltree = "0.21.2"
 aes = "0.9.3"
 cbc = "0.2.1"
 hex = { workspace = true }
+tempfile = { workspace = true }
 
 [dev-dependencies]
 otto-keychain = { workspace = true }

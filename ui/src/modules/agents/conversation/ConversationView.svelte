@@ -34,7 +34,7 @@
 
 <script lang="ts">
   import { conversationWindow } from './conversationWindow.svelte';
-  import { toastError } from '../../../lib/toastError'; import { usePageActive } from '../../../lib/pageActive.svelte';
+  import { toastError } from '../../../lib/toastError'; import { usePageActive } from '../../../lib/pageActive.svelte'; import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
   // The agent session as a Claude/Codex-app-style conversation, rebuilt from
   // the provider's transcript on disk (docs/design/conversation-view.md §5.2).
   // Newest page first + "Load earlier" (scroll-anchored), auto-follow at the
@@ -361,14 +361,11 @@
   // Liveness: keep the server tail armed only while mounted, active, and alive.
   const TOUCH_EVERY_MS = 60_000;
   const isPageActive = usePageActive();
-  let hadHiddenTouchPause = false;
   $effect(() => {
-    if (!isPageActive()) { hadHiddenTouchPause = true; return; }
     if (!alive) return;
     const c = conv;
-    if (hadHiddenTouchPause) { hadHiddenTouchPause = false; void c.touch(); }
-    const id = setInterval(() => void c.touch(), TOUCH_EVERY_MS);
-    return () => clearInterval(id);
+    const p = pagePollWhileVisible(() => void c.touch(), { ms: TOUCH_EVERY_MS, jitter: 0, immediate: false }, isPageActive);
+    return () => p.stop();
   });
   // Retry empty/unavailable transcript reads only while alive and active.
   const RETRY_EVERY_MS = 5_000;
