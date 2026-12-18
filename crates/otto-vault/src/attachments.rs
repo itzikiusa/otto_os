@@ -96,10 +96,7 @@ pub(crate) fn split_safe_name(raw: &str) -> (String, String) {
     };
     let mut stem = stem.trim().trim_end_matches(['.', ' ']).to_string();
     if stem.len() > MAX_STEM_BYTES {
-        let mut cut = MAX_STEM_BYTES;
-        while !stem.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = stem.floor_char_boundary(MAX_STEM_BYTES);
         stem.truncate(cut);
         stem = stem.trim_end_matches(['.', ' ']).to_string();
     }
@@ -168,6 +165,13 @@ pub(crate) struct AttachmentStyle {
     pub markdown_links: bool,
 }
 
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ObsidianAppSettings {
+    attachment_folder_path: Option<String>,
+    use_markdown_links: Option<bool>,
+}
+
 /// Read the vault's attachment convention. `note` is the vault-relative
 /// note the attachment is for (its folder anchors `./` settings).
 pub(crate) fn style_for(root: &str, note: Option<&str>) -> AttachmentStyle {
@@ -175,24 +179,23 @@ pub(crate) fn style_for(root: &str, note: Option<&str>) -> AttachmentStyle {
     let is_obsidian = std::fs::symlink_metadata(&obsidian)
         .ok()
         .is_some_and(|m| m.is_dir());
-    let settings: Option<serde_json::Value> = if is_obsidian {
+    let settings: Option<ObsidianAppSettings> = if is_obsidian {
         let app = obsidian.join("app.json");
         std::fs::symlink_metadata(&app)
             .ok()
             .filter(|m| m.is_file() && m.len() <= 256 * 1024)
-            .and_then(|_| serde_json::from_slice(&std::fs::read(app).ok()?).ok())
+            .and_then(|_| std::fs::File::open(&app).ok())
+            .and_then(|f| serde_json::from_reader(std::io::BufReader::new(f)).ok())
     } else {
         None
     };
     let configured = settings
         .as_ref()
-        .and_then(|s| s.get("attachmentFolderPath"))
-        .and_then(|v| v.as_str())
+        .and_then(|s| s.attachment_folder_path.as_deref())
         .map(str::trim);
     let markdown_links = settings
         .as_ref()
-        .and_then(|s| s.get("useMarkdownLinks"))
-        .and_then(|v| v.as_bool())
+        .and_then(|s| s.use_markdown_links)
         .unwrap_or(false);
     let note_dir = note
         .and_then(|n| n.rsplit_once('/').map(|(d, _)| d.to_string()))

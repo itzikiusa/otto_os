@@ -1,5 +1,6 @@
 // Maven & Gradle multi-module model loader, fallback manifest parser, and goal runner.
 import { api, ApiError } from '../../../lib/api/client';
+import { compileSafeRegExp, escapeRegExp } from '../../../lib/regexCache.ts';
 import type {
   IdeMobileProject,
   IdeSpringActuatorResp,
@@ -30,33 +31,16 @@ export interface LoadedBuildToolWorkspace {
 export const MAVEN_LIFECYCLE = ['clean', 'validate', 'compile', 'test', 'package', 'verify', 'install', 'site', 'deploy'];
 export const GRADLE_LIFECYCLE = ['clean', 'assemble', 'compileJava', 'classes', 'test', 'check', 'jar', 'build', 'bootRun'];
 
-const XML_TAG_RE = new Map<string, RegExp>();
-const XML_GI_RE = new Map<string, RegExp>();
-const MAX_XML_RE_CACHE = 128;
 const PARENT_BLOCK_RE = /<parent>[\s\S]*?<\/parent>/gi;
 const BUILD_BLOCK_RE = /<build>[\s\S]*?<\/build>/gi;
 const SPRING_PROFILE_RE = /^application-([\w-]+)\.(?:ya?ml|properties)$/i;
 
 function xmlTagRe(tag: string): RegExp {
-  let re = XML_TAG_RE.get(tag);
-  if (!re) {
-    if (XML_TAG_RE.size >= MAX_XML_RE_CACHE) XML_TAG_RE.clear();
-    const esc = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    re = new RegExp(`<${esc}>\\s*([^<]+?)\\s*</${esc}>`, 'i');
-    XML_TAG_RE.set(tag, re);
-  }
-  return re;
+  return compileSafeRegExp(`<${escapeRegExp(tag)}>\\s*([^<]+?)\\s*</${escapeRegExp(tag)}>`, 'i') ?? /(?!)/;
 }
 
 function cachedGiRe(source: string): RegExp {
-  let re = XML_GI_RE.get(source);
-  if (!re) {
-    if (XML_GI_RE.size >= MAX_XML_RE_CACHE) XML_GI_RE.clear();
-    re = new RegExp(source, 'gi');
-    XML_GI_RE.set(source, re);
-  }
-  re.lastIndex = 0;
-  return re;
+  return compileSafeRegExp(source, 'gi') ?? /(?!)/g;
 }
 
 function stripParentAndBuild(xml: string): string {

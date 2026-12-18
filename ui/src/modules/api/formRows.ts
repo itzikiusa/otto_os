@@ -1,4 +1,5 @@
 import type { ApiBodyMode } from '../../lib/api/types';
+import { safeJsonParseResult } from '../../lib/safeJson.ts';
 
 export type FieldType = 'text' | 'file';
 export interface FormRow { id: number; key: string; value: string; type: FieldType; filename?: string; missing_content?: boolean; size?: number; }
@@ -8,10 +9,10 @@ export function formCodec() {
   let nextFormRowId = 1;
   function parseForm(s: string, mode: ApiBodyMode): FormRow[] {
     if (mode === 'multipart' && s.trim().startsWith('[')) {
-      try {
-        const arr = JSON.parse(s) as Partial<FormRow>[];
-        return arr.map((r) => ({ id: nextFormRowId++, key: r.key ?? '', value: r.value ?? '', type: r.type === 'file' ? 'file' : 'text', filename: r.filename, missing_content: r.missing_content || (r.size !== undefined && !r.value) }));
-      } catch { /* fall through to urlencoded parsing */ }
+      const parsed = safeJsonParseResult<Partial<FormRow>[]>(s);
+      if (parsed.ok && Array.isArray(parsed.value)) {
+        return parsed.value.map((r) => ({ id: nextFormRowId++, key: r.key ?? '', value: r.value ?? '', type: r.type === 'file' ? 'file' : 'text', filename: r.filename, missing_content: r.missing_content || (r.size !== undefined && !r.value) }));
+      }
     }
     if (!s) return [];
     return s.split('&').map((pair) => {

@@ -11,7 +11,7 @@ pub(crate) mod mobile;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use regex::Regex;
@@ -409,8 +409,9 @@ fn scan_maven_tree(
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| ws_mod.artifact_id.clone());
 
-    static RE_PROF: OnceLock<Regex> = OnceLock::new();
-    let prof_re = RE_PROF.get_or_init(|| Regex::new(r"(?s)<profile>(.*?)</profile>").unwrap());
+    static RE_PROF: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<profile>(.*?)</profile>").expect("valid static regex"));
+    let prof_re = &*RE_PROF;
     if let Some(profs_block) = extract_first_tag_block(&stripped, "profiles") {
         for cap in prof_re.captures_iter(profs_block) {
             let pbody = &cap[1];
@@ -439,25 +440,30 @@ fn scan_maven_tree(
     );
 
     let mut plugins = Vec::new();
-    static RE_PLUG: OnceLock<Regex> = OnceLock::new();
-    let plug_re = RE_PLUG.get_or_init(|| Regex::new(r"(?s)<plugin>(.*?)</plugin>").unwrap());
+    let mut seen_plugins = std::collections::HashSet::new();
+    static RE_PLUG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<plugin>(.*?)</plugin>").expect("valid static regex"));
+    let plug_re = &*RE_PLUG;
     for cap in plug_re.captures_iter(&stripped) {
         if let Some(aid) = extract_tag_text(&cap[1], "artifactId").filter(|s| !s.is_empty()) {
-            let clean = aid
-                .trim_start_matches("maven-")
-                .trim_end_matches("-plugin")
-                .to_string();
-            let label = if clean.is_empty() { aid } else { clean };
-            if !plugins.contains(&label) {
+            let clean = aid.trim_start_matches("maven-").trim_end_matches("-plugin");
+            let label = if clean.is_empty() {
+                aid
+            } else {
+                clean.to_string()
+            };
+            if seen_plugins.insert(label.clone()) {
                 plugins.push(label);
             }
         }
     }
 
     let mut repositories = vec!["central (https://repo.maven.apache.org/maven2)".to_string()];
-    static RE_REPO: OnceLock<Regex> = OnceLock::new();
-    let repo_re =
-        RE_REPO.get_or_init(|| Regex::new(r"(?s)<repository>(.*?)</repository>").unwrap());
+    let mut seen_repos: std::collections::HashSet<String> = repositories.iter().cloned().collect();
+    static RE_REPO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)<repository>(.*?)</repository>").expect("valid static regex")
+    });
+    let repo_re = &*RE_REPO;
     for cap in repo_re.captures_iter(&stripped) {
         let rid = extract_tag_text(&cap[1], "id").unwrap_or_else(|| "repo".into());
         let rurl = extract_tag_text(&cap[1], "url").unwrap_or_default();
@@ -466,7 +472,7 @@ fn scan_maven_tree(
         } else {
             format!("{rid} ({rurl})")
         };
-        if !repositories.contains(&label) {
+        if seen_repos.insert(label.clone()) {
             repositories.push(label);
         }
     }

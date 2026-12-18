@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getCollator, getDateTimeFormat } from '../../lib/intlCache';
   import { announce, focusAppContent } from '../../lib/announce.svelte';
   import { untrack } from 'svelte';
   import { plural } from '../../lib/plural';
@@ -220,7 +221,7 @@
 
   const TREND_LEN = 12;
 
-  const INSIGHTS_COLLATOR = new Intl.Collator();
+  const INSIGHTS_COLLATOR = getCollator();
   function sameKind(r: InsightReport): InsightReport[] {
     return s.reports
       .filter((x) => x.kind === r.kind)
@@ -244,8 +245,8 @@
     return previousByKey.get(keyOf(r)) ?? null;
   }
 
-  const INSIGHTS_DATE_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
-  const INSIGHTS_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const INSIGHTS_DATE_FMT = getDateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+  const INSIGHTS_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   function formatCreatedAt(ts: string): string { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : INSIGHTS_TIME_FMT.format(d); }
   function shortDate(iso: string): string {
     const d = new Date(`${iso}T00:00:00`);
@@ -354,9 +355,9 @@
       const wrapper =
         '<!doctype html><meta charset="utf-8"><title>Insight report</title>' +
         '<style>html,body{margin:0;height:100%}iframe{border:0;width:100%;height:100%}</style>' +
-        `<iframe sandbox="allow-scripts allow-popups" srcdoc="${attr}"></iframe>`;
+        `<iframe title="Insight report" sandbox="allow-scripts allow-popups" srcdoc="${attr}"></iframe>`;
       const url = URL.createObjectURL(new Blob([wrapper], { type: 'text/html' }));
-      window.open(url, '_blank', 'noopener');
+      window.open(url, '_blank', 'noopener,noreferrer');
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
     } catch (e) {
       toastError('Couldn’t open the report window', e);

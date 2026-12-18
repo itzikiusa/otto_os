@@ -346,7 +346,7 @@ impl RepoWatchers {
         {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             entries.retain(|id, e| {
-                let keep = now.duration_since(e.last_touch) < IDLE_TTL;
+                let keep = now.saturating_duration_since(e.last_touch) < IDLE_TTL;
                 if !keep {
                     crate::status_cache::set_watched(id, false);
                 }

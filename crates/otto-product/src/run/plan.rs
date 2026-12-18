@@ -333,19 +333,21 @@ async fn append_approved_tests(ctx: &dyn ProductRunHost, story_id: &Id, context_
         }
     };
     if !approved.is_empty() {
+        use std::fmt::Write as _;
         context_md.push_str("\n## Approved Test Cases\n\n");
         for c in &approved {
-            context_md.push_str(&format!(
-                "### {} ({}, {})\n",
+            let _ = writeln!(
+                context_md,
+                "### {} ({}, {})",
                 c.title, c.category, c.priority
-            ));
+            );
             if let Ok(steps) = serde_json::from_str::<serde_json::Value>(&c.steps_json) {
                 if let Some(pre) = steps.get("preconditions").and_then(|v| v.as_array()) {
                     if !pre.is_empty() {
                         context_md.push_str("**Preconditions:**\n");
                         for p in pre {
                             if let Some(s) = p.as_str() {
-                                context_md.push_str(&format!("- {s}\n"));
+                                let _ = writeln!(context_md, "- {s}");
                             }
                         }
                     }
@@ -355,14 +357,14 @@ async fn append_approved_tests(ctx: &dyn ProductRunHost, story_id: &Id, context_
                         context_md.push_str("**Steps:**\n");
                         for (i, s) in st.iter().enumerate() {
                             if let Some(s) = s.as_str() {
-                                context_md.push_str(&format!("{}. {s}\n", i + 1));
+                                let _ = writeln!(context_md, "{}. {s}", i + 1);
                             }
                         }
                     }
                 }
                 if let Some(exp) = steps.get("expected").and_then(|v| v.as_str()) {
                     if !exp.trim().is_empty() {
-                        context_md.push_str(&format!("**Expected:** {exp}\n"));
+                        let _ = writeln!(context_md, "**Expected:** {exp}");
                     }
                 }
             }

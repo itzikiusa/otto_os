@@ -1999,7 +1999,7 @@ impl LiveSession {
             safe_segment(&self.tab_id),
             chrono::Utc::now().timestamp_millis()
         ));
-        std::fs::write(&path, bytes).ok()?;
+        otto_core::fs_atomic::write_atomic_mode(&path, bytes, Some(0o600)).ok()?;
         prune_approval_shots(&dir, APPROVAL_SHOT_MAX_FILES, APPROVAL_SHOT_MAX_AGE);
         Some(path.display().to_string())
     }

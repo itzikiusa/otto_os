@@ -1179,7 +1179,7 @@
   // ── Grid feed + claim negotiation (termGridSync.ts) ────────────────────────
   /** Another attached viewer sizes the PTY to a different grid (the primary
    *  pane offers a one-click take-over). */
-  let foreignGrid = $state<{ cols: number; rows: number } | null>(null);
+  let foreignGrid = $state.raw<{ cols: number; rows: number } | null>(null);
   // Cursor addressing stays on the PTY grid. The local desktop view reads
   // the parsed lines at this pane's font and wraps them at its own width.
   let exactGrid = $state(false);

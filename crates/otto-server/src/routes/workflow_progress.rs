@@ -116,7 +116,9 @@ pub async fn checkpoints(
         )),
         None => Value::Null,
     };
-    page.as_object_mut().unwrap().remove("next_after");
+    if let Some(obj) = page.as_object_mut() {
+        obj.remove("next_after");
+    }
     Ok(Json(page))
 }
 pub async fn checkpoint_detail(

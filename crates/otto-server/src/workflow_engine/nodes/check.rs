@@ -91,7 +91,10 @@ pub(in crate::workflow_engine) async fn execute(
             activity_tx,
         ))
         .await?;
-        let text = h.and_then(|p| std::fs::read_to_string(p).ok());
+        let text = match h {
+            Some(p) => tokio::fs::read_to_string(p).await.ok(),
+            None => None,
+        };
         Ok::<_, otto_core::Error>((text, reply))
     };
     use otto_workflows::check_resume as cr;

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { latestOnly } from '../../lib/latest';
+  import { safeJsonParse } from '../../lib/safeJson';
   import { onDestroy, tick, untrack } from 'svelte';
   import PathField from '../../lib/components/PathField.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -359,7 +360,9 @@
       firePreview = null;
       return;
     }
-    const [schedule, timezone] = JSON.parse(key) as [Record<string, unknown>, string];
+    const parsed = safeJsonParse<[Record<string, unknown>, string] | null>(key, null);
+    if (!Array.isArray(parsed) || parsed.length < 2) return;
+    const [schedule, timezone] = parsed;
     const timer = setTimeout(() => {
       const t = previewSeq.begin(); // A→B→A: only the newest request may land
       scheduledTasksApi

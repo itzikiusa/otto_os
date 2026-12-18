@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../lib/intlCache';
   import { auth } from '../../lib/stores/auth.svelte';
   import { lightMode, lightRouteAllowed } from '../../lib/lightMode.svelte';
   import { announceShown } from '../../lib/announce.svelte';
@@ -81,7 +82,7 @@
         <div class="subject">
           <strong>{verbs[row.target.kind]}</strong>
           <span dir="auto">{describe(row)}</span>
-          <span class:uncertain={unsettled(row)}>{outcomes[row.state]} · {new Date(row.at).toLocaleString()}</span>
+          <span class:uncertain={unsettled(row)}>{outcomes[row.state]} · {formatDateTime(row.at)}</span>
         </div>
         <div class="actions">
           <button class="btn small" disabled={!!busy} onclick={() => open(row)}>Open destination</button>

@@ -1,3 +1,4 @@
+import { safeJsonParse, safeJsonParseResult } from '../../../lib/safeJson.ts';
 // A review rule is a named combination of report filters. Persist only the
 // label and explicit conditions, never findings or a free-text search.
 import type { SecurityCheck, SecurityFinding, SecuritySeverity } from '../../../lib/api/types';
@@ -95,11 +96,12 @@ export function previewMatches(rule: ReviewRule, rows: readonly SecurityFinding[
   hidden: readonly SecuritySeverity[]) {
   const candidates = filterFindings(rows, reviews.suppressions,
     { ...ruleFilters(rule), metadata: undefined, showSuppressed: true });
+  const hiddenSet = new Set(hidden);
   const totals = { shown: 0, hidden: 0, reviewed: 0, otherStatus: 0, missing: 0, different: rows.length - candidates.length };
   for (const row of candidates) {
     const result = rule.metadata ? metadataMatch(row, rule.metadata) : 'match';
     if (result !== 'match') totals[result]++;
-    else if (hidden.includes(row.severity)) totals.hidden++;
+    else if (hiddenSet.has(row.severity)) totals.hidden++;
     else if (rule.reviewFilter) {
       if (matchesReview(row.fingerprint, rule.reviewFilter, reviews)) totals.shown++;
       else totals.otherStatus++;
@@ -126,7 +128,7 @@ function key(project: string) { return 'otto.security.reviewRules.v1.' + project
 export function readRules(project: string): ReviewRule[] {
   const rules: ReviewRule[] = [];
   try {
-    const raw: unknown = JSON.parse(lsGet(key(project)) ?? '[]');
+    const raw: unknown = safeJsonParse<unknown>(lsGet(key(project)), []);
     if (!Array.isArray(raw)) return [];
     const names = new Set<string>();
     for (const entry of raw) {
@@ -172,9 +174,9 @@ function sameConditions(a: ReviewRule, b: ReviewRule) {
 }
 
 export function previewRuleImport(text: string, local: readonly ReviewRule[]) {
-  let file: unknown;
-  try { file = JSON.parse(text); }
-  catch { throw new Error('Invalid JSON. Choose a saved views export.'); }
+  const parsedFile = safeJsonParseResult<unknown>(text);
+  if (!parsedFile.ok) throw new Error('Invalid JSON. Choose a saved views export.');
+  const file: unknown = parsedFile.value;
   if (!file || typeof file !== 'object' || !('format' in file) || file.format !== format ||
     !('rules' in file) || !Array.isArray(file.rules) || !('version' in file) || Object.keys(file).length !== 3) {
     throw new Error('Choose a JSON file exported from Saved views.');

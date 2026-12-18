@@ -131,7 +131,7 @@
   });
 
   // Actions in flight per instance (disables its row buttons).
-  let busy = $state<Record<string, boolean>>({});
+  let busy = $state.raw<Record<string, boolean>>({});
 
   async function act(i: Ec2Instance, action: Ec2Action): Promise<void> {
     if (!resourceAccess.can('aws_account', account.id, `ec2_${action}`, 'aws_ec2', 'edit')) return;

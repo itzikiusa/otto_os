@@ -120,7 +120,7 @@ impl AttemptStore {
         let entry = store.entry(key.to_string()).or_default();
         entry
             .failures
-            .retain(|t| now.duration_since(*t) < FAILURE_WINDOW);
+            .retain(|t| now.saturating_duration_since(*t) < FAILURE_WINDOW);
         entry.failures.push(now);
         if entry.failures.len() as u32 >= threshold_for(key) {
             entry.locked_until = Some(now + LOCKOUT_DURATION);
@@ -205,7 +205,7 @@ fn prune_expired(store: &mut HashMap<String, Attempts>, now: Instant) {
         let has_recent = e
             .failures
             .iter()
-            .any(|t| now.duration_since(*t) < FAILURE_WINDOW);
+            .any(|t| now.saturating_duration_since(*t) < FAILURE_WINDOW);
         locked || has_recent
     });
 }

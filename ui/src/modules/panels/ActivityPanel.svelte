@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   import { untrack } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
   // Per-session agent activity: collapsible Task Tracker + live trail with
@@ -18,7 +19,7 @@
   import { ListWindow } from '../../lib/listWindow.svelte';
   import type { TaskStatus, TrailEvent, TrailKind, TrailSource } from '../../lib/api/types';
 
-  const ACTIVITY_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  const ACTIVITY_TIME_FMT = getDateTimeFormat(undefined, {
     year: 'numeric',
     month: 'numeric',
     day: 'numeric',

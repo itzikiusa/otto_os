@@ -164,12 +164,15 @@
     if (mcpUiState.selectedServerId) rememberSelection('mcp-servers', mcpUiState.selectedServerId);
   });
 
+  let approvalsReqId = 0;
   async function loadApprovals(): Promise<boolean> {
+    const reqId = ++approvalsReqId;
     try {
       const [page, countRes] = await Promise.all([
         mcpCpExtraApi.approvalsPaged({ status: 'pending', limit: 200, offset: 0 }),
         mcpCpApi.cpApprovalsCount('pending').catch(() => null),
       ]);
+      if (reqId !== approvalsReqId) return false;
       approvals = page.rows;
       approvalsHasMore = page.has_more;
       approvalsNextOffset = page.next_offset;
@@ -178,6 +181,7 @@
       approvalsError = null;
       return true;
     } catch (e) {
+      if (reqId !== approvalsReqId) return false;
       // An old empty list is not evidence that nothing is waiting. Withdraw
       // the decisions, count and continuation until we have a current page.
       approvals = null;

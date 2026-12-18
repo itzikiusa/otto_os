@@ -419,7 +419,13 @@ pub(crate) fn parse_system_message_wakeup(raw: &str) -> (Option<String>, String)
 }
 
 fn extract_sender_token(text: &str) -> Option<String> {
-    let head = text.lines().take(4).collect::<Vec<_>>().join(" ");
+    let mut head = String::new();
+    for (idx, line) in text.lines().take(4).enumerate() {
+        if idx > 0 {
+            head.push(' ');
+        }
+        head.push_str(line);
+    }
     if let Some(idx) = head.find("sender=") {
         let rest = head[idx + "sender=".len()..].trim_start();
         let rest = rest.strip_prefix('"').unwrap_or(rest);

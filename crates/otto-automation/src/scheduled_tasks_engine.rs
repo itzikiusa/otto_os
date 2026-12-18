@@ -1413,8 +1413,14 @@ async fn run_shell_once(
     // Dropped mid-run (a user's Stop drops the whole execution): kill the
     // group, not just the shell (kill_on_drop) — its children would run on.
     let mut group = GroupKill(pid);
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Internal("piped shell stdout unavailable".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::Internal("piped shell stderr unavailable".into()))?;
     let exited = tokio::sync::Notify::new();
     let capture = async {
         let stdout_grace = exited.notified();

@@ -57,11 +57,9 @@ pub(crate) fn strip_leading_comments(sql: &str) -> &str {
 /// whitespace and `--` / `/* */` comments. Empty when the statement does not
 /// start with a letter (a `(SELECT …)`, a blank / comment-only string).
 pub(crate) fn first_keyword(sql: &str) -> String {
-    strip_leading_comments(sql)
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect::<String>()
-        .to_ascii_uppercase()
+    let s = strip_leading_comments(sql);
+    let len = s.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+    s[..len].to_ascii_uppercase()
 }
 
 /// One engine's run-path keyword lists.

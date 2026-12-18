@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDate } from '../../lib/intlCache';
   // Workflows (ux.md §1): one route switch. `#/workflows` uses the saved
   // landing tab, `#/workflows/runs` opens Runs, `#/workflows/all` the definitions,
   // `#/workflows/<wf>` the editor, `#/workflows/<wf>/optimize` the Optimize
@@ -148,7 +149,7 @@
   const needsCount = $derived(ws.activeWorkflowRuns.filter((r) => inboxFold(fromActive(r).state) === 'needs').length);
 
   // ── the start form (Run…, Run again…) and New workflow ─────────────────
-  let starting = $state<{ workflow: Workflow | null; prefill?: { input: unknown; from: string; originLabel?: string }; typicalMs?: number | null } | null>(null);
+  let starting = $state.raw<{ workflow: Workflow | null; prefill?: { input: unknown; from: string; originLabel?: string }; typicalMs?: number | null } | null>(null);
   let creating = $state<'new' | 'templates' | null>(null);
 
   function headerMenu(tab: 'runs' | 'list'): MenuItem[] {
@@ -165,7 +166,7 @@
   }
   const dayTime = (iso: string): string => {
     const d = new Date(iso);
-    const day = d.toDateString() === new Date().toDateString() ? 'today' : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    const day = d.toDateString() === new Date().toDateString() ? 'today' : formatDate(d, { month: 'short', day: 'numeric' });
     return `${day}, ${clockTime(iso)}`;
   };
   async function runAgain(run: WorkflowRun): Promise<void> {

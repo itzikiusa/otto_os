@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use otto_core::{Error, Result};
@@ -233,7 +233,13 @@ pub fn prepare_java_execution(
                 kt_runtime_jars.extend(kotlin_stdlib_jars_for(&kotlinc_bin, env_map));
             }
 
-            let mut final_cp = vec![owner_out.to_string_lossy().into_owned()];
+            let mut final_cp = Vec::with_capacity(
+                1 + owner.resource_dirs.len()
+                    + in_project_cp.len()
+                    + external_jars.len()
+                    + kt_runtime_jars.len(),
+            );
+            final_cp.push(owner_out.to_string_lossy().into_owned());
             let test_resources = include_tests.then(|| owner.dir.join("src/test/resources"));
             for rdir in test_resources.iter().chain(&owner.resource_dirs) {
                 if rdir.is_dir() {
@@ -242,9 +248,13 @@ pub fn prepare_java_execution(
             }
             final_cp.extend(in_project_cp);
             final_cp.extend(external_jars);
-            for jar in kt_runtime_jars {
-                if !final_cp.contains(&jar) {
-                    final_cp.push(jar);
+            if !kt_runtime_jars.is_empty() {
+                let mut seen_cp: std::collections::HashSet<String> =
+                    final_cp.iter().cloned().collect();
+                for jar in kt_runtime_jars {
+                    if seen_cp.insert(jar.clone()) {
+                        final_cp.push(jar);
+                    }
                 }
             }
             for existing_rel in [
@@ -570,7 +580,7 @@ fn gradle_module_classpath(
 }}
 "#
     );
-    if let Err(e) = fs::write(&init_script, init_body) {
+    if let Err(e) = crate::atomic_fs::atomic_write_bytes(&init_script, init_body.as_bytes()) {
         return Some(Err(Error::Internal(format!(
             "write gradle classpath init script: {e}"
         ))));
@@ -661,10 +671,11 @@ pub(crate) fn gradle_wrapper_supports_no_configuration_cache(gradle_root: &Path)
     let Ok(raw) = fs::read_to_string(&props_path) else {
         return true;
     };
-    static RE_GRADLE_WRAPPER: OnceLock<Regex> = OnceLock::new();
-    let re = RE_GRADLE_WRAPPER.get_or_init(|| {
-        Regex::new(r"gradle-(\d+)\.(\d+)(?:\.\d+)?(?:-[A-Za-z0-9.]+)?\.zip").unwrap()
+    static RE_GRADLE_WRAPPER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"gradle-(\d+)\.(\d+)(?:\.\d+)?(?:-[A-Za-z0-9.]+)?\.zip")
+            .expect("valid static regex")
     });
+    let re = &*RE_GRADLE_WRAPPER;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') || trimmed.starts_with('!') {
@@ -788,12 +799,15 @@ fn normalize_gradle_project_path(raw: &str) -> String {
 /// Parse active (uncommented) `include(...)` / `include '...'` project paths from
 /// already comment-stripped Gradle settings text.
 fn parse_gradle_included_projects_stripped(stripped: &str) -> Vec<String> {
-    static RE_Q: OnceLock<Regex> = OnceLock::new();
-    static RE_PAREN: OnceLock<Regex> = OnceLock::new();
-    static RE_GROOVY: OnceLock<Regex> = OnceLock::new();
-    let q_re = RE_Q.get_or_init(|| Regex::new(r#"['"]([^'"]+)['"]"#).unwrap());
-    let paren_re = RE_PAREN.get_or_init(|| Regex::new(r#"(?s)\binclude\s*\(([^)]+)\)"#).unwrap());
-    let groovy_re = RE_GROOVY.get_or_init(|| Regex::new(r#"(?m)\binclude\s+([^(\n]+)"#).unwrap());
+    static RE_Q: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"['"]([^'"]+)['"]"#).expect("valid static regex"));
+    static RE_PAREN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?s)\binclude\s*\(([^)]+)\)"#).expect("valid static regex"));
+    static RE_GROOVY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?m)\binclude\s+([^(\n]+)"#).expect("valid static regex"));
+    let q_re = &*RE_Q;
+    let paren_re = &*RE_PAREN;
+    let groovy_re = &*RE_GROOVY;
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for cap in paren_re.captures_iter(stripped) {
@@ -825,13 +839,13 @@ pub(super) fn parse_gradle_included_projects(raw: &str) -> Vec<String> {
 /// Parse explicit, active (uncommented) `project(":api").projectDir = file("services/backend")`
 /// remappings AND included project list from a single comment-strip pass.
 fn parse_gradle_settings_projects(raw: &str) -> (Vec<String>, Vec<(String, String)>) {
-    static RE_PROJ_DIR: OnceLock<Regex> = OnceLock::new();
-    let re = RE_PROJ_DIR.get_or_init(|| {
+    static RE_PROJ_DIR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"project\s*\(\s*['"](:[^'"]+)['"]\s*\)\s*\.projectDir\s*=\s*(?:new\s+)?(?:file|File)\s*\(\s*(?:(?:rootDir|settingsDir)\s*,\s*)?['"]([^'"]+)['"]\s*\)"#,
         )
-        .unwrap()
+        .expect("valid static regex")
     });
+    let re = &*RE_PROJ_DIR;
     let stripped = strip_gradle_comments(raw);
     let included = parse_gradle_included_projects_stripped(&stripped);
     let included_set: HashSet<&str> = included.iter().map(String::as_str).collect();
@@ -1173,6 +1187,8 @@ fn compile_dep_tree(
                     pom_in_m2.parent().unwrap_or_else(|| Path::new(".")),
                     &pom_raw,
                 );
+                let mut seen_ext: std::collections::HashSet<String> =
+                    external_jars.iter().cloned().collect();
                 for trans in &m2_mod.dependencies {
                     if graph
                         .find_dep(&trans.group_id, &trans.artifact_id)
@@ -1180,7 +1196,7 @@ fn compile_dep_tree(
                     {
                         if let Some(tjar) = resolve_external_dep_jar(trans, m2_repo, false) {
                             let ts = tjar.to_string_lossy().into_owned();
-                            if !external_jars.contains(&ts) {
+                            if seen_ext.insert(ts.clone()) {
                                 external_jars.push(ts);
                             }
                         }
@@ -1276,7 +1292,9 @@ pub(super) fn run_javac(
             first_lines(&combined)
         )));
     }
-    let _ = fs::write(&stamp_file, &stamp);
+    if let Err(e) = crate::atomic_fs::atomic_write_bytes(&stamp_file, stamp.as_bytes()) {
+        tracing::debug!(error = %e, path = %stamp_file.display(), "java workspace: failed to write javac stamp");
+    }
     Ok(())
 }
 
@@ -1300,7 +1318,8 @@ fn wait_javac(
                         Ok(n) => {
                             out.extend_from_slice(&chunk[..n]);
                             if out.len() > HELPER_OUTPUT_CAP * 2 {
-                                out.drain(..out.len() - HELPER_OUTPUT_CAP);
+                                let drop_n = out.len().saturating_sub(HELPER_OUTPUT_CAP);
+                                out.drain(..drop_n);
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -1308,7 +1327,8 @@ fn wait_javac(
                     }
                 }
                 if out.len() > HELPER_OUTPUT_CAP {
-                    out.drain(..out.len() - HELPER_OUTPUT_CAP);
+                    let drop_n = out.len().saturating_sub(HELPER_OUTPUT_CAP);
+                    out.drain(..drop_n);
                 }
                 out
             })
@@ -1388,10 +1408,11 @@ pub fn infer_java_fqcn_from_file(java_file: &Path) -> Option<String> {
 }
 
 fn main_method_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?:\bpublic\s+static\s+void\s+main\s*\(|\bfun\s+main\s*\()").unwrap()
-    })
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:\bpublic\s+static\s+void\s+main\s*\(|\bfun\s+main\s*\()")
+            .expect("valid static regex")
+    });
+    &RE
 }
 
 fn resolve_main_class(

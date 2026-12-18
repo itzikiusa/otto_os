@@ -56,7 +56,12 @@ export function conflictHead(
   if (d.head && (!headId || d.head.id === headId)) return d.head;
   const byId = headId ? recent.find((v) => v.id === headId) : undefined;
   if (byId) return byId;
-  return [...recent].filter((v) => v.branch === 'main').sort((a, b) => b.seq - a.seq)[0] ?? null;
+  let bestMain: DesignVersion | null = null;
+  for (let i = 0; i < recent.length; i++) {
+    const v = recent[i];
+    if (v.branch === 'main' && (!bestMain || v.seq > bestMain.seq)) bestMain = v;
+  }
+  return bestMain;
 }
 
 /** "Named", "Autosave", "Otto", "Restore", "Sync", "Import" — the row's kind word. */

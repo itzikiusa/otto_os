@@ -229,7 +229,7 @@ ALTER TABLE system_metrics MODIFY SETTING old_parts_lifetime = 60, ttl_only_drop
 /// reporting predicates on event_date prune partitions before the merge.
 pub fn ingestion_schema_sql(retention_days: u32) -> String {
     let legacy = schema_sql(retention_days);
-    let table = legacy.split(";\n").next().expect("usage DDL");
+    let table = legacy.split(";\n").next().unwrap_or(&legacy);
     let durable = table
         .replace(
             "CREATE TABLE IF NOT EXISTS usage_events (",

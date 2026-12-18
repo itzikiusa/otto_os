@@ -160,7 +160,7 @@
   const loadError = $derived(runtimeViews.loadError[sessionId] ?? null);
   const staleError = $derived(runtimeViews.staleError[sessionId] ?? null);
   const loadingOlder = $derived(!!runtimeViews.loadingOlder[sessionId]);
-  let optimisticMessage = $state<OptimisticMessageState | null>(null);
+  let optimisticMessage = $state.raw<OptimisticMessageState | null>(null);
   const effectiveItems = $derived(p ? withOptimisticItem(p.items, optimisticMessage) : optimisticMessage ? [optimisticMessage.item] : []);
   const rows = $derived(p || optimisticMessage ? timelineRows(effectiveItems, p?.turns ?? []) : []);
   let scroller = $state<HTMLDivElement | null>(null);
@@ -229,8 +229,8 @@
   const ownTurn = $derived(turn?.origin === 'agent');
   const workingFor = $derived.by(() => {
     if (!running || approvals.size > 0 || !turn?.started_at || (turn.status !== 'running' && turn.status !== 'pending')) return null;
-    const s = Math.max(0, Math.floor((now() - Date.parse(turn.started_at)) / 1000));
-    return formatLiveElapsed(s);
+    const start = Date.parse(turn.started_at);
+    return Number.isFinite(start) ? formatLiveElapsed(Math.max(0, Math.floor((now() - start) / 1000))) : null;
   });
 
   const provider = $derived(session ? sessionProviderSlug(session) : '');

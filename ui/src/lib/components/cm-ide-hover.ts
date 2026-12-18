@@ -4,6 +4,7 @@
 // syntax-colors signatures, caps summary <= 240 chars, and wires Definition (⌘B) & Usages (⌥F7).
 
 import { forEachDiagnostic } from '@codemirror/lint';
+import { compileSafeRegExp } from '../regexCache.ts';
 import type { EditorState, Extension } from '@codemirror/state';
 import { EditorView, hoverTooltip } from '@codemirror/view';
 import { applyConcreteEditsToView, computeDeterministicQuickFixes } from './cm-ide-quickfix.ts';
@@ -173,11 +174,8 @@ export interface MemberAccessContext {
   inferredTargetType: string | null;
 }
 
-const HOVER_RE_CACHE = new Map<string, RegExp>();
-function cachedHoverRe(key: string, pattern: string): RegExp {
-  let re = HOVER_RE_CACHE.get(key);
-  if (!re) { if (HOVER_RE_CACHE.size >= 256) HOVER_RE_CACHE.clear(); re = new RegExp(pattern); HOVER_RE_CACHE.set(key, re); }
-  return re;
+function cachedHoverRe(_key: string, pattern: string): RegExp {
+  return compileSafeRegExp(pattern) ?? /(?!)/;
 }
 
 function inferGoQualifierTargetType(

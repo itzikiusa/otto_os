@@ -23,9 +23,14 @@ const SECONDARY_REGISTRIES: &[&str] = &[
     "https://semgrep.dev/c/p/rust",
     "https://semgrep.dev/c/p/csharp",
     "https://semgrep.dev/c/p/c",
+    "https://semgrep.dev/c/p/typescript",
+    "https://semgrep.dev/c/p/nodejs",
+    "https://semgrep.dev/c/p/python",
+    "https://semgrep.dev/c/p/jwt",
+    "https://semgrep.dev/c/p/github-actions",
 ];
 const MAX_PACK_BYTES: usize = 8 * 1024 * 1024;
-const RULES_SCHEMA_VERSION: u8 = 3;
+const RULES_SCHEMA_VERSION: u8 = 4;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Rules {
@@ -139,7 +144,7 @@ pub(crate) async fn refresh_rules(
 
 /// Bumped whenever [`with_scan_policy`] changes what a scan runs or reports, so cached
 /// per-file results keyed on the rules digest are not reused across policies.
-const SCAN_POLICY: &str = "otto-sast-policy-2";
+const SCAN_POLICY: &str = "otto-sast-policy-3";
 
 /// Otto's own, version-pinned analysis options for every taint-mode rule. The remote
 /// pack's `options` are stripped at compile time; these are the only ones re-added:
@@ -391,6 +396,7 @@ fn retain_security_rule(rule: &Value) -> bool {
                             | "html"
                             | "xml"
                             | "yaml"
+                            | "json"
                             | "dockerfile"
                             | "bash"
                             | "sh"
@@ -674,6 +680,7 @@ pub(crate) fn parse(bytes: &[u8], root: &Path, rules: &Rules) -> Result<Vec<Find
                     .then_some(FindingRelevance::LowConfidence),
                 mitigation_reason: None,
                 reachability,
+                suppressions: Vec::new(),
             })
         })
         .collect())
@@ -793,7 +800,7 @@ mod tests {
         let broken = b":::not valid yaml::: [".to_vec();
 
         let rules = compile_rules_multi(&[primary, broken, owasp, golang]).unwrap();
-        assert_eq!(rules.schema_version, 3);
+        assert_eq!(rules.schema_version, RULES_SCHEMA_VERSION);
         assert_eq!(rules.descriptions["shared.sql"].message, "Primary SQL msg");
         assert!(rules.descriptions.contains_key("default.only"));
         assert!(rules.descriptions.contains_key("owasp.ssrf"));
@@ -986,5 +993,52 @@ mod tests {
         let mut cipher = vec!["CWE-327".to_string()];
         normalize_cwes("java.lang.security.audit.crypto.ecb-cipher", &mut cipher);
         assert_eq!(cipher, vec!["CWE-327"]);
+    }
+
+    #[test]
+    fn secondary_registries_include_expanded_packs_and_compile_retains_them() {
+        for expected in [
+            "https://semgrep.dev/c/p/owasp-top-ten",
+            "https://semgrep.dev/c/p/golang",
+            "https://semgrep.dev/c/p/rust",
+            "https://semgrep.dev/c/p/csharp",
+            "https://semgrep.dev/c/p/c",
+            "https://semgrep.dev/c/p/typescript",
+            "https://semgrep.dev/c/p/nodejs",
+            "https://semgrep.dev/c/p/python",
+            "https://semgrep.dev/c/p/jwt",
+            "https://semgrep.dev/c/p/github-actions",
+        ] {
+            assert!(
+                SECONDARY_REGISTRIES.contains(&expected),
+                "missing secondary registry pack: {expected}"
+            );
+        }
+        assert_eq!(RULES_SCHEMA_VERSION, 4);
+        assert_eq!(SCAN_POLICY, "otto-sast-policy-3");
+
+        let pack = serde_json::to_vec(&json!({"rules": [
+            {"id": "ts.xss", "languages": ["typescript"], "metadata": {"category": "security", "cwe": "CWE-79"}, "message": "TS XSS"},
+            {"id": "node.eval", "languages": ["javascript"], "metadata": {"category": "security", "cwe": "CWE-95"}, "message": "Node eval"},
+            {"id": "py.sqli", "languages": ["python"], "metadata": {"category": "security", "cwe": "CWE-89"}, "message": "Python SQLi"},
+            {"id": "jwt.none-alg", "languages": ["typescript", "python"], "metadata": {"category": "security", "cwe": "CWE-347"}, "message": "JWT none algorithm"},
+            {"id": "gha.script-injection", "languages": ["yaml"], "metadata": {"category": "security", "cwe": "CWE-94"}, "message": "GHA script injection"},
+            {"id": "node.pkg-json", "languages": ["json"], "metadata": {"category": "security", "cwe": "CWE-829"}, "message": "Unsafe package.json script"}
+        ]}))
+        .unwrap();
+        let rules = compile_rules(&pack).unwrap();
+        for id in [
+            "ts.xss",
+            "node.eval",
+            "py.sqli",
+            "jwt.none-alg",
+            "gha.script-injection",
+            "node.pkg-json",
+        ] {
+            assert!(
+                rules.descriptions.contains_key(id),
+                "expected expanded pack rule {id} to be retained"
+            );
+        }
     }
 }

@@ -1160,11 +1160,9 @@ impl DbViewerService {
             if !config.params.is_object() {
                 config.params = serde_json::json!({});
             }
-            config
-                .params
-                .as_object_mut()
-                .unwrap()
-                .insert("__mysql_local_infile_authorized".into(), Value::Bool(true));
+            if let Some(obj) = config.params.as_object_mut() {
+                obj.insert("__mysql_local_infile_authorized".into(), Value::Bool(true));
+            }
         } else if crate::drivers::mysql::requires_local_infile(statement) {
             // Early actionable error; the driver also checks each statement.
             self.require_local_path_access(conn_id, user_id).await?;
@@ -1222,11 +1220,9 @@ impl DbViewerService {
         if !config.params.is_object() {
             config.params = serde_json::json!({});
         }
-        config
-            .params
-            .as_object_mut()
-            .unwrap()
-            .insert("__mongosh_authorized".into(), Value::Bool(true));
+        if let Some(obj) = config.params.as_object_mut() {
+            obj.insert("__mongosh_authorized".into(), Value::Bool(true));
+        }
         Ok(())
     }
 
@@ -3018,11 +3014,9 @@ impl DbViewerService {
         if snap.enforced() && !crate::access::only_reads(&operations) {
             // Direct nonproduction mutations passed their separate resource gate.
             // Approved changes use another resolver operation entirely.
-            r.config
-                .params
-                .as_object_mut()
-                .unwrap()
-                .remove("__read_only_execution");
+            if let Some(obj) = r.config.params.as_object_mut() {
+                obj.remove("__read_only_execution");
+            }
         }
         if read_only || snap.conn.read_only {
             // Set AFTER the enforced-mode removal above: the MCP path is
@@ -3286,6 +3280,9 @@ impl DbViewerService {
                 });
             }
             Err(e) => {
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(conn_id = %conn_id, error = %e, "dbviewer query execution internal error");
+                }
                 self.history_writer.enqueue(meta_cache::HistoryRecord {
                     conn_id: conn_id.clone(),
                     user_id: user_id.clone(),
@@ -3293,7 +3290,7 @@ impl DbViewerService {
                     ok: false,
                     duration_ms: elapsed,
                     row_count: 0,
-                    error: Some(e.to_string()),
+                    error: Some(e.public_message()),
                     origin,
                 });
             }
@@ -3569,21 +3566,28 @@ impl DbViewerService {
         let graph = self
             .schema_graph(conn_id, user_id, &schema, max_tables)
             .await?;
-        let mut out = String::new();
+        let mut out = String::with_capacity(graph.tables.len().saturating_mul(64));
         for t in &graph.tables {
-            let cols: Vec<String> = t
-                .columns
-                .iter()
-                .map(|c| format!("{} {}", c.name, c.data_type))
-                .collect();
-            out.push_str(&format!("{}({})\n", t.name, cols.join(", ")));
+            out.push_str(&t.name);
+            out.push('(');
+            for (idx, c) in t.columns.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&c.name);
+                out.push(' ');
+                out.push_str(&c.data_type);
+            }
+            out.push_str(")\n");
         }
         if out.is_empty() {
             out.push_str("(no tables introspected)");
         } else if graph.truncated {
-            out.push_str(&format!(
-                "(more tables exist; only the first {max_tables} are listed)\n"
-            ));
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                out,
+                "(more tables exist; only the first {max_tables} are listed)"
+            );
         }
         Ok((out, graph.truncated))
     }
@@ -3695,16 +3699,20 @@ impl DbViewerService {
 
 /// Render a plan `QueryResult` as compact text for display + drafter feedback.
 fn render_plan_text(res: &crate::types::QueryResult) -> String {
-    let mut out = String::new();
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(res.rows.len().saturating_mul(64));
     for row in &res.rows {
-        let line: Vec<String> = row
-            .iter()
-            .map(|c| match c {
-                serde_json::Value::String(s) => s.clone(),
-                other => other.to_string(),
-            })
-            .collect();
-        out.push_str(&line.join(" | "));
+        for (i, c) in row.iter().enumerate() {
+            if i > 0 {
+                out.push_str(" | ");
+            }
+            match c {
+                serde_json::Value::String(s) => out.push_str(s),
+                other => {
+                    let _ = write!(out, "{other}");
+                }
+            }
+        }
         out.push('\n');
     }
     if out.is_empty() {
@@ -3731,12 +3739,21 @@ fn node_to_schema(node: Option<&str>) -> String {
 /// one block per table (every column as `name type` with PK/FK/NOT-NULL flags)
 /// plus a foreign-key section. Pure + unit-tested; never panics on an empty graph.
 fn format_schema_context(graph: &SchemaGraph) -> String {
+    use std::fmt::Write as _;
     let schema_label = if graph.schema.trim().is_empty() {
         "(default)"
     } else {
         graph.schema.as_str()
     };
-    let mut out = format!(
+    let est = graph
+        .tables
+        .len()
+        .saturating_mul(160)
+        .saturating_add(graph.edges.len().saturating_mul(64))
+        .saturating_add(128);
+    let mut out = String::with_capacity(est);
+    let _ = write!(
+        out,
         "# Database schema: {schema_label}\n{} table(s)/collection(s).",
         graph.tables.len()
     );
@@ -3749,28 +3766,35 @@ fn format_schema_context(graph: &SchemaGraph) -> String {
     out.push_str("\n\n");
 
     for t in &graph.tables {
-        out.push_str(&format!("## {}\n", t.name));
+        let _ = writeln!(out, "## {}", t.name);
         if t.columns.is_empty() {
             out.push_str("(no columns introspected)\n\n");
             continue;
         }
         for c in &t.columns {
-            let mut flags: Vec<&str> = Vec::new();
-            if c.primary_key {
-                flags.push("PK");
+            out.push_str("- ");
+            out.push_str(&c.name);
+            out.push(' ');
+            out.push_str(&c.data_type);
+            if c.primary_key || c.foreign_key || !c.nullable {
+                out.push_str(" [");
+                let mut first = true;
+                for (cond, label) in [
+                    (c.primary_key, "PK"),
+                    (c.foreign_key, "FK"),
+                    (!c.nullable, "NOT NULL"),
+                ] {
+                    if cond {
+                        if !first {
+                            out.push_str(", ");
+                        }
+                        out.push_str(label);
+                        first = false;
+                    }
+                }
+                out.push(']');
             }
-            if c.foreign_key {
-                flags.push("FK");
-            }
-            if !c.nullable {
-                flags.push("NOT NULL");
-            }
-            let suffix = if flags.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", flags.join(", "))
-            };
-            out.push_str(&format!("- {} {}{}\n", c.name, c.data_type, suffix));
+            out.push('\n');
         }
         out.push('\n');
     }
@@ -3778,14 +3802,27 @@ fn format_schema_context(graph: &SchemaGraph) -> String {
     if !graph.edges.is_empty() {
         out.push_str("## Foreign keys\n");
         for e in &graph.edges {
-            out.push_str(&format!(
-                "- {}({}) -> {}.{}({})\n",
-                e.from_table,
-                e.from_columns.join(", "),
-                e.to_schema,
-                e.to_table,
-                e.to_columns.join(", "),
-            ));
+            out.push_str("- ");
+            out.push_str(&e.from_table);
+            out.push('(');
+            for (i, col) in e.from_columns.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(col);
+            }
+            out.push_str(") -> ");
+            out.push_str(&e.to_schema);
+            out.push('.');
+            out.push_str(&e.to_table);
+            out.push('(');
+            for (i, col) in e.to_columns.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(col);
+            }
+            out.push_str(")\n");
         }
         out.push('\n');
     }

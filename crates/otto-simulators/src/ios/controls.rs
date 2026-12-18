@@ -38,12 +38,20 @@ impl Drop for TempFileGuard {
     }
 }
 
+fn require_safe_udid(udid: &str) -> otto_core::Result<()> {
+    if !is_safe_token(udid) {
+        return Err(otto_core::Error::Invalid("invalid simulator udid".into()));
+    }
+    Ok(())
+}
+
 pub async fn open_url(
     runner: &dyn CommandRunner,
     tools: &ResolvedIosTools,
     udid: &str,
     raw_url: &str,
 ) -> otto_core::Result<OpenSimUrlResp> {
+    require_safe_udid(udid)?;
     let xcrun = require_xcrun(tools)?;
     let url = validate_open_url(raw_url)?;
     let out = runner
@@ -72,6 +80,7 @@ pub async fn screenshot(
     udid: &str,
     format: ScreenshotFormat,
 ) -> otto_core::Result<ScreenshotData> {
+    require_safe_udid(udid)?;
     let xcrun = require_xcrun(tools)?;
     let type_flag = format!("--type={}", format.simctl_type());
     let ext = format.simctl_type();
@@ -155,6 +164,7 @@ pub async fn set_appearance(
     udid: &str,
     appearance: Appearance,
 ) -> otto_core::Result<ActionOkResp> {
+    require_safe_udid(udid)?;
     let xcrun = require_xcrun(tools)?;
     let out = runner
         .run(
@@ -180,6 +190,7 @@ pub async fn set_orientation(
     udid: &str,
     orientation: Orientation,
 ) -> otto_core::Result<ActionOkResp> {
+    require_safe_udid(udid)?;
     let menu_item = match orientation {
         Orientation::Portrait => "Portrait",
         Orientation::Landscape => "Landscape Left",
@@ -236,6 +247,7 @@ pub async fn set_status_bar(
     udid: &str,
     req: &StatusBarReq,
 ) -> otto_core::Result<ActionOkResp> {
+    require_safe_udid(udid)?;
     let xcrun = require_xcrun(tools)?;
     let mut args = vec![
         "simctl".to_string(),
@@ -301,6 +313,7 @@ pub async fn get_clipboard(
     tools: &ResolvedIosTools,
     udid: &str,
 ) -> otto_core::Result<ClipboardResp> {
+    require_safe_udid(udid)?;
     let xcrun = require_xcrun(tools)?;
     let out = runner
         .run(CmdSpec::new(xcrun, ["simctl", "pbpaste", udid]).with_timeout(Duration::from_secs(10)))
@@ -322,7 +335,8 @@ pub async fn set_clipboard(
     udid: &str,
     text: &str,
 ) -> otto_core::Result<ActionOkResp> {
-    if text.chars().count() > MAX_INPUT_TEXT_CHARS {
+    require_safe_udid(udid)?;
+    if text.len() > MAX_INPUT_TEXT_CHARS && text.chars().nth(MAX_INPUT_TEXT_CHARS).is_some() {
         return Err(otto_core::Error::Invalid("clipboard text too long".into()));
     }
     let xcrun = require_xcrun(tools)?;
@@ -400,7 +414,8 @@ pub async fn send_input(
         }
         InputAction::Text { text } => {
             if text.is_empty()
-                || text.chars().count() > MAX_INPUT_TEXT_CHARS
+                || (text.len() > MAX_INPUT_TEXT_CHARS
+                    && text.chars().nth(MAX_INPUT_TEXT_CHARS).is_some())
                 || text.chars().any(|c| c.is_control())
             {
                 return Err(otto_core::Error::Invalid(
@@ -417,16 +432,18 @@ pub async fn send_input(
             ]
         }
         InputAction::KeyEvent { key } => {
-            let btn = match key.to_ascii_uppercase().as_str() {
-                "HOME" => "HOME",
-                "LOCK" | "POWER" => "LOCK",
-                "SIRI" => "SIRI",
-                "APPLE_PAY" => "APPLE_PAY",
-                other => {
-                    return Err(otto_core::Error::Invalid(format!(
-                        "unsupported iOS idb button {other:?}; supported: HOME, LOCK, SIRI, APPLE_PAY"
-                    )));
-                }
+            let btn = if key.eq_ignore_ascii_case("HOME") {
+                "HOME"
+            } else if key.eq_ignore_ascii_case("LOCK") || key.eq_ignore_ascii_case("POWER") {
+                "LOCK"
+            } else if key.eq_ignore_ascii_case("SIRI") {
+                "SIRI"
+            } else if key.eq_ignore_ascii_case("APPLE_PAY") {
+                "APPLE_PAY"
+            } else {
+                return Err(otto_core::Error::Invalid(format!(
+                    "unsupported iOS idb button {key:?}; supported: HOME, LOCK, SIRI, APPLE_PAY"
+                )));
             };
             vec![
                 "ui".into(),
@@ -456,6 +473,7 @@ pub async fn install_app(
     udid: &str,
     path: &str,
 ) -> otto_core::Result<ActionOkResp> {
+    require_safe_udid(udid)?;
     let xcrun = require_xcrun(tools)?;
     let trimmed = path.trim();
     let p = Path::new(trimmed);
@@ -495,6 +513,7 @@ pub async fn launch_app(
     bundle_id: &str,
     extra_args: &[String],
 ) -> otto_core::Result<ActionOkResp> {
+    require_safe_udid(udid)?;
     let xcrun = require_xcrun(tools)?;
     if !is_safe_token(bundle_id) {
         return Err(otto_core::Error::Invalid("invalid bundle_id".into()));
@@ -538,6 +557,7 @@ pub async fn terminate_app(
     udid: &str,
     bundle_id: &str,
 ) -> otto_core::Result<ActionOkResp> {
+    require_safe_udid(udid)?;
     let xcrun = require_xcrun(tools)?;
     if !is_safe_token(bundle_id) {
         return Err(otto_core::Error::Invalid("invalid bundle_id".into()));
@@ -562,6 +582,7 @@ pub async fn spawn_logs(
     tools: &ResolvedIosTools,
     udid: &str,
 ) -> otto_core::Result<LogStreamHandle> {
+    require_safe_udid(udid)?;
     let xcrun = require_xcrun(tools)?;
     runner
         .spawn_log_stream(CmdSpec::new(
@@ -581,6 +602,7 @@ pub async fn recent_logs(
     udid: &str,
     debug: bool,
 ) -> otto_core::Result<String> {
+    require_safe_udid(udid)?;
     let xcrun = require_xcrun(tools)?;
     let mut args = vec![
         "simctl", "spawn", udid, "log", "show", "--style", "compact", "--last", "2m", "--info",
@@ -611,6 +633,7 @@ pub async fn recent_logs_ring(
     min_level: Option<crate::ws::LogLevel>,
     max_lines: usize,
 ) -> otto_core::Result<(Vec<crate::ws::RecentLogEntry>, bool)> {
+    require_safe_udid(udid)?;
     let xcrun = require_xcrun(tools)?;
     let mut args = vec![
         "simctl", "spawn", udid, "log", "show", "--style", "compact", "--last", "2m", "--info",

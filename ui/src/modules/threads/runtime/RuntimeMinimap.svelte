@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   // A long thread's minimap (T3 Code's TimelineMinimap): a slim rail at the
   // reading column's inline-end edge, one tick per message you sent (a failed
   // turn and a turn that asked for an approval marked apart), the current
@@ -320,7 +321,7 @@
           placeholder="Filter messages…"
           bind:value={sheetQuery}
           onkeydown={(e) => {
-            if (e.key === 'Enter' && filteredTicks[0]) {
+            if (e.key === 'Enter' && !isImeComposing(e) && filteredTicks[0]) {
               e.preventDefault();
               sheet = false;
               void jump(filteredTicks[0].i);

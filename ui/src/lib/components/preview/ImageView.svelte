@@ -12,7 +12,7 @@
   let { src, name }: Props = $props();
 
   let fit = $state(true);
-  let dims = $state<{ w: number; h: number } | null>(null);
+  let dims = $state.raw<{ w: number; h: number } | null>(null);
   let bytes = $state<number | null>(null);
   let broken = $state(false);
 

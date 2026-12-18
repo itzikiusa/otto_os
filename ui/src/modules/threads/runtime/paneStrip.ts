@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // The canvas's pane strip (ThreadCanvas › PaneStrip.svelte): one chip per
 // pane in Split / Grid — its state in one word, click to focus — and, when
 // every pane belongs to one council, the council's own row: its seats (shown
@@ -202,7 +203,7 @@ export function synthGate(chips: readonly StripChip[]): { enabled: boolean; reas
 /** The chips Stop all stops: everything still working or waiting. */
 export const stoppable = (chips: readonly StripChip[]): StripChip[] => chips.filter(busy);
 
-const PANE_COLLATOR = new Intl.Collator();
+const PANE_COLLATOR = getCollator();
 
 /** "3 seats (2 stopped — they will restart)": what Ask every seat reaches. */
 export function askSeatsText(seats: readonly RuntimeSession[]): string {

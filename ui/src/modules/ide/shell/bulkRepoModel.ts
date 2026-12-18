@@ -1,9 +1,10 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 import type { IdeScannedRepo } from '../../../lib/api/types/ide-intelligence';
 import type { IdeFsEntry } from '../store/ideTypes';
 
 export type RepoTech = 'go' | 'java' | 'kotlin' | 'rust' | 'zig' | 'cpp' | 'dotnet' | 'unity' | 'angular' | 'nextjs' | 'svelte' | 'nuxt' | 'vue' | 'react' | 'vite' | 'node' | 'python';
 
-const REPO_COLLATOR = new Intl.Collator();
+const REPO_COLLATOR = getCollator();
 
 function pathLeaf(p: string): string {
   const clean = p.replace(/\/+$/, '');

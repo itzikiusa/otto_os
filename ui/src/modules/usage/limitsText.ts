@@ -1,3 +1,4 @@
+import { formatNumber } from '../../lib/intlCache.ts';
 // Wording for the Usage page's "Remaining" section (GET /usage/limits): one
 // row per provider login, one bar per window. Pure (no Svelte imports), so
 // `node --test` can load it.
@@ -133,7 +134,7 @@ export function creditsText(c: AccountLimits['credits']): string {
   if (!c.has_credits) return '';
   const n = Number(c.balance);
   if (c.balance === null || !Number.isFinite(n)) return 'Credits available';
-  return `Credits: ${n.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+  return `Credits: ${formatNumber(n, { maximumFractionDigits: 2 }, 'en-US')}`;
 }
 
 /** The login's main allowance (the windows every model shares) is used up but

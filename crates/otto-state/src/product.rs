@@ -375,14 +375,37 @@ pub struct ProductTranscriptMatch {
 
 // Keep the raw database timestamp in the cursor: reformatting a timestamp can
 // change its SQLite text ordering. IDs disambiguate imports at the same instant.
-fn transcript_cursor(row: &sqlx::sqlite::SqliteRow) -> String {
-    hex::encode(
-        serde_json::to_vec(&(
-            row.get::<String, _>("created_at"),
-            row.get::<String, _>("id"),
-        ))
-        .expect("string tuple serializes"),
-    )
+fn transcript_cursor(row: &sqlx::sqlite::SqliteRow) -> Result<String> {
+    let bytes = serde_json::to_vec(&(
+        row.get::<String, _>("created_at"),
+        row.get::<String, _>("id"),
+    ))
+    .map_err(|e| otto_core::Error::Internal(format!("encode transcript cursor: {e}")))?;
+    Ok(hex::encode(bytes))
+}
+
+fn count_ascii_ci_non_overlapping(haystack: &str, needle_lower: &str, cap: usize) -> usize {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || n.len() > h.len() || cap == 0 {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let end = h.len() - n.len();
+    while i <= end && count < cap {
+        if h[i..i + n.len()]
+            .iter()
+            .zip(n.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            count += 1;
+            i += n.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
 }
 
 fn transcript_boundary(cursor: Option<&str>) -> Result<Option<(String, String)>> {
@@ -425,6 +448,38 @@ pub struct NewTranscript {
 // ---------------------------------------------------------------------------
 // Row mapping helpers
 // ---------------------------------------------------------------------------
+
+const STORY_COLS: &str = "id, workspace_id, source_kind, account_id, source_key, title, url, \
+    issue_type, stage, cwd, watch_enabled, watch_cadence_min, watch_cursor, \
+    confluence_tests_page_id, confluence_tests_url, tags, parent_id, tree_kind, folder, \
+    created_by, created_at, updated_at";
+
+const VERSION_COLS: &str = "id, story_id, version_no, kind, title, body_md, raw_json, \
+    change_notes, created_by, created_at";
+
+const ANALYSIS_COLS: &str = "id, story_id, source_version_id, status, summary, created_by, \
+    created_at, finished_at";
+
+const ANALYSIS_AGENT_COLS: &str = "id, analysis_id, name, skill, provider, model, status, \
+    findings_json, error, session_id, started_at, finished_at, resume_count";
+
+const QUESTION_COLS: &str = "id, story_id, analysis_id, text, rationale, category, status, \
+    answer, posted_ref, created_by, created_at, updated_at";
+
+const NOTE_COLS: &str = "id, story_id, section, body, author_id, created_at, updated_at";
+
+const EVENT_COLS: &str = "id, story_id, section, kind, summary, actor_id, meta_json, created_at";
+
+const TCRUN_COLS: &str = "id, story_id, status, confluence_page_id, confluence_url, created_by, \
+    created_at";
+
+const TESTCASE_COLS: &str = "id, run_id, story_id, title, category, priority, steps_json, status, \
+    review_note, order_idx, created_at, updated_at";
+
+const LEARNING_COLS: &str = "id, workspace_id, kind, title, body, tags, refs_json, \
+    source_story_id, suggestion_state, active, created_by, created_at, updated_at";
+
+const TRANSCRIPT_COLS: &str = "id, story_id, title, body, created_by, created_at";
 
 fn row_to_story(r: &sqlx::sqlite::SqliteRow) -> Result<ProductStory> {
     Ok(ProductStory {
@@ -655,7 +710,8 @@ impl ProductRepo {
     }
 
     pub async fn get_story(&self, id: &Id) -> Result<ProductStory> {
-        let row = sqlx::query("SELECT * FROM product_stories WHERE id = ?")
+        let sql = format!("SELECT {STORY_COLS} FROM product_stories WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -667,7 +723,8 @@ impl ProductRepo {
     /// and brokers): stories are not scoped to a workspace — `workspace_id` is
     /// retained only as the creating workspace for provenance, never as a filter.
     pub async fn list_stories(&self) -> Result<Vec<ProductStory>> {
-        let rows = sqlx::query("SELECT * FROM product_stories ORDER BY created_at DESC")
+        let sql = format!("SELECT {STORY_COLS} FROM product_stories ORDER BY created_at DESC");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .fetch_all(&self.pool)
             .await
             .map_err(dberr("list stories"))?;
@@ -745,13 +802,14 @@ impl ProductRepo {
     /// Direct children of an epic (one level — children never nest), oldest
     /// first so folders keep their creation order in the tree pane.
     pub async fn get_children(&self, parent_id: &Id) -> Result<Vec<ProductStory>> {
-        let rows = sqlx::query(
-            "SELECT * FROM product_stories WHERE parent_id = ? ORDER BY created_at ASC",
-        )
-        .bind(parent_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("get children"))?;
+        let sql = format!(
+            "SELECT {STORY_COLS} FROM product_stories WHERE parent_id = ? ORDER BY created_at ASC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(parent_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("get children"))?;
         rows.iter().map(row_to_story).collect()
     }
 
@@ -837,12 +895,13 @@ impl ProductRepo {
     }
 
     pub async fn list_watching(&self) -> Result<Vec<ProductStory>> {
-        let rows = sqlx::query(
-            "SELECT * FROM product_stories WHERE watch_enabled = 1 ORDER BY created_at DESC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list watching"))?;
+        let sql = format!(
+            "SELECT {STORY_COLS} FROM product_stories WHERE watch_enabled = 1 ORDER BY created_at DESC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list watching"))?;
         rows.iter().map(row_to_story).collect()
     }
 
@@ -889,7 +948,8 @@ impl ProductRepo {
         .execute(&mut *tx)
         .await
         .map_err(dberr("add version"))?;
-        let row = sqlx::query("SELECT * FROM product_story_versions WHERE id = ?")
+        let ver_sql = format!("SELECT {VERSION_COLS} FROM product_story_versions WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(ver_sql.as_str()))
             .bind(&id)
             .fetch_one(&mut *tx)
             .await
@@ -917,7 +977,8 @@ impl ProductRepo {
     }
 
     pub async fn get_version(&self, id: &Id) -> Result<ProductStoryVersion> {
-        let row = sqlx::query("SELECT * FROM product_story_versions WHERE id = ?")
+        let sql = format!("SELECT {VERSION_COLS} FROM product_story_versions WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -974,15 +1035,16 @@ impl ProductRepo {
     /// Newest `kind='plan'` version for a story (full row, including `body_md`),
     /// or `None` when the story has no plan yet.
     pub async fn latest_plan_version(&self, story: &Id) -> Result<Option<ProductStoryVersion>> {
-        let row = sqlx::query(
-            "SELECT * FROM product_story_versions
+        let sql = format!(
+            "SELECT {VERSION_COLS} FROM product_story_versions
              WHERE story_id = ? AND kind = 'plan'
-             ORDER BY version_no DESC LIMIT 1",
-        )
-        .bind(story)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(dberr("latest plan version"))?;
+             ORDER BY version_no DESC LIMIT 1"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(story)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(dberr("latest plan version"))?;
         row.as_ref().map(row_to_version).transpose()
     }
 
@@ -994,16 +1056,17 @@ impl ProductRepo {
         story: &Id,
         kind: &str,
     ) -> Result<Option<ProductStoryVersion>> {
-        let row = sqlx::query(
-            "SELECT * FROM product_story_versions
+        let sql = format!(
+            "SELECT {VERSION_COLS} FROM product_story_versions
              WHERE story_id = ? AND kind = ?
-             ORDER BY version_no DESC LIMIT 1",
-        )
-        .bind(story)
-        .bind(kind)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(dberr("latest version of kind"))?;
+             ORDER BY version_no DESC LIMIT 1"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(story)
+            .bind(kind)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(dberr("latest version of kind"))?;
         row.as_ref().map(row_to_version).transpose()
     }
 
@@ -1062,13 +1125,14 @@ impl ProductRepo {
     }
 
     pub async fn list_analyses(&self, story: &Id) -> Result<Vec<ProductAnalysis>> {
-        let rows = sqlx::query(
-            "SELECT * FROM product_analyses WHERE story_id = ? ORDER BY created_at DESC",
-        )
-        .bind(story)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list analyses"))?;
+        let sql = format!(
+            "SELECT {ANALYSIS_COLS} FROM product_analyses WHERE story_id = ? ORDER BY created_at DESC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(story)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list analyses"))?;
         rows.iter().map(row_to_analysis).collect()
     }
 
@@ -1076,7 +1140,8 @@ impl ProductRepo {
     /// these: the `run_analysis` task that would have set their final status
     /// died with the previous daemon (S4-10).
     pub async fn list_running_analyses(&self) -> Result<Vec<ProductAnalysis>> {
-        let rows = sqlx::query("SELECT * FROM product_analyses WHERE status = 'running'")
+        let sql = format!("SELECT {ANALYSIS_COLS} FROM product_analyses WHERE status = 'running'");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .fetch_all(&self.pool)
             .await
             .map_err(dberr("list running analyses"))?;
@@ -1084,7 +1149,8 @@ impl ProductRepo {
     }
 
     pub async fn get_analysis(&self, id: &Id) -> Result<ProductAnalysis> {
-        let row = sqlx::query("SELECT * FROM product_analyses WHERE id = ?")
+        let sql = format!("SELECT {ANALYSIS_COLS} FROM product_analyses WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -1127,7 +1193,8 @@ impl ProductRepo {
     }
 
     pub async fn get_analysis_agent(&self, id: &Id) -> Result<ProductAnalysisAgent> {
-        let row = sqlx::query("SELECT * FROM product_analysis_agents WHERE id = ?")
+        let sql = format!("SELECT {ANALYSIS_AGENT_COLS} FROM product_analysis_agents WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -1170,26 +1237,28 @@ impl ProductRepo {
     }
 
     pub async fn list_analysis_agents(&self, analysis: &Id) -> Result<Vec<ProductAnalysisAgent>> {
-        let rows = sqlx::query(
-            "SELECT * FROM product_analysis_agents WHERE analysis_id = ? ORDER BY rowid",
-        )
-        .bind(analysis)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list analysis agents"))?;
+        let sql = format!(
+            "SELECT {ANALYSIS_AGENT_COLS} FROM product_analysis_agents WHERE analysis_id = ? ORDER BY rowid"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(analysis)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list analysis agents"))?;
         rows.iter().map(row_to_agent).collect()
     }
 
     /// All agents still in a non-terminal state (`running`/`waiting`). Used by the
     /// startup orphan reaper — after a restart these have no surviving task.
     pub async fn list_unfinished_agents(&self) -> Result<Vec<ProductAnalysisAgent>> {
-        let rows = sqlx::query(
-            "SELECT * FROM product_analysis_agents \
-             WHERE status IN ('running', 'waiting') ORDER BY rowid",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list unfinished agents"))?;
+        let sql = format!(
+            "SELECT {ANALYSIS_AGENT_COLS} FROM product_analysis_agents \
+             WHERE status IN ('running', 'waiting') ORDER BY rowid"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list unfinished agents"))?;
         rows.iter().map(row_to_agent).collect()
     }
 
@@ -1234,17 +1303,20 @@ impl ProductRepo {
     }
 
     pub async fn list_questions(&self, story: &Id) -> Result<Vec<ProductQuestion>> {
-        let rows =
-            sqlx::query("SELECT * FROM product_questions WHERE story_id = ? ORDER BY created_at")
-                .bind(story)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("list questions"))?;
+        let sql = format!(
+            "SELECT {QUESTION_COLS} FROM product_questions WHERE story_id = ? ORDER BY created_at"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(story)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list questions"))?;
         rows.iter().map(row_to_question).collect()
     }
 
     pub async fn get_question(&self, id: &Id) -> Result<ProductQuestion> {
-        let row = sqlx::query("SELECT * FROM product_questions WHERE id = ?")
+        let sql = format!("SELECT {QUESTION_COLS} FROM product_questions WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -1347,17 +1419,19 @@ impl ProductRepo {
     }
 
     pub async fn list_notes(&self, story: &Id) -> Result<Vec<ProductNote>> {
-        let rows =
-            sqlx::query("SELECT * FROM product_notes WHERE story_id = ? ORDER BY created_at")
-                .bind(story)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("list notes"))?;
+        let sql =
+            format!("SELECT {NOTE_COLS} FROM product_notes WHERE story_id = ? ORDER BY created_at");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(story)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list notes"))?;
         rows.iter().map(row_to_note).collect()
     }
 
     pub async fn get_note(&self, id: &Id) -> Result<ProductNote> {
-        let row = sqlx::query("SELECT * FROM product_notes WHERE id = ?")
+        let sql = format!("SELECT {NOTE_COLS} FROM product_notes WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -1409,7 +1483,8 @@ impl ProductRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("add event"))?;
-        let row = sqlx::query("SELECT * FROM product_events WHERE id = ?")
+        let ev_sql = format!("SELECT {EVENT_COLS} FROM product_events WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(ev_sql.as_str()))
             .bind(&id)
             .fetch_one(&self.pool)
             .await
@@ -1423,17 +1498,21 @@ impl ProductRepo {
         section: Option<&str>,
     ) -> Result<Vec<ProductEvent>> {
         let rows = if let Some(sec) = section {
-            sqlx::query(
-                "SELECT * FROM product_events
-                 WHERE story_id = ? AND section = ? ORDER BY created_at",
-            )
-            .bind(story)
-            .bind(sec)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("list events by section"))?
+            let sql = format!(
+                "SELECT {EVENT_COLS} FROM product_events
+                 WHERE story_id = ? AND section = ? ORDER BY created_at"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(story)
+                .bind(sec)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("list events by section"))?
         } else {
-            sqlx::query("SELECT * FROM product_events WHERE story_id = ? ORDER BY created_at")
+            let sql = format!(
+                "SELECT {EVENT_COLS} FROM product_events WHERE story_id = ? ORDER BY created_at"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(story)
                 .fetch_all(&self.pool)
                 .await
@@ -1465,18 +1544,20 @@ impl ProductRepo {
     }
 
     pub async fn list_testcase_runs(&self, story: &Id) -> Result<Vec<ProductTestcaseRun>> {
-        let rows = sqlx::query(
-            "SELECT * FROM product_testcase_runs WHERE story_id = ? ORDER BY created_at DESC",
-        )
-        .bind(story)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list testcase runs"))?;
+        let sql = format!(
+            "SELECT {TCRUN_COLS} FROM product_testcase_runs WHERE story_id = ? ORDER BY created_at DESC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(story)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list testcase runs"))?;
         rows.iter().map(row_to_tcrun).collect()
     }
 
     pub async fn get_testcase_run(&self, id: &Id) -> Result<ProductTestcaseRun> {
-        let row = sqlx::query("SELECT * FROM product_testcase_runs WHERE id = ?")
+        let sql = format!("SELECT {TCRUN_COLS} FROM product_testcase_runs WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -1542,13 +1623,14 @@ impl ProductRepo {
     }
 
     pub async fn list_testcases(&self, run: &Id) -> Result<Vec<ProductTestcase>> {
-        let rows = sqlx::query(
-            "SELECT * FROM product_testcases WHERE run_id = ? ORDER BY order_idx, created_at",
-        )
-        .bind(run)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list testcases"))?;
+        let sql = format!(
+            "SELECT {TESTCASE_COLS} FROM product_testcases WHERE run_id = ? ORDER BY order_idx, created_at"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(run)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list testcases"))?;
         rows.iter().map(row_to_testcase).collect()
     }
 
@@ -1561,11 +1643,12 @@ impl ProductRepo {
         &self,
         runs: &[Id],
     ) -> Result<std::collections::HashMap<Id, Vec<ProductTestcase>>> {
-        let mut out: std::collections::HashMap<Id, Vec<ProductTestcase>> = Default::default();
+        let mut out: std::collections::HashMap<Id, Vec<ProductTestcase>> =
+            std::collections::HashMap::with_capacity(runs.len());
         for chunk in runs.chunks(500) {
-            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "SELECT * FROM product_testcases WHERE run_id IN (",
-            );
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT ");
+            qb.push(TESTCASE_COLS);
+            qb.push(" FROM product_testcases WHERE run_id IN (");
             let mut ids = qb.separated(", ");
             for id in chunk {
                 ids.push_bind(id);
@@ -1578,7 +1661,11 @@ impl ProductRepo {
                 .map_err(dberr("list testcases for runs"))?;
             for row in &rows {
                 let case = row_to_testcase(row)?;
-                out.entry(case.run_id.clone()).or_default().push(case);
+                if let Some(list) = out.get_mut(&case.run_id) {
+                    list.push(case);
+                } else {
+                    out.insert(case.run_id.clone(), vec![case]);
+                }
             }
         }
         Ok(out)
@@ -1620,7 +1707,8 @@ impl ProductRepo {
     }
 
     pub async fn get_testcase(&self, id: &Id) -> Result<ProductTestcase> {
-        let row = sqlx::query("SELECT * FROM product_testcases WHERE id = ?")
+        let sql = format!("SELECT {TESTCASE_COLS} FROM product_testcases WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -1778,12 +1866,17 @@ impl ProductRepo {
     /// learnings knowledge base is shared across every workspace.
     pub async fn list_learnings(&self, active_only: bool) -> Result<Vec<ProductLearning>> {
         let rows = if active_only {
-            sqlx::query("SELECT * FROM product_learnings WHERE active = 1 ORDER BY created_at DESC")
+            let sql = format!(
+                "SELECT {LEARNING_COLS} FROM product_learnings WHERE active = 1 ORDER BY created_at DESC"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .fetch_all(&self.pool)
                 .await
                 .map_err(dberr("list learnings active"))?
         } else {
-            sqlx::query("SELECT * FROM product_learnings ORDER BY created_at DESC")
+            let sql =
+                format!("SELECT {LEARNING_COLS} FROM product_learnings ORDER BY created_at DESC");
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .fetch_all(&self.pool)
                 .await
                 .map_err(dberr("list learnings"))?
@@ -1792,7 +1885,8 @@ impl ProductRepo {
     }
 
     pub async fn get_learning(&self, id: &Id) -> Result<ProductLearning> {
-        let row = sqlx::query("SELECT * FROM product_learnings WHERE id = ?")
+        let sql = format!("SELECT {LEARNING_COLS} FROM product_learnings WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -1863,13 +1957,14 @@ impl ProductRepo {
     }
 
     pub async fn list_transcripts(&self, story: &Id) -> Result<Vec<ProductTranscript>> {
-        let rows = sqlx::query(
-            "SELECT * FROM product_transcripts WHERE story_id = ? ORDER BY created_at DESC",
-        )
-        .bind(story)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list transcripts"))?;
+        let sql = format!(
+            "SELECT {TRANSCRIPT_COLS} FROM product_transcripts WHERE story_id = ? ORDER BY created_at DESC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(story)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list transcripts"))?;
         rows.iter().map(row_to_transcript).collect()
     }
 
@@ -1895,13 +1990,17 @@ impl ProductRepo {
         }
         query
             .push(" ORDER BY created_at DESC, id DESC LIMIT ")
-            .push_bind((limit + 1) as i64);
+            .push_bind(limit.saturating_add(1) as i64);
         let rows = query
             .build()
             .fetch_all(&self.pool)
             .await
             .map_err(dberr("transcript summaries"))?;
-        let next_cursor = (rows.len() > limit).then(|| transcript_cursor(&rows[limit - 1]));
+        let next_cursor = if rows.len() > limit {
+            Some(transcript_cursor(&rows[limit - 1])?)
+        } else {
+            None
+        };
         let items = rows
             .iter()
             .take(limit)
@@ -1931,6 +2030,7 @@ impl ProductRepo {
                 "transcript search requires a nonempty query of at most 8192 bytes".into(),
             ));
         }
+        let ascii_single_line = needle.is_ascii() && !needle.contains('\n');
         let mut query = sqlx::QueryBuilder::new("SELECT id, story_id, title, body, octet_length(body) AS body_bytes, created_by, created_at FROM product_transcripts WHERE story_id = ");
         query.push_bind(story);
         if let Some((timestamp, id)) = boundary {
@@ -1943,7 +2043,7 @@ impl ProductRepo {
         }
         query
             .push(" ORDER BY created_at DESC, id DESC LIMIT ")
-            .push_bind((limit + 1) as i64);
+            .push_bind(limit.saturating_add(1) as i64);
         let mut rows = query.build().fetch(&self.pool);
         let (mut items, mut scanned, mut found, mut last, mut next_cursor) =
             (Vec::new(), 0, 0, None, None);
@@ -1952,7 +2052,7 @@ impl ProductRepo {
                 next_cursor = last;
                 break;
             }
-            last = Some(transcript_cursor(&row));
+            last = Some(transcript_cursor(&row)?);
             scanned += 1;
             let summary = transcript_summary(&row)?;
             let title = if summary.title.is_empty() {
@@ -1960,8 +2060,17 @@ impl ProductRepo {
             } else {
                 &summary.title
             };
-            let text = format!("{title}\n{}", row.get::<String, _>("body")).to_lowercase();
-            let match_count = text.matches(&needle).take(max_matches - found).count();
+            let rem = max_matches.saturating_sub(found);
+            let match_count = if ascii_single_line {
+                let body: &str = row.get("body");
+                let in_title = count_ascii_ci_non_overlapping(title, &needle, rem);
+                let in_body =
+                    count_ascii_ci_non_overlapping(body, &needle, rem.saturating_sub(in_title));
+                in_title + in_body
+            } else {
+                let text = format!("{title}\n{}", row.get::<&str, _>("body")).to_lowercase();
+                text.matches(&needle).take(rem).count()
+            };
             if match_count > 0 {
                 found += match_count;
                 items.push(ProductTranscriptMatch {
@@ -1986,7 +2095,8 @@ impl ProductRepo {
     }
 
     pub async fn get_transcript(&self, id: &Id) -> Result<ProductTranscript> {
-        let row = sqlx::query("SELECT * FROM product_transcripts WHERE id = ?")
+        let sql = format!("SELECT {TRANSCRIPT_COLS} FROM product_transcripts WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await

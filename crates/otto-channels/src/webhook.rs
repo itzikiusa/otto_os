@@ -142,7 +142,7 @@ pub struct WebhookAdapter {
     /// Where replies are POSTed. `None` → every send is a no-op (the caller only
     /// wanted to trigger a session and isn't collecting the reply here).
     callback_url: Option<String>,
-    http: reqwest::Client,
+    http: std::result::Result<reqwest::Client, String>,
 }
 
 impl WebhookAdapter {
@@ -152,14 +152,16 @@ impl WebhookAdapter {
         // connect time (no DNS rebinding after `check_url`), and the guarded
         // redirect policy stops a 3xx bouncing the POST to an internal address.
         // One process-wide client (a new adapter per request clones it — a
-        // cheap `Arc` bump sharing the connection pool).
-        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        // cheap `Arc` bump sharing the connection pool). Fail-closed: never
+        // falls back to an unguarded client.
+        static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
+            std::sync::OnceLock::new();
         let http = CLIENT
             .get_or_init(|| {
                 otto_netguard::guarded_client_builder()
                     .timeout(CALLBACK_TIMEOUT)
                     .build()
-                    .expect("build webhook HTTP client")
+                    .map_err(|e| format!("build webhook HTTP client: {e}"))
             })
             .clone();
         Self {
@@ -178,7 +180,8 @@ impl WebhookAdapter {
         if let Err(reason) = otto_netguard::check_url(url).await {
             return Err(anyhow::anyhow!("webhook callback blocked: {reason}"));
         }
-        self.http
+        let client = self.http.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        client
             .post(url)
             .json(&payload)
             .send()

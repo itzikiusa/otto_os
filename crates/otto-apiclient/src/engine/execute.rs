@@ -508,7 +508,7 @@ pub async fn execute_service(
 
     // Resolve `$secret` auth markers in-memory, immediately before send. The
     // referenced request must live in this workspace.
-    let exec_req = match resolve_exec_auth_with_prefetched(
+    let mut exec_req = match resolve_exec_auth_with_prefetched(
         &repo,
         ctx.secrets(),
         wid,
@@ -517,7 +517,7 @@ pub async fn execute_service(
     )
     .await
     {
-        Ok(r) => Some(r),
+        Ok(r) => r,
         Err(msg) => {
             let secret_values: Vec<String> = env_blob.values().cloned().collect();
             record_history(
@@ -540,7 +540,6 @@ pub async fn execute_service(
             return Err(EngineError::Invalid(msg));
         }
     };
-    let mut exec_req = exec_req.expect("checked above");
     if debug.is_some() {
         exec_req.follow_redirects = Some(false); // a hop could leave this Mac
     }

@@ -1,3 +1,4 @@
+import { getDateTimeFormat } from '../../lib/intlCache.ts';
 // Banners for the top of the Usage page when usage is not being recorded:
 // the transcript tailer retrying / stopped, the usage database down
 // (`outage_since`) and the ingestion journal filling (`journal_fill`). Pure
@@ -14,8 +15,8 @@ export interface UsageHealthLine {
 
 type HealthFields = Pick<UsageStatus, 'tailer' | 'outage_since' | 'journal_fill'>;
 
-const OUTAGE_HM_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
-const OUTAGE_DAY_FMT = new Intl.DateTimeFormat([], { day: 'numeric', month: 'short' });
+const OUTAGE_HM_FMT = getDateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
+const OUTAGE_DAY_FMT = getDateTimeFormat([], { day: 'numeric', month: 'short' });
 
 /** "14:05" today, "12 Nov 14:05" on another day; the raw value if unparsable. */
 export function outageTime(iso: string, now: Date = new Date()): string {

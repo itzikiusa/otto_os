@@ -30,11 +30,28 @@ pub struct Step {
     pub signatures: Vec<String>,
 }
 
-/// The quoted value after `key: '` on a GDSL line.
+/// The quoted value after `key: '` on a GDSL line (zero-allocation scan).
 fn quoted<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let start = line.find(&format!("{key}: '"))? + key.len() + 3;
-    let len = line[start..].find('\'')?;
-    Some(&line[start..start + len])
+    if key.is_empty() {
+        return None;
+    }
+    let mut offset = 0;
+    while offset < line.len() {
+        let Some(pos) = line[offset..].find(key) else {
+            break;
+        };
+        let after_key = offset + pos + key.len();
+        if let Some(rest) = line[after_key..].strip_prefix(": '") {
+            let len = rest.find('\'')?;
+            return Some(&rest[..len]);
+        }
+        let step = line[offset + pos..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        offset = offset + pos + step;
+    }
+    None
 }
 
 /// `java.lang.String` → `String`, `'Closure'` → `Closure`.
@@ -68,7 +85,7 @@ fn params_of(line: &str) -> Vec<String> {
 
 /// Parse a controller's GDSL into its steps, sorted by name.
 pub fn parse_gdsl(gdsl: &str) -> Vec<Step> {
-    let mut by_name: HashMap<String, Step> = HashMap::new();
+    let mut by_name: HashMap<&str, Step> = HashMap::new();
     let mut node = false;
     for line in gdsl.lines().map(str::trim) {
         if line.starts_with("//Steps that require a node context") {
@@ -84,7 +101,7 @@ pub fn parse_gdsl(gdsl: &str) -> Vec<Step> {
         let Some(name) = quoted(rest, "name") else {
             continue;
         };
-        let step = by_name.entry(name.to_string()).or_insert_with(|| Step {
+        let step = by_name.entry(name).or_insert_with(|| Step {
             name: name.to_string(),
             kind,
             doc: String::new(),
@@ -300,5 +317,15 @@ method(name: 'sh', type: 'Object', namedParams: [parameter(name: 'script', type:
         assert_eq!(hits[0].name, "echo", "the title matches");
         let (hits, total) = search(&steps, "", 2);
         assert_eq!((hits.len(), total), (2, 5));
+    }
+
+    #[test]
+    fn quoted_handles_empty_key_and_multibyte_without_panic() {
+        assert_eq!(quoted("method(name: 'echo')", ""), None);
+        assert_eq!(quoted("🚀: 'val'", ""), None);
+        assert_eq!(
+            quoted("method(doc: '🚀 привет', name: 'ok')", "name"),
+            Some("ok")
+        );
     }
 }

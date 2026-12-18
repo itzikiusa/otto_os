@@ -28,7 +28,7 @@ impl Room {
                         self.stop_source(&source);
                     }
                 }
-                let member = self.members.get_mut(&member_id).unwrap();
+                let member = self.member_mut(&member_id)?;
                 member.view.presenter_allowed = allowed;
                 member.view.presenter_requested = false;
                 member.present_until = allowed.then(|| Instant::now() + Duration::from_secs(60));
@@ -62,7 +62,7 @@ impl Room {
                     return Err(invalid("Invalid presentation title or dimensions"));
                 }
                 let id = uuid::Uuid::new_v4().to_string();
-                self.presentations.push(RoomPresentation {
+                let presentation = RoomPresentation {
                     id: id.clone(),
                     member_id: actor.into(),
                     generation: 1,
@@ -70,7 +70,8 @@ impl Room {
                     width,
                     height,
                     clear_epoch: 0,
-                });
+                };
+                self.presentations.push(presentation.clone());
                 self.grants.push(RoomAnnotationGrant {
                     source_id: id,
                     member_id: actor.into(),
@@ -79,10 +80,10 @@ impl Room {
                     blocked: false,
                     epoch: 1,
                 });
-                self.members.get_mut(actor).unwrap().present_until = None;
+                self.member_mut(actor)?.present_until = None;
                 self.record(RecapEventData::Presentation {
                     operation: "start".into(),
-                    presentation: self.presentations.last().unwrap().clone(),
+                    presentation,
                 });
             }
             RoomAction::UpdatePresent {

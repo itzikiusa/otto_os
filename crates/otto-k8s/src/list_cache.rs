@@ -166,9 +166,10 @@ pub fn get(key: &str) -> Option<Arc<Listed>> {
 }
 
 pub fn put(key: String, v: Arc<Listed>) {
-    if let Ok(mut state) = map().lock() {
-        state.insert_capped(key, v, CAP, MAX_BYTES);
-    }
+    map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert_capped(key, v, CAP, MAX_BYTES);
 }
 
 /// Drop every cached list of `cluster` — after a write (an action changed
@@ -184,10 +185,9 @@ pub(crate) fn forget_kind(cluster: &str, kind: &str) {
 }
 
 fn forget_prefix(prefix: &str) {
-    if let Ok(mut state) = map().lock() {
-        state.entries.retain(|k, _| !k.starts_with(prefix));
-        state.total_bytes = state.entries.values().map(|e| e.bytes).sum();
-    }
+    let mut state = map().lock().unwrap_or_else(|e| e.into_inner());
+    state.entries.retain(|k, _| !k.starts_with(prefix));
+    state.total_bytes = state.entries.values().map(|e| e.bytes).sum();
 }
 
 /// Serialise a list answer and stamp its content version (blocking-pool

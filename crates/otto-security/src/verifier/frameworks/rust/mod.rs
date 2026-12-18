@@ -351,6 +351,19 @@ const RUST_SINK_TOKENS: &[&str] = &[
     "Module::new",
     "Module::from_file",
     ".compile(",
+    // Unsafe memory / transmute & dynamic SQL format!
+    "transmute",
+    "from_raw_parts",
+    "ptr::read",
+    "ptr::copy_nonoverlapping",
+    "SELECT ",
+    "select ",
+    "DELETE FROM",
+    "delete from",
+    "INSERT INTO",
+    "insert into",
+    "UPDATE ",
+    "update ",
 ];
 
 pub(super) const fn hit(

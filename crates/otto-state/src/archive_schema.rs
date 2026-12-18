@@ -231,7 +231,7 @@ pub async fn restore_mcp_profile(
     if local.get::<i64, _>("locked") == 0 && local.get::<i64, _>("pristine") != 0 {
         let text = |c: &str| row.get(c).and_then(Value::as_str).unwrap_or("").to_owned();
         // A name taken by another local profile keeps the local preset as is.
-        let _ = sqlx::query(
+        if let Err(e) = sqlx::query(
             "UPDATE mcp_profiles SET name = ?, description = ?, all_tools = ?,
                  groups_json = ?, include_tools_json = ?, exclude_tools_json = ?,
                  updated_at = ?
@@ -246,7 +246,10 @@ pub async fn restore_mcp_profile(
         .bind(text("updated_at"))
         .bind(id)
         .execute(&mut *conn)
-        .await;
+        .await
+        {
+            tracing::debug!(profile_id = %id, error = %e, "restore_mcp_profile: kept local preset on update conflict");
+        }
     }
     Ok(ProfileRestore::MergedBuiltin)
 }
@@ -442,8 +445,12 @@ pub(super) fn scrub_string(text: &str) -> String {
         }
     }
     if normalized.contains("-----BEGIN")
-        || normalized.to_ascii_lowercase().starts_with("bearer ")
-        || normalized.to_ascii_lowercase().starts_with("basic ")
+        || normalized
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+        || normalized
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("basic "))
     {
         return String::new();
     }
@@ -481,8 +488,12 @@ fn has_credentials(value: &Value) -> bool {
                 || text.starts_with("secret:")
                 || text.starts_with("otto-keychain:")
                 || text.contains("-----BEGIN")
-                || text.to_ascii_lowercase().starts_with("bearer ")
-                || text.to_ascii_lowercase().starts_with("basic ")
+                || text
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+                || text
+                    .get(..6)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("basic "))
             {
                 return true;
             }
@@ -525,15 +536,34 @@ fn non_secret_short_p_command(segment: &str) -> bool {
 /// strings stored in portable run configurations (`command`, `before_launch`).
 pub(super) fn scrub_shell_text(input: &str) -> (String, bool) {
     use regex::{Captures, Regex};
-    use std::sync::OnceLock;
+    use std::sync::LazyLock;
 
-    static RE_URL_CRED: OnceLock<Regex> = OnceLock::new();
-    static RE_URL_QUERY: OnceLock<Regex> = OnceLock::new();
-    static RE_AUTH: OnceLock<Regex> = OnceLock::new();
-    static RE_LONG_EQ: OnceLock<Regex> = OnceLock::new();
-    static RE_LONG_SP: OnceLock<Regex> = OnceLock::new();
-    static RE_SHORT_P: OnceLock<Regex> = OnceLock::new();
-    static RE_ENV: OnceLock<Regex> = OnceLock::new();
+    static RE_URL_CRED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@'"]+):([^@\s'"]+)@"#).expect("regex")
+    });
+    static RE_URL_QUERY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"([?&])([A-Za-z0-9_.-]+)=([^&\s'"]+)"#).expect("regex"));
+    static RE_AUTH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)\b(bearer|basic)\s+([^\s'";|&)]+)"#).expect("regex"));
+    static RE_LONG_EQ: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(--[a-z0-9][a-z0-9_-]*)=("[^"]*"|'[^']*'|[^\s;|&)"]+)"#).expect("regex")
+    });
+    static RE_LONG_SP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(--[a-z0-9][a-z0-9_-]*)(\s+)("[^"]*"|'[^']*'|[^\s-][^\s;|&)"]*)"#)
+            .expect("regex")
+    });
+    static RE_SHORT_P: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"((?:^|[\s;|&(])-p)(?:=("[^"]*"|'[^']*'|[^\s;|&)"]+)|(\s+)("[^"]*"|'[^']*'|[^\s-][^\s;|&)"]*))"#,
+        )
+        .expect("regex")
+    });
+    static RE_ENV: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(^|[\s;|&(])((?:export\s+|env\s+)?)([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s;|&)]*)"#,
+        )
+        .expect("regex")
+    });
 
     if input.is_empty() {
         return (String::new(), false);
@@ -542,11 +572,8 @@ pub(super) fn scrub_shell_text(input: &str) -> (String, bool) {
     let mut text = redacted.value;
 
     if text.contains("://") {
-        let re_url_cred = RE_URL_CRED.get_or_init(|| {
-            Regex::new(r#"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@'"]+):([^@\s'"]+)@"#).expect("regex")
-        });
         if let std::borrow::Cow::Owned(next) =
-            re_url_cred.replace_all(&text, |caps: &Captures<'_>| {
+            RE_URL_CRED.replace_all(&text, |caps: &Captures<'_>| {
                 if &caps[2] == "[REDACTED]" {
                     caps[0].to_owned()
                 } else {
@@ -559,10 +586,8 @@ pub(super) fn scrub_shell_text(input: &str) -> (String, bool) {
     }
 
     if text.contains('=') && (text.contains('?') || text.contains('&')) {
-        let re_url_query = RE_URL_QUERY
-            .get_or_init(|| Regex::new(r#"([?&])([A-Za-z0-9_.-]+)=([^&\s'"]+)"#).expect("regex"));
         if let std::borrow::Cow::Owned(next) =
-            re_url_query.replace_all(&text, |caps: &Captures<'_>| {
+            RE_URL_QUERY.replace_all(&text, |caps: &Captures<'_>| {
                 if secret_key(&caps[2]) && &caps[3] != "[REDACTED]" {
                     format!("{}{}=[REDACTED]", &caps[1], &caps[2])
                 } else {
@@ -580,9 +605,7 @@ pub(super) fn scrub_shell_text(input: &str) -> (String, bool) {
             || b.windows(5).any(|w| w.eq_ignore_ascii_case(b"basic"))
     };
     if has_auth_word {
-        let re_auth = RE_AUTH
-            .get_or_init(|| Regex::new(r#"(?i)\b(bearer|basic)\s+([^\s'";|&)]+)"#).expect("regex"));
-        if let std::borrow::Cow::Owned(next) = re_auth.replace_all(&text, |caps: &Captures<'_>| {
+        if let std::borrow::Cow::Owned(next) = RE_AUTH.replace_all(&text, |caps: &Captures<'_>| {
             if &caps[2] == "[REDACTED]" {
                 caps[0].to_owned()
             } else {
@@ -595,12 +618,8 @@ pub(super) fn scrub_shell_text(input: &str) -> (String, bool) {
 
     if text.contains("--") {
         if text.contains('=') {
-            let re_long_eq = RE_LONG_EQ.get_or_init(|| {
-                Regex::new(r#"(?i)(--[a-z0-9][a-z0-9_-]*)=("[^"]*"|'[^']*'|[^\s;|&)"]+)"#)
-                    .expect("regex")
-            });
             if let std::borrow::Cow::Owned(next) =
-                re_long_eq.replace_all(&text, |caps: &Captures<'_>| {
+                RE_LONG_EQ.replace_all(&text, |caps: &Captures<'_>| {
                     let flag = caps[1].trim_start_matches('-');
                     if secret_key(flag) && &caps[2] != "[REDACTED]" {
                         format!("{}=[REDACTED]", &caps[1])
@@ -613,12 +632,8 @@ pub(super) fn scrub_shell_text(input: &str) -> (String, bool) {
             }
         }
 
-        let re_long_sp = RE_LONG_SP.get_or_init(|| {
-            Regex::new(r#"(?i)(--[a-z0-9][a-z0-9_-]*)(\s+)("[^"]*"|'[^']*'|[^\s-][^\s;|&)"]*)"#)
-                .expect("regex")
-        });
         if let std::borrow::Cow::Owned(next) =
-            re_long_sp.replace_all(&text, |caps: &Captures<'_>| {
+            RE_LONG_SP.replace_all(&text, |caps: &Captures<'_>| {
                 let flag = caps[1].trim_start_matches('-');
                 if secret_key(flag) && &caps[3] != "[REDACTED]" {
                     format!("{}{}[REDACTED]", &caps[1], &caps[2])
@@ -631,51 +646,39 @@ pub(super) fn scrub_shell_text(input: &str) -> (String, bool) {
         }
     }
 
-    if text.contains("-p") {
-        let re_short_p = RE_SHORT_P.get_or_init(|| {
-            Regex::new(
-                r#"((?:^|[\s;|&(])-p)(?:=("[^"]*"|'[^']*'|[^\s;|&)"]+)|(\s+)("[^"]*"|'[^']*'|[^\s-][^\s;|&)"]*))"#,
-            )
-            .expect("regex")
-        });
-        if re_short_p.is_match(&text) {
-            let snapshot_for_p = text.clone();
-            if let std::borrow::Cow::Owned(next) =
-                re_short_p.replace_all(&snapshot_for_p, |caps: &Captures<'_>| {
-                    let m = caps.get(0).expect("match");
-                    let prefix = &snapshot_for_p[..m.start()];
-                    let seg_start = prefix
-                        .rfind([';', '|', '&', '\n', '('])
-                        .map_or(0, |idx| idx + 1);
-                    if non_secret_short_p_command(&snapshot_for_p[seg_start..m.end()]) {
-                        return caps[0].to_owned();
-                    }
-                    if let Some(eq_val) = caps.get(2) {
-                        if eq_val.as_str() == "[REDACTED]" {
-                            caps[0].to_owned()
-                        } else {
-                            format!("{}=[REDACTED]", &caps[1])
-                        }
-                    } else if caps.get(4).is_some_and(|v| v.as_str() == "[REDACTED]") {
-                        caps[0].to_owned()
+    if text.contains("-p") && RE_SHORT_P.is_match(&text) {
+        let snapshot_for_p = text.clone();
+        if let std::borrow::Cow::Owned(next) =
+            RE_SHORT_P.replace_all(&snapshot_for_p, |caps: &Captures<'_>| {
+                let Some(m) = caps.get(0) else {
+                    return String::new();
+                };
+                let prefix = &snapshot_for_p[..m.start()];
+                let seg_start = prefix
+                    .rfind([';', '|', '&', '\n', '('])
+                    .map_or(0, |idx| idx + 1);
+                if non_secret_short_p_command(&snapshot_for_p[seg_start..m.end()]) {
+                    return m.as_str().to_owned();
+                }
+                if let Some(eq_val) = caps.get(2) {
+                    if eq_val.as_str() == "[REDACTED]" {
+                        m.as_str().to_owned()
                     } else {
-                        format!("{}{}[REDACTED]", &caps[1], &caps[3])
+                        format!("{}=[REDACTED]", &caps[1])
                     }
-                })
-            {
-                text = next;
-            }
+                } else if caps.get(4).is_some_and(|v| v.as_str() == "[REDACTED]") {
+                    m.as_str().to_owned()
+                } else {
+                    format!("{}{}[REDACTED]", &caps[1], &caps[3])
+                }
+            })
+        {
+            text = next;
         }
     }
 
     if text.contains('=') {
-        let re_env = RE_ENV.get_or_init(|| {
-            Regex::new(
-                r#"(^|[\s;|&(])((?:export\s+|env\s+)?)([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s;|&)]*)"#,
-            )
-            .expect("regex")
-        });
-        if let std::borrow::Cow::Owned(next) = re_env.replace_all(&text, |caps: &Captures<'_>| {
+        if let std::borrow::Cow::Owned(next) = RE_ENV.replace_all(&text, |caps: &Captures<'_>| {
             if secret_key(&caps[3]) && !caps[4].is_empty() && &caps[4] != "[REDACTED]" {
                 format!("{}{}{}=[REDACTED]", &caps[1], &caps[2], &caps[3])
             } else {

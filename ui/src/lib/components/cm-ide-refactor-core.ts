@@ -1,3 +1,4 @@
+import { getCollator } from '../intlCache.ts';
 // Pure zero-Svelte CodeVision analysis and String Manipulation helpers for the Otto IDE
 // (`R✎ Rename usages`, `R✎ Implement interface`). Extract, inline, introduce and
 // generate come from the language server (cm-ide-lsp-actions.ts), never from text guesses.
@@ -185,7 +186,7 @@ function splitWords(input: string): string[] {
     .filter(Boolean);
 }
 
-const LINE_COLLATOR = new Intl.Collator();
+const LINE_COLLATOR = getCollator();
 
 export function transformStringManipulation(text: string, kind: StringManipKind): string {
   if (!text) return text;

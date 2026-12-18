@@ -1,3 +1,4 @@
+import { safeJsonParse } from './safeJson.ts';
 // A lean, topic-filtered `/ws/events` socket for the hidden always-alive
 // windows (the menu-bar tray). The main window's EventsClient
 // (events.svelte.ts) drags every event-fed store into its bundle and
@@ -70,12 +71,8 @@ export class TopicSocket {
     };
     s.onmessage = (ev: MessageEvent) => {
       if (typeof ev.data !== 'string') return;
-      let data: LiveEvent;
-      try {
-        data = JSON.parse(ev.data) as LiveEvent;
-      } catch {
-        return;
-      }
+      const data = safeJsonParse<LiveEvent | null>(typeof ev.data === 'string' ? ev.data : null, null);
+      if (!data) return;
       if (data?.type === 'resync') {
         this.registry.resync();
       } else if (data?.type === 'subscribe_ack') {

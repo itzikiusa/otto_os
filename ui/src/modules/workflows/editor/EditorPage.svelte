@@ -18,7 +18,7 @@
   import { confirmer } from '../../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { guardUnsaved } from '../../../lib/leaveGuard';
-  import { loadErrorText } from '../../../lib/loadError';
+  import { loadErrorText } from '../../../lib/loadError'; import { safeJsonParseResult } from '../../../lib/safeJson';
   import { defaultAgentProvider } from '../../../lib/providers';
   import { router } from '../../../lib/router.svelte';
   import { rel } from '../../../lib/stores/now.svelte';
@@ -75,7 +75,7 @@
   let phoneDraftDirty = $state(false);
   let rawDrafts = $state<Record<string, RawParamsDraft>>({});
   let triggerDraftDirty = $state(false);
-  let conflictTheirs = $state<Workflow | null>(null);
+  let conflictTheirs = $state.raw<Workflow | null>(null);
   let selectedId = $state<string | null>(null);
   let selectedEdgeId = $state<string | null>(null);
   let issues = $state.raw<WorkflowValidationIssue[]>([]);
@@ -86,7 +86,7 @@
   let saving = $state(false);
   let instructions = $state('');
   let compareVersion = $state<number | null>(null);
-  let focusRequest = $state<{ id: string; seq: number } | null>(null);
+  let focusRequest = $state.raw<{ id: string; seq: number } | null>(null);
   let focusSeq = 0;
   let copiedNode = $state.raw<WorkflowNode | null>(null);
   let histVer = $state(0);
@@ -94,7 +94,7 @@
   const canUndo = $derived((void histVer, history.canUndo));
   const canRedo = $derived((void histVer, history.canRedo));
   /** "Open the prompt in a larger editor": one text param of the selected step. */
-  let zoom = $state<{ field: string; label: string } | null>(null);
+  let zoom = $state.raw<{ field: string; label: string } | null>(null);
   const pickers = new InspectorOptions();
   const defaultProvider = $derived(defaultAgentProvider());
   const phone = $derived(viewport.navDrawer);
@@ -332,9 +332,10 @@
   function restoreGraphSnapshot(next: WorkflowGraph | null): void {
     histVer++;
     if (!next) return;
-    rawDrafts = Object.fromEntries(Object.entries(rawDrafts).filter(([id]) => next.nodes.some((n) => n.id === id)));
+    const nodeIds = new Set(next.nodes.map((n) => n.id));
+    rawDrafts = Object.fromEntries(Object.entries(rawDrafts).filter(([id]) => nodeIds.has(id)));
     graph = next;
-    if (selectedId && !next.nodes.some((n) => n.id === selectedId)) selectedId = null;
+    if (selectedId && !nodeIds.has(selectedId)) selectedId = null;
     if (selectedEdgeId && !next.edges.some((e) => e.id === selectedEdgeId)) selectedEdgeId = null;
     editSeq++;
     dirty = true;
@@ -756,7 +757,7 @@
     <textarea dir="auto" class="ed-instr" rows="28" aria-label={zoom.label} value={zoomText}
       oninput={(e) => { const v = e.currentTarget.value, f = zoom!.field; let val: unknown = v;
         // A JSON field stores the parsed value; half-typed JSON never replaces an object/array (loop steps).
-        if (zoom!.label.includes('JSON') && v.trim()) { try { val = JSON.parse(v); } catch { if (zoomValue && typeof zoomValue === 'object') return; } }
+        if (zoom!.label.includes('JSON') && v.trim()) { const r = safeJsonParseResult<unknown>(v); if (r.ok) val = r.value; else if (zoomValue && typeof zoomValue === 'object') return; }
         edit((n) => (n.params = withParam(n.params, f, val))); }}></textarea>
   </Modal>
 {/if}

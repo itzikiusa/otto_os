@@ -13,9 +13,9 @@
 
   let { notice, agentId = null }: { notice: RunNotice; agentId?: string | null } = $props();
 
-  let run = $state<PersonalAgentRun | null>(null);
+  let run = $state.raw<PersonalAgentRun | null>(null);
   let opening = $state(false);
-  let Report = $state<typeof import('../../../lib/components/RunReport.svelte').default | null>(null);
+  let Report = $state.raw<typeof import('../../../lib/components/RunReport.svelte').default | null>(null);
 
   async function open(): Promise<void> {
     if (!agentId || opening) return;

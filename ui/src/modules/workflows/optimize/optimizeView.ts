@@ -1,3 +1,4 @@
+import { formatDate } from '../../../lib/intlCache.ts';
 // The Optimize review page's words and choices (addendum-chat-optimize.md
 // §2.4): changes grouped by what they may change, the first selection from
 // the server's `preselected`, the saving and estimate lines, and which steps
@@ -53,7 +54,7 @@ export function estimateLines(e: OptimizeDraft['estimate']): { typical?: string;
   if (e.typical_before_ms == null || e.typical_after_ms == null || e.typical_after_ms >= e.typical_before_ms) {
     return { none: `No clear time saving on the last ${e.runs} runs. The changes below are still checked.` };
   }
-  const since = e.since ? ` since ${new Date(e.since).toLocaleDateString([], { month: 'short', day: 'numeric' })}` : '';
+  const since = e.since ? ` since ${formatDate(e.since, { month: 'short', day: 'numeric' })}` : '';
   return {
     typical: `about ${elapsed(e.typical_before_ms)} → ${elapsed(e.typical_after_ms)} (typical)`,
     ...(e.slow_before_ms != null && e.slow_after_ms != null ? { slow: `slow runs ${elapsed(e.slow_before_ms)} → ${elapsed(e.slow_after_ms)}` } : {}),
@@ -69,8 +70,9 @@ export function listingRemovedText(removed: readonly string[]): string {
 /** The After view's marks: steps that are new, and steps a ticked change touches. */
 export function afterMarks(base: WorkflowGraph, after: WorkflowGraph, changes: readonly OptimizeChange[], selected: readonly string[]): Record<string, string> {
   const had = new Set(base.nodes.map((n) => n.id));
+  const selectedSet = new Set(selected);
   const marks: Record<string, string> = {};
-  for (const c of changes) if (selected.includes(c.id)) for (const id of c.nodes) marks[id] = c.rule === 'parallel' ? 'side by side' : c.rule === 'single_repo_skip' ? 'skipped on one repo' : 'changed';
+  for (const c of changes) if (selectedSet.has(c.id)) for (const id of c.nodes) marks[id] = c.rule === 'parallel' ? 'side by side' : c.rule === 'single_repo_skip' ? 'skipped on one repo' : 'changed';
   for (const n of after.nodes) if (!had.has(n.id)) marks[n.id] = 'new';
   return marks;
 }

@@ -65,7 +65,8 @@ pub fn validate(v: &Value) -> Result<()> {
         .collect::<Vec<_>>()
         .join("; ");
     if more > 0 {
-        msg.push_str(&format!("; … and {more} more"));
+        use std::fmt::Write as _;
+        let _ = write!(msg, "; … and {more} more");
     }
     Err(Error::Invalid(format!(
         "invalid otto-brand document: {msg}"

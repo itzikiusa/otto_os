@@ -1927,17 +1927,17 @@ pub async fn create_mcp_token(
     // silently produce a token that reaches nothing / drifts from the UI.
     let scope = req.scope.clone().unwrap_or_else(McpScope::unrestricted);
     if let Some(tools) = &scope.tools {
-        let known: Vec<String> = otto_tool_specs_cached()
+        let known: std::collections::HashSet<&str> = otto_tool_specs_cached()
             .iter()
             .filter_map(|t| {
                 t["name"]
                     .as_str()
-                    .map(|n| n.strip_prefix("otto.").unwrap_or(n).to_string())
+                    .map(|n| n.strip_prefix("otto.").unwrap_or(n))
             })
             .collect();
         for t in tools {
             let bare = t.strip_prefix("otto.").unwrap_or(t);
-            if !known.iter().any(|k| k == bare) && REST.spec(bare).is_none() {
+            if !known.contains(bare) && REST.spec(bare).is_none() {
                 return Err(ApiError(Error::Invalid(format!("unknown otto tool '{t}'"))));
             }
         }

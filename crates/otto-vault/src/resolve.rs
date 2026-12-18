@@ -52,10 +52,12 @@ impl ResolveIndex {
             return;
         }
         if let Some(base) = lower.rsplit('/').next() {
-            self.by_basename
-                .entry(base.to_string())
-                .or_default()
-                .push(path.clone());
+            if let Some(v) = self.by_basename.get_mut(base) {
+                v.push(path.clone());
+            } else {
+                self.by_basename
+                    .insert(base.to_string(), vec![path.clone()]);
+            }
         }
         self.by_path.insert(lower, path);
     }
@@ -64,10 +66,12 @@ impl ResolveIndex {
         self.remove(&path);
         let lower = path.to_lowercase();
         if let Some(base) = lower.rsplit('/').next() {
-            self.by_basename
-                .entry(base.to_string())
-                .or_default()
-                .push(path.clone());
+            if let Some(v) = self.by_basename.get_mut(base) {
+                v.push(path.clone());
+            } else {
+                self.by_basename
+                    .insert(base.to_string(), vec![path.clone()]);
+            }
         }
         self.by_path.insert(lower, path);
     }
@@ -150,9 +154,16 @@ impl ResolveIndex {
         src_path: &str,
         raw: &str,
     ) -> Option<String> {
-        let extra_lower = extra_path.to_lowercase();
-        let extra_base = extra_lower.rsplit('/').next().unwrap_or(&extra_lower);
-        self.resolve_inner(Some((extra_path, &extra_lower, extra_base)), src_path, raw)
+        let extra_lower = to_lower_cow(extra_path);
+        let extra_base = extra_lower
+            .rsplit('/')
+            .next()
+            .unwrap_or(extra_lower.as_ref());
+        self.resolve_inner(
+            Some((extra_path, extra_lower.as_ref(), extra_base)),
+            src_path,
+            raw,
+        )
     }
 
     fn resolve_inner(

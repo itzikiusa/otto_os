@@ -16,9 +16,29 @@ use crate::report::{
 };
 use crate::store::{db_error, encode, now};
 use crate::{
-    Check, EngineNote, Finding, SarifColumnKind, SarifSource, ScanDetail, ScanStatus, ScanSummary,
-    Severity,
+    Check, EngineNote, Finding, FindingSuppression, ReachState, ReachStep, Reachability,
+    SarifColumnKind, SarifSource, ScanDetail, ScanStatus, ScanSummary, Severity,
 };
+
+const MAX_IMPORTED_SUPPRESSIONS: usize = 16;
+
+/// Deterministic SARIF v2.1.0 `primaryLocationLineHash` over relative location,
+/// line, rule, and package (never includes workstation root paths or secret text).
+pub fn primary_location_line_hash(finding: &Finding) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(finding.path.as_bytes());
+    hasher.update(b"\0");
+    if let Some(line) = finding.line {
+        hasher.update(line.to_string().as_bytes());
+    }
+    hasher.update(b"\0");
+    hasher.update(finding.rule.as_bytes());
+    hasher.update(b"\0");
+    if let Some(pkg) = &finding.package_name {
+        hasher.update(pkg.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
 
 /// RFC 3986 unreserved characters stay literal (`app.js`, not `app%2Ejs`);
 /// import decodes either form. A dot segment is still escaped so no consumer
@@ -125,13 +145,52 @@ pub fn export(scan: &ScanDetail, roots: &[PathBuf]) -> Value {
         if !finding.cwe_ids.is_empty() {
             props["cwe_ids"] = json!(finding.cwe_ids);
         }
+        if let Some(pkg) = &finding.package_name {
+            props["package_name"] = json!(pkg);
+        }
+        if let Some(installed) = &finding.installed_version {
+            props["installed_version"] = json!(installed);
+        }
+        if let Some(fixed) = &finding.fixed_version {
+            props["fixed_version"] = json!(fixed);
+        }
         let mut item = json!({
             "ruleId": finding.rule, "ruleIndex": rule, "level": level,
             "message": {"text": finding.description},
             "locations": [{"physicalLocation": physical}],
-            "partialFingerprints": {"otto/v1": finding.fingerprint},
+            "partialFingerprints": {
+                "otto/v1": finding.fingerprint,
+                "primaryLocationLineHash": primary_location_line_hash(finding),
+            },
             "properties": props,
         });
+        let fix_text = redact_text(finding.fix.trim()).value;
+        if !fix_text.is_empty() {
+            let mut fix_obj = json!({
+                "description": {"text": fix_text},
+                "artifactChanges": [{
+                    "artifactLocation": artifact,
+                    "replacements": [],
+                }],
+            });
+            if finding.package_name.is_some()
+                || finding.installed_version.is_some()
+                || finding.fixed_version.is_some()
+            {
+                let mut fprops = serde_json::Map::new();
+                if let Some(pkg) = &finding.package_name {
+                    fprops.insert("packageName".into(), json!(pkg));
+                }
+                if let Some(installed) = &finding.installed_version {
+                    fprops.insert("installedVersion".into(), json!(installed));
+                }
+                if let Some(fixed) = &finding.fixed_version {
+                    fprops.insert("fixedVersion".into(), json!(fixed));
+                }
+                fix_obj["properties"] = Value::Object(fprops);
+            }
+            item["fixes"] = json!([fix_obj]);
+        }
         // Never present a clipped trace as a complete SARIF path.
         if let Some(reach) = exported
             .as_ref()
@@ -152,12 +211,48 @@ pub fn export(scan: &ScanDetail, roots: &[PathBuf]) -> Value {
         if let Some(outcome) = scan.annotations.outcomes.get(&finding.fingerprint) {
             item["properties"]["ottoReviewOutcome"] = json!(outcome);
         }
+        let mut sarif_suppressions: Vec<Value> = Vec::new();
+        for sup in &finding.suppressions {
+            let mut obj = json!({
+                "kind": sup.kind,
+                "status": sup.status.as_deref().unwrap_or("accepted"),
+            });
+            if let Some(just) = &sup.justification {
+                obj["justification"] = json!(redact_text(just).value);
+            }
+            let mut sprops = serde_json::Map::new();
+            if let Some(exp) = &sup.expires_at {
+                sprops.insert("expiresAt".into(), json!(exp));
+            }
+            if let Some(src) = &sup.source_file {
+                sprops.insert("sourceFile".into(), json!(src));
+            }
+            if let Some(author) = &sup.author {
+                sprops.insert("author".into(), json!(redact_text(author).value));
+            }
+            if !sprops.is_empty() {
+                obj["properties"] = Value::Object(sprops);
+            }
+            sarif_suppressions.push(obj);
+        }
         if matches!(
             review,
             crate::triage::ReviewState::NotRelevant | crate::triage::ReviewState::FalsePositive
         ) {
-            let reason = &scan.annotations.suppressions[&finding.fingerprint];
-            item["suppressions"] = json!([{"kind": "external", "justification": reason}]);
+            let reason = redact_text(&scan.annotations.suppressions[&finding.fingerprint]).value;
+            let already = sarif_suppressions.iter().any(|s| {
+                s["kind"] == "external" && s["justification"].as_str() == Some(reason.as_str())
+            });
+            if !already {
+                sarif_suppressions.push(json!({
+                    "kind": "external",
+                    "status": "accepted",
+                    "justification": reason,
+                }));
+            }
+        }
+        if !sarif_suppressions.is_empty() {
+            item["suppressions"] = json!(sarif_suppressions);
         }
         results.push(item);
     }
@@ -524,6 +619,127 @@ fn import_finding(item: &Value, roots: &[PathBuf]) -> Option<Finding> {
     )
 }
 
+fn import_suppressions(item: &Value) -> Vec<FindingSuppression> {
+    let Some(entries) = item["suppressions"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.iter().take(MAX_IMPORTED_SUPPRESSIONS) {
+        let kind = match entry["kind"].as_str() {
+            Some("inSource") => "inSource".to_owned(),
+            Some("external") | None => "external".to_owned(),
+            Some(_) => "external".to_owned(),
+        };
+        let status = match entry["status"].as_str() {
+            Some("underReview") => Some("underReview".to_owned()),
+            Some("accepted") | None => Some("accepted".to_owned()),
+            Some(_) => Some("accepted".to_owned()),
+        };
+        let justification = entry["justification"]
+            .as_str()
+            .map(|j| text(&redact_text(j.trim()).value, 400))
+            .filter(|j| !j.is_empty());
+        let sprops = &entry["properties"];
+        let expires_at = sprops["expiresAt"]
+            .as_str()
+            .or_else(|| sprops["expires_at"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+            .map(str::to_owned);
+        let source_file = sprops["sourceFile"]
+            .as_str()
+            .or_else(|| sprops["source_file"].as_str())
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 240
+                    && !s.contains([':', '\\'])
+                    && !s.chars().any(char::is_control)
+                    && !Path::new(s).is_absolute()
+                    && !s.split('/').any(|seg| seg == "..")
+            })
+            .map(str::to_owned);
+        let author = sprops["author"]
+            .as_str()
+            .map(|a| text(&redact_text(a.trim()).value, 120))
+            .filter(|a| !a.is_empty());
+        let sup = FindingSuppression {
+            kind,
+            status,
+            justification,
+            expires_at,
+            source_file,
+            author,
+        };
+        if !out.contains(&sup) {
+            out.push(sup);
+        }
+    }
+    out
+}
+
+/// Strictly validate `properties.reachability` when `codeFlows` is absent
+/// (for example Otto-exported `Called` / `NoCallFound` / `DependencyOnly` SCA
+/// traces), preserving multi-root `root_index` safety.
+fn import_properties_reachability(
+    item: &Value,
+    roots: &[PathBuf],
+    base: usize,
+    explicit_uri_base: bool,
+) -> Option<Reachability> {
+    let raw = item["properties"].get("reachability")?;
+    let parsed: Reachability = serde_json::from_value(raw.clone()).ok()?;
+    if parsed.steps.len() > 24 {
+        return None;
+    }
+    let mut steps = Vec::with_capacity(parsed.steps.len());
+    for step in parsed.steps {
+        let target_idx = match step.root_index {
+            Some(idx) => {
+                if !explicit_uri_base || idx >= roots.len() {
+                    return None;
+                }
+                idx
+            }
+            None => base,
+        };
+        let target_root = roots.get(target_idx)?;
+        let path = match step.path {
+            Some(raw_p) => {
+                if raw_p.len() > 512
+                    || raw_p.contains([':', '\\'])
+                    || raw_p.chars().any(char::is_control)
+                    || Path::new(&raw_p).is_absolute()
+                {
+                    return None;
+                }
+                Some(relative_path(&raw_p, target_root)?)
+            }
+            None => None,
+        };
+        let line = step.line.filter(|l| (1..=u32::MAX as u64).contains(l));
+        let symbol = step
+            .symbol
+            .map(|s| text(&redact_text(&s).value, 240))
+            .filter(|s| !s.is_empty());
+        steps.push(ReachStep {
+            root_index: step.root_index,
+            symbol,
+            path,
+            line,
+        });
+    }
+    // Preserve `ReachState::FlowReported` only if it carries >= 2 steps.
+    if parsed.state == ReachState::FlowReported && steps.len() < 2 {
+        return None;
+    }
+    Some(Reachability {
+        state: parsed.state,
+        steps,
+        truncated: parsed.truncated,
+    })
+}
+
 fn import_result(
     item: &Value,
     roots: &[PathBuf],
@@ -625,6 +841,12 @@ fn import_result(
             "Remove the credential, rotate it if real, and use a secret store.".into(),
         )
     } else {
+        let raw_fix = item["fixes"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|f| f["description"]["text"].as_str())
+            .or_else(|| item["properties"]["fix"].as_str())
+            .unwrap_or("Review the rule guidance.");
         (
             text(
                 &redact_text(
@@ -635,15 +857,7 @@ fn import_result(
                 .value,
                 900,
             ),
-            text(
-                &redact_text(
-                    item["properties"]["fix"]
-                        .as_str()
-                        .unwrap_or("Review the rule guidance."),
-                )
-                .value,
-                600,
-            ),
+            text(&redact_text(raw_fix).value, 600),
         )
     };
     let mut id_sources: Vec<&str> = vec![rule.as_str()];
@@ -685,14 +899,45 @@ fn import_result(
         }
         sanitize_references(raw_refs, MAX_REFERENCES)
     };
+    let fix_props = item["fixes"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .map(|f| &f["properties"]);
+    let read_pkg_field = |prop_key: &str, fix_key: &str, max: usize| -> Option<String> {
+        let raw = props[prop_key]
+            .as_str()
+            .or_else(|| fix_props.and_then(|fp| fp[fix_key].as_str()))?;
+        let cleaned = text(&redact_text(raw.trim()).value, max);
+        (!cleaned.is_empty()).then_some(cleaned)
+    };
+    let package_name = if secret {
+        None
+    } else {
+        read_pkg_field("package_name", "packageName", 180)
+    };
+    let installed_version = if secret {
+        None
+    } else {
+        read_pkg_field("installed_version", "installedVersion", 96)
+    };
+    let fixed_version = if secret {
+        None
+    } else {
+        read_pkg_field("fixed_version", "fixedVersion", 96)
+    };
+    let explicit_uri_base = artifact["uriBaseId"] == format!("ROOT_{base}");
     let reachability = if matches!(check, Check::Sast | Check::Vulnerability) {
-        crate::reachability::sarif(item, roots, base).filter(|trace| {
-            !trace.steps.iter().any(|step| step.root_index.is_some())
-                || artifact["uriBaseId"] == format!("ROOT_{base}")
-        })
+        if item.get("codeFlows").is_some() {
+            crate::reachability::sarif(item, roots, base).filter(|trace| {
+                !trace.steps.iter().any(|step| step.root_index.is_some()) || explicit_uri_base
+            })
+        } else {
+            import_properties_reachability(item, roots, base, explicit_uri_base)
+        }
     } else {
         None
     };
+    let suppressions = import_suppressions(item);
     Some(Finding {
         sarif_source,
         fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
@@ -709,14 +954,15 @@ fn import_result(
         fix,
         cve_ids,
         cwe_ids,
-        package_name: None,
-        installed_version: None,
-        fixed_version: None,
+        package_name,
+        installed_version,
+        fixed_version,
         references,
         original_severity: None,
         relevance: None,
         mitigation_reason: None,
         reachability,
+        suppressions,
     })
 }
 
@@ -911,5 +1157,156 @@ mod tests {
         assert_eq!(rich.end_line, Some(14));
         assert_eq!(rich.cve_ids, vec!["CVE-2025-66630"]);
         assert_eq!(rich.cwe_ids, vec!["CWE-338"]);
+    }
+
+    #[test]
+    fn sarif_v210_round_trip_preserves_suppressions_partial_fingerprints_fixes_and_root_index() {
+        let root_a = PathBuf::from("/ws/service-a");
+        let root_b = PathBuf::from("/ws/service-b");
+
+        let finding = Finding {
+            sarif_source: None,
+            fingerprint: "fp-sca-1".into(),
+            engine: "trivy".into(),
+            check: Check::Vulnerability,
+            severity: Severity::High,
+            root: root_b.to_string_lossy().into_owned(),
+            path: "ui/package-lock.json".into(),
+            line: Some(4094),
+            end_line: Some(4094),
+            rule: "CVE-2025-4242".into(),
+            title: "Vuln in fflate".into(),
+            description: "fflate@0.8.3 is vulnerable".into(),
+            fix: "Upgrade direct dependency `@types/three` (or override `fflate` to `0.8.4`)."
+                .into(),
+            cve_ids: vec!["CVE-2025-4242".into()],
+            cwe_ids: vec!["CWE-400".into()],
+            package_name: Some("fflate".into()),
+            installed_version: Some("0.8.3".into()),
+            fixed_version: Some("0.8.4".into()),
+            references: Vec::new(),
+            original_severity: None,
+            relevance: Some(crate::FindingRelevance::Applicable),
+            mitigation_reason: None,
+            reachability: Some(Reachability {
+                state: ReachState::Called,
+                truncated: false,
+                steps: vec![ReachStep {
+                    root_index: Some(1),
+                    symbol: Some("fflate.unzipSync".into()),
+                    path: Some("ui/src/loader.ts".into()),
+                    line: Some(18),
+                }],
+            }),
+            suppressions: vec![FindingSuppression {
+                kind: "inSource".into(),
+                status: Some("accepted".into()),
+                justification: Some("Dev types-only dependency".into()),
+                expires_at: Some("2027-06-01T00:00:00Z".into()),
+                source_file: Some(".snyk".into()),
+                author: Some("secops".into()),
+            }],
+        };
+
+        let expected_hash = primary_location_line_hash(&finding);
+        let detail = ScanDetail {
+            scan: ScanSummary {
+                id: "scan-rt".into(),
+                status: ScanStatus::Completed,
+                created_at: "2026-12-18T10:00:00Z".into(),
+                started_at: Some("2026-12-18T10:00:01Z".into()),
+                finished_at: Some("2026-12-18T10:00:05Z".into()),
+                engine: None,
+                metrics: None,
+                error: None,
+                count: 1,
+                engines: Vec::new(),
+                trigger: crate::ScanTrigger::Manual,
+                skipped: Vec::new(),
+                scanned_roots: vec![
+                    root_a.to_string_lossy().into_owned(),
+                    root_b.to_string_lossy().into_owned(),
+                ],
+                truncated: false,
+                progress: None,
+            },
+            findings: vec![finding.clone()],
+            annotations: crate::FindingAnnotations::default(),
+            progress: None,
+            truncated: false,
+            by_severity: None,
+            finding_count: Some(1),
+        };
+
+        // 1. Export with reordered roots `[root_b, root_a]` -> `root_index` must remap 1 -> 0!
+        let reordered = vec![root_b.clone(), root_a.clone()];
+        let exported = export(&detail, &reordered);
+        let res0 = &exported["runs"][0]["results"][0];
+
+        // Verify partialFingerprints includes deterministic primaryLocationLineHash.
+        assert_eq!(
+            res0["partialFingerprints"]["primaryLocationLineHash"],
+            json!(expected_hash)
+        );
+        // Verify structured SARIF v2.1.0 `fixes[]`.
+        assert_eq!(
+            res0["fixes"][0]["description"]["text"],
+            json!("Upgrade direct dependency `@types/three` (or override `fflate` to `0.8.4`).")
+        );
+        assert_eq!(res0["fixes"][0]["properties"]["packageName"], "fflate");
+        assert_eq!(res0["fixes"][0]["properties"]["fixedVersion"], "0.8.4");
+        // Verify SARIF v2.1.0 `suppressions[]` with kind, status, justification, properties.
+        assert_eq!(res0["suppressions"][0]["kind"], "inSource");
+        assert_eq!(res0["suppressions"][0]["status"], "accepted");
+        assert_eq!(
+            res0["suppressions"][0]["justification"],
+            "Dev types-only dependency"
+        );
+        assert_eq!(
+            res0["suppressions"][0]["properties"]["expiresAt"],
+            "2027-06-01T00:00:00Z"
+        );
+        assert_eq!(res0["suppressions"][0]["properties"]["sourceFile"], ".snyk");
+        // Verify remapped `root_index` == 0 for `root_b` in reordered roots.
+        assert_eq!(
+            res0["properties"]["reachability"]["steps"][0]["root_index"],
+            json!(0)
+        );
+        assert!(!exported.to_string().contains("/ws/"));
+
+        // 2. Import the exported SARIF back using `reordered` roots!
+        let (imported, counts) = parse(&exported, &reordered).unwrap();
+        assert_eq!(counts.saved, 1);
+        let row = &imported[0];
+        assert_eq!(row.root, root_b.to_string_lossy());
+        assert_eq!(row.path, "ui/package-lock.json");
+        assert_eq!(row.line, Some(4094));
+        assert_eq!(row.package_name.as_deref(), Some("fflate"));
+        assert_eq!(row.installed_version.as_deref(), Some("0.8.3"));
+        assert_eq!(row.fixed_version.as_deref(), Some("0.8.4"));
+        assert_eq!(
+            row.fix,
+            "Upgrade direct dependency `@types/three` (or override `fflate` to `0.8.4`)."
+        );
+        // Deterministic primaryLocationLineHash MUST be 100% identical after round-trip!
+        assert_eq!(primary_location_line_hash(row), expected_hash);
+        // Suppressions MUST round-trip with full metadata.
+        assert_eq!(row.suppressions, finding.suppressions);
+        // Reachability & remapped root_index MUST round-trip safely.
+        let reach = row.reachability.as_ref().expect("reachability restored");
+        assert_eq!(reach.state, ReachState::Called);
+        assert_eq!(reach.steps[0].root_index, Some(0));
+        assert_eq!(reach.steps[0].path.as_deref(), Some("ui/src/loader.ts"));
+        assert_eq!(reach.steps[0].line, Some(18));
+
+        // 3. Out-of-bounds `root_index` on import MUST be rejected cleanly!
+        let mut tampered = exported.clone();
+        tampered["runs"][0]["results"][0]["properties"]["reachability"]["steps"][0]["root_index"] =
+            json!(99);
+        let (tampered_rows, _) = parse(&tampered, &reordered).unwrap();
+        assert!(
+            tampered_rows[0].reachability.is_none(),
+            "out-of-bounds root_index must be dropped on SARIF import"
+        );
     }
 }

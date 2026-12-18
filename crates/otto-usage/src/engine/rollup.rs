@@ -60,8 +60,9 @@ pub(super) struct RollupDirtyState {
 impl RollupDirtyState {
     pub(super) fn load(data_dir: &Path) -> Self {
         let state_path = data_dir.join(ROLLUP_STATE_FILE);
-        if let Ok(raw) = std::fs::read(&state_path) {
-            if let Ok(persisted) = serde_json::from_slice::<PersistedRollupState>(&raw) {
+        if let Ok(file) = std::fs::File::open(&state_path) {
+            let reader = std::io::BufReader::new(file);
+            if let Ok(persisted) = serde_json::from_reader::<_, PersistedRollupState>(reader) {
                 let mut dirty_dates = BTreeMap::new();
                 for d in persisted.dirty_dates {
                     if is_valid_ymd(&d) {
@@ -99,30 +100,24 @@ impl RollupDirtyState {
         self.dirty_dates.is_empty()
     }
 
-    fn persist(&self) {
-        let state = PersistedRollupState {
-            backfilled: self.backfilled_persisted,
-            dirty_dates: self.dirty_dates.keys().cloned().collect(),
-            purged_dates: self.purged_dates.clone(),
-        };
-        let Ok(bytes) = serde_json::to_vec(&state) else {
-            return;
-        };
-        if let Some(parent) = self.state_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = self.state_path.with_extension("json.tmp");
-        if let Err(e) = std::fs::write(&tmp, &bytes) {
-            tracing::debug!("usage: write {}: {e}", tmp.display());
-            return;
-        }
-        if let Err(e) = std::fs::rename(&tmp, &self.state_path) {
-            let _ = std::fs::remove_file(&tmp);
-            tracing::debug!("usage: rename {}: {e}", self.state_path.display());
-        }
+    /// Snapshot the persisted state so disk I/O runs AFTER dropping the mutex.
+    fn snapshot_for_persist(&self) -> (PathBuf, PersistedRollupState) {
+        (
+            self.state_path.clone(),
+            PersistedRollupState {
+                backfilled: self.backfilled_persisted,
+                dirty_dates: self.dirty_dates.keys().cloned().collect(),
+                purged_dates: self.purged_dates.clone(),
+            },
+        )
     }
 
-    fn mark_dates(&mut self, dates: impl IntoIterator<Item = String>, purged: bool) {
+    #[must_use]
+    fn mark_dates(
+        &mut self,
+        dates: impl IntoIterator<Item = String>,
+        purged: bool,
+    ) -> Option<(PathBuf, PersistedRollupState)> {
         let mut changed_persisted = false;
         self.seq = self.seq.wrapping_add(1);
         for d in dates {
@@ -142,12 +137,11 @@ impl RollupDirtyState {
                 self.confirmed_present.insert(d);
             }
         }
-        if changed_persisted {
-            self.persist();
-        }
+        changed_persisted.then(|| self.snapshot_for_persist())
     }
 
-    fn mark_backfill_started(&mut self, dates: &[String]) {
+    #[must_use]
+    fn mark_backfill_started(&mut self, dates: &[String]) -> (PathBuf, PersistedRollupState) {
         self.state_file_exists = true;
         self.backfilled_persisted = false;
         self.seq = self.seq.wrapping_add(1);
@@ -156,13 +150,14 @@ impl RollupDirtyState {
                 self.dirty_dates.insert(d.clone(), self.seq);
             }
         }
-        self.persist();
+        self.snapshot_for_persist()
     }
 
-    fn mark_backfill_complete(&mut self) {
+    #[must_use]
+    fn mark_backfill_complete(&mut self) -> (PathBuf, PersistedRollupState) {
         self.state_file_exists = true;
         self.backfilled_persisted = true;
-        self.persist();
+        self.snapshot_for_persist()
     }
 
     fn snapshot_dirty(&self) -> (Vec<(String, u64)>, BTreeSet<String>, BTreeSet<String>) {
@@ -176,7 +171,8 @@ impl RollupDirtyState {
         )
     }
 
-    fn clear_chunk(&mut self, chunk: &[(String, u64)]) {
+    #[must_use]
+    fn clear_chunk(&mut self, chunk: &[(String, u64)]) -> Option<(PathBuf, PersistedRollupState)> {
         let mut removed_any = false;
         for (d, snap_seq) in chunk {
             if self.dirty_dates.get(d) == Some(snap_seq) {
@@ -186,9 +182,16 @@ impl RollupDirtyState {
                 removed_any = true;
             }
         }
-        if removed_any {
-            self.persist();
-        }
+        removed_any.then(|| self.snapshot_for_persist())
+    }
+}
+
+/// Atomically persist rollup dirty-date state without holding any mutex:
+/// streams JSON directly through `BufWriter` to a `create_new` sibling temp file,
+/// flushes + `sync_all`s, and renames into place via `otto_core::fs_atomic`.
+fn persist_rollup_state(state_path: &Path, state: &PersistedRollupState) {
+    if let Err(e) = otto_core::fs_atomic::write_atomic_json(state_path, state, None) {
+        tracing::warn!("usage: persist rollup state {}: {e}", state_path.display());
     }
 }
 
@@ -320,17 +323,22 @@ impl UsageEngine {
 
                 // Persist `backfilled: false` + every raw date BEFORE running chunk 1
                 // so a crash mid-backfill resumes cleanly on the next startup.
-                let chunk_entries: Vec<(String, u64)> = {
+                let (chunk_entries, persist_snap): (
+                    Vec<(String, u64)>,
+                    (PathBuf, PersistedRollupState),
+                ) = {
                     let mut s = self
                         .dirty_rollup_dates
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    s.mark_backfill_started(&all_dates);
-                    all_dates
+                    let snap = s.mark_backfill_started(&all_dates);
+                    let entries = all_dates
                         .iter()
                         .filter_map(|d| s.dirty_dates.get(d).map(|&seq| (d.clone(), seq)))
-                        .collect()
+                        .collect();
+                    (entries, snap)
                 };
+                persist_rollup_state(&persist_snap.0, &persist_snap.1);
 
                 for chunk in chunk_entries.chunks(ROLLUP_REFRESH_CHUNK) {
                     let dates: Vec<String> = chunk.iter().map(|(d, _)| d.clone()).collect();
@@ -339,16 +347,22 @@ impl UsageEngine {
                         exec.exec(&rollup_delete_sql(&in_list)).await?;
                     }
                     exec.exec(&rollup_insert_sql(&in_list)).await?;
-                    self.dirty_rollup_dates
+                    let snap = self
+                        .dirty_rollup_dates
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .clear_chunk(chunk);
+                    if let Some((path, state)) = snap {
+                        persist_rollup_state(&path, &state);
+                    }
                 }
 
-                self.dirty_rollup_dates
+                let snap = self
+                    .dirty_rollup_dates
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .mark_backfill_complete();
+                persist_rollup_state(&snap.0, &snap.1);
                 self.rollup_backfilled.store(true, Ordering::Release);
             } else {
                 // Already populated from a completed run: reconcile today and
@@ -369,15 +383,20 @@ impl UsageEngine {
                             .map(str::to_string)
                     })
                     .collect();
-                {
+                let snap = {
                     let mut s = self
                         .dirty_rollup_dates
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    s.mark_dates(recent_dates, false);
+                    let marked = s.mark_dates(recent_dates, false);
                     if !s.state_file_exists {
-                        s.mark_backfill_complete();
+                        Some(s.mark_backfill_complete())
+                    } else {
+                        marked
                     }
+                };
+                if let Some((path, state)) = snap {
+                    persist_rollup_state(&path, &state);
                 }
                 self.rollup_backfilled.store(true, Ordering::Release);
             }
@@ -474,10 +493,14 @@ impl UsageEngine {
             }
 
             // Clear only AFTER both DELETE and INSERT for this chunk succeeded.
-            self.dirty_rollup_dates
+            let snap = self
+                .dirty_rollup_dates
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clear_chunk(chunk);
+            if let Some((path, state)) = snap {
+                persist_rollup_state(&path, &state);
+            }
         }
         Ok(())
     }
@@ -510,9 +533,12 @@ fn classify_rollup_date(
     let Ok(nd) = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d") else {
         return RollupDateClass::Skip;
     };
+    let cutoff_plus_one = raw_ttl_cutoff
+        .checked_add_days(chrono::Days::new(1))
+        .unwrap_or(raw_ttl_cutoff);
     if nd <= raw_ttl_cutoff {
         RollupDateClass::InsertOnly
-    } else if nd <= raw_ttl_cutoff + chrono::Duration::days(1) || !confirmed.contains(d) {
+    } else if nd <= cutoff_plus_one || !confirmed.contains(d) {
         RollupDateClass::VerifyRaw
     } else {
         RollupDateClass::Replace
@@ -734,20 +760,26 @@ pub(super) fn mark_dates_dirty(
     dirty: &std::sync::Mutex<RollupDirtyState>,
     dates: impl IntoIterator<Item = String>,
 ) {
-    dirty
+    let snap = dirty
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .mark_dates(dates, false);
+    if let Some((path, state)) = snap {
+        persist_rollup_state(&path, &state);
+    }
 }
 
 pub(super) fn mark_dates_purged(
     dirty: &std::sync::Mutex<RollupDirtyState>,
     dates: impl IntoIterator<Item = String>,
 ) {
-    dirty
+    let snap = dirty
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .mark_dates(dates, true);
+    if let Some((path, state)) = snap {
+        persist_rollup_state(&path, &state);
+    }
 }
 
 pub(super) fn mark_events_dirty(dirty: &std::sync::Mutex<RollupDirtyState>, events: &[UsageEvent]) {
@@ -758,18 +790,26 @@ pub(super) fn mark_events_dirty(dirty: &std::sync::Mutex<RollupDirtyState>, even
     for ev in events {
         push_dates_from_ts(&mut dates, ev.ts.as_deref());
     }
-    dirty
+    let snap = dirty
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .mark_dates(dates, false);
+    if let Some((path, state)) = snap {
+        persist_rollup_state(&path, &state);
+    }
 }
 
 fn format_date_in_list(dates: &[String]) -> String {
-    dates
-        .iter()
-        .map(|d| format!("toDate('{d}')"))
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut out = String::with_capacity(dates.len().saturating_mul(22));
+    for (i, d) in dates.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str("toDate('");
+        out.push_str(d);
+        out.push_str("')");
+    }
+    out
 }
 
 fn rollup_delete_sql(in_list: &str) -> String {
@@ -801,6 +841,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn rollup_dirty_state_persists_across_restart_and_preserves_concurrent_writes() {
         let dir = tempfile::tempdir().unwrap();
         let mut st = RollupDirtyState::load(dir.path());
@@ -809,10 +850,24 @@ mod tests {
 
         // Simulate an interrupted first backfill: marked started with two days,
         // only the first cleared before restart.
-        st.mark_backfill_started(&["2026-10-01".into(), "2026-10-02".into()]);
+        let (p, s) = st.mark_backfill_started(&["2026-10-01".into(), "2026-10-02".into()]);
+        persist_rollup_state(&p, &s);
         let (snap1, _, _) = st.snapshot_dirty();
         assert_eq!(snap1.len(), 2);
-        st.clear_chunk(&snap1[..1]);
+        if let Some((p, s)) = st.clear_chunk(&snap1[..1]) {
+            persist_rollup_state(&p, &s);
+        }
+
+        // Verify atomic persist leaves no leftover `.tmp` files.
+        let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "leftover tmp files: {leftover_tmps:?}"
+        );
 
         let reloaded = RollupDirtyState::load(dir.path());
         assert!(reloaded.state_file_exists);
@@ -826,9 +881,14 @@ mod tests {
         // Complete backfill, then mark a late event from 5 days ago dirty;
         // reload must retain the dirty date and backfilled=true.
         let mut st2 = reloaded;
-        st2.clear_chunk(&[("2026-10-02".into(), 1)]);
-        st2.mark_backfill_complete();
-        st2.mark_dates(["2026-11-28".into()], false);
+        if let Some((p, s)) = st2.clear_chunk(&[("2026-10-02".into(), 1)]) {
+            persist_rollup_state(&p, &s);
+        }
+        let (p, s) = st2.mark_backfill_complete();
+        persist_rollup_state(&p, &s);
+        if let Some((p, s)) = st2.mark_dates(["2026-11-28".into()], false) {
+            persist_rollup_state(&p, &s);
+        }
         assert!(
             st2.confirmed_present.contains("2026-11-28"),
             "live write marks date confirmed present in memory"
@@ -845,8 +905,8 @@ mod tests {
         // Snapshot before a concurrent re-dirty of the same date: clearing the
         // older snapshot must NOT drop the newer concurrent write!
         let (snap_before, _, _) = st3.snapshot_dirty();
-        st3.mark_dates(["2026-11-28".into()], false);
-        st3.clear_chunk(&snap_before);
+        let _ = st3.mark_dates(["2026-11-28".into()], false);
+        let _ = st3.clear_chunk(&snap_before);
         assert!(
             st3.dirty_dates.contains_key("2026-11-28"),
             "concurrent write during refresh must keep date dirty"

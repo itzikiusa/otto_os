@@ -88,7 +88,9 @@ impl K8sPodActionsRepo {
 
     pub async fn list(&self, cluster_id: &Id, f: &PodActionFilter) -> Result<Vec<PodAction>> {
         let rows = sqlx::query(
-            "SELECT * FROM k8s_pod_actions
+            "SELECT id, cluster_id, namespace, workload_kind, workload, name, method, port, \
+                    path, headers_json, body_template, created_by, updated_at \
+             FROM k8s_pod_actions
              WHERE cluster_id = ?
                AND (? IS NULL OR namespace = ?)
                AND (? IS NULL OR workload_kind = ?)
@@ -109,12 +111,16 @@ impl K8sPodActionsRepo {
     }
 
     pub async fn get(&self, cluster_id: &Id, id: &Id) -> Result<PodAction> {
-        let r = sqlx::query("SELECT * FROM k8s_pod_actions WHERE cluster_id = ? AND id = ?")
-            .bind(cluster_id)
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("k8s pod action"))?;
+        let r = sqlx::query(
+            "SELECT id, cluster_id, namespace, workload_kind, workload, name, method, port, \
+                    path, headers_json, body_template, created_by, updated_at \
+             FROM k8s_pod_actions WHERE cluster_id = ? AND id = ?",
+        )
+        .bind(cluster_id)
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("k8s pod action"))?;
         Ok(row_to_action(&r))
     }
 

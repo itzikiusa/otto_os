@@ -23,14 +23,15 @@ import type {
 } from './types';
 import { applyMaterialPreset } from './presets';
 import { plural } from '../../plural';
+import { safeJsonClone } from '../../safeJson.ts';
 
 // JSON round-trip rather than `structuredClone`: the doc is pure JSON, and the
 // caller may hand us a Svelte `$state` proxy, which structuredClone refuses to clone.
 export function cloneDoc(doc: Scene3dDoc): Scene3dDoc {
-  return JSON.parse(JSON.stringify(doc)) as Scene3dDoc;
+  return safeJsonClone(doc);
 }
 function clone<T>(v: T): T {
-  return JSON.parse(JSON.stringify(v)) as T;
+  return safeJsonClone(v);
 }
 
 /** Anything selectable by id — an object, a light or a group. */
@@ -202,8 +203,14 @@ export function addGroup(doc: Scene3dDoc, name = 'Group', childIds: string[] = [
   const next = cloneDoc(doc);
   const gname = uniqueName(next, name);
   const id = uniqueId(next, gname);
-  const valid = childIds.filter((c) => c !== id && findNode(next, c) && findNode(next, c)!.kind !== 'light');
-  for (const g of next.groups) g.children = g.children.filter((c) => !valid.includes(c));
+  const valid: string[] = [];
+  for (const c of childIds) {
+    if (c === id) continue;
+    const node = findNode(next, c);
+    if (node && node.kind !== 'light') valid.push(c);
+  }
+  const validSet = new Set(valid);
+  for (const g of next.groups) g.children = g.children.filter((c) => !validSet.has(c));
   next.groups.push({ id, name: gname, children: valid });
   return { doc: next, id };
 }
@@ -541,8 +548,12 @@ function uniqueIn(ids: string[], base: string): string {
       .replace(/[^a-z0-9_-]+/g, '-')
       .replace(/^-+|-+$/g, '')
       .slice(0, 40) || 'item';
-  if (!ids.includes(slug)) return slug;
-  for (let i = 2; ; i++) if (!ids.includes(`${slug}-${i}`)) return `${slug}-${i}`;
+  const existing = new Set(ids);
+  if (!existing.has(slug)) return slug;
+  for (let i = 2; ; i++) {
+    const candidate = `${slug}-${i}`;
+    if (!existing.has(candidate)) return candidate;
+  }
 }
 
 /** Store a named camera ("Hero angle") — embeds use it as `#view:<id>`. */

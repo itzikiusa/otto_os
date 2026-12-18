@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   // Structured Test Runner & Streaming Output panel: the tests are the list of
   // a ListDetail nested in the tool window (suites are tree nodes, a failed
   // test keeps Debug and Fix with Agent and its message), beside
@@ -131,8 +132,8 @@
     }
   }
 
-  const RUN_TIME_FMT = new Intl.DateTimeFormat(undefined, { timeStyle: 'short' });
-  const RUN_DATETIME_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' });
+  const RUN_TIME_FMT = getDateTimeFormat(undefined, { timeStyle: 'short' });
+  const RUN_DATETIME_FMT = getDateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' });
   function sessionTime(s: IdeTestSession): string {
     const when = new Date(s.started_at);
     if (Number.isNaN(when.getTime())) return s.started_at;
@@ -158,17 +159,20 @@
     if (seq === historySelectSeq) { historySession = s; listMode = 'tests'; }
   }
 
+  let historyMenuReqId = 0;
   async function openHistory(e: MouseEvent): Promise<void> {
     if (!shownRun) return;
+    const reqId = ++historyMenuReqId;
     const parentId = shownRun.id;
     const anchor = e.currentTarget as HTMLElement;
     let sessions: IdeTestSession[];
     try {
       sessions = (await api.get<IdeTestHistoryResp>(`/ide/runs/${encodeURIComponent(parentId)}/history`)).sessions;
     } catch (err) {
-      toastError('Couldn’t load test history', err);
+      if (reqId === historyMenuReqId) toastError('Couldn’t load test history', err);
       return;
     }
+    if (reqId !== historyMenuReqId || shownRun?.id !== parentId || !anchor.isConnected) return;
     if (sessions.length === 0) {
       ctxMenu.showAt(anchor, [{ label: 'No finished test sessions yet', disabled: true, action: () => {} }]);
       return;

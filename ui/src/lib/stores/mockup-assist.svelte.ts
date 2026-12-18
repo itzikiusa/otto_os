@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../safeJson';
 // Design Assistant store — drives the in-place "Create with AI" / "Refine" design
 // agent on the Product → Design tab (the arena). Mirrors the Canvas store's
 // live-session model: a turn POSTs to /product/stories/{sid}/mockups/assist; the
@@ -155,11 +156,8 @@ export function isDesignFormat(f: string | null | undefined): f is DesignFormat 
 
 /** Parse an attachment's `meta_json` (never throws). */
 export function metaOf(att: ProductAttachment): DesignMeta {
-  try {
-    return att.meta_json ? (JSON.parse(att.meta_json) as DesignMeta) : {};
-  } catch {
-    return {};
-  }
+  const parsed = safeJsonParse<DesignMeta | null>(att.meta_json, null);
+  return parsed && typeof parsed === 'object' ? parsed : {};
 }
 
 /** An attachment's design format, from meta_json first, then mime / filename.

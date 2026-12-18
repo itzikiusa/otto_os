@@ -119,19 +119,23 @@ pub async fn get(cluster: &str, k: &Kubectl) -> Option<Arc<KubeProxy>> {
 
 /// Stop `cluster`'s gateway (it answered nonsense / the cluster changed).
 pub fn forget(cluster: &str) {
-    if let Ok(mut m) = map().lock() {
-        m.remove(cluster);
-    }
+    map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(cluster);
 }
 
 /// Percent-encode a query value (RFC 3986 unreserved kept).
 pub fn encode_query(v: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(v.len());
     for b in v.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
     out

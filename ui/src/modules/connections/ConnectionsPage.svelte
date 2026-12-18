@@ -9,6 +9,7 @@
   let libraryPosition: { user?: string; workspace: string | null; workbench: string | null; scrollTop: number; id: string | null; keyboard: boolean } | null = null;
 </script>
 <script lang="ts">
+  import { safeJsonParseObject } from '../../lib/safeJson';
   import ConnectionToolbar from './ConnectionToolbar.svelte';
   import DirectoryHeading from './DirectoryHeading.svelte';
   import { connectionLabels } from '../../lib/connectionLabels';
@@ -84,12 +85,13 @@
   async function refreshConnections(): Promise<void> {
     await Promise.all([connectionList.refresh(), refreshClusters()]);
   }
+  const pinnedSet = $derived(new Set(pinned));
   function moreItems(): MenuItem[] {
     return [
       { label: 'Compact view', checked: density.compact, action: density.toggle },
       { label: 'Customize view', icon: 'sliders', children: customizeViewItems(connectionView) },
       { separator: true },
-      ...tools.filter(({ id }) => !pinned.includes(id)),
+      ...tools.filter(({ id }) => !pinnedSet.has(id)),
     ];
   }
   $effect(() => {
@@ -124,7 +126,7 @@
       section = null;
     }
   });
-  let testing = $state<Record<string, true>>({});
+  let testing = $state.raw<Record<string, true>>({});
   const sessions = directorySessions();
   const allItems = $derived([
     ...connectionList.rows.map(fromConnection),
@@ -133,7 +135,7 @@
   const labels = $derived(connectionLabels(allItems, row => row.kind === 'kafka' ? row.environment : row.destination || row.environment, 'suffix'));
   const hasQuery = $derived(q.trim().length > 0);
   let view = $state<LibraryView>('library');
-  let order = $state<DirectoryOrder | null>(null);
+  let order = $state.raw<DirectoryOrder | null>(null);
   let recent = $state.raw<string[]>([]);
   let sessionsOpen = $state(false);
   const openIds = $derived(sessions.open);
@@ -377,11 +379,11 @@
   function rowStatus(item: ListItem) {
     return testing[item.id] ? null : sessions.status(item);
   }
-  let form = $state<{ existing: Connection | null; prefill: ConnectionPrefill | null; kinds: ConnectionKind[] } | null>(null);
+  let form = $state.raw<{ existing: Connection | null; prefill: ConnectionPrefill | null; kinds: ConnectionKind[] } | null>(null);
   let importOpen = $state(false);
-  let clusterForm = $state<{ cluster: BrokerCluster | null } | null>(null);
-  let sftpFor = $state<Connection | null>(null);
-  let accessFor = $state<Connection | null>(null);
+  let clusterForm = $state.raw<{ cluster: BrokerCluster | null } | null>(null);
+  let sftpFor = $state.raw<Connection | null>(null);
+  let accessFor = $state.raw<Connection | null>(null);
   function closeSftp(): void {
     sftpFor = null; // SftpBrowser releases its state and in-flight operations on destroy.
   }
@@ -430,12 +432,8 @@
       toasts.info('Connection creation needs admin access', 'Copy the endpoint from AWS Console instead.');
       return;
     }
-    try {
-      const p = JSON.parse(raw) as ConnectionPrefill;
-      if (p && typeof p === 'object' && typeof p.host === 'string' && p.host.trim()) untrack(() => newConnection(ALL_KINDS, p));
-    } catch {
-      /* ignore a malformed prefill */
-    }
+    const p = safeJsonParseObject<Record<string, unknown>>(raw, {}) as unknown as ConnectionPrefill;
+    if (typeof p.host === 'string' && p.host.trim()) untrack(() => newConnection(ALL_KINDS, p));
   });
 
   function newMenu(e: MouseEvent): void {
@@ -608,7 +606,7 @@
 <div class="conn-root">
 <PageHeader title="Connections" {subtitle} more={moreItems}>
   {#snippet actions()}
-    {#each tools.filter(({ id }) => pinned.includes(id)) as tool (tool.id)}
+    {#each tools.filter(({ id }) => pinnedSet.has(id)) as tool (tool.id)}
       <button class="icon-btn" data-icon={tool.icon} disabled={tool.disabled} onclick={tool.action} aria-label={tool.label} title={tool.label}><Icon name={tool.icon} size={14} /></button>
     {/each}
     {#if ws.currentId && !isEmpty}

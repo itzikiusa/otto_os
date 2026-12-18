@@ -69,7 +69,7 @@
   const LEVEL = { failure: { icon: 'x', tone: 'danger', word: 'Error' }, warning: { icon: 'warning', tone: 'warning', word: 'Warning' }, notice: { icon: 'info', tone: 'info', word: 'Notice' } } as const;
   const failedJobs = $derived(jobs.filter((j) => ghaStatus(j).key === 'failed'));
 
-  let busy = $state<Record<number, number>>({});
+  let busy = $state.raw<Record<number, number>>({});
   const activeDownloads = new Set<AbortController>();
   let destroyed = false;
 

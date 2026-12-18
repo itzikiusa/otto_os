@@ -177,7 +177,7 @@ pub async fn provision(
                 }
                 if on_branch {
                     linked
-                        .run(&["checkout", "--detach", "--no-overwrite-ignore", head])
+                        .run(&["checkout", "--detach", "--no-overwrite-ignore", head, "--"])
                         .await
                         .map_err(|_| fail())?;
                 } else if linked.run(&["symbolic-ref", "-q", "HEAD"]).await.is_ok() {
@@ -277,7 +277,7 @@ pub async fn reap(data_dir: &Path, run_id: &str, dir: &Path, worktrees: Vec<Path
         {
             Ok(Some(sha)) => tracing::info!(
                 "wf reap: committed leftover changes in {wt_str} onto {branch} ({})",
-                &sha[..sha.len().min(9)]
+                &sha[..sha.floor_char_boundary(9)]
             ),
             Ok(None) => {}
             Err(e) => {
@@ -306,7 +306,7 @@ pub async fn reap(data_dir: &Path, run_id: &str, dir: &Path, worktrees: Vec<Path
             .await
             .is_ok();
         if merged || pushed {
-            let _ = repo_git.run(&["branch", "-D", &branch]).await;
+            let _ = repo_git.run(&["branch", "-D", "--", &branch]).await;
         } else {
             tracing::debug!(
                 "wf reap: keeping branch {branch} in {} (unmerged, unpushed commits)",

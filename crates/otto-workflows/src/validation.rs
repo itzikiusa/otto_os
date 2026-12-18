@@ -122,10 +122,11 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
     while let Some(id) = queue.pop() {
         visited += 1;
         for &target in successors.get(id).into_iter().flatten() {
-            let degree = indegree.get_mut(target).expect("validated edge target");
-            *degree -= 1;
-            if *degree == 0 {
-                queue.push(target);
+            if let Some(degree) = indegree.get_mut(target) {
+                *degree = degree.saturating_sub(1);
+                if *degree == 0 {
+                    queue.push(target);
+                }
             }
         }
     }
@@ -254,9 +255,9 @@ fn graph_rules<'a>(graph: &'a WorkflowGraph, successors: &Adjacency<'a>, push: &
     let mut downstream_cache: HashMap<&str, HashSet<&str>> = HashMap::new();
     for (from, steps) in continuers {
         for (j, &b) in steps.iter().enumerate().skip(1) {
-            let up = upstream_cache
-                .get(b)
-                .expect("continuing node cached upstream set");
+            let Some(up) = upstream_cache.get(b) else {
+                continue;
+            };
             let down = downstream_cache
                 .entry(b)
                 .or_insert_with(|| reachable(b, successors));

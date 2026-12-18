@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParse } from '../../../lib/safeJson';
   // Live iOS Simulator / Android Emulator log stream viewer (`WS /ws/simulators/{id}/logs`).
   import { tick } from 'svelte';
   import Badge from '../../../lib/components/Badge.svelte';
@@ -121,7 +122,7 @@
       if (typeof ev.data !== 'string') return;
       let msg: SimLogServerMsg;
       try {
-        msg = JSON.parse(ev.data) as SimLogServerMsg;
+        const parsed = safeJsonParse<SimLogServerMsg | null>(typeof ev.data === 'string' ? ev.data : null, null); if (!parsed) return; msg = parsed;
       } catch {
         return;
       }

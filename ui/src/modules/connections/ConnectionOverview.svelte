@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../lib/intlCache';
   import { onMount } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
@@ -64,7 +65,7 @@
     {#if status?.latency}<div><dt>Latency</dt><dd><code>{status.latency}</code></dd></div>{/if}
     <div><dt>Last opened</dt><dd>{item.lastOpened ? rel(item.lastOpened) : 'Never'}</dd></div>
     {#if check}
-      <div><dt>Last check</dt><dd>{new Date(check.at).toLocaleString()}</dd></div>
+      <div><dt>Last check</dt><dd>{formatDateTime(check.at)}</dd></div>
       {#if check.latencyMs != null && !status?.latency}<div><dt>Latency</dt><dd>{check.latencyMs} ms</dd></div>{/if}
       {#if !check.ok}<div><dt>Reason</dt><dd>{check.message || 'Test couldn’t complete'}</dd></div>{/if}
     {/if}

@@ -36,7 +36,7 @@
   const onedit = $derived(a ? editFor?.(a.conn) : undefined);
 
   // "Test again" after the agent finished: the connection's own Test probe.
-  let retest = $state<{ ok: boolean; text: string } | null>(null);
+  let retest = $state.raw<{ ok: boolean; text: string } | null>(null);
   let retesting = $state(false);
   let retestSeq = 0;
   let destroyed = false;

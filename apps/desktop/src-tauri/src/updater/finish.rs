@@ -4,6 +4,7 @@
 //! run left behind (D-015).
 
 use std::fs;
+#[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -134,6 +135,7 @@ pub fn launch(job: &Job) -> Result<PathBuf, String> {
     // not exist yet): check BEFORE writing anything.
     let running = Command::new("/bin/launchctl")
         .args(["print", &format!("{domain}/{LABEL}")])
+        .stdin(std::process::Stdio::null())
         .output();
     if in_flight(job.updates)
         || running.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("state = running"))
@@ -145,10 +147,12 @@ pub fn launch(job: &Job) -> Result<PathBuf, String> {
     // refuse and RunAtLoad never fire.
     let _ = Command::new("/bin/launchctl")
         .args(["bootout", &format!("{domain}/{LABEL}")])
+        .stdin(std::process::Stdio::null())
         .output();
     let out = Command::new("/bin/launchctl")
         .args(["bootstrap", &domain])
         .arg(&plist_path.0)
+        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("could not run launchctl: {e}"))?;
     if !out.status.success() {
@@ -169,8 +173,7 @@ fn write_job(job: &Job) -> Result<(PathBuf, PathBuf), String> {
     let plist_path = job.updates.join(format!("{LABEL}.plist"));
     let log = job.updates.join(format!("finish-{}.log", chrono_stamp()));
     let write = |p: &Path, s: &str, mode: u32| -> std::io::Result<()> {
-        fs::write(p, s)?;
-        fs::set_permissions(p, fs::Permissions::from_mode(mode))
+        crate::fs_atomic::write_atomic_mode(p, s.as_bytes(), Some(mode))
     };
     write(&script, SCRIPT, 0o700)
         .and_then(|_| write(&plist_path, &plist(job, &script, &log), 0o600))
@@ -217,10 +220,7 @@ fn chrono_stamp() -> String {
 
 fn write_result(updates: &Path, r: &LastResult) {
     let path = result_path(updates);
-    let tmp = path.with_extension("json.tmp");
-    if fs::write(&tmp, serde_json::to_vec(r).unwrap_or_default()).is_ok() {
-        let _ = fs::rename(&tmp, &path);
-    }
+    let _ = crate::fs_atomic::write_atomic_json(&path, r, Some(0o600));
 }
 
 pub fn read_result(updates: &Path) -> Option<LastResult> {

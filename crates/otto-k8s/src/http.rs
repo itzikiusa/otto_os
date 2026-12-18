@@ -1442,9 +1442,12 @@ async fn pod_http(
         return Ok((StatusCode::CONFLICT, Json(problem)).into_response());
     }
     if let Err(e) = pod_http::refuse_agent_confirm(req.confirm_name.as_deref()) {
+        if matches!(e, Error::Internal(_)) {
+            tracing::error!(cluster_id = %c.id, error = %e, "k8s pod_http confirm internal error");
+        }
         let mut detail = base_detail;
         detail["ok"] = json!(false);
-        detail["error"] = json!(e.to_string());
+        detail["error"] = json!(e.public_message());
         audit(&ctx, &user, "k8s.pod_http", &c.id, detail).await;
         return Err(e.into());
     }
@@ -1463,8 +1466,11 @@ async fn pod_http(
                 .collect::<Vec<_>>());
         }
         Err(e) => {
+            if matches!(e, Error::Internal(_)) {
+                tracing::error!(cluster_id = %c.id, error = %e, "k8s pod_http execution internal error");
+            }
             detail["ok"] = json!(false);
-            detail["error"] = json!(e.to_string());
+            detail["error"] = json!(e.public_message());
         }
     }
     audit(&ctx, &user, "k8s.pod_http", &c.id, detail).await;

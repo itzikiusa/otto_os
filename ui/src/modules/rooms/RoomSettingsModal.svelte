@@ -38,6 +38,7 @@
     }
   }
   async function save() {
+    if (busy) return;
     busy = true; error = '';
     const lines = (value: string) => value.split(/\r?\n/).map(v => v.trim()).filter(Boolean);
     const settings: RoomSettingsUpdate = {public_origin: origin.trim(), stun_urls: lines(stun), turn_urls: lines(turn), relay_only: relayOnly};

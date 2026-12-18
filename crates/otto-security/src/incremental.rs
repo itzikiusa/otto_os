@@ -699,6 +699,7 @@ mod tests {
                     relevance: None,
                     mitigation_reason: None,
                     reachability: None,
+                    suppressions: Vec::new(),
                 })
                 .collect(),
         };

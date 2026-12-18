@@ -73,7 +73,7 @@
     clearTimeout(refTimer);
     refTimer = setTimeout(() => void load(), 400);
   }
-  $effect(() => () => clearTimeout(refTimer));
+  $effect(() => () => { rev++; clearTimeout(refTimer); });
 
   const missing = $derived(form?.inputs.filter((i) => i.required && i.type !== 'boolean' && String(values[i.name] ?? '').trim() === '').map((i) => i.name) ?? []);
   const prodEnv = $derived(form?.inputs.filter((i) => i.type === 'environment').map((i) => String(values[i.name] ?? '')).find((v) => isProdName(v, conn.prod_pattern)));

@@ -116,7 +116,11 @@ impl ConnectionsRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<Connection> {
-        let r = sqlx::query("SELECT * FROM connections WHERE id = ?")
+        let r = sqlx::query(
+            "SELECT id, workspace_id, name, kind, params_json, secret_ref, first_command, \
+                    section_id, environment, read_only, created_by, created_at, last_opened_at, pinned \
+             FROM connections WHERE id = ?",
+        )
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -131,7 +135,9 @@ impl ConnectionsRepo {
     /// sit below recently-used ones, and pinned ones always float to the top.
     pub async fn list_visible(&self, ws: &Id) -> Result<Vec<Connection>> {
         let rows = sqlx::query(
-            "SELECT * FROM connections \
+            "SELECT id, workspace_id, name, kind, params_json, secret_ref, first_command, \
+                    section_id, environment, read_only, created_by, created_at, last_opened_at, pinned \
+             FROM connections \
              WHERE workspace_id = ? OR workspace_id IS NULL \
              ORDER BY pinned DESC, last_opened_at DESC NULLS LAST, name",
         )
@@ -144,7 +150,11 @@ impl ConnectionsRepo {
 
     /// All connections ordered by `name, id`, capped at `limit` rows (for batch export).
     pub async fn list_all_ordered(&self, limit: i64) -> Result<Vec<Connection>> {
-        let rows = sqlx::query("SELECT * FROM connections ORDER BY name, id LIMIT ?")
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, name, kind, params_json, secret_ref, first_command, \
+                    section_id, environment, read_only, created_by, created_at, last_opened_at, pinned \
+             FROM connections ORDER BY name, id LIMIT ?",
+        )
             .bind(limit)
             .fetch_all(&self.pool)
             .await
@@ -152,15 +162,18 @@ impl ConnectionsRepo {
         Ok(rows_to_connections(&rows))
     }
 
-    /// Record that a connection was opened right now (best-effort; ignores
-    /// errors so a missing column on a not-yet-migrated DB doesn't break opens).
+    /// Record that a connection was opened right now (best-effort; logs errors
+    /// at debug so a missing column on a not-yet-migrated DB doesn't break opens).
     pub async fn stamp_opened(&self, id: &Id) {
         let now = fmt(Utc::now());
-        let _ = sqlx::query("UPDATE connections SET last_opened_at = ? WHERE id = ?")
+        if let Err(e) = sqlx::query("UPDATE connections SET last_opened_at = ? WHERE id = ?")
             .bind(&now)
             .bind(id)
             .execute(&self.pool)
-            .await;
+            .await
+        {
+            tracing::debug!(connection_id = %id, error = %e, "connections: stamp_opened failed");
+        }
     }
 
     /// Toggle the `pinned` flag for a connection.
@@ -249,7 +262,11 @@ impl ConnectionsRepo {
                 .await
                 .map_err(dberr("update connection"))?;
         }
-        let row = sqlx::query("SELECT * FROM connections WHERE id = ?")
+        let row = sqlx::query(
+            "SELECT id, workspace_id, name, kind, params_json, secret_ref, first_command, \
+                    section_id, environment, read_only, created_by, created_at, last_opened_at, pinned \
+             FROM connections WHERE id = ?",
+        )
             .bind(id)
             .fetch_one(&mut *tx)
             .await
@@ -303,7 +320,9 @@ impl ConnectionsRepo {
     /// Used when `connections.owner_private = true` for non-root users.
     pub async fn list_visible_for(&self, ws: &Id, caller_id: &Id) -> Result<Vec<Connection>> {
         let rows = sqlx::query(
-            "SELECT * FROM connections \
+            "SELECT id, workspace_id, name, kind, params_json, secret_ref, first_command, \
+                    section_id, environment, read_only, created_by, created_at, last_opened_at, pinned \
+             FROM connections \
              WHERE (workspace_id = ? OR workspace_id IS NULL) AND created_by = ? \
              ORDER BY pinned DESC, last_opened_at DESC NULLS LAST, name",
         )

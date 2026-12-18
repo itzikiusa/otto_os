@@ -1,3 +1,4 @@
+import { compileSafeRegExp } from '../regexCache.ts';
 // Pre-request / post-response script runtime. Runs the user's JS with a
 // Postman-compatible-ish `pm` object so requests can be mutated, variables set
 // (request chaining), and tests asserted. Scripts are the user's own code run
@@ -6,6 +7,7 @@
 
 import type { ApiKeyVal } from './types';
 import { evalScript } from './scriptEval.ts';
+import { safeJsonParseResult } from '../safeJson.ts';
 
 export interface PreRequestReq {
   method: string;
@@ -118,7 +120,7 @@ function expect(actual: unknown) {
         assert(len === n, `expected length ${String(len)} to equal ${n}`);
       },
       match: (re: RegExp | string) => assert(
-        re instanceof RegExp ? re.test(String(actual)) : new RegExp(String(re)).test(String(actual)),
+        re instanceof RegExp ? re.test(String(actual)) : (compileSafeRegExp(String(re))?.test(String(actual)) ?? false),
         `expected ${JSON.stringify(actual)} to match ${String(re)}`,
       ),
     };
@@ -274,8 +276,9 @@ export function runPostResponse(code: string, resp: ResponseCtx, vars: Record<st
     json: () => {
       if (!jsonMemoInit) {
         jsonMemoInit = true;
-        try { jsonMemoVal = JSON.parse(resp.bodyText); }
-        catch (e) { jsonMemoErr = e; }
+        const parsed = safeJsonParseResult<unknown>(resp.bodyText);
+        if (parsed.ok) jsonMemoVal = parsed.value;
+        else jsonMemoErr = parsed.error;
       }
       if (jsonMemoErr !== undefined) throw jsonMemoErr;
       return jsonMemoVal;

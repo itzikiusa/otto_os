@@ -158,12 +158,17 @@ impl DockerClient {
             )
             .await
         {
-            Err(err) => CachedInfoProbe {
-                fetched_at: Instant::now(),
-                info: None,
-                reachable: false,
-                error: Some(err.to_string()),
-            },
+            Err(err) => {
+                if matches!(err, Error::Internal(_)) {
+                    tracing::error!(error = %err, "docker /info probe internal error");
+                }
+                CachedInfoProbe {
+                    fetched_at: Instant::now(),
+                    info: None,
+                    reachable: false,
+                    error: Some(err.public_message()),
+                }
+            }
             Ok(resp) if (200..300).contains(&resp.status) => {
                 match serde_json::from_slice::<Value>(&resp.body) {
                     Ok(v) => CachedInfoProbe {

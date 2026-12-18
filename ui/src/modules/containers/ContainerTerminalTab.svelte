@@ -23,7 +23,7 @@
   let { containerId, containerName, running, dockerCliAvailable }: Props = $props();
 
   let sessionId = $state<string | null>(null);
-  let status = $state<SessionStatus | null>(null);
+  let status = $state.raw<SessionStatus | null>(null);
   let opening = $state(false);
   let closing = $state(false);
   let error = $state('');

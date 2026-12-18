@@ -1,10 +1,12 @@
+import { safeJsonParseObject } from '../../lib/safeJson.ts';
+import { getNumberFormat } from '../../lib/intlCache.ts';
 // perf K8s R5: the log viewer's capped line buffer, appended IN PLACE.
 // `lines.concat(add)` per animation frame copied the whole 20k-line buffer
 // (plus a second copy to trim it) ~60×/s while a busy workload streamed; an
 // in-place push + front splice touches only the new lines and the trimmed
 // head. The caller bumps a version counter so the view re-renders.
 
-const LOG_INT_FMT = new Intl.NumberFormat();
+const LOG_INT_FMT = getNumberFormat();
 
 /** Append `add` to `buf` in place and trim the head so at most `cap` lines
  *  remain. Returns the lines trimmed off the head (oldest first) — the
@@ -59,7 +61,7 @@ export function parseStreamErrorLine(raw: string): StreamErrorEvent | null {
   if (!raw.startsWith(STREAM_ERROR_PREFIX)) return null;
   const payload = raw.slice(STREAM_ERROR_PREFIX.length);
   try {
-    const o = JSON.parse(payload) as Partial<StreamErrorEvent>;
+    const o = safeJsonParseObject<Partial<StreamErrorEvent>>(payload, {});
     return {
       exit_code: typeof o.exit_code === 'number' ? o.exit_code : -1,
       code: typeof o.code === 'string' ? o.code : 'stream_error',

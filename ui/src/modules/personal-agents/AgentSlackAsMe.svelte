@@ -58,6 +58,7 @@
     });
   });
 
+  const pickedSet = $derived(new Set(picked));
   function toggle(id: string, on: boolean): void {
     picked = on ? [...picked.filter((t) => t !== id), id] : picked.filter((t) => t !== id);
   }
@@ -67,10 +68,12 @@
     const id = agentId;
     const mySave = ++saveSeq;
     const nextTeams = [...picked];
-    const added = nextTeams.filter((t) => !grant!.teams.includes(t));
+    const grantTeams = new Set(grant.teams);
+    const availById = new Map(grant.available.map((a) => [a.team_id, a]));
+    const added = nextTeams.filter((t) => !grantTeams.has(t));
     if (added.length > 0) {
       const names = added.map((tid) => {
-        const match = grant?.available.find((a) => a.team_id === tid);
+        const match = availById.get(tid);
         return match ? `${match.team} (as ${match.user})` : tid;
       });
       const ok = await confirmOutward({
@@ -119,7 +122,7 @@
         {#each grant.available as t (t.team_id)}
           <li>
             <label class="chk">
-              <input type="checkbox" checked={picked.includes(t.team_id)} disabled={saving}
+              <input type="checkbox" checked={pickedSet.has(t.team_id)} disabled={saving}
                 onchange={(e) => toggle(t.team_id, (e.currentTarget as HTMLInputElement).checked)} />
               {t.team} <span class="meta">as {t.user}</span>
             </label>

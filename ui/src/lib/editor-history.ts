@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from './safeJson.ts';
 // Per-document editor state + undo history that outlives the CodeEditor
 // instance. CodeEditor's own `keptStates` only lives as long as the component:
 // every remount (DB Query ↔ Structure/Diagram, a Kafka/SSH pane round trip,
@@ -255,8 +256,9 @@ function takeReloadStash(keep: (key: string) => boolean): void {
       sessionStorage.removeItem(sk);
       const key = sk.slice(RELOAD_PREFIX.length);
       if (!raw || !keep(key) || mem.has(key)) continue;
-      const v = JSON.parse(raw) as { text: string; scrollTop?: number; at?: number };
-      const json = JSON.parse(v.text) as SavedEditorState['json'];
+      const v = safeJsonParseObject<{ text?: unknown; scrollTop?: number; at?: number }>(raw, {});
+      if (typeof v.text !== 'string') continue;
+      const json = safeJsonParseObject<SavedEditorState['json']>(v.text, {} as SavedEditorState['json']);
       if (typeof json?.doc !== 'string') continue;
       persistable.add(key);
       touch(key, { json, scrollTop: v.scrollTop ?? 0, at: v.at ?? Date.now(), fromDisk: true });
@@ -310,7 +312,7 @@ export function hydrateEditorHistory(keep: (key: string) => boolean = () => true
         // A newer in-memory save (made before hydration finished) wins.
         if (mem.has(r.key)) continue;
         try {
-          const json = JSON.parse(r.text) as SavedEditorState['json'];
+          const json = safeJsonParseObject<SavedEditorState['json']>(r.text, {} as SavedEditorState['json']);
           if (typeof json?.doc !== 'string') continue;
           persistable.add(r.key);
           touch(r.key, { json, scrollTop: r.scrollTop, at: r.at, fromDisk: true });

@@ -220,9 +220,14 @@ async fn spawn_held_with_timeout(
 
     let mut holder = cmd.spawn()?;
     let holder_os_pid = holder.id();
-    let mut stdin = holder.stdin.take().expect("piped holder stdin");
-    let stdout = holder.stdout.take().expect("piped holder stdout");
-    let mut stderr = holder.stderr.take().expect("piped holder stderr");
+    let (Some(mut stdin), Some(stdout), Some(mut stderr)) = (
+        holder.stdin.take(),
+        holder.stdout.take(),
+        holder.stderr.take(),
+    ) else {
+        kill_and_reap_holder(holder, holder_os_pid).await;
+        return Err(io::Error::other("piped holder stdio unavailable"));
+    };
 
     let payload = match serde_json::to_vec(spec) {
         Ok(p) => p,

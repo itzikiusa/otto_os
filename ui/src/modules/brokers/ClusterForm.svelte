@@ -65,7 +65,7 @@
   let saving = $state(false);
   let testing = $state(false);
   let formEl = $state<HTMLDivElement | null>(null);
-  let testResult = $state<{ ok: boolean; latency_ms?: number; message: string; snapshot: string } | null>(null);
+  let testResult = $state.raw<{ ok: boolean; latency_ms?: number; message: string; snapshot: string } | null>(null);
   // Inline validation: shown under the field after the first Save attempt.
   let submitted = $state(false);
   const nameErr = $derived(submitted && !name.trim() ? 'Give the cluster a name.' : null);

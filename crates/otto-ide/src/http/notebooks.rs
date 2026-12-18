@@ -95,8 +95,8 @@ async fn resolve_kernel(
             .find(|k| k.info.id == id)
             .ok_or_else(|| Error::NotFound(format!("kernel '{id}' is no longer available")))?
     } else if let Some(interp) = nonempty(interpreter).or(venv_python) {
-        match kernels.iter().position(|k| k.info.interpreter == interp) {
-            Some(i) => kernels.into_iter().nth(i).expect("index in range"),
+        match kernels.into_iter().find(|k| k.info.interpreter == interp) {
+            Some(k) => k,
             None if Path::new(&interp).is_file() => DiscoveredKernel {
                 info: crate::notebooks::IdeNotebookKernelInfo {
                     id: format!("builtin:{interp}"),

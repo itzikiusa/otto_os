@@ -93,7 +93,7 @@
   function openSimulators(): void { showSimulators = true; }
   let emulation = $state<DeviceEmulationState>({ ...DEFAULT_EMULATION_STATE });
   let inspectorOpen = $state(false);
-  let mirroredSim = $state<SimDevice | null>(null);
+  let mirroredSim = $state.raw<SimDevice | null>(null);
   let simSplit = $state(true);
 
   $effect(() => {
@@ -232,7 +232,7 @@
   let remoteView = $state<ReturnType<typeof LiveBrowserStageView> | null>(null);
   const detailTabsId = $props.id();
   let readerView = $state<ReturnType<typeof ReaderView> | null>(null);
-  let remoteState: LiveViewState | null = $state(null);
+  let remoteState: LiveViewState | null = $state.raw(null);
   let urlBar = $state<ReturnType<typeof BrowserUrlBar> | null>(null);
   // A primitive, so a nav that replaces the tab object (trackLiveNav) doesn't
   // look like a tab switch.

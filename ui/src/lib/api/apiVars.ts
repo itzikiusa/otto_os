@@ -1,3 +1,4 @@
+import { getCollator } from '../intlCache.ts';
 // Pure helpers behind the API client's plain-language surface: how a
 // `{{variable}}` resolves (for the "variables in this request" line), the
 // method/status → tone mapping (one place, like McpPill), collection paths for
@@ -139,7 +140,7 @@ export function statusWord(status: number | null | undefined): string {
   }
 }
 
-const API_VAR_COLLATOR = new Intl.Collator();
+const API_VAR_COLLATOR = getCollator();
 
 /** Collections as "Parent / Child" paths in tree order (for pickers). */
 export function collectionPaths(collections: ApiCollection[]): { id: string; path: string; depth: number }[] {

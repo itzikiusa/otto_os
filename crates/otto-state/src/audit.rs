@@ -90,11 +90,13 @@ impl AuditRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<AuditEntry> {
-        let r = sqlx::query("SELECT * FROM audit_log WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("audit entry"))?;
+        let r = sqlx::query(
+            "SELECT id, ts, user_id, action, target, detail, ip FROM audit_log WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("audit entry"))?;
         row_to_entry(&r)
     }
 
@@ -131,7 +133,9 @@ impl AuditRepo {
         let from = q.from.map(fmt).unwrap_or_default();
         let to = q.to.map(fmt).unwrap_or_default();
 
-        let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM audit_log");
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT id, ts, user_id, action, target, detail, ip FROM audit_log",
+        );
         Self::push_filters(&mut qb, q, &from, &to);
         qb.push(" ORDER BY ts DESC, id DESC LIMIT ")
             .push_bind(limit)

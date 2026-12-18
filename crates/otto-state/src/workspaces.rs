@@ -71,11 +71,14 @@ impl WorkspacesRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<Workspace> {
-        let r = sqlx::query("SELECT * FROM workspaces WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("workspace"))?;
+        let r = sqlx::query(
+            "SELECT id, name, root_path, settings_json, archived, created_at \
+             FROM workspaces WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("workspace"))?;
         row_to_workspace(&r)
     }
 
@@ -194,10 +197,13 @@ impl WorkspacesRepo {
     /// backfill see scratch sessions too. User-facing lists (pickers, the
     /// sidebar, host selection) use [`Self::list_user_all`] instead.
     pub async fn list_all(&self) -> Result<Vec<Workspace>> {
-        let rows = sqlx::query("SELECT * FROM workspaces ORDER BY archived, created_at")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("workspaces"))?;
+        let rows = sqlx::query(
+            "SELECT id, name, root_path, settings_json, archived, created_at \
+             FROM workspaces ORDER BY archived, created_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("workspaces"))?;
         rows.iter().map(row_to_workspace).collect()
     }
 
@@ -205,12 +211,14 @@ impl WorkspacesRepo {
     /// user-facing variant (`GET /workspaces` for root, vault/insights/
     /// self-improvement host selection).
     pub async fn list_user_all(&self) -> Result<Vec<Workspace>> {
-        let rows =
-            sqlx::query("SELECT * FROM workspaces WHERE id <> ? ORDER BY archived, created_at")
-                .bind(SCRATCH_WORKSPACE_ID)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("workspaces"))?;
+        let rows = sqlx::query(
+            "SELECT id, name, root_path, settings_json, archived, created_at \
+             FROM workspaces WHERE id <> ? ORDER BY archived, created_at",
+        )
+        .bind(SCRATCH_WORKSPACE_ID)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("workspaces"))?;
         rows.iter().map(row_to_workspace).collect()
     }
 
@@ -220,7 +228,8 @@ impl WorkspacesRepo {
     /// variant is [`Self::list_user_for_user`].
     pub async fn list_for_user(&self, user_id: &Id) -> Result<Vec<(Workspace, WorkspaceRole)>> {
         let rows = sqlx::query(
-            "SELECT w.*, m.role AS my_role FROM workspaces w
+            "SELECT w.id, w.name, w.root_path, w.settings_json, w.archived, w.created_at, \
+                    m.role AS my_role FROM workspaces w
              JOIN workspace_members m ON m.workspace_id = w.id
              WHERE m.user_id = ? ORDER BY w.archived, w.created_at",
         )
@@ -237,7 +246,8 @@ impl WorkspacesRepo {
         user_id: &Id,
     ) -> Result<Vec<(Workspace, WorkspaceRole)>> {
         let rows = sqlx::query(
-            "SELECT w.*, m.role AS my_role FROM workspaces w
+            "SELECT w.id, w.name, w.root_path, w.settings_json, w.archived, w.created_at, \
+                    m.role AS my_role FROM workspaces w
              JOIN workspace_members m ON m.workspace_id = w.id
              WHERE m.user_id = ? AND w.id <> ? ORDER BY w.archived, w.created_at",
         )
@@ -256,7 +266,8 @@ impl WorkspacesRepo {
             return self.list_all().await;
         }
         let rows = sqlx::query(
-            "SELECT * FROM workspaces WHERE archived = 0 ORDER BY archived, created_at",
+            "SELECT id, name, root_path, settings_json, archived, created_at \
+             FROM workspaces WHERE archived = 0 ORDER BY archived, created_at",
         )
         .fetch_all(&self.pool)
         .await
@@ -271,7 +282,8 @@ impl WorkspacesRepo {
             return self.list_user_all().await;
         }
         let rows = sqlx::query(
-            "SELECT * FROM workspaces WHERE archived = 0 AND id <> ? ORDER BY archived, created_at",
+            "SELECT id, name, root_path, settings_json, archived, created_at \
+             FROM workspaces WHERE archived = 0 AND id <> ? ORDER BY archived, created_at",
         )
         .bind(SCRATCH_WORKSPACE_ID)
         .fetch_all(&self.pool)
@@ -291,7 +303,8 @@ impl WorkspacesRepo {
             return self.list_user_for_user(user_id).await;
         }
         let rows = sqlx::query(
-            "SELECT w.*, m.role AS my_role FROM workspaces w
+            "SELECT w.id, w.name, w.root_path, w.settings_json, w.archived, w.created_at, \
+                    m.role AS my_role FROM workspaces w
              JOIN workspace_members m ON m.workspace_id = w.id
              WHERE m.user_id = ? AND w.archived = 0 AND w.id <> ? ORDER BY w.archived, w.created_at",
         )
@@ -400,7 +413,9 @@ impl WorkspacesRepo {
     ) -> Result<Workspace> {
         let mut patch = serde_json::to_value(req)
             .map_err(|e| Error::Invalid(format!("workspace context: {e}")))?;
-        let fields = patch.as_object_mut().expect("context request is an object");
+        let fields = patch
+            .as_object_mut()
+            .ok_or_else(|| Error::Invalid("workspace context request must be an object".into()))?;
         fields.remove("context_version");
         let has_knowledge = [
             "goal_md",

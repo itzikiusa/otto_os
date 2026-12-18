@@ -129,21 +129,31 @@ impl AwsAccountsRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<AwsAccountRow> {
-        let r = sqlx::query("SELECT * FROM aws_accounts WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("aws account"))?;
+        let r = sqlx::query(
+            "SELECT id, name, auth_mode, profile, region, params_json, secret_ref, \
+                    identity_json, permissions_json, permissions_checked_at, environment, \
+                    created_by, created_at, updated_at, last_used_at \
+             FROM aws_accounts WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("aws account"))?;
         row_to_account(&r)
     }
 
     /// Every account, alphabetical. One unparseable row is skipped with a
     /// warning rather than blanking the list.
     pub async fn list(&self) -> Result<Vec<AwsAccountRow>> {
-        let rows = sqlx::query("SELECT * FROM aws_accounts ORDER BY name, created_at")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("aws accounts"))?;
+        let rows = sqlx::query(
+            "SELECT id, name, auth_mode, profile, region, params_json, secret_ref, \
+                    identity_json, permissions_json, permissions_checked_at, environment, \
+                    created_by, created_at, updated_at, last_used_at \
+             FROM aws_accounts ORDER BY name, created_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("aws accounts"))?;
         Ok(rows
             .iter()
             .filter_map(|r| match row_to_account(r) {
@@ -229,13 +239,16 @@ impl AwsAccountsRepo {
         Ok(())
     }
 
-    /// Best-effort "used right now" stamp (errors ignored).
+    /// Best-effort "used right now" stamp (errors logged at debug).
     pub async fn touch_used(&self, id: &Id) {
-        let _ = sqlx::query("UPDATE aws_accounts SET last_used_at = ? WHERE id = ?")
+        if let Err(e) = sqlx::query("UPDATE aws_accounts SET last_used_at = ? WHERE id = ?")
             .bind(fmt(Utc::now()))
             .bind(id)
             .execute(&self.pool)
-            .await;
+            .await
+        {
+            tracing::debug!(account_id = %id, error = %e, "aws_accounts: touch_used failed");
+        }
     }
 }
 

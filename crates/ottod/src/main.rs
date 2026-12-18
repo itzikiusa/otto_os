@@ -393,20 +393,12 @@ async fn run(cfg: Config) -> Result<(), String> {
     // breakdown, read by scripts/perf/daemon-budget.mjs.
     let mut boot = BootPhases::start();
 
-    // Unclean-shutdown detection: the marker is removed only at the end of a
-    // clean stop, so finding one means the last run crashed, was SIGKILLed
-    // (launchd ExitTimeOut, OOM) or the machine lost power.
-    if let Some(prev) = housekeeping::mark_running(
-        &cfg.data_dir,
-        std::process::id(),
-        std::time::SystemTime::now(),
-    ) {
-        tracing::warn!("previous run did not shut down cleanly ({prev})");
-    }
-
     // Composition root (otto_server::boot): state DB → modules + ServerCtx →
     // crash recovery → background tasks. Every step is awaited in order, so
     // all reaps finish before the router serves.
+    // Overlap the blocking `.running` marker write (`sync_all`/F_FULLFSYNC) on
+    // the blocking pool with `boot::open_state` so it neither blocks a Tokio
+    // worker nor adds an extra fsync to the critical boot path.
     let boot_cfg = BootConfig {
         data_dir: cfg.data_dir.clone(),
         db_path: cfg.db_path(),
@@ -414,7 +406,17 @@ async fn run(cfg: Config) -> Result<(), String> {
         version: env!("CARGO_PKG_VERSION").to_string(),
         pty_holders: pty_holder_config(&cfg.data_dir),
     };
-    let pool = boot::open_state(&boot_cfg, &mut boot).await?;
+    let marker_dir = cfg.data_dir.clone();
+    let pid = std::process::id();
+    let now = std::time::SystemTime::now();
+    let (prev_marker, open_res) = tokio::join!(
+        tokio::task::spawn_blocking(move || housekeeping::mark_running(&marker_dir, pid, now)),
+        boot::open_state(&boot_cfg, &mut boot),
+    );
+    if let Ok(Some(prev)) = prev_marker {
+        tracing::warn!("previous run did not shut down cleanly ({prev})");
+    }
+    let pool = open_res?;
     if stop_requested("open_state").is_some() {
         // Nothing but the pool exists yet (no ClickHouse, no sessions, no
         // task): a clean stop is closing it and clearing the marker.
@@ -568,14 +570,16 @@ async fn run(cfg: Config) -> Result<(), String> {
     let _ = background_stop.await;
 
     // The other listeners got the same signal; drain them concurrently so two
-    // listeners never stack two 500 ms waits in series.
+    // listeners never stack two 500 ms waits in series. Abort on timeout so
+    // a stuck secondary listener does not remain detached during teardown.
     let drain_one = |task: Option<tokio::task::JoinHandle<()>>| async move {
-        if let Some(task) = task {
-            if tokio::time::timeout(std::time::Duration::from_millis(500), task)
+        if let Some(mut task) = task {
+            if tokio::time::timeout(std::time::Duration::from_millis(500), &mut task)
                 .await
                 .is_err()
             {
-                tracing::warn!("secondary listener did not drain in time — abandoned");
+                task.abort();
+                tracing::warn!("secondary listener did not drain in time — aborted");
             }
         }
     };
@@ -663,6 +667,9 @@ fn spawn_malloc_pressure_relief() {
         tick.tick().await; // skip immediate tick at boot
         loop {
             tick.tick().await;
+            if otto_server::shutdown::is_shutting_down() {
+                break;
+            }
             let _ = tokio::task::spawn_blocking(|| {
                 // SAFETY: NULL zone tells libmalloc to relieve pressure across all
                 // zones; goal = 0 purges free pages opportunistically.
@@ -1344,10 +1351,11 @@ fn discover_nvm_bin(home: &str) -> Option<String> {
         let alias = alias.trim().trim_start_matches('v');
         if alias.chars().next().is_some_and(|c| c.is_ascii_digit()) {
             let prefix = format!("v{alias}");
-            if let Some((_, name)) = versions
-                .iter()
-                .find(|(_, n)| n == &prefix || n.starts_with(&format!("{prefix}.")))
-            {
+            if let Some((_, name)) = versions.iter().find(|(_, n)| {
+                n == &prefix
+                    || n.strip_prefix(prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+            }) {
                 return Some(
                     node_root
                         .join(name)
@@ -1358,7 +1366,7 @@ fn discover_nvm_bin(home: &str) -> Option<String> {
             }
         }
     }
-    let (_, best) = &versions[0];
+    let (_, best) = versions.first()?;
     Some(
         node_root
             .join(best)
@@ -1398,19 +1406,20 @@ fn discover_go_bins(home: &str) -> Vec<String> {
 /// Prepend `dirs` (those that exist and aren't already present) to `$PATH`.
 fn prepend_path(dirs: &[String]) {
     let current = std::env::var("PATH").unwrap_or_default();
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts: Vec<&str> = Vec::with_capacity(dirs.len() + 1);
     for p in dirs {
-        if !current.split(':').any(|c| c == p.as_str())
-            && !parts.iter().any(|c| c == p)
-            && std::path::Path::new(p).is_dir()
+        let s = p.as_str();
+        if !current.split(':').any(|c| c == s)
+            && !parts.contains(&s)
+            && std::path::Path::new(s).is_dir()
         {
-            parts.push(p.clone());
+            parts.push(s);
         }
     }
     if parts.is_empty() {
         return;
     }
-    parts.push(current);
+    parts.push(&current);
     std::env::set_var("PATH", parts.join(":"));
 }
 
@@ -1440,9 +1449,9 @@ type ShutdownRx = watch::Receiver<Option<std::time::Instant>>;
 /// [`install`]: ShutdownSignals::install
 struct ShutdownSignals {
     #[cfg(unix)]
-    sigterm: tokio::signal::unix::Signal,
+    sigterm: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
-    sigint: tokio::signal::unix::Signal,
+    sigint: Option<tokio::signal::unix::Signal>,
 }
 
 impl ShutdownSignals {
@@ -1450,10 +1459,21 @@ impl ShutdownSignals {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
-            Self {
-                sigterm: signal(SignalKind::terminate()).expect("install SIGTERM handler"),
-                sigint: signal(SignalKind::interrupt()).expect("install SIGINT handler"),
-            }
+            let sigterm = match signal(SignalKind::terminate()) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::error!("install SIGTERM handler failed: {e}");
+                    None
+                }
+            };
+            let sigint = match signal(SignalKind::interrupt()) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::error!("install SIGINT handler failed: {e}");
+                    None
+                }
+            };
+            Self { sigterm, sigint }
         }
         #[cfg(not(unix))]
         Self {}
@@ -1462,13 +1482,22 @@ impl ShutdownSignals {
     async fn recv(self) {
         #[cfg(unix)]
         {
-            let Self {
-                mut sigterm,
-                mut sigint,
-            } = self;
-            tokio::select! {
-                _ = sigterm.recv() => {}
-                _ = sigint.recv() => {}
+            match (self.sigterm, self.sigint) {
+                (Some(mut sigterm), Some(mut sigint)) => {
+                    tokio::select! {
+                        _ = sigterm.recv() => {}
+                        _ = sigint.recv() => {}
+                    }
+                }
+                (Some(mut sigterm), None) => {
+                    sigterm.recv().await;
+                }
+                (None, Some(mut sigint)) => {
+                    sigint.recv().await;
+                }
+                (None, None) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
             }
         }
         #[cfg(not(unix))]

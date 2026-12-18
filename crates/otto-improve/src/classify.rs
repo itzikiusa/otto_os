@@ -76,7 +76,7 @@ pub fn memory_content_gate(edit: &ProposedEdit) -> std::result::Result<(), &'sta
             return Err("memory content contains an injection/role marker");
         }
         if hb.len() >= nb.len() {
-            let first = nb[0];
+            let first = nb[0].to_ascii_lowercase();
             let limit = hb.len() - nb.len();
             if (0..=limit).any(|i| {
                 hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb)

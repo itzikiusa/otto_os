@@ -811,14 +811,12 @@ impl CancelToken {
 
     /// Record the engine-native handle for this query (driver side).
     pub fn set(&self, handle: QueryHandle) {
-        if let Ok(mut slot) = self.inner.lock() {
-            *slot = Some(handle);
-        }
+        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
     /// Read the handle, if a driver has captured one (cancel side).
     pub fn handle(&self) -> Option<QueryHandle> {
-        self.inner.lock().ok().and_then(|slot| slot.clone())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -1308,17 +1306,17 @@ pub fn inject_row_limit(statement: &str, limit: usize, offset: Option<u64>) -> R
         limited: false,
     };
     let trimmed = statement.trim().trim_end_matches(';').trim_end();
-    let lower = trimmed.to_ascii_lowercase();
     // Only SELECT (incl. `WITH … SELECT` and a parenthesized `(SELECT …)`)
     // accepts a trailing LIMIT. Statements like SHOW / DESCRIBE / DESC / EXISTS
     // / EXPLAIN are row-returning but REJECT a trailing LIMIT, so never touch
     // them — appending `LIMIT n` there is a syntax error.
-    let head = strip_leading_comments(&lower);
-    let first_word: String = head
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect();
-    if first_word != "select" && first_word != "with" && !head.starts_with('(') {
+    let head = strip_leading_comments(trimmed);
+    let first_len = head.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+    let first_word = &head[..first_len];
+    if !first_word.eq_ignore_ascii_case("select")
+        && !first_word.eq_ignore_ascii_case("with")
+        && !head.starts_with('(')
+    {
         return unchanged();
     }
     // Multiple statements — too risky to rewrite. (Drivers split first, so the
@@ -1580,25 +1578,31 @@ pub(crate) fn sql_leaves_session_state(statement: &str) -> bool {
     ) {
         return true;
     }
-    let upper = statement.to_ascii_uppercase();
-    let words: Vec<&str> = upper
+    let is_select = matches!(kw.as_str(), "SELECT" | "WITH" | "TABLE" | "VALUES");
+    let is_create = kw == "CREATE";
+    if is_select && statement.contains(":=") {
+        return true;
+    }
+    // Single-pass zero-allocation token scan over the statement.
+    for word in statement
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-        .filter(|word| !word.is_empty())
-        .collect();
-    // `SELECT … INTO TEMP t` (PostgreSQL: a session temp table) and
-    // `SELECT … INTO @v` / `SELECT @v := …` (MySQL: a session user variable).
-    // Any `INTO` word in a SELECT/WITH counts — over-flagging only costs a
-    // fresh pooled connection; under-flagging leaks state to the next request.
-    let select_writes_session = matches!(kw.as_str(), "SELECT" | "WITH" | "TABLE" | "VALUES")
-        && (words.contains(&"INTO") || upper.contains(":="));
-    select_writes_session
-        || (kw == "CREATE" && (words.contains(&"TEMPORARY") || words.contains(&"TEMP")))
-        // Function names remain tokens even with whitespace/comments before `(`.
-        // False positives in literals only retire a pooled connection; missing
-        // an actual call can expose its session state to the next request.
-        || words.contains(&"GET_LOCK")
-        || upper.contains("ADVISORY_LOCK")
-        || words.contains(&"SET_CONFIG")
+        .filter(|w| !w.is_empty())
+    {
+        if (is_select && word.eq_ignore_ascii_case("INTO"))
+            || (is_create
+                && (word.eq_ignore_ascii_case("TEMPORARY") || word.eq_ignore_ascii_case("TEMP")))
+            || word.eq_ignore_ascii_case("GET_LOCK")
+            || word.eq_ignore_ascii_case("SET_CONFIG")
+            || (word.len() >= 13
+                && word
+                    .as_bytes()
+                    .windows(13)
+                    .any(|w| w.eq_ignore_ascii_case(b"ADVISORY_LOCK")))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Redis: a write unless every command on its own line is a known read-only
@@ -1850,10 +1854,23 @@ pub fn cap_str_limited(s: &str, limit: usize, truncated: &mut bool) -> serde_jso
     if s.len() <= limit {
         return serde_json::Value::String(s.to_owned());
     }
+    if s.is_ascii() {
+        *truncated = true;
+        let rest_chars = s.len() - limit;
+        let mut out = String::with_capacity(limit + 32);
+        out.push_str(&s[..limit]);
+        let _ =
+            std::fmt::Write::write_fmt(&mut out, format_args!("…[truncated {rest_chars} chars]"));
+        return serde_json::Value::String(out);
+    }
     if let Some((at, _)) = s.char_indices().nth(limit) {
         *truncated = true;
         let rest_chars = s[at..].chars().count();
-        serde_json::Value::String(format!("{}…[truncated {} chars]", &s[..at], rest_chars))
+        let mut out = String::with_capacity(at + 32);
+        out.push_str(&s[..at]);
+        let _ =
+            std::fmt::Write::write_fmt(&mut out, format_args!("…[truncated {rest_chars} chars]"));
+        serde_json::Value::String(out)
     } else {
         serde_json::Value::String(s.to_owned())
     }
@@ -1894,10 +1911,23 @@ pub fn cap_cell_tracked(v: serde_json::Value, truncated: &mut bool) -> serde_jso
             if s.len() <= MAX_CELL_CHARS {
                 return Value::String(s);
             }
+            if s.is_ascii() {
+                *truncated = true;
+                let rest = s.len() - MAX_CELL_CHARS;
+                let mut out = String::with_capacity(MAX_CELL_CHARS + 32);
+                out.push_str(&s[..MAX_CELL_CHARS]);
+                let _ =
+                    std::fmt::Write::write_fmt(&mut out, format_args!("…[truncated {rest} chars]"));
+                return Value::String(out);
+            }
             if let Some((at, _)) = s.char_indices().nth(MAX_CELL_CHARS) {
                 *truncated = true;
                 let rest = s[at..].chars().count();
-                Value::String(format!("{}…[truncated {rest} chars]", &s[..at]))
+                let mut out = String::with_capacity(at + 32);
+                out.push_str(&s[..at]);
+                let _ =
+                    std::fmt::Write::write_fmt(&mut out, format_args!("…[truncated {rest} chars]"));
+                Value::String(out)
             } else {
                 Value::String(s)
             }

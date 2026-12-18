@@ -652,10 +652,12 @@ pub(crate) fn not_found_error(
         .collect::<Vec<_>>()
         .join("\n");
     if more > 0 {
-        list.push_str(&format!(
+        use std::fmt::Write as _;
+        let _ = write!(
+            list,
             "\n… and {more} more — call {} for the full list",
             kind.list_tool
-        ));
+        );
     }
     let what = if reference.trim().is_empty() {
         format!("{arg} is required")
@@ -732,7 +734,7 @@ impl SelfCaller {
             let text = crate::mcp_outward::read_self_error_body(resp).await;
             return Err(status_error(status, &text));
         }
-        let text = resp.text().await.unwrap_or_default();
+        let text = crate::mcp_outward::read_self_ok_body(resp, status).await?;
         Ok(crate::mcp_outward::parse_self_ok(&text))
     }
 
@@ -829,8 +831,19 @@ pub(crate) async fn load_candidates(
             wss.sort_by(|a, b| {
                 let ac = prefer == Some(a.0.as_str());
                 let bc = prefer == Some(b.0.as_str());
-                bc.cmp(&ac)
-                    .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+                bc.cmp(&ac).then_with(|| {
+                    if a.1.is_ascii() && b.1.is_ascii() {
+                        for (ab, bb) in a.1.bytes().zip(b.1.bytes()) {
+                            match ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase()) {
+                                std::cmp::Ordering::Equal => continue,
+                                ord => return ord,
+                            }
+                        }
+                        a.1.len().cmp(&b.1.len())
+                    } else {
+                        a.1.to_lowercase().cmp(&b.1.to_lowercase())
+                    }
+                })
             });
             let mut first_err: Option<Error> = None;
             let mut any_ok = false;

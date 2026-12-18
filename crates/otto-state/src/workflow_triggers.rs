@@ -135,7 +135,9 @@ impl TriggersRepo {
     /// Include workspace identity so a local event can filter before loading definitions.
     pub async fn event_subscriptions(&self) -> Result<Vec<(WorkflowTrigger, Id)>> {
         let rows = sqlx::query(
-            "SELECT t.*, w.workspace_id FROM workflow_triggers t JOIN workflows w ON w.id=t.workflow_id
+            "SELECT t.id, t.workflow_id, t.kind, t.spec_json, t.enabled, t.created_at, t.armed_at, \
+                    t.admission_generation, t.last_fired_at, t.last_outcome, t.last_detail, w.workspace_id \
+             FROM workflow_triggers t JOIN workflows w ON w.id=t.workflow_id
              WHERE t.kind='event' AND t.enabled=1",
         )
         .fetch_all(&self.pool).await.map_err(dberr("list event triggers"))?;
@@ -284,11 +286,15 @@ impl TriggersRepo {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(dberr("begin trigger edit"))?;
-        let row = sqlx::query("SELECT * FROM workflow_triggers WHERE id=?")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(dberr("get trigger for edit"))?;
+        let row = sqlx::query(
+            "SELECT id, workflow_id, kind, spec_json, enabled, created_at, armed_at, \
+                    admission_generation, last_fired_at, last_outcome, last_detail \
+             FROM workflow_triggers WHERE id=?",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(dberr("get trigger for edit"))?;
         let current = row_to_trigger(&row)?;
         if expected_revision.is_some_and(|rev| rev != current.admission_generation) {
             return Err(Error::Conflict(

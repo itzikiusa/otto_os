@@ -368,10 +368,9 @@ impl ContainersService {
 
 impl Drop for ContainersService {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.managed.lock() {
-            for (_, mut proc) in map.drain() {
-                let _ = proc.child.start_kill();
-            }
+        let mut map = self.managed.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, mut proc) in map.drain() {
+            let _ = proc.child.start_kill();
         }
     }
 }

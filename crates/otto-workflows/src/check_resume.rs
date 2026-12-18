@@ -100,8 +100,17 @@ pub fn accepted_eval_path(output_path: &Path) -> PathBuf {
 /// without re-running the evaluator (even if `output.json` was malformed).
 pub async fn save_accepted_evaluation(output_path: Option<&Path>, ev: &Evaluation) {
     let Some(path) = output_path else { return };
-    if let Ok(json) = serde_json::to_string(ev) {
-        let _ = tokio::fs::write(accepted_eval_path(path), json).await;
+    let target = accepted_eval_path(path);
+    match serde_json::to_string(ev) {
+        Ok(json) => {
+            if let Err(e) = otto_core::fs_atomic::write_atomic_async(&target, json.as_bytes()).await
+            {
+                tracing::warn!(path = %target.display(), error = %e, "check_resume: save accepted evaluation failed");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(path = %target.display(), error = %e, "check_resume: serialize accepted evaluation failed");
+        }
     }
 }
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Saved Queries + Query History sidebar body extracted from DatabasePage.svelte.
   import { focusOnMount } from '../../lib/focusOnMount';
   import { rowMenu } from '../../lib/rowMenu';
@@ -100,12 +101,19 @@
       { label: 'Delete…', icon: 'trash', danger: true, action: () => void deleteSaved(q) },
     ]);
   }
+  const deletingSavedIds = new Set<string>();
   async function deleteSaved(q: DbSavedQuery): Promise<void> {
-    const ok = await confirmer.ask(
-      `Delete saved query “${q.name}”? Open tabs keep their text but are no longer linked to it.`,
-      { title: 'Delete saved query', confirmLabel: 'Delete query', danger: true },
-    );
-    if (ok) void database.deleteSavedQuery(q.id);
+    if (deletingSavedIds.has(q.id)) return;
+    deletingSavedIds.add(q.id);
+    try {
+      const ok = await confirmer.ask(
+        `Delete saved query “${q.name}”? Open tabs keep their text but are no longer linked to it.`,
+        { title: 'Delete saved query', confirmLabel: 'Delete query', danger: true },
+      );
+      if (ok) await database.deleteSavedQuery(q.id);
+    } finally {
+      deletingSavedIds.delete(q.id);
+    }
   }
 </script>
 
@@ -183,7 +191,7 @@
             bind:value={renameDraft}
             use:focusOnMount
             onkeydown={(e) => {
-              if (e.key === 'Enter') void commitRename();
+              if (e.key === 'Enter' && !isImeComposing(e)) void commitRename();
               else if (e.key === 'Escape') cancelRename();
             }}
             onblur={() => void commitRename()}

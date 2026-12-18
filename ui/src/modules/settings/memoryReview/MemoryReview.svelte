@@ -35,14 +35,19 @@
   const quote = (t: string) => '“' + (t || 'Untitled') + '”';
   const inScope = () => ws.currentId === workspaceId;
 
+  let loadReqId = 0;
   async function load(): Promise<void> {
+    const reqId = ++loadReqId;
+    const query = q.trim();
     loadErr = '';
     try {
-      rows = q.trim()
-        ? (await mapi.search(workspaceId, q.trim())).map((h) => h.memory)
+      const next = query
+        ? (await mapi.search(workspaceId, query)).map((h) => h.memory)
         : await mapi.list(workspaceId);
-      searched = q.trim();
-    } catch (e) { loadErr = loadErrorText(e); }
+      if (reqId !== loadReqId) return;
+      rows = next;
+      searched = query;
+    } catch (e) { if (reqId === loadReqId) loadErr = loadErrorText(e); }
   }
   $effect.pre(() => { if (rows === null && !loadErr) void load(); });
 
@@ -112,6 +117,7 @@
   {@const c = categoryOfMemory(m)}
   {@const conflict = conflictOf(m)}
   {@const missing = unavailableRefs(m)}
+  {@const missingSet = new Set(missing)}
   <li class="mr-item" data-testid={'mr-item-' + m.id}>
     {#if editing === m.id}
       <label class="mr-f"><span>Title</span><input type="text" dir="auto" bind:value={etitle} data-testid="mr-edit-title" /></label>
@@ -146,7 +152,7 @@
         <dt>Applied</dt><dd data-testid="mr-applied">{appliedOf(m)}</dd>
         <dt>Expiry</dt><dd>{expiryOf(m)}</dd>
         {#if conflict}<dt>Conflict</dt><dd data-testid="mr-conflict">{conflict}</dd>{/if}
-        {#if m.refs.length}<dt>References</dt><dd>{#each m.refs as r, i (i)}<span class="mr-ref" class:gone={missing.includes(r)}>{r.label || r.ref || 'reference'}{missing.includes(r) ? ' — unavailable; correct or forget this memory' : ''}</span>{/each}</dd>{/if}
+        {#if m.refs.length}<dt>References</dt><dd>{#each m.refs as r, i (i)}<span class="mr-ref" class:gone={missingSet.has(r)}>{r.label || r.ref || 'reference'}{missingSet.has(r) ? ' — unavailable; correct or forget this memory' : ''}</span>{/each}</dd>{/if}
       </dl>
       {#if asking === m.id}<p class="mr-dim" data-testid="mr-forget-ask">Sessions stop seeing it at their next search. The documents it came from are not changed. You can undo.</p>{/if}
     {/if}

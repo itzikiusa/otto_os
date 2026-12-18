@@ -4,7 +4,7 @@
 //! (`1`-based `start_line`, `start_col`, `end_line`, `end_col`, `new_text`) so `⌥⏎` and
 //! Quick-Fix buttons apply directly in `< 5ms` without forcing agent chat.
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use otto_core::domain::User;
 use otto_core::Result;
@@ -44,9 +44,9 @@ pub async fn code_actions(
     let content = match req.content.clone() {
         Some(c) => c,
         None => {
-            let resolved = resolved_opt
-                .as_ref()
-                .expect("resolved when content is None");
+            let resolved = resolved_opt.as_ref().ok_or_else(|| {
+                otto_core::Error::Invalid("target required when content is omitted".into())
+            })?;
             ctx.ide()
                 .targets
                 .read_file(resolved, &req.path)
@@ -141,7 +141,7 @@ pub(crate) fn compute_minimal_text_edit(
     let mut rep_end = rep_bytes.len();
     while orig_end > prefix
         && rep_end > prefix
-        && orig_bytes[orig_end - 1] == rep_bytes[rep_end - 1]
+        && orig_bytes.get(orig_end - 1) == rep_bytes.get(rep_end - 1)
     {
         orig_end -= 1;
         rep_end -= 1;
@@ -374,11 +374,14 @@ fn add_manifest_version_actions(
     ) {
         return;
     }
-    static RE_SEMVER: OnceLock<Regex> = OnceLock::new();
-    let re = RE_SEMVER.get_or_init(|| Regex::new(r"(v?\d+)\.(\d+)\.(\d+)").unwrap());
+    static RE_SEMVER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(v?\d+)\.(\d+)\.(\d+)").expect("valid static regex"));
+    let re = &*RE_SEMVER;
     let cur = lines[idx];
     if let Some(cap) = re.captures(cur) {
-        let m = cap.get(0).unwrap();
+        let Some(m) = cap.get(0) else {
+            return;
+        };
         let Some(next_patch) = cap[3].parse::<u64>().ok().and_then(|p| p.checked_add(1)) else {
             return;
         };

@@ -366,16 +366,18 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "secrets".into());
-    let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
     let res = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp, path)?;
         if let Ok(d) = std::fs::File::open(dir) {
             let _ = d.sync_all();
@@ -456,7 +458,10 @@ impl EncryptedFileStore {
             let map = read_sealed(&self.path, key)?.unwrap_or_default();
             *cache = Some(CachedMap { stamp, map });
         }
-        Ok(&mut cache.as_mut().expect("cache populated").map)
+        cache
+            .as_mut()
+            .map(|c| &mut c.map)
+            .ok_or_else(|| Error::Internal("secrets cache unavailable".into()))
     }
 
     fn persist_locked(

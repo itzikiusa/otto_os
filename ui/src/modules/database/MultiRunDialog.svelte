@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../lib/intlCache';
   import { announce } from '../../lib/announce.svelte';
   import { scrollRegion } from './scroll-region';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -84,8 +85,9 @@
   // ── Targets ───────────────────────────────────────────────────────────────
   /** Picked connections, in pick order, and the scopes picked on each. */
   let order = $state.raw<string[]>([]);
-  let picks = $state<Record<string, string[]>>({});
-  let scopes = $state<Record<string, { value: string; label: string }[] | 'loading' | { error: string }>>({});
+  const orderSet = $derived(new Set(order));
+  let picks = $state.raw<Record<string, string[]>>({});
+  let scopes = $state.raw<Record<string, { value: string; label: string }[] | 'loading' | { error: string }>>({});
 
   // Seed: the current connection + its active database.
   untrack(() => {
@@ -135,7 +137,7 @@
 
   // ClickHouse: one default for every target; per-target overrides from the preview.
   let clusterMode = $state<DbClusterMode>('auto');
-  let overrides = $state<Record<string, { mode: DbClusterMode; name?: string }>>({});
+  let overrides = $state.raw<Record<string, { mode: DbClusterMode; name?: string }>>({});
 
   const targets = $derived(buildTargets(order, picks, { mode: clusterMode }, overrides));
 
@@ -183,7 +185,7 @@
   }
 
   // ── Preview ───────────────────────────────────────────────────────────────
-  let plan = $state<DbMultiRunPlan | null>(null);
+  let plan = $state.raw<DbMultiRunPlan | null>(null);
   let planning = $state(false);
   let planError = $state<string | null>(null);
   let notice = $state<string | null>(null);
@@ -461,7 +463,7 @@
         {:else}
           <ul class="mr-conns">
             {#each candidates as c (c.id)}
-              {@const on = order.includes(c.id)}
+              {@const on = orderSet.has(c.id)}
               {@const sc = scopes[c.id]}
               <li class="mr-conn" class:on>
                 <label class="mr-check">
@@ -560,7 +562,7 @@
         <label class="mr-inline">
           <span>Rows kept per run</span>
           <select class="input" bind:value={maxRows} aria-label="Rows kept per run">
-            {#each [100, 500, 1000, 5000] as n (n)}<option value={n}>{n.toLocaleString('en-US')}</option>{/each}
+            {#each [100, 500, 1000, 5000] as n (n)}<option value={n}>{formatNumber(n, undefined, 'en-US')}</option>{/each}
           </select>
         </label>
       </section>
@@ -617,7 +619,7 @@
                     placeholder="other cluster…"
                     aria-label="Custom cluster for {t.label}"
                     onkeydown={(e) => {
-                      if (e.key === 'Enter' && e.currentTarget.value.trim()) setOverride(t.index, 'custom', e.currentTarget.value.trim());
+                      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && e.currentTarget.value.trim()) setOverride(t.index, 'custom', e.currentTarget.value.trim());
                     }}
                     onblur={(e) => {
                       if (e.currentTarget.value.trim()) setOverride(t.index, 'custom', e.currentTarget.value.trim());
@@ -692,7 +694,7 @@
           spellcheck="false"
           aria-label="Type {phrase} to confirm"
           onkeydown={(e) => {
-            if (e.key === 'Enter' && phraseMatches(typed, phrase)) void start(true);
+            if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && phraseMatches(typed, phrase)) void start(true);
           }}
         />
       </label>

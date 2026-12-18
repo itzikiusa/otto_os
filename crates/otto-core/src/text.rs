@@ -58,11 +58,7 @@ pub fn clip_bytes_on_char_boundary(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
     }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    &s[..s.floor_char_boundary(max)]
 }
 
 /// `bytes` without an incomplete UTF-8 sequence cut at its end (a read capped
@@ -135,7 +131,7 @@ fn balanced_object_spans(text: &str) -> impl Iterator<Item = &str> {
                     depth += 1;
                 }
                 b'}' if depth > 0 => {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                     if depth == 0 {
                         // `{`/`}` are ASCII, so both ends are char boundaries.
                         return start.map(|s| &text[s..i]);

@@ -197,14 +197,22 @@ pub fn prompt(pieces: &[Piece], place: Option<&super::setting::Setting>) -> Stri
             v.to_string()
         })
         .collect();
-    let mut out = String::from("\nTHIS SCENE IS PART OF A PROJECT.\n");
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(1024);
+    out.push_str("\nTHIS SCENE IS PART OF A PROJECT.\n");
     if !lines.is_empty() {
-        out += &format!(
-            "Its earlier scenes already made these pieces (one JSON object a line):\n{}\n\
-Reuse them:\n\
+        out.push_str("Its earlier scenes already made these pieces (one JSON object a line):\n");
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        out.push_str(
+            "\nReuse them:\n\
 - When the description means one of these pieces (the same name, or clearly the same character or \
 thing), the item IS that piece: give it its kind, a name, a one-sentence description and \
-\"details\": {{\"reuse\": {{\"artifact_id\": ..., \"version_id\": ...}}}} copied exactly from its line, and \
+\"details\": {\"reuse\": {\"artifact_id\": ..., \"version_id\": ...}} copied exactly from its line, and \
 nothing else in details (its look, size, body, moves and voice come with it; it is not made again). \
 Place it in plan.layout like any piece.\n\
 - A reused character speaks in its own voice: its lines need only details.speaker. It has only the \
@@ -212,17 +220,18 @@ moves on its line; any other move goes into plan.notes.\n\
 - Make a new item only for what is new, or when the description clearly changes how a piece looks \
 (another outfit, older, another colour): then it is a new item without \"reuse\", and plan.notes \
 says so.\n",
-            lines.join("\n")
         );
     }
     if let Some(place) = place {
         // Its lights name that scene's items: this plan says its own.
         let mut place = serde_json::to_value(place).unwrap_or_default();
-        place.as_object_mut().map(|o| o.remove("lights"));
-        let place = place.to_string();
-        out += &format!(
+        if let Some(o) = place.as_object_mut() {
+            o.remove("lights");
+        }
+        let _ = writeln!(
+            out,
             "The project's last scene was set here (plan.setting): {place}\nKeep that place (the same \
-ground, indoors or out) unless the description moves somewhere else.\n"
+ground, indoors or out) unless the description moves somewhere else."
         );
     }
     out

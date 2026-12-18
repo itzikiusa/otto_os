@@ -1,8 +1,10 @@
 <script module lang="ts">
-  const CSV_INT_FMT = new Intl.NumberFormat();
+  import { getNumberFormat } from '../../../lib/intlCache';
+  const CSV_INT_FMT = getNumberFormat();
 </script>
 
 <script lang="ts">
+  import { getCollator } from '../../../lib/intlCache';
   // DataGrip-grade Virtualized CSV / TSV / JSONL Table Grid:
   // Quote-aware RFC-4180 multiline record parsing, preference-driven delimiter,
   // first-row header & rainbow column coloring, ~36 rendered viewport rows even
@@ -57,7 +59,7 @@
   const ROWNUM_WIDTH = 46;
   const MAX_UNDO = 24;
   const MAX_UNDO_BYTES = 4 * 1024 * 1024;
-  const CSV_COLLATOR = new Intl.Collator(undefined, { numeric: false, sensitivity: 'variant' });
+  const CSV_COLLATOR = getCollator(undefined, { numeric: false, sensitivity: 'variant' });
 
   let filterQuery = $state('');
   let stickyHeader = $state(true);

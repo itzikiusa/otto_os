@@ -92,14 +92,8 @@ pub fn cap_args_json(args_json: &str) -> String {
 /// the byte length and sha256 of the ORIGINAL input plus head/tail of the
 /// shaped text (so both ends of a huge argument list stay readable).
 fn truncated_doc(shaped: &str, original: &str) -> String {
-    let mut h = DOC_HEAD_BYTES.min(shaped.len());
-    while !shaped.is_char_boundary(h) {
-        h -= 1;
-    }
-    let mut t = shaped.len().saturating_sub(DOC_TAIL_BYTES);
-    while !shaped.is_char_boundary(t) {
-        t += 1;
-    }
+    let h = shaped.floor_char_boundary(DOC_HEAD_BYTES.min(shaped.len()));
+    let t = shaped.ceil_char_boundary(shaped.len().saturating_sub(DOC_TAIL_BYTES));
     let (head, tail) = (&shaped[..h], &shaped[t..]);
     serde_json::json!({
         "_otto_truncated": true,
@@ -381,5 +375,17 @@ mod tests {
         assert!(out.starts_with(&"A".repeat(ARG_STRING_EDGE)));
         assert!(out.ends_with(&"Z".repeat(ARG_STRING_EDGE)));
         assert!(out.contains(&format!("…[truncated: {total} chars, sha256 ")));
+    }
+
+    #[test]
+    fn truncated_doc_utf8_multibyte_boundaries() {
+        // 4-byte emoji and 3-byte CJK repeated so DOC_HEAD_BYTES and len - DOC_TAIL_BYTES
+        // land mid-codepoint.
+        let shaped = format!("{}🎉{}", "漢".repeat(12_000), "🚀".repeat(12_000));
+        let out = truncated_doc(&shaped, &shaped);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert_eq!(v["_otto_truncated"], serde_json::Value::Bool(true));
+        assert!(v["head"].as_str().unwrap().len() <= DOC_HEAD_BYTES);
+        assert!(v["tail"].as_str().unwrap().len() <= DOC_TAIL_BYTES);
     }
 }

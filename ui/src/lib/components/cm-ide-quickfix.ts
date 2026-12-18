@@ -1,3 +1,5 @@
+import { getCollator } from '../intlCache.ts';
+import { compileSafeRegExp, escapeRegExp } from '../regexCache.ts';
 // Deterministic <5ms Quick-Fix Engine & Concrete TextEdit Applier (`userEvent: 'input.quickfix'`,
 // 100% undoable with `⌘Z`) across all 8 IDE languages (Java, Go, TS/JS, Python, Rust, JSON, Shell, CSV/Manifests).
 
@@ -48,7 +50,7 @@ const GO_STD_IMPORTS: Record<string, string> = {
   filepath: 'path/filepath', atomic: 'sync/atomic', hex: 'encoding/hex', base64: 'encoding/base64',
 };
 
-const QF_COLLATOR = new Intl.Collator();
+const QF_COLLATOR = getCollator();
 const PY_STD_IMPORTS = new Set([
   'os', 'sys', 'json', 're', 'time', 'math', 'pathlib', 'typing', 'asyncio',
   'logging', 'datetime', 'collections', 'itertools', 'functools', 'subprocess', 'uuid',
@@ -164,7 +166,9 @@ export function isGoImportUnusedInDoc(
   // Fallback for import specs past line 300 if any exist.
   const { names } = inferGoImportPkgNames(mImp[2].slice(1, -1), alias);
   if (names.length === 0) return false;
-  const nameRes = names.map((n) => new RegExp(`\\b${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\.`));
+  const nameRes = names
+    .map((n) => compileSafeRegExp(`\\b${escapeRegExp(n)}\\s*\\.`))
+    .filter((r): r is RegExp => r !== null);
   for (let i = 0; i < lines.length; i++) {
     if (i + 1 === line1) continue;
     const raw = lines[i].replace(/\/\/.*$/, '');
@@ -260,7 +264,7 @@ export function computeDeterministicQuickFixes(
     const bodyHasIdent = (name: string): boolean => {
       if (bodyStrCache === null) bodyStrCache = bodyLines.join('\n');
       if (name.includes('$')) {
-        return new RegExp(`\\b${name.replace(/\$/g, '\\$')}\\b`).test(bodyStrCache);
+        return compileSafeRegExp(`\\b${escapeRegExp(name)}\\b`)?.test(bodyStrCache) ?? false;
       }
       if (bodyWordsCache === null) {
         bodyWordsCache = new Set(bodyStrCache.match(/[A-Za-z0-9_]+/g) ?? []);

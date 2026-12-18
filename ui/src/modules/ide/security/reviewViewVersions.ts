@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 import { lsGet, lsSet } from '../../../lib/storage';
 import { previewRuleImport, reviewRuleFile, type ReviewRule } from './reviewRules';
 
@@ -20,9 +21,9 @@ export function readArchive(project: string): Archive | null {
   const raw = lsGet(versionKey(project));
   if (raw === null) return { next: 1, versions: [] };
   try {
-    const archive = JSON.parse(raw);
-    if (archive?.project !== project || !Array.isArray(archive.versions) ||
-      !Number.isSafeInteger(archive.next) || archive.next < 1) return null;
+    const archive = safeJsonParse<{ project?: unknown; versions?: unknown; next?: unknown } | null>(raw, null);
+    if (!archive || typeof archive !== 'object' || archive.project !== project || !Array.isArray(archive.versions) ||
+      typeof archive.next !== 'number' || !Number.isSafeInteger(archive.next) || archive.next < 1) return null;
     let previous = archive.next;
     const versions: Version[] = [];
     for (const entry of archive.versions) {

@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../lib/safeJson.ts';
 // Threads' page chrome beyond the thread store (kept apart so neither file
 // outgrows its line cap): the right panel's opened surfaces, the sheets over
 // the page, the stage's alternate view, the bottom terminal drawer and the
@@ -30,7 +31,7 @@ const SURFACES: readonly ThreadsInspectorTab[] = ['files', 'changes', 'pr', 'sid
 
 function read(): Persisted {
   try {
-    const v: unknown = JSON.parse(localStorage.getItem(KEY) ?? '{}');
+    const v: unknown = safeJsonParse<unknown>(localStorage.getItem(KEY), {});
     return v && typeof v === 'object' ? (v as Persisted) : {};
   } catch {
     return {};
@@ -111,7 +112,7 @@ class ThreadsChrome {
     // an old pick over once, unless that pref was already set.
     if (p.subagentsIn) {
       try {
-        const prefs = JSON.parse(localStorage.getItem('otto_threads_prefs_v1') ?? '{}') as { subagentIn?: unknown };
+        const prefs = safeJsonParse<{ subagentIn?: unknown }>(localStorage.getItem('otto_threads_prefs_v1'), {});
         if (prefs.subagentIn === undefined) threadPrefs.setSubagentIn(p.subagentsIn);
       } catch {
         /* unreadable prefs: keep the default */

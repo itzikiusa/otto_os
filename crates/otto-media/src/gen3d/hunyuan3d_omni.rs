@@ -62,16 +62,14 @@ pub fn build_hunyuan_http_payload(
         .unwrap_or(5.5)
         .clamp(0.5, 30.0);
 
-    let mut body = json!({
-        "model": "hunyuan3d-omni",
-        "control_type": control_type,
-        "use_ema": use_ema,
-        "flashvdm": flashvdm,
-        "steps": steps,
-        "guidance_scale": guidance_scale,
-        "output_format": req.output_format,
-    });
-    let obj = body.as_object_mut().expect("json object");
+    let mut obj = serde_json::Map::with_capacity(14);
+    obj.insert("model".into(), json!("hunyuan3d-omni"));
+    obj.insert("control_type".into(), json!(control_type));
+    obj.insert("use_ema".into(), json!(use_ema));
+    obj.insert("flashvdm".into(), json!(flashvdm));
+    obj.insert("steps".into(), json!(steps));
+    obj.insert("guidance_scale".into(), json!(guidance_scale));
+    obj.insert("output_format".into(), json!(req.output_format));
     if let Some(prompt) = req.prompt.as_deref().filter(|s| !s.trim().is_empty()) {
         obj.insert("prompt".into(), json!(prompt));
     }
@@ -96,7 +94,7 @@ pub fn build_hunyuan_http_payload(
     if let Some(ctrl_name) = req.params.get("control_filename").and_then(|v| v.as_str()) {
         obj.insert("control_filename".into(), json!(ctrl_name));
     }
-    Ok(body)
+    Ok(Value::Object(obj))
 }
 
 #[async_trait]

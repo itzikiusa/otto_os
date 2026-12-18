@@ -234,8 +234,10 @@ impl otto_ide::IdeCtx for ServerCtx {
         exec: otto_ide::db_watch::DbWatchQueryExec,
     ) -> BoxFuture<'a, Result<otto_ide::db_watch::DbWatchExecOutcome>> {
         // The two crates mirror one shape field for field (no shared crate).
+        // Stream via bytes instead of building an intermediate serde_json::Value DOM.
         fn convert<T: serde::Serialize, U: serde::de::DeserializeOwned>(v: T) -> Result<U> {
-            Ok(serde_json::from_value(serde_json::to_value(v)?)?)
+            let bytes = serde_json::to_vec(&v)?;
+            Ok(serde_json::from_slice(&bytes)?)
         }
         Box::pin(async move {
             let req = convert(exec)?;

@@ -3,6 +3,7 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import { copyTextOrThrow } from '../../../lib/clipboard';
   import { plural } from '../../../lib/plural';
+  import { downloadBlob } from '../../../lib/downloadBlob';
   // Publish sheets for a site. Both targets stay on this Mac:
   //   zip   — the static site (HTML per page + ONE site.css whose first block is
   //           the brand tokens as --brand-* CSS variables + assets) as a download;
@@ -90,12 +91,7 @@
     error = null;
     try {
       const r = await exportZip(targetId);
-      const url = URL.createObjectURL(r.blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = r.filename;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      downloadBlob(r.blob, r.filename);
       toasts.success(`Saved ${r.filename}`, `v${r.seq ?? seq} · every linked artifact pinned in the publish record.`);
       if (!destroyed && artifact.id === targetId) onclose();
     } catch (e) {

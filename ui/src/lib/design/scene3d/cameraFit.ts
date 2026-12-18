@@ -90,16 +90,21 @@ export function fitCamera(i: FitInput): { position: V3; target: V3 } {
   for (let n = 0; n < 4; n++) {
     const pos = at(target);
     const d = Math.hypot(...sub(pos, target));
-    const xs: number[] = [];
-    const ys: number[] = [];
+    let minX = Infinity, maxX = -Infinity;
+    let minY = Infinity, maxY = -Infinity;
     for (const p of corners(i)) {
       const q = sub(p, pos);
       const z = Math.max(1e-6, -dot(q, w));
-      xs.push(dot(q, right) / (z * tanH));
-      ys.push(dot(q, up) / (z * tanV));
+      const x = dot(q, right) / (z * tanH);
+      const y = dot(q, up) / (z * tanV);
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
     }
-    const dx = ((Math.min(...xs) + Math.max(...xs)) / 2) * d * tanH;
-    const dy = ((Math.min(...ys) + Math.max(...ys)) / 2) * d * tanV;
+    if (minX === Infinity) break;
+    const dx = ((minX + maxX) / 2) * d * tanH;
+    const dy = ((minY + maxY) / 2) * d * tanV;
     target = [0, 1, 2].map((k) => target[k] + right[k] * dx + up[k] * dy) as unknown as V3;
   }
   return { position: at(target), target };

@@ -256,9 +256,18 @@ async fn serve_holder(socket_path: &Path, spec: HolderSpawnSpec) -> Result<(), S
     };
 
     let child_pid = child.id().unwrap_or(0);
-    let child_stdin = child.stdin.take().expect("piped stdin");
-    let child_stdout = child.stdout.take().expect("piped stdout");
-    let child_stderr = child.stderr.take().expect("piped stderr");
+    let child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "child stdin pipe unavailable".to_string())?;
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "child stdout pipe unavailable".to_string())?;
+    let child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "child stderr pipe unavailable".to_string())?;
 
     let ready = HolderReady {
         holder_pid: std::process::id(),
@@ -471,11 +480,13 @@ async fn serve_holder(socket_path: &Path, spec: HolderSpawnSpec) -> Result<(), S
                                 } else {
                                     drop(reply);
                                 }
-                                let out = active_client.as_ref().expect("checked connection").out_tx.clone();
-                                tokio::spawn(async move {
-                                    let written = receipt.await.unwrap_or(false);
-                                    let _ = out.send(HolderFrame::StdinAck { id, written }).await;
-                                });
+                                if let Some(out) = active_client.as_ref().map(|c| c.out_tx.clone())
+                                {
+                                    tokio::spawn(async move {
+                                        let written = receipt.await.unwrap_or(false);
+                                        let _ = out.send(HolderFrame::StdinAck { id, written }).await;
+                                    });
+                                }
                             }
                             DaemonFrame::CloseStdin => {
                                 if let Some(tx) = stdin_tx.take() {

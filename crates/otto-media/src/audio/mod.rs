@@ -150,7 +150,10 @@ impl MediaService {
             return Err(Error::Invalid("kind must be sound or music".into()));
         }
         let prompt: String = req.prompt.replace('\0', "").trim().to_string();
-        if prompt.is_empty() || prompt.chars().count() > MAX_AUDIO_PROMPT_CHARS {
+        if prompt.is_empty()
+            || (prompt.len() > MAX_AUDIO_PROMPT_CHARS
+                && prompt.chars().nth(MAX_AUDIO_PROMPT_CHARS).is_some())
+        {
             return Err(Error::Invalid(format!(
                 "prompt must be 1-{MAX_AUDIO_PROMPT_CHARS} characters"
             )));

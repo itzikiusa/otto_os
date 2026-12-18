@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Quick Mongo filter bar: type a `{ field: value }` object, press Enter, and
   // the active `db.<coll>.find(...)` is rewritten with it (Replace = new
   // filter, AND = merged into the existing one) and run — the one-line answer
@@ -9,6 +10,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { radioKey } from '../../lib/radioKey';
   import { applyMongoFilterObject, extractMongoFilterObject, isBalancedObject, type FilterMode } from './query-filter';
+  import { safeJsonParseObject } from '../../lib/safeJson';
 
   interface Props {
     /** The statement that PRODUCED the rows on screen (`ran_statement`). */
@@ -32,12 +34,7 @@
   const validity = $derived.by<'empty' | 'valid' | 'invalid'>(() => {
     const t = text.trim();
     if (!t) return 'empty';
-    try {
-      const parsed = JSON.parse(t);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return 'valid';
-    } catch {
-      /* relaxed Mongo/JS object literals like { status: "open" } are checked below */
-    }
+    if (safeJsonParseObject<Record<string, unknown> | null>(t, null)) return 'valid';
     return isBalancedObject(t) ? 'valid' : 'invalid';
   });
   // Keep unrun draft intact when `statement` changes; offer "Adopt query" when query has a different filter.
@@ -97,7 +94,7 @@
   }
 
   function onKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !isImeComposing(e)) {
       e.preventDefault();
       submit();
     } else if (e.key === 'Escape' && text) {

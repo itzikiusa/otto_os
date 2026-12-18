@@ -2,7 +2,7 @@
 type Passage = { path: string; index: number; target: string; top: number; offset: number };
 class PassageHistory {
   private marks = new Map<string, Passage>();
-  pending = $state<Passage | null>(null);
+  pending = $state.raw<Passage | null>(null);
   remember(path: string, host: HTMLElement, link: Element, target: string): void {
     this.marks.set(path, {
       path, target, index: Array.from(host.querySelectorAll('[data-path]')).indexOf(link),
@@ -10,7 +10,8 @@ class PassageHistory {
     });
   }
   keep(paths: string[]): void {
-    for (const key of this.marks.keys()) if (!paths.includes(key)) this.marks.delete(key);
+    const keepSet = new Set(paths);
+    for (const key of this.marks.keys()) if (!keepSet.has(key)) this.marks.delete(key);
   }
   open(path: string, history = false): void {
     this.pending = history ? this.marks.get(path) ?? null : null;

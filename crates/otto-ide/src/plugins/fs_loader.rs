@@ -86,9 +86,9 @@ impl IdePluginRegistry {
         let dir_name = dir.file_name().and_then(|n| n.to_str());
         let direct = dir.join(MANIFEST_FILE);
         if direct.is_file() {
-            let raw = std::fs::read_to_string(&direct)
+            let file = std::fs::File::open(&direct)
                 .map_err(|e| Error::Invalid(format!("read {}: {e}", direct.display())))?;
-            let val: serde_json::Value = serde_json::from_str(&raw)
+            let val: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(file))
                 .map_err(|e| Error::Invalid(format!("parse {}: {e}", direct.display())))?;
             let flex: FlexibleManifest = parse_flexible_manifest(&val)
                 .map_err(|e| Error::Invalid(format!("parse {}: {e}", direct.display())))?;
@@ -121,10 +121,11 @@ impl IdePluginRegistry {
 
         let sidecar = dir.join(SIDECAR_MANIFEST_FILE);
         if sidecar.is_file() {
-            let raw = std::fs::read_to_string(&sidecar)
+            let file = std::fs::File::open(&sidecar)
                 .map_err(|e| Error::Invalid(format!("read {}: {e}", sidecar.display())))?;
-            let env: SidecarManifestEnvelope = serde_json::from_str(&raw)
-                .map_err(|e| Error::Invalid(format!("parse {}: {e}", sidecar.display())))?;
+            let env: SidecarManifestEnvelope =
+                serde_json::from_reader(std::io::BufReader::new(file))
+                    .map_err(|e| Error::Invalid(format!("parse {}: {e}", sidecar.display())))?;
             let Some(ide) = env.ide else {
                 return Ok(None);
             };
@@ -202,8 +203,7 @@ pub(super) fn write_normalized_manifest_if_needed(dest: &Path, info: &IdePluginI
             author: info.author.clone(),
             contributions: info.contributions.clone(),
         };
-        let raw = serde_json::to_string_pretty(&normalized)?;
-        std::fs::write(&ide_manifest_path, raw)
+        crate::atomic_fs::atomic_write_json(&ide_manifest_path, &normalized, true)
             .map_err(|e| Error::Internal(format!("write normalized manifest: {e}")))?;
     }
     Ok(())
@@ -227,13 +227,24 @@ pub(super) fn resolve_local_source_path(raw: &str) -> Result<PathBuf> {
     )))
 }
 
+const MAX_PLUGIN_COPY_DEPTH: usize = 32;
+
 pub(super) fn copy_plugin_dir(src: &Path, dst: &Path) -> Result<()> {
+    copy_plugin_dir_bounded(src, dst, 0)
+}
+
+fn copy_plugin_dir_bounded(src: &Path, dst: &Path, depth: usize) -> Result<()> {
+    if depth > MAX_PLUGIN_COPY_DEPTH {
+        return Err(Error::Invalid(format!(
+            "plugin directory exceeds maximum nesting depth ({MAX_PLUGIN_COPY_DEPTH})"
+        )));
+    }
     std::fs::create_dir_all(dst)
-        .map_err(|e| Error::Internal(format!("create '{}': {e}", dst.display())))?;
-    let entries = std::fs::read_dir(src)
-        .map_err(|e| Error::Internal(format!("read '{}': {e}", src.display())))?;
+        .map_err(|e| crate::target::map_io_err("create plugin dir", dst, e))?;
+    let entries =
+        std::fs::read_dir(src).map_err(|e| crate::target::map_io_err("read plugin dir", src, e))?;
     for entry in entries {
-        let entry = entry.map_err(|e| Error::Internal(format!("dir entry: {e}")))?;
+        let entry = entry.map_err(|e| crate::target::map_io_err("read plugin entry", src, e))?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if matches!(name_str.as_ref(), ".git" | "node_modules" | "target") {
@@ -241,16 +252,16 @@ pub(super) fn copy_plugin_dir(src: &Path, dst: &Path) -> Result<()> {
         }
         let file_type = entry
             .file_type()
-            .map_err(|e| Error::Internal(format!("stat '{}': {e}", name_str)))?;
+            .map_err(|e| crate::target::map_io_err("stat plugin entry", &entry.path(), e))?;
         if file_type.is_symlink() {
             continue;
         }
         let dst_path = dst.join(&name);
         if file_type.is_dir() {
-            copy_plugin_dir(&entry.path(), &dst_path)?;
+            copy_plugin_dir_bounded(&entry.path(), &dst_path, depth + 1)?;
         } else if file_type.is_file() {
             std::fs::copy(entry.path(), &dst_path)
-                .map_err(|e| Error::Internal(format!("copy '{}': {e}", name_str)))?;
+                .map_err(|e| crate::target::map_io_err("copy plugin file", &dst_path, e))?;
         }
     }
     Ok(())

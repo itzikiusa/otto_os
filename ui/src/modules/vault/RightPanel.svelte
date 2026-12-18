@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParse } from '../../lib/safeJson';
   import { VAULT_INT_FMT } from './graphTruncation';
   // Right panel: Backlinks (linked mentions) · Outgoing links · Outline ·
   // Properties (frontmatter) · OKF validation card (OKF vaults only).
@@ -23,7 +24,7 @@
   const DEFAULT_OPEN: SectionMap = { backlinks: true, outgoing: true, outline: true, props: false, okf: false };
   function loadSections(): SectionMap {
     try {
-      const raw = JSON.parse(lsGet(SECTIONS_KEY) ?? 'null');
+      const raw = safeJsonParse<unknown>(lsGet(SECTIONS_KEY), null);
       if (raw && typeof raw === 'object') return { ...DEFAULT_OPEN, ...raw };
     } catch { /* ignore */ }
     return { ...DEFAULT_OPEN };

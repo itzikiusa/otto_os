@@ -222,6 +222,37 @@ const MAX_CONCURRENT_CALLS: usize = 8;
 /// read-only `otto.ui_state`, which raises the grant request).
 const UI_REQUEST_CONTROL_TOOL: &str = "otto_ui_request_control";
 
+/// Stream an HTTP response body into a `Vec<u8>` up to `max_bytes`.
+/// Checks `Content-Length` up front and aborts mid-stream before buffering
+/// past `max_bytes` even for chunked or lying-length responses.
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "response too large ({len} bytes > {max_bytes} cap)"
+            ));
+        }
+    }
+    let initial = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes).min(1024 * 1024))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(initial);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read body: {e}"))? {
+        let next_len = out.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Err(format!(
+                "response too large ({next_len} bytes > {max_bytes} cap)"
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 impl Ctx {
     /// GET an `/api/v1` path with the bearer token, enforcing the call timeout
     /// and the body-size cap, returning parsed JSON. Read-only by construction —
@@ -268,28 +299,15 @@ impl Ctx {
         if matches!(status.as_u16(), 502..=504) {
             self.catalog_interrupted(path);
         }
-        // Read the body with a size cap. reqwest's `bytes()` would buffer the
-        // whole thing; we guard on Content-Length first, then re-check the actual
-        // length (a server may omit/lie about the header).
-        if let Some(len) = resp.content_length() {
-            if len as usize > MAX_BODY_BYTES {
-                return Err(format!(
-                    "response too large ({len} bytes > {MAX_BODY_BYTES} cap)"
-                ));
-            }
-        }
-        let body = resp.bytes().await.map_err(|e| {
-            if status.is_success() {
-                self.catalog_interrupted(path);
-            }
-            format!("read body: {e}")
-        })?;
-        if body.len() > MAX_BODY_BYTES {
-            return Err(format!(
-                "response too large ({} bytes > {MAX_BODY_BYTES} cap)",
-                body.len()
-            ));
-        }
+        // Stream the body with a hard size cap so chunked / lying-Content-Length
+        // responses can never buffer past MAX_BODY_BYTES before rejection.
+        let body = read_bounded_bytes(resp, MAX_BODY_BYTES)
+            .await
+            .inspect_err(|_| {
+                if status.is_success() {
+                    self.catalog_interrupted(path);
+                }
+            })?;
         if !status.is_success() {
             return Err(daemon_error(status, &body));
         }
@@ -338,20 +356,7 @@ impl Ctx {
         .map_err(|_| format!("upstream timeout after {}s", budget.as_secs()))?
         .map_err(|e| format!("request failed: {e}"))?;
         let status = resp.status();
-        if let Some(len) = resp.content_length() {
-            if len as usize > MAX_BODY_BYTES {
-                return Err(format!(
-                    "response too large ({len} bytes > {MAX_BODY_BYTES} cap)"
-                ));
-            }
-        }
-        let bytes = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
-        if bytes.len() > MAX_BODY_BYTES {
-            return Err(format!(
-                "response too large ({} bytes > {MAX_BODY_BYTES} cap)",
-                bytes.len()
-            ));
-        }
+        let bytes = read_bounded_bytes(resp, MAX_BODY_BYTES).await?;
         if !status.is_success() {
             return Err(daemon_error(status, &bytes));
         }
@@ -380,20 +385,7 @@ impl Ctx {
         .map_err(|_| "upstream timeout".to_string())?
         .map_err(|e| format!("request failed: {e}"))?;
         let status = resp.status();
-        if let Some(len) = resp.content_length() {
-            if len as usize > MAX_BODY_BYTES {
-                return Err(format!(
-                    "response too large ({len} bytes > {MAX_BODY_BYTES} cap)"
-                ));
-            }
-        }
-        let bytes = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
-        if bytes.len() > MAX_BODY_BYTES {
-            return Err(format!(
-                "response too large ({} bytes > {MAX_BODY_BYTES} cap)",
-                bytes.len()
-            ));
-        }
+        let bytes = read_bounded_bytes(resp, MAX_BODY_BYTES).await?;
         if !status.is_success() {
             return Err(daemon_error(status, &bytes));
         }
@@ -422,20 +414,7 @@ impl Ctx {
         .map_err(|_| "upstream timeout".to_string())?
         .map_err(|e| format!("request failed: {e}"))?;
         let status = resp.status();
-        if let Some(len) = resp.content_length() {
-            if len as usize > MAX_BODY_BYTES {
-                return Err(format!(
-                    "response too large ({len} bytes > {MAX_BODY_BYTES} cap)"
-                ));
-            }
-        }
-        let bytes = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
-        if bytes.len() > MAX_BODY_BYTES {
-            return Err(format!(
-                "response too large ({} bytes > {MAX_BODY_BYTES} cap)",
-                bytes.len()
-            ));
-        }
+        let bytes = read_bounded_bytes(resp, MAX_BODY_BYTES).await?;
         if !status.is_success() {
             return Err(daemon_error(status, &bytes));
         }
@@ -468,7 +447,9 @@ impl Ctx {
         if status.is_success() {
             return Ok(());
         }
-        let bytes = resp.bytes().await.unwrap_or_default();
+        let bytes = read_bounded_bytes(resp, 64 * 1024)
+            .await
+            .unwrap_or_default();
         Err(daemon_error(status, &bytes))
     }
 
@@ -498,20 +479,7 @@ impl Ctx {
         .map_err(|_| format!("upstream timeout after {}s", TEXT_CALL_TIMEOUT.as_secs()))?
         .map_err(|e| format!("request failed: {e}"))?;
         let status = resp.status();
-        if let Some(len) = resp.content_length() {
-            if len as usize > MAX_TEXT_BODY_BYTES {
-                return Err(format!(
-                    "response too large ({len} bytes > {MAX_TEXT_BODY_BYTES} cap)"
-                ));
-            }
-        }
-        let body = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
-        if body.len() > MAX_TEXT_BODY_BYTES {
-            return Err(format!(
-                "response too large ({} bytes > {MAX_TEXT_BODY_BYTES} cap)",
-                body.len()
-            ));
-        }
+        let body = read_bounded_bytes(resp, MAX_TEXT_BODY_BYTES).await?;
         if !status.is_success() {
             return Err(daemon_error(status, &body));
         }
@@ -4603,5 +4571,37 @@ mod tests {
             check_override_vars(&json!({"obj": {"k": "{{secret}}"}})).is_err(),
             "object containing '{{{{' must be rejected"
         );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_bytes_rejects_oversized_chunked_response() {
+        let app = axum::Router::new().route(
+            "/big",
+            axum::routing::get(|| async {
+                let chunks = (0..8)
+                    .map(|_| Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'x'; 512])));
+                axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://{addr}/big"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_bounded_bytes(resp, 1024).await.unwrap_err();
+        assert!(err.contains("response too large"), "{err}");
+
+        let resp_ok = client
+            .get(format!("http://{addr}/big"))
+            .send()
+            .await
+            .unwrap();
+        let ok = read_bounded_bytes(resp_ok, 4096).await.unwrap();
+        assert_eq!(ok.len(), 4096);
+        srv.abort();
     }
 }

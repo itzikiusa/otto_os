@@ -11,9 +11,12 @@
 //!    first-argument trust boundaries, `java.nio.file.Paths.get`/`Files.newInputStream`, and
 //!    `.properties`-configured weak `MessageDigest` hashes).
 
+#[cfg(test)]
+mod corpus_bench_tests;
 pub(crate) mod eval;
 pub(crate) mod frameworks;
 pub(crate) mod polyglot;
+mod polyglot_detectors;
 pub(crate) mod python;
 
 pub use frameworks::{framework_catalog_summary, FrameworkCatalogSummary, LanguageCatalogSummary};
@@ -37,7 +40,7 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// so deeply nested ASTs never risk overflowing worker thread stacks.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Version token included in the Opengrep incremental cache key whenever verifier behavior changes.
-pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-9";
+pub(crate) const VERIFIER_VERSION: &str = "otto-verifier-10";
 
 /// Injection / dataflow CWEs eligible for Stage-2 deterministic taint refutation.
 /// Static crypto/PRNG/cookie configuration findings (CWE-326/327/328/330/614) are never
@@ -308,6 +311,17 @@ pub fn verify_sast_findings_with_options(
                         "otto-verifier\0{root_str}\0{rel_path}\0{}\0{}",
                         sink.rule_id, sink.line
                     );
+                    let mut cwe_ids = vec![sink.cwe.to_owned()];
+                    if (sink.rule_id.contains("template-injection")
+                        || sink.rule_id.contains("ssti"))
+                        && !cwe_ids.iter().any(|c| c == "CWE-1336")
+                    {
+                        cwe_ids.push("CWE-1336".into());
+                    } else if sink.rule_id.contains("unsafe-transmute")
+                        && !cwe_ids.iter().any(|c| c == "CWE-787")
+                    {
+                        cwe_ids.push("CWE-787".into());
+                    }
                     findings.push(Finding {
                         fingerprint: hex::encode(Sha256::digest(identity.as_bytes())),
                         engine: "otto-verifier".into(),
@@ -323,7 +337,7 @@ pub fn verify_sast_findings_with_options(
                         description: sink.message.into(),
                         fix: fix_for_cwe(sink.cwe).into(),
                         cve_ids: Vec::new(),
-                        cwe_ids: vec![sink.cwe.into()],
+                        cwe_ids,
                         package_name: None,
                         installed_version: None,
                         fixed_version: None,
@@ -332,6 +346,7 @@ pub fn verify_sast_findings_with_options(
                         relevance: None,
                         mitigation_reason: None,
                         reachability: None,
+                        suppressions: Vec::new(),
                     });
                     stats.augmented_findings += 1;
                 }
@@ -359,8 +374,9 @@ fn is_refutable_finding(f: &Finding) -> bool {
 
 fn severity_for_cwe(cwe: &str) -> Severity {
     match cwe {
-        "CWE-78" | "CWE-89" | "CWE-94" | "CWE-95" | "CWE-120" | "CWE-502" | "CWE-611"
-        | "CWE-22" | "CWE-918" | "CWE-943" => Severity::High,
+        "CWE-78" | "CWE-89" | "CWE-94" | "CWE-95" | "CWE-119" | "CWE-120" | "CWE-295"
+        | "CWE-347" | "CWE-502" | "CWE-611" | "CWE-22" | "CWE-787" | "CWE-918" | "CWE-943"
+        | "CWE-1321" | "CWE-1336" => Severity::High,
         _ => Severity::Medium,
     }
 }
@@ -372,8 +388,15 @@ fn fix_for_cwe(cwe: &str) -> &'static str {
         "CWE-89" | "CWE-943" => "Use parameterized queries or structured query builders instead of concatenating untrusted input.",
         "CWE-78" => "Avoid invoking a shell with untrusted input; pass arguments directly as an array and validate against an allowlist.",
         "CWE-79" => "Encode or sanitize untrusted data for the target HTML/DOM context before rendering.",
+        "CWE-119" | "CWE-787" => "Avoid unsafe std::mem::transmute and unchecked raw pointer operations on untrusted input; use safe checked conversions with explicit length validation.",
+        "CWE-295" => "Enable TLS certificate and hostname verification instead of disabling certificate checks.",
+        "CWE-347" => "Verify JWT signatures with jwt.verify() using an explicit algorithm allowlist (never 'none') and load signing keys from a secret manager.",
         "CWE-502" => "Use a safe loader (e.g. yaml.safe_load) and avoid deserializing untrusted input.",
+        "CWE-601" => "Validate redirect targets against an explicit allowlist of trusted origins or relative paths before redirecting.",
         "CWE-918" => "Validate outbound URLs against an explicit host/scheme allowlist and block private/loopback/metadata IP ranges.",
+        "CWE-1321" => "Reject '__proto__', 'constructor', and 'prototype' keys (or use Object.create(null) / Map) before dynamic property assignment or deep merging.",
+        "CWE-1333" => "Avoid passing untrusted input to new RegExp() without escaping and eliminate nested quantifiers that cause catastrophic backtracking.",
+        "CWE-1336" => "Render static template files and pass user data as auto-escaped context variables instead of compiling untrusted input as a template.",
         _ => "Validate, sanitize, or parameterize untrusted input before passing it to sensitive APIs.",
     }
 }
@@ -780,6 +803,7 @@ mod tests {
             relevance: None,
             mitigation_reason: None,
             reachability: None,
+            suppressions: Vec::new(),
         }
     }
 
@@ -3609,7 +3633,7 @@ void ptr_offset_ssrf(CURL *curl) {
         );
 
         let summary = framework_catalog_summary();
-        assert_eq!(summary.verifier_version, "otto-verifier-9");
+        assert_eq!(summary.verifier_version, "otto-verifier-10");
         assert_eq!(summary.languages.len(), 10);
         assert!(summary.total_frameworks >= 1288);
         let mut c_set = std::collections::HashSet::new();

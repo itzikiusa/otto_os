@@ -503,7 +503,7 @@ pub async fn progress(pool: &DbPool, id: &Id, after_rev: Option<i64>) -> Result<
         .map_err(dberr("workflow progress"))?;
         let missing:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_checkpoints WHERE run_id=? AND summary_json IS NULL)").bind(id).fetch_one(&mut *tx).await.map_err(dberr("checkpoint projection state"))?;
         let projection: Option<String> = row.get("progress_json");
-        if projection.is_none() || missing {
+        let Some(projection) = projection.filter(|_| !missing) else {
             tx.rollback()
                 .await
                 .map_err(dberr("close progress snapshot"))?;
@@ -512,7 +512,7 @@ pub async fn progress(pool: &DbPool, id: &Id, after_rev: Option<i64>) -> Result<
             }
             repair(pool, id).await?;
             continue;
-        }
+        };
         let rev: i64 = row.get("rev");
         let counts=sqlx::query("SELECT COUNT(*) AS total, COALESCE(SUM((CASE WHEN json_valid(summary_json) THEN json_extract(summary_json, '$.status') END)='success'),0) AS done FROM workflow_checkpoints INDEXED BY idx_workflow_checkpoints_summary_status WHERE run_id=?").bind(id).fetch_one(&mut *tx).await.map_err(dberr("checkpoint counts"))?;
         let mut run = serde_json::Map::new();
@@ -554,7 +554,7 @@ pub async fn progress(pool: &DbPool, id: &Id, after_rev: Option<i64>) -> Result<
         );
         run.insert(
             "nodes".into(),
-            serde_json::from_str(&projection.unwrap()).map_err(json_error)?,
+            serde_json::from_str(&projection).map_err(json_error)?,
         );
         // `overview` (null when stale: the server recomputes it) and the
         // hold beside the unchanged `summary: true` projection marker (DR-003).
@@ -637,10 +637,18 @@ pub async fn checkpoint_page(
         ));
     }
     let limit = limit.clamp(1, 200);
-    let rows=sqlx::query("SELECT rowid,summary_json FROM workflow_checkpoints WHERE run_id=? AND rowid>? ORDER BY rowid LIMIT ?").bind(id).bind(after).bind((limit+1) as i64).fetch_all(&mut *tx).await.map_err(dberr("checkpoint page"))?;
+    let rows = sqlx::query(
+        "SELECT rowid,summary_json FROM workflow_checkpoints WHERE run_id=? AND rowid>? ORDER BY rowid LIMIT ?",
+    )
+    .bind(id)
+    .bind(after)
+    .bind(limit.saturating_add(1) as i64)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(dberr("checkpoint page"))?;
     let more = rows.len() > limit;
     let mut last = after;
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(rows.len().min(limit));
     for row in rows.into_iter().take(limit) {
         last = row.get("rowid");
         items.push(

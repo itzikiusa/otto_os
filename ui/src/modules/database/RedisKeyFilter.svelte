@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Inline prefix-filter for a Redis keyspace node. Typing a prefix + Enter
   // re-scans the keyspace with `MATCH <prefix>*` (bounded server-side) so huge
   // databases load a narrow, responsive set instead of every key.
@@ -35,7 +36,7 @@
     placeholder="filter by prefix…"
     bind:value={draft}
     onkeydown={(e) => {
-      if (e.key === 'Enter') apply();
+      if (e.key === 'Enter' && !isImeComposing(e)) apply();
       else if (e.key === 'Escape') clear();
     }}
     onblur={apply}

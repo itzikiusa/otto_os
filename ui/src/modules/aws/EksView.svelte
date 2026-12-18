@@ -140,7 +140,7 @@
     if (changed) aws.eks = { ...aws.eks, [key]: next };
   }
 
-  let enriching = $state<Record<string, boolean>>({});
+  let enriching = $state.raw<Record<string, boolean>>({});
   async function enrichCluster(c: EksClusterSummary): Promise<void> {
     const targetRegion = rowRegion(c);
     const k = `${targetRegion}/${c.name}`;

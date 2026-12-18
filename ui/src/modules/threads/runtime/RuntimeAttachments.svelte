@@ -20,7 +20,8 @@
   let { sessionId, attachments }: Props = $props();
 
   let urls = $state<Record<string, string>>({});
-  let opened = $state<MessageAttachment | null>(null);
+  let opened = $state.raw<MessageAttachment | null>(null);
+  let destroyed = false;
   const pending = new Map<string, Promise<string | null>>();
 
   function load(a: MessageAttachment): Promise<string | null> {
@@ -30,6 +31,10 @@
     if (!p) {
       p = authedBlobUrl(`/runtime-sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(a.id)}`)
         .then((u) => {
+          if (destroyed) {
+            URL.revokeObjectURL(u);
+            return null;
+          }
           urls = { ...urls, [a.id]: u };
           return u;
         })
@@ -64,6 +69,7 @@
   }
 
   onDestroy(() => {
+    destroyed = true;
     for (const u of Object.values(urls)) URL.revokeObjectURL(u);
   });
 </script>

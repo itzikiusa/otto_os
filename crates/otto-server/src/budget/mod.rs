@@ -179,7 +179,7 @@ fn budget_rows(
         *by_provider.entry(t.provider.as_str()).or_default() += t.cost_usd;
     }
 
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(cfg.workspaces.len() + cfg.providers.len());
     for b in &cfg.workspaces {
         if b.monthly_usd <= 0.0 {
             continue;

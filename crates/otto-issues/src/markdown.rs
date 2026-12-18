@@ -282,21 +282,30 @@ fn starts_block(lines: &[String], i: usize) -> bool {
 /// own panel (ADF `panelType`, Confluence macro name).
 fn callout(first: &str) -> Option<(&'static str, String)> {
     let t = first.trim();
-    let close = t.find(']')?;
-    let kind = t.strip_prefix("[!")?.get(..close - 2)?;
-    let kind = match kind.to_ascii_uppercase().as_str() {
-        "NOTE" => "NOTE",
-        "INFO" => "INFO",
-        "IMPORTANT" => "IMPORTANT",
-        "TIP" => "TIP",
-        "SUCCESS" => "SUCCESS",
-        "WARNING" => "WARNING",
-        "CAUTION" => "CAUTION",
-        "DANGER" => "DANGER",
-        "ERROR" => "ERROR",
-        _ => return None,
+    let rest = t.strip_prefix("[!")?;
+    let (kind_raw, after) = rest.split_once(']')?;
+    let kind = if kind_raw.eq_ignore_ascii_case("NOTE") {
+        "NOTE"
+    } else if kind_raw.eq_ignore_ascii_case("INFO") {
+        "INFO"
+    } else if kind_raw.eq_ignore_ascii_case("IMPORTANT") {
+        "IMPORTANT"
+    } else if kind_raw.eq_ignore_ascii_case("TIP") {
+        "TIP"
+    } else if kind_raw.eq_ignore_ascii_case("SUCCESS") {
+        "SUCCESS"
+    } else if kind_raw.eq_ignore_ascii_case("WARNING") {
+        "WARNING"
+    } else if kind_raw.eq_ignore_ascii_case("CAUTION") {
+        "CAUTION"
+    } else if kind_raw.eq_ignore_ascii_case("DANGER") {
+        "DANGER"
+    } else if kind_raw.eq_ignore_ascii_case("ERROR") {
+        "ERROR"
+    } else {
+        return None;
     };
-    Some((kind, t[close + 1..].trim().to_string()))
+    Some((kind, after.trim().to_string()))
 }
 
 /// Container / span nesting followed before the rest is kept as plain text —
@@ -423,7 +432,16 @@ pub(crate) fn parse_blocks(lines: &[String], depth: usize) -> Vec<Block> {
 
 /// Parse a list starting at `lines[start]`; returns it and the next line index.
 fn parse_list(lines: &[String], start: usize, depth: usize) -> (List, usize) {
-    let first = list_marker(&lines[start]).expect("caller checked the marker");
+    let Some(first) = lines.get(start).and_then(|l| list_marker(l)) else {
+        return (
+            List {
+                ordered: false,
+                start: 1,
+                items: Vec::new(),
+            },
+            start,
+        );
+    };
     let base = indent(&lines[start]);
     let mut list = List {
         ordered: first.ordered,
@@ -431,7 +449,7 @@ fn parse_list(lines: &[String], start: usize, depth: usize) -> (List, usize) {
         items: Vec::new(),
     };
     let mut i = start;
-    while let Some(m) = list_marker(&lines[i]) {
+    while let Some(m) = lines.get(i).and_then(|l| list_marker(l)) {
         let ind = indent(&lines[i]);
         if m.ordered != list.ordered || ind > base + 1 || ind + 1 < base {
             break;
@@ -454,7 +472,9 @@ fn parse_list(lines: &[String], start: usize, depth: usize) -> (List, usize) {
             }
             let ind_j = indent(l);
             if ind_j > base {
-                body.push(l[ind_j.min(m.content_col)..].to_string());
+                let cut = ind_j.min(m.content_col);
+                let tail = l.get(cut..).unwrap_or_else(|| l.trim_start());
+                body.push(tail.to_string());
             } else if !starts_block(lines, j) && body.last().is_some_and(|b| !b.trim().is_empty()) {
                 // Lazy paragraph continuation.
                 body.push(l.trim().to_string());
@@ -698,10 +718,11 @@ pub(crate) fn is_safe_link_href(href: &str) -> bool {
     if s[..colon].contains(['/', '?', '#']) {
         return true;
     }
-    matches!(
-        s[..colon].to_ascii_lowercase().as_str(),
-        "http" | "https" | "mailto" | "tel"
-    )
+    let scheme = &s[..colon];
+    scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("mailto")
+        || scheme.eq_ignore_ascii_case("tel")
 }
 
 /// `[text](dest "title")` starting at `i` (the `[`): (text, dest, end index).
@@ -732,8 +753,10 @@ fn link_at(c: &[char], i: usize, memo: &mut Memo) -> Option<(Vec<char>, String, 
 }
 
 fn bare_url_len(c: &[char], i: usize) -> Option<usize> {
-    let rest: String = c[i..c.len().min(i + 8)].iter().collect();
-    if !(rest.starts_with("http://") || rest.starts_with("https://")) {
+    const HTTP: [char; 7] = ['h', 't', 't', 'p', ':', '/', '/'];
+    const HTTPS: [char; 8] = ['h', 't', 't', 'p', 's', ':', '/', '/'];
+    let tail = &c[i..];
+    if !(tail.starts_with(&HTTP) || tail.starts_with(&HTTPS)) {
         return None;
     }
     if i > 0 && (c[i - 1].is_alphanumeric() || c[i - 1] == '/') {
@@ -783,14 +806,19 @@ fn parse_inline(c: &[char], marks: &[Mark], out: &mut Vec<Inl>, depth: usize) {
         // Code span: only a link may share its marks (ADF rule).
         if ch == '`' {
             if let Some((end, run)) = code_span(c, i) {
-                let mut code: String = c[i + run..end].iter().collect();
-                code = code.replace('\n', " ");
-                if code.len() > 2
-                    && code.starts_with(' ')
-                    && code.ends_with(' ')
-                    && code.bytes().any(|b| b != b' ')
-                {
-                    code = code[1..code.len() - 1].to_string();
+                let raw = &c[i + run..end];
+                let strip_pad = raw.len() > 2
+                    && matches!(raw.first(), Some(' ' | '\n'))
+                    && matches!(raw.last(), Some(' ' | '\n'))
+                    && raw.iter().any(|&x| x != ' ' && x != '\n');
+                let span = if strip_pad {
+                    &raw[1..raw.len() - 1]
+                } else {
+                    raw
+                };
+                let mut code = String::with_capacity(span.len());
+                for &ch in span {
+                    code.push(if ch == '\n' { ' ' } else { ch });
                 }
                 flush(&mut buf, out);
                 let mut m: Vec<Mark> = marks
@@ -812,17 +840,25 @@ fn parse_inline(c: &[char], marks: &[Mark], out: &mut Vec<Inl>, depth: usize) {
         if ch == '<' {
             if let Some(end) = c[i..].iter().position(|&x| x == '>') {
                 let tag: String = c[i + 1..i + end].iter().collect();
-                let t = tag.trim().trim_end_matches('/').trim().to_ascii_lowercase();
-                if t == "br" {
+                if tag
+                    .trim()
+                    .trim_end_matches('/')
+                    .trim()
+                    .eq_ignore_ascii_case("br")
+                {
                     flush(&mut buf, out);
                     out.push(Inl::Break);
                     i += end + 1;
                     continue;
                 }
-                let lower = tag.to_ascii_lowercase();
-                let is_url = ["http://", "https://", "mailto:", "tel:"]
+                let tag_bytes = tag.as_bytes();
+                let is_url = [b"http://" as &[u8], b"https://", b"mailto:", b"tel:"]
                     .iter()
-                    .any(|p| lower.starts_with(p));
+                    .any(|p| {
+                        tag_bytes
+                            .get(..p.len())
+                            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+                    });
                 if is_url && !tag.contains(char::is_whitespace) && is_safe_link_href(&tag) {
                     flush(&mut buf, out);
                     out.push(Inl::Text(tag.clone(), with(marks, &[Mark::Link(tag)])));
@@ -1031,5 +1067,20 @@ mod link_scheme_tests {
             "single-pass normalize took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn parse_list_handles_out_of_bounds_and_multibyte_continuations_safely() {
+        let lines = vec!["plain text".to_string()];
+        let (empty, next) = parse_list(&lines, 99, 0);
+        assert!(empty.items.is_empty());
+        assert_eq!(next, 99);
+        let (not_list, next2) = parse_list(&lines, 0, 0);
+        assert!(not_list.items.is_empty());
+        assert_eq!(next2, 0);
+
+        let md = "- item\n  🚀 multibyte continuation\n- second";
+        let blocks = parse_blocks(&normalize(md), 0);
+        assert_eq!(blocks.len(), 1);
     }
 }

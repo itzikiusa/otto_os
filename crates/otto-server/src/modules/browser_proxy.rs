@@ -81,7 +81,7 @@ pub(crate) struct BrowserProxyQuery {
 /// State carried by the root-level browser proxy router.
 #[derive(Clone)]
 pub(crate) struct BrowserProxyState {
-    pub(crate) http: reqwest::Client,
+    pub(crate) http: Option<reqwest::Client>,
 }
 
 /// Stamp the isolation headers onto every proxy response, whatever branch
@@ -114,11 +114,17 @@ pub fn browser_proxy_router() -> Router {
     // SSRF guard: the guarded resolver vets the address actually dialled (no
     // DNS rebinding after the pre-flight check) and each redirect hop is capped
     // + re-validated so an upstream 30x can't bounce the proxy inward.
-    let http = otto_netguard::guarded_client_builder()
+    let http = match otto_netguard::guarded_client_builder()
         .user_agent("Mozilla/5.0 (compatible; OttoProxy/1.0)")
         .timeout(std::time::Duration::from_secs(15))
         .build()
-        .expect("failed to build reqwest client for browser proxy");
+    {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::error!("failed to build guarded reqwest client for browser proxy: {e}");
+            None
+        }
+    };
 
     Router::new()
         .route("/browser/proxy", axum::routing::get(browser_proxy))
@@ -207,7 +213,13 @@ pub(crate) async fn browser_proxy(
     }
 
     // --- Fetch upstream ---
-    let upstream = match st.http.get(&url).send().await {
+    let Some(http) = st.http.as_ref() else {
+        return proxy_error_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "browser proxy HTTP client unavailable",
+        );
+    };
+    let upstream = match http.get(&url).send().await {
         Ok(r) => r,
         Err(e) => return proxy_error_page(StatusCode::BAD_GATEWAY, &e.to_string()),
     };

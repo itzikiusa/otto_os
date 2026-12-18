@@ -481,6 +481,7 @@ async fn get_file(
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::Invalid("file id must be a sha256 hex digest".into()).into());
     }
+    let sha = sha.to_ascii_lowercase();
     let etag = format!("\"{sha}\"");
     let cache = (
         header::CACHE_CONTROL,

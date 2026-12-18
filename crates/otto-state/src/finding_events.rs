@@ -59,18 +59,22 @@ impl FindingEventsRepo {
     }
 
     async fn get(&self, id: &str) -> Result<FindingEvent> {
-        let row = sqlx::query("SELECT * FROM finding_events WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("get finding event"))?;
+        let row = sqlx::query(
+            "SELECT id, finding_id, kind, actor, from_status, to_status, detail_json, created_at \
+             FROM finding_events WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("get finding event"))?;
         Self::row(&row)
     }
 
     /// The full event timeline for a finding, oldest first.
     pub async fn list_for_finding(&self, finding_id: &str) -> Result<Vec<FindingEvent>> {
         let rows = sqlx::query(
-            "SELECT * FROM finding_events WHERE finding_id = ? ORDER BY created_at, id",
+            "SELECT id, finding_id, kind, actor, from_status, to_status, detail_json, created_at \
+             FROM finding_events WHERE finding_id = ? ORDER BY created_at, id",
         )
         .bind(finding_id)
         .fetch_all(&self.pool)
@@ -91,7 +95,8 @@ impl FindingEventsRepo {
         for chunk in finding_ids.chunks(500) {
             let marks = vec!["?"; chunk.len()].join(",");
             let sql = format!(
-                "SELECT * FROM finding_events WHERE finding_id IN ({marks}) \
+                "SELECT id, finding_id, kind, actor, from_status, to_status, detail_json, created_at \
+             FROM finding_events WHERE finding_id IN ({marks}) \
                  ORDER BY finding_id, created_at, id"
             );
             let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
@@ -104,7 +109,11 @@ impl FindingEventsRepo {
                 .map_err(dberr("list finding events (batch)"))?;
             for r in &rows {
                 let e = Self::row(r)?;
-                out.entry(e.finding_id.clone()).or_default().push(e);
+                if let Some(list) = out.get_mut(&e.finding_id) {
+                    list.push(e);
+                } else {
+                    out.insert(e.finding_id.clone(), vec![e]);
+                }
             }
         }
         Ok(out)

@@ -56,7 +56,7 @@ pub trait ArchiveExtractor: Send + Sync {
 
 /// Production HTTPS fetcher backed by `otto_netguard::guarded_client_builder()`.
 pub struct NetguardFetcher {
-    client: reqwest::Client,
+    client: std::result::Result<reqwest::Client, String>,
 }
 
 impl Default for NetguardFetcher {
@@ -67,12 +67,18 @@ impl Default for NetguardFetcher {
 
 impl NetguardFetcher {
     pub fn new() -> Self {
-        let client = otto_netguard::guarded_client_builder()
-            .https_only(true)
-            .connect_timeout(Duration::from_secs(30))
-            .user_agent("Otto-Simulators/1.0")
-            .build()
-            .expect("build netguarded http client");
+        static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
+            std::sync::OnceLock::new();
+        let client = CLIENT
+            .get_or_init(|| {
+                otto_netguard::guarded_client_builder()
+                    .https_only(true)
+                    .connect_timeout(Duration::from_secs(30))
+                    .user_agent("Otto-Simulators/1.0")
+                    .build()
+                    .map_err(|e| format!("build netguarded HTTP client: {e}"))
+            })
+            .clone();
         Self { client }
     }
 }
@@ -84,8 +90,8 @@ impl ArchiveFetcher for NetguardFetcher {
         url: &str,
     ) -> Result<(Option<u64>, BoxStream<'static, Result<Vec<u8>, String>>), String> {
         validate_https_download_url(url)?;
-        let resp = self
-            .client
+        let client = self.client.as_ref().map_err(Clone::clone)?;
+        let resp = client
             .get(url)
             .send()
             .await
@@ -111,14 +117,23 @@ impl ArchiveExtractor for SystemZipExtractor {
         tokio::fs::create_dir_all(dest)
             .await
             .map_err(|e| format!("create extract dir: {e}"))?;
-        let (prog, args): (&str, Vec<String>) = if Path::new("/usr/bin/ditto").is_file() {
+        let archive_str = archive.to_string_lossy();
+        let dest_str = dest.to_string_lossy();
+        if archive_str.starts_with('-') || dest_str.starts_with('-') {
+            return Err("archive or destination path must not start with '-'".into());
+        }
+        let has_ditto = tokio::fs::metadata("/usr/bin/ditto")
+            .await
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        let (prog, args): (&str, Vec<String>) = if has_ditto {
             (
                 "/usr/bin/ditto",
                 vec![
                     "-x".into(),
                     "-k".into(),
-                    archive.to_string_lossy().into_owned(),
-                    dest.to_string_lossy().into_owned(),
+                    archive_str.into_owned(),
+                    dest_str.into_owned(),
                 ],
             )
         } else {
@@ -127,9 +142,9 @@ impl ArchiveExtractor for SystemZipExtractor {
                 vec![
                     "-q".into(),
                     "-o".into(),
-                    archive.to_string_lossy().into_owned(),
+                    archive_str.into_owned(),
                     "-d".into(),
-                    dest.to_string_lossy().into_owned(),
+                    dest_str.into_owned(),
                 ],
             )
         };

@@ -1,7 +1,9 @@
+import { getNumberFormat } from '../intlCache.ts';
 // Binary stays base64 in query results, keys and exports. Only opt-in blob
 // columns can use this text projection, never arbitrary base64-looking strings.
 import { textToBase64 } from '../b64.ts';
 import { binaryCellBytes } from './binary-cells.ts';
+import { safeJsonParseResult } from '../safeJson.ts';
 
 export interface BlobColumn { binary?: boolean; type_hint?: string | null }
 export interface BlobText { source: string; json: boolean }
@@ -36,7 +38,7 @@ function withoutBom(source: string): string {
 /** Parse only to validate syntax, including scalar JSON. Never serialize
  * the parsed value: doing so rounds numbers and discards duplicate keys. */
 export function validJson(source: string): boolean {
-  try { JSON.parse(withoutBom(source)); return true; } catch { return false; }
+  return safeJsonParseResult(withoutBom(source)).ok;
 }
 
 // Preserve all original lexemes, including escapes, exponents and key order.
@@ -80,7 +82,7 @@ export function restoreBlobDraft(source: string, draft: string): string {
 }
 
 const BLOB_ENCODER = new TextEncoder();
-const BLOB_INT_FMT = new Intl.NumberFormat();
+const BLOB_INT_FMT = getNumberFormat();
 
 export function blobDraftError(draft: string, json: boolean, type?: string | null): string | null {
   if (controls.test(draft)) return 'Text must contain valid UTF-8 without binary controls.';

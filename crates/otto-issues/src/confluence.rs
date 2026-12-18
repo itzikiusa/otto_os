@@ -265,10 +265,8 @@ impl ConfluenceClient {
             .send(req, &format!("confluence get_page_meta {id}"))
             .await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("confluence get_page_meta parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "confluence get_page_meta").await?;
 
         Ok(ConfluencePageMeta {
             id: body
@@ -313,10 +311,8 @@ impl ConfluenceClient {
             .send(req, &format!("confluence get_page {id}"))
             .await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("confluence get_page parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "confluence get_page").await?;
 
         parse_page(&self.t.base, &body)
     }
@@ -360,10 +356,8 @@ impl ConfluenceClient {
             .json(&payload);
         let resp = self.t.send(req, "confluence create_page").await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("confluence create_page parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "confluence create_page").await?;
 
         let page = parse_page(&self.t.base, &body)?;
         // Confluence defaults new pages to the NARROW fixed-width column, which
@@ -444,10 +438,8 @@ impl ConfluenceClient {
             .check(resp, &format!("confluence update_page {id}"))
             .await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("confluence update_page parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "confluence update_page").await?;
 
         parse_page(&self.t.base, &body)
     }
@@ -480,10 +472,8 @@ impl ConfluenceClient {
             .send(req, &format!("confluence add_comment page {page_id}"))
             .await?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::Upstream(format!("confluence add_comment parse: {e}")))?;
+        let body: serde_json::Value =
+            crate::atlassian::read_json_capped(resp, "confluence add_comment").await?;
 
         let id = body
             .get("id")
@@ -971,7 +961,7 @@ fn panel_body_markdown(body: &str, body_lc: &str, depth: usize) -> String {
 /// [`storage_to_markdown`] with the caller's lowercase copy (`input_lc`, the
 /// same byte offsets as `input`) and the current panel nesting `depth`.
 fn storage_to_markdown_depth(input: &str, input_lc: &str, depth: usize) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(input.len());
     let mut pos = 0;
 
     // ── List state ─────────────────────────────────────────────────────────
@@ -993,12 +983,6 @@ fn storage_to_markdown_depth(input: &str, input_lc: &str, depth: usize) -> Strin
     // content; the table look-ahead handles it and advances `pos` past `</table>`.
     // We do NOT track cell-by-cell state in the main loop.
 
-    // ── Helper functions ───────────────────────────────────────────────────
-
-    fn decode_entities(s: &str) -> String {
-        decode_html_entities(s)
-    }
-
     macro_rules! push_block_sep {
         () => {
             if !out.is_empty() && !out.ends_with('\n') {
@@ -1008,289 +992,6 @@ fn storage_to_markdown_depth(input: &str, input_lc: &str, depth: usize) -> Strin
                 out.push('\n');
             }
         };
-    }
-
-    // ── Table look-ahead converter ─────────────────────────────────────────
-    // Called when we encounter `<table` at position `start_pos`; it finds the
-    // matching `</table>` and returns (gfm_string, bytes_consumed).
-    fn convert_table(input: &str, input_lc: &str, start_pos: usize) -> (String, usize) {
-        let src = &input[start_pos..];
-        let src_lc_all = &input_lc[start_pos..];
-        // Locate </table>. A truncated table (no closing tag) runs to the end of
-        // the input — `end_offset + "</table>".len()` used to slice past it and panic.
-        let (table_src, consumed) = match src_lc_all.find("</table>") {
-            Some(end_offset) => {
-                let consumed = end_offset + "</table>".len();
-                (&src[..consumed], consumed)
-            }
-            None => (src, src.len()),
-        };
-
-        // Extract rows: split on <tr / </tr> boundaries.
-        // Very lightweight: find each <tr...>...</tr> segment.
-        let src_lc = &src_lc_all[..table_src.len()];
-        let mut rows: Vec<Vec<String>> = Vec::new();
-        let mut search_from = 0usize;
-        while let Some(tr_start) = src_lc[search_from..].find("<tr") {
-            let tr_start = search_from + tr_start;
-            // Skip to end of opening <tr...> tag.
-            let tr_open_end = src_lc[tr_start..]
-                .find('>')
-                .map(|i| tr_start + i + 1)
-                .unwrap_or(tr_start + 3);
-            let after_tr = tr_open_end;
-            // Find </tr>.
-            let tr_end = src_lc[after_tr..]
-                .find("</tr>")
-                .map(|i| after_tr + i)
-                .unwrap_or(src_lc.len());
-            let row_src = &table_src[after_tr..tr_end];
-            let row_src_lc = &src_lc[after_tr..tr_end];
-
-            // Extract cells: <th> or <td>.
-            let mut cells: Vec<String> = Vec::new();
-            let mut cell_pos = 0usize;
-            while cell_pos < row_src.len() {
-                // The EARLIER of the next `<td` / `<th`. The old
-                // `find("<td").or_else(find("<th"))` only looked for `<th` once no
-                // `<td` remained, so a row-header cell (`<th>Status</th><td>Done</td>`)
-                // was skipped and the row lost a column.
-                let td = row_src_lc[cell_pos..].find("<td");
-                let th = row_src_lc[cell_pos..].find("<th");
-                let next_cell = match (td, th) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
-                if let Some(cell_start_rel) = next_cell {
-                    let cell_start = cell_pos + cell_start_rel;
-                    let tag_end = row_src_lc[cell_start..]
-                        .find('>')
-                        .map(|i| cell_start + i + 1)
-                        .unwrap_or(cell_start + 3);
-                    // Determine closing tag.
-                    let is_th = row_src_lc[cell_start..].starts_with("<th");
-                    let close_tag = if is_th { "</th>" } else { "</td>" };
-                    let close_start = row_src_lc[tag_end..]
-                        .find(close_tag)
-                        .map(|i| tag_end + i)
-                        .unwrap_or(row_src.len());
-                    let cell_content = &row_src[tag_end..close_start];
-                    // Recursively convert cell content (may have inline markup).
-                    let cell_md = strip_tags(cell_content);
-                    let cell_md = decode_entities(&cell_md)
-                        .replace('|', "\\|")
-                        .replace('\n', " ")
-                        .trim()
-                        .to_string();
-                    cells.push(cell_md);
-                    cell_pos = close_start + close_tag.len();
-                } else {
-                    break;
-                }
-            }
-
-            if !cells.is_empty() {
-                rows.push(cells);
-            }
-            // An unclosed last row (`tr_end == len`) would push this past the
-            // end and panic on the next `src_lc[search_from..]`.
-            search_from = (tr_end + "</tr>".len()).min(src_lc.len());
-        }
-
-        if rows.is_empty() {
-            return (String::new(), consumed);
-        }
-
-        let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-        let mut gfm = String::new();
-        let header = &rows[0];
-        // Header row.
-        gfm.push('|');
-        for i in 0..col_count {
-            let cell = header.get(i).map(String::as_str).unwrap_or("");
-            gfm.push_str(&format!(" {} |", cell));
-        }
-        gfm.push('\n');
-        // Separator.
-        gfm.push('|');
-        for _ in 0..col_count {
-            gfm.push_str(" --- |");
-        }
-        gfm.push('\n');
-        // Data rows.
-        for row in rows.iter().skip(1) {
-            gfm.push('|');
-            for i in 0..col_count {
-                let cell = row.get(i).map(String::as_str).unwrap_or("");
-                gfm.push_str(&format!(" {} |", cell));
-            }
-            gfm.push('\n');
-        }
-
-        (gfm, consumed)
-    }
-
-    // ── ac:structured-macro look-ahead handler ─────────────────────────────
-    // Called when we see `<ac:structured-macro` at `start_pos`.  Finds the
-    // matching `</ac:structured-macro>`, extracts the `ac:name` attribute and
-    // any `<ac:plain-text-body>` / `<ac:rich-text-body>` / `<ac:parameter>`
-    // children, and returns (md_string, bytes_consumed).
-    fn convert_ac_macro(
-        input: &str,
-        input_lc: &str,
-        start_pos: usize,
-        depth: usize,
-    ) -> (String, usize) {
-        let src = &input[start_pos..];
-        let src_lc = &input_lc[start_pos..];
-
-        // Find the closing tag.
-        let close = "</ac:structured-macro>";
-        let close_lc = close.to_ascii_lowercase();
-        let end_offset = src_lc.find(&close_lc).unwrap_or(src.len());
-        let consumed = end_offset + close.len();
-        let macro_src = &src[..end_offset];
-        let macro_lc = &src_lc[..end_offset];
-
-        // Extract ac:name from opening tag.
-        let name = extract_attr(macro_src, "ac:name").unwrap_or_default();
-        let name_lc = name.to_ascii_lowercase();
-
-        // Extract <ac:plain-text-body> content (the typical body for code macros).
-        // The body's byte range, found in the caller's lowercase copy (no re-lowercasing).
-        fn extract_body_tag(src_lc: &str, tag: &str) -> Option<std::ops::Range<usize>> {
-            let open = format!("<{}", tag);
-            let close = format!("</{}>", tag);
-            let start = src_lc.find(&open)?;
-            let open_end = src_lc[start..].find('>')? + start + 1;
-            let end = src_lc[open_end..].find(&close)? + open_end;
-            Some(open_end..end)
-        }
-
-        // Extract a parameter by name: <ac:parameter ac:name="X">value</ac:parameter>
-        fn extract_param(macro_src: &str, src_lc: &str, param_name: &str) -> Option<String> {
-            // Find <ac:parameter ac:name="X"> by scanning manually.
-            let needle = "ac:parameter";
-            let mut search = 0;
-            while let Some(rel) = src_lc[search..].find(needle) {
-                let tag_start = search + rel;
-                // Back up to the `<`.
-                let lt = src_lc[..tag_start].rfind('<').unwrap_or(0);
-                let tag_end = src_lc[tag_start..]
-                    .find('>')
-                    .map(|i| tag_start + i + 1)
-                    .unwrap_or(tag_start + 1);
-                let tag_inner = &macro_src[lt + 1..tag_end - 1];
-                let actual_name = extract_attr(tag_inner, "ac:name").unwrap_or_default();
-                if actual_name.to_ascii_lowercase() == param_name {
-                    // Find the closing </ac:parameter>.
-                    let close = "</ac:parameter>";
-                    let close_lc = close.to_ascii_lowercase();
-                    if let Some(close_rel) = src_lc[tag_end..].find(&close_lc) {
-                        return Some(macro_src[tag_end..tag_end + close_rel].to_string());
-                    }
-                }
-                search = tag_end;
-            }
-            None
-        }
-
-        let md = match name_lc.as_str() {
-            // ── Code macro → fenced code block ────────────────────────────
-            "code" => {
-                let lang = extract_param(macro_src, macro_lc, "language").unwrap_or_default();
-                let body = extract_body_tag(macro_lc, "ac:plain-text-body")
-                    .or_else(|| extract_body_tag(macro_lc, "ac:rich-text-body"))
-                    .map_or("", |r| &macro_src[r]);
-                // Confluence wraps plain-text bodies in CDATA; the literal
-                // `<![CDATA[` / `]]>` used to leak into the Markdown (and from
-                // there, escaped, back into the page on publish).
-                format!("\n```{}\n{}\n```\n", lang, unwrap_cdata(body.trim()))
-            }
-            // ── Panel macros (info / note / warning / tip) → blockquote ──
-            "info" | "note" | "warning" | "tip" => {
-                let prefix = match name_lc.as_str() {
-                    "info" => "ℹ INFO",
-                    "note" => "NOTE",
-                    "warning" => "WARNING",
-                    "tip" => "TIP",
-                    _ => "",
-                };
-                let range = extract_body_tag(macro_lc, "ac:rich-text-body")
-                    .or_else(|| extract_body_tag(macro_lc, "ac:plain-text-body"))
-                    .unwrap_or(0..0);
-                let body_md =
-                    panel_body_markdown(&macro_src[range.clone()], &macro_lc[range], depth);
-                // Prefix every line with `> `.
-                let quoted: String = body_md
-                    .lines()
-                    .map(|l| format!("> {}", l))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                format!("\n> **{}**\n{}\n", prefix, quoted)
-            }
-            // ── Status macro → inline badge ────────────────────────────────
-            "status" => {
-                let label =
-                    extract_param(macro_src, macro_lc, "title").unwrap_or_else(|| name.clone());
-                format!("[{}]", label.to_uppercase())
-            }
-            // ── Unknown macro → strip silently ────────────────────────────
-            _ => String::new(),
-        };
-
-        (md, consumed)
-    }
-
-    // ── ac:image look-ahead handler ────────────────────────────────────────
-    // Handles both self-closing `<ac:image ... />` and
-    // `<ac:image ...><ri:attachment .../></ac:image>` patterns.
-    fn convert_ac_image(input: &str, input_lc: &str, start_pos: usize) -> (String, usize) {
-        let src = &input[start_pos..];
-        let src_lc = &input_lc[start_pos..];
-
-        // Find the end: either `/>` (self-closing) or `</ac:image>`. With
-        // neither (truncated input) consume the rest — `usize::MAX + len`
-        // overflowed and the slice below panicked.
-        let self_close = src_lc.find("/>");
-        // Only a `</ac:image>` BEFORE the first `/>` can win, so never scan past
-        // it (a page of self-closing images re-scanned the whole remainder).
-        let close_tag = match self_close {
-            Some(s) => src_lc[..s].find("</ac:image>"),
-            None => src_lc.find("</ac:image>"),
-        };
-        let ct_len = "</ac:image>".len();
-        let (end_offset, consumed) = match (self_close, close_tag) {
-            (Some(s), Some(c)) if c < s => (c + ct_len, c + ct_len),
-            (Some(s), _) => (s + 2, s + 2),
-            (None, Some(c)) => (c + ct_len, c + ct_len),
-            (None, None) => (src.len(), src.len()),
-        };
-
-        let macro_src = &src[..end_offset];
-
-        // Try to extract filename from <ri:attachment ri:filename="..."/>.
-        let filename = {
-            let m_lc = &src_lc[..end_offset];
-            if let Some(att_start) = m_lc.find("<ri:attachment") {
-                let tag_end = m_lc[att_start..]
-                    .find('>')
-                    .map(|i| att_start + i + 1)
-                    .unwrap_or(att_start + 1);
-                // `.max(att_start + 1)`: with no `>` the end fell BEFORE the
-                // start and the range panicked.
-                let tag_inner =
-                    &macro_src[att_start + 1..tag_end.saturating_sub(1).max(att_start + 1)];
-                extract_attr(tag_inner, "ri:filename")
-            } else {
-                None
-            }
-        };
-
-        let alt = filename.as_deref().unwrap_or("image");
-        let src_attr = filename.as_deref().unwrap_or("image");
-        let md = format!("![{}]({})", alt, src_attr);
-        (md, consumed)
     }
 
     // ── Main parsing loop ──────────────────────────────────────────────────
@@ -1334,7 +1035,7 @@ fn storage_to_markdown_depth(input: &str, input_lc: &str, depth: usize) -> Strin
                 Some(i) => pos + i + 1,
                 None => {
                     // Malformed; emit the rest as text.
-                    out.push_str(&decode_entities(&input[pos..]));
+                    out.push_str(&decode_html_entities(&input[pos..]));
                     break;
                 }
             };
@@ -1346,20 +1047,31 @@ fn storage_to_markdown_depth(input: &str, input_lc: &str, depth: usize) -> Strin
             let is_close = inner.starts_with('/');
             let inner = if is_close { &inner[1..] } else { inner };
 
-            // Tag name is up to the first whitespace or end.
+            // Tag name is up to the first whitespace or end. Match via a stack
+            // ASCII-lowercased slice (zero heap allocation per HTML tag).
             let tag_name_end = inner
                 .find(|c: char| c.is_ascii_whitespace())
                 .unwrap_or(inner.len());
             let tag_name = &inner[..tag_name_end];
-            let tag_name_lower = tag_name.to_ascii_lowercase();
+            let mut tag_buf = [0u8; 16];
+            let tag_lower: &str = if tag_name.len() <= tag_buf.len() && tag_name.is_ascii() {
+                for (dst, &b) in tag_buf.iter_mut().zip(tag_name.as_bytes()) {
+                    *dst = b.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&tag_buf[..tag_name.len()]).unwrap_or("")
+            } else {
+                ""
+            };
 
-            match tag_name_lower.as_str() {
+            match tag_lower {
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     if !is_close {
                         push_block_sep!();
-                        let level: usize = tag_name_lower[1..].parse().unwrap_or(1);
-                        let hashes = "#".repeat(level);
-                        out.push_str(&hashes);
+                        let level =
+                            usize::from(tag_lower.as_bytes()[1].saturating_sub(b'0')).max(1);
+                        for _ in 0..level {
+                            out.push('#');
+                        }
                         out.push(' ');
                     } else {
                         out.push('\n');
@@ -1437,18 +1149,18 @@ fn storage_to_markdown_depth(input: &str, input_lc: &str, depth: usize) -> Strin
                 }
                 "li" => {
                     if !is_close {
-                        // Indent by (depth-1)*2 spaces.
+                        // Indent by (depth-1)*2 spaces without heap allocation.
                         let depth = list_stack.len();
-                        if depth > 1 {
-                            let indent = "  ".repeat(depth - 1);
-                            out.push_str(&indent);
+                        for _ in 1..depth {
+                            out.push_str("  ");
                         }
                         match list_stack.last() {
                             Some(ListKind::Ul) => out.push_str("- "),
                             Some(ListKind::Ol) => {
                                 if let Some(ctr) = ol_counters.last_mut() {
                                     *ctr += 1;
-                                    out.push_str(&format!("{}. ", ctr));
+                                    use std::fmt::Write as _;
+                                    let _ = write!(out, "{ctr}. ");
                                 }
                             }
                             None => out.push_str("- "),
@@ -1465,11 +1177,15 @@ fn storage_to_markdown_depth(input: &str, input_lc: &str, depth: usize) -> Strin
                     if let Some(close_a) = rest.find("</a>") {
                         let link_text_raw = &rest[..close_a];
                         let link_text = strip_tags(link_text_raw);
-                        let link_text = decode_entities(&link_text);
+                        let link_text = decode_html_entities(&link_text);
                         if href.is_empty() {
                             out.push_str(&link_text);
                         } else {
-                            out.push_str(&format!("[{}]({})", link_text, href));
+                            out.push('[');
+                            out.push_str(&link_text);
+                            out.push_str("](");
+                            out.push_str(&href);
+                            out.push(')');
                         }
                         pos += close_a + "</a>".len();
                     }
@@ -1495,7 +1211,7 @@ fn storage_to_markdown_depth(input: &str, input_lc: &str, depth: usize) -> Strin
                 continue;
             }
 
-            let text = decode_entities(text_raw);
+            let text = decode_html_entities(text_raw);
             out.push_str(&text);
         }
     }
@@ -1504,6 +1220,297 @@ fn storage_to_markdown_depth(input: &str, input_lc: &str, depth: usize) -> Strin
     let result = out.trim_end_matches('\n').to_string();
     // Collapse more-than-2 consecutive newlines to exactly 2.
     collapse_excess_newlines(&result)
+}
+
+/// Table look-ahead converter: called when `<table` is seen at `start_pos`;
+/// finds the matching `</table>` and returns `(gfm_string, bytes_consumed)`.
+fn convert_table(input: &str, input_lc: &str, start_pos: usize) -> (String, usize) {
+    let src = &input[start_pos..];
+    let src_lc_all = &input_lc[start_pos..];
+    // Locate </table>. A truncated table (no closing tag) runs to the end of
+    // the input — `end_offset + "</table>".len()` used to slice past it and panic.
+    let (table_src, consumed) = match src_lc_all.find("</table>") {
+        Some(end_offset) => {
+            let consumed = end_offset + "</table>".len();
+            (&src[..consumed], consumed)
+        }
+        None => (src, src.len()),
+    };
+
+    // Extract rows: split on <tr / </tr> boundaries.
+    // Very lightweight: find each <tr...>...</tr> segment.
+    let src_lc = &src_lc_all[..table_src.len()];
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(tr_start) = src_lc[search_from..].find("<tr") {
+        let tr_start = search_from + tr_start;
+        // Skip to end of opening <tr...> tag.
+        let tr_open_end = src_lc[tr_start..]
+            .find('>')
+            .map(|i| tr_start + i + 1)
+            .unwrap_or(tr_start + 3);
+        let after_tr = tr_open_end;
+        // Find </tr>.
+        let tr_end = src_lc[after_tr..]
+            .find("</tr>")
+            .map(|i| after_tr + i)
+            .unwrap_or(src_lc.len());
+        let row_src = &table_src[after_tr..tr_end];
+        let row_src_lc = &src_lc[after_tr..tr_end];
+
+        // Extract cells: <th> or <td>.
+        let mut cells: Vec<String> = Vec::new();
+        let mut cell_pos = 0usize;
+        while cell_pos < row_src.len() {
+            // The EARLIER of the next `<td` / `<th`. The old
+            // `find("<td").or_else(find("<th"))` only looked for `<th` once no
+            // `<td` remained, so a row-header cell (`<th>Status</th><td>Done</td>`)
+            // was skipped and the row lost a column.
+            let td = row_src_lc[cell_pos..].find("<td");
+            let th = row_src_lc[cell_pos..].find("<th");
+            let next_cell = match (td, th) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(cell_start_rel) = next_cell {
+                let cell_start = cell_pos + cell_start_rel;
+                let tag_end = row_src_lc[cell_start..]
+                    .find('>')
+                    .map(|i| cell_start + i + 1)
+                    .unwrap_or(cell_start + 3);
+                // Determine closing tag.
+                let is_th = row_src_lc[cell_start..].starts_with("<th");
+                let close_tag = if is_th { "</th>" } else { "</td>" };
+                let close_start = row_src_lc[tag_end..]
+                    .find(close_tag)
+                    .map(|i| tag_end + i)
+                    .unwrap_or(row_src.len());
+                let cell_content = &row_src[tag_end..close_start];
+                // Recursively convert cell content (may have inline markup).
+                let cell_md = strip_tags(cell_content);
+                let cell_md = decode_html_entities(&cell_md)
+                    .replace('|', "\\|")
+                    .replace('\n', " ")
+                    .trim()
+                    .to_string();
+                cells.push(cell_md);
+                cell_pos = close_start + close_tag.len();
+            } else {
+                break;
+            }
+        }
+
+        if !cells.is_empty() {
+            rows.push(cells);
+        }
+        // An unclosed last row (`tr_end == len`) would push this past the
+        // end and panic on the next `src_lc[search_from..]`.
+        search_from = (tr_end + "</tr>".len()).min(src_lc.len());
+    }
+
+    if rows.is_empty() {
+        return (String::new(), consumed);
+    }
+
+    let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let mut gfm = String::with_capacity(table_src.len());
+    let header = &rows[0];
+    // Header row.
+    gfm.push('|');
+    for i in 0..col_count {
+        let cell = header.get(i).map(String::as_str).unwrap_or("");
+        gfm.push(' ');
+        gfm.push_str(cell);
+        gfm.push_str(" |");
+    }
+    gfm.push('\n');
+    // Separator.
+    gfm.push('|');
+    for _ in 0..col_count {
+        gfm.push_str(" --- |");
+    }
+    gfm.push('\n');
+    // Data rows.
+    for row in rows.iter().skip(1) {
+        gfm.push('|');
+        for i in 0..col_count {
+            let cell = row.get(i).map(String::as_str).unwrap_or("");
+            gfm.push(' ');
+            gfm.push_str(cell);
+            gfm.push_str(" |");
+        }
+        gfm.push('\n');
+    }
+
+    (gfm, consumed)
+}
+
+/// `ac:structured-macro` look-ahead handler: finds the matching
+/// `</ac:structured-macro>`, extracts `ac:name` and any body / parameter
+/// children, and returns `(md_string, bytes_consumed)`.
+fn convert_ac_macro(
+    input: &str,
+    input_lc: &str,
+    start_pos: usize,
+    depth: usize,
+) -> (String, usize) {
+    let src = &input[start_pos..];
+    let src_lc = &input_lc[start_pos..];
+
+    // Find the closing tag (`close` is already lowercase ASCII).
+    const CLOSE: &str = "</ac:structured-macro>";
+    let (end_offset, consumed) = match src_lc.find(CLOSE) {
+        Some(off) => (off, off + CLOSE.len()),
+        None => (src.len(), src.len()),
+    };
+    let macro_src = &src[..end_offset];
+    let macro_lc = &src_lc[..end_offset];
+
+    // Extract ac:name from opening tag.
+    let name = extract_attr(macro_src, "ac:name").unwrap_or_default();
+
+    // Extract <ac:plain-text-body> / <ac:rich-text-body> content using
+    // pre-built lowercase tag slices (zero format! allocations).
+    fn extract_body_tag(src_lc: &str, open: &str, close: &str) -> Option<std::ops::Range<usize>> {
+        let start = src_lc.find(open)?;
+        let open_end = src_lc[start..].find('>')? + start + 1;
+        let end = src_lc[open_end..].find(close)? + open_end;
+        Some(open_end..end)
+    }
+
+    // Extract a parameter by name: <ac:parameter ac:name="X">value</ac:parameter>
+    fn extract_param(macro_src: &str, src_lc: &str, param_name: &str) -> Option<String> {
+        // Find <ac:parameter ac:name="X"> by scanning manually.
+        const NEEDLE: &str = "ac:parameter";
+        const CLOSE_PARAM: &str = "</ac:parameter>";
+        let mut search = 0;
+        while let Some(rel) = src_lc[search..].find(NEEDLE) {
+            let tag_start = search + rel;
+            // Back up to the opening `<`; if none exists (e.g. prose/malformed
+            // text starting with multi-byte UTF-8 before `ac:parameter`), skip
+            // safely instead of slicing `lt + 1` inside a multi-byte char.
+            let Some(lt) = src_lc[..tag_start].rfind('<') else {
+                search = tag_start + NEEDLE.len();
+                continue;
+            };
+            let Some(gt_rel) = src_lc[tag_start..].find('>') else {
+                break;
+            };
+            let tag_end = tag_start + gt_rel + 1;
+            let inner_start = lt + 1;
+            let inner_end = tag_end - 1;
+            if inner_start <= inner_end
+                && macro_src.is_char_boundary(inner_start)
+                && macro_src.is_char_boundary(inner_end)
+            {
+                let tag_inner = &macro_src[inner_start..inner_end];
+                let actual_name = extract_attr(tag_inner, "ac:name").unwrap_or_default();
+                if actual_name.eq_ignore_ascii_case(param_name) {
+                    if let Some(close_rel) = src_lc[tag_end..].find(CLOSE_PARAM) {
+                        return Some(macro_src[tag_end..tag_end + close_rel].to_string());
+                    }
+                }
+            }
+            search = tag_end;
+        }
+        None
+    }
+
+    let md = if name.eq_ignore_ascii_case("code") {
+        // ── Code macro → fenced code block ────────────────────────────
+        let lang = extract_param(macro_src, macro_lc, "language").unwrap_or_default();
+        let body = extract_body_tag(macro_lc, "<ac:plain-text-body", "</ac:plain-text-body>")
+            .or_else(|| extract_body_tag(macro_lc, "<ac:rich-text-body", "</ac:rich-text-body>"))
+            .map_or("", |r| &macro_src[r]);
+        // Confluence wraps plain-text bodies in CDATA; the literal
+        // `<![CDATA[` / `]]>` used to leak into the Markdown (and from
+        // there, escaped, back into the page on publish).
+        format!("\n```{}\n{}\n```\n", lang, unwrap_cdata(body.trim()))
+    } else if let Some(prefix) = if name.eq_ignore_ascii_case("info") {
+        Some("ℹ INFO")
+    } else if name.eq_ignore_ascii_case("note") {
+        Some("NOTE")
+    } else if name.eq_ignore_ascii_case("warning") {
+        Some("WARNING")
+    } else if name.eq_ignore_ascii_case("tip") {
+        Some("TIP")
+    } else {
+        None
+    } {
+        // ── Panel macros (info / note / warning / tip) → blockquote ──
+        let range = extract_body_tag(macro_lc, "<ac:rich-text-body", "</ac:rich-text-body>")
+            .or_else(|| extract_body_tag(macro_lc, "<ac:plain-text-body", "</ac:plain-text-body>"))
+            .unwrap_or(0..0);
+        let body_md = panel_body_markdown(&macro_src[range.clone()], &macro_lc[range], depth);
+        // Prefix every line with `> `.
+        let mut quoted = String::with_capacity(body_md.len() + 32);
+        for (idx, line) in body_md.lines().enumerate() {
+            if idx > 0 {
+                quoted.push('\n');
+            }
+            quoted.push_str("> ");
+            quoted.push_str(line);
+        }
+        format!("\n> **{}**\n{}\n", prefix, quoted)
+    } else if name.eq_ignore_ascii_case("status") {
+        // ── Status macro → inline badge ────────────────────────────────
+        let label = extract_param(macro_src, macro_lc, "title").unwrap_or_else(|| name.clone());
+        format!("[{}]", label.to_uppercase())
+    } else {
+        // ── Unknown macro → strip silently ────────────────────────────
+        String::new()
+    };
+
+    (md, consumed)
+}
+
+/// `ac:image` look-ahead handler: supports both self-closing `<ac:image ... />`
+/// and `<ac:image ...><ri:attachment .../></ac:image>` patterns.
+fn convert_ac_image(input: &str, input_lc: &str, start_pos: usize) -> (String, usize) {
+    let src = &input[start_pos..];
+    let src_lc = &input_lc[start_pos..];
+
+    // Find the end: either `/>` (self-closing) or `</ac:image>`. With
+    // neither (truncated input) consume the rest — `usize::MAX + len`
+    // overflowed and the slice below panicked.
+    let self_close = src_lc.find("/>");
+    // Only a `</ac:image>` BEFORE the first `/>` can win, so never scan past
+    // it (a page of self-closing images re-scanned the whole remainder).
+    let close_tag = match self_close {
+        Some(s) => src_lc[..s].find("</ac:image>"),
+        None => src_lc.find("</ac:image>"),
+    };
+    let ct_len = "</ac:image>".len();
+    let (end_offset, consumed) = match (self_close, close_tag) {
+        (Some(s), Some(c)) if c < s => (c + ct_len, c + ct_len),
+        (Some(s), _) => (s + 2, s + 2),
+        (None, Some(c)) => (c + ct_len, c + ct_len),
+        (None, None) => (src.len(), src.len()),
+    };
+
+    let macro_src = &src[..end_offset];
+
+    // Try to extract filename from <ri:attachment ri:filename="..."/>.
+    let filename = {
+        let m_lc = &src_lc[..end_offset];
+        if let Some(att_start) = m_lc.find("<ri:attachment") {
+            let tag_end = m_lc[att_start..]
+                .find('>')
+                .map(|i| att_start + i + 1)
+                .unwrap_or(att_start + 1);
+            // `.max(att_start + 1)`: with no `>` the end fell BEFORE the
+            // start and the range panicked.
+            let tag_inner = &macro_src[att_start + 1..tag_end.saturating_sub(1).max(att_start + 1)];
+            extract_attr(tag_inner, "ri:filename")
+        } else {
+            None
+        }
+    };
+
+    let alt = filename.as_deref().unwrap_or("image");
+    let src_attr = filename.as_deref().unwrap_or("image");
+    let md = format!("![{}]({})", alt, src_attr);
+    (md, consumed)
 }
 
 /// Decode HTML/XML character references in ONE pass: named (`&amp;`, `&lt;`,
@@ -1627,14 +1634,15 @@ pub fn storage_lossy_elements(storage: &str) -> Vec<String> {
                 .find('>')
                 .map(|i| start + i)
                 .unwrap_or(bytes.len());
-            let name = extract_attr(&storage[start..end], "ac:name")
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if !KNOWN_MACROS.contains(&name.as_str()) {
-                let label = if name.is_empty() {
+            let name_raw = extract_attr(&storage[start..end], "ac:name").unwrap_or_default();
+            if !KNOWN_MACROS
+                .iter()
+                .any(|m| name_raw.eq_ignore_ascii_case(m))
+            {
+                let label = if name_raw.is_empty() {
                     "unnamed macro".to_string()
                 } else {
-                    format!("{name} macro")
+                    format!("{} macro", name_raw.to_ascii_lowercase())
                 };
                 if seen_macros.insert(label.clone()) {
                     macros.push(label);
@@ -1694,6 +1702,9 @@ fn strip_tags(s: &str) -> String {
 /// Extract the value of a named attribute from tag inner content.
 /// Handles both `name="value"` and `name='value'` with zero needle allocations.
 fn extract_attr(tag_inner: &str, attr: &str) -> Option<String> {
+    if attr.is_empty() {
+        return None;
+    }
     fn find_quoted<'a>(hay: &'a str, attr: &str, quote: u8) -> Option<&'a str> {
         let mut from = 0usize;
         let hb = hay.as_bytes();
@@ -2618,5 +2629,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn storage_to_markdown_survives_multibyte_utf8_on_malformed_macros() {
+        // Multi-byte UTF-8 (emoji, CJK, Hebrew, Arabic) right across malformed
+        // `<ac:structured-macro>` / `ac:parameter` / `<ac:image>` / `<table>`
+        // boundaries must never panic on char boundaries.
+        let samples = [
+            "<ac:structured-macro ac:name=\"code\">🔥ac:parameter ac:name=\"language\">rust</ac:parameter></ac:structured-macro>",
+            "<ac:structured-macro ac:name=\"code\">éac:parameter>",
+            "<ac:structured-macro ac:name=\"status\">שלוםac:parameter</ac:structured-macro>",
+            "<ac:structured-macro ac:name=\"code\">中文ac:parameter",
+            "<ac:structured-macro ac:name=\"info\"><ac:rich-text-body><p>مرحبا 🔥 中文 שלום</p></ac:rich-text-body>",
+            "<table><tr><td>🔥中文</td><td>שלום</td></tr><tr><th>مرحبا",
+            "<ac:image><ri:attachment ri:filename=\"🔥.png\"",
+        ];
+        for sample in samples {
+            let _ = storage_to_markdown(sample);
+        }
     }
 }

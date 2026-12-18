@@ -270,10 +270,21 @@ fn find_referenced_steps<'a>(
         }
         if found.is_empty() {
             for (name, out) in steps {
-                if expr.contains(&format!("steps.{name}"))
-                    || expr.contains(&format!("steps[\"{name}\"]"))
-                    || expr.contains(&format!("steps['{name}']"))
-                {
+                let mentioned = expr.match_indices("steps").any(|(idx, _)| {
+                    let after = &expr[idx + 5..];
+                    after
+                        .strip_prefix('.')
+                        .is_some_and(|r| r.starts_with(name.as_str()))
+                        || after
+                            .strip_prefix("[\"")
+                            .and_then(|r| r.strip_prefix(name.as_str()))
+                            .is_some_and(|r| r.starts_with("\"]"))
+                        || after
+                            .strip_prefix("['")
+                            .and_then(|r| r.strip_prefix(name.as_str()))
+                            .is_some_and(|r| r.starts_with("']"))
+                });
+                if mentioned {
                     push_unique(&mut found, out);
                 }
             }
@@ -454,17 +465,22 @@ pub fn evaluation(handoff: Option<&str>, reply: &str) -> Option<Evaluation> {
 /// The completion review's prompt: the goal (criteria and instructions) and
 /// where its JSON goes.
 pub fn review_prompt(p: &CheckParams, handoff: &str) -> String {
-    let mut s = format!(
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(
+        criteria::COMPLETION_REVIEW_PROMPT.len() + 64 + p.criteria.len() * 64 + handoff.len(),
+    );
+    let _ = write!(
+        s,
         "{}\n\nThe goal's criteria:\n",
         criteria::COMPLETION_REVIEW_PROMPT
     );
     for c in &p.criteria {
-        s.push_str(&format!("- {}\n", c.text));
+        let _ = writeln!(s, "- {}", c.text);
     }
     if let Some(i) = &p.instructions {
-        s.push_str(&format!("\n{i}\n"));
+        let _ = writeln!(s, "\n{i}");
     }
-    s.push_str(&format!("\nWrite the JSON to {handoff}."));
+    let _ = write!(s, "\nWrite the JSON to {handoff}.");
     s
 }
 
@@ -586,7 +602,7 @@ fn decision(
     by: &str,
 ) -> otto_core::Result<(Parked, HumanEntry)> {
     let evidence = evidence.trim();
-    if evidence.is_empty() || evidence.chars().count() > 2_000 {
+    if evidence.is_empty() || evidence.chars().nth(2_000).is_some() {
         return Err(otto_core::Error::Invalid(
             "evidence must be 1 to 2,000 characters".into(),
         ));

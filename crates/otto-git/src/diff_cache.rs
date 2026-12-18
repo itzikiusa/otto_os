@@ -160,7 +160,7 @@ impl<V: Clone> ByteLru<V> {
 
     fn remove(&mut self, key: &str) {
         if let Some(s) = self.entries.remove(key) {
-            self.total -= s.size;
+            self.total = self.total.saturating_sub(s.size);
         }
     }
 

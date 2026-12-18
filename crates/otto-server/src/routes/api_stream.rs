@@ -77,7 +77,7 @@ async fn stream_ws(
     )
     .await
     {
-        return (StatusCode::FORBIDDEN, e.to_string()).into_response();
+        return (StatusCode::FORBIDDEN, e.public_message()).into_response();
     }
     let user = &auth.effective_user;
     if auth.scope.is_some()
@@ -110,24 +110,37 @@ async fn send_json(socket: &mut WebSocket, v: Value) -> Result<(), axum::Error> 
 }
 
 fn is_close_action(text: &str) -> bool {
-    serde_json::from_str::<Value>(text)
-        .ok()
-        .and_then(|v| {
-            v.get("action")
-                .and_then(|a| a.as_str())
-                .map(|s| s == "close")
-        })
-        .unwrap_or(false)
+    #[derive(Deserialize)]
+    struct ActionProbe<'a> {
+        action: &'a str,
+    }
+    serde_json::from_str::<ActionProbe<'_>>(text).is_ok_and(|p| p.action == "close")
 }
 
 async fn serve(mut socket: WebSocket, ctx: ServerCtx, wid: Id, actor: Id, confirm_allowed: bool) {
-    // First UI frame carries the open spec.
-    let first = loop {
-        match socket.recv().await {
-            Some(Ok(Message::Text(t))) => break t.as_str().to_string(),
-            Some(Ok(Message::Close(_))) | None => return,
-            Some(Ok(_)) => continue,
-            Some(Err(_)) => return,
+    // First UI frame carries the open spec; bound the wait so idle/stalled
+    // sockets cannot hold server tasks open indefinitely.
+    let first = match tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            match socket.recv().await {
+                Some(Ok(Message::Text(t))) => return Some(t.as_str().to_string()),
+                Some(Ok(Message::Close(_))) | None => return None,
+                Some(Ok(_)) => continue,
+                Some(Err(_)) => return None,
+            }
+        }
+    })
+    .await
+    {
+        Ok(Some(t)) => t,
+        Ok(None) => return,
+        Err(_) => {
+            let _ = send_json(
+                &mut socket,
+                json!({"type":"error","message":"timed out waiting for open frame"}),
+            )
+            .await;
+            return;
         }
     };
     let spec: OpenSpec = match serde_json::from_str(&first) {
@@ -279,18 +292,18 @@ impl SseFramer {
     fn push(&mut self, bytes: &[u8]) -> Vec<String> {
         // CRLF → LF over the new bytes only: everything before is already
         // folded, except a trailing lone CR, which may meet its LF now.
-        let fold_from = if self.buf.last() == Some(&b'\r') {
-            self.buf.len() - 1
+        let fold_from = if self.buf.last() == Some(&b'\r') && bytes.first() == Some(&b'\n') {
+            self.buf.pop();
+            self.buf.len()
         } else {
             self.buf.len()
         };
-        let mut tail = self.buf.split_off(fold_from);
-        tail.extend_from_slice(bytes);
-        for (i, b) in tail.iter().enumerate() {
-            if *b == b'\r' && tail.get(i + 1) == Some(&b'\n') {
+        self.buf.reserve(bytes.len());
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
                 continue;
             }
-            self.buf.push(*b);
+            self.buf.push(b);
         }
         // A `\n\n` can start one byte before the unscanned / refolded region.
         let mut from = self.scanned.min(fold_from).saturating_sub(1);

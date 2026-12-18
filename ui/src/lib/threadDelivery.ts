@@ -1,9 +1,15 @@
+import { safeJsonParse } from './safeJson.ts';
+
 export const THREAD_PREFS_KEY = 'otto_threads_prefs_v1';
 export type MidTurn = 'queue' | 'steer';
 
 export function readThreadPrefs(): { midTurn?: unknown; tools?: unknown; subagentIn?: unknown } {
   try {
-    return JSON.parse(localStorage.getItem(THREAD_PREFS_KEY) ?? '{}') ?? {};
+    const parsed = safeJsonParse<{ midTurn?: unknown; tools?: unknown; subagentIn?: unknown } | null>(
+      localStorage.getItem(THREAD_PREFS_KEY),
+      null,
+    );
+    return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return {};
   }

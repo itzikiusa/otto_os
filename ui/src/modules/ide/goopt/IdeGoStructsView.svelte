@@ -44,7 +44,7 @@
     if (ok && v.structs) ideGoOpt.patch({ structs: { ...v.structs, items: v.structs.items.filter((x) => x !== s) }, structSel: null });
   }
 
-  const pct = (s: GoStructItem): number => Math.round(((s.size - s.optimal_size) / s.size) * 100);
+  const pct = (s: GoStructItem): number => (s.size > 0 ? Math.round(((s.size - s.optimal_size) / s.size) * 100) : 0);
 </script>
 
 {#if !v.structs}

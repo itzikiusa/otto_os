@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   // GoLand-style Cmd+F12 File Structure / Move-to-Function / Move-to-Key / Move-to-Column modal.
   import Badge from '../../../lib/components/Badge.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
@@ -107,7 +108,7 @@
         selectedIdx = (selectedIdx - 1 + filtered.length) % filtered.length;
         scrollSelectedIntoView();
       }
-    } else if (e.key === 'Enter') {
+    } else if (e.key === 'Enter' && !isImeComposing(e)) {
       e.preventDefault();
       activateSelected();
     }

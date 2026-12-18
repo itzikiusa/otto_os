@@ -22,8 +22,9 @@ export const DEFAULT_MAX_LOAD_PER_CORE = 1.5;
 export const DEFAULT_MAX_WAIT_SECS = 300;
 export const DEFAULT_BG_ARCHIVE_DAYS = 7;
 export const DEFAULT_LOW_DISK_GB = 10;
+import { formatNumber } from '../../lib/intlCache.ts';
 const MAX_ARCHIVE_DAYS = 36_500;
-const MAX_ARCHIVE_DAYS_LABEL = MAX_ARCHIVE_DAYS.toLocaleString('en-US');
+const MAX_ARCHIVE_DAYS_LABEL = formatNumber(MAX_ARCHIVE_DAYS, undefined, 'en-US');
 
 export function pressureSummary(cores: number, perCore: number, seconds: number): string {
   const threshold = Number((cores * perCore).toFixed(3));

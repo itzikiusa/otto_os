@@ -445,7 +445,9 @@ async fn run_jdwp_bridge_loop(
                     while let Ok(Some((cat, text))) = tokio::time::timeout_at(until, out_rx.recv()).await {
                         let _ = dap_w.send_event("output", Some(json!({ "category": cat, "output": text }))).await;
                     }
-                    let _ = dap_w.send_event("terminated", Some(json!({}))).await;
+                    if let Err(e) = dap_w.send_event("terminated", Some(json!({}))).await {
+                tracing::debug!(error = %e, "java DAP: send terminated event failed");
+            }
                     break;
                 }
             }
@@ -802,7 +804,9 @@ async fn handle_dap_request<W: AsyncWrite + Unpin>(
             if let Some(prev) = st.step_req_id.take() {
                 client.clear_event(EVENT_SINGLE_STEP, prev).await;
             }
-            let _ = client.vm_resume().await;
+            if let Err(e) = client.vm_resume().await {
+                tracing::warn!(error = %e, "java DAP: JDWP vm_resume failed on continue");
+            }
             dap_w
                 .send_response(
                     req.seq,
@@ -825,13 +829,17 @@ async fn handle_dap_request<W: AsyncWrite + Unpin>(
                 client.clear_event(EVENT_SINGLE_STEP, prev).await;
             }
             st.step_req_id = register_step_request(client, tid, depth).await;
-            let _ = client.vm_resume().await;
+            if let Err(e) = client.vm_resume().await {
+                tracing::warn!(error = %e, "java DAP: JDWP vm_resume failed on step");
+            }
             dap_w
                 .send_response(req.seq, &req.command, Ok(Some(json!({}))))
                 .await?;
         }
         "pause" => {
-            let _ = client.vm_suspend().await;
+            if let Err(e) = client.vm_suspend().await {
+                tracing::warn!(error = %e, "java DAP: JDWP vm_suspend failed on pause");
+            }
             let thrs = list_jdwp_threads(client).await;
             let tid = thrs
                 .first()
@@ -864,7 +872,9 @@ async fn handle_dap_request<W: AsyncWrite + Unpin>(
             dap_w
                 .send_response(req.seq, &req.command, Ok(Some(json!({}))))
                 .await?;
-            let _ = dap_w.send_event("terminated", Some(json!({}))).await;
+            if let Err(e) = dap_w.send_event("terminated", Some(json!({}))).await {
+                tracing::debug!(error = %e, "java DAP: send terminated event failed");
+            }
             return Ok(true);
         }
         other => {

@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // The Run panel's coverage tree: a "Run with Coverage" report's files by directory.
 import type { IdeCoverageFile } from '../../../lib/api/types';
 
@@ -9,7 +10,7 @@ export function coveragePct(covered: number, total: number): number {
 export interface CoverageTreeFile { path: string; name: string; covered: number; total: number; pct: number }
 export interface CoverageTreeDir { dir: string; files: CoverageTreeFile[]; covered: number; total: number; pct: number }
 
-const COVERAGE_COLLATOR = new Intl.Collator();
+const COVERAGE_COLLATOR = getCollator();
 
 /** The report's files grouped by directory (sorted), with per-file and per-directory totals. */
 export function coverageTree(files: readonly IdeCoverageFile[], query = ''): CoverageTreeDir[] {

@@ -49,7 +49,7 @@ pub(super) fn evict_finished_runs(runs: &DashMap<String, Arc<ActiveRunHandle>>) 
         return;
     }
     finished.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
-    let evict_count = finished.len() - MAX_FINISHED_RUNS;
+    let evict_count = finished.len().saturating_sub(MAX_FINISHED_RUNS);
     for (id, _, _) in finished.into_iter().take(evict_count) {
         runs.remove(&id);
     }
@@ -130,10 +130,7 @@ impl RunStateInner {
 
     fn push_line(&mut self, mut line: String) {
         if line.len() > MAX_SINGLE_LINE_BYTES {
-            let mut cut = MAX_SINGLE_LINE_BYTES;
-            while cut > 0 && !line.is_char_boundary(cut) {
-                cut -= 1;
-            }
+            let cut = line.floor_char_boundary(MAX_SINGLE_LINE_BYTES);
             line.truncate(cut);
             line.push_str("... [truncated]");
         }

@@ -41,6 +41,17 @@ pub(super) async fn send(socket: &mut WebSocket, event: &RoomEvent) -> Result<()
     let text = serde_json::to_string(event).map_err(|e| Error::Internal(e.to_string()))?;
     send_frame(socket, Message::Text(text.into())).await
 }
+fn heartbeat_frame() -> Option<axum::extract::ws::Utf8Bytes> {
+    static FRAME: std::sync::OnceLock<Option<axum::extract::ws::Utf8Bytes>> =
+        std::sync::OnceLock::new();
+    FRAME
+        .get_or_init(|| {
+            serde_json::to_string(&RoomEvent::Heartbeat)
+                .ok()
+                .map(axum::extract::ws::Utf8Bytes::from)
+        })
+        .clone()
+}
 pub(super) async fn send_frame(socket: &mut WebSocket, frame: Message) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(2), socket.send(frame))
         .await
@@ -48,7 +59,7 @@ pub(super) async fn send_frame(socket: &mut WebSocket, frame: Message) -> Result
         .map_err(|_| Error::Conflict("Room connection closed".into()))
 }
 async fn run(ctx: ServerCtx, shared: SharedRoom, member: String, mut socket: WebSocket) {
-    let (generation, mut notices, initial) = {
+    let (generation, mut notices, initial, room_id, host_owner) = {
         let mut room = shared.lock().await;
         // Fences the member's previous socket (see `authority::connect`).
         let Some(generation) = otto_rooms::authority::connect(&ctx, &mut room, &member).await
@@ -57,10 +68,17 @@ async fn run(ctx: ServerCtx, shared: SharedRoom, member: String, mut socket: Web
         };
         let rx = room.signal.subscribe();
         room.changed();
-        let Ok(initial) = room.snapshot(&member) else {
-            return;
+        let room_id = room.id.clone();
+        let host_owner = (member == room.host).then(|| room.owner.clone());
+        let initial = match room.snapshot(&member) {
+            Ok(snap) => snap,
+            Err(_) => {
+                drop(room);
+                disconnect(&ctx, &shared, &member, generation).await;
+                return;
+            }
         };
-        (generation, rx, initial)
+        (generation, rx, initial, room_id, host_owner)
     };
     if send(
         &mut socket,
@@ -81,7 +99,17 @@ async fn run(ctx: ServerCtx, shared: SharedRoom, member: String, mut socket: Web
             incoming=socket.recv()=>{
                 if wire_rate.take(64.0,120.0,RATE_LIMITED).is_err(){break;}
                 let action=match incoming {
-                    Some(Ok(Message::Text(text)))=>match serde_json::from_str::<RoomAction>(&text){Ok(action) if !matches!(action,RoomAction::Annotation{..}) || text.len()<=8192=>action,Ok(_)=>{let _=send(&mut socket,&RoomEvent::Error{code:"invalid".into(),message:"Annotation exceeds 8 KiB".into()}).await;continue;},Err(_)=>{if send(&mut socket,&RoomEvent::Error{code:"invalid".into(),message:"Unknown or malformed room action".into()}).await.is_err(){break;}continue;}},
+                    Some(Ok(Message::Text(text)))=>match serde_json::from_str::<RoomAction>(&text){
+                        Ok(action) if !matches!(action,RoomAction::Annotation{..}) || text.len()<=8192=>action,
+                        Ok(_)=>{
+                            if send(&mut socket,&RoomEvent::Error{code:"invalid".into(),message:"Annotation exceeds 8 KiB".into()}).await.is_err(){break;}
+                            continue;
+                        }
+                        Err(_)=>{
+                            if send(&mut socket,&RoomEvent::Error{code:"invalid".into(),message:"Unknown or malformed room action".into()}).await.is_err(){break;}
+                            continue;
+                        }
+                    },
                     Some(Ok(Message::Pong(_)))=>RoomAction::Heartbeat,
                     Some(Ok(Message::Ping(data)))=>{if send_frame(&mut socket,Message::Pong(data)).await.is_err(){break;}continue;},
                     _=>break,
@@ -98,7 +126,7 @@ async fn run(ctx: ServerCtx, shared: SharedRoom, member: String, mut socket: Web
                 };
                 if let Err(error)=result {if send(&mut socket,&RoomEvent::Error{code:error.code().into(),message:error.to_string()}).await.is_err(){break;}}
                 else {
-                    if let Some((action,target))=audit_entry {let (id,user)={let room=shared.lock().await;(room.id.clone(),(member==room.host).then(||room.owner.clone()))};audit(&ctx,&id,user,target.or_else(||Some(member.clone())),action).await;}
+                    if let Some((action,target))=audit_entry {audit(&ctx,&room_id,host_owner.clone(),target.or_else(||Some(member.clone())),action).await;}
                     if is_ice {
                     let response=otto_rooms::ice::configuration(&ctx,&member).await;
                     let room=shared.lock().await;if room.connected(&member,generation).is_err() || room.admitted(&member).is_err(){break;}drop(room);
@@ -126,8 +154,12 @@ async fn run(ctx: ServerCtx, shared: SharedRoom, member: String, mut socket: Web
                 if let Some(event)=event {let ended=matches!(event,RoomEvent::Ended{..});if send(&mut socket,&event).await.is_err()||ended{break;}}
             }
             _=tick.tick()=>{
-                {let room=shared.lock().await;if room.connected(&member,generation).is_err() || room.members[&member].heartbeat.elapsed()>=Duration::from_secs(10){break;}}
-                if send(&mut socket,&RoomEvent::Heartbeat).await.is_err() || send_frame(&mut socket,Message::Ping(Vec::new().into())).await.is_err(){break;}
+                {let room=shared.lock().await;if room.connected(&member,generation).is_err() || room.members.get(&member).is_none_or(|m|m.heartbeat.elapsed()>=Duration::from_secs(10)){break;}}
+                let hb_ok = match heartbeat_frame() {
+                    Some(text) => send_frame(&mut socket, Message::Text(text)).await.is_ok(),
+                    None => send(&mut socket, &RoomEvent::Heartbeat).await.is_ok(),
+                };
+                if !hb_ok || send_frame(&mut socket,Message::Ping(Vec::new().into())).await.is_err(){break;}
             }
         }
     }

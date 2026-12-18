@@ -725,10 +725,7 @@ pub(crate) fn append_review_untracked_diff(
         let mut patch = String::from_utf8_lossy(&scratch).into_owned();
         let clipped = clipped_raw || patch.len() > cap;
         if clipped && patch.len() > cap {
-            let mut end = cap;
-            while !patch.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = patch.floor_char_boundary(cap);
             let end = patch[..end].rfind('\n').map_or(0, |i| i + 1);
             patch.truncate(end);
         } else if clipped {
@@ -743,12 +740,14 @@ pub(crate) fn append_review_untracked_diff(
             out.push_str(&patch);
         }
         if clipped {
+            use std::fmt::Write as _;
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
             }
-            out.push_str(&format!(
-                "{omitted_marker}untracked file clipped at the review size cap — read {f} on disk)\n"
-            ));
+            let _ = writeln!(
+                out,
+                "{omitted_marker}untracked file clipped at the review size cap — read {f} on disk)"
+            );
         }
     }
     for f in &take[consumed..] {
@@ -761,15 +760,19 @@ pub(crate) fn append_review_untracked_diff(
         out.push('\n');
     }
     for (path, why) in omitted.iter().take(max_omitted_blocks) {
-        out.push_str(&format!(
-            "--- a/{path}\n+++ b/{path}\n{omitted_marker}{why} — read the file on disk)\n"
-        ));
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            out,
+            "--- a/{path}\n+++ b/{path}\n{omitted_marker}{why} — read the file on disk)"
+        );
     }
     if omitted.len() > max_omitted_blocks {
-        out.push_str(&format!(
-            "{omitted_marker}{} more untracked files not shown — review size cap reached)\n",
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            out,
+            "{omitted_marker}{} more untracked files not shown — review size cap reached)",
             omitted.len() - max_omitted_blocks
-        ));
+        );
     }
     Ok(())
 }

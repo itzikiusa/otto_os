@@ -24,13 +24,17 @@ async fn read_json_capped<T: serde::de::DeserializeOwned>(
     max_bytes: usize,
 ) -> Result<T> {
     if let Some(len) = resp.content_length() {
-        if len as usize > max_bytes {
+        if len > max_bytes as u64 {
             return Err(Error::PayloadTooLarge(format!(
                 "schema registry response ({len} bytes) exceeds {max_bytes}-byte cap"
             )));
         }
     }
-    let mut buf = Vec::new();
+    let prealloc = resp
+        .content_length()
+        .map(|n| n.min(max_bytes as u64).min(256 * 1024) as usize)
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(prealloc);
     while let Some(chunk) = resp.chunk().await.map_err(up)? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(Error::PayloadTooLarge(format!(
@@ -99,6 +103,162 @@ const TRANSIENT_NEGATIVE_TTL: Duration = Duration::from_secs(10);
 /// Concurrent schema-id lookups per consumed batch.
 const IDS_CONCURRENCY: usize = 8;
 
+/// Bounded LRU cache of Schema Registry HTTP clients keyed by
+/// `(skip_tls_verify, normalized_socks_proxy)`. Strictly separates TLS
+/// verification and tunnel vs direct SSRF guard profiles (zero credentials
+/// baked into the client; basic-auth rides per request).
+type SchemaClientKey = (bool, Option<String>);
+const SCHEMA_CLIENTS_MAX: usize = 32;
+
+#[derive(Default)]
+struct SchemaClientPool {
+    tick: u64,
+    entries: std::collections::HashMap<SchemaClientKey, (u64, reqwest::Client)>,
+}
+
+impl SchemaClientPool {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get(&mut self, key: &SchemaClientKey) -> Option<reqwest::Client> {
+        let tick = self.next_tick();
+        if let Some((last_used, client)) = self.entries.get_mut(key) {
+            *last_used = tick;
+            Some(client.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: SchemaClientKey, client: reqwest::Client) -> reqwest::Client {
+        let tick = self.next_tick();
+        if let Some((last_used, existing)) = self.entries.get_mut(&key) {
+            *last_used = tick;
+            return existing.clone();
+        }
+        if self.entries.len() >= SCHEMA_CLIENTS_MAX {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (last_used, _))| *last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&lru_key);
+            }
+        }
+        self.entries.insert(key, (tick, client.clone()));
+        client
+    }
+}
+
+static SCHEMA_CLIENTS: std::sync::LazyLock<std::sync::Mutex<SchemaClientPool>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Canonicalize a SOCKS proxy URL for client-pool cache keys so equivalent
+/// specs (`" SOCKS5H://127.0.0.1:41001/ "` vs `"socks5h://127.0.0.1:41001"`)
+/// share one pooled `reqwest::Client`.
+fn normalize_socks_proxy(raw: &str) -> String {
+    let trimmed = raw.trim();
+    // WHATWG URL parsing only lowercases hosts for "special" schemes (http/https/...),
+    // NOT `socks5` / `socks5h`. Lowercase scheme + host explicitly while preserving
+    // any case-sensitive userinfo or path/query bytes.
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        if let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) {
+            let _ = parsed.set_host(Some(&host));
+        }
+        let s = parsed.as_str();
+        if parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none() {
+            if let Some(stripped) = s.strip_suffix('/') {
+                return stripped.to_string();
+            }
+        }
+        return s.to_string();
+    }
+    // Fallback for malformed strings (which `Proxy::all` will reject): trim
+    // and lowercase scheme + host prefix before any path/query delimiter.
+    let split_at = trimmed
+        .find("://")
+        .map(|i| {
+            let after_scheme = i + 3;
+            trimmed[after_scheme..]
+                .find(['/', '?', '#'])
+                .map(|j| after_scheme + j)
+                .unwrap_or(trimmed.len())
+        })
+        .unwrap_or(trimmed.len());
+    let mut out = String::with_capacity(trimmed.len());
+    out.push_str(&trimmed[..split_at].to_ascii_lowercase());
+    out.push_str(&trimmed[split_at..]);
+    out
+}
+
+fn build_schema_client_uncached(
+    skip_tls_verify: bool,
+    socks_proxy: Option<&str>,
+) -> Result<reqwest::Client> {
+    // SSRF guard (audit S1): bound + re-validate redirect hops so the
+    // user-supplied registry URL can't 30x-bounce into the internal net.
+    // Direct (untunnelled) clients also get the guarded resolver, so the
+    // address dialled is the one vetted — no DNS rebinding after `guard`.
+    // Tunnelled clients still refuse cloud-metadata redirects.
+    let base_builder = if socks_proxy.is_some() {
+        reqwest::Client::builder().redirect(otto_netguard::tunnelled_redirect_policy())
+    } else {
+        otto_netguard::guarded_client_builder()
+    };
+    let mut builder = base_builder
+        .danger_accept_invalid_certs(skip_tls_verify)
+        .timeout(Duration::from_secs(10));
+    if let Some(proxy) = socks_proxy {
+        builder = builder.proxy(
+            reqwest::Proxy::all(proxy)
+                .map_err(|e| Error::Internal(format!("schema registry socks proxy: {e}")))?,
+        );
+    }
+    builder
+        .build()
+        .map_err(|e| Error::Internal(format!("schema registry client: {e}")))
+}
+
+fn pooled_schema_client(
+    skip_tls_verify: bool,
+    socks_proxy: Option<&str>,
+) -> Result<reqwest::Client> {
+    let normalized_proxy = socks_proxy.map(normalize_socks_proxy);
+    let key = (skip_tls_verify, normalized_proxy);
+    {
+        let mut cache = SCHEMA_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = cache.get(&key) {
+            return Ok(client);
+        }
+    }
+    let client = build_schema_client_uncached(skip_tls_verify, key.1.as_deref())?;
+    let mut cache = SCHEMA_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(cache.insert(key, client))
+}
+
+/// Evict ~12.5% of entries when a bounded `DashMap` hits `max`, preserving the
+/// remaining warm entries instead of flushing the entire cache.
+fn evict_dashmap_batch_if_full<K, V>(map: &DashMap<K, V>, max: usize, incoming: &K)
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    if map.len() < max || map.contains_key(incoming) {
+        return;
+    }
+    let evict_count = (max / 8).max(1);
+    let keys: Vec<K> = map
+        .iter()
+        .take(evict_count)
+        .map(|entry| entry.key().clone())
+        .collect();
+    for k in keys {
+        map.remove(&k);
+    }
+}
+
 impl SchemaRegistry {
     pub fn new(
         base: &str,
@@ -107,19 +267,6 @@ impl SchemaRegistry {
         skip_tls_verify: bool,
         socks_proxy: Option<String>,
     ) -> Result<Self> {
-        // SSRF guard (audit S1): bound + re-validate redirect hops so the
-        // user-supplied registry URL can't 30x-bounce into the internal net.
-        // Direct (untunnelled) clients also get the guarded resolver, so the
-        // address dialled is the one vetted — no DNS rebinding after `guard`.
-        // Tunnelled clients still refuse cloud-metadata redirects.
-        let base_builder = if socks_proxy.is_some() {
-            reqwest::Client::builder().redirect(otto_netguard::tunnelled_redirect_policy())
-        } else {
-            otto_netguard::guarded_client_builder()
-        };
-        let mut builder = base_builder
-            .danger_accept_invalid_certs(skip_tls_verify)
-            .timeout(Duration::from_secs(10));
         let via_tunnel = socks_proxy.is_some();
         // Basic-auth credentials ride every request: when the profile has
         // them, require https for the registry (plain http stays allowed for
@@ -129,15 +276,7 @@ impl SchemaRegistry {
             otto_netguard::require_tls_or_loopback(base)
                 .map_err(|m| Error::Invalid(format!("schema registry url: {m}")))?;
         }
-        if let Some(proxy) = socks_proxy {
-            builder = builder.proxy(
-                reqwest::Proxy::all(&proxy)
-                    .map_err(|e| Error::Internal(format!("schema registry socks proxy: {e}")))?,
-            );
-        }
-        let client = builder
-            .build()
-            .map_err(|e| Error::Internal(format!("schema registry client: {e}")))?;
+        let client = pooled_schema_client(skip_tls_verify, socks_proxy.as_deref())?;
         let auth = username.map(|u| (u, password));
         Ok(Self {
             base: base.trim_end_matches('/').to_string(),
@@ -307,14 +446,10 @@ impl SchemaRegistry {
                 }
             };
             if let Some(t) = body.schema_type.filter(|t| !t.eq_ignore_ascii_case("AVRO")) {
-                if self.non_avro.len() >= MAX_CACHED_SCHEMAS && !self.non_avro.contains_key(&id) {
-                    self.non_avro.clear();
-                }
+                evict_dashmap_batch_if_full(&self.non_avro, MAX_CACHED_SCHEMAS, &id);
                 self.non_avro.insert(id, t);
             }
-            if self.cache.len() >= MAX_CACHED_SCHEMAS && !self.cache.contains_key(&id) {
-                self.cache.clear();
-            }
+            evict_dashmap_batch_if_full(&self.cache, MAX_CACHED_SCHEMAS, &id);
             self.cache.insert(id, body.schema.clone());
             Ok(body.schema)
         };
@@ -435,9 +570,7 @@ impl SchemaRegistry {
             }
         };
         let schema = std::sync::Arc::new(schema);
-        if self.parsed.len() >= MAX_CACHED_SCHEMAS && !self.parsed.contains_key(&id) {
-            self.parsed.clear();
-        }
+        evict_dashmap_batch_if_full(&self.parsed, MAX_CACHED_SCHEMAS, &id);
         self.parsed.insert(id, schema.clone());
         Ok(schema)
     }
@@ -489,6 +622,34 @@ impl SchemaRegistry {
         Ok(names)
     }
 
+    /// Sweep expired subject summaries first; if still at cap under high
+    /// subject churn, evict only the oldest ~12.5% instead of wiping the cache.
+    fn evict_subject_meta_if_full(&self, incoming: &str) {
+        if self.subject_meta_cache.len() < MAX_CACHED_SUBJECT_SUMMARIES
+            || self.subject_meta_cache.contains_key(incoming)
+        {
+            return;
+        }
+        self.subject_meta_cache
+            .retain(|_, (at, _)| at.elapsed() < SUBJECTS_TTL);
+        if self.subject_meta_cache.len() < MAX_CACHED_SUBJECT_SUMMARIES {
+            return;
+        }
+        let evict_count = (MAX_CACHED_SUBJECT_SUMMARIES / 8).max(1);
+        let mut by_age: Vec<(String, std::time::Instant)> = self
+            .subject_meta_cache
+            .iter()
+            .map(|e| (e.key().clone(), e.value().0))
+            .collect();
+        if by_age.len() > evict_count {
+            by_age.select_nth_unstable_by_key(evict_count, |(_, at)| *at);
+            by_age.truncate(evict_count);
+        }
+        for (k, _) in by_age {
+            self.subject_meta_cache.remove(&k);
+        }
+    }
+
     async fn fetch_latest_subjects(
         &self,
         names: Vec<String>,
@@ -520,11 +681,7 @@ impl SchemaRegistry {
                     .await
                     .ok()?;
                 let schema_type = v.schema_type.unwrap_or_else(|| "AVRO".into());
-                if self.subject_meta_cache.len() >= MAX_CACHED_SUBJECT_SUMMARIES
-                    && !self.subject_meta_cache.contains_key(&v.subject)
-                {
-                    self.subject_meta_cache.clear();
-                }
+                self.evict_subject_meta_if_full(&v.subject);
                 self.subject_meta_cache.insert(
                     v.subject.clone(),
                     (
@@ -889,16 +1046,15 @@ impl SchemaRegistry {
 
 /// URL-encode a schema subject name (subjects may contain `/`, `:` etc.).
 fn urlenc(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => out.push(c),
-            other => {
-                let mut buf = [0u8; 4];
-                for byte in other.encode_utf8(&mut buf).bytes() {
-                    out.push_str(&format!("%{byte:02X}"));
-                }
-            }
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
     out
@@ -1313,5 +1469,252 @@ mod tests {
         assert_eq!(proto_page.total, 1);
         assert_eq!(proto_page.items[0].subject, "billing-topic-010-value");
         assert_eq!(proto_page.items[0].schema_type, "PROTOBUF");
+    }
+
+    #[test]
+    fn pooled_schema_client_isolates_profiles_and_beats_uncached_by_over_10x() {
+        // Warm separate TLS / proxy profiles and verify strict key isolation.
+        let _ = pooled_schema_client(false, None).unwrap();
+        let _ = pooled_schema_client(true, None).unwrap();
+        let _ = pooled_schema_client(false, Some("socks5h://127.0.0.1:41001")).unwrap();
+        {
+            let cache = SCHEMA_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(cache.entries.contains_key(&(false, None)));
+            assert!(cache.entries.contains_key(&(true, None)));
+            assert!(cache
+                .entries
+                .contains_key(&(false, Some("socks5h://127.0.0.1:41001".to_string()))));
+        }
+
+        const ITERS: usize = 64;
+        let t_uncached = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let c = build_schema_client_uncached(false, None).unwrap();
+            std::hint::black_box(c);
+        }
+        let uncached_ns = t_uncached.elapsed().as_nanos().max(1);
+
+        let t_pooled = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let c = pooled_schema_client(false, None).unwrap();
+            std::hint::black_box(c);
+        }
+        let pooled_ns = t_pooled.elapsed().as_nanos().max(1);
+        let speedup = uncached_ns / pooled_ns;
+        eprintln!(
+            "otto-brokers schema_registry client benchmark ({ITERS} iters): uncached={uncached_ns}ns pooled={pooled_ns}ns speedup={speedup}x"
+        );
+        assert!(
+            speedup >= 10,
+            "expected >=10x speedup from pooled SchemaRegistry client, got {speedup}x"
+        );
+    }
+
+    #[test]
+    fn normalize_socks_proxy_canonicalizes_equivalent_urls() {
+        assert_eq!(
+            normalize_socks_proxy("  SOCKS5H://127.0.0.1:41001/  "),
+            "socks5h://127.0.0.1:41001"
+        );
+        assert_eq!(
+            normalize_socks_proxy("SOCKS5H://LOCALHOST:1080"),
+            "socks5h://localhost:1080"
+        );
+        assert_eq!(
+            normalize_socks_proxy("socks5://Proxy.Internal:1080/"),
+            "socks5://proxy.internal:1080"
+        );
+        // Equivalent specs must coalesce onto a single pooled entry.
+        let mut pool = SchemaClientPool::default();
+        let c1 = build_schema_client_uncached(false, Some("socks5h://127.0.0.1:41009")).unwrap();
+        let c2 = build_schema_client_uncached(false, Some("socks5h://127.0.0.1:41009")).unwrap();
+        let k1 = (
+            false,
+            Some(normalize_socks_proxy("  SOCKS5H://127.0.0.1:41009/ ")),
+        );
+        let k2 = (
+            false,
+            Some(normalize_socks_proxy("socks5h://127.0.0.1:41009")),
+        );
+        assert_eq!(k1, k2);
+        pool.insert(k1, c1);
+        pool.insert(k2.clone(), c2);
+        assert_eq!(pool.entries.len(), 1);
+        assert!(pool.get(&k2).is_some());
+    }
+
+    #[test]
+    fn schema_client_pool_lru_evicts_only_oldest_and_beats_full_flush_by_over_10x() {
+        // Fill the pool to SCHEMA_CLIENTS_MAX, touch entry 0 so entry 1 becomes
+        // LRU, then insert entry SCHEMA_CLIENTS_MAX and verify ONLY entry 1 is
+        // evicted while the 31 warm entries remain intact.
+        let mut pool = SchemaClientPool::default();
+        let template = build_schema_client_uncached(false, None).unwrap();
+        for i in 0..SCHEMA_CLIENTS_MAX {
+            let key = (false, Some(format!("socks5h://127.0.0.1:{}", 42000 + i)));
+            pool.insert(key, template.clone());
+        }
+        let hot_key = (false, Some("socks5h://127.0.0.1:42000".to_string()));
+        let lru_key = (false, Some("socks5h://127.0.0.1:42001".to_string()));
+        assert!(
+            pool.get(&hot_key).is_some(),
+            "touching key 0 refreshes its recency"
+        );
+
+        let overflow_key = (false, Some("socks5h://127.0.0.1:42999".to_string()));
+        pool.insert(overflow_key.clone(), template.clone());
+        assert_eq!(pool.entries.len(), SCHEMA_CLIENTS_MAX);
+        assert!(
+            !pool.entries.contains_key(&lru_key),
+            "LRU key 1 should be evicted"
+        );
+        assert!(
+            pool.entries.contains_key(&hot_key),
+            "hot key 0 must stay warm"
+        );
+        assert!(
+            pool.entries.contains_key(&overflow_key),
+            "new key must be present"
+        );
+
+        // Microbenchmark: alternating between 31 hot keys + 2 churn keys (total 33 > MAX=32).
+        // Full-flush (`clear()` on cap) wipes all 32 entries every time a new key arrives,
+        // forcing repeated reqwest::Client rebuilds, whereas LRU only evicts 1 cold key.
+        let hot_keys: Vec<SchemaClientKey> = (0..(SCHEMA_CLIENTS_MAX - 1))
+            .map(|i| (false, Some(format!("socks5h://127.0.0.1:{}", 43000 + i))))
+            .collect();
+        let cold_a: SchemaClientKey = (false, Some("socks5h://127.0.0.1:43990".to_string()));
+        let cold_b: SchemaClientKey = (false, Some("socks5h://127.0.0.1:43991".to_string()));
+
+        // Baseline: full-flush cache (Iter-2 behavior)
+        let mut flush_cache: std::collections::HashMap<SchemaClientKey, reqwest::Client> =
+            std::collections::HashMap::new();
+        flush_cache.insert(cold_a.clone(), template.clone());
+        for k in &hot_keys {
+            flush_cache.insert(k.clone(), template.clone());
+        }
+
+        let mut flush_misses = 0usize;
+        let t_flush = std::time::Instant::now();
+        for round in 0..8 {
+            let churn = if round % 2 == 0 { &cold_b } else { &cold_a };
+            for k in &hot_keys {
+                if !flush_cache.contains_key(k) {
+                    flush_misses += 1;
+                    let c = build_schema_client_uncached(false, None).unwrap();
+                    if flush_cache.len() >= SCHEMA_CLIENTS_MAX {
+                        flush_cache.clear();
+                    }
+                    flush_cache.insert(k.clone(), c);
+                }
+            }
+            if !flush_cache.contains_key(churn) {
+                flush_misses += 1;
+                let c = build_schema_client_uncached(false, None).unwrap();
+                if flush_cache.len() >= SCHEMA_CLIENTS_MAX {
+                    flush_cache.clear();
+                }
+                flush_cache.insert(churn.clone(), c);
+            }
+        }
+        let flush_ns = t_flush.elapsed().as_nanos().max(1);
+
+        // New: bounded LRU pool (Iter-3 behavior)
+        let mut lru_pool = SchemaClientPool::default();
+        lru_pool.insert(cold_a.clone(), template.clone());
+        for k in &hot_keys {
+            lru_pool.insert(k.clone(), template.clone());
+        }
+
+        let mut lru_misses = 0usize;
+        let t_lru = std::time::Instant::now();
+        for round in 0..8 {
+            let churn = if round % 2 == 0 { &cold_b } else { &cold_a };
+            for k in &hot_keys {
+                if lru_pool.get(k).is_none() {
+                    lru_misses += 1;
+                    let c = build_schema_client_uncached(false, None).unwrap();
+                    lru_pool.insert(k.clone(), c);
+                }
+            }
+            if lru_pool.get(churn).is_none() {
+                lru_misses += 1;
+                let c = build_schema_client_uncached(false, None).unwrap();
+                lru_pool.insert(churn.clone(), c);
+            }
+        }
+        let lru_ns = t_lru.elapsed().as_nanos().max(1);
+        let speedup = flush_ns / lru_ns;
+        eprintln!(
+            "otto-brokers SchemaClientPool LRU vs full-flush (33 keys, 8 rounds): flush={flush_ns}ns ({flush_misses} rebuilds) lru={lru_ns}ns ({lru_misses} rebuilds) speedup={speedup}x"
+        );
+        assert!(flush_misses >= 200);
+        assert_eq!(
+            lru_misses, 8,
+            "only the 1 churn key per round should miss under LRU"
+        );
+        assert!(
+            speedup >= 10,
+            "expected >=10x speedup from LRU vs full-flush, got {speedup}x"
+        );
+    }
+
+    #[test]
+    fn subject_meta_cache_eviction_preserves_fresh_entries_under_churn() {
+        let reg = registry("http://unused.invalid");
+        let now = std::time::Instant::now();
+        let expired = now
+            .checked_sub(SUBJECTS_TTL + Duration::from_secs(5))
+            .unwrap_or(now);
+        // Populate with half expired, half fresh up to MAX_CACHED_SUBJECT_SUMMARIES.
+        for i in 0..MAX_CACHED_SUBJECT_SUMMARIES {
+            let ts = if i < MAX_CACHED_SUBJECT_SUMMARIES / 2 {
+                expired
+            } else {
+                now
+            };
+            reg.subject_meta_cache.insert(
+                format!("subj-{i:05}"),
+                (
+                    ts,
+                    SubjectSummaryMeta {
+                        version: 1,
+                        id: i as i32,
+                        schema_type: "AVRO".into(),
+                    },
+                ),
+            );
+        }
+        reg.evict_subject_meta_if_full("subj-incoming");
+        // Expired entries were swept; fresh entries survived without a full clear.
+        assert!(reg.subject_meta_cache.len() <= MAX_CACHED_SUBJECT_SUMMARIES / 2);
+        assert!(
+            reg.subject_meta_cache
+                .contains_key(&format!("subj-{:05}", MAX_CACHED_SUBJECT_SUMMARIES - 1)),
+            "fresh subject summaries must survive expired sweep"
+        );
+
+        // Now fill entirely with fresh entries and verify partial oldest-batch eviction.
+        reg.subject_meta_cache.clear();
+        for i in 0..MAX_CACHED_SUBJECT_SUMMARIES {
+            reg.subject_meta_cache.insert(
+                format!("fresh-{i:05}"),
+                (
+                    now,
+                    SubjectSummaryMeta {
+                        version: 1,
+                        id: i as i32,
+                        schema_type: "AVRO".into(),
+                    },
+                ),
+            );
+        }
+        reg.evict_subject_meta_if_full("fresh-overflow");
+        assert!(
+            reg.subject_meta_cache.len() < MAX_CACHED_SUBJECT_SUMMARIES
+                && reg.subject_meta_cache.len() >= (MAX_CACHED_SUBJECT_SUMMARIES * 3) / 4,
+            "expected partial batch eviction, retained {}",
+            reg.subject_meta_cache.len()
+        );
     }
 }

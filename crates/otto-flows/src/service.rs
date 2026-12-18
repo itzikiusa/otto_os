@@ -1373,20 +1373,28 @@ impl FlowsService {
         use sha2::{Digest, Sha256};
         let dir = self.evidence.join(run).join("attachments");
         let io = |e: std::io::Error| Error::Internal(format!("storing a flow attachment: {e}"));
+        if !decoded.is_empty() {
+            tokio::fs::create_dir_all(&dir).await.map_err(io)?;
+        }
         let mut out = Vec::with_capacity(decoded.len());
         for (n, (name, mime, bytes)) in decoded.into_iter().enumerate() {
-            tokio::fs::create_dir_all(&dir).await.map_err(io)?;
             let ext = mime.rsplit('/').next().unwrap_or("bin");
             let path = dir.join(format!("{n}.{ext}"));
-            tokio::fs::write(&path, &bytes).await.map_err(io)?;
+            otto_core::fs_atomic::write_atomic_async(&path, &bytes)
+                .await
+                .map_err(io)?;
+            let digest = Sha256::digest(&bytes);
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut sha256 = String::with_capacity(64);
+            for b in digest {
+                sha256.push(HEX[(b >> 4) as usize] as char);
+                sha256.push(HEX[(b & 0x0f) as usize] as char);
+            }
             out.push(FlowAttachment {
                 name: clip(&name.unwrap_or_default(), 255).to_string(),
                 mime,
                 bytes: bytes.len() as u64,
-                sha256: Sha256::digest(&bytes)
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect(),
+                sha256,
                 path: path.to_string_lossy().into_owned(),
             });
         }
@@ -1823,12 +1831,16 @@ fn resume_waiting(snap: &mut FlowRunSnapshot) -> bool {
 /// of its kind or command).
 fn validate_check(snap: &FlowRunSnapshot, check: &ThreadFlowCheck, commanded: bool) -> Result<()> {
     check_fields(check, commanded)?;
-    if check
-        .task_ids
-        .iter()
-        .any(|id| !snap.tasks.iter().any(|task| &task.id == id))
-    {
-        return Err(Error::Invalid("a linked task is outside this flow".into()));
+    if !check.task_ids.is_empty() {
+        let task_ids: std::collections::HashSet<&str> =
+            snap.tasks.iter().map(|t| t.id.as_str()).collect();
+        if check
+            .task_ids
+            .iter()
+            .any(|id| !task_ids.contains(id.as_str()))
+        {
+            return Err(Error::Invalid("a linked task is outside this flow".into()));
+        }
     }
     Ok(())
 }

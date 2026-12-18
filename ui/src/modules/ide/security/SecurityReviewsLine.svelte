@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDate } from '../../../lib/intlCache';
   import { listSecurityTargets } from '../../../lib/api/security-review';
   import { listFlowRuns } from '../../../lib/api/thread-flows';
   import type { SecurityTarget, ThreadFlowRun } from '../../../lib/api/types';
@@ -17,7 +18,7 @@
   let history = $state.raw<{ targets: SecurityTarget[]; runs: ThreadFlowRun[] } | null>(null);
   let error = $state<string | null>(null);
   const reviews = $derived(history ? reviewsForRoots(history.runs, history.targets, roots) : []);
-  const day = (d: string): string => new Date(d).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  const day = (d: string): string => formatDate(d, { day: 'numeric', month: 'short', year: 'numeric' });
 
   $effect(() => {
     const wid = workspaceId;

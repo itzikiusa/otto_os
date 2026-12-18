@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../lib/intlCache';
   import { announceShown } from '../../lib/announce.svelte';
   // One file's history, opened from a diff header's ⋯ menu (via `gitBridge`)
   // in History's Detail pane (its header carries the title and Close).
@@ -146,7 +147,10 @@
 
   /** "Restore this version": the working copy takes this commit's content;
    *  Undo restores it from the backup the daemon made first. */
+  let restoring = false;
   async function restore(c: CommitInfo): Promise<void> {
+    if (restoring) return;
+    restoring = true;
     const id = repoId, p = path;
     const post = (rev?: string) => api.post<{ backup_stash?: string | null }>(`/repos/${id}/restore-file`, { path: p, rev });
     try {
@@ -154,12 +158,14 @@
       toasts.push('success', `Restored ${p.split('/').pop()} from ${c.short_sha}`, 'Not staged or committed yet.', 10_000, { action: { label: 'Undo', run: async () => void (await post(r.backup_stash ?? undefined)) } });
     } catch (e) {
       toastError('Couldn’t restore the file', e);
+    } finally {
+      restoring = false;
     }
   }
 
   function when(date: string): string {
     const d = new Date(date);
-    return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
+    return Number.isNaN(d.getTime()) ? '' : formatDateTime(d);
   }
 
   function copySha(e: MouseEvent, c: CommitInfo): void {

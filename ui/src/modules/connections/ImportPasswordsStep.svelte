@@ -9,7 +9,7 @@
 
   let { rows }: { rows: Connection[] } = $props();
   let values = $state<Record<string, string>>({});
-  let saved = $state<Record<string, boolean>>({});
+  let saved = $state.raw<Record<string, boolean>>({});
   let busy = $state('');
 
   async function save(c: Connection): Promise<void> {

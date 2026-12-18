@@ -170,9 +170,18 @@ pub(crate) fn spawn_confirmable_child(
         .kill_on_drop(true);
     let mut child = command.spawn()?;
     let pid = child.id().unwrap_or(0);
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("piped stdin unavailable"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("piped stdout unavailable"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("piped stderr unavailable"))?;
 
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<StdinWrite>();
     tokio::spawn(async move {

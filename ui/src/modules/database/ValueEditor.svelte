@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Inline typed editor for ONE leaf value in the Vertical view: a kind picker
   // (pre-selected from the stored value) + the text input, validated per kind
   // on commit. Enter commits, Escape cancels, focus leaving the editor commits
@@ -7,6 +8,7 @@
   import { tick, untrack } from 'svelte';
   import type { DbEngine } from '../../lib/api/types';
   import type { TypedKind, TypedValue } from './edit-types';
+  import { safeJsonParseResult } from '../../lib/safeJson';
 
   interface Props {
     kind: TypedKind;
@@ -74,13 +76,11 @@
         if (!/^-?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(t)) return fail('a decimal number');
         return { kind, raw: t };
       case 'json': {
-        try {
-          const v: unknown = JSON.parse(t);
-          if (v === null || typeof v !== 'object') return fail('a JSON object or array');
-          return { kind, raw: JSON.stringify(v) };
-        } catch {
-          return fail('valid JSON');
-        }
+        const res = safeJsonParseResult<unknown>(t);
+        if (!res.ok) return fail('valid JSON');
+        const v = res.value;
+        if (v === null || typeof v !== 'object') return fail('a JSON object or array');
+        return { kind, raw: JSON.stringify(v) };
       }
       default:
         return { kind: 'string', raw };
@@ -105,7 +105,7 @@
     if (tv) finish(tv);
   }
   function onKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !isImeComposing(e)) {
       e.preventDefault();
       save();
     } else if (e.key === 'Escape') {

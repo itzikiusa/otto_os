@@ -6,6 +6,7 @@
 </script>
 
 <script lang="ts">
+  import { safeJsonParse } from '../../../lib/safeJson';
   // The CI/CD page's Argo CD provider console (DESIGN §8, mockups 6, phone 9
   // and 10; ../providers.ts — the page shell CiPage owns which connection is
   // selected and its switcher). Applications pane (ArgoAppList) and one
@@ -74,7 +75,7 @@
   let tab = $state<ArgoTab>('resources');
   let closed = $state.raw<string[]>([]);
   let listScroll = $state(0);
-  let tabScroll = $state<Partial<Record<ArgoTab, number>>>({});
+  let tabScroll = $state.raw<Partial<Record<ArgoTab, number>>>({});
   let logPod = $state<string | null>(null);
   let phoneApp = $state(false);
 
@@ -92,8 +93,9 @@
   // application's poller must not restart for that.
   const refKey = $derived(selApp ? JSON.stringify([connId, selApp.name, selApp.app_namespace ?? '']) : null);
   const ref = $derived.by<ArgoAppRef | null>(() => {
-    if (!refKey) return null;
-    const [connection, app, ns] = JSON.parse(refKey) as string[];
+    const parsed = safeJsonParse<string[] | null>(refKey, null);
+    if (!Array.isArray(parsed) || parsed.length < 3) return null;
+    const [connection, app, ns] = parsed;
     return { connection, app, ns: ns || undefined };
   });
   /** A sync or a rollout is moving: read the application more often. */

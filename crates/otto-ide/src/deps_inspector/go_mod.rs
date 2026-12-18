@@ -267,6 +267,7 @@ pub(super) async fn enrich_go_mod_updates(
         .env("CGO_ENABLED", "0")
         .env("GOFLAGS", "")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     for go_key in [
         "GOPRIVATE",

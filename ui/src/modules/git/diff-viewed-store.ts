@@ -11,6 +11,7 @@
 // hunks arrive and is re-checked then (`staleViewed`). A stat-only mark (older
 // builds, or ticked before the hunks loaded) still matches on its stat, so an
 // upgrade wipes no marks.
+import { safeJsonParseObject } from '../../lib/safeJson.ts';
 import type { FileDiff } from '../../lib/api/types';
 
 /** Change signature of one file's stat — the part every mark carries. */
@@ -77,8 +78,7 @@ function read(key: string): Record<string, string> {
     if (hit && hit.storage === ls && hit.raw === raw) return hit.rec;
     let rec: Record<string, string> = {};
     if (raw) {
-      const v: unknown = JSON.parse(raw);
-      if (v && typeof v === 'object' && !Array.isArray(v)) rec = v as Record<string, string>;
+      rec = safeJsonParseObject<Record<string, string>>(raw, {});
     }
     parsedCache.delete(key);
     parsedCache.set(key, { storage: ls, raw, rec });

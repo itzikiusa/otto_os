@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use sysinfo::{
@@ -40,6 +40,39 @@ impl Drop for OwnerLock {
         // `fileglob` refcount on this `O_CLOEXEC` descriptor before `execve`.
         let _ = self.0.unlock();
     }
+}
+
+/// Pooled loopback-only HTTP client for local collector readiness probes
+/// (`127.0.0.1`, `no_proxy`, 1s timeout). Isolated from the external archive
+/// download client.
+fn readiness_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(1))
+                .build()
+                .map_err(|e| format!("build collector readiness client: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Pooled external HTTP client for downloading pinned collector release
+/// archives (300s timeout). Kept strictly separate from the loopback readiness
+/// client.
+fn download_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(300))
+                .build()
+                .map_err(|e| format!("build collector download client: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 pub(crate) struct Collector {
@@ -126,16 +159,32 @@ impl Collector {
     /// `None` when the metrics endpoint is unreachable or exposes no exporter
     /// series yet (they appear after the first export attempt).
     pub async fn exporter_stats(&self, client: &reqwest::Client) -> Option<ExporterStats> {
-        let text = client
+        const MAX_METRICS_BYTES: usize = 4 * 1024 * 1024;
+        let mut resp = client
             .get(&self.metrics)
             .send()
             .await
             .ok()?
             .error_for_status()
-            .ok()?
-            .text()
-            .await
             .ok()?;
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_METRICS_BYTES as u64)
+        {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(
+            resp.content_length()
+                .map(|n| n.min(256 * 1024) as usize)
+                .unwrap_or(0),
+        );
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            if buf.len().saturating_add(chunk.len()) > MAX_METRICS_BYTES {
+                return None;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&buf);
         parse_exporter_stats(&text)
     }
     /// SIGTERM first so the collector drains its sending queue into
@@ -233,7 +282,8 @@ impl Collector {
             }}
         });
         let path = dir.join("collector.json");
-        tokio::fs::write(&path, serde_json::to_vec(&config)?).await?;
+        let bytes = serde_json::to_vec(&config)?;
+        write_atomic_async(&path, &bytes).await?;
         let log = open_log(dir).await?;
         let child = Command::new(bin)
             .arg("--config")
@@ -256,10 +306,7 @@ impl Collector {
             health: format!("http://127.0.0.1:{health_port}"),
             metrics: format!("http://127.0.0.1:{metrics_port}/metrics"),
         };
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(1))
-            .build()?;
+        let client = readiness_client()?;
         for _ in 0..60 {
             if !collector.alive() {
                 bail!("collector exited before readiness; verify the local ClickHouse engine is available");
@@ -278,6 +325,68 @@ impl Collector {
         bail!("collector readiness timed out")
     }
 }
+/// Write `bytes` atomically to `path` via a unique sibling temp file opened
+/// with `create_new(true)` + mode `0o600` (symlink-safe, zero `0o666` race
+/// window), `sync_all`, and `rename`, executed in a single `spawn_blocking` hop.
+pub(crate) async fn write_atomic_async(path: &Path, bytes: &[u8]) -> Result<()> {
+    let path = path.to_path_buf();
+    let owned = bytes.to_vec();
+    tokio::task::spawn_blocking(move || write_atomic_sync(&path, &owned))
+        .await
+        .context("atomic write worker panicked")?
+}
+
+fn write_atomic_sync(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("atomic write: {} has no parent dir", path.display()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("atomic write: {} has no file name", path.display()))?
+        .to_string_lossy();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.otto-tmp-{}-{seq}", std::process::id()));
+
+    let open_tmp = |p: &Path| -> std::io::Result<std::fs::File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(p)
+    };
+
+    let mut file = match open_tmp(&tmp) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create dir {}", parent.display()))?;
+            }
+            open_tmp(&tmp).with_context(|| format!("create temp file {}", tmp.display()))?
+        }
+        Err(e) => return Err(e).with_context(|| format!("create temp file {}", tmp.display())),
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("commit {} -> {}", tmp.display(), path.display()));
+    }
+    Ok(())
+}
+
 /// `telemetry/collector.log`, rotated to `collector.log.1` once it exceeds
 /// [`LOG_LIMIT`]; at most two bounded files ever exist.
 async fn open_log(dir: &Path) -> Result<std::fs::File> {
@@ -288,14 +397,17 @@ async fn open_log(dir: &Path) -> Result<std::fs::File> {
     {
         tokio::fs::rename(&path, dir.join("collector.log.1")).await?;
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path).context("open collector log")
+    tokio::task::spawn_blocking(move || {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path).context("open collector log")
+    })
+    .await?
 }
 /// Copy-truncate `path` once it passes `cap`: its contents replace
 /// `<name>.1` and the live file is cut to zero IN PLACE. The child holds an
@@ -402,12 +514,10 @@ async fn install(dir: &Path) -> Result<std::path::PathBuf> {
         }
     }
     let archive = install_dir.join("download.tar.gz");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()?;
+    let client = download_client()?;
     let url = format!("https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v{VERSION}/otelcol-contrib_{VERSION}_{platform}.tar.gz");
     download_and_extract_archive(
-        &client,
+        client,
         &url,
         &install_dir,
         &archive,
@@ -491,7 +601,7 @@ async fn download_and_extract_archive(
     }
     let path = bin.to_path_buf();
     let digest = tokio::task::spawn_blocking(move || hash_file(&path)).await??;
-    tokio::fs::write(stamp, digest).await?;
+    write_atomic_async(stamp, digest.as_bytes()).await?;
     tokio::fs::remove_file(archive).await?;
     cleanup.disarm();
     Ok(())
@@ -928,5 +1038,58 @@ mod archive_cleanup_tests {
         let (p1, p2, p3) = three_ports().expect("bind 3 ephemeral ports");
         assert!(p1 != 0 && p2 != 0 && p3 != 0);
         assert!(p1 != p2 && p2 != p3 && p1 != p3);
+    }
+
+    #[test]
+    fn pooled_readiness_client_reuses_and_beats_per_call_build() {
+        let _ = readiness_client().expect("warm readiness client");
+        const ITERS: usize = 64;
+        let t_uncached = Instant::now();
+        for _ in 0..ITERS {
+            let c = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(1))
+                .build()
+                .unwrap();
+            std::hint::black_box(c);
+        }
+        let uncached_ns = t_uncached.elapsed().as_nanos().max(1);
+
+        let t_pooled = Instant::now();
+        for _ in 0..ITERS {
+            let c = readiness_client().unwrap().clone();
+            std::hint::black_box(c);
+        }
+        let pooled_ns = t_pooled.elapsed().as_nanos().max(1);
+        assert!(
+            pooled_ns < uncached_ns,
+            "pooled client ({pooled_ns}ns) should be dramatically faster than uncached ({uncached_ns}ns)"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_atomic_async_sets_0600_and_cleans_up_temp_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("collector.json");
+        write_atomic_async(&target, b"{\"ok\":true}").await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"ok\":true}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Renaming onto a directory must fail and remove the staging temp file.
+        let occupied = dir.path().join("occupied");
+        std::fs::create_dir_all(&occupied).unwrap();
+        assert!(write_atomic_async(&occupied, b"x").await.is_err());
+        let mut rd = tokio::fs::read_dir(dir.path()).await.unwrap();
+        let mut leftover = false;
+        while let Some(e) = rd.next_entry().await.unwrap() {
+            if e.file_name().to_string_lossy().contains(".otto-tmp-") {
+                leftover = true;
+            }
+        }
+        assert!(!leftover, "staging temp file must be cleaned up on error");
     }
 }

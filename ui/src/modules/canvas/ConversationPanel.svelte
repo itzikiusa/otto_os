@@ -9,6 +9,7 @@
   import { announce, announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
+  import { downloadBlob } from '../../lib/downloadBlob';
   import LiveWorkingDot from '../../lib/components/LiveWorkingDot.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
@@ -182,7 +183,7 @@
     void loadHistory();
   }
 
-  let replacedDraftBackup = $state<{ sceneId: string; source: string; title: string } | null>(null);
+  let replacedDraftBackup = $state.raw<{ sceneId: string; source: string; title: string } | null>(null);
   const currentHasLocalDraft = $derived(
     !!canvas.currentId && (canvas.dirty || !!canvas.docSaveErrors[canvas.currentId]),
   );
@@ -191,13 +192,7 @@
     const src = replacedDraftBackup?.source ?? canvas.source;
     if (!src) return;
     const title = (replacedDraftBackup?.title ?? canvas.scene?.title ?? 'canvas').replace(/[^\w.-]+/g, '-');
-    const blob = new Blob([src], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${title}-draft-backup.txt`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadBlob(new Blob([src], { type: 'text/plain;charset=utf-8' }), `${title}-draft-backup.txt`);
   }
 
   async function applyRestore(vid: string): Promise<void> {

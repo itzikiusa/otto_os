@@ -1,6 +1,7 @@
 <script module lang="ts">
-  const PRQ_COLLATOR = new Intl.Collator();
-  const PRQ_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  import { getCollator, getDateTimeFormat } from '../../../lib/intlCache';
+  const PRQ_COLLATOR = getCollator();
+  const PRQ_FULL_FMT = getDateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
   const fmtPrqTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : PRQ_FULL_FMT.format(d); };
 </script>
 

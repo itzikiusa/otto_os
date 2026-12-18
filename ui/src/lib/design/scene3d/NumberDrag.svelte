@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../safeNum';
   // Numeric field with studio-style scrubbing: drag horizontally on the label to
   // change the value by `step` per pixel (⇧ ×10, ⌥ ×0.1), or type into the input.
   // Emits `onchange(value)` live during the drag (the caller is undebounced by
@@ -51,7 +52,7 @@
     if (v !== value) onchange(v);
   }
   function onKey(e: KeyboardEvent): void {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !isImeComposing(e)) {
       e.preventDefault();
       (e.currentTarget as HTMLInputElement).blur();
     } else if (e.key === 'Escape') {

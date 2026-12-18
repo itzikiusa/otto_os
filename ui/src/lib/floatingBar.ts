@@ -1,3 +1,4 @@
+import { safeJsonParseResult } from './safeJson.ts';
 // Pure helpers for the floating "Type or speak… ⌘K" bar (FloatingBar.svelte,
 // layout.md §7): spaces + their persistence, the result rows (commands, the
 // "Ask Otto" row, search hits), key handling and when the in-app pill shows.
@@ -127,11 +128,9 @@ function normalizeSpace(raw: unknown, i: number): BarSpace {
 export function parseSpaces(raw: string | null): BarSpaces {
   if (!raw) return defaultSpaces();
   let v: unknown;
-  try {
-    v = JSON.parse(raw);
-  } catch {
-    return defaultSpaces();
-  }
+  const parsed = safeJsonParseResult(raw);
+  if (!parsed.ok) return defaultSpaces();
+  v = parsed.value;
   if (!v || typeof v !== 'object') return defaultSpaces();
   const r = v as Record<string, unknown>;
   const list = Array.isArray(r.spaces) ? r.spaces : [];

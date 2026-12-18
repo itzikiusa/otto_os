@@ -92,7 +92,7 @@ struct SaveAutonomyReq {
 
 fn clean_text(raw: &str, what: &str) -> Result<String, ApiError> {
     let t = raw.trim();
-    if t.chars().count() > MAX_TEXT_CHARS {
+    if t.chars().nth(MAX_TEXT_CHARS).is_some() {
         return Err(ApiError(Error::Invalid(format!(
             "{what} is longer than {MAX_TEXT_CHARS} characters"
         ))));
@@ -117,7 +117,12 @@ fn merge_autonomy(mut cfg: AgentAutonomy, req: SaveAutonomyReq) -> Result<AgentA
                 "at most {MAX_GOALS} standing goals"
             ))));
         }
-        let mut next = Vec::new();
+        let existing_last_run: std::collections::HashMap<&str, Option<&str>> = cfg
+            .goals
+            .iter()
+            .map(|o| (o.id.as_str(), o.last_run_at.as_deref()))
+            .collect();
+        let mut next = Vec::with_capacity(goals.len());
         for g in goals {
             let text = clean_text(&g.text, "a goal")?;
             if text.is_empty() {
@@ -126,11 +131,10 @@ fn merge_autonomy(mut cfg: AgentAutonomy, req: SaveAutonomyReq) -> Result<AgentA
             let id =
                 g.id.filter(|i| !i.trim().is_empty())
                     .unwrap_or_else(otto_core::new_id);
-            let last_run_at = cfg
-                .goals
-                .iter()
-                .find(|o| o.id == id)
-                .and_then(|o| o.last_run_at.clone());
+            let last_run_at = existing_last_run
+                .get(id.as_str())
+                .and_then(|v| *v)
+                .map(str::to_string);
             next.push(StandingGoal {
                 id,
                 text,
@@ -146,7 +150,7 @@ fn merge_autonomy(mut cfg: AgentAutonomy, req: SaveAutonomyReq) -> Result<AgentA
                 "at most {MAX_RULES} rules"
             ))));
         }
-        let mut next = Vec::new();
+        let mut next = Vec::with_capacity(rules.len());
         for r in rules {
             let text = clean_text(&r.text, "a rule")?;
             if text.is_empty() {
@@ -284,25 +288,37 @@ async fn activity(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Value>> {
     let agent = load(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
-    let (current, runs) = if q.runs.unwrap_or(true) {
-        let mut runs = agents(&ctx)
-            .list_runs_for_feed(&id, 20)
-            .await
-            .map_err(ApiError)?;
-        for r in &mut runs {
-            clip_in_place(&mut r.summary, ACTIVITY_SUMMARY_CLIP);
-        }
-        (
-            runs.iter().find(|r| r.status == "running").cloned(),
-            Some(runs),
-        )
-    } else {
-        let mut cur = agents(&ctx).running_run(&id).await.map_err(ApiError)?;
-        if let Some(r) = cur.as_mut() {
-            clip_in_place(&mut r.summary, ACTIVITY_SUMMARY_CLIP);
-        }
-        (cur, None)
-    };
+    let waiting = crate::personal_agent_activity::waiting_approval_ids(&id);
+    let ((current, runs), raw_approvals) = tokio::try_join!(
+        async {
+            if q.runs.unwrap_or(true) {
+                let mut runs = agents(&ctx)
+                    .list_runs_for_feed(&id, 20)
+                    .await
+                    .map_err(ApiError)?;
+                for r in &mut runs {
+                    clip_in_place(&mut r.summary, ACTIVITY_SUMMARY_CLIP);
+                }
+                Ok::<_, ApiError>((
+                    runs.iter().find(|r| r.status == "running").cloned(),
+                    Some(runs),
+                ))
+            } else {
+                let mut cur = agents(&ctx).running_run(&id).await.map_err(ApiError)?;
+                if let Some(r) = cur.as_mut() {
+                    clip_in_place(&mut r.summary, ACTIVITY_SUMMARY_CLIP);
+                }
+                Ok((cur, None))
+            }
+        },
+        async {
+            ctx.mcp
+                .approvals()
+                .personal_agent_activity_approvals(&agent.workspace_id, &id, &waiting)
+                .await
+                .map_err(ApiError)
+        },
+    )?;
     let session_status = match current.as_ref().and_then(|r| r.session_id.as_ref()) {
         Some(sid) => match ctx.agent_runtime.get(sid).await {
             Ok(s) => Some(json!(s.status)),
@@ -322,12 +338,7 @@ async fn activity(
         Some(after) => crate::personal_agent_activity::recent_after(&id, after, 200),
         None => crate::personal_agent_activity::recent(&id, 100),
     };
-    let waiting = crate::personal_agent_activity::waiting_approval_ids(&id);
-    let approvals: Vec<_> = ctx
-        .mcp
-        .approvals()
-        .personal_agent_activity_approvals(&agent.workspace_id, &id, &waiting)
-        .await?
+    let approvals: Vec<_> = raw_approvals
         .into_iter()
         .map(|a| {
             json!({
@@ -361,10 +372,7 @@ fn clip_in_place(s: &mut String, max: usize) {
     if s.len() <= max {
         return;
     }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = s.floor_char_boundary(max);
     s.truncate(end);
     s.push('…');
 }

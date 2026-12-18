@@ -17,6 +17,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
+  import { getCollator } from '../../lib/intlCache';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -32,7 +33,7 @@
 
   // ── Add/Edit form (shared modal) ────────────────────────────────────────
   let formOpen = $state(false);
-  let editing: BrowserCredential | null = $state(null);
+  let editing: BrowserCredential | null = $state.raw(null);
   let fDomain = $state('');
   let fUsername = $state('');
   let fPassword = $state('');
@@ -44,7 +45,7 @@
   /** The one credential whose password is currently shown, plus the value
    *  itself — cleared on dismiss or after 30 s so it doesn't linger in DOM. */
   const REVEAL_AUTO_HIDE_MS = 30_000;
-  let revealed: { id: string; password: string } | null = $state(null);
+  let revealed: { id: string; password: string } | null = $state.raw(null);
   let revealingId: string | null = $state(null);
   let revealTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -109,7 +110,7 @@
 
   /** Field errors shown inline under each field (components.md: never a
    *  toast for a field error); a field's entry clears when it is edited. */
-  let fieldErrors = $state<Partial<Record<'domain' | 'username' | 'password', string>>>({});
+  let fieldErrors = $state.raw<Partial<Record<'domain' | 'username' | 'password', string>>>({});
 
   async function save(): Promise<void> {
     const errs: typeof fieldErrors = {};
@@ -137,8 +138,9 @@
           allow_agent_use: fAllowAgentUse,
           notes: fNotes,
         });
+        const col = getCollator();
         creds = [...creds, created].sort(
-          (a, b) => a.domain.localeCompare(b.domain) || a.username.localeCompare(b.username),
+          (a, b) => col.compare(a.domain, b.domain) || col.compare(a.username, b.username),
         );
         toasts.success('Credential saved', `${created.domain} · ${created.username}`);
       }

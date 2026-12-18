@@ -335,9 +335,13 @@ impl DockerClient {
         if project_trimmed.is_empty() {
             return Err(Error::Invalid("project name cannot be empty".into()));
         }
-        let filter_json = serde_json::to_string(&json!({
-            "label": [format!("com.docker.compose.project={project_trimmed}")]
-        }))?;
+        #[derive(serde::Serialize)]
+        struct LabelFilter {
+            label: [String; 1],
+        }
+        let filter_json = serde_json::to_string(&LabelFilter {
+            label: [format!("com.docker.compose.project={project_trimmed}")],
+        })?;
         let path = format!(
             "{API_PREFIX}/containers/json?all=true&filters={}",
             encode_query_component(&filter_json)
@@ -380,16 +384,21 @@ impl DockerClient {
             .collect()
             .await;
 
-        let mut succeeded = Vec::new();
+        let mut succeeded = Vec::with_capacity(outcomes.len());
         let mut failed = Vec::new();
         for (id, name, res) in outcomes {
             match res {
                 Ok(_) => succeeded.push(id),
-                Err(err) => failed.push(StackActionFailure {
-                    id,
-                    name,
-                    error: err.to_string(),
-                }),
+                Err(err) => {
+                    if matches!(err, Error::Internal(_)) {
+                        tracing::error!(container_id = %id, action = %action, error = %err, "stack action internal error");
+                    }
+                    failed.push(StackActionFailure {
+                        id,
+                        name,
+                        error: err.public_message(),
+                    });
+                }
             }
         }
         Ok(StackActionResp {
@@ -427,7 +436,8 @@ impl DockerClient {
                     "since timestamp must be non-negative, got {ts}"
                 )));
             }
-            path.push_str(&format!("&since={ts}"));
+            use std::fmt::Write as _;
+            let _ = write!(path, "&since={ts}");
         }
         let mut collector = TailLogCollector::new(timestamps, capped_tail as usize, MAX_LOGS_BODY);
         let eof_reached = self
@@ -649,7 +659,9 @@ pub fn validate_container_name(name: &str) -> Result<()> {
         return Err(Error::Invalid("container name is empty or too long".into()));
     }
     let mut chars = name.chars();
-    let first = chars.next().unwrap();
+    let Some(first) = chars.next() else {
+        return Err(Error::Invalid("container name is empty or too long".into()));
+    };
     if !first.is_ascii_alphanumeric() {
         return Err(Error::Invalid(
             "container name must start with an alphanumeric character".into(),

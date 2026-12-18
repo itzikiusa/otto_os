@@ -3,6 +3,7 @@
   // Reads theme colours from CSS custom properties at draw time so light,
   // dark, Pro Dark, Warm and custom accent schemes stay token-consistent.
   import { onDestroy } from 'svelte';
+  import { createDimensionGuard, createRafCoalescer } from '../../../lib/rafCoalesce';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { formatDurationMs } from './ttsPresets';
@@ -22,7 +23,7 @@
   let loop = $state(false);
   let currentSec = $state(0);
   let durationSec = $state(0);
-  let peaks = $state<number[]>([]);
+  let peaks = $state.raw<number[]>([]);
   let decoding = $state(false);
   let decodeError = $state<string | null>(null);
   let playbackError = $state<string | null>(null);
@@ -235,13 +236,13 @@
     if (!el) return;
     refreshCanvasMetrics();
     draw();
-    const ro =
-      typeof ResizeObserver !== 'undefined'
-        ? new ResizeObserver(() => {
-            refreshCanvasMetrics();
-            draw();
-          })
-        : null;
+    const sizeChanged = createDimensionGuard();
+    const scheduleDraw = createRafCoalescer(() => {
+      if (!sizeChanged(el.clientWidth, el.clientHeight, window.devicePixelRatio || 1)) return;
+      refreshCanvasMetrics();
+      draw();
+    });
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleDraw) : null;
     ro?.observe(el);
     const io =
       typeof IntersectionObserver !== 'undefined'
@@ -278,6 +279,7 @@
         : null;
     mo?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class', 'style'] });
     return () => {
+      scheduleDraw.cancel();
       ro?.disconnect();
       io?.disconnect();
       mo?.disconnect();

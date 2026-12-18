@@ -42,10 +42,14 @@ impl TriggerOutcome {
             return None;
         };
         let line = reason.lines().next().unwrap_or("").trim();
-        Some(if line.chars().count() > DETAIL_CAP {
-            format!("{}…", line.chars().take(DETAIL_CAP).collect::<String>())
-        } else {
-            line.to_string()
+        Some(match line.char_indices().nth(DETAIL_CAP) {
+            Some((end, _)) => {
+                let mut out = String::with_capacity(end + '…'.len_utf8());
+                out.push_str(&line[..end]);
+                out.push('…');
+                out
+            }
+            None => line.to_string(),
         })
     }
 }

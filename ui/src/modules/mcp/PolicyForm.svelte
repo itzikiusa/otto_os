@@ -8,6 +8,7 @@
   import { untrack } from 'svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { announce } from '../../lib/announce.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import { mcpCpApi } from '../../lib/api/mcp';
@@ -70,12 +71,12 @@
     let match: unknown = {};
     matchError = null;
     if (matchText.trim()) {
-      try {
-        match = JSON.parse(matchText);
-      } catch (e) {
-        matchError = `Match must be valid JSON: ${loadErrorText(e)}`;
+      const res = safeJsonParseResult<unknown>(matchText);
+      if (!res.ok) {
+        matchError = `Match must be valid JSON: ${loadErrorText(res.error)}`;
         return;
       }
+      match = res.value;
     }
     if (match === null || Array.isArray(match) || typeof match !== 'object') {
       matchError = `Match must be a JSON object. Allowed keys: ${matchKeysText}.`;

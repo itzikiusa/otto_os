@@ -1,5 +1,6 @@
 <script lang="ts">
-  const POD_HTTP_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../lib/intlCache';
+  const POD_HTTP_COLLATOR = getCollator();
   import SideSection from '../../lib/components/side/SideSection.svelte';
   import { listNav } from '../../lib/components/side/listNav';
   import { announce, announceShown } from '../../lib/announce.svelte';
@@ -364,7 +365,7 @@
         {#each METHODS as m (m)}<option value={m}>{m}</option>{/each}
       </select>
       <input class="input port mono" type="number" min="1" max="65535" bind:value={port} aria-label="Container port" title="Container port" />
-      <input dir="ltr" class="input path mono" bind:value={path} placeholder="/actuator/health" aria-label="Path" data-testid="k8s-pod-http-path" onkeydown={(e) => { if (e.key === 'Enter') void run(); }} />
+      <input dir="ltr" class="input path mono" bind:value={path} placeholder="/actuator/health" aria-label="Path" data-testid="k8s-pod-http-path" onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) void run(); }} />
     </div>
 
     {#if varNames.length}

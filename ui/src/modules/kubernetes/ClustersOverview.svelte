@@ -43,7 +43,7 @@
     ]),
   );
   let k9sSheet = $state(false);
-  let testing: Record<string, boolean> = $state({});
+  let testing: Record<string, boolean> = $state.raw({});
   const removingIds = new Set<string>();
   let destroyed = false;
   $effect(() => () => {

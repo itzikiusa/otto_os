@@ -10,6 +10,7 @@
   import { confirmer } from '../../../lib/confirm.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
+  import { safeJsonClone } from '../../../lib/safeJson';
   import FlowPresetEditor from './FlowPresetEditor.svelte';
   import { clonePreset, isChord, normalizeShortcut, presetIcon, shortcutLabel, shortcutProblem } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
@@ -50,7 +51,7 @@
   });
 
   function open(p: FlowPreset): void {
-    const copy = JSON.parse(JSON.stringify(p)) as FlowPreset;
+    const copy = safeJsonClone(p);
     draft = copy;
     original = JSON.stringify(copy);
   }

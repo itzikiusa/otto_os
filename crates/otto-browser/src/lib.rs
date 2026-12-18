@@ -112,16 +112,21 @@ pub struct FallbackEngine {
 /// metadata addresses) plus its bounded, re-validating redirect policy (which
 /// also refuses IP-literal hops). The caller still vets the initial URL.
 fn guarded_client() -> reqwest::Client {
-    otto_netguard::guarded_client_builder()
-        .build()
-        .unwrap_or_else(|_| {
-            // Never expected (no TLS/proxy config that can fail); stay guarded
-            // on redirects even then.
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            otto_netguard::guarded_client_builder()
                 .build()
-                .unwrap_or_default()
+                .unwrap_or_else(|_| {
+                    // Never expected (no TLS/proxy config that can fail); keep
+                    // both GuardedResolver and no-redirect policy active even then.
+                    otto_netguard::guarded_client_builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .unwrap_or_default()
+                })
         })
+        .clone()
 }
 
 impl FallbackEngine {

@@ -2619,8 +2619,11 @@ fn output_format_sql(sql: &str, format: &str) -> String {
                     let mut column = 1u64;
                     for (offset, ch) in sql.char_indices() {
                         if line == name.span.start.line && column == name.span.start.column {
-                            let end = offset + name.token.to_string().len();
-                            return format!("{}{format}{}", &sql[..offset], &sql[end..]);
+                            let end = offset.saturating_add(name.token.to_string().len());
+                            if let Some(tail) = sql.get(end..) {
+                                return format!("{}{format}{tail}", &sql[..offset]);
+                            }
+                            break;
                         }
                         if ch == '\n' {
                             line += 1;
@@ -2698,12 +2701,17 @@ impl Driver for ClickhouseDriver {
                     server_version: version,
                 })
             }
-            Err(e) => Ok(TestResult {
-                ok: false,
-                latency_ms: None,
-                message: e.to_string(),
-                server_version: None,
-            }),
+            Err(e) => {
+                if matches!(e, otto_core::Error::Internal(_)) {
+                    tracing::error!(error = %e, "clickhouse connection test internal error");
+                }
+                Ok(TestResult {
+                    ok: false,
+                    latency_ms: None,
+                    message: e.public_message(),
+                    server_version: None,
+                })
+            }
         }
     }
 
@@ -2749,32 +2757,36 @@ impl Driver for ClickhouseDriver {
         req: &ObjectSearchReq,
     ) -> Result<ObjectSearchResult> {
         // `system.tables` is a single cheap catalog read covering every database.
+        use std::fmt::Write as _;
         let limit = req.capped();
-        let mut sql = format!(
+        let escaped_q = esc(&req.q);
+        let mut sql = String::with_capacity(280 + escaped_q.len().saturating_mul(2));
+        let _ = write!(
+            sql,
             "SELECT database, name, engine FROM system.tables \
-             WHERE positionCaseInsensitive(name, '{}') > 0 \
-             AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')",
-            esc(&req.q)
+             WHERE positionCaseInsensitive(name, '{escaped_q}') > 0 \
+             AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')"
         );
         if !req.all_schemas() {
-            sql.push_str(&format!(
+            let _ = write!(
+                sql,
                 " AND database = '{}'",
                 esc(req.schema.as_deref().unwrap_or(""))
-            ));
+            );
         }
         // Relevance (C-316): names that start with the term, then the shortest
         // (an exact match first), so the cap keeps the best hits.
-        sql.push_str(&format!(
-            " ORDER BY startsWith(lowerUTF8(name), lowerUTF8('{}')) DESC, lengthUTF8(name), name, \
+        let _ = write!(
+            sql,
+            " ORDER BY startsWith(lowerUTF8(name), lowerUTF8('{escaped_q}')) DESC, lengthUTF8(name), name, \
              database LIMIT {}",
-            esc(&req.q),
             limit + 1
-        ));
+        );
         let rows = self.query_rows(cfg, &sql).await?;
 
         let truncated = rows.data.len() > limit;
         let mut schemas: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut hits = Vec::new();
+        let mut hits = Vec::with_capacity(rows.data.len().min(limit));
         for row in rows.data.iter().take(limit) {
             let db = row.first().and_then(Value::as_str).unwrap_or("");
             let name = row.get(1).and_then(Value::as_str).unwrap_or("");
@@ -3724,17 +3736,20 @@ impl BodyDecoder {
     }
 
     fn for_encoding(encoding: Option<&str>) -> Result<Self> {
-        match encoding.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
-            None | Some("") | Some("identity") => Ok(Self::Identity),
-            Some("zstd") => Ok(Self::Zstd {
+        let trimmed = encoding.map(str::trim).unwrap_or("");
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("identity") {
+            Ok(Self::Identity)
+        } else if trimmed.eq_ignore_ascii_case("zstd") {
+            Ok(Self::Zstd {
                 dec: Box::new(zstd::stream::raw::Decoder::new().map_err(|e| {
                     otto_core::Error::Internal(format!("clickhouse: zstd decoder: {e}"))
                 })?),
                 window: vec![0u8; ZSTD_WINDOW],
-            }),
-            Some(other) => Err(otto_core::Error::Upstream(format!(
-                "clickhouse: unsupported response encoding '{other}'"
-            ))),
+            })
+        } else {
+            Err(otto_core::Error::Upstream(format!(
+                "clickhouse: unsupported response encoding '{trimmed}'"
+            )))
         }
     }
 
@@ -3794,198 +3809,10 @@ fn capped_sql(sql: &str, max_rows: Option<usize>) -> String {
     }
 }
 
-// --- Static completion sources ----------------------------------------------
+// --- Static completion sources & submodules ---------------------------------
 
-/// ClickHouse SQL keywords / clause heads.
-const KEYWORDS: &[&str] = &[
-    "SELECT",
-    "DISTINCT",
-    "FROM",
-    "PREWHERE",
-    "WHERE",
-    "GROUP BY",
-    "HAVING",
-    "ORDER BY",
-    "LIMIT",
-    "OFFSET",
-    "LIMIT BY",
-    "WITH",
-    "WITH TOTALS",
-    "WITH ROLLUP",
-    "WITH CUBE",
-    "UNION ALL",
-    "UNION DISTINCT",
-    "INTERSECT",
-    "EXCEPT",
-    "JOIN",
-    "INNER JOIN",
-    "LEFT JOIN",
-    "RIGHT JOIN",
-    "FULL JOIN",
-    "CROSS JOIN",
-    "ANY JOIN",
-    "ALL JOIN",
-    "ASOF JOIN",
-    "ARRAY JOIN",
-    "LEFT ARRAY JOIN",
-    "ON",
-    "USING",
-    "AS",
-    "AND",
-    "OR",
-    "NOT",
-    "IN",
-    "GLOBAL IN",
-    "BETWEEN",
-    "LIKE",
-    "ILIKE",
-    "IS NULL",
-    "IS NOT NULL",
-    "CASE",
-    "WHEN",
-    "THEN",
-    "ELSE",
-    "END",
-    "ASC",
-    "DESC",
-    "NULLS FIRST",
-    "NULLS LAST",
-    "SETTINGS",
-    "FORMAT",
-    "SAMPLE",
-    "FINAL",
-    "INSERT INTO",
-    "VALUES",
-    "SELECT *",
-    "CREATE TABLE",
-    "CREATE DATABASE",
-    "CREATE VIEW",
-    "CREATE MATERIALIZED VIEW",
-    "ATTACH",
-    "DETACH",
-    "ALTER TABLE",
-    "DROP TABLE",
-    "DROP DATABASE",
-    "RENAME TABLE",
-    "TRUNCATE TABLE",
-    "OPTIMIZE TABLE",
-    "ENGINE",
-    "PARTITION BY",
-    "PRIMARY KEY",
-    "ORDER BY",
-    "TTL",
-    "SHOW DATABASES",
-    "SHOW TABLES",
-    "SHOW CREATE TABLE",
-    "DESCRIBE TABLE",
-    "EXPLAIN",
-    "SYSTEM",
-    "USE",
-];
-
-/// ClickHouse builtin functions with a short signature/summary.
-const FUNCTIONS: &[(&str, &str)] = &[
-    ("count", "count() / count(expr) — number of rows"),
-    ("countIf", "countIf(cond) — count where cond"),
-    ("countDistinct", "countDistinct(expr) — alias for uniqExact"),
-    ("sum", "sum(expr) — total"),
-    ("sumIf", "sumIf(expr, cond) — conditional sum"),
-    ("avg", "avg(expr) — mean"),
-    ("avgIf", "avgIf(expr, cond) — conditional mean"),
-    ("min", "min(expr)"),
-    ("max", "max(expr)"),
-    ("any", "any(expr) — first encountered value"),
-    ("anyLast", "anyLast(expr) — last encountered value"),
-    ("argMin", "argMin(arg, val) — arg of the minimum val"),
-    ("argMax", "argMax(arg, val) — arg of the maximum val"),
-    ("uniq", "uniq(expr) — approximate distinct count"),
-    ("uniqExact", "uniqExact(expr) — exact distinct count"),
-    ("uniqCombined", "uniqCombined(expr) — distinct count"),
-    ("quantile", "quantile(level)(expr) — approximate quantile"),
-    ("quantiles", "quantiles(l1, l2, ...)(expr)"),
-    ("quantileExact", "quantileExact(level)(expr)"),
-    ("median", "median(expr) — quantile(0.5)"),
-    ("stddevPop", "stddevPop(expr)"),
-    ("stddevSamp", "stddevSamp(expr)"),
-    ("varPop", "varPop(expr)"),
-    ("varSamp", "varSamp(expr)"),
-    ("groupArray", "groupArray(expr) — values into an array"),
-    (
-        "groupUniqArray",
-        "groupUniqArray(expr) — distinct values array",
-    ),
-    ("groupArrayInsertAt", "groupArrayInsertAt(x, pos)"),
-    ("arrayJoin", "arrayJoin(arr) — unfold an array into rows"),
-    ("arrayMap", "arrayMap(func, arr)"),
-    ("arrayFilter", "arrayFilter(func, arr)"),
-    ("arraySum", "arraySum(arr)"),
-    ("arrayCount", "arrayCount(func, arr)"),
-    ("arrayElement", "arrayElement(arr, n) — arr[n]"),
-    ("has", "has(arr, elem) — array contains element"),
-    ("hasAll", "hasAll(arr, subset)"),
-    ("hasAny", "hasAny(arr, set)"),
-    ("indexOf", "indexOf(arr, x)"),
-    ("length", "length(x) — array/string length"),
-    ("empty", "empty(x)"),
-    ("notEmpty", "notEmpty(x)"),
-    ("toDate", "toDate(x) — cast to Date"),
-    ("toDateTime", "toDateTime(x) — cast to DateTime"),
-    ("toDateTime64", "toDateTime64(x, precision)"),
-    ("toStartOfDay", "toStartOfDay(dt)"),
-    ("toStartOfHour", "toStartOfHour(dt)"),
-    ("toStartOfMinute", "toStartOfMinute(dt)"),
-    ("toStartOfMonth", "toStartOfMonth(d)"),
-    ("toStartOfWeek", "toStartOfWeek(d)"),
-    ("toStartOfYear", "toStartOfYear(d)"),
-    ("toYYYYMM", "toYYYYMM(d)"),
-    ("toYear", "toYear(d)"),
-    ("toMonth", "toMonth(d)"),
-    ("toDayOfMonth", "toDayOfMonth(d)"),
-    ("toHour", "toHour(dt)"),
-    ("toMinute", "toMinute(dt)"),
-    ("dateDiff", "dateDiff(unit, start, end)"),
-    ("dateAdd", "dateAdd(unit, n, date)"),
-    ("dateSub", "dateSub(unit, n, date)"),
-    ("now", "now() — current DateTime"),
-    ("today", "today() — current Date"),
-    ("yesterday", "yesterday() — previous Date"),
-    ("formatDateTime", "formatDateTime(dt, format)"),
-    ("toString", "toString(x) — cast to String"),
-    ("toInt32", "toInt32(x)"),
-    ("toInt64", "toInt64(x)"),
-    ("toUInt64", "toUInt64(x)"),
-    ("toFloat64", "toFloat64(x)"),
-    ("toDecimal64", "toDecimal64(x, scale)"),
-    ("cast", "cast(x AS Type) / CAST(x, 'Type')"),
-    ("ifNull", "ifNull(x, alt) — alt when x is NULL"),
-    ("nullIf", "nullIf(a, b) — NULL when a = b"),
-    ("coalesce", "coalesce(x, ...) — first non-NULL"),
-    ("if", "if(cond, then, else)"),
-    ("multiIf", "multiIf(c1, v1, ..., else)"),
-    ("lower", "lower(s)"),
-    ("upper", "upper(s)"),
-    ("concat", "concat(s1, s2, ...)"),
-    ("substring", "substring(s, offset, length)"),
-    ("splitByChar", "splitByChar(sep, s)"),
-    ("replaceAll", "replaceAll(haystack, pattern, replacement)"),
-    ("trim", "trim(s)"),
-    ("position", "position(haystack, needle)"),
-    ("match", "match(s, pattern) — regex test"),
-    ("extractAll", "extractAll(s, pattern)"),
-    ("round", "round(x, n)"),
-    ("floor", "floor(x)"),
-    ("ceil", "ceil(x)"),
-    ("abs", "abs(x)"),
-    ("greatest", "greatest(a, b, ...)"),
-    ("least", "least(a, b, ...)"),
-    ("rand", "rand() — random UInt32"),
-    ("dictGet", "dictGet(dict, attr, key)"),
-    ("bitmapCardinality", "bitmapCardinality(bitmap)"),
-    ("runningDifference", "runningDifference(x)"),
-    ("rowNumberInAllBlocks", "rowNumberInAllBlocks()"),
-];
-
-// --- Unit tests (no network) ------------------------------------------------
+mod completions;
+use completions::{FUNCTIONS, KEYWORDS};
 
 mod settings;
 use settings::{is_request_setting_refused, memo};

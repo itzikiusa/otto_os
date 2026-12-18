@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatTime } from '../../lib/intlCache';
   // Container Stats tab: polls `GET /containers/{id}/stats` ONLY while this tab
   // is mounted and the document is visible via `pollWhileVisible` (never raw
   // setInterval), rendering CPU %, memory, network I/O, block I/O, PIDs, and
@@ -157,7 +158,7 @@
   {:else}
     <div class="ct-stats-bar">
       <span class="ct-stats-status">
-        {paused && latest ? `Sampling paused · ${new Date(latest.read_at).toLocaleTimeString()}` : 'Live · every 2.5 s'}
+        {paused && latest ? `Sampling paused · ${formatTime(latest.read_at)}` : 'Live · every 2.5 s'}
       </span>
       <button
         type="button"

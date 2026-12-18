@@ -621,24 +621,22 @@ const STOPWORDS: &[&str] = &[
 /// Up to `max` salient search terms from a prompt: words ≥ 4 chars, no stop
 /// words or bare numbers, longest first (ties alphabetical) — deterministic.
 fn prompt_terms(prompt: &str, max: usize) -> Vec<String> {
-    let mut words: Vec<String> = prompt
+    let mut words: Vec<(usize, String)> = prompt
         .split(|c: char| !c.is_alphanumeric())
-        .map(str::to_lowercase)
-        .filter(|w| {
-            w.chars().count() >= 4
-                && !STOPWORDS.contains(&w.as_str())
-                && !w.chars().all(|c| c.is_ascii_digit())
+        .filter(|w| w.chars().nth(3).is_some() && !w.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|w| {
+            let lower = w.to_lowercase();
+            if STOPWORDS.contains(&lower.as_str()) {
+                return None;
+            }
+            let char_len = lower.chars().count();
+            (char_len >= 4).then_some((char_len, lower))
         })
         .collect();
-    words.sort_by(|a, b| {
-        b.chars()
-            .count()
-            .cmp(&a.chars().count())
-            .then_with(|| a.cmp(b))
-    });
-    words.dedup();
+    words.sort_by(|(la, a), (lb, b)| lb.cmp(la).then_with(|| a.cmp(b)));
+    words.dedup_by(|a, b| a.1 == b.1);
     words.truncate(max);
-    words
+    words.into_iter().map(|(_, w)| w).collect()
 }
 
 /// `<id>`, `<id>@v12`, `otto://design/<id>[@v12]` → `(id, Some(12))`.
@@ -740,28 +738,21 @@ fn ref_line(o: &OfferedRef) -> String {
 
 /// Render the deterministic, size-bounded context brief.
 fn render_brief(b: &BriefInput) -> String {
-    let mut s = String::new();
-    s.push_str(&format!(
-        "# Design context — {}\n\n",
-        cap_chars(&b.title, 200)
-    ));
-    s.push_str(&format!(
-        "Artifact: `otto://design/{}` · studio {} · format {} · status {}{}\nMode: {}\n\n",
-        b.artifact_id,
-        b.studio,
-        b.format,
-        b.status,
-        b.head_seq.map(|n| format!(" · v{n}")).unwrap_or_default(),
-        b.mode
-    ));
-    s.push_str("## Story\n");
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(2048);
+    let _ = write!(s, "# Design context — {}\n\n", cap_chars(&b.title, 200));
+    let _ = write!(
+        s,
+        "Artifact: `otto://design/{}` · studio {} · format {} · status {}",
+        b.artifact_id, b.studio, b.format, b.status,
+    );
+    if let Some(n) = b.head_seq {
+        let _ = write!(s, " · v{n}");
+    }
+    let _ = write!(s, "\nMode: {}\n\n## Story\n", b.mode);
     match &b.story {
         Some((label, excerpt)) => {
-            s.push_str(&format!(
-                "{}\n\n{}\n\n",
-                cap_chars(label, 200),
-                excerpt.trim()
-            ));
+            let _ = write!(s, "{}\n\n{}\n\n", cap_chars(label, 200), excerpt.trim());
         }
         None => s.push_str("(no linked story)\n\n"),
     }
@@ -785,15 +776,17 @@ fn render_brief(b: &BriefInput) -> String {
         s.push_str("(none)\n");
     }
     for l in b.uses.iter().take(MAX_LINK_LINES) {
-        s.push_str(&format!("- uses: {l}\n"));
+        let _ = writeln!(s, "- uses: {l}");
     }
     for l in b.used_in.iter().take(MAX_LINK_LINES) {
-        s.push_str(&format!("- used in: {l}\n"));
+        let _ = writeln!(s, "- used in: {l}");
     }
     s.push('\n');
     s.push_str("## Brand kit\n");
     match &b.brand {
-        Some(t) => s.push_str(&format!("{}\n\n", t.trim())),
+        Some(t) => {
+            let _ = write!(s, "{}\n\n", t.trim());
+        }
         None => s.push_str("(no brand kit linked — keep to a small, consistent palette)\n\n"),
     }
     s.push_str("## References (cite what you borrow as [R1] …)\n");
@@ -801,16 +794,11 @@ fn render_brief(b: &BriefInput) -> String {
         s.push_str("(none offered — do not cite any)\n");
     }
     for (o, png) in &b.refs {
-        s.push_str(&format!(
-            "{} — excerpt refs/{}.json{}\n",
-            ref_line(o),
-            o.label,
-            if *png {
-                format!(", thumbnail refs/{}.png", o.label)
-            } else {
-                String::new()
-            }
-        ));
+        let _ = write!(s, "{} — excerpt refs/{}.json", ref_line(o), o.label);
+        if *png {
+            let _ = write!(s, ", thumbnail refs/{}.png", o.label);
+        }
+        s.push('\n');
     }
     s.push('\n');
     s.push_str("## Team rules (approved by a person)\n");
@@ -818,7 +806,7 @@ fn render_brief(b: &BriefInput) -> String {
         s.push_str("(none yet)\n");
     }
     for (k, t) in b.rules.iter().take(MAX_RULES_IN_BRIEF) {
-        s.push_str(&format!("- [{k}] {}\n", cap_chars(t, 400)));
+        let _ = writeln!(s, "- [{k}] {}", cap_chars(t, 400));
     }
     s.push('\n');
     s.push_str("## Team memory (design)\n");
@@ -826,7 +814,7 @@ fn render_brief(b: &BriefInput) -> String {
         s.push_str("(none)\n");
     }
     for m in b.memories.iter().take(MAX_MEMORIES) {
-        s.push_str(&format!("- {}\n", cap_chars(m, 300)));
+        let _ = writeln!(s, "- {}", cap_chars(m, 300));
     }
     s.push('\n');
     if let Some(sel) = &b.selection {
@@ -898,17 +886,16 @@ fn build_prompt(p: &PromptInput) -> String {
         p.mode.instructions(),
         format_rules(p.adapter),
     );
+    use std::fmt::Write as _;
     if let Some((label, text, k, n)) = p.direction {
-        s.push_str(&format!(
-            "\nDIRECTION (variant {k} of {n}, \"{label}\"): {text}\n"
-        ));
+        let _ = writeln!(s, "\nDIRECTION (variant {k} of {n}, \"{label}\"): {text}");
     }
     s.push_str("\nREFERENCES you may build on:\n");
     if p.refs.is_empty() {
         s.push_str("(none offered — do not cite any)\n");
     }
     for o in p.refs {
-        s.push_str(&format!("{}\n", ref_line(o)));
+        let _ = writeln!(s, "{}", ref_line(o));
     }
     s.push_str(
         "REVIEWER COMMENTS: when CONTEXT.md lists open reviewer comments ([C1] …), they are \
@@ -925,31 +912,34 @@ fn build_prompt(p: &PromptInput) -> String {
     if !p.rules.is_empty() {
         s.push_str("\nTEAM RULES (approved by a person — apply them unless the request says otherwise; when you do, start your summary with \"Applied your team rules: …\"):\n");
         for (k, t) in p.rules.iter().take(MAX_RULES_IN_BRIEF) {
-            s.push_str(&format!("- [{k}] {}\n", cap_chars(t, 400)));
+            let _ = writeln!(s, "- [{k}] {}", cap_chars(t, 400));
         }
     }
     if let Some(sel) = p.selection {
-        s.push_str(&format!(
-            "\nFOCUS: the user selected {} — change that part and leave the rest intact.\n",
+        let _ = writeln!(
+            s,
+            "\nFOCUS: the user selected {} — change that part and leave the rest intact.",
             cap_chars(&sel.to_string(), 1_000)
-        ));
+        );
     }
     if let Some(name) = skill_for(p.adapter) {
         if let Some(body) = otto_skills::bundled_body(name).filter(|b| !b.trim().is_empty()) {
-            s.push_str(&format!("\nSKILL `{name}` — follow it:\n{}\n", body.trim()));
+            let _ = writeln!(s, "\nSKILL `{name}` — follow it:\n{}", body.trim());
         }
     }
     if p.adapter.format == "scene3d" {
         let skills_3d = otto_skills::three_d_skills_prompt_section(p.user_prompt);
         if !skills_3d.is_empty() {
-            s.push_str(&format!("\n{skills_3d}"));
+            s.push('\n');
+            s.push_str(&skills_3d);
         }
     }
-    s.push_str(&format!(
+    let _ = writeln!(
+        s,
         "\nReply with ONE short sentence describing what you changed (with its [R…] citations).\n\n\
-         Request: {}\n",
+         Request: {}",
         cap_chars(p.user_prompt, MAX_PROMPT_CHARS)
-    ));
+    );
     s
 }
 
@@ -1637,18 +1627,25 @@ async fn write_context(dir: &FsPath, ctxin: &Assembled) -> Result<(), Error> {
         let refs = dir.join("refs");
         tokio::fs::create_dir_all(&refs).await.map_err(io)?;
         for (label, body, thumb) in &ctxin.ref_files {
-            tokio::fs::write(refs.join(format!("{label}.json")), body)
-                .await
-                .map_err(io)?;
+            write_file_atomic(
+                &refs.join(format!("{label}.json")),
+                body.as_bytes().to_vec(),
+            )
+            .await
+            .map_err(io)?;
             if let Some(t) = thumb {
-                let _ = tokio::fs::copy(t, refs.join(format!("{label}.png"))).await;
+                if let Err(e) = tokio::fs::copy(t, refs.join(format!("{label}.png"))).await {
+                    tracing::warn!(label = %label, error = %e, "failed to copy design assist reference thumbnail");
+                }
             }
         }
     }
     if let Some(src) = &ctxin.render_src {
         let render = dir.join("render");
         tokio::fs::create_dir_all(&render).await.map_err(io)?;
-        let _ = tokio::fs::copy(src, render.join("current.png")).await;
+        if let Err(e) = tokio::fs::copy(src, render.join("current.png")).await {
+            tracing::warn!(error = %e, "failed to copy design assist render preview");
+        }
     }
     Ok(())
 }
@@ -1725,7 +1722,7 @@ fn write_file_atomic_sync(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
     }
 
     let mut file = options.open(&tmp)?;
-    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
         return Err(e);

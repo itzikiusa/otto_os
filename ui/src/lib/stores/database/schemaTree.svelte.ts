@@ -1,3 +1,5 @@
+import { getCollator } from '../../intlCache.ts';
+import { safeJsonParse } from '../../safeJson';
 // Database Explorer store — schema tree: the root load, lazy children,
 // expansion, per-node prefix filters, row-count toggle, the server-side object
 // search and the builder catalog (full database / table enumeration for the
@@ -12,7 +14,7 @@ import { toastError } from '../../toastError';
 import { saveFlag } from '../dbPrefs.svelte';
 import type { DatabaseStore } from '../database.svelte';
 
-const SCHEMA_COLLATOR = new Intl.Collator();
+const SCHEMA_COLLATOR = getCollator();
 
 /** The DatabaseStore members this part reads and calls (its whole contract with the façade). */
 export type SchemaTreeHost = Pick<
@@ -369,8 +371,10 @@ export class DbSchemaTreeStore {
   /** The selected connection's pinned objects, by name. */
   loadPins(): SchemaNode[] {
     const key = this.pinKey();
+    if (!key) return [];
     try {
-      return key ? (JSON.parse(localStorage.getItem(key) ?? '[]') as SchemaNode[]) : [];
+      const parsed = safeJsonParse<unknown>(localStorage.getItem(key), null);
+      return Array.isArray(parsed) ? (parsed as SchemaNode[]) : [];
     } catch {
       return [];
     }
@@ -519,6 +523,7 @@ export class DbSchemaTreeStore {
       for (const k of kids) pushNode(k);
     }
     out.sort((a, b) => SCHEMA_COLLATOR.compare(a.label, b.label));
+    if (this.db.selectedConnId !== id) return out;
     this.db.builderTablesCache.set(dbPath, out);
     this.db.builderTablesCache = new Map(this.db.builderTablesCache);
     return out;

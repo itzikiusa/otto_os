@@ -17,7 +17,7 @@
   // filter toggle a pure in-browser index walk: no refetch, no relayout stall.
   import { vaultGraph, vaultSwitcher, type VaultGraphQuery } from '../../lib/api/vault';
   import type { VaultGraphPayload, VaultSwitchHit } from '../../lib/api/types';
-  import { vault } from './vault.svelte';
+  import { vault } from './vault.svelte'; import { safeJsonParseObject } from '../../lib/safeJson';
   import Icon from '../../lib/components/Icon.svelte';
   import GraphOverlay from './GraphOverlay.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -98,7 +98,7 @@
   let errorMsg = $state('');
   let nodeCount = $state(0);
   let edgeCount = $state(0);
-  let truncated = $state<TruncationNote | null>(null);
+  let truncated = $state.raw<TruncationNote | null>(null);
   let alphaLive = $state(0); // last tick's alpha (drives "simulating…")
   let stopped = $state(false);
   let hoverIdx = $state(-1);
@@ -125,9 +125,9 @@
 
   // ── Focus filters (client-side — every toggle re-projects, never refetches).
   // AND across axes, OR within an axis; an empty axis means "no constraint".
-  let selServices = $state.raw<string[]>([]);
-  let selTypes = $state.raw<string[]>([]);
-  let selTags = $state.raw<string[]>([]);
+  let selServices = $state.raw<string[]>([]); const selServicesSet = $derived(new Set(selServices));
+  let selTypes = $state.raw<string[]>([]); const selTypesSet = $derived(new Set(selTypes));
+  let selTags = $state.raw<string[]>([]); const selTagsSet = $derived(new Set(selTags));
   let anchorPaths = $state.raw<string[]>([]); // BFS seeds; survive the axes above
   let hops = $state(1);
   let rollup = $state<'none' | 'service' | 'type'>('none');
@@ -743,7 +743,7 @@
     try {
       const raw = localStorage.getItem(`${FILTER_KEY}.${v.id}`);
       if (!raw) return;
-      const s = JSON.parse(raw) as Partial<{
+      const s = safeJsonParseObject<Record<string, unknown>>(raw, {}) as Partial<{
         services: string[]; types: string[]; tags: string[]; anchors: string[];
         hops: number; rollup: 'none' | 'service' | 'type'; colorBy: 'service' | 'type';
       }>;
@@ -1401,7 +1401,7 @@
         placeholder="Filter titles… (Enter fits matches)"
         aria-label="Filter titles"
         bind:value={filter}
-        onkeydown={(e) => { if (e.key === 'Enter') fitMatches(); else if (e.key === 'Escape' && filter) filter = ''; }}
+        onkeydown={(e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') fitMatches(); else if (e.key === 'Escape' && filter) filter = ''; }}
       />
       {#if filter.trim()}
         <div class="match-bar">
@@ -1484,7 +1484,7 @@
             <label class="chk">
               <input
                 type="checkbox"
-                checked={selServices.includes(f.label)}
+                checked={selServicesSet.has(f.label)}
                 onchange={() => (selServices = toggleIn(selServices, f.label))}
               />
               <span class="fl" title={f.label}>{f.label}</span>
@@ -1507,7 +1507,7 @@
             <label class="chk">
               <input
                 type="checkbox"
-                checked={selTypes.includes(f.label)}
+                checked={selTypesSet.has(f.label)}
                 onchange={() => (selTypes = toggleIn(selTypes, f.label))}
               />
               <span class="fl" title={f.label}>{f.label}</span>
@@ -1533,7 +1533,7 @@
             <label class="chk">
               <input
                 type="checkbox"
-                checked={selTags.includes(f.label)}
+                checked={selTagsSet.has(f.label)}
                 onchange={() => (selTags = toggleIn(selTags, f.label))}
               />
               <span class="fl" title={f.label}>#{f.label}</span>

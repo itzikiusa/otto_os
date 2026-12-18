@@ -42,6 +42,7 @@
 
   // Multi-select set of planning providers + the consolidating summarizer.
   let selectedProviders = $state.raw<string[]>([]);
+  const selectedProviderSet = $derived(new Set(selectedProviders));
   let summarizerProvider = $state<string>('');
   // Autonomy toggle — DEFAULT ON (non-interactive): agents work unattended and
   // do NOT ask questions; the user reviews the finished plan. OFF ⇒ interactive.
@@ -52,7 +53,8 @@
   $effect(() => {
     const avail = availableProviders;
     if (avail.length === 0) return;
-    const pruned = selectedProviders.filter((p) => avail.includes(p));
+    const availSet = new Set(avail);
+    const pruned = selectedProviders.filter((p) => availSet.has(p));
     if (pruned.length === 0) {
       selectedProviders = [defaultProvider];
     } else if (pruned.length !== selectedProviders.length) {
@@ -350,6 +352,7 @@
 
   // Debounce state for savePlan
   let saveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let savedTickTimer: ReturnType<typeof setTimeout> | null = null;
   let savedTick = $state(false); // briefly true after a successful save
 
   function scheduleSave(latestBody: string): void {
@@ -359,7 +362,8 @@
       saving = true;
       product.savePlan(latestBody).then(() => {
         savedTick = true;
-        setTimeout(() => { savedTick = false; }, 1500);
+        if (savedTickTimer !== null) clearTimeout(savedTickTimer);
+        savedTickTimer = setTimeout(() => { savedTickTimer = null; savedTick = false; }, 1500);
       }).catch((e) => {
         toastError('Couldn’t save progress', e);
         // Best-effort reload to resync with the server.
@@ -371,10 +375,11 @@
     }, 500);
   }
 
-  // Cleanup debounce timer on unmount.
+  // Cleanup debounce & saved-indicator timers on unmount.
   $effect(() => {
     return () => {
       if (saveDebounceTimer !== null) clearTimeout(saveDebounceTimer);
+      if (savedTickTimer !== null) clearTimeout(savedTickTimer);
     };
   });
 
@@ -422,8 +427,8 @@
               {#each availableProviders as p (p)}
                 <button
                   class="pill-toggle"
-                  class:on={selectedProviders.includes(p)}
-                  aria-pressed={selectedProviders.includes(p)}
+                  class:on={selectedProviderSet.has(p)}
+                  aria-pressed={selectedProviderSet.has(p)}
                   disabled={generating || pollTimer !== null}
                   onclick={() => toggleProvider(p)}
                   title={p}

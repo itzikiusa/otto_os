@@ -378,34 +378,56 @@ fn validate_download_url(raw: &str) -> Result<String> {
     }
 }
 
+fn cached_https_download_client(timeout: Duration) -> Result<reqwest::Client> {
+    const MAX_CACHED: usize = 8;
+    static CACHE: OnceLock<Mutex<HashMap<Duration, reqwest::Client>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = guard.get(&timeout) {
+            return Ok(c.clone());
+        }
+    }
+    let client = otto_netguard::guarded_client_builder()
+        .https_only(true)
+        .timeout(timeout)
+        .user_agent("Otto-Containers/1.0")
+        .build()
+        .map_err(|e| Error::Internal(format!("build HTTP client: {e}")))?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_CACHED && !guard.contains_key(&timeout) {
+        guard.clear();
+    }
+    guard.insert(timeout, client.clone());
+    Ok(client)
+}
+
 async fn build_download_client(url: &str, timeout: Duration) -> Result<reqwest::Client> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|e| Error::Invalid(format!("invalid download_url: {e}")))?;
-    let builder = if is_loopback_http(&parsed) {
+    if is_loopback_http(&parsed) {
         otto_netguard::precheck_url_allow_local(url)
             .map_err(|e| Error::Invalid(format!("download_url blocked: {e}")))?;
-        otto_netguard::pinned_client_builder_for(url, true)
+        return otto_netguard::pinned_client_builder_for(url, true)
             .await
             .map_err(|e| Error::Invalid(format!("download_url blocked: {e}")))?
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-    } else {
-        if parsed.scheme() != "https" {
-            return Err(Error::Invalid(format!(
-                "download_url must use https:// (got {}://)",
-                parsed.scheme()
-            )));
-        }
-        otto_netguard::check_url(url)
-            .await
-            .map_err(|e| Error::Invalid(format!("download_url blocked: {e}")))?;
-        otto_netguard::guarded_client_builder().https_only(true)
-    };
-    builder
-        .timeout(timeout)
-        .user_agent("Otto-Containers/1.0")
-        .build()
-        .map_err(|e| Error::Internal(format!("build HTTP client: {e}")))
+            .timeout(timeout)
+            .user_agent("Otto-Containers/1.0")
+            .build()
+            .map_err(|e| Error::Internal(format!("build HTTP client: {e}")));
+    }
+    if parsed.scheme() != "https" {
+        return Err(Error::Invalid(format!(
+            "download_url must use https:// (got {}://)",
+            parsed.scheme()
+        )));
+    }
+    otto_netguard::check_url(url)
+        .await
+        .map_err(|e| Error::Invalid(format!("download_url blocked: {e}")))?;
+    cached_https_download_client(timeout)
 }
 
 fn normalize_sha256(raw: Option<&str>) -> Result<Option<String>> {
@@ -815,7 +837,11 @@ async fn sign_for_virtualization_with_timeout(
         "ad-hoc virtualization signing",
     )
     .await;
-    let _ = fs::remove_file(&plist).await;
+    if let Err(e) = fs::remove_file(&plist).await {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(path = %plist.display(), error = %e, "failed to remove temporary entitlements plist");
+        }
+    }
     let out = sign_res?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);

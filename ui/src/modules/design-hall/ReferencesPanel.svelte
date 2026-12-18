@@ -1,5 +1,6 @@
 <script module lang="ts">
-  const REF_COLLATOR = new Intl.Collator();
+  import { formatDate, getCollator } from '../../lib/intlCache';
+  const REF_COLLATOR = getCollator();
 </script>
 
 <script lang="ts">
@@ -156,7 +157,7 @@
     ]);
   }
 
-  const monthYear = (iso: string) => new Date(iso).toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
+  const monthYear = (iso: string) => formatDate(iso, { month: 'short', year: 'numeric' });
 </script>
 
 <div class="refs" data-testid="design-references">

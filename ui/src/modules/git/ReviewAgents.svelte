@@ -60,14 +60,14 @@
   }
 
   // Which agent rows are expanded to show their individual findings.
-  let agentExpanded: Record<string, boolean> = $state({});
+  let agentExpanded: Record<string, boolean> = $state.raw({});
   function toggleAgent(name: string): void {
     agentExpanded = { ...agentExpanded, [name]: !agentExpanded[name] };
   }
 
   // Re-run a single agent (e.g. one whose prompt never landed). Kills its old
   // session and spawns a fresh one server-side; the parent resumes polling.
-  let retrying: Record<number, boolean> = $state({});
+  let retrying: Record<number, boolean> = $state.raw({});
   async function retryAgent(index: number): Promise<void> {
     if (retrying[index]) return;
     retrying = { ...retrying, [index]: true };
@@ -102,7 +102,7 @@
 
   // Stop a single running/waiting agent (server marks it error/"stopped by
   // user" — one click from a Retry) without cancelling the whole review.
-  let stopping: Record<number, boolean> = $state({});
+  let stopping: Record<number, boolean> = $state.raw({});
   async function stopAgent(index: number): Promise<void> {
     if (stopping[index]) return;
     stopping = { ...stopping, [index]: true };

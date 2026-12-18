@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // Pure model of the Connections list (ConnectionsPage): one row shape for
 // saved profiles and Kafka clusters, the words each row says, the search /
 // filter, and the grouping into sections. No Svelte, no fetches — unit-tested
@@ -414,15 +415,27 @@ export interface ListGroup {
   allPinned?: boolean;
 }
 
-const byName = (a: ListItem, b: ListItem): number => a.name.localeCompare(b.name);
+const SECTION_COLLATOR = getCollator();
+
+const byName = (a: ListItem, b: ListItem): number => SECTION_COLLATOR.compare(a.name, b.name);
 
 /** Sections in tree order (parents before children, by position then name). */
 export function orderedSections(sections: readonly ConnectionSection[]): ConnectionSection[] {
+  const byParent = new Map<Id | null, ConnectionSection[]>();
+  for (let i = 0; i < sections.length; i++) {
+    const s = sections[i];
+    const parent = s.parent_id ?? null;
+    const bucket = byParent.get(parent);
+    if (bucket) bucket.push(s);
+    else byParent.set(parent, [s]);
+  }
   const out: ConnectionSection[] = [];
   const walk = (parent: Id | null): void => {
-    for (const s of sections
-      .filter((x) => (x.parent_id ?? null) === parent)
-      .sort((a, b) => a.position - b.position || a.name.localeCompare(b.name))) {
+    const kids = byParent.get(parent);
+    if (!kids) return;
+    kids.sort((a, b) => a.position - b.position || SECTION_COLLATOR.compare(a.name, b.name));
+    for (let i = 0; i < kids.length; i++) {
+      const s = kids[i];
       out.push(s);
       walk(s.id);
     }
@@ -496,7 +509,7 @@ export type LibraryView = 'library' | 'pinned' | 'recent';
 export type DirectoryColumn = 'name' | 'kind' | 'destination' | 'environment' | 'session';
 export type DirectoryOrder = { column: DirectoryColumn; descending: boolean; sessions?: ReadonlyMap<string, string> };
 
-const DIR_COLLATOR = new Intl.Collator(undefined, { numeric: true });
+const DIR_COLLATOR = getCollator(undefined, { numeric: true });
 
 // A saved profile stays in its folder, even after pinning or opening.
 // Recent uses an ID snapshot taken at entry so opening a tab never moves

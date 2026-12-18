@@ -1,6 +1,8 @@
 // Structured JSON log line parser & stacktrace file:line linkifier for
 // `IdeConsoleView.svelte` (used across both Debug Console and Run & Tests).
 
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
+
 export type ConsoleLogTone = 'error' | 'warn' | 'info' | 'debug';
 
 export interface ConsoleFileLink {
@@ -175,14 +177,8 @@ export function parseStructuredJsonLog(cleanLine: string): ParsedJsonLog | null 
 
   const prefix = openIdx > 0 ? trimmed.slice(0, openIdx).trim() : '';
   const jsonSlice = trimmed.slice(openIdx);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(jsonSlice);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-  const obj = parsed as Record<string, unknown>;
+  const obj = safeJsonParseObject<Record<string, unknown> | null>(jsonSlice, null);
+  if (!obj) return null;
   const keys = Object.keys(obj);
   if (keys.length === 0 || !keys.some((k) => KNOWN_LOG_KEYS.has(k))) return null;
 

@@ -130,16 +130,15 @@ pub async fn put(c: &JenkinsClient, key: &str, body: &[u8], immutable: bool) {
     if !immutable && is_build(group) && sealed(c, group).is_some() {
         return;
     }
-    let mut raw = format!("{} {key}\n", u8::from(immutable)).into_bytes();
+    let prefix = format!("{} {key}\n", u8::from(immutable));
+    let mut raw = Vec::with_capacity(prefix.len().saturating_add(body.len()));
+    raw.extend_from_slice(prefix.as_bytes());
     raw.extend_from_slice(body);
-    let tmp = path.with_extension("tmp");
-    if let Some(dir) = path.parent() {
-        let _ = tokio::fs::create_dir_all(dir).await;
+    let seq = PUTS.fetch_add(1, Ordering::Relaxed);
+    if let Err(e) = otto_core::fs_atomic::write_atomic_async(&path, &raw).await {
+        tracing::debug!(error = %e, path = %path.display(), "jenkins kept: atomic write failed");
     }
-    if tokio::fs::write(&tmp, &raw).await.is_ok() {
-        let _ = tokio::fs::rename(&tmp, &path).await;
-    }
-    if PUTS.fetch_add(1, Ordering::Relaxed) % PRUNE_EVERY == PRUNE_EVERY - 1 {
+    if seq % PRUNE_EVERY == PRUNE_EVERY - 1 {
         tokio::task::spawn_blocking(prune);
     }
 }
@@ -171,8 +170,11 @@ pub fn seal(c: &JenkinsClient, build: &str, started: i64) {
         Some(_) => drop_group(c, build),
         None => {}
     }
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join("sealed"), started.to_string());
+    let sealed_path = dir.join("sealed");
+    if let Err(e) = otto_core::fs_atomic::write_atomic(&sealed_path, started.to_string().as_bytes())
+    {
+        tracing::warn!(error = %e, path = %sealed_path.display(), "jenkins kept: seal write failed");
+    }
 }
 
 /// Remove copies older than [`MAX_AGE`], then the oldest past [`CAP_BYTES`].

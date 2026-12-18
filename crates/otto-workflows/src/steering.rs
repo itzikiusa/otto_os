@@ -35,7 +35,7 @@ pub fn validate(raw: &str) -> Result<String> {
     if note.is_empty() {
         return Err(Error::Invalid("steering note cannot be empty".into()));
     }
-    if note.chars().count() > MAX_NOTE_CHARS {
+    if note.chars().nth(MAX_NOTE_CHARS).is_some() {
         return Err(Error::Invalid(format!(
             "steering note exceeds {MAX_NOTE_CHARS} characters"
         )));
@@ -70,14 +70,8 @@ pub fn queue(dir: &Path, raw: &str, by: &str) -> Result<Vec<Note>> {
 }
 
 fn write_queue(dir: &Path, notes: &[Note]) -> Result<()> {
-    let bytes = serde_json::to_vec(notes).map_err(|e| Error::Internal(e.to_string()))?;
-    let tmp = dir.join(format!("{FILE}.tmp.{}", otto_core::new_id()));
-    std::fs::write(&tmp, bytes)
-        .and_then(|()| std::fs::rename(&tmp, dir.join(FILE)))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            Error::Internal(format!("write steering notes: {e}"))
-        })
+    otto_core::fs_atomic::write_atomic_json(&dir.join(FILE), notes, None)
+        .map_err(|e| Error::Internal(format!("write steering notes: {e}")))
 }
 
 pub struct Claim {
@@ -174,8 +168,9 @@ pub fn section(notes: &[Note]) -> String {
         "\n\n[steering]\nNotes from {} while this run was going (newest last):\n",
         names.join(", ")
     );
+    use std::fmt::Write as _;
     for (i, n) in notes.iter().enumerate() {
-        out.push_str(&format!("{}. {}\n", i + 1, n.text));
+        let _ = writeln!(out, "{}. {}", i + 1, n.text);
     }
     out
 }

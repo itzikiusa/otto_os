@@ -271,7 +271,7 @@ fn pool_from_proto(proto: &str) -> Result<DescriptorPool, Error> {
     let fds = protox::compile([&proto_path], [dir.path()])
         .map_err(|e| invalid(format!("proto parse error: {e}")))?;
     // Round-trip through bytes so prost-types version identity never matters.
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(fds.encoded_len());
     fds.encode(&mut buf)
         .map_err(|e| upstream(format!("encode descriptors: {e}")))?;
     DescriptorPool::decode(buf.as_slice())
@@ -1398,7 +1398,7 @@ async fn reflect_pool_version(
         )));
     }
     let fds = prost_types::FileDescriptorSet { file: files };
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(fds.encoded_len());
     fds.encode(&mut buf)
         .map_err(|e| ReflectAttemptErr::Other(upstream(format!("encode descriptors: {e}"))))?;
     DescriptorPool::decode(buf.as_slice())

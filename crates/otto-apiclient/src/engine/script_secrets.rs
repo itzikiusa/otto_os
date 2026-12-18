@@ -80,14 +80,14 @@ impl ScriptSecrets {
         if !changed {
             return Ok(());
         }
-        let sent = serde_json::to_string(&json!([after.url, after.headers, after.body]))
-            .unwrap_or_default();
         for key in self.values.keys() {
             if !names_key(code, key) {
                 continue;
             }
             let placeholder = Self::placeholder(key);
-            if sent.contains(&placeholder)
+            if after.url.contains(&placeholder)
+                || after.body.contains(&placeholder)
+                || value_contains_str(&after.headers, &placeholder)
                 || out
                     .vars
                     .iter()
@@ -100,6 +100,17 @@ impl ScriptSecrets {
             ));
         }
         Ok(())
+    }
+}
+
+fn value_contains_str(v: &serde_json::Value, needle: &str) -> bool {
+    match v {
+        serde_json::Value::String(s) => s.contains(needle),
+        serde_json::Value::Array(items) => items.iter().any(|x| value_contains_str(x, needle)),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, val)| k.contains(needle) || value_contains_str(val, needle)),
+        _ => false,
     }
 }
 

@@ -1,3 +1,4 @@
+import { safeJsonParse, safeJsonParseResult } from '../lib/safeJson.ts';
 // Pure data model, sorting, permission helpers, and keyboard triage intent
 // mapping for the global `⌘⇧A` Cross-Workspace Triage Bar (`TriageBar.svelte`).
 
@@ -133,7 +134,9 @@ export function triageApprovalDetails(
   const rawArgs = (a.args_redacted_json ?? '').trim();
   if (rawArgs && rawArgs !== '{}' && rawArgs !== '[]' && rawArgs !== 'null') {
     try {
-      parsedArgs = JSON.parse(rawArgs);
+      const res = safeJsonParseResult(rawArgs);
+      if (!res.ok) throw res.error;
+      parsedArgs = res.value;
       parsedOk = true;
       if (parsedArgs && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs)) {
         const entries = Object.entries(parsedArgs as Record<string, unknown>);
@@ -320,7 +323,7 @@ function approvalAskFromParsed(
 export function approvalAsk(a: Pick<McpApproval, 'kind' | 'tool' | 'title' | 'args_redacted_json'>): string {
   if (a.kind === 'human_ask' || !a.tool) return a.title;
   try {
-    const parsed: unknown = JSON.parse(a.args_redacted_json || '{}');
+    const parsed: unknown = safeJsonParse<unknown>(a.args_redacted_json || '{}', {});
     return approvalAskFromParsed(a, parsed);
   } catch {
     return `Approve ${a.tool}`;

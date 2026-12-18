@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use otto_core::{Error, Result};
 use serde_json::json;
@@ -145,12 +146,12 @@ fn ensure_zig_formatters_script(data_dir: &Path) -> Option<PathBuf> {
         .map(|s| s == ZIG_LLDB_FORMATTERS_PY)
         .unwrap_or(false);
     if !up_to_date {
-        std::fs::write(&script_path, ZIG_LLDB_FORMATTERS_PY).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o600));
-        }
+        crate::atomic_fs::atomic_write_bytes_mode(
+            &script_path,
+            ZIG_LLDB_FORMATTERS_PY.as_bytes(),
+            Some(0o600),
+        )
+        .ok()?;
     }
     Some(script_path)
 }
@@ -924,19 +925,34 @@ fn zig_debug_cache_bin_path(
         b"::exe".as_slice()
     });
     let digest = hex::encode(hasher.finalize());
-    let stem = Path::new(source)
+    let short_digest = digest.get(..12).unwrap_or(&digest);
+    let raw_stem = Path::new(source)
         .file_stem()
         .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
         .unwrap_or("zig_app");
+    let stem: String = raw_stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if stem.is_empty() {
+        "zig_app"
+    } else {
+        stem.as_str()
+    };
     let suffix = if is_test { "test" } else { "bin" };
     if let Some(dir) = remote_dir {
-        Ok(format!("{dir}/{}-{stem}-{suffix}", &digest[..12]))
+        Ok(format!("{dir}/{short_digest}-{stem}-{suffix}"))
     } else {
         let dir = data_dir
             .join("ide-build-cache")
             .join("zig")
-            .join(&digest[..12]);
+            .join(short_digest);
         std::fs::create_dir_all(&dir)
             .map_err(|e| Error::Internal(format!("create zig debug cache dir: {e}")))?;
         Ok(dir
@@ -1026,39 +1042,40 @@ pub(crate) struct ZigModuleGraph {
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn parse_build_zig_module_graph(build_zig: &str, zig_cwd: &Path) -> ZigModuleGraph {
     use regex::Regex;
-    use std::sync::OnceLock;
-    static RE_CREATE: OnceLock<Regex> = OnceLock::new();
-    static RE_ADD_MOD_VAR: OnceLock<Regex> = OnceLock::new();
-    static RE_ADD_MOD: OnceLock<Regex> = OnceLock::new();
-    static RE_ROOT_SRC: OnceLock<Regex> = OnceLock::new();
-    static RE_ADD_IMPORT: OnceLock<Regex> = OnceLock::new();
-    static RE_INLINE_IMPORT: OnceLock<Regex> = OnceLock::new();
-
-    let re_create = RE_CREATE.get_or_init(|| {
+    use std::sync::LazyLock;
+    static RE_CREATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?s)const\s+([A-Za-z_]\w*)\s*=\s*b\.createModule\s*\(\.\{(.*?)\}\s*\)"#)
-            .unwrap()
+            .expect("valid static regex")
     });
-    let re_add_mod_var = RE_ADD_MOD_VAR.get_or_init(|| {
+    static RE_ADD_MOD_VAR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"(?s)const\s+([A-Za-z_]\w*)\s*=\s*b\.addModule\(\s*"([^"]+)"\s*,\s*\.\{(.*?)\}\s*\)"#,
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_add_mod = RE_ADD_MOD.get_or_init(|| {
+    static RE_ADD_MOD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?s)b\.addModule\(\s*"([^"]+)"\s*,\s*\.\{[^}]*?\.root_source_file\s*=\s*b\.path\(\s*"([^"]+)"\s*\)"#)
-            .unwrap()
+            .expect("valid static regex")
     });
-    let re_root_src = RE_ROOT_SRC.get_or_init(|| {
-        Regex::new(r#"\.root_source_file\s*=\s*b\.path\(\s*"([^"]+)"\s*\)"#).unwrap()
+    static RE_ROOT_SRC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\.root_source_file\s*=\s*b\.path\(\s*"([^"]+)"\s*\)"#)
+            .expect("valid static regex")
     });
-    let re_add_import = RE_ADD_IMPORT.get_or_init(|| {
+    static RE_ADD_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.addImport\(\s*"([^"]+)"\s*,\s*([A-Za-z_]\w*)\s*\)"#)
-            .unwrap()
+            .expect("valid static regex")
     });
-    let re_inline_import = RE_INLINE_IMPORT.get_or_init(|| {
+    static RE_INLINE_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?s)\.\{\s*\.name\s*=\s*"([^"]+)"\s*,\s*\.module\s*=\s*([A-Za-z_]\w*)"#)
-            .unwrap()
+            .expect("valid static regex")
     });
+
+    let re_create = &*RE_CREATE;
+    let re_add_mod_var = &*RE_ADD_MOD_VAR;
+    let re_add_mod = &*RE_ADD_MOD;
+    let re_root_src = &*RE_ROOT_SRC;
+    let re_add_import = &*RE_ADD_IMPORT;
+    let re_inline_import = &*RE_INLINE_IMPORT;
 
     // var_name -> (abs_path, canonical_import_name_opt)
     let mut vars: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
@@ -1345,8 +1362,10 @@ pub(crate) fn select_zig_test_bin(
 /// `@import("x.zig")` chains (named-module imports belong to other suites).
 #[allow(clippy::disallowed_methods)]
 fn zig_file_imports_reach(root: &Path, target: &Path) -> bool {
-    static RE_IMPORT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE_IMPORT.get_or_init(|| regex::Regex::new(r#"@import\("([^"]+\.zig)"\)"#).unwrap());
+    static RE_IMPORT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"@import\("([^"]+\.zig)"\)"#).expect("valid static regex")
+    });
+    let re = &*RE_IMPORT;
     let Ok(target) = std::fs::canonicalize(target) else {
         return false;
     };
@@ -1429,12 +1448,11 @@ pub(crate) fn prepare_local_zig_build_runner(zig_bin: &str, cache_dir: &Path) ->
     h.update(patched.as_bytes());
     let key = hex::encode(h.finalize());
     let dir = cache_dir.join("zig-build-runners");
-    let _ = std::fs::create_dir_all(&dir);
-    let dest = dir.join(format!("runner-{}.zig", &key[..16]));
+    let key_prefix = key.get(..16).unwrap_or(&key);
+    let dest = dir.join(format!("runner-{key_prefix}.zig"));
     if !dest.is_file() {
-        let tmp = dir.join(format!(".runner-{}.{}.tmp", &key[..16], std::process::id()));
-        if std::fs::write(&tmp, patched.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &dest);
+        if let Err(e) = crate::atomic_fs::atomic_write_bytes(&dest, patched.as_bytes()) {
+            tracing::debug!(error = %e, path = %dest.display(), "zig runner cache write failed");
         }
     }
     dest.is_file().then_some(dest)
@@ -1527,7 +1545,7 @@ pub(crate) async fn prepare_ssh_zig_build_runner(
         target,
         ssh,
         "cat",
-        &[remote_orig],
+        &["--".into(), remote_orig],
         zig_cwd,
         env,
         crate::proc_group::BUILD_STEP_TIMEOUT,
@@ -1549,8 +1567,8 @@ pub(crate) async fn prepare_ssh_zig_build_runner(
     h.update(patched_with_nl.as_bytes());
     let full_sha = hex::encode(h.finalize());
     let body_for_heredoc = patched_with_nl.trim_end_matches('\n');
-    let write_script =
-        build_ssh_zig_runner_install_script(&full_sha[..16], &full_sha, body_for_heredoc);
+    let sha_prefix = full_sha.get(..16).unwrap_or(&full_sha);
+    let write_script = build_ssh_zig_runner_install_script(sha_prefix, &full_sha, body_for_heredoc);
     let wr = run_target_command(
         target,
         ssh,

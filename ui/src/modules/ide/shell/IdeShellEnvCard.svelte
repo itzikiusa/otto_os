@@ -1,4 +1,5 @@
 <script module lang="ts">
+  import { getCollator } from '../../../lib/intlCache';
   export function parseDotenvBlock(raw: string): { key: string; value: string }[] {
     const out: { key: string; value: string }[] = [];
     const lines = raw.split(/\r?\n/);
@@ -22,7 +23,7 @@
     return out;
   }
 
-  const ENV_COLLATOR = new Intl.Collator();
+  const ENV_COLLATOR = getCollator();
   const HIGHLIGHT_RE = /^(GO_DEBUGGING|GOPRIVATE|GONOSUMDB|GONOPROXY|GOROOT|GOPATH|GOFLAGS|CGO_|DELVE|DLV_|JAVA_HOME|RUST|CARGO_|NODE_|PYTHONPATH|VIRTUAL_ENV|PATH$)/i;
 </script>
 

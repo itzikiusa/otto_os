@@ -194,13 +194,14 @@ fn is_eligible(m: &Memory, filter: &MemoryBriefFilter) -> bool {
             return false;
         }
     }
-    if !filter.tags.is_empty()
-        && !filter
+    if !filter.tags.is_empty() {
+        let hit = filter
             .tags
             .iter()
-            .any(|tag| m.tags.iter().any(|mt| mt.eq_ignore_ascii_case(tag)))
-    {
-        return false;
+            .any(|tag| m.tags.iter().any(|mt| mt.eq_ignore_ascii_case(tag)));
+        if !hit {
+            return false;
+        }
     }
     true
 }
@@ -228,6 +229,9 @@ fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
             }
             i += 1;
         }
+        return false;
+    }
+    if haystack.is_ascii() {
         return false;
     }
     haystack.to_lowercase().contains(needle_lower)
@@ -404,16 +408,10 @@ fn truncate_utf8_ellipsis(s: &str, max_bytes: usize) -> String {
     }
     const ELLIPSIS: &str = "…";
     if max_bytes <= ELLIPSIS.len() {
-        let mut end = max_bytes.min(s.len());
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = s.floor_char_boundary(max_bytes.min(s.len()));
         return s[..end].to_string();
     }
-    let mut end = max_bytes - ELLIPSIS.len();
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = s.floor_char_boundary(max_bytes - ELLIPSIS.len());
     let mut out = s[..end].trim_end().to_string();
     out.push_str(ELLIPSIS);
     out

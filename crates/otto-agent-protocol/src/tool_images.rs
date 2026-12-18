@@ -88,8 +88,10 @@ impl ToolOutput {
                     .into_iter()
                     .find(|v| !v.is_empty());
                 let mut line = format!("Link: {} — {}", name.unwrap_or_default(), s("uri"));
-                if !s("description").is_empty() {
-                    line.push_str(&format!(" ({})", s("description")));
+                let desc = s("description");
+                if !desc.is_empty() {
+                    use std::fmt::Write as _;
+                    let _ = write!(line, " ({desc})");
                 }
                 self.line(&line);
             }

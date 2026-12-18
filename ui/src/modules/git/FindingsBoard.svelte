@@ -52,10 +52,10 @@
   /** Failed silent refetch (WS bus) — the findings stay, with a stale bar + Retry. */
   let reloadError = $state<string | null>(null);
   /** Per-finding failed detail/timeline load → "Couldn’t load the timeline · Retry". */
-  let detailError: Record<string, boolean> = $state({});
-  let expanded: Record<string, boolean> = $state({});
+  let detailError: Record<string, boolean> = $state.raw({});
+  let expanded: Record<string, boolean> = $state.raw({});
   let details: Record<string, FindingDetail> = $state.raw({});
-  let detailLoading: Record<string, boolean> = $state({});
+  let detailLoading: Record<string, boolean> = $state.raw({});
 
   // Filters
   let statusFilter: FindingStatus | 'all' = $state('all');
@@ -180,7 +180,7 @@
   const groups = $derived(groupFindings(filtered, groupBy));
   /** The cards in on-screen order (what j / k walk). */
   const ordered = $derived(groups.flatMap((g) => g.items));
-  let selected: Record<string, boolean> = $state({});
+  let selected: Record<string, boolean> = $state.raw({});
   const visibleIds = $derived(new Set(filtered.map((f) => f.id)));
   const selectedList = $derived(filtered.filter((f) => selected[f.id]));
   const hiddenSelectedCount = $derived(findings.filter((f) => selected[f.id] && !visibleIds.has(f.id)).length);
@@ -424,7 +424,7 @@
             {#if f.linked_test}<Badge tone="ok" label="Test" title={f.linked_test} />{/if}
             {#if f.jira_key}
               {#if isHttpUrl(f.jira_url)}
-                <a class="chip fb-artifact fb-jira" href={f.jira_url} target="_blank" rel="noreferrer">{f.jira_key}</a>
+                <a class="chip fb-artifact fb-jira" href={f.jira_url} target="_blank" rel="noopener noreferrer">{f.jira_key}</a>
               {:else}
                 <Badge tone="ok" label={f.jira_key} />
               {/if}

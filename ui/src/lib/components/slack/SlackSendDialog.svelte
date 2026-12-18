@@ -25,7 +25,7 @@
   let loading = $state(true);
   let loadError = $state('');
   let query = $state('');
-  let target = $state<Target | null>(null);
+  let target = $state.raw<Target | null>(null);
   let text = $state('');
   let people = $state.raw<SlackDirUser[]>([]);
   let channels = $state.raw<SlackConv[]>([]);

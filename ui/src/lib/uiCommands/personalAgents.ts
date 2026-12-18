@@ -240,11 +240,15 @@ registerUiCommands('scheduled-tasks', {
       lines.push(`proactive work ${p.enabled ? `on — up to ${p.runs_per_day} read-only runs a day, ${p.max_minutes} min each` : 'off'}`);
     }
     if (a.goals) {
-      body.goals = a.goals.map((text) => ({ text: String(text), id: current.goals.find((g) => g.text === text)?.id }));
+      const goalIdByText = new Map<string, string>();
+      for (const g of current.goals) if (!goalIdByText.has(g.text)) goalIdByText.set(g.text, g.id);
+      body.goals = a.goals.map((text) => ({ text: String(text), id: goalIdByText.get(text) }));
       lines.push(`standing goals (replaced): ${a.goals.length ? a.goals.map((g) => `“${g}”`).join(', ') : 'none'}`);
     }
     if (a.rules) {
-      body.rules = a.rules.map((text) => ({ text: String(text), id: current.rules.find((r) => r.text === text)?.id }));
+      const ruleIdByText = new Map<string, string>();
+      for (const r of current.rules) if (!ruleIdByText.has(r.text)) ruleIdByText.set(r.text, r.id);
+      body.rules = a.rules.map((text) => ({ text: String(text), id: ruleIdByText.get(text) }));
       lines.push(`rules (replaced): ${a.rules.length ? a.rules.map((r) => `“${r}”`).join(', ') : 'none'}`);
     }
     if (lines.length === 0) return { agent: agent.name, changed: false, autonomy: current };

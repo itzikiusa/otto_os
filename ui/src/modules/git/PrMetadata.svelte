@@ -1,6 +1,7 @@
 <script module lang="ts">
-  const PR_INT_FMT = new Intl.NumberFormat();
-  const PR_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  import { getDateTimeFormat, getNumberFormat } from '../../lib/intlCache';
+  const PR_INT_FMT = getNumberFormat();
+  const PR_FULL_FMT = getDateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
   const fmtPrTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : PR_FULL_FMT.format(d); };
 </script>
 

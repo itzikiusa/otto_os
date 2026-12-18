@@ -451,7 +451,7 @@ pub(super) fn cli_models_command(prog: &str, args: &[&str]) -> Command {
         c.args(wrapped);
         c
     };
-    cmd.envs(env_pairs);
+    cmd.envs(env_pairs).kill_on_drop(true);
     cmd
 }
 
@@ -1093,6 +1093,7 @@ pub fn parse_muse_models_output(raw: &str) -> Vec<ProviderModelOption> {
         return Vec::new();
     };
     let mut out: Vec<ProviderModelOption> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for m in models.as_array().into_iter().flatten() {
         let Some(id) = m
             .get("modelId")
@@ -1101,7 +1102,7 @@ pub fn parse_muse_models_output(raw: &str) -> Vec<ProviderModelOption> {
         else {
             continue;
         };
-        if out.iter().any(|o| o.id == id) {
+        if !seen_ids.insert(id.to_string()) {
             continue;
         }
         let label = m
@@ -1178,6 +1179,7 @@ pub fn parse_opencode_models_output(raw: &str) -> Vec<ProviderModelOption> {
 /// table; ids are `provider/model`, thinking models take efforts.
 pub fn parse_pi_models_output(raw: &str) -> Vec<ProviderModelOption> {
     let mut out = Vec::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut in_table = false;
     for line in raw.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -1189,7 +1191,7 @@ pub fn parse_pi_models_output(raw: &str) -> Vec<ProviderModelOption> {
             continue;
         }
         let id = format!("{}/{}", cols[0], cols[1]);
-        if out.iter().any(|m: &ProviderModelOption| m.id == id) {
+        if !seen_ids.insert(id.clone()) {
             continue;
         }
         let thinking = cols[4] == "yes";

@@ -1,5 +1,6 @@
 <script module lang="ts">
-  const POD_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../lib/intlCache';
+  const POD_COLLATOR = getCollator();
 </script>
 
 <script lang="ts">

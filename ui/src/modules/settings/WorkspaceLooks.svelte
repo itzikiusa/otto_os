@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createRafCoalescer } from '../../lib/rafCoalesce';
   import { tick, untrack } from 'svelte';
   import { lookDescriptions } from '../../lib/workspaceLookDescriptions';
   import { workspaceLooks, savedLayout, taskLayout, taskLayouts, type TaskLayout, type WorkspaceLook } from '../../lib/workspaceLooks';
@@ -48,9 +49,10 @@
       if (rect.left < bounds.left) strip.scrollLeft += rect.left - bounds.left;
       else if (rect.right > bounds.right) strip.scrollLeft += rect.right - bounds.right;
     };
-    const observer = new ResizeObserver(reveal);
+    const scheduleReveal = createRafCoalescer(reveal);
+    const observer = new ResizeObserver(scheduleReveal);
     observer.observe(strip);
-    return () => observer.disconnect();
+    return () => { scheduleReveal.cancel(); observer.disconnect(); };
   });
 
   function select(look: WorkspaceLook): void {

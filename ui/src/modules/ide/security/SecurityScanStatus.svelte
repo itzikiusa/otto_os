@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../../lib/intlCache';
   import { announceShown } from '../../../lib/announce.svelte';
   import SavedCoverage from './SavedCoverage.svelte';
   import Badge from '../../../lib/components/Badge.svelte';
@@ -70,7 +71,7 @@
   function recordedTime(label: 'Updated' | 'Checked', value?: string) {
     const ms = value ? Date.parse(value) : NaN;
     if (!Number.isFinite(ms) || ms <= 0) return label === 'Updated' ? 'Update time unavailable' : 'Check time unavailable';
-    return label + ' ' + new Date(ms).toLocaleString(undefined, {
+    return label + ' ' + formatDateTime(ms, {
       year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
     });
   }
@@ -91,6 +92,14 @@
   });
   const nameInHeadline = $derived(scannedScope?.explicit && !importedReport
     && scannedScope.totalProjectRoots === 1 && !scannedScope.unavailable.size);
+  const enginesByName = $derived.by(() => {
+    const map = new Map<string, SecurityScanDetail['scan']['engines']>();
+    for (const run of detail.scan.engines) {
+      const list = map.get(run.name);
+      if (list) list.push(run); else map.set(run.name, [run]);
+    }
+    return map;
+  });
   // A failed or canceled saved report establishes nothing about the repos it
   // didn't finish: its scope line and severity row must not read like a clean scan.
   function incompleteScope(
@@ -274,7 +283,7 @@
                 onclick={() => onToggleEngine(item.engine)}
               >
                 {item.label} · {item.count}
-                {#each detail.scan.engines.filter(run => run.name === item.engine) as run, i (i)}
+                {#each enginesByName.get(item.engine) ?? [] as run, i (i)}
                   {#if run.version?.version?.trim()} · {run.version.version.trim()}{/if}
                   · {run.mode} · {formatElapsedMs(run.metrics.wall_ms)}
                 {/each}

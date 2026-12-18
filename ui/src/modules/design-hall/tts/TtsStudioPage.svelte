@@ -3,7 +3,7 @@
   // macOS Built-in Voices out-of-the-box + extensible HTTP TTS providers,
   // character voice presets for game NPCs/narrator, dialogue script batch
   // synthesis, interactive waveform player, clip history, and 1-click export to workspace.
-  import { onDestroy, untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte'; import { formatNumber } from '../../../lib/intlCache';
   import { voiceDraft } from './voiceDraft';
   import { announceShown } from '../../../lib/announce.svelte';
   import ListDetail from '../../../lib/components/side/ListDetail.svelte';
@@ -79,10 +79,10 @@
   let batchProgress = $state<{ done: number; total: number } | null>(null);
   let batchStopping = $state(false);
   let batchStopRequested = false;
-  let stoppedBatchLines = $state<DialogueLine[]>([]);
+  let stoppedBatchLines = $state.raw<DialogueLine[]>([]);
 
   // Character voice presets
-  let presets = $state<CharacterVoicePreset[]>([]);
+  let presets = $state.raw<CharacterVoicePreset[]>([]);
   // A phone shows the editor first; "‹ Voices" goes to the presets and clips.
   let phoneOpen = $state(true);
   let activePresetId = $state<string | null>(initial?.activePresetId ?? null);
@@ -98,7 +98,7 @@
   let clipLimit = $state(CLIP_PAGE);
   let hasMoreClips = $state(false);
   let loadingMoreClips = $state(false);
-  let failedBatchLines = $state<FailedBatchLine[]>([]);
+  let failedBatchLines = $state.raw<FailedBatchLine[]>([]);
   let batchSummary = $state<{ ok: number; failed: number } | null>(null);
   let audioSeq = 0;
   let audioAbort: AbortController | null = null;
@@ -587,7 +587,7 @@
                 {:else if batchMode}
                   {plural(parsedLines.length, 'dialogue line')} ready · matches Character Presets automatically
                 {:else}
-                  {activeProvider && !blockingProviderIssue && !loadingVoices && voiceId ? activeProvider.name + ' ready · ' : ''}{scriptText.length.toLocaleString()} / 10,000 chars
+                  {activeProvider && !blockingProviderIssue && !loadingVoices && voiceId ? activeProvider.name + ' ready · ' : ''}{formatNumber(scriptText.length)} / 10,000 chars
                 {/if}
               </span>
               {#if !batchMode && activeProvider && wsId && canPreview}

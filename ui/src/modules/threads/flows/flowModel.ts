@@ -25,9 +25,9 @@ import type {
   ThreadFlowRun,
   ThreadFlowStep,
 } from '../../../lib/api/types';
-import type { IconName } from '../../../lib/components/Icon.svelte';
+import type { IconName } from '../../../lib/components/Icon.svelte'; import { getCollator } from '../../../lib/intlCache.ts';
 import type { ComposerSlashCommand } from '../../../lib/slashActions';
-import { plural } from '../../../lib/plural';
+import { plural } from '../../../lib/plural'; import { safeJsonClone } from '../../../lib/safeJson.ts';
 
 /** A badge tone; each maps to one token pair in FlowBadge.svelte. */
 export type Tone = 'neutral' | 'info' | 'warning' | 'accent' | 'danger' | 'success' | 'muted';
@@ -504,7 +504,7 @@ export function clonePreset(p: FlowPreset, name = `${p.name} (copy)`): FlowPrese
     name,
     shortcut: null,
     category: p.category,
-    config: JSON.parse(JSON.stringify(p.config)) as FlowPresetConfig,
+    config: safeJsonClone(p.config),
   };
 }
 
@@ -609,7 +609,7 @@ export function writtenRepos(snap: { run: { context_digest: unknown }; tasks: re
   return runRepos(snap.run).filter((r) => done.has(r));
 }
 
-const FLOW_COLLATOR = new Intl.Collator();
+const FLOW_COLLATOR = getCollator();
 export const WHOLE_CHANGE = 'Whole change';
 
 /** Checks by the group of their linked tasks: one group when every linked

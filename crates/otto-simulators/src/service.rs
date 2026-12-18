@@ -476,15 +476,23 @@ impl SimulatorsService {
                 match ios_res {
                     Ok(ios_devs) => devices.extend(ios_devs),
                     Err(err) => {
-                        tracing::warn!(platform = "ios", error = %err, "failed to list iOS simulators");
-                        ios_error = Some(err.to_string());
+                        if matches!(err, otto_core::Error::Internal(_)) {
+                            tracing::error!(platform = "ios", error = %err, "failed to list iOS simulators");
+                        } else {
+                            tracing::warn!(platform = "ios", error = %err, "failed to list iOS simulators");
+                        }
+                        ios_error = Some(err.public_message());
                     }
                 }
                 match and_res {
                     Ok(and_devs) => devices.extend(and_devs),
                     Err(err) => {
-                        tracing::warn!(platform = "android", error = %err, "failed to list Android devices");
-                        android_error = Some(err.to_string());
+                        if matches!(err, otto_core::Error::Internal(_)) {
+                            tracing::error!(platform = "android", error = %err, "failed to list Android devices");
+                        } else {
+                            tracing::warn!(platform = "android", error = %err, "failed to list Android devices");
+                        }
+                        android_error = Some(err.public_message());
                     }
                 }
             }

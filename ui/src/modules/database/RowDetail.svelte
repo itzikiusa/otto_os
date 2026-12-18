@@ -6,6 +6,7 @@
 </script>
 
 <script lang="ts">
+  import { formatNumber } from '../../lib/intlCache';
   // Row detail for the results grid (TablePlus's "row detail"), the grid's
   // Detail pane: the record under the grid cursor, one field per line — name +
   // type, the value wrapped in full (NULL dim, JSON pretty-printed), a
@@ -41,7 +42,7 @@
 
   let fieldFilter = $state('');
   let hideNulls = $state(false);
-  let peek = $state<FieldProps['peek']>(null);
+  let peek = $state.raw<FieldProps['peek']>(null);
   // Closing the pane keeps the preview. Moving the cursor invalidates it
   // even while the field renderer is unmounted.
   $effect(() => { void rowIdx; peek = null; });
@@ -65,7 +66,7 @@
   <button type="button" class="btn small ghost" disabled={position <= 0} onclick={() => onstep(-1)} aria-label="Previous row" title="Previous row">
     <Icon name="chevronLeft" size={12} /> Previous
   </button>
-  <span class="rd-pos">{position >= 0 ? `${position + 1} of ${total.toLocaleString()}` : ''}</span>
+  <span class="rd-pos">{position >= 0 ? `${position + 1} of ${formatNumber(total)}` : ''}</span>
   <button type="button" class="btn small ghost" disabled={position < 0 || position >= total - 1} onclick={() => onstep(1)} aria-label="Next row" title="Next row">
     Next <Icon name="chevronRight" size={12} />
   </button>

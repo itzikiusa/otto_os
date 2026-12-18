@@ -2,6 +2,7 @@
 // a store snapshot, a terminal command or a request body. Titles are labels
 // for the picker only. Reopening always resolves the typed identity.
 import { absolute, validText, withinTaskRoot } from './taskPaths.ts';
+import { safeJsonParseResult } from './safeJson.ts';
 export { withinTaskRoot } from './taskPaths.ts';
 import { newId } from './id.ts';
 import { lsGet, lsSet } from './storage.ts';
@@ -139,10 +140,10 @@ export function readTasks(scope: TaskScope): TaskSnapshot | null {
   const key = taskStorageKey(scope);
   const raw = lsGet(key);
   if (raw === null) return { key, raw, tasks: [] };
-  try {
-    const tasks = cleanTasks(JSON.parse(raw));
-    return tasks ? { key, raw, tasks } : null;
-  } catch { return null; }
+  const parsed = safeJsonParseResult(raw);
+  if (!parsed.ok) return null;
+  const tasks = cleanTasks(parsed.value);
+  return tasks ? { key, raw, tasks } : null;
 }
 
 export function writeTasks(scope: TaskScope, prior: TaskSnapshot, next: WorkspaceTask[]): TaskSnapshot | null {

@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // "Unread" finished runs, per device (ux.md §2.1): a run that finished after
 // the person last looked at the Runs inbox and that they never opened shows
 // Done / Failed in bold. Nothing durable depends on it (`localStorage`, a
@@ -13,7 +14,7 @@ interface Seen {
 
 function read(): Seen {
   try {
-    const v = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Seen | null;
+    const v = safeJsonParse<Seen | null>(localStorage.getItem(KEY), null);
     if (v && typeof v.at === 'number' && Array.isArray(v.opened)) return v;
   } catch { /* unreadable: nothing is unread */ }
   return { at: Date.now(), opened: [] };

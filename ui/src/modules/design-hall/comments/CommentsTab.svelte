@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   // The details panel's Comments tab: a composer for a note about the whole
   // design (or "Pin on the design" → Comment mode on the stage), then the
   // threads — open first, resolved collapsed below. Each shows the version it
@@ -209,7 +210,7 @@
   }
 
   function onKey(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+    if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       void post();
     }

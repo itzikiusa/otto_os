@@ -13,6 +13,7 @@ import { plural } from '../../lib/plural';
 import { pollWhileVisible } from '../../lib/poll';
 import { syncPollerWithPageActive, type PageActiveGetter } from '../../lib/pageActive.svelte';
 import { telemetrySettingsChanged } from '../../lib/telemetryBoot';
+import { safeJsonParseObject } from '../../lib/safeJson.ts';
 
 export interface TelemetryScope {
   hours: number;
@@ -91,11 +92,8 @@ class OttoTelemetryStore {
 
   discardChanges(): void {
     if (this.savedConfig) {
-      try {
-        this.config = JSON.parse(this.savedConfig) as TelemetryConfig;
-      } catch {
-        /* ignore corrupt snapshot */
-      }
+      const restored = safeJsonParseObject<TelemetryConfig | null>(this.savedConfig, null);
+      if (restored) this.config = restored;
     }
     this.message = '';
     this.error = '';
@@ -162,14 +160,9 @@ class OttoTelemetryStore {
     const prevEnabled = this.config.enabled;
     // Submit only the last saved config with `enabled` flipped so toggling
     // collection never silently commits unrelated unsaved draft edits.
-    let base: TelemetryConfig = this.config;
-    if (this.savedConfig) {
-      try {
-        base = JSON.parse(this.savedConfig) as TelemetryConfig;
-      } catch {
-        base = this.config;
-      }
-    }
+    const base: TelemetryConfig = this.savedConfig
+      ? (safeJsonParseObject<TelemetryConfig | null>(this.savedConfig, null) ?? this.config)
+      : this.config;
     this.config = { ...this.config, enabled: nextEnabled };
     this.togglingEnabled = true;
     this.setError('');

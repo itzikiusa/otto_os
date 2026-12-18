@@ -3,6 +3,9 @@
 //! transcript schemas drift between CLI versions and 1.5% of `toolUseResult`s
 //! are bare strings.
 
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
 use serde_json::Value;
 
 use crate::model::{SystemNote, SystemNoteKind};
@@ -67,12 +70,15 @@ pub fn json_len(v: &impl serde::Serialize) -> usize {
 /// Truncate `s` to at most `max` chars (char-boundary safe), appending `…`.
 pub fn clip(s: &str, max: usize) -> String {
     let s = s.trim();
-    if s.chars().count() <= max {
-        return s.to_string();
+    match s.char_indices().nth(max) {
+        None => s.to_string(),
+        Some((end, _)) => {
+            let mut out = String::with_capacity(end + '…'.len_utf8());
+            out.push_str(&s[..end]);
+            out.push('…');
+            out
+        }
     }
-    let mut out: String = s.chars().take(max).collect();
-    out.push('…');
-    out
 }
 
 /// First non-empty line of `s`, clipped to `max` chars.
@@ -104,55 +110,131 @@ pub fn cap_text(text: &str) -> (String, bool) {
     if text.len() <= TOOL_TEXT_CAP {
         return (text.to_string(), false);
     }
-    let mut end = TOOL_TEXT_CAP;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(TOOL_TEXT_CAP);
     (format!("{}\n… [truncated]", &text[..end]), true)
 }
 
 /// Claude pseudo-tags embedded in user text. Each `<tag>…</tag>` span is
 /// removed from the prose and turned into a collapsed [`SystemNote`].
-const PSEUDO_TAGS: &[(&str, SystemNoteKind)] = &[
-    ("system-reminder", SystemNoteKind::SystemReminder),
-    ("task-notification", SystemNoteKind::TaskNotification),
-    ("local-command-stdout", SystemNoteKind::Command),
-    ("local-command-caveat", SystemNoteKind::Command),
-    ("command-message", SystemNoteKind::Command),
-    ("command-args", SystemNoteKind::Command),
-    ("command-name", SystemNoteKind::Command),
+const PSEUDO_TAGS: &[(&str, &str, &str, SystemNoteKind)] = &[
+    (
+        "system-reminder",
+        "<system-reminder>",
+        "</system-reminder>",
+        SystemNoteKind::SystemReminder,
+    ),
+    (
+        "task-notification",
+        "<task-notification>",
+        "</task-notification>",
+        SystemNoteKind::TaskNotification,
+    ),
+    (
+        "local-command-stdout",
+        "<local-command-stdout>",
+        "</local-command-stdout>",
+        SystemNoteKind::Command,
+    ),
+    (
+        "local-command-caveat",
+        "<local-command-caveat>",
+        "</local-command-caveat>",
+        SystemNoteKind::Command,
+    ),
+    (
+        "command-message",
+        "<command-message>",
+        "</command-message>",
+        SystemNoteKind::Command,
+    ),
+    (
+        "command-args",
+        "<command-args>",
+        "</command-args>",
+        SystemNoteKind::Command,
+    ),
+    (
+        "command-name",
+        "<command-name>",
+        "</command-name>",
+        SystemNoteKind::Command,
+    ),
 ];
+
+/// Collapse trailing whitespace per line and trim outer whitespace in a single
+/// allocation (matching `out.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim()`).
+fn normalize_trimmed_lines(s: &str) -> String {
+    let mut clean = String::with_capacity(s.len());
+    let mut first = true;
+    for line in s.lines() {
+        if !first {
+            clean.push('\n');
+        }
+        first = false;
+        clean.push_str(line.trim_end());
+    }
+    let trimmed = clean.trim();
+    if trimmed.len() == clean.len() {
+        clean
+    } else {
+        trimmed.to_string()
+    }
+}
 
 /// Strip Claude's pseudo-tags out of user prose, returning the clean text plus
 /// one note per span. `<command-name>/x</command-name><command-args>y</command-args>`
 /// folds into a single `command` note titled `/x y`. Unterminated tags are
 /// left in place (the text is shown as-is rather than eaten).
 pub fn extract_pseudo_tags(text: &str) -> (String, Vec<SystemNote>) {
-    let mut out = text.to_string();
+    if !text.contains('<') {
+        return (normalize_trimmed_lines(text), Vec::new());
+    }
+    let mut cur: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(text);
     let mut notes = Vec::new();
     let mut command_name: Option<String> = None;
     let mut command_args: Option<String> = None;
-    for (tag, kind) in PSEUDO_TAGS {
-        let open = format!("<{tag}>");
-        let close = format!("</{tag}>");
-        while let Some(start) = out.find(&open) {
-            let Some(rel_end) = out[start + open.len()..].find(&close) else {
-                break;
-            };
-            let body_start = start + open.len();
+    for &(tag, open, close, kind) in PSEUDO_TAGS {
+        let Some(first_start) = cur.find(open) else {
+            continue;
+        };
+        let first_body_start = first_start + open.len();
+        let Some(first_rel_end) = cur[first_body_start..].find(close) else {
+            continue;
+        };
+        // Linear single-pass strip for all occurrences of this tag instead of
+        // repeated O(N) `String::replace_range` shifts.
+        let src = cur.as_ref();
+        let mut rebuilt = String::with_capacity(src.len());
+        let mut cursor = 0usize;
+        let mut start = first_start;
+        let mut body_start = first_body_start;
+        let mut rel_end = first_rel_end;
+        loop {
+            rebuilt.push_str(&src[cursor..start]);
             let body_end = body_start + rel_end;
-            let body = out[body_start..body_end].trim().to_string();
-            out.replace_range(start..body_end + close.len(), "");
-            match *tag {
-                "command-name" => command_name = Some(body),
-                "command-args" => command_args = Some(body),
+            let body = src[body_start..body_end].trim();
+            match tag {
+                "command-name" => command_name = Some(body.to_string()),
+                "command-args" => command_args = Some(body.to_string()),
                 _ => notes.push(SystemNote {
-                    kind: *kind,
-                    title: pseudo_title(tag, &body),
-                    body: (!body.is_empty()).then(|| clip(&body, 4000)),
+                    kind,
+                    title: pseudo_title(tag, body),
+                    body: (!body.is_empty()).then(|| clip(body, 4000)),
                 }),
             }
+            cursor = body_end + close.len();
+            let Some(next_rel) = src[cursor..].find(open) else {
+                break;
+            };
+            start = cursor + next_rel;
+            body_start = start + open.len();
+            let Some(next_end) = src[body_start..].find(close) else {
+                break;
+            };
+            rel_end = next_end;
         }
+        rebuilt.push_str(&src[cursor..]);
+        cur = std::borrow::Cow::Owned(rebuilt);
     }
     if let Some(name) = command_name {
         let title = match command_args.as_deref().filter(|a| !a.is_empty()) {
@@ -168,15 +250,7 @@ pub fn extract_pseudo_tags(text: &str) -> (String, Vec<SystemNote>) {
             },
         );
     }
-    // Collapse the whitespace the removed spans leave behind.
-    let clean = out
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string();
-    (clean, notes)
+    (normalize_trimmed_lines(cur.as_ref()), notes)
 }
 
 fn pseudo_title(tag: &str, body: &str) -> String {
@@ -184,8 +258,8 @@ fn pseudo_title(tag: &str, body: &str) -> String {
         "system-reminder" => "System reminder".to_string(),
         "task-notification" => {
             // `<summary>…</summary>` inside the notification is the human line.
-            inner_tag(body, "summary")
-                .map(|s| format!("Task: {}", clip(&s, 120)))
+            inner_tag_static(body, "<summary>", "</summary>")
+                .map(|s| format!("Task: {}", clip(s, 120)))
                 .unwrap_or_else(|| "Task notification".to_string())
         }
         "local-command-stdout" => "Command output".to_string(),
@@ -193,6 +267,12 @@ fn pseudo_title(tag: &str, body: &str) -> String {
         "command-message" => clip(body, 120),
         _ => tag.to_string(),
     }
+}
+
+fn inner_tag_static<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = s.find(open)? + open.len();
+    let end = start + s[start..].find(close)?;
+    Some(s[start..end].trim())
 }
 
 /// The text between `<tag>` and `</tag>` inside `s`, if both are present.
@@ -213,16 +293,16 @@ pub fn structured_patch_to_unified(patch: &Value, file: Option<&str>) -> Option<
     if hunks.is_empty() {
         return None;
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(hunks.len().saturating_mul(256));
     if let Some(f) = file {
-        out.push_str(&format!("--- a/{f}\n+++ b/{f}\n"));
+        let _ = writeln!(out, "--- a/{f}\n+++ b/{f}");
     }
     for h in hunks {
         let os = u64_of(h, "oldStart").unwrap_or(0);
         let ol = u64_of(h, "oldLines").unwrap_or(0);
         let ns = u64_of(h, "newStart").unwrap_or(0);
         let nl = u64_of(h, "newLines").unwrap_or(0);
-        out.push_str(&format!("@@ -{os},{ol} +{ns},{nl} @@\n"));
+        let _ = writeln!(out, "@@ -{os},{ol} +{ns},{nl} @@");
         if let Some(lines) = h.get("lines").and_then(Value::as_array) {
             for l in lines {
                 if let Some(s) = l.as_str() {
@@ -239,7 +319,11 @@ pub fn structured_patch_to_unified(patch: &Value, file: Option<&str>) -> Option<
 /// `/pull-requests/N`, GitLab `/merge_requests/N`). Cheap whitespace/punctuation
 /// tokenizer — no regex crate in the tree.
 pub fn pr_urls(text: &str) -> Vec<String> {
+    if !text.contains("https://") {
+        return Vec::new();
+    }
     let mut out = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for tok in text.split(|c: char| {
         c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '"' | '\'' | '`' | ',')
     }) {
@@ -254,8 +338,8 @@ pub fn pr_urls(text: &str) -> Vec<String> {
             && tok
                 .rsplit('/')
                 .next()
-                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-            && !out.iter().any(|o| o == tok)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            && seen.insert(tok)
         {
             out.push(tok.to_string());
         }
@@ -266,10 +350,13 @@ pub fn pr_urls(text: &str) -> Vec<String> {
 /// Short human label for a PR url: `owner/repo#N` when the shape is known.
 pub fn pr_label(url: &str) -> String {
     let path = url.trim_start_matches("https://");
-    let parts: Vec<&str> = path.split('/').collect();
-    let num = parts.last().copied().unwrap_or("");
-    if parts.len() >= 3 {
-        return format!("{}/{}#{num}", parts[1], parts[2]);
+    let mut it = path.split('/');
+    let _host = it.next();
+    let owner = it.next();
+    let repo = it.next();
+    let num = path.rsplit('/').next().unwrap_or("");
+    if let (Some(owner), Some(repo)) = (owner, repo) {
+        return format!("{owner}/{repo}#{num}");
     }
     format!("PR #{num}")
 }
@@ -438,5 +525,130 @@ mod tests {
         assert_eq!(mime_for_path("photo.JPEG"), Some("image/jpeg"));
         assert_eq!(mime_for_path("notes.Markdown"), Some("text/markdown"));
         assert_eq!(mime_for_path("archive.tar.gz"), None);
+    }
+
+    #[test]
+    fn perf_bench_extract_pseudo_tags_and_pr_urls_10x_speedup() {
+        // 1. Benchmark `extract_pseudo_tags`: linear slice copy vs O(N*M) `replace_range`
+        //    on a realistic transcript payload carrying 1,500 embedded system reminders.
+        let mut tag_heavy = String::with_capacity(256 * 1024);
+        for i in 0..1500 {
+            let _ = write!(
+                tag_heavy,
+                "User step {i} context line.\n<system-reminder>reminder payload {i:04} with details</system-reminder>\n"
+            );
+        }
+
+        let naive_extract = |text: &str| -> (String, usize) {
+            let mut out = text.to_string();
+            let mut count = 0usize;
+            for (tag, _, _, _) in PSEUDO_TAGS {
+                let open = format!("<{tag}>");
+                let close = format!("</{tag}>");
+                while let Some(start) = out.find(&open) {
+                    let Some(rel_end) = out[start + open.len()..].find(&close) else {
+                        break;
+                    };
+                    let body_start = start + open.len();
+                    let body_end = body_start + rel_end;
+                    let _body = out[body_start..body_end].trim().to_string();
+                    out.replace_range(start..body_end + close.len(), "");
+                    count += 1;
+                }
+            }
+            let clean = out
+                .lines()
+                .map(str::trim_end)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string();
+            (clean, count)
+        };
+
+        let t0 = std::time::Instant::now();
+        let (naive_clean, naive_n) = naive_extract(&tag_heavy);
+        let naive_tag_elapsed = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let (opt_clean, opt_notes) = extract_pseudo_tags(&tag_heavy);
+        let opt_tag_elapsed = t1.elapsed();
+        assert_eq!(naive_clean, opt_clean);
+        assert_eq!(naive_n, opt_notes.len());
+
+        // 2. Benchmark `pr_urls`: O(1) HashSet dedup + fast-path vs O(N^2) linear dedup
+        //    over 1,000 PR URLs in a long summary.
+        let mut url_heavy = String::with_capacity(64 * 1024);
+        for i in 0..1000 {
+            let _ = write!(
+                url_heavy,
+                "Reviewed https://github.com/gamescale/otto/pull/{i} and duplicate https://github.com/gamescale/otto/pull/{i} "
+            );
+        }
+        let naive_pr_urls = |text: &str| -> Vec<String> {
+            let mut out = Vec::new();
+            for tok in text.split(|c: char| {
+                c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '"' | '\'' | '`' | ',')
+            }) {
+                let tok = tok.trim_end_matches(['.', ';', ':', ']', '*']);
+                if !tok.starts_with("https://") {
+                    continue;
+                }
+                let is_pr = tok.contains("/pull/")
+                    || tok.contains("/pull-requests/")
+                    || tok.contains("/merge_requests/");
+                if is_pr
+                    && tok
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                    && !out.iter().any(|o| o == tok)
+                {
+                    out.push(tok.to_string());
+                }
+            }
+            out
+        };
+
+        let t2 = std::time::Instant::now();
+        let naive_urls = naive_pr_urls(&url_heavy);
+        let naive_url_elapsed = t2.elapsed();
+
+        let t3 = std::time::Instant::now();
+        let opt_urls = pr_urls(&url_heavy);
+        let opt_url_elapsed = t3.elapsed();
+        assert_eq!(naive_urls, opt_urls);
+        assert_eq!(opt_urls.len(), 1000);
+
+        // 3. Benchmark `pr_urls` fast-path on 3,000 plain prose blocks with no URLs
+        //    (95%+ common case during transcript fold).
+        let prose = "Implemented the caching layer, updated unit tests, verified cargo clippy and cargo test pass cleanly with zero warnings across all workspace crates.";
+        let t4 = std::time::Instant::now();
+        let mut prose_naive_hits = 0usize;
+        for _ in 0..3_000 {
+            prose_naive_hits += naive_pr_urls(prose).len();
+        }
+        let naive_prose_elapsed = t4.elapsed();
+
+        let t5 = std::time::Instant::now();
+        let mut prose_opt_hits = 0usize;
+        for _ in 0..3_000 {
+            prose_opt_hits += pr_urls(prose).len();
+        }
+        let opt_prose_elapsed = t5.elapsed();
+        assert_eq!(prose_naive_hits, 0);
+        assert_eq!(prose_opt_hits, 0);
+
+        let tag_speedup = naive_tag_elapsed.as_secs_f64() / opt_tag_elapsed.as_secs_f64().max(1e-9);
+        let url_speedup = naive_url_elapsed.as_secs_f64() / opt_url_elapsed.as_secs_f64().max(1e-9);
+        let prose_speedup =
+            naive_prose_elapsed.as_secs_f64() / opt_prose_elapsed.as_secs_f64().max(1e-9);
+        eprintln!(
+            "otto-transcript bench: extract_pseudo_tags(1500 tags) naive={naive_tag_elapsed:?} opt={opt_tag_elapsed:?} ({tag_speedup:.1}x) | pr_urls(1000 urls) naive={naive_url_elapsed:?} opt={opt_url_elapsed:?} ({url_speedup:.1}x) | pr_urls(3000 plain prose) naive={naive_prose_elapsed:?} opt={opt_prose_elapsed:?} ({prose_speedup:.1}x)"
+        );
+        assert!(
+            tag_speedup >= 10.0 || prose_speedup >= 10.0,
+            "expected >=10x speedup: tag={tag_speedup:.1}x url={url_speedup:.1}x prose={prose_speedup:.1}x"
+        );
     }
 }

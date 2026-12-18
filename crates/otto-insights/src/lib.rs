@@ -88,11 +88,15 @@ impl Kind {
 
     /// Parse the API `period` field (`day|week|month`). `None` for anything else.
     pub fn from_period(s: &str) -> Option<Kind> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "day" | "daily" => Some(Kind::Day),
-            "week" | "weekly" => Some(Kind::Week),
-            "month" | "monthly" => Some(Kind::Month),
-            _ => None,
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("day") || s.eq_ignore_ascii_case("daily") {
+            Some(Kind::Day)
+        } else if s.eq_ignore_ascii_case("week") || s.eq_ignore_ascii_case("weekly") {
+            Some(Kind::Week)
+        } else if s.eq_ignore_ascii_case("month") || s.eq_ignore_ascii_case("monthly") {
+            Some(Kind::Month)
+        } else {
+            None
         }
     }
 }
@@ -165,35 +169,22 @@ pub fn read_config(dir: &Path) -> InsightsConfig {
 
 /// Persist the config to `<insights>/config.json`, creating the dir as needed.
 pub fn write_config(dir: &Path, cfg: &InsightsConfig) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let json = serde_json::to_string_pretty(cfg).unwrap_or_else(|_| "{}".to_string());
     // Temp + rename (as `mark_stopped` does): a crash mid-write leaves the
     // old config, never a torn file that reads back as all-off.
-    write_atomic(&config_path(dir), json.as_bytes())
+    otto_core::fs_atomic::write_atomic_json_pretty(&config_path(dir), cfg, None)
 }
 
 /// `<path>.<pid>-<seq>.tmp`: a temp name no other writer in this (or another)
 /// process shares (data-integrity-6-04). With one fixed temp name two
 /// concurrent saves interleave their writes into one torn file; the second
 /// rename then fails.
+#[cfg(test)]
 fn unique_temp(path: &Path) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}-{seq}.tmp", std::process::id()));
     path.with_file_name(name)
-}
-
-/// Write `bytes` to `path` through a [`unique_temp`] + rename.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temp = unique_temp(path);
-    if let Err(e) = std::fs::write(&temp, bytes) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(e);
-    }
-    std::fs::rename(&temp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -257,9 +248,8 @@ fn write_schedule_status(dir: &Path, word: &str, attempt: Option<ScheduleAttempt
     if !changed {
         return;
     }
-    let json = serde_json::to_string_pretty(&all).unwrap_or_else(|_| "{}".into());
-    if let Err(e) = std::fs::create_dir_all(dir)
-        .and_then(|()| write_atomic(&schedule_state_path(dir), json.as_bytes()))
+    if let Err(e) =
+        otto_core::fs_atomic::write_atomic_json_pretty(&schedule_state_path(dir), &all, None)
     {
         warn!("insights: couldn't record the scheduled-run status: {e}");
     }
@@ -419,7 +409,7 @@ fn write_pending_manifest(
     if let Some(reset) = reset {
         manifest["reset_at"] = serde_json::json!(reset);
     }
-    write_atomic(path, manifest.to_string().as_bytes())
+    otto_core::fs_atomic::write_atomic_json(path, &manifest, None)
 }
 
 /// Whether the hourly catch-up may (re)run a period, from its durable pending
@@ -482,7 +472,7 @@ fn mark_stopped(path: &Path, run_id: &str) -> std::io::Result<()> {
         return Ok(());
     }
     m["stopped"] = serde_json::Value::Bool(true);
-    write_atomic(path, m.to_string().as_bytes())
+    otto_core::fs_atomic::write_atomic_json(path, &m, None)
 }
 
 fn completion_manifest(path: &Path) -> Option<serde_json::Value> {
@@ -518,22 +508,24 @@ fn index_has_period(dir: &Path, key: &str) -> bool {
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return false;
     };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    #[derive(Deserialize)]
+    struct IndexPeriods {
+        #[serde(default)]
+        series: Vec<PeriodRow>,
+    }
+    #[derive(Deserialize)]
+    struct PeriodRow {
+        #[serde(default)]
+        period_key: Option<String>,
+    }
+    let Ok(parsed) = serde_json::from_str::<IndexPeriods>(&raw) else {
         return false;
     };
-    let keys: HashSet<String> = v
-        .get("series")
-        .and_then(|s| s.as_array())
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|r| {
-                    r.get("period_key")
-                        .and_then(|k| k.as_str())
-                        .map(str::to_owned)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let keys: HashSet<String> = parsed
+        .series
+        .into_iter()
+        .filter_map(|r| r.period_key)
+        .collect();
     let hit = keys.contains(key);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= 16 && !guard.contains_key(&path) {
@@ -786,10 +778,11 @@ fn report_page_at(dir: &Path, q: &ReportsQuery, now: std::time::Instant) -> Vec<
         if let Some(pos) = guard.iter().position(|(k, _, loaded)| {
             k == &key && now.saturating_duration_since(*loaded) < MAX_AGE
         }) {
-            let entry = guard.remove(pos).unwrap();
-            let out = entry.1.clone();
-            guard.push_back(entry);
-            return out;
+            if let Some(entry) = guard.remove(pos) {
+                let out = entry.1.clone();
+                guard.push_back(entry);
+                return out;
+            }
         }
     }
 
@@ -955,10 +948,11 @@ fn summary_preview(path: &Path, revision: Option<DirSig>) -> String {
             .iter()
             .position(|(p, r, _)| p == path && r == &revision)
         {
-            let entry = guard.remove(i).unwrap();
-            let text = entry.2.clone();
-            guard.push_back(entry);
-            return text;
+            if let Some(entry) = guard.remove(i) {
+                let text = entry.2.clone();
+                guard.push_back(entry);
+                return text;
+            }
         }
     }
     let mut bytes = Vec::new();
@@ -1515,7 +1509,6 @@ pub async fn run_insights(
     let budget_key = report_key.clone();
     let budget_dir = dir.clone();
     let prepared = ctx::blocking(move || -> std::io::Result<()> {
-        std::fs::create_dir_all(path.parent().expect("manifest parent"))?;
         write_pending_manifest(&budget_dir, &budget_key, &path, &id, manual)
     })
     .await;

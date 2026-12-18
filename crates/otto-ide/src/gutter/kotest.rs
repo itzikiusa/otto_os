@@ -317,28 +317,29 @@ pub(crate) fn kotest_tree(src: &str) -> Vec<KotestNode> {
 /// `kotest-bom`, the `io.kotest` Gradle plugin), when it is written out.
 pub(crate) fn kotest_version(manifest: &str, content: &str) -> Option<String> {
     use crate::deps_inspector::{parse_gradle_version_catalog, parse_pom_dependencies};
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"io\.kotest:kotest-(?:runner-junit5|framework-engine|bom)(?:-jvm)?:(\d[^"')\s]*)|id\s*\(?\s*["']io\.kotest["']\s*\)?\s*version\s*["'](\d[^"']*)"#,
+        )
+        .expect("valid static kotest regex")
+    });
     let is_kotest = |name: &str| {
-        [
-            "kotest-runner-junit5",
-            "kotest-framework-engine",
-            "kotest-bom",
-        ]
-        .iter()
-        .any(|a| name.starts_with(&format!("io.kotest:{a}")))
+        name.strip_prefix("io.kotest:").is_some_and(|rest| {
+            [
+                "kotest-runner-junit5",
+                "kotest-framework-engine",
+                "kotest-bom",
+            ]
+            .iter()
+            .any(|a| rest.starts_with(a))
+        })
     };
     let items = if manifest.ends_with("pom.xml") {
         parse_pom_dependencies(std::path::Path::new(manifest), content)
     } else if manifest.ends_with(".toml") {
         parse_gradle_version_catalog(content)
     } else {
-        let re = RE.get_or_init(|| {
-            regex::Regex::new(
-                r#"io\.kotest:kotest-(?:runner-junit5|framework-engine|bom)(?:-jvm)?:(\d[^"')\s]*)|id\s*\(?\s*["']io\.kotest["']\s*\)?\s*version\s*["'](\d[^"']*)"#,
-            )
-            .unwrap()
-        });
-        return re
+        return RE
             .captures(content)
             .and_then(|c| c.get(1).or_else(|| c.get(2)))
             .map(|m| m.as_str().to_string());

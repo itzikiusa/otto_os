@@ -1,3 +1,4 @@
+import { safeJsonParseResult } from '../safeJson.ts';
 // Pure view-state helpers for the Kubernetes module (K-1/K-2): the per-cluster
 // UI blob the store persists, and the module's route grammar. No runes and no
 // store imports, so `node --test` can exercise them directly.
@@ -58,11 +59,9 @@ export function parseClusterUi(raw: string | null): K8sClusterUi {
   const out: K8sClusterUi = { filters: {}, drawerTab: 'overview', scroll: {}, monitor: { ...DEFAULT_MONITOR_UI } };
   if (!raw) return out;
   let v: unknown;
-  try {
-    v = JSON.parse(raw);
-  } catch {
-    return out;
-  }
+  const parsed = safeJsonParseResult(raw);
+  if (!parsed.ok) return out;
+  v = parsed.value;
   if (!v || typeof v !== 'object') return out;
   const o = v as Record<string, unknown>;
   if (o.filters && typeof o.filters === 'object') {

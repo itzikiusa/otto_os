@@ -77,10 +77,7 @@ pub fn cap(s: &str, max: usize) -> (&str, usize) {
     if s.len() <= max {
         return (s, 0);
     }
-    let mut c = max;
-    while !s.is_char_boundary(c) {
-        c -= 1;
-    }
+    let c = s.floor_char_boundary(max);
     (&s[..c], s.len() - c)
 }
 
@@ -137,7 +134,7 @@ pub fn find(hay: &str, needle: &str, case: bool, scratch: &mut String) -> Option
         if nb.len() > hb.len() {
             return None;
         }
-        let first = nb[0];
+        let first = nb[0].to_ascii_lowercase();
         let first_is_alpha = first.is_ascii_lowercase();
         let tail = &nb[1..];
         for i in 0..=hb.len() - nb.len() {
@@ -154,8 +151,15 @@ pub fn find(hay: &str, needle: &str, case: bool, scratch: &mut String) -> Option
         return None;
     }
     scratch.clear();
-    scratch.push_str(&hay.to_lowercase());
-    let match_byte = scratch.find(needle)?;
+    for ch in hay.chars() {
+        scratch.extend(ch.to_lowercase());
+    }
+    let needle_lower: std::borrow::Cow<'_, str> = if needle.chars().all(|c| !c.is_uppercase()) {
+        std::borrow::Cow::Borrowed(needle)
+    } else {
+        std::borrow::Cow::Owned(needle.to_lowercase())
+    };
+    let match_byte = scratch.find(needle_lower.as_ref())?;
     if match_byte == 0 {
         return Some(0);
     }
@@ -219,10 +223,7 @@ pub fn search(
 
 /// At most 160 characters of `s` around byte `col`.
 pub fn excerpt(s: &str, col: usize) -> String {
-    let mut a = col.saturating_sub(60).min(s.len());
-    while !s.is_char_boundary(a) {
-        a -= 1;
-    }
+    let a = s.floor_char_boundary(col.saturating_sub(60).min(s.len()));
     s[a..].chars().take(160).collect()
 }
 
@@ -358,6 +359,9 @@ mod tests {
         let mut scratch = String::new();
         let hay = "2026-01-01 [INFO] Building Module AuthService -> FAILED_CHECK at line 99";
         assert_eq!(find(hay, "failed_check", false, &mut scratch), Some(49));
+        // Uppercase ASCII needles must also match case-insensitively without allocation.
+        assert_eq!(find(hay, "AuthService", false, &mut scratch), Some(34));
+        assert_eq!(find(hay, "BUILDING", false, &mut scratch), Some(18));
         assert_eq!(find(hay, "not_present", false, &mut scratch), None);
         assert!(
             scratch.is_empty() && scratch.capacity() == 0,

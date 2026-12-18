@@ -20,7 +20,7 @@
   }
   let { reviewId, onclose }: Props = $props();
 
-  let pack: ReviewProofPack | null = $state(null);
+  let pack: ReviewProofPack | null = $state.raw(null);
   let loading = $state(true);
   let loadErr = $state('');
   let exporting = $state(false);

@@ -435,7 +435,9 @@ fn preview_replacement(
     let mut cursor = ls;
     let mut end = le;
     for caps in matcher.captures_iter(text) {
-        let m = caps.get(0).unwrap();
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
         if m.start() > end {
             break;
         }
@@ -502,7 +504,9 @@ fn apply_replacement(
         };
         out.reserve(text.len().min(max_output_bytes));
         for caps in std::iter::once(first_caps).chain(iter) {
-            let m = caps.get(0).unwrap();
+            let Some(m) = caps.get(0) else {
+                continue;
+            };
             count += 1;
             if first_line_start.is_none() {
                 let (ls, le) = line_bounds_at(text, bytes, m.start());
@@ -539,20 +543,28 @@ fn apply_replacement(
         }
     }
 
-    check_budget(out.len(), text.len() - last_end)?;
-    out.push_str(&text[last_end..]);
-    let ls = first_line_start.unwrap_or(0);
+    check_budget(out.len(), text.len().saturating_sub(last_end))?;
+    if let Some(tail) = text.get(last_end..) {
+        out.push_str(tail);
+    }
+    let ls = first_line_start.unwrap_or(0).min(out.len());
     let out_bytes = out.as_bytes();
-    let out_le_raw = out_bytes[ls..]
-        .iter()
-        .position(|&b| b == b'\n')
+    let out_le_raw = out_bytes
+        .get(ls..)
+        .and_then(|slice| slice.iter().position(|&b| b == b'\n'))
         .map_or(out.len(), |rel| ls + rel);
-    let out_le = if out_le_raw > ls && out_bytes[out_le_raw - 1] == b'\r' {
+    let out_le = if out_le_raw > ls && out_bytes.get(out_le_raw - 1) == Some(&b'\r') {
         out_le_raw - 1
     } else {
         out_le_raw
     };
-    let sample_after = out[ls..out_le].trim().chars().take(180).collect();
+    let sample_after = out
+        .get(ls..out_le)
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(180)
+        .collect();
     Ok(Some((out, count, sample_before, sample_after)))
 }
 
@@ -639,16 +651,20 @@ pub(super) async fn search_remote_ssh(
         const MAX_FILES: usize = 5_000;
         let files = mgr.list_files(target, MAX_FILES + 1).await?;
         partial_scan = files.len() > MAX_FILES;
+        let q_lower_ascii = q_lower.is_ascii();
         for f in files.into_iter().take(MAX_FILES) {
-            if !search_roots
-                .iter()
-                .any(|sr| f == *sr || f.starts_with(&format!("{}/", sr.trim_end_matches('/'))))
-            {
+            if !search_roots.iter().any(|sr| {
+                let trimmed = sr.trim_end_matches('/');
+                f.strip_prefix(trimmed)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            }) {
                 continue;
             }
             let rel = display_remote_rel_path(&f, root, additional_roots);
             let matched = if req.case_sensitive {
                 rel.contains(&req.query)
+            } else if q_lower_ascii {
+                crate::scratches::contains_ascii_ci_lower(&rel, q_lower.as_bytes())
             } else {
                 rel.to_lowercase().contains(&q_lower)
             };

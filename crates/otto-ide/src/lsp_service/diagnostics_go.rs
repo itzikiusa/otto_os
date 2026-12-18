@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use regex::Regex;
@@ -219,23 +219,27 @@ fn analyze_go_diagnostics_sync(
     let import_entries = collect_go_import_entries(&lines, project_roots, &resolve_ctx);
     let import_line_nums: HashSet<u32> = import_entries.iter().map(|e| e.line).collect();
 
-    static RE_ANY_QUAL: OnceLock<Regex> = OnceLock::new();
-    static RE_EXPORTED_QUAL: OnceLock<Regex> = OnceLock::new();
-    static RE_DECL: OnceLock<Regex> = OnceLock::new();
-    static RE_FUNC_RECV: OnceLock<Regex> = OnceLock::new();
-    let any_qual_re = RE_ANY_QUAL.get_or_init(|| {
-        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b").unwrap()
+    static RE_ANY_QUAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b")
+            .expect("valid static regex")
     });
-    let exported_qual_re = RE_EXPORTED_QUAL
-        .get_or_init(|| Regex::new(r"\b([a-z][A-Za-z0-9_]*)\.([A-Z][A-Za-z0-9_]*)\b").unwrap());
-    let decl_re = RE_DECL.get_or_init(|| {
+    static RE_EXPORTED_QUAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b([a-z][A-Za-z0-9_]*)\.([A-Z][A-Za-z0-9_]*)\b").expect("valid static regex")
+    });
+    static RE_DECL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=|\s+\*?(?:\[\])?[A-Za-z_][A-Za-z0-9_.\[\]]*)",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let func_recv_re = RE_FUNC_RECV
-        .get_or_init(|| Regex::new(r"^\s*func\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s+[^)]+\)").unwrap());
+    static RE_FUNC_RECV: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*func\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s+[^)]+\)")
+            .expect("valid static regex")
+    });
+    let any_qual_re = &*RE_ANY_QUAL;
+    let exported_qual_re = &*RE_EXPORTED_QUAL;
+    let decl_re = &*RE_DECL;
+    let func_recv_re = &*RE_FUNC_RECV;
 
     let mut declared_locals: HashSet<String> = collect_same_dir_go_package_decls(origin_path)
         .as_ref()
@@ -562,8 +566,9 @@ async fn run_gofmt_syntax_check(
             if out.status.success() {
                 return Vec::new();
             }
-            static RE_GOFMT: OnceLock<Regex> = OnceLock::new();
-            let re = RE_GOFMT.get_or_init(|| Regex::new(r":(\d+):(\d+):\s*(.+)$").unwrap());
+            static RE_GOFMT: LazyLock<Regex> =
+                LazyLock::new(|| Regex::new(r":(\d+):(\d+):\s*(.+)$").expect("valid static regex"));
+            let re = &*RE_GOFMT;
             let mut diags = Vec::new();
             for line in String::from_utf8_lossy(&out.stderr).lines() {
                 if let Some(cap) = re.captures(line) {

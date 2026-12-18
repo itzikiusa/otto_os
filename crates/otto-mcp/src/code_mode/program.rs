@@ -84,36 +84,51 @@ pub(super) async fn run(
     let mut left = 16 * 1024 * 1024;
     // Only compiler-produced instructions run here. Each expression pushes
     // exactly one value, each statement consumes its operands.
+    let pop = |stack: &mut Vec<Value>| -> Result<Value, Value> {
+        stack.pop().ok_or_else(|| error("Internal stack underflow"))
+    };
     for _ in 0..50000 {
-        let op = &ops[pc];
+        let Some(op) = ops.get(pc) else {
+            return Err(error("Internal program counter out of bounds"));
+        };
         pc += 1;
         let value = match op {
             Op::Const(v) => v.clone(),
-            Op::Load(i) => vars[*i].clone(),
+            Op::Load(i) => vars
+                .get(*i)
+                .cloned()
+                .ok_or_else(|| error("Internal variable out of bounds"))?,
             Op::Store(i) => {
                 vars.truncate(*i);
-                vars.push(stack.pop().unwrap());
+                vars.push(pop(&mut stack)?);
                 continue;
             }
             Op::Push(i) => {
-                let v = stack.pop().unwrap();
+                let v = pop(&mut stack)?;
                 charge(&v, 1, &mut left)?;
-                vars[*i]
-                    .as_array_mut()
+                vars.get_mut(*i)
+                    .and_then(Value::as_array_mut)
                     .ok_or_else(|| error("push needs an array"))?
                     .push(v);
                 continue;
             }
-            Op::Array(n) => Value::Array(stack.split_off(stack.len() - n)),
-            Op::Object(keys) => Value::Object(
-                keys.iter()
-                    .cloned()
-                    .zip(stack.split_off(stack.len() - keys.len()))
-                    .collect(),
-            ),
+            Op::Array(n) => {
+                let start = stack
+                    .len()
+                    .checked_sub(*n)
+                    .ok_or_else(|| error("Internal stack underflow"))?;
+                Value::Array(stack.split_off(start))
+            }
+            Op::Object(keys) => {
+                let start = stack
+                    .len()
+                    .checked_sub(keys.len())
+                    .ok_or_else(|| error("Internal stack underflow"))?;
+                Value::Object(keys.iter().cloned().zip(stack.split_off(start)).collect())
+            }
             Op::Index => {
-                let key = stack.pop().unwrap();
-                let mut obj = stack.pop().unwrap();
+                let key = pop(&mut stack)?;
+                let mut obj = pop(&mut stack)?;
                 match key {
                     Value::String(k) if obj.is_object() => {
                         obj.get_mut(k).map(Value::take).unwrap_or_default()
@@ -126,7 +141,7 @@ pub(super) async fn run(
                     _ => return Err(error("Expected object.field or array[index]")),
                 }
             }
-            Op::Len => json!(match stack.pop().unwrap() {
+            Op::Len => json!(match pop(&mut stack)? {
                 Value::Array(a) => a.len(),
                 Value::Object(o) => o.len(),
                 Value::String(s) => s.chars().count(),
@@ -134,9 +149,7 @@ pub(super) async fn run(
             }),
             Op::Equal(eq) => Value::Bool((stack.pop() == stack.pop()) == *eq),
             Op::Branch(to) => {
-                if !stack
-                    .pop()
-                    .unwrap()
+                if !pop(&mut stack)?
                     .as_bool()
                     .ok_or_else(|| error("if needs a boolean"))?
                 {
@@ -149,7 +162,7 @@ pub(super) async fn run(
                 continue;
             }
             Op::Iter => {
-                let Value::Array(items) = stack.pop().unwrap() else {
+                let Value::Array(items) = pop(&mut stack)? else {
                     return Err(error("for needs an array"));
                 };
                 loops.push(items.into_iter());
@@ -157,7 +170,10 @@ pub(super) async fn run(
             }
             Op::Next(i, to) => {
                 vars.truncate(*i);
-                match loops.last_mut().unwrap().next() {
+                let Some(iter) = loops.last_mut() else {
+                    return Err(error("Internal loop stack underflow"));
+                };
+                match iter.next() {
                     Some(item) => vars.push(item),
                     None => {
                         loops.pop();
@@ -170,7 +186,7 @@ pub(super) async fn run(
                 if completed.len() >= 16 {
                     return Err(error("Maximum 16 calls per execution"));
                 }
-                let args = stack.pop().unwrap();
+                let args = pop(&mut stack)?;
                 if !args.is_object() || json_exceeds_bytes(&args, 65536) {
                     return Err(error("Expected an argument object up to 64 KiB"));
                 }
@@ -179,7 +195,7 @@ pub(super) async fn run(
                 data
             }
             Op::Return => {
-                let v = stack.pop().unwrap();
+                let v = pop(&mut stack)?;
                 if json_exceeds_bytes(&v, 65536) {
                     return Err(error("Return value exceeds 64 KiB. Select fewer fields."));
                 }

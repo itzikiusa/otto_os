@@ -22,11 +22,15 @@ pub enum ExportFormat {
 
 impl ExportFormat {
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "css" => Some(Self::Css),
-            "tailwind" => Some(Self::Tailwind),
-            "dtcg" | "json" => Some(Self::Dtcg),
-            _ => None,
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("css") {
+            Some(Self::Css)
+        } else if t.eq_ignore_ascii_case("tailwind") {
+            Some(Self::Tailwind)
+        } else if t.eq_ignore_ascii_case("dtcg") || t.eq_ignore_ascii_case("json") {
+            Some(Self::Dtcg)
+        } else {
+            None
         }
     }
 
@@ -49,7 +53,7 @@ impl ExportFormat {
 
 /// `Acme Brand Kit!` → `acme-brand-kit` (ASCII, ≤ 60 chars, never empty).
 pub fn slug(name: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(name.len().min(60));
     for c in name.chars() {
         if c.is_ascii_alphanumeric() {
             out.push(c.to_ascii_lowercase());
@@ -60,11 +64,12 @@ pub fn slug(name: &str) -> String {
             break;
         }
     }
-    let t = out.trim_matches('-').to_string();
-    if t.is_empty() {
+    let trimmed_len = out.trim_end_matches('-').len();
+    out.truncate(trimmed_len);
+    if out.is_empty() {
         "brand".into()
     } else {
-        t
+        out
     }
 }
 
@@ -82,22 +87,32 @@ pub fn export(m: &BrandModel, f: ExportFormat) -> String {
 
 /// A comment-safe kit name.
 fn comment_name(m: &BrandModel) -> String {
-    let n = if m.name.trim().is_empty() {
-        "Brand kit"
-    } else {
-        m.name.trim()
-    };
-    n.replace("*/", "* /").replace(['\n', '\r'], " ")
+    let n = m.name.trim();
+    let n = if n.is_empty() { "Brand kit" } else { n };
+    let mut out = String::with_capacity(n.len());
+    let mut chars = n.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' if chars.peek() == Some(&'/') => {
+                chars.next();
+                out.push_str("* /");
+            }
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// `:root { --brand-<group>-<name>: value; … }`.
 pub fn css(m: &BrandModel) -> String {
+    use std::fmt::Write as _;
     let mut out = format!(
         "/* {} — {SCHEMA} tokens, exported from Otto Design Hall */\n:root {{\n",
         comment_name(m)
     );
     for (k, v) in m.css_vars() {
-        out.push_str(&format!("  {k}: {v};\n"));
+        let _ = writeln!(out, "  {k}: {v};");
     }
     out.push_str("}\n");
     out
@@ -107,11 +122,14 @@ pub fn css(m: &BrandModel) -> String {
 /// `--font-*`, text styles → `--text-*` (+ `--line-height` / `--font-weight`
 /// sub-properties), radius → `--radius-*`, space → `--spacing-*`.
 pub fn tailwind(m: &BrandModel) -> String {
+    use std::fmt::Write as _;
     let mut out = format!(
         "/* {} — Tailwind v4 theme from {SCHEMA}, exported from Otto Design Hall */\n@theme {{\n",
         comment_name(m)
     );
-    let mut line = |k: String, v: String| out.push_str(&format!("  {k}: {v};\n"));
+    let mut line = |k: String, v: String| {
+        let _ = writeln!(out, "  {k}: {v};");
+    };
     for c in &m.colors {
         line(format!("--color-{}", css_ident(&c.name)), c.hex.clone());
     }

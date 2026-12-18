@@ -359,15 +359,23 @@ impl RetentionRepo {
             total += self
                 .delete_batched(&q, &[room.as_str()], "retention: room messages")
                 .await?;
-            sqlx::query(
+        }
+        // Refresh denormalized message counts in chunked batches instead of N individual UPDATEs.
+        for chunk in rooms.chunks(400) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "UPDATE agent_rooms SET message_count = \
                  (SELECT COUNT(*) FROM agent_room_messages m WHERE m.room_id = agent_rooms.id) \
-                 WHERE id = ?",
-            )
-            .bind(room)
-            .execute(&self.pool)
-            .await
-            .map_err(dberr("retention: room message count"))?;
+                 WHERE id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for room in chunk {
+                sep.push_bind(room);
+            }
+            qb.push(")");
+            qb.build()
+                .execute(&self.pool)
+                .await
+                .map_err(dberr("retention: room message counts"))?;
         }
         Ok(total)
     }
@@ -455,7 +463,7 @@ impl RetentionRepo {
         let mut total = 0u64;
         for (item, newest) in items {
             let idle = newest.as_deref().is_none_or(|n| n < idle_cutoff);
-            let bound = if idle {
+            let bound = if idle || keep <= 0 {
                 cutoff.to_string()
             } else {
                 let boundary: Option<String> = sqlx::query_scalar(
@@ -463,7 +471,7 @@ impl RetentionRepo {
                      ORDER BY ts DESC LIMIT 1 OFFSET ?",
                 )
                 .bind(&item)
-                .bind(keep - 1)
+                .bind(keep.saturating_sub(1))
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(dberr("retention: work_events boundary"))?;

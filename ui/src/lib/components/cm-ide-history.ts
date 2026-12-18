@@ -1,3 +1,4 @@
+import { safeJsonParseArray } from '../safeJson.ts';
 // Durable IDE Editor History:
 // 1. Module-singleton `EditorState` cache (0ms `IDE -> Git -> Threads -> IDE` round-trips).
 // 2. Persistent Undo/Redo step journal + unsaved draft buffer (`localStorage['otto.ide.undoJournal.v1']`)
@@ -412,8 +413,8 @@ export function readIdeClipboardHistory(storage?: Pick<Storage, 'getItem'> | nul
   try {
     const raw = store.getItem(IDE_CLIPBOARD_HISTORY_KEY);
     if (!raw) return [];
-    const arr = JSON.parse(raw) as unknown;
-    return Array.isArray(arr) ? (arr.filter((x) => x && typeof x.text === 'string') as IdeClipboardEntry[]) : [];
+    const arr = safeJsonParseArray<Record<string, unknown>>(raw, []);
+    return Array.isArray(arr) ? (arr.filter((x) => x && typeof x === 'object' && typeof x.text === 'string') as unknown as IdeClipboardEntry[]) : [];
   } catch {
     return [];
   }

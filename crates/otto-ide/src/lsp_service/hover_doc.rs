@@ -214,9 +214,11 @@ fn extract_strict_doc_comment(lang: &str, lines: &[&str], idx: usize) -> Option<
         }
     }
 
-    let mut cur = idx;
+    let mut cur = idx.min(lines.len());
     while cur > 0 {
-        let prev = lines[cur - 1].trim();
+        let Some(prev) = lines.get(cur - 1).map(|l| l.trim()) else {
+            break;
+        };
         if prev.starts_with('@')
             || prev.starts_with("#[")
             || prev.starts_with("//go:")
@@ -231,14 +233,21 @@ fn extract_strict_doc_comment(lang: &str, lines: &[&str], idx: usize) -> Option<
         return None;
     }
 
-    let above = lines[cur - 1].trim();
+    let above = lines.get(cur - 1)?.trim();
 
     if above.ends_with("*/") {
         let mut block_start = cur - 1;
-        while block_start > 0 && !lines[block_start].trim().starts_with("/*") {
+        while block_start > 0
+            && !lines
+                .get(block_start)
+                .is_some_and(|l| l.trim().starts_with("/*"))
+        {
             block_start -= 1;
         }
-        if lines[block_start].trim().starts_with("/*") {
+        if lines
+            .get(block_start)
+            .is_some_and(|l| l.trim().starts_with("/*"))
+        {
             let mut cleaned = Vec::new();
             for raw_ln in &lines[block_start..cur] {
                 let mut s = raw_ln.trim();
@@ -267,7 +276,11 @@ fn extract_strict_doc_comment(lang: &str, lines: &[&str], idx: usize) -> Option<
     };
     if is_line_comment(above) {
         let mut start = cur - 1;
-        while start > 0 && is_line_comment(lines[start - 1].trim()) {
+        while start > 0
+            && lines
+                .get(start - 1)
+                .is_some_and(|l| is_line_comment(l.trim()))
+        {
             start -= 1;
         }
         let cleaned: Vec<String> = lines[start..cur]
@@ -293,10 +306,12 @@ fn extract_strict_doc_comment(lang: &str, lines: &[&str], idx: usize) -> Option<
 }
 
 fn extract_python_docstring(lines: &[&str], idx: usize) -> Option<String> {
-    let mut body_idx = idx + 1;
+    let mut body_idx = idx.saturating_add(1);
     while body_idx < lines.len()
-        && !lines[body_idx - 1].trim_end().ends_with(':')
-        && body_idx <= idx + 4
+        && !lines
+            .get(body_idx - 1)
+            .is_some_and(|l| l.trim_end().ends_with(':'))
+        && body_idx <= idx.saturating_add(4)
     {
         body_idx += 1;
     }

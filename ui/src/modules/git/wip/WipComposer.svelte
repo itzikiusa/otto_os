@@ -124,7 +124,7 @@
     void edit();
   }
   /** An identity saved from ⋯ here, newer than the panel's `signCfg`. */
-  let identity = $state<CommitConfig | null>(null);
+  let identity = $state.raw<CommitConfig | null>(null);
   const who = $derived(identity ?? signCfg);
   // G-143: an empty composer starts from the repository's commit.template.
   $effect(() => {

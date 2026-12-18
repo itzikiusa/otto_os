@@ -1,4 +1,5 @@
 import { beginNavigation, finishNavigationPaint } from './telemetry';
+import { safeJsonParse } from './safeJson';
 // Tiny hash router. Routes look like "#/agents", "#/git/<repoId>/pr/42",
 // "#/settings/appearance". No SvelteKit — App.svelte switches on `router.module`.
 //
@@ -181,7 +182,7 @@ class Router {
    *  {@link setPrepare}), else null. The sidebar shows it as pending after a
    *  short delay (perf F7) — on a slow link a tap otherwise did nothing
    *  visible until the chunk arrived. */
-  pendingTarget: string[] | null = $state(null);
+  pendingTarget: string[] | null = $state.raw(null);
 
   /** navigation history of hashes; `index` points at the current entry. */
   private stack: string[] = $state([]);
@@ -654,11 +655,8 @@ class Router {
     this.lastByModule.set(id, h);
     if (isEmbedded || paneModule || !this.resumeScoped) return;
     if (!this.lastByModuleCache) {
-      try {
-        this.lastByModuleCache = (JSON.parse(lsGet(winKey(LS_LAST_BY_MODULE)) ?? '{}') as Record<string, unknown>) ?? {};
-      } catch {
-        this.lastByModuleCache = {};
-      }
+      const parsed = safeJsonParse<Record<string, unknown> | null>(lsGet(winKey(LS_LAST_BY_MODULE)), null);
+      this.lastByModuleCache = parsed && typeof parsed === 'object' ? parsed : {};
     }
     this.lastByModuleCache[this.resumeScope] = Object.fromEntries(this.lastByModule);
     if (!this.lastByModuleFlushPending) {

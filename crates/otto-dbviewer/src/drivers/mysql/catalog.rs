@@ -87,30 +87,34 @@ pub(super) fn search_objects_sql(req: &ObjectSearchReq) -> String {
     let (schema_pattern, pattern) = search_patterns(&req.q);
     let scoped = !req.all_schemas() && schema_pattern.is_none();
     let pat_lit = escape_sql_literal(&pattern);
-    let prefix_lit = escape_sql_literal(&pattern[1..]);
+    let prefix_lit = escape_sql_literal(pattern.strip_prefix('%').unwrap_or(&pattern));
     let mut sql = format!(
         "SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR), CAST(table_type AS CHAR) \
          FROM information_schema.tables \
          WHERE LOWER(CAST(table_name AS CHAR)) LIKE LOWER({pat_lit}) \
          AND table_schema NOT IN ('information_schema','performance_schema','mysql','sys')"
     );
+    use std::fmt::Write as _;
     if scoped {
         let schema_lit = escape_sql_literal(req.schema.as_deref().unwrap_or(""));
-        sql.push_str(&format!(" AND table_schema = {schema_lit}"));
+        sql.push_str(" AND table_schema = ");
+        sql.push_str(&schema_lit);
     }
     if let Some(sp) = schema_pattern {
         let sp_lit = escape_sql_literal(&sp);
-        sql.push_str(&format!(
+        let _ = write!(
+            sql,
             " AND LOWER(CAST(table_schema AS CHAR)) LIKE LOWER({sp_lit})"
-        ));
+        );
     }
     // Relevance (C-316): names that start with the term, then the shortest
     // (an exact match first), so the cap keeps the best hits.
-    sql.push_str(&format!(
+    let _ = write!(
+        sql,
         " ORDER BY LOWER(CAST(table_name AS CHAR)) LIKE LOWER({prefix_lit}) DESC, \
          CHAR_LENGTH(table_name), table_name, table_schema LIMIT {}",
         limit + 1
-    ));
+    );
     sql
 }
 

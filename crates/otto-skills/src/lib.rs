@@ -78,13 +78,12 @@ fn frontmatter_value(body: &str, key: &str) -> Option<String> {
     if lines.next().map(str::trim) != Some("---") {
         return None;
     }
-    let prefix = format!("{key}:");
     for line in lines {
         let t = line.trim();
         if t == "---" {
             return None; // end of frontmatter
         }
-        if let Some(rest) = t.strip_prefix(&prefix) {
+        if let Some(rest) = t.strip_prefix(key).and_then(|r| r.strip_prefix(':')) {
             return Some(rest.trim().trim_matches(['"', '\'']).to_string());
         }
     }
@@ -198,7 +197,13 @@ pub fn installed_version(library: &Library, name: &str) -> Option<u32> {
     // Library — treat it as not-installed.
     let name = safe_component(name)?;
     let path = library.root.join("skills").join(name).join("SKILL.md");
-    let body = std::fs::read_to_string(path).ok()?;
+    if std::fs::symlink_metadata(&path)
+        .ok()
+        .is_none_or(|m| m.file_type().is_symlink() || !m.is_file())
+    {
+        return None;
+    }
+    let body = crate::source::read_skill_file_capped(&path).ok()?;
     frontmatter_version(&body).or(Some(1))
 }
 
@@ -267,8 +272,22 @@ fn install_state_inner(library: &Library, name: &str, fresh: bool) -> Option<Ins
     let safe = safe_component(name)?;
     let dir = library.root.join("skills").join(safe);
     let md_path = dir.join("SKILL.md");
-    let installed = match std::fs::read_to_string(&md_path) {
-        Ok(body) => frontmatter_version(&body).unwrap_or(1),
+    let installed = match std::fs::symlink_metadata(&md_path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Some(InstallState::VerificationFailed {
+                installed: 0,
+                bundled,
+            });
+        }
+        Ok(_) => match crate::source::read_skill_file_capped(&md_path) {
+            Ok(body) => frontmatter_version(&body).unwrap_or(1),
+            Err(_) => {
+                return Some(InstallState::VerificationFailed {
+                    installed: 0,
+                    bundled,
+                });
+            }
+        },
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(InstallState::NotInstalled),
         Err(_) => {
             return Some(InstallState::VerificationFailed {
@@ -400,10 +419,13 @@ fn compute_tree_hash_from_paths<'a>(
     dir: &Path,
     rels: impl Iterator<Item = &'a str>,
 ) -> io::Result<String> {
-    let mut manifest = String::new();
+    let mut manifest = String::with_capacity(rels.size_hint().0.saturating_mul(80));
     for rel in rels {
         let digest = hash_file_streaming(&dir.join(rel))?;
-        manifest.push_str(&format!("{rel}\0{digest}\n"));
+        manifest.push_str(rel);
+        manifest.push('\0');
+        manifest.push_str(&digest);
+        manifest.push('\n');
     }
     Ok(otto_core::text::content_sha256(&manifest))
 }
@@ -411,7 +433,7 @@ fn compute_tree_hash_from_paths<'a>(
 fn collect_disk_meta(base: &Path, dir: &Path, out: &mut DiskMeta) -> io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with('.') {
+        if entry.file_name().as_encoded_bytes().starts_with(b".") {
             continue;
         }
         let ty = entry.file_type()?;
@@ -444,10 +466,10 @@ fn bundled_tree_hash(name: &str) -> Option<String> {
                     continue;
                 }
                 let bytes = entry.dir.get_file(entry.dir.path().join(rel))?.contents();
-                manifest.push_str(&format!(
-                    "{rel}\0{}\n",
-                    otto_core::text::bytes_sha256(bytes)
-                ));
+                manifest.push_str(rel);
+                manifest.push('\0');
+                manifest.push_str(&otto_core::text::bytes_sha256(bytes));
+                manifest.push('\n');
             }
             Some(otto_core::text::content_sha256(&manifest))
         })
@@ -518,7 +540,13 @@ fn replace_tree(dest: &Path, fill: impl FnOnce(&Path) -> io::Result<()>) -> io::
     };
     if let Err(e) = std::fs::rename(&fresh, dest) {
         if had_old {
-            let _ = std::fs::rename(&old, dest);
+            if let Err(rb_err) = std::fs::rename(&old, dest) {
+                eprintln!(
+                    "otto-skills: rollback rename {} -> {} failed: {rb_err}",
+                    old.display(),
+                    dest.display()
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(&fresh);
         return Err(e);
@@ -580,12 +608,8 @@ fn seed_dir(src: &Dir<'_>, dest: &Path) -> io::Result<()> {
             continue;
         };
         let out = dest.join(name);
-        std::fs::write(&out, file.contents())?;
-        #[cfg(unix)]
-        if out.extension().and_then(|e| e.to_str()) == Some("sh") {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755))?;
-        }
+        let mode = (out.extension().and_then(|e| e.to_str()) == Some("sh")).then_some(0o755);
+        otto_core::fs_atomic::write_atomic_mode(&out, file.contents(), mode)?;
     }
     for sub in src.dirs() {
         let Some(name) = sub.path().file_name() else {

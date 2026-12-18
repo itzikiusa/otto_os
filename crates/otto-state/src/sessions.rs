@@ -12,6 +12,14 @@ use sqlx::Row;
 
 use crate::convert::{dberr, fmt, json, ts};
 
+macro_rules! session_cols {
+    () => {
+        "id, workspace_id, kind, provider, title, status, cwd, \
+         provider_session_id, connection_id, created_by, created_at, last_active_at, archived, meta_json"
+    };
+}
+const SESSION_COLS: &str = session_cols!();
+
 const AUTO_ARCHIVE_CANDIDATES_SQL: &str =
     "SELECT id FROM sessions WHERE archived=0 AND kind='agent' AND id>? \
      AND last_active_at<? ORDER BY id LIMIT ?";
@@ -186,9 +194,19 @@ fn list_query(
 ) -> sqlx::QueryBuilder<sqlx::Sqlite> {
     let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(prefix);
     q.push(if filter.limit.is_some() {
-        "SELECT * FROM (SELECT * FROM sessions WHERE ("
+        concat!(
+            "SELECT id, workspace_id, kind, provider, title, status, cwd, ",
+            "provider_session_id, connection_id, created_by, created_at, last_active_at, archived, meta_json ",
+            "FROM (SELECT id, workspace_id, kind, provider, title, status, cwd, ",
+            "provider_session_id, connection_id, created_by, created_at, last_active_at, archived, meta_json ",
+            "FROM sessions WHERE ("
+        )
     } else {
-        "SELECT * FROM sessions WHERE ("
+        concat!(
+            "SELECT id, workspace_id, kind, provider, title, status, cwd, ",
+            "provider_session_id, connection_id, created_by, created_at, last_active_at, archived, meta_json ",
+            "FROM sessions WHERE ("
+        )
     });
     for (i, scope) in scopes.iter().enumerate() {
         if i > 0 {
@@ -450,7 +468,11 @@ impl SessionsRepo {
         if let Some(d) = injected_delay() {
             tokio::time::sleep(d).await;
         }
-        let r = sqlx::query("SELECT * FROM sessions WHERE id = ?")
+        let r = sqlx::query(
+            "SELECT id, workspace_id, kind, provider, title, status, cwd, \
+                    provider_session_id, connection_id, created_by, created_at, last_active_at, archived, meta_json \
+             FROM sessions WHERE id = ?",
+        )
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -466,8 +488,11 @@ impl SessionsRepo {
             return Ok(out);
         }
         for chunk in ids.chunks(ID_CHUNK) {
-            let mut q =
-                sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT * FROM sessions WHERE id IN (");
+            let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(concat!(
+                "SELECT ",
+                session_cols!(),
+                " FROM sessions WHERE id IN ("
+            ));
             let mut sep = q.separated(", ");
             for id in chunk {
                 sep.push_bind(id.clone());
@@ -539,7 +564,11 @@ impl SessionsRepo {
     }
 
     pub async fn list_by_workspace(&self, ws: &Id) -> Result<Vec<Session>> {
-        let rows = sqlx::query("SELECT * FROM sessions WHERE workspace_id = ? ORDER BY created_at")
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, kind, provider, title, status, cwd, \
+                    provider_session_id, connection_id, created_by, created_at, last_active_at, archived, meta_json \
+             FROM sessions WHERE workspace_id = ? ORDER BY created_at",
+        )
             .bind(ws)
             .fetch_all(&self.pool)
             .await
@@ -569,7 +598,9 @@ impl SessionsRepo {
     /// unfiltered `list_by_workspace`.
     pub async fn list_by_workspace_for_user(&self, ws: &Id, user_id: &Id) -> Result<Vec<Session>> {
         let rows = sqlx::query(
-            "SELECT * FROM sessions WHERE workspace_id = ? AND created_by = ? ORDER BY created_at",
+            "SELECT id, workspace_id, kind, provider, title, status, cwd, \
+                    provider_session_id, connection_id, created_by, created_at, last_active_at, archived, meta_json \
+             FROM sessions WHERE workspace_id = ? AND created_by = ? ORDER BY created_at",
         )
         .bind(ws)
         .bind(user_id)
@@ -626,20 +657,22 @@ impl SessionsRepo {
     /// alone matched every dormant "reconnectable" row (thousands on a
     /// long-lived install) and the 20 s sweep decoded all of them.
     pub async fn list_title_candidates(&self, ids: &[Id]) -> Result<Vec<Session>> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(ID_CHUNK) {
-            let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "SELECT * FROM sessions \
+            let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new(concat!(
+                "SELECT ",
+                session_cols!(),
+                " FROM sessions \
                  WHERE archived = 0 AND status <> 'exited' AND kind = 'agent' \
                    AND provider IN ('claude', 'codex') \
                    AND provider_session_id IS NOT NULL \
                    AND NOT (COALESCE(json_type(meta_json, '$.title_source'), '') = 'text' \
                             AND json_extract(meta_json, '$.title_source') IN ('user', 'provider')) \
-                   AND id IN (",
-            );
+                   AND id IN ("
+            ));
             let mut sep = q.separated(", ");
             for id in chunk {
-                sep.push_bind(id.clone());
+                sep.push_bind(id);
             }
             q.push(")");
             let rows = q
@@ -664,7 +697,11 @@ impl SessionsRepo {
     /// state from the `SessionManager`. Gated by `Users:Admin`/root at the route,
     /// not here.
     pub async fn list_all(&self) -> Result<Vec<Session>> {
-        let rows = sqlx::query("SELECT * FROM sessions ORDER BY created_at DESC")
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, kind, provider, title, status, cwd, \
+                    provider_session_id, connection_id, created_by, created_at, last_active_at, archived, meta_json \
+             FROM sessions ORDER BY created_at DESC",
+        )
             .fetch_all(&self.pool)
             .await
             .map_err(dberr("all sessions"))?;
@@ -924,7 +961,11 @@ impl SessionsRepo {
         &self,
         provider_session_id: &str,
     ) -> Result<Option<Session>> {
-        let r = sqlx::query("SELECT * FROM sessions WHERE provider_session_id = ? LIMIT 1")
+        let r = sqlx::query(
+            "SELECT id, workspace_id, kind, provider, title, status, cwd, \
+                    provider_session_id, connection_id, created_by, created_at, last_active_at, archived, meta_json \
+             FROM sessions WHERE provider_session_id = ? LIMIT 1",
+        )
             .bind(provider_session_id)
             .fetch_optional(&self.pool)
             .await
@@ -1063,7 +1104,9 @@ impl SessionsRepo {
     /// Unarchived sessions active at or after `since` (RFC3339), newest first.
     pub async fn list_active_since(&self, ws: &Id, since: &str) -> Result<Vec<Session>> {
         let rows = sqlx::query(
-            "SELECT * FROM sessions \
+            "SELECT id, workspace_id, kind, provider, title, status, cwd, \
+                    provider_session_id, connection_id, created_by, created_at, last_active_at, archived, meta_json \
+             FROM sessions \
              WHERE workspace_id = ? AND archived = 0 AND last_active_at >= ? \
              ORDER BY last_active_at DESC",
         )
@@ -1090,7 +1133,9 @@ impl SessionsRepo {
             - chrono::Duration::from_std(max_idle).unwrap_or_else(|_| chrono::Duration::zero()));
         let before = cutoff.as_str();
         let rows = sqlx::query(
-            "SELECT * FROM sessions \
+            "SELECT id, workspace_id, kind, provider, title, status, cwd, \
+                    provider_session_id, connection_id, created_by, created_at, last_active_at, archived, meta_json \
+             FROM sessions \
              WHERE archived = 0 AND kind = 'agent' AND status != 'working' AND last_active_at < ? \
                AND source = 'channel' \
              ORDER BY last_active_at",
@@ -1113,7 +1158,9 @@ impl SessionsRepo {
             - chrono::Duration::from_std(max_age).unwrap_or_else(|_| chrono::Duration::zero()));
         let before = cutoff.as_str();
         let rows = sqlx::query(
-            "SELECT * FROM sessions \
+            "SELECT id, workspace_id, kind, provider, title, status, cwd, \
+                    provider_session_id, connection_id, created_by, created_at, last_active_at, archived, meta_json \
+             FROM sessions \
              WHERE archived = 1 AND kind = 'agent' AND last_active_at < ? \
                AND source = 'channel' \
              ORDER BY last_active_at",
@@ -1135,7 +1182,9 @@ impl SessionsRepo {
     /// rows it cannot verify are kept.
     pub async fn list_prunable_agent_sessions(&self) -> Result<Vec<Session>> {
         let rows = sqlx::query(
-            "SELECT * FROM sessions \
+            "SELECT id, workspace_id, kind, provider, title, status, cwd, \
+                    provider_session_id, connection_id, created_by, created_at, last_active_at, archived, meta_json \
+             FROM sessions \
              WHERE kind = 'agent' \
                AND provider_session_id IS NOT NULL \
                AND status IN ('exited', 'reconnectable')",
@@ -1269,7 +1318,7 @@ impl SessionsRepo {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.'));
         let q = format!(
-            "SELECT * FROM sessions WHERE workspace_id = ? AND archived = 0 \
+            "SELECT {SESSION_COLS} FROM sessions WHERE workspace_id = ? AND archived = 0 \
              AND status != 'exited' AND (? IS NULL OR kind = ?) \
              AND json_extract(meta_json, '$.{meta_key}') = ? ORDER BY created_at"
         );

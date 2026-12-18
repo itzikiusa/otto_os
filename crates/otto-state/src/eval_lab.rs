@@ -113,7 +113,12 @@ impl GoldenTasksRepo {
     }
 
     pub async fn get(&self, id: &str) -> Result<GoldenTask> {
-        let row = sqlx::query("SELECT * FROM eval_golden_tasks WHERE id = ?")
+        let row = sqlx::query(
+            "SELECT id, workspace_id, repo_key, name, prompt, skill, test_cmd, lint_cmd, build_cmd, \
+                    rubric, tags_json, origin, source_eval_id, source_iter_id, enabled, \
+                    created_by, created_at, updated_at \
+             FROM eval_golden_tasks WHERE id = ?",
+        )
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -130,7 +135,10 @@ impl GoldenTasksRepo {
     ) -> Result<Vec<GoldenTask>> {
         let rows = if let Some(rk) = repo_key {
             sqlx::query(
-                "SELECT * FROM eval_golden_tasks WHERE workspace_id = ? AND repo_key = ? ORDER BY created_at DESC",
+                "SELECT id, workspace_id, repo_key, name, prompt, skill, test_cmd, lint_cmd, build_cmd, \
+                    rubric, tags_json, origin, source_eval_id, source_iter_id, enabled, \
+                    created_by, created_at, updated_at \
+             FROM eval_golden_tasks WHERE workspace_id = ? AND repo_key = ? ORDER BY created_at DESC",
             )
             .bind(workspace_id)
             .bind(rk)
@@ -138,7 +146,10 @@ impl GoldenTasksRepo {
             .await
         } else {
             sqlx::query(
-                "SELECT * FROM eval_golden_tasks WHERE workspace_id = ? ORDER BY created_at DESC",
+                "SELECT id, workspace_id, repo_key, name, prompt, skill, test_cmd, lint_cmd, build_cmd, \
+                    rubric, tags_json, origin, source_eval_id, source_iter_id, enabled, \
+                    created_by, created_at, updated_at \
+             FROM eval_golden_tasks WHERE workspace_id = ? ORDER BY created_at DESC",
             )
             .bind(workspace_id)
             .fetch_all(&self.pool)
@@ -185,7 +196,12 @@ impl GoldenTasksRepo {
     /// The existing regression task captured from a given iteration, if any
     /// (used to dedupe failed-eval → regression).
     pub async fn find_by_source_iter(&self, iter_id: &str) -> Result<Option<GoldenTask>> {
-        let row = sqlx::query("SELECT * FROM eval_golden_tasks WHERE source_iter_id = ? LIMIT 1")
+        let row = sqlx::query(
+            "SELECT id, workspace_id, repo_key, name, prompt, skill, test_cmd, lint_cmd, build_cmd, \
+                    rubric, tags_json, origin, source_eval_id, source_iter_id, enabled, \
+                    created_by, created_at, updated_at \
+             FROM eval_golden_tasks WHERE source_iter_id = ? LIMIT 1",
+        )
             .bind(iter_id)
             .fetch_optional(&self.pool)
             .await
@@ -281,17 +297,23 @@ impl EvalMatricesRepo {
     }
 
     pub async fn get(&self, id: &str) -> Result<EvalMatrix> {
-        let row = sqlx::query("SELECT * FROM eval_matrices WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("matrix"))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, name, status, repo_key, mode, providers_json, skills_json, \
+                    prompts_json, created_at \
+             FROM eval_matrices WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("matrix"))?;
         row_to_matrix(&row)
     }
 
     pub async fn list(&self, workspace_id: &str) -> Result<Vec<EvalMatrix>> {
         let rows = sqlx::query(
-            "SELECT * FROM eval_matrices WHERE workspace_id = ? ORDER BY created_at DESC",
+            "SELECT id, workspace_id, name, status, repo_key, mode, providers_json, skills_json, \
+                    prompts_json, created_at \
+             FROM eval_matrices WHERE workspace_id = ? ORDER BY created_at DESC",
         )
         .bind(workspace_id)
         .fetch_all(&self.pool)

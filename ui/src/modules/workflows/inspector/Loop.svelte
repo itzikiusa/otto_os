@@ -6,6 +6,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import { agentProviders, defaultAgentProvider } from '../../../lib/providers';
+  import { safeJsonParseResult } from '../../../lib/safeJson';
   import ThreadAccess from './ThreadAccess.svelte';
   import JsonLabel from './JsonLabel.svelte';
   import {
@@ -23,14 +24,17 @@
   /** The raw Steps JSON applies only once it parses to an array, so a typo never replaces the loop body. */
   function setStepsJson(raw: string): void {
     if (!raw.trim()) return void ((stepsError = null), set('steps', undefined));
-    try {
-      const v: unknown = JSON.parse(raw);
-      if (!Array.isArray(v)) throw new Error('Steps must be a JSON array');
-      stepsError = null;
-      set('steps', v);
-    } catch (e) {
-      stepsError = e instanceof Error ? e.message : 'Invalid JSON';
+    const res = safeJsonParseResult<unknown>(raw);
+    if (!res.ok) {
+      stepsError = res.error instanceof Error ? res.error.message : 'Invalid JSON';
+      return;
     }
+    if (!Array.isArray(res.value)) {
+      stepsError = 'Steps must be a JSON array';
+      return;
+    }
+    stepsError = null;
+    set('steps', res.value);
   }
   function moveLoopStep(i: number, by: -1 | 1): void {
     const next = [...steps];

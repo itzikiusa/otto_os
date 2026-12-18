@@ -82,7 +82,10 @@ pub fn render_markdown(
     let mut low_confidence_count = 0u32;
 
     for finding in &scan.findings {
-        let state = scan.annotations.review_state(&finding.fingerprint);
+        let mut state = scan.annotations.review_state(&finding.fingerprint);
+        if state == ReviewState::Open && finding.is_policy_suppressed() {
+            state = ReviewState::NotRelevant;
+        }
         review.record(state);
         if state != ReviewState::Open {
             continue;
@@ -205,6 +208,7 @@ pub fn render_markdown(
         .iter()
         .filter(|f| {
             scan.annotations.review_state(&f.fingerprint) == ReviewState::Open
+                && !f.is_policy_suppressed()
                 && matches!(f.relevance, None | Some(FindingRelevance::Applicable))
         })
         .collect();
@@ -358,7 +362,10 @@ pub fn render_json(
     let mut low_confidence_count = 0u32;
 
     for finding in &scan.findings {
-        let state = scan.annotations.review_state(&finding.fingerprint);
+        let mut state = scan.annotations.review_state(&finding.fingerprint);
+        if state == ReviewState::Open && finding.is_policy_suppressed() {
+            state = ReviewState::NotRelevant;
+        }
         review.record(state);
         if state != ReviewState::Open {
             continue;
@@ -674,6 +681,7 @@ mod tests {
             relevance: Some(FindingRelevance::Applicable),
             mitigation_reason: None,
             reachability: None,
+            suppressions: Vec::new(),
         };
         ScanDetail {
             scan: ScanSummary {
@@ -736,5 +744,46 @@ mod tests {
         assert_eq!(js["summary"]["actionable_by_severity"]["high"], 1);
         assert_eq!(js["summary"]["actionable_by_check"]["sast"], 1);
         assert_eq!(js["routes"]["endpoints"][0]["path"], "/api/v1/deposits");
+    }
+
+    #[test]
+    fn policy_suppressed_findings_count_as_suppressed_and_preserve_sarif_metadata() {
+        let mut detail = sample_detail();
+        detail.findings[0]
+            .suppressions
+            .push(crate::FindingSuppression {
+                kind: "inSource".into(),
+                status: Some("accepted".into()),
+                justification: Some("Accepted via .ottoignore".into()),
+                expires_at: Some("2027-01-01T00:00:00Z".into()),
+                source_file: Some(".ottoignore".into()),
+                author: Some("secops".into()),
+            });
+        let roots = [std::path::PathBuf::from("/ws/gateway")];
+
+        let js = render_json("Casino", &detail, None);
+        assert_eq!(js["summary"]["suppressed"], 1);
+        assert_eq!(js["summary"]["actionable_by_severity"]["high"], 0);
+        assert_eq!(js["findings"][0]["suppressions"][0]["kind"], "inSource");
+
+        let md = render_markdown("Casino", &detail, None);
+        assert!(md.contains("| Actionable findings | 0 |"));
+        assert!(md.contains("| Suppressed | 1 |"));
+
+        let sarif = crate::sarif::export(&detail, &roots);
+        let row = &sarif["runs"][0]["results"][0];
+        assert_eq!(row["suppressions"][0]["kind"], "inSource");
+        assert_eq!(row["suppressions"][0]["status"], "accepted");
+        assert_eq!(
+            row["suppressions"][0]["justification"],
+            "Accepted via .ottoignore"
+        );
+        assert!(row["partialFingerprints"]["primaryLocationLineHash"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64));
+        assert_eq!(
+            row["fixes"][0]["description"]["text"],
+            "Use parameterized queries."
+        );
     }
 }

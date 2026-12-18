@@ -1440,7 +1440,9 @@ impl AcpDriver {
                 }
             });
         }
-        let seg = self.state.segment.as_mut().expect("set above");
+        let Some(seg) = self.state.segment.as_mut() else {
+            return;
+        };
         seg.text.push_str(text);
         if emit_deltas {
             step.push(DriverEvent::TextDelta {
@@ -1453,7 +1455,9 @@ impl AcpDriver {
             return;
         }
         let item = {
-            let seg = self.state.segment.as_ref().expect("set above");
+            let Some(seg) = self.state.segment.as_ref() else {
+                return;
+            };
             self.segment_item(seg, true)
         };
         step.push(DriverEvent::TurnItem(item));
@@ -3397,7 +3401,7 @@ impl StructuredDriver for AcpDriver {
             init.meta = Some(meta.clone());
         }
         // Elicitation is a draft ACP capability not yet exposed by our pinned SDK.
-        let mut init = serde_json::to_value(init).expect("initialize serializes");
+        let mut init = serde_json::to_value(init).unwrap_or_else(|_| json!({"protocolVersion": 1}));
         init["clientCapabilities"]["elicitation"] = json!({"form":{}});
         self.client_capabilities(&mut init);
         let (id, line) = self.request(M_INITIALIZE, init);
@@ -3665,8 +3669,7 @@ impl StructuredDriver for AcpDriver {
     }
 
     fn snapshot_state_raw(&self) -> Box<serde_json::value::RawValue> {
-        serde_json::value::to_raw_value(&self.state)
-            .unwrap_or_else(|_| serde_json::value::RawValue::from_string("null".into()).unwrap())
+        serde_json::value::to_raw_value(&self.state).unwrap_or_default()
     }
 
     fn restore_state(&mut self, state: &Value) -> Result<(), DriverError> {

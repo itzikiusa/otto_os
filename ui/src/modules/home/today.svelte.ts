@@ -1,3 +1,4 @@
+import { formatTime } from '../../lib/intlCache.ts';
 // "Today" on the Home desktop: the glance strip above the widgets — what needs
 // you, what is running, what is next, what you touched recently. Built from
 // data Otto already has (no new endpoints):
@@ -76,7 +77,7 @@ function folderName(cwd: string | null | undefined): string | null {
 }
 
 function timeOfDay(iso: string): string {
-  return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return formatTime(iso, { hour: '2-digit', minute: '2-digit' });
 }
 
 class TodayStore {
@@ -95,15 +96,15 @@ class TodayStore {
   designsReady = $state(false);
   scheduledReady = $state(false);
   /** Names of sources that failed on the most recent load. */
-  failedSources = $state<string[]>([]);
+  failedSources = $state.raw<string[]>([]);
   unconfirmed = $state(0);
   /** The last fetch had a failing source — the cards say so (with Retry)
    *  instead of passing a broken backend off as "nothing here". */
   failed = $state(false);
   /** Per-approval in-flight decision state for inline Approve / Deny on Home. */
-  deciding: Record<string, 'approve' | 'deny'> = $state({});
+  deciding: Record<string, 'approve' | 'deny'> = $state.raw({});
   /** Per-approval inline failure copy when a decision POST fails. */
-  decideErrors: Record<string, string> = $state({});
+  decideErrors: Record<string, string> = $state.raw({});
 
   private users = 0;
   private pollers: Poller[] = [];

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../lib/intlCache';
   import { onDestroy, untrack } from 'svelte';
   import { connectionList } from '../../lib/stores/connectionList.svelte';
   import { announce } from '../../lib/announce.svelte';
@@ -18,7 +19,7 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import type { DbExportFormat, ExportToPathResp } from '../../lib/api/types';
   import { postNdjsonStream, rawRequest } from '../../lib/api/client';
-  import { downloadBlobUrl } from '../../lib/downloadBlob';
+  import { downloadBlob } from '../../lib/downloadBlob';
   import Modal from '../../lib/components/Modal.svelte';
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import { fmtBytes } from './results-format';
@@ -167,7 +168,7 @@
   let exportingPath = $state(false);
   // Live progress for the streaming export (bytes written so far). Null when no
   // export is running; drives the dialog's progress bar.
-  let exportProgress = $state<{ bytes: number } | null>(null);
+  let exportProgress = $state.raw<{ bytes: number } | null>(null);
   // In-flight stream controller — the dialog's Cancel aborts it while exporting.
   let exportAbort: AbortController | null = null;
 
@@ -263,11 +264,11 @@
         }
         const blob = new Blob(parts, { type: resp.headers.get('content-type') || 'application/octet-stream' });
         totalBytes = blob.size;
-        downloadBlobUrl(URL.createObjectURL(blob), name, true);
+        downloadBlob(blob, name);
       } else {
         const blob = await resp.blob();
         totalBytes = blob.size;
-        downloadBlobUrl(URL.createObjectURL(blob), name, true);
+        downloadBlob(blob, name);
       }
       lsSet(LS_FORMAT, format);
       onclose();
@@ -351,7 +352,7 @@
       onclose();
       toasts.success(
         'Exported',
-        `${r.rows.toLocaleString()} ${pluralNoun(r.rows, 'row')} · ${fmtBytes(r.bytes)} → ${r.local_path}`,
+        `${formatNumber(r.rows)} ${pluralNoun(r.rows, 'row')} · ${fmtBytes(r.bytes)} → ${r.local_path}`,
       );
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') {

@@ -36,7 +36,7 @@ pub(super) async fn index(
             )))
         }
     };
-    if query.q.chars().count() > 256 {
+    if query.q.chars().nth(256).is_some() {
         return Err(ApiErr(Error::Invalid(
             "Search must be 256 characters or fewer".into(),
         )));

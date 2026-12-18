@@ -82,16 +82,16 @@ pub struct JobList {
     pub next_offset: Option<usize>,
 }
 
-pub(crate) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
-    let nb = needle_lower.as_bytes();
+pub(crate) fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let nb = needle.as_bytes();
     if nb.is_empty() {
-        return true;
+        return Some(0);
     }
     let hb = haystack.as_bytes();
     if nb.len() > hb.len() {
-        return false;
+        return None;
     }
-    let first = nb[0];
+    let first = nb[0].to_ascii_lowercase();
     let first_is_alpha = first.is_ascii_lowercase();
     let last = hb.len() - nb.len();
     for i in 0..=last {
@@ -102,24 +102,54 @@ pub(crate) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
             b == first
         };
         if matched && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(&nb[1..]) {
-            return true;
+            return Some(i);
         }
     }
-    false
+    None
+}
+
+pub(crate) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    find_ascii_ci(haystack, needle_lower).is_some()
+}
+
+pub(crate) fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 /// The tree depth-first, filtered by `q` (case-insensitive, in the full name).
 pub fn flatten(nodes: Vec<JobNode>, q: &str, out: &mut Vec<JobRow>) {
-    let ascii_lower_q = q.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase());
+    if q.is_empty() {
+        flatten_all(nodes, out);
+        return;
+    }
+    if q.is_ascii() {
+        flatten_ascii(nodes, q, out);
+    } else {
+        let q_lower = q.to_lowercase();
+        flatten_unicode(nodes, &q_lower, out);
+    }
+}
+
+fn flatten_all(nodes: Vec<JobNode>, out: &mut Vec<JobRow>) {
     for n in nodes {
-        let matches = if q.is_empty() {
-            true
-        } else if ascii_lower_q {
-            contains_ascii_ci(&n.full_name, q)
-        } else {
-            n.full_name.to_lowercase().contains(q)
-        };
-        if matches {
+        out.push(JobRow {
+            full_name: n.full_name,
+            kind: n.kind,
+            color: n.color,
+            last_build: n.last_build,
+        });
+        if let Some(kids) = n.children {
+            flatten_all(kids, out);
+        }
+    }
+}
+
+fn flatten_ascii(nodes: Vec<JobNode>, q: &str, out: &mut Vec<JobRow>) {
+    for n in nodes {
+        if contains_ascii_ci(&n.full_name, q) {
             out.push(JobRow {
                 full_name: n.full_name,
                 kind: n.kind,
@@ -128,7 +158,23 @@ pub fn flatten(nodes: Vec<JobNode>, q: &str, out: &mut Vec<JobRow>) {
             });
         }
         if let Some(kids) = n.children {
-            flatten(kids, q, out);
+            flatten_ascii(kids, q, out);
+        }
+    }
+}
+
+fn flatten_unicode(nodes: Vec<JobNode>, q_lower: &str, out: &mut Vec<JobRow>) {
+    for n in nodes {
+        if n.full_name.to_lowercase().contains(q_lower) {
+            out.push(JobRow {
+                full_name: n.full_name,
+                kind: n.kind,
+                color: n.color,
+                last_build: n.last_build,
+            });
+        }
+        if let Some(kids) = n.children {
+            flatten_unicode(kids, q_lower, out);
         }
     }
 }
@@ -723,5 +769,37 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, Error::Forbidden(_)), "{err:?}");
+    }
+
+    #[test]
+    fn flatten_matches_mixed_case_ascii_and_unicode_queries() {
+        let mk = |name: &str| JobNode {
+            name: name.into(),
+            full_name: name.into(),
+            kind: crate::jobs::JobKind::Pipeline,
+            class: String::new(),
+            color: None,
+            last_build: None,
+            children: None,
+            children_has_more: false,
+            children_next_offset: None,
+        };
+        let mut out = Vec::new();
+        flatten(
+            vec![mk("team/deploy-prod"), mk("team/other")],
+            "DEPLOY",
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].full_name, "team/deploy-prod");
+
+        out.clear();
+        flatten(
+            vec![mk("team/über-job"), mk("team/plain")],
+            "ÜBER",
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].full_name, "team/über-job");
     }
 }

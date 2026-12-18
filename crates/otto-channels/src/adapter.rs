@@ -62,12 +62,22 @@ pub fn edit_needs_new_post(err: &anyhow::Error) -> bool {
 
 /// `s` cut to at most `max` characters, the cut marked with "…".
 pub fn clip_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+    if s.len() <= max {
         return s.to_string();
     }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    if max == 0 {
+        return "…".to_string();
+    }
+    let mut indices = s.char_indices();
+    if let Some((cut, _)) = indices.nth(max - 1) {
+        if indices.next().is_some() {
+            let mut out = String::with_capacity(cut + '…'.len_utf8());
+            out.push_str(&s[..cut]);
+            out.push('…');
+            return out;
+        }
+    }
+    s.to_string()
 }
 
 /// The earlier messages of a thread, written to a private file for a fresh

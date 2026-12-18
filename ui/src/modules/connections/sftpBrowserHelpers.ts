@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // Pure helpers for SftpBrowser: bounded cwd memory (without retaining entry
 // listings), absolute path joining, conflict detection, monotonic read-token
 // gating, sorting/formatting, and overwrite-confirmed upload tracking.
@@ -127,7 +128,7 @@ export function modifiedLabel(e: SftpEntry): string {
   return e.modified?.replace('T', ' ') ?? e.mtime ?? '';
 }
 
-const sftpCollator = new Intl.Collator();
+const sftpCollator = getCollator();
 
 export function filterAndSortSftpEntries(
   entries: readonly SftpEntry[],

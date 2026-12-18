@@ -295,10 +295,9 @@ pub async fn pane_open(
         always_on_top: false,
         applied: None,
     };
+    let host_json = serde_json::to_string(&host).map_err(|e| e.to_string())?;
     let init = format!(
-        "window.__OTTO_NATIVE_PANE__={{host:{}}};window.__OTTO_WIN__={};",
-        serde_json::to_string(&host).unwrap(),
-        serde_json::to_string(&host).unwrap()
+        "window.__OTTO_NATIVE_PANE__={{host:{host_json}}};window.__OTTO_WIN__={host_json};"
     );
     let builder = WebviewBuilder::new(
         &child,

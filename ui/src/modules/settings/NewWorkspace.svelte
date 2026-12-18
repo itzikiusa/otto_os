@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Add-workspace sheet: name + project directory. The backend expands `~`
   // and creates the directory if missing, then makes the creator its admin.
   import Modal from '../../lib/components/Modal.svelte';
@@ -69,7 +70,7 @@
   }
 
   function onKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void create();
+    if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) void create();
   }
 </script>
 

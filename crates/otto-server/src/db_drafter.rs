@@ -56,12 +56,14 @@ impl SqlDrafter for AgentSqlDrafter {
         // On a retry, include the prior attempt + engine error so the model can
         // self-correct against what actually failed.
         if let Some(prior) = &ctx.prior {
-            prompt.push_str(&format!(
+            use std::fmt::Write as _;
+            let _ = write!(
+                prompt,
                 "\nYour previous attempt failed. Fix it.\nPrevious query:\n{sql}\n\
                  Engine error:\n{err}\n",
                 sql = prior.sql,
                 err = prior.error,
-            ));
+            );
         }
 
         // One-shot agent text turn (mirrors `draft_commit_message`). The result

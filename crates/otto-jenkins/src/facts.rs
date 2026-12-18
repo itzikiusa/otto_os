@@ -19,7 +19,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -78,28 +78,28 @@ impl VersionPattern {
     pub fn new(pattern: Option<&str>) -> Result<Self> {
         let p = pattern.unwrap_or(DEFAULT_VERSION_PATTERN);
         if p == DEFAULT_VERSION_PATTERN {
-            static DEFAULT_RE: OnceLock<Regex> = OnceLock::new();
-            let re = DEFAULT_RE
-                .get_or_init(|| {
-                    RegexBuilder::new(DEFAULT_VERSION_PATTERN)
-                        .size_limit(1 << 20)
-                        .build()
-                        .expect("DEFAULT_VERSION_PATTERN must compile")
-                })
-                .clone();
-            return Ok(Self { re, default: true });
+            static DEFAULT_RE: LazyLock<Regex> = LazyLock::new(|| {
+                RegexBuilder::new(DEFAULT_VERSION_PATTERN)
+                    .size_limit(1 << 20)
+                    .dfa_size_limit(1 << 20)
+                    .build()
+                    .expect("DEFAULT_VERSION_PATTERN must compile")
+            });
+            return Ok(Self {
+                re: DEFAULT_RE.clone(),
+                default: true,
+            });
         }
         if p.len() > MAX_PATTERN {
             return Err(Error::Invalid("The version pattern is over 1 KiB.".into()));
         }
         // Cache custom controller patterns (bounded FIFO/LRU of 64 entries) so
         // repeated refreshes don't recompile the same regex on every call.
-        static CUSTOM_RE_CACHE: OnceLock<
+        static CUSTOM_RE_CACHE: LazyLock<
             std::sync::Mutex<std::collections::VecDeque<(String, Regex)>>,
-        > = OnceLock::new();
-        let cache = CUSTOM_RE_CACHE
-            .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)));
-        if let Ok(mut guard) = cache.lock() {
+        > = LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)));
+        {
+            let mut guard = CUSTOM_RE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = guard.iter().position(|(k, _)| k == p) {
                 let re = guard[pos].1.clone();
                 if pos + 1 < guard.len() {
@@ -112,11 +112,13 @@ impl VersionPattern {
         }
         let re = RegexBuilder::new(p)
             .size_limit(1 << 20)
+            .dfa_size_limit(1 << 20)
             .build()
             .map_err(|e| {
                 Error::Invalid(format!("The version pattern is not a valid regex: {e}"))
             })?;
-        if let Ok(mut guard) = cache.lock() {
+        {
+            let mut guard = CUSTOM_RE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if !guard.iter().any(|(k, _)| k == p) {
                 if guard.len() >= 64 {
                     guard.pop_front();
@@ -282,10 +284,7 @@ pub fn parse(controller_id: &str, job: &str, v: &Value, pattern: &VersionPattern
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(|s| {
-            let mut end = s.len().min(MAX_DESCRIPTION);
-            while !s.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = s.floor_char_boundary(s.len().min(MAX_DESCRIPTION));
             otto_core::redact::redact_data_text(&s[..end]).value
         });
     let version = pattern.version_of(&d.display_name, description.as_deref(), &parameters);
@@ -341,7 +340,7 @@ pub(crate) fn from_row(r: &sqlx::sqlite::SqliteRow) -> BuildFacts {
     BuildFacts {
         controller_id: r.get("controller_id"),
         job: r.get("job"),
-        number: r.get::<i64, _>("number") as u64,
+        number: u64::try_from(r.get::<i64, _>("number")).unwrap_or(0),
         result: r.get("result"),
         building: r.get::<i64, _>("building") != 0,
         timestamp: r.get("timestamp"),

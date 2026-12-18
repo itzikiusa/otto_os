@@ -1,9 +1,11 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // Zero-cache, <1ms lexical analyzer for all 8 first-class IDE languages/formats:
 // JS/TS, Go, Java, Rust, Python, Shell, JSON/JSONC/JSONL, and CSV/TSV.
 // Powers instant Cmd+F12 File Structure, Prev/Next Function, JSONPath breadcrumbs,
 // JSON Pretty/Minify/Sort transforms, and instant local Shell/JSON/$ref dive-in.
 
 import { loadErrorText } from '../../../lib/loadError.ts';
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 import type { IdeSymbolNode } from '../store/ideTypes';
 
 type OutlineCsvDelim = ',' | '\t' | ';' | '|';
@@ -50,10 +52,14 @@ function detectOutlineCsvDelim(sampleText: string, filePath: string): OutlineCsv
   let bestDelim: OutlineCsvDelim = ',';
   let bestScore = -1;
   for (const delim of OUTLINE_CSV_DELIMS) {
-    const counts = lines.map((ln) => splitOutlineCsvCells(ln, delim).length);
-    const minCols = Math.min(...counts);
-    const maxCols = Math.max(...counts);
-    if (minCols <= 1) continue;
+    let minCols = Infinity;
+    let maxCols = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const c = splitOutlineCsvCells(lines[i], delim).length;
+      if (c < minCols) minCols = c;
+      if (c > maxCols) maxCols = c;
+    }
+    if (minCols <= 1 || minCols === Infinity) continue;
     const score = (minCols === maxCols ? 100 : 0) + minCols * 4 - (maxCols - minCols);
     if (score > bestScore) { bestScore = score; bestDelim = delim; }
   }
@@ -455,7 +461,7 @@ export function computeJsonPathAt(content: string, targetLine: number, targetCol
 
 // ── JSON / JSONL Pretty-Print, Minify & Recursive Key Sort ───────────────────
 
-const JSON_KEY_COLLATOR = new Intl.Collator();
+const JSON_KEY_COLLATOR = getCollator();
 const SH_FN_DEF_RE = /^\s*(?:function\s+([^\s(){}]+)(?:\s*\(\s*\))?|([^\s(){}]+)\s*\(\s*\))\s*\{?/;
 const SH_VAR_DEF_RE = /^\s*(?:(?:export|local|readonly)\s+)?([^\s=]+)=/;
 
@@ -479,15 +485,18 @@ export function transformJsonText(
   try {
     if (isJsonl) {
       const lines = content.split(/\r?\n/).filter((l) => l.trim().length > 0);
-      const out = lines.map((l) => {
-        const parsed = JSON.parse(l);
-        const target = mode === 'sort' ? sortJsonDeep(parsed) : parsed;
-        return mode === 'pretty' ? JSON.stringify(target, null, 2) : JSON.stringify(target);
-      });
+      const out: string[] = [];
+      for (const l of lines) {
+        const res = safeJsonParseResult<unknown>(l);
+        if (!res.ok) return { ok: false, error: loadErrorText(res.error) || 'Invalid JSON syntax' };
+        const target = mode === 'sort' ? sortJsonDeep(res.value) : res.value;
+        out.push(mode === 'pretty' ? JSON.stringify(target, null, 2) : JSON.stringify(target));
+      }
       return { ok: true, text: `${out.join('\n')}\n` };
     }
-    const parsed = JSON.parse(content);
-    const target = mode === 'sort' ? sortJsonDeep(parsed) : parsed;
+    const res = safeJsonParseResult<unknown>(content);
+    if (!res.ok) return { ok: false, error: loadErrorText(res.error) || 'Invalid JSON syntax' };
+    const target = mode === 'sort' ? sortJsonDeep(res.value) : res.value;
     const formatted = mode === 'minify' ? JSON.stringify(target) : `${JSON.stringify(target, null, 2)}\n`;
     return { ok: true, text: formatted };
   } catch (e) {

@@ -318,7 +318,9 @@ impl AcpDriver {
                 started_at: Utc::now(),
             });
         }
-        let seg = card.child_segment.as_mut().expect("set above");
+        let Some(seg) = card.child_segment.as_mut() else {
+            return;
+        };
         seg.text.push_str(text);
         let item = build_child_segment_item(&card.item_id, card.turn_id.clone(), seg, true);
         step.push(DriverEvent::TurnItem(item));
@@ -406,11 +408,9 @@ impl AcpDriver {
                 },
             );
         }
-        let entry = self
-            .state
-            .child_tools
-            .get_mut(child_call_id)
-            .expect("known child tool");
+        let Some(entry) = self.state.child_tools.get_mut(child_call_id) else {
+            return;
+        };
         entry.tool.clone_from(t);
         entry.tool.read_exit_code(raw_output);
         let mut child_item = build_tool_turn_item(&entry.item_id, &entry.tool);
@@ -962,8 +962,12 @@ impl AcpDriver {
                 .filter(|b| !b.id.starts_with("swarm/"))
                 .find(|b| {
                     b.id == snd
-                        || b.id.ends_with(&format!("/{snd}"))
-                        || snd.ends_with(&format!("/{id}", id = b.id))
+                        || b.id
+                            .strip_suffix(snd)
+                            .is_some_and(|prefix| prefix.ends_with('/'))
+                        || snd
+                            .strip_suffix(b.id.as_str())
+                            .is_some_and(|prefix| prefix.ends_with('/'))
                         || self
                             .state
                             .bg_meta
@@ -1165,25 +1169,28 @@ impl AcpDriver {
         if chunk.bytes.is_empty() {
             return;
         }
-        let text = String::from_utf8_lossy(&chunk.bytes).into_owned();
+        let text = match String::from_utf8(chunk.bytes) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        };
         if text.is_empty() {
             return;
         }
         meta.accumulated_output.push_str(&text);
         if meta.accumulated_output.len() > MAX_ACCUMULATED_CMD_OUTPUT {
-            let mut drop_len = meta.accumulated_output.len() - MAX_ACCUMULATED_CMD_OUTPUT;
-            while !meta.accumulated_output.is_char_boundary(drop_len) {
-                drop_len += 1;
-            }
+            let drop_len = meta
+                .accumulated_output
+                .ceil_char_boundary(meta.accumulated_output.len() - MAX_ACCUMULATED_CMD_OUTPUT);
             meta.accumulated_output.drain(..drop_len);
         }
+        let parsed_exit = parse_command_log_exit_code(&text);
         if let Some(item_id) = meta.item_id.clone() {
             step.push(DriverEvent::CommandOutput {
                 item_id,
-                chunk: text.clone(),
+                chunk: text,
             });
         }
-        if let Some(exit_code) = parse_command_log_exit_code(&text) {
+        if let Some(exit_code) = parsed_exit {
             let status = if exit_code == 0 {
                 TurnItemStatus::Completed
             } else {

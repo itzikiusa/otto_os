@@ -671,6 +671,10 @@ fn identity_cache_key(a: &std::path::Path, b: &std::path::Path, stamp: &str) -> 
     format!("{}|{}|{stamp}", a.display(), b.display())
 }
 
+fn write_atomic_sync(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    crate::fs_atomic::write_atomic(path, data)
+}
+
 fn write_install_stamp(src: &std::path::Path, dst: &std::path::Path) {
     let (Ok(a), Ok(b)) = (std::fs::metadata(src), std::fs::metadata(dst)) else {
         return;
@@ -679,7 +683,9 @@ fn write_install_stamp(src: &std::path::Path, dst: &std::path::Path) {
         return;
     }
     if let (Some(path), Some(stamp)) = (stamp_path(dst), pair_stamp(&a, &b)) {
-        let _ = std::fs::write(path, &stamp);
+        if let Err(e) = write_atomic_sync(&path, stamp.as_bytes()) {
+            eprintln!("supervisor: failed to persist daemon stamp: {e}");
+        }
         if let Ok(mut cache) = VERIFIED_IDENTITY.lock() {
             *cache = Some((identity_cache_key(src, dst, &stamp), false));
         }
@@ -772,7 +778,9 @@ fn files_differ(a: &PathBuf, b: &PathBuf) -> std::io::Result<bool> {
         if a_read == 0 {
             if let Some(expected) = expected_stamp {
                 if let Some(path) = stamp_path(b) {
-                    let _ = std::fs::write(path, &expected);
+                    if let Err(e) = write_atomic_sync(&path, expected.as_bytes()) {
+                        eprintln!("supervisor: failed to persist verified stamp: {e}");
+                    }
                 }
                 if let Ok(mut cache) = VERIFIED_IDENTITY.lock() {
                     *cache = Some((identity_cache_key(a, b, &expected), false));
@@ -795,7 +803,8 @@ fn files_differ(a: &PathBuf, b: &PathBuf) -> std::io::Result<bool> {
 fn install_daemon() -> Result<String, String> {
     let src = bundled_ottod().ok_or("bundled ottod not found next to app binary")?;
     let dst = installed_bin();
-    std::fs::create_dir_all(dst.parent().unwrap()).map_err(|e| e.to_string())?;
+    let dst_parent = dst.parent().ok_or("invalid daemon binary path")?;
+    std::fs::create_dir_all(dst_parent).map_err(|e| e.to_string())?;
     install_binary(&src, &dst)?;
 
     let logs = dirs::home_dir()
@@ -839,8 +848,9 @@ fn install_daemon() -> Result<String, String> {
         logs.display(),
     );
     let pp = plist_path();
-    std::fs::create_dir_all(pp.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(&pp, plist).map_err(|e| e.to_string())?;
+    let pp_parent = pp.parent().ok_or("invalid launchd plist path")?;
+    std::fs::create_dir_all(pp_parent).map_err(|e| e.to_string())?;
+    write_atomic_sync(&pp, plist.as_bytes()).map_err(|e| e.to_string())?;
 
     let uid = libc_getuid();
     let domain = format!("gui/{uid}");
@@ -878,7 +888,9 @@ fn install_daemon() -> Result<String, String> {
     let mut attempt = 0_usize;
     loop {
         let out = std::process::Command::new("launchctl")
-            .args(["bootstrap", &domain, pp.to_str().unwrap()])
+            .arg("bootstrap")
+            .arg(&domain)
+            .arg(&pp)
             .output()
             .map_err(|e| e.to_string())?;
         if out.status.success() {
@@ -1128,10 +1140,16 @@ impl Reports {
         if let Some(pending) = self.pending(swapping) {
             return pending;
         }
-        let last = self
-            .latest
-            .as_ref()
-            .expect("pending covers the initial check");
+        let Some(last) = self.latest.as_ref() else {
+            let (healthy, version) = health;
+            return DaemonReport {
+                healthy,
+                installed: installed_bin().exists(),
+                daemon_version: if healthy { version } else { None },
+                app_version: env!("CARGO_PKG_VERSION").into(),
+                detail: String::new(),
+            };
+        };
         // The whole restart can fit inside a slow request to the old daemon.
         if revision != self.revision {
             return last.clone();

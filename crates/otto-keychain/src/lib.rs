@@ -185,7 +185,13 @@ impl CachingSecretStore {
             let ttl = self.ttl;
             map.retain(|_, (at, _)| at.elapsed() < ttl);
             if map.len() >= CACHE_MAX_KEYS {
-                map.clear();
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                }
             }
         }
         map.insert(key.to_string(), (Instant::now(), value));

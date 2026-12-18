@@ -102,6 +102,7 @@ fn fingerprint(c: &K8sCluster) -> String {
         c.context_name,
         c.aws_account_id.as_deref().unwrap_or("")
     );
+    use std::fmt::Write as _;
     for p in kubeconfig_files(c) {
         let m = std::fs::metadata(&p)
             .and_then(|m| m.modified())
@@ -109,7 +110,7 @@ fn fingerprint(c: &K8sCluster) -> String {
             .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        fp.push_str(&format!("\u{2}{m}"));
+        let _ = write!(fp, "\u{2}{m}");
     }
     fp
 }

@@ -249,7 +249,8 @@ pub(crate) fn replay_command(
         shell_word(&from.to_string_lossy())
     );
     if let Some(subject) = subject.map(str::trim).filter(|s| !s.is_empty()) {
-        command.push_str(&format!(" --subject {}", shell_word(subject)));
+        use std::fmt::Write as _;
+        let _ = write!(command, " --subject {}", shell_word(subject));
     }
     command
 }
@@ -329,27 +330,33 @@ fn speedup_target(value: Option<&Value>) -> Option<f64> {
 
 /// The cases the replay runs (the stable ones), clipped: names and commands.
 fn listed(manifest: &[u8]) -> String {
+    use std::fmt::Write as _;
     const SHOWN: usize = 20;
     let manifest: Value = serde_json::from_slice(manifest).unwrap_or_default();
-    let stable: Vec<_> = (manifest["cases"].as_array().into_iter().flatten())
+    let mut list = String::with_capacity(256);
+    let mut total_stable = 0usize;
+    for c in manifest["cases"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|c| c["stable"] == true)
-        .map(|c| {
+    {
+        if total_stable < SHOWN {
+            if total_stable > 0 {
+                list.push_str("; ");
+            }
             let (name, cmd) = (c["name"].as_str(), c["cmd"].as_str());
-            format!(
+            let _ = write!(
+                list,
                 "{} (`{}`)",
                 clip(name.unwrap_or_default(), 60),
                 clip(cmd.unwrap_or_default(), 120)
-            )
-        })
-        .collect();
-    let mut list = stable
-        .iter()
-        .take(SHOWN)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("; ");
-    if stable.len() > SHOWN {
-        list.push_str(&format!("; and {} more", stable.len() - SHOWN));
+            );
+        }
+        total_stable += 1;
+    }
+    if total_stable > SHOWN {
+        let _ = write!(list, "; and {} more", total_stable - SHOWN);
     }
     list
 }

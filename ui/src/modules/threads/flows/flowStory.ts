@@ -81,6 +81,7 @@ export function flowStory(snap: FlowRunSnapshot): FlowStory {
   for (const s of steps) if (s.started_at && s.status !== 'skipped') stage(s);
 
   const entries = new Map<string, StoryEntry>();
+  const entryStage = new Map<StoryEntry, StoryStage>();
   for (const a of [...agents].sort((x, y) => time(x.started_at) - time(y.started_at))) {
     if (a.session_id && a.session_id === run.root_session_id) continue;
     const key = a.session_id ?? a.id;
@@ -91,7 +92,9 @@ export function flowStory(snap: FlowRunSnapshot): FlowStory {
     }
     const entry: StoryEntry = { kind: 'thread', key, sessionId: a.session_id, turns: [a], at: a.started_at, round: agentRound(a.label), live: false, activeSecs: 0, tokens: 0 };
     entries.set(key, entry);
-    stage(stageOf(steps, a.label, a.started_at)).items.push(entry);
+    const st = stage(stageOf(steps, a.label, a.started_at));
+    st.items.push(entry);
+    entryStage.set(entry, st);
   }
   for (const e of entries.values()) {
     e.live = e.turns.some(turnLive);
@@ -99,20 +102,29 @@ export function flowStory(snap: FlowRunSnapshot): FlowStory {
     e.tokens = e.turns.reduce((n, a) => n + a.tokens_in + a.tokens_out, 0);
   }
 
+  const stepByKey = new Map(steps.map((s) => [s.step_key, s]));
   for (const q of snap.questions) {
-    const step = steps.find((s) => s.step_key === q.step_key) ?? stageAt(steps, q.created_at);
+    const step = (q.step_key ? stepByKey.get(q.step_key) : undefined) ?? stageAt(steps, q.created_at);
     stage(step).items.push({ kind: 'question', key: `q:${q.id}`, at: q.created_at, round: null, question: q });
   }
   for (const c of snap.checks ?? []) {
     if (c.decision) stage(stageAt(steps, c.decision.at)).items.push({ kind: 'decision', key: `d:${c.id}`, at: c.decision.at, round: null, check: c });
   }
   // A round's scores close that round's lens reviews.
+  const reviewsByRound = new Map<number, StoryEntry[]>();
+  for (const e of entries.values()) {
+    if (e.round !== null && e.turns[0].role === 'lens_reviewer') {
+      let arr = reviewsByRound.get(e.round);
+      if (!arr) { arr = []; reviewsByRound.set(e.round, arr); }
+      arr.push(e);
+    }
+  }
   for (const r of reviewRounds(run)) {
-    const reviews = [...entries.values()].filter((e) => e.round === r.round && e.turns[0].role === 'lens_reviewer');
-    if (!reviews.length) continue;
+    const reviews = reviewsByRound.get(r.round);
+    if (!reviews || !reviews.length) continue;
     const ends = reviews.flatMap((e) => e.turns.map((a) => a.finished_at ?? a.started_at));
     const at = ends.reduce((a, b) => (time(b) > time(a) ? b : a));
-    const home = [...stages.values()].find((s) => s.items.includes(reviews[0]))!;
+    const home = entryStage.get(reviews[0])!;
     home.items.push({ kind: 'scores', key: `r:${r.round}`, at, round: r.round, scores: r });
   }
 

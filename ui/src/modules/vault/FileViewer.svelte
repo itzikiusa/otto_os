@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { VAULT_INT_FMT } from './graphTruncation';
   // Non-markdown file viewer for the vault center pane — "prebuilt viewers"
   // for everything agents drop next to the notes: OpenAPI specs (json/yaml)
@@ -15,7 +16,6 @@
   import { formatHtml } from '../../lib/formatHtml';
   import { ensureHljs, highlightLine, langFromPath, onHljsLanguageLoaded } from '../../lib/hl';
   import { ui } from '../../lib/stores/ui.svelte';
-  import { parse as parseYaml } from 'yaml';
   import { renderD2 } from '../canvas/d2';
   import OpenApiView from './OpenApiView.svelte';
   import { RICH_TEXT_MAX, vault } from './vault.svelte';
@@ -72,14 +72,22 @@
   onMount(() => void ensureHljs().then(() => (hlReady = true)).catch(() => {}));
   $effect(() => onHljsLanguageLoaded(() => (hlGen += 1)));
 
+  let yamlParseFn = $state.raw<((src: string) => unknown) | null>(null);
+  $effect(() => {
+    if ((ext !== 'yaml' && ext !== 'yml') || isLarge || yamlParseFn) return;
+    let aborted = false;
+    void import('yaml').then((m) => { if (!aborted) yamlParseFn = m.parse; }).catch(() => {});
+    return () => { aborted = true; };
+  });
+
   /** json/yaml parsed (null = not parseable / not structured). */
   const parsed = $derived.by(() => {
     if (isLarge) return null;
     const text = vault.fileText;
     if (text == null) return null;
     try {
-      if (ext === 'json') return JSON.parse(text) as unknown;
-      if (ext === 'yaml' || ext === 'yml') return parseYaml(text) as unknown;
+      if (ext === 'json') { const r = safeJsonParseResult(text); return r.ok ? r.value : undefined; }
+      if ((ext === 'yaml' || ext === 'yml') && yamlParseFn) return yamlParseFn(text);
     } catch {
       /* malformed — fall through to the code view */
     }
@@ -245,7 +253,9 @@
       bigFormatTimer = null;
       if (path !== targetPath || vault.fileText !== text) return;
       try {
-        bigPretty = JSON.stringify(JSON.parse(text), null, 2);
+        const r = safeJsonParseResult(text);
+        if (!r.ok) throw r.error;
+        bigPretty = JSON.stringify(r.value, null, 2);
       } catch (e) {
         bigPrettyError = loadErrorText(e);
       } finally {

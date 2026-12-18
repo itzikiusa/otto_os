@@ -184,7 +184,7 @@
   let convW = $state(0);
 
   // ---- side panel: file / code / diff previews --------------------------------
-  let preview = $state<PreviewReq | null>(null);
+  let preview = $state.raw<PreviewReq | null>(null);
   function openPreview(req: PreviewReq): void {
     preview = req;
   }

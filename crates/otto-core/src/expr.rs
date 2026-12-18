@@ -237,25 +237,27 @@ fn format_path(segs: &[Seg], ctx: &Value) -> String {
 /// the legacy `{key}` substitution can run first/independently. An expression that
 /// fails to evaluate is replaced with an empty string.
 pub fn render_template(tmpl: &str, ctx: &Value) -> String {
-    let mut out = String::with_capacity(tmpl.len());
-    let bytes = tmpl.as_bytes();
-    let mut i = 0;
-    while i < tmpl.len() {
-        if i + 1 < tmpl.len() && bytes[i] == b'{' && bytes[i + 1] == b'{' {
-            if let Some(close) = tmpl[i + 2..].find("}}") {
-                let inner = &tmpl[i + 2..i + 2 + close];
-                if let Ok(v) = eval(inner.trim(), ctx) {
-                    out.push_str(&stringify(&v));
-                }
-                i = i + 2 + close + 2;
-                continue;
-            }
-        }
-        // copy one UTF-8 char
-        let ch = tmpl[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+    if !tmpl.contains("{{") {
+        return tmpl.to_string();
     }
+    let mut out = String::with_capacity(tmpl.len());
+    let mut rest = tmpl;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            let inner = &after_open[..close];
+            if let Ok(v) = eval(inner.trim(), ctx) {
+                out.push_str(&stringify(&v));
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -567,7 +569,7 @@ impl Parser {
         Ok(())
     }
     fn leave(&mut self) {
-        self.depth -= 1;
+        self.depth = self.depth.saturating_sub(1);
     }
     /// Run `f` one nesting level deeper.
     fn nested<T>(
@@ -1287,5 +1289,19 @@ mod tests {
         }
         assert_eq!(eval(r#"int("42.9")"#, &json!({})).unwrap(), json!(42));
         assert_eq!(eval(r#"float("3.5")"#, &json!({})).unwrap(), json!(3.5));
+    }
+
+    #[test]
+    fn render_template_handles_utf8_plain_and_unterminated_braces() {
+        let ctx = json!({ "name": "café" });
+        assert_eq!(render_template("héllo 🌍", &ctx), "héllo 🌍");
+        assert_eq!(
+            render_template("hi {{ name }} — 日本語", &ctx),
+            "hi café — 日本語"
+        );
+        assert_eq!(
+            render_template("prefix {{ unterminated 🦀", &ctx),
+            "prefix {{ unterminated 🦀"
+        );
     }
 }

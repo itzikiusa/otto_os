@@ -44,7 +44,7 @@ impl BrowserLoginThrottle {
             return false;
         }
         let entry = store.entry(domain.to_string()).or_default();
-        entry.retain(|t| now.duration_since(*t) < WINDOW);
+        entry.retain(|t| now.saturating_duration_since(*t) < WINDOW);
         if entry.len() >= MAX_ATTEMPTS_PER_WINDOW {
             return false;
         }
@@ -55,7 +55,7 @@ impl BrowserLoginThrottle {
 
 fn prune_expired(store: &mut HashMap<String, Vec<Instant>>, now: Instant) {
     store.retain(|_, attempts| {
-        attempts.retain(|t| now.duration_since(*t) < WINDOW);
+        attempts.retain(|t| now.saturating_duration_since(*t) < WINDOW);
         !attempts.is_empty()
     });
 }

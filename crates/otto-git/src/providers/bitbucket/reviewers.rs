@@ -50,13 +50,13 @@ pub(crate) fn next_reviewers(current: &[Value], add: &[String], remove: &[String
 /// A typed name (nickname, display name or uuid, case-insensitive) as one
 /// of `people`'s uuid.
 fn resolve(name: &str, people: &[Member]) -> Option<String> {
-    let needle = name.trim().to_ascii_lowercase();
+    let needle = name.trim();
     people
         .iter()
         .find(|m| {
-            m.nickname.to_ascii_lowercase() == needle
-                || m.display_name.to_ascii_lowercase() == needle
-                || m.uuid.to_ascii_lowercase() == needle
+            m.nickname.eq_ignore_ascii_case(needle)
+                || m.display_name.eq_ignore_ascii_case(needle)
+                || m.uuid.eq_ignore_ascii_case(needle)
         })
         .map(|m| m.uuid.clone())
 }

@@ -951,13 +951,20 @@ pub(super) fn short_id(id: &str) -> String {
     hex.chars().take(12).collect()
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 fn infer_health_from_status(status: &str) -> Option<String> {
-    let lower = status.to_ascii_lowercase();
-    if lower.contains("(unhealthy)") {
+    if contains_ascii_ci(status, b"(unhealthy)") {
         Some("unhealthy".into())
-    } else if lower.contains("(healthy)") {
+    } else if contains_ascii_ci(status, b"(healthy)") {
         Some("healthy".into())
-    } else if lower.contains("(health: starting)") {
+    } else if contains_ascii_ci(status, b"(health: starting)") {
         Some("starting".into())
     } else {
         None

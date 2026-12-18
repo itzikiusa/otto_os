@@ -575,7 +575,7 @@ fn safe_item_id(id: &str) -> bool {
 }
 
 fn text_ok(s: &str, max: usize) -> bool {
-    !s.trim().is_empty() && s.chars().count() <= max
+    !s.trim().is_empty() && s.chars().nth(max).is_none()
 }
 
 /// The strict plan check (the planner gets the first problem back once).
@@ -583,7 +583,7 @@ pub fn validate_plan(plan: &Plan) -> std::result::Result<(), String> {
     if !text_ok(&plan.title, 120) {
         return Err("plan.title must be 1-120 characters".into());
     }
-    if plan.summary.chars().count() > 600 {
+    if plan.summary.chars().nth(600).is_some() {
         return Err("plan.summary is at most 600 characters".into());
     }
     if plan.items.is_empty() || plan.items.len() > MAX_ITEMS {
@@ -594,7 +594,7 @@ pub fn validate_plan(plan: &Plan) -> std::result::Result<(), String> {
             "plan.notes: at most {MAX_NOTES} notes of 1-300 characters"
         ));
     }
-    let mut ids = HashSet::new();
+    let mut ids = HashSet::with_capacity(plan.items.len());
     for it in &plan.items {
         if !safe_item_id(&it.id) || !ids.insert(it.id.as_str()) {
             return Err(format!(

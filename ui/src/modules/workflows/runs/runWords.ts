@@ -1,3 +1,4 @@
+import { getDateTimeFormat } from '../../../lib/intlCache.ts';
 // The words of a run and its steps (ux.md §2): the run's status word and tone,
 // a step's word and glyph, a reviewer's word, a deliverable's line, the run
 // page's sub line (it ticks, so it is the UI's — the headline is the engine's
@@ -274,7 +275,7 @@ export function runLine3(r: InboxRun, now: number, includeAge = true): string {
   return parts.filter(Boolean).join(' · ');
 }
 
-const CLOCK_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+const CLOCK_TIME_FMT = getDateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
 
 /** "14:02" in the person's locale. */
 export function clockTime(iso: string): string {

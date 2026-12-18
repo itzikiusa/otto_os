@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../../lib/intlCache';
   // The small utility kinds: delay, transform, game_engine, channel_notify,
   // budget_gate, human_approval and condition.
   import type { WorkflowNode } from '../../../lib/api/types';
@@ -11,7 +12,7 @@
 </script>
 
 {#if node.kind === 'delay'}
-  <label for="np-ms">Wait (ms, maximum {MAX_DELAY_MS.toLocaleString()})</label>
+  <label for="np-ms">Wait (ms, maximum {formatNumber(MAX_DELAY_MS)})</label>
   <input
     id="np-ms"
     type="number"

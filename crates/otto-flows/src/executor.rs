@@ -761,10 +761,7 @@ fn commands(replay: RuntimeReplay, start_ordinal: u32) -> Vec<ObservedCommand> {
 
 /// The last `max` bytes of `text`, starting on a character boundary.
 pub(crate) fn tail(text: &str, max: usize) -> &str {
-    let mut start = text.len().saturating_sub(max);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = text.ceil_char_boundary(text.len().saturating_sub(max));
     &text[start..]
 }
 

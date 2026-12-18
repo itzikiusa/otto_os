@@ -6,11 +6,14 @@ import type { IdeUnityEditor, IdeUnityInstancesResp } from '../../../lib/api/typ
 
 export const unityAttach = $state<{ editors: IdeUnityEditor[] | null }>({ editors: null });
 
+let unityReqId = 0;
+
 export async function refreshUnityEditors(target: IdeTargetSpec, cwd?: string | null): Promise<void> {
+  const reqId = ++unityReqId;
   try {
     const resp = await api.post<IdeUnityInstancesResp>('/ide/debug/unity/instances', { target, cwd: cwd ?? null });
-    unityAttach.editors = resp.editors;
+    if (reqId === unityReqId) unityAttach.editors = resp.editors;
   } catch {
-    unityAttach.editors = null;
+    if (reqId === unityReqId) unityAttach.editors = null;
   }
 }

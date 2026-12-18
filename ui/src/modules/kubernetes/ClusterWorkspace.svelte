@@ -1,7 +1,7 @@
 <script lang="ts">
-  const K8S_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const K8S_TIME_FMT = getDateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtLoadedAt = (ms: number | null): string => { if (!ms || !Number.isFinite(ms)) return ''; const d = new Date(ms); return Number.isNaN(d.getTime()) ? '' : K8S_TIME_FMT.format(d); };
-  import { rightPanel } from '../../lib/stores/rightPanel.svelte';
+  import { rightPanel } from '../../lib/stores/rightPanel.svelte'; import { getDateTimeFormat } from '../../lib/intlCache';
   import { NO_WORKSPACE } from '../../lib/labels';
   import { toastError } from '../../lib/toastError';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';

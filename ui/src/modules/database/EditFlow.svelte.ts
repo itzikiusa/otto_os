@@ -24,6 +24,7 @@ import { reconcileReviewDrafts, type ReviewTargetInfo } from './review-reconcile
 import { resolveDeleteTargets } from './delete-guard';
 import { blobBase64, blobDraftError, blobForViewer, restoreBlobDraft, textBlobColumn } from '../../lib/database/blob-text';
 import { plural } from '../../lib/plural';
+import { safeJsonParseResult } from '../../lib/safeJson.ts';
 
 export type { TypedKind, TypedValue, RowPatch, DiffLine } from './edit-types';
 export { SET_NULL, SET_EMPTY } from './results-format';
@@ -87,7 +88,7 @@ export class EditFlow {
   editByUniqueKey: boolean = $state(false); // editPkCols is a unique NOT NULL index, not the PK
   editReason: string | null = $state(null);
   editFks: DbForeignKey[] = $state.raw([]);
-  editSchema: DbColumnDef[] = $state.raw([]);
+  editSchema: DbColumnDef[] = $state.raw([]); private _schemaRef: DbColumnDef[] | null = null; private _schemaMap = new Map<string, DbColumnDef>(); private schemaCol(n: string | undefined): DbColumnDef | undefined { if (!n) return undefined; if (this._schemaRef !== this.editSchema) { this._schemaRef = this.editSchema; this._schemaMap = new Map(this.editSchema.map((c) => [c.name, c])); } return this._schemaMap.get(n); }
   private targetGen = 0;
   private deferredTarget = $state(false);
   private ensuring: Promise<boolean> | null = null;
@@ -370,7 +371,7 @@ export class EditFlow {
     if (bulk && bulk.length > 1) { const v = this.editing.value; return this.parkCells(bulk.map((c) => ({ ...c, value: v || null }))) < bulk.length; }
     const { rowIdx, colIdx } = this.editing;
     const col = this.result.columns[colIdx];
-    const def = this.editSchema.find((c) => c.name === col.name);
+    const def = this.schemaCol(col.name);
     this.editError = draftError(this.editing.value, col.type_hint, def);
     if (this.editError) { if (!this.batching) toasts.warn(`${col.name}: ${this.editError}`, 'Fix the value or press Esc to cancel.'); return false; }
     const prev = this.liveRows[rowIdx][colIdx];
@@ -401,7 +402,7 @@ export class EditFlow {
   /** What a cell shows now as text: its parked draft, else the stored value (null = NULL). */
   shownText(c: { rowIdx: number; colIdx: number }): string | null { const d = this.pendingValue(c.rowIdx, c.colIdx), v = this.liveRows[c.rowIdx]?.[c.colIdx]; return d === SET_NULL || d === '' ? null : d === SET_EMPTY ? '' : (d ?? (v === null || v === undefined ? null : cellStr(v))); }
   /** Members of an ENUM / SET column — the inline editor offers them (C-282). */
-  enumOf(colIdx: number): string[] | null { const n = this.result?.columns[colIdx]?.name; return enumValues(this.editSchema.find((c) => c.name === n)?.data_type); }
+  enumOf(colIdx: number): string[] | null { return enumValues(this.schemaCol(this.result?.columns[colIdx]?.name)?.data_type); }
 
   // ── Path-level editing (Vertical view) ─────────────────────────────────────
   // Paths are dotted and relative to the row (`items.0.qty`); a top-level path
@@ -506,11 +507,8 @@ export class EditFlow {
   private sqlColumnBase(rowIdx: number, colIdx: number): unknown {
     const draft = this.pendingValue(rowIdx, colIdx);
     if (draft !== undefined && draft !== SET_NULL && draft !== SET_EMPTY) {
-      try {
-        return JSON.parse(draft);
-      } catch {
-        /* a scalar draft — fall through to the live value */
-      }
+      const parsed = safeJsonParseResult<unknown>(draft);
+      if (parsed.ok) return parsed.value;
     }
     // applyPatchAtPath structuredClones this base, which throws on a `$state`
     // proxy — snapshot first so a reactive row value can never reach it.
@@ -981,7 +979,7 @@ export class EditFlow {
       'Generated',
       this.engine === 'mongodb'
         ? `insertMany with ${plural(n, 'document')}`
-        : `${n} INSERT statement${n === 1 ? '' : 's'}`,
+        : plural(n, 'INSERT statement'),
     );
   }
 
@@ -1082,14 +1080,14 @@ export class EditFlow {
       return;
     }
     if (isComplex(prev) && this.viewerDraft.trim() !== '') {
-      try {
-        // Canonicalize to compact JSON so the no-change check and the
-        // generated statement both work off the same form.
-        value = compactJson(JSON.parse(this.viewerDraft));
-      } catch (e) {
-        this.viewerErr = `Invalid JSON: ${loadErrorText(e)}`;
+      const parsed = safeJsonParseResult<unknown>(this.viewerDraft);
+      if (!parsed.ok) {
+        this.viewerErr = `Invalid JSON: ${loadErrorText(parsed.error)}`;
         return;
       }
+      // Canonicalize to compact JSON so the no-change check and the
+      // generated statement both work off the same form.
+      value = compactJson(parsed.value);
     }
     this.viewer = null;
     this.viewerEditing = false;
@@ -1106,8 +1104,8 @@ export class EditFlow {
     if (!this.result || (rowIdx < 0 ? !this.insert.target : !this.editable)) return;
     const o: Record<string, unknown> = rowIdx < 0 ? Object.create(null) : this.rowObject(rowIdx);
     // Template of the shown columns; a single key / Mongo `_id` regenerates.
-    const omit = this.engine === 'mongodb' ? ['_id'] : this.editPkCols.length === 1 ? this.editPkCols : [];
-    if (rowIdx < 0) for (const c of this.result.columns) if (!omit.includes(c.name)) o[c.name] = null;
+    const omit = new Set(this.engine === 'mongodb' ? ['_id'] : this.editPkCols.length === 1 ? this.editPkCols : []);
+    if (rowIdx < 0) for (const c of this.result.columns) if (!omit.has(c.name)) o[c.name] = null;
     this.docEditor = { rowIdx, draft: prettyJson(o), err: null };
   }
 
@@ -1139,18 +1137,17 @@ export class EditFlow {
     if (this.docEditor.stale) return void (this.docEditor.err = 'The result changed. Copy your changes and reopen the document.');
     const { rowIdx } = this.docEditor;
     const ins = this.insert.target;
-    let doc: Record<string, unknown>;
-    try {
-      const parsed: unknown = JSON.parse(this.docEditor.draft);
-      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        this.docEditor.err = 'Document must be a JSON object';
-        return;
-      }
-      doc = parsed as Record<string, unknown>;
-    } catch (e) {
-      this.docEditor.err = `Invalid JSON: ${loadErrorText(e)}`;
+    const res = safeJsonParseResult<unknown>(this.docEditor.draft);
+    if (!res.ok) {
+      this.docEditor.err = `Invalid JSON: ${loadErrorText(res.error)}`;
       return;
     }
+    const parsed = res.value;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      this.docEditor.err = 'Document must be a JSON object';
+      return;
+    }
+    const doc = parsed as Record<string, unknown>;
     const ctx = rowIdx < 0 ? ins && this.ctx({ ...ins, pkCols: [] }) : this.editCtx();
     if (!ctx) return;
     if (rowIdx < 0) {

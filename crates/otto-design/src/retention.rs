@@ -100,13 +100,11 @@ pub async fn run_scheduled_once(
     let report = svc
         .prune_scheduled(cfg.window_secs, cfg.min_age_secs)
         .await?;
-    if let Ok(mut g) = LAST_RUN.lock() {
-        *g = Some(crate::types::ScheduledPruneRun {
-            at: crate::store::stamp(Utc::now()),
-            versions_removed: report.versions.len(),
-            blobs_removed: report.blobs.len(),
-        });
-    }
+    *LAST_RUN.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::types::ScheduledPruneRun {
+        at: crate::store::stamp(Utc::now()),
+        versions_removed: report.versions.len(),
+        blobs_removed: report.blobs.len(),
+    });
     Ok(report)
 }
 

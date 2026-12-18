@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createRafCoalescer } from '../lib/rafCoalesce';
   // The workspace switcher at the top of the Navigator: the current workspace
   // as a deterministic color tile + smart 2-letter monogram, its name and its
   // folder. Click = the switcher menu (recents first, filterable once long),
@@ -123,7 +124,8 @@
       el.textContent = p;
     };
     fit(path, true);
-    const ro = new ResizeObserver(() => fit(path));
+    const scheduleFit = createRafCoalescer(() => fit(path));
+    const ro = new ResizeObserver(scheduleFit);
     ro.observe(el);
     void document.fonts?.ready.then(() => fit(path, true));
     return {
@@ -131,7 +133,7 @@
         path = p;
         fit(p, true);
       },
-      destroy: () => ro.disconnect(),
+      destroy: () => { scheduleFit.cancel(); ro.disconnect(); },
     };
   }
 

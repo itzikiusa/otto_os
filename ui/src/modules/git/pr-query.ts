@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // PR list search language + sort + grouping (pure — unit/prQuery.test.ts runs
 // it under node --test). The search box takes free text plus GitHub-style
 // qualifiers; anything it doesn't recognise stays free text, so a typo never
@@ -16,7 +17,7 @@
 
 import type { PrState, PrSummary } from '../../lib/api/types';
 
-const PR_TITLE_COLLATOR = new Intl.Collator();
+const PR_TITLE_COLLATOR = getCollator();
 
 export type CiFilter = 'passing' | 'failing' | 'pending';
 
@@ -209,9 +210,14 @@ export interface PrGroup {
 /** "Needs you" first (prStatus.needsYou), then everything else, each in the
  *  sort order; one flat group (no headings) when nothing needs you. */
 export function groupPrs(prs: readonly PrSummary[], needs: (pr: PrSummary) => boolean): PrGroup[] {
-  const first = prs.filter(needs);
-  if (first.length === 0) return [{ id: 'all', label: 'Pull requests', items: prs.slice() }];
-  const rest = prs.filter((p) => !first.includes(p));
+  const first: PrSummary[] = [];
+  const rest: PrSummary[] = [];
+  for (let i = 0; i < prs.length; i++) {
+    const p = prs[i];
+    if (needs(p)) first.push(p);
+    else rest.push(p);
+  }
+  if (first.length === 0) return [{ id: 'all', label: 'Pull requests', items: rest }];
   return rest.length > 0
     ? [{ id: 'needs', label: 'Needs you', items: first }, { id: 'rest', label: 'Everything else', items: rest }]
     : [{ id: 'needs', label: 'Needs you', items: first }];

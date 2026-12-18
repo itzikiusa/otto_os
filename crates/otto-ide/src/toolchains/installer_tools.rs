@@ -732,13 +732,13 @@ pub(super) async fn install_local_dap(
                 .await
                 .map_err(|e| e.to_string())?;
             let wrapper = bin_dir.join("bashdb");
-            tokio::fs::write(
+            otto_core::fs_atomic::write_atomic_async_mode(
                 &wrapper,
-                "#!/usr/bin/env bash\nexport PS4='+ ${BASH_SOURCE}:${LINENO}: '\nexec bash -x \"$@\"\n",
+                b"#!/usr/bin/env bash\nexport PS4='+ ${BASH_SOURCE}:${LINENO}: '\nexec bash -x \"$@\"\n",
+                Some(0o755),
             )
             .await
             .map_err(|e| e.to_string())?;
-            make_executable(&wrapper)?;
             Ok(wrapper.to_string_lossy().into_owned())
         }
         EcosystemKind::Json => {

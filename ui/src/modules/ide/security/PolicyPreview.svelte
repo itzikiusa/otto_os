@@ -4,6 +4,7 @@
 </script>
 
 <script lang="ts">
+  import { formatDateTime } from '../../../lib/intlCache';
   import { api } from '../../../lib/api/client';
   import type { SecurityReviewStatus, SecurityScanSummary } from '../../../lib/api/types';
   import Modal from '../../../lib/components/Modal.svelte';
@@ -90,7 +91,7 @@
       <select bind:value={previous} disabled={saving}>
         <option value="">None</option>
         {#each earlier as item (item.id)}
-          <option value={item.id}>{Number.isFinite(Date.parse(item.created_at)) ? new Date(item.created_at).toLocaleString() : 'Date unavailable'} · {item.id.slice(-8)}</option>
+          <option value={item.id}>{Number.isFinite(Date.parse(item.created_at)) ? formatDateTime(item.created_at) : 'Date unavailable'} · {item.id.slice(-8)}</option>
         {/each}
       </select>
     </label>

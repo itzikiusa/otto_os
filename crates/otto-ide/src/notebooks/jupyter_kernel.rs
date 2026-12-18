@@ -164,10 +164,7 @@ impl Core {
         buf.push_str(line);
         buf.push('\n');
         if buf.len() > STDERR_RING_BYTES {
-            let cut = buf.len() - STDERR_RING_BYTES;
-            let cut = (cut..buf.len())
-                .find(|i| buf.is_char_boundary(*i))
-                .unwrap_or(0);
+            let cut = buf.ceil_char_boundary(buf.len().saturating_sub(STDERR_RING_BYTES));
             buf.drain(..cut);
         }
     }
@@ -650,8 +647,14 @@ impl JupyterKernel {
             .iter()
             .map(|a| a.replace("{connection_file}", &conn_file.to_string_lossy()))
             .collect();
-        let mut cmd = tokio::process::Command::new(&argv[0]);
-        cmd.args(&argv[1..])
+        let Some((prog, rest_args)) = argv.split_first() else {
+            remove_file();
+            return Err(StartError::Other(Error::Invalid(
+                "kernel spec argv is empty".into(),
+            )));
+        };
+        let mut cmd = tokio::process::Command::new(prog);
+        cmd.args(rest_args)
             .current_dir(ctx.cwd)
             .env_clear()
             .envs(ctx.env)

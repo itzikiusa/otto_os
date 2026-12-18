@@ -1,3 +1,4 @@
+import { formatDateTime, getCollator, getDateTimeFormat } from '../../../lib/intlCache.ts';
 // Pure canonical event model, deduplication, workspace isolation, filtering,
 // time-window retention and timezone formatting for the Cross-Tool Work Timeline (X1/X2).
 // Free of Svelte / DOM imports so `node --test` exercises every invariant directly.
@@ -124,7 +125,7 @@ function parseMs(iso: string | number | null | undefined): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-const TIMELINE_COLLATOR = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function' ? new Intl.Collator() : null;
+const TIMELINE_COLLATOR = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function' ? getCollator() : null;
 const compareTimelineText = (a: string, b: string): number =>
   TIMELINE_COLLATOR ? TIMELINE_COLLATOR.compare(a, b) : a < b ? -1 : a > b ? 1 : 0;
 
@@ -496,7 +497,7 @@ export function formatTimelineTime(ms: number, timezone = defaultTimezone()): st
   try {
     let fmt = TIMELINE_FMT_CACHE.get(tz);
     if (!fmt) {
-      fmt = new Intl.DateTimeFormat(undefined, {
+      fmt = getDateTimeFormat(undefined, {
         timeZone: tz,
         month: 'short',
         day: 'numeric',
@@ -508,6 +509,6 @@ export function formatTimelineTime(ms: number, timezone = defaultTimezone()): st
     }
     return fmt.format(new Date(ms));
   } catch {
-    return new Date(ms).toLocaleString();
+    return formatDateTime(ms);
   }
 }

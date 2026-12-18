@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -138,19 +138,17 @@ fn dir_label(dir: &Path) -> String {
 }
 
 fn read_head(path: &Path) -> Option<String> {
+    use std::io::Read;
     if fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(true)
     {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
-    let slice = if bytes.len() > 32 * 1024 {
-        &bytes[..32 * 1024]
-    } else {
-        &bytes[..]
-    };
-    Some(String::from_utf8_lossy(slice).into_owned())
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(4 * 1024);
+    file.take(32 * 1024).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub(crate) struct FlutterStack {
@@ -350,13 +348,14 @@ fn extract_js_mobile_app_id(dir: &Path, framework: &str) -> Option<String> {
 
 fn collect_xcode_schemes(bundle_dir: &Path) -> Vec<String> {
     let mut schemes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let shared_dir = bundle_dir.join("xcshareddata/xcschemes");
     if let Ok(rd) = fs::read_dir(&shared_dir) {
         for entry in rd.flatten() {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("xcscheme") {
                 if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    if !schemes.iter().any(|s| s == stem) {
+                    if seen.insert(stem.to_string()) {
                         schemes.push(stem.to_string());
                     }
                 }
@@ -396,8 +395,9 @@ pub(crate) fn detect_xcode_stack(dir: &Path) -> Option<XcodeStack> {
     let bundle = workspace.as_ref().or(xcodeproj.as_ref())?;
     let mut schemes = collect_xcode_schemes(bundle);
     if let Some(ref xp) = xcodeproj {
+        let mut seen: std::collections::HashSet<String> = schemes.iter().cloned().collect();
         for s in collect_xcode_schemes(xp) {
-            if !schemes.contains(&s) {
+            if seen.insert(s.clone()) {
                 schemes.push(s);
             }
         }
@@ -411,11 +411,7 @@ pub(crate) fn detect_xcode_stack(dir: &Path) -> Option<XcodeStack> {
 
 fn detect_xcode_or_swiftpm(dir: &Path, home: Option<&Path>) -> Option<IdeMobileProject> {
     if let Some(mut stack) = detect_xcode_stack(dir) {
-        let bundle = stack
-            .workspace
-            .as_ref()
-            .or(stack.xcodeproj.as_ref())
-            .expect("XcodeStack always has a workspace or xcodeproj");
+        let bundle = stack.workspace.as_ref().or(stack.xcodeproj.as_ref())?;
         let name = bundle
             .file_stem()
             .and_then(|s| s.to_str())
@@ -440,8 +436,9 @@ fn detect_xcode_or_swiftpm(dir: &Path, home: Option<&Path>) -> Option<IdeMobileP
     let pkg_swift = dir.join("Package.swift");
     if pkg_swift.is_file() {
         let raw = read_head(&pkg_swift).unwrap_or_default();
-        static RE_PKG_NAME: OnceLock<Regex> = OnceLock::new();
-        let re = RE_PKG_NAME.get_or_init(|| Regex::new(r#"name\s*:\s*"([^"]+)""#).unwrap());
+        static RE_PKG_NAME: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"name\s*:\s*"([^"]+)""#).expect("valid static regex"));
+        let re = &*RE_PKG_NAME;
         let name = re
             .captures(&raw)
             .map(|c| c[1].to_string())
@@ -515,10 +512,11 @@ fn detect_android_gradle(dir: &Path, home: Option<&Path>) -> Option<IdeMobilePro
     let manifest = stack.manifest;
     let matched_raw = stack.raw_gradle;
 
-    static RE_APP_ID: OnceLock<Regex> = OnceLock::new();
-    let app_id_re = RE_APP_ID.get_or_init(|| {
-        Regex::new(r#"(?:applicationId|namespace)\s*=?\s*['"]([^'"]+)['"]"#).unwrap()
+    static RE_APP_ID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:applicationId|namespace)\s*=?\s*['"]([^'"]+)['"]"#)
+            .expect("valid static regex")
     });
+    let app_id_re = &*RE_APP_ID;
     let app_id = app_id_re
         .captures(&matched_raw)
         .map(|c| c[1].trim().to_string())

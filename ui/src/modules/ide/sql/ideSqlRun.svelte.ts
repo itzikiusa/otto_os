@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // Run a .sql file from the IDE editor against a saved connection (rc.7 should #8).
 // The connection is chosen once per file and remembered on this device. A run goes
 // through the DB Explorer's own query route and guards, unchanged: the Explorer's
@@ -27,7 +28,7 @@ const LS_CONNS = 'otto_ide_sql_connections';
 
 function remembered(): Record<string, string> {
   try {
-    const raw = JSON.parse(lsGet(LS_CONNS) ?? '{}');
+    const raw = safeJsonParse<unknown>(lsGet(LS_CONNS), {});
     return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, string>) : {};
   } catch {
     return {};

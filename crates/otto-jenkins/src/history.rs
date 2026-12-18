@@ -46,10 +46,10 @@ enum WantResult {
 
 impl WantResult {
     fn parse(want: Option<&str>) -> Self {
-        match want.map(str::to_ascii_lowercase).as_deref() {
+        match want {
             None | Some("") => Self::Any,
-            Some("running") => Self::Running,
-            Some(w) => Self::Exact(w.to_string()),
+            Some(w) if w.eq_ignore_ascii_case("running") => Self::Running,
+            Some(w) => Self::Exact(w.to_ascii_lowercase()),
         }
     }
 
@@ -211,7 +211,7 @@ pub fn summary(rows: &[BuildFacts]) -> Summary {
     let mut times: Vec<i64> = finished.iter().map(|f| f.duration_ms).collect();
     times.sort_unstable();
     let median =
-        (!times.is_empty()).then(|| (times[(times.len() - 1) / 2] + times[times.len() / 2]) / 2);
+        (!times.is_empty()).then(|| times[(times.len() - 1) / 2].midpoint(times[times.len() / 2]));
     let fails: Vec<&BuildFacts> = window.iter().filter(|f| failed(f)).collect();
     let mut counts: Vec<(String, usize)> = Vec::new();
     for f in &fails {

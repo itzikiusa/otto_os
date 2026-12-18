@@ -1,6 +1,7 @@
 <script module lang="ts">
-  const HIST_INT_FMT = new Intl.NumberFormat();
-  const histDtFmt = new Intl.DateTimeFormat(undefined, {
+  import { getDateTimeFormat, getNumberFormat } from '../../lib/intlCache';
+  const HIST_INT_FMT = getNumberFormat();
+  const histDtFmt = getDateTimeFormat(undefined, {
     year: 'numeric',
     month: 'numeric',
     day: 'numeric',

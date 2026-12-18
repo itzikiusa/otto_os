@@ -479,7 +479,9 @@ impl SessionManager {
         let unconfined =
             !read_only && !sandbox_cfg.as_ref().is_some_and(SandboxSetting::is_enabled);
         self.check_session_cwd(ws, &session.cwd, unconfined)?;
-        let _ = tokio::fs::create_dir_all(&session.cwd).await;
+        if let Err(e) = tokio::fs::create_dir_all(&session.cwd).await {
+            tracing::warn!(session_id = %session.id, cwd = %session.cwd, error = %e, "runtime_spawn: create session cwd failed");
+        }
         let cli_family = self.cli_family(&session.provider);
         let custom_spec = self.providers.get(&session.provider);
         let shell_fallback =

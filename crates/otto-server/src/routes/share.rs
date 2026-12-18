@@ -708,7 +708,7 @@ fn extend_budget_ok(share_id: &Id) -> bool {
     let mut map = extend_slots();
     let now = std::time::Instant::now();
     map.retain(|_, v| {
-        v.retain(|t| now.duration_since(*t) < EXTEND_WINDOW);
+        v.retain(|t| now.saturating_duration_since(*t) < EXTEND_WINDOW);
         !v.is_empty()
     });
     if map.len() >= EXTEND_BUDGET_MAX_KEYS && !map.contains_key(share_id) {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../../lib/intlCache';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { onMount } from 'svelte';
   import { jenkinsApi } from '../../../lib/api/jenkins';
@@ -19,22 +20,28 @@
   const name = $derived(controllers.find(c => c.id === controller)?.name);
   onMount(() => { void load(); });
 
+  let loadReqId = 0;
   async function load() {
+    const reqId = ++loadReqId;
     error = '';
     loading = true;
     try {
       if (!controller) {
-        controllers = (await jenkinsApi.listControllers()).filter(c => !c.workspace_id || c.workspace_id === ws.currentId);
+        const list = (await jenkinsApi.listControllers()).filter(c => !c.workspace_id || c.workspace_id === ws.currentId);
+        if (reqId !== loadReqId) return;
+        controllers = list;
         controller = controllers[0]?.id ?? '';
       } else {
-        builds = (await jenkinsApi.job(controller, job.trim())).builds;
+        const res = await jenkinsApi.job(controller, job.trim());
+        if (reqId !== loadReqId) return;
+        builds = res.builds;
         lookedUp = true;
       }
-    } catch (e) { error = loadErrorText(e); }
-    finally { loading = false; }
+    } catch (e) { if (reqId === loadReqId) error = loadErrorText(e); }
+    finally { if (reqId === loadReqId) loading = false; }
   }
 
-  function clear() { lookedUp = false; error = ''; builds = []; }
+  function clear() { loadReqId++; lookedUp = false; error = ''; builds = []; }
 </script>
 
 {#if controllers.length}
@@ -64,7 +71,7 @@
       <button class="btn small" type="button"
         onclick={() => onadd(`Jenkins · ${name} · ${job.trim()} #${b.number} · ${status} · ${new Date(b.timestamp).toISOString()}`,
           { controllerId: controller, job: job.trim(), number: b.number })}>
-        Add #{b.number} · {status} · {new Date(b.timestamp).toLocaleString()}
+        Add #{b.number} · {status} · {formatDateTime(b.timestamp)}
       </button>
     {/each}
   </div>

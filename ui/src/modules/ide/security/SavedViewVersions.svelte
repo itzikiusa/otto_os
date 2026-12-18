@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../../lib/intlCache';
   import { tick, untrack } from 'svelte';
   import Modal from '../../../lib/components/Modal.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
@@ -104,7 +105,7 @@
         <label>Preview version
           <select bind:this={selector} value={viewing.number} onchange={e => selected = Number(e.currentTarget.value)}>
             {#each archive.versions as version (version.number)}
-              <option value={version.number}>Version {version.number} · {new Date(version.at).toLocaleString()}</option>
+              <option value={version.number}>Version {version.number} · {formatDateTime(version.at)}</option>
             {/each}
           </select>
         </label>

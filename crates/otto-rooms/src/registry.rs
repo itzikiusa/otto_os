@@ -468,6 +468,13 @@ impl Room {
             .filter(|m| m.valid())
             .ok_or(Error::Unauthorized)
     }
+    pub fn member_mut(&mut self, id: &str) -> Result<&mut Member> {
+        self.live()?;
+        self.members
+            .get_mut(id)
+            .filter(|m| m.valid())
+            .ok_or(Error::Unauthorized)
+    }
     pub fn admitted(&self, id: &str) -> Result<&Member> {
         let m = self.member(id)?;
         if m.view.admission != RoomAdmission::Admitted {
@@ -507,7 +514,7 @@ impl Room {
         if self.admitted_count() >= 4 {
             return Err(Error::Conflict("Room is full".into()));
         }
-        let m = self.members.get_mut(id).unwrap();
+        let m = self.member_mut(id)?;
         m.view.admission = RoomAdmission::Admitted;
         m.view.role = role;
         if !m.view.connected {
@@ -672,14 +679,17 @@ impl Room {
             return false;
         }
         self.withdraw_media(id);
-        let member = self.members.get_mut(id).unwrap();
+        let Some(member) = self.members.get_mut(id) else {
+            return false;
+        };
         member.view.connected = false;
         member.disconnected = Some(Instant::now());
+        let was_admitted = member.view.admission == RoomAdmission::Admitted;
         let reclaim = self.driver == id || id == self.host;
         if reclaim {
             self.driver = self.host.clone();
         }
-        if self.members[id].view.admission == RoomAdmission::Admitted {
+        if was_admitted {
             self.recap_interrupt("A participant disconnected", false);
         }
         reclaim
@@ -687,14 +697,15 @@ impl Room {
     pub fn connect(&mut self, id: &str) -> Result<u64> {
         self.member(id)?;
         self.withdraw_media(id);
-        let member = self.members.get_mut(id).unwrap();
+        let member = self.member_mut(id)?;
         member.view.generation += 1;
         member.terminal_active = false;
         member.view.connected = true;
         member.heartbeat = Instant::now();
         member.disconnected = None;
         let generation = member.view.generation;
-        if self.members[id].view.admission == RoomAdmission::Admitted {
+        let is_admitted = member.view.admission == RoomAdmission::Admitted;
+        if is_admitted {
             self.recap_interrupt("A participant connected", false);
         }
         Ok(generation)

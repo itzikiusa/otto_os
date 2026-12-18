@@ -11,7 +11,7 @@ mod parsers;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -405,27 +405,27 @@ fn extract_line_tag_span(line: &str, tag: &str) -> Option<(String, u32, u32)> {
 }
 
 pub fn parse_gradle_dependencies(content: &str) -> Vec<IdeDepItem> {
-    static RE_GRADLE_DEP: OnceLock<Regex> = OnceLock::new();
-    static RE_KOTLIN_DSL: OnceLock<Regex> = OnceLock::new();
-    let re = RE_GRADLE_DEP.get_or_init(|| {
+    static RE_GRADLE_DEP: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"(?:implementation|api|compileOnly|runtimeOnly|testImplementation|testRuntimeOnly|kapt|ksp)\s*\(?\s*['"]([^:'"]+):([^:'"]+):([^'"]+)['"]"#,
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_kt = RE_KOTLIN_DSL.get_or_init(|| {
+    static RE_KOTLIN_DSL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"(?:implementation|api|compileOnly|runtimeOnly|testImplementation|testRuntimeOnly)\s*\(\s*kotlin\s*\(\s*"([^"]+)"(?:\s*,\s*"([^"]+)")?\s*\)\s*\)"#,
         )
-        .unwrap()
+        .expect("valid static regex")
     });
+    let re = &*RE_GRADLE_DEP;
+    let re_kt = &*RE_KOTLIN_DSL;
     let mut items = Vec::new();
     for (idx, line) in content.lines().enumerate() {
         let line_no = (idx + 1) as u32;
         if let Some(cap) = re.captures(line) {
-            let g = cap.get(1).unwrap();
-            let a = cap.get(2).unwrap();
-            let v = cap.get(3).unwrap();
+            let (Some(g), Some(a), Some(v)) = (cap.get(1), cap.get(2), cap.get(3)) else {
+                continue;
+            };
             let name_col = (line[..g.start()].chars().count() + 1) as u32;
             let name_end_col = (line[..a.end()].chars().count() + 1) as u32;
             let ver_col = (line[..v.start()].chars().count() + 1) as u32;
@@ -451,7 +451,9 @@ pub fn parse_gradle_dependencies(content: &str) -> Vec<IdeDepItem> {
                 range: false,
             });
         } else if let Some(cap) = re_kt.captures(line) {
-            let mod_m = cap.get(1).unwrap();
+            let Some(mod_m) = cap.get(1) else {
+                continue;
+            };
             let ver_m = cap.get(2);
             let name_col = (line[..mod_m.start()].chars().count() + 1) as u32;
             let name_end_col = (line[..mod_m.end()].chars().count() + 1) as u32;
@@ -493,29 +495,34 @@ pub fn parse_gradle_dependencies(content: &str) -> Vec<IdeDepItem> {
 
 /// Parse Gradle Version Catalog (`gradle/libs.versions.toml`) `[versions]` + `[libraries]`.
 pub fn parse_gradle_version_catalog(content: &str) -> Vec<IdeDepItem> {
-    static RE_KV: OnceLock<Regex> = OnceLock::new();
-    static RE_MOD_VER: OnceLock<Regex> = OnceLock::new();
-    static RE_GROUP_NAME: OnceLock<Regex> = OnceLock::new();
-    static RE_VER_REF: OnceLock<Regex> = OnceLock::new();
-    static RE_VER_INLINE: OnceLock<Regex> = OnceLock::new();
+    static RE_KV: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^([A-Za-z0-9_.-]+)\s*=\s*"([^"]+)""#).expect("valid static regex")
+    });
+    static RE_MOD_VER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"module\s*=\s*"([^":]+:[^":]+)(?::([^"]+))?""#).expect("valid static regex")
+    });
+    static RE_GROUP_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"group\s*=\s*"([^"]+)".*?name\s*=\s*"([^"]+)""#).expect("valid static regex")
+    });
+    static RE_VER_REF: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"version\.ref\s*=\s*"([^"]+)""#).expect("valid static regex")
+    });
+    static RE_VER_INLINE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"version\s*=\s*"([^"]+)""#).expect("valid static regex"));
 
-    let re_kv = RE_KV.get_or_init(|| Regex::new(r#"^([A-Za-z0-9_.-]+)\s*=\s*"([^"]+)""#).unwrap());
-    let re_mod_ver = RE_MOD_VER
-        .get_or_init(|| Regex::new(r#"module\s*=\s*"([^":]+:[^":]+)(?::([^"]+))?""#).unwrap());
-    let re_group_name = RE_GROUP_NAME
-        .get_or_init(|| Regex::new(r#"group\s*=\s*"([^"]+)".*?name\s*=\s*"([^"]+)""#).unwrap());
-    let re_ver_ref =
-        RE_VER_REF.get_or_init(|| Regex::new(r#"version\.ref\s*=\s*"([^"]+)""#).unwrap());
-    let re_ver_inline =
-        RE_VER_INLINE.get_or_init(|| Regex::new(r#"version\s*=\s*"([^"]+)""#).unwrap());
+    let re_kv = &*RE_KV;
+    let re_mod_ver = &*RE_MOD_VER;
+    let re_group_name = &*RE_GROUP_NAME;
+    let re_ver_ref = &*RE_VER_REF;
+    let re_ver_inline = &*RE_VER_INLINE;
 
     let mut versions = HashMap::<String, (String, u32, u32, u32)>::new();
     let mut section = String::new();
     for (idx, line) in content.lines().enumerate() {
         let t = line.trim();
         let line_no = (idx + 1) as u32;
-        if t.starts_with('[') && t.ends_with(']') {
-            section = t[1..t.len() - 1].trim().to_ascii_lowercase();
+        if let Some(hdr) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = hdr.trim().to_ascii_lowercase();
             continue;
         }
         if section == "versions" {
@@ -541,8 +548,8 @@ pub fn parse_gradle_version_catalog(content: &str) -> Vec<IdeDepItem> {
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        if t.starts_with('[') && t.ends_with(']') {
-            section = t[1..t.len() - 1].trim().to_ascii_lowercase();
+        if let Some(hdr) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = hdr.trim().to_ascii_lowercase();
             continue;
         }
         if section != "libraries" {

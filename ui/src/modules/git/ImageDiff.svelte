@@ -30,8 +30,12 @@
       if (!p) return;
       authedBlobUrl(rawFileUrl(repoId, p, rev)).then(
         (url) => {
+          if (!live) {
+            URL.revokeObjectURL(url);
+            return;
+          }
           urls.push(url);
-          if (live) sides[i] = { label, state: 'ready', url };
+          sides[i] = { label, state: 'ready', url };
         },
         (e: unknown) => {
           const text = e instanceof ApiError && e.status === 413 ? 'Too large to preview' : 'Couldn’t load the image';

@@ -23,14 +23,15 @@ pub(crate) fn assemble_graph(
         let include_reserved = o.reserved;
         let orphans_ok = o.orphans.unwrap_or(true);
 
-        let mut note_tags: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut note_tags: HashMap<&str, Vec<String>> =
+            HashMap::with_capacity(notes.len().min(tag_rows.len()));
         for (p, tag) in tag_rows {
             note_tags.entry(p.as_str()).or_default().push(tag.clone());
         }
 
-        // Node table: notes first.
-        let mut index: HashMap<String, u32> = HashMap::new();
-        let mut nodes = NodeTable::default();
+        // Node table: notes first (borrowed `&str` keys avoid N path String clones).
+        let mut index: HashMap<&str, u32> = HashMap::with_capacity(notes.len());
+        let mut nodes = NodeTable::with_capacity(notes.len());
         for (p, t, ty, reserved) in notes {
             if *reserved && !include_reserved {
                 continue;
@@ -47,12 +48,12 @@ pub(crate) fn assemble_graph(
                 service,
                 note_tags.remove(p.as_str()).unwrap_or_default(),
             );
-            index.insert(p.clone(), i);
+            index.insert(p.as_str(), i);
         }
 
         let mut edge_list: Vec<(u32, u32)> = Vec::with_capacity(edges_raw.len());
         for (s, d) in edges_raw {
-            let (Some(&si), Some(&di)) = (index.get(s), index.get(d)) else {
+            let (Some(&si), Some(&di)) = (index.get(s.as_str()), index.get(d.as_str())) else {
                 continue;
             };
             if si == di {
@@ -65,7 +66,9 @@ pub(crate) fn assemble_graph(
         if o.ghosts {
             let mut ghost_ix: HashMap<String, u32> = HashMap::new();
             for (src, raw) in ghost_rows {
-                let Some(&si) = index.get(&src) else { continue };
+                let Some(&si) = index.get(src.as_str()) else {
+                    continue;
+                };
                 let trimmed = raw.trim();
                 let key: std::borrow::Cow<'_, str> = if trimmed
                     .bytes()
@@ -78,26 +81,30 @@ pub(crate) fn assemble_graph(
                 let gi = if let Some(&existing) = ghost_ix.get(key.as_ref()) {
                     existing
                 } else {
+                    let key_owned = key.into_owned();
+                    let ghost_path = format!("ghost:{raw}");
                     let gi = nodes.push(
-                        format!("ghost:{raw}"),
-                        raw.clone(),
+                        ghost_path,
+                        raw,
                         NODE_GHOST,
                         TYPE_GHOST.into(),
                         SERVICE_GHOST.into(),
                         Vec::new(),
                     );
-                    ghost_ix.insert(key.into_owned(), gi);
+                    ghost_ix.insert(key_owned, gi);
                     gi
                 };
                 edge_list.push((si, gi));
             }
         }
 
-        // Tag nodes.
+        // Tag nodes (borrowed `&str` keys avoid T String clones).
         if o.tags {
-            let mut tag_ix: HashMap<String, u32> = HashMap::new();
+            let mut tag_ix: HashMap<&str, u32> = HashMap::new();
             for (p, tag) in tag_rows {
-                let Some(&si) = index.get(p) else { continue };
+                let Some(&si) = index.get(p.as_str()) else {
+                    continue;
+                };
                 let ti = if let Some(&existing) = tag_ix.get(tag.as_str()) {
                     existing
                 } else {
@@ -109,7 +116,7 @@ pub(crate) fn assemble_graph(
                         SERVICE_TAGS.into(),
                         Vec::new(),
                     );
-                    tag_ix.insert(tag.clone(), ti);
+                    tag_ix.insert(tag.as_str(), ti);
                     ti
                 };
                 edge_list.push((si, ti));
@@ -123,14 +130,18 @@ pub(crate) fn assemble_graph(
                 .as_deref()
                 .ok_or_else(|| Error::Invalid("local graph requires `path`".into()))?;
             let focus_rel = VaultEngine::check_rel(focus)?;
-            let Some(&fi) = index.get(&focus_rel) else {
+            let Some(&fi) = index.get(focus_rel.as_str()) else {
                 return Err(Error::NotFound(format!("note {focus_rel}")));
             };
             let depth = o.depth.clamp(1, 3);
             let mut adj: Vec<Vec<u32>> = vec![Vec::new(); nodes.len()];
             for &(a, b) in &edge_list {
-                adj[a as usize].push(b);
-                adj[b as usize].push(a);
+                if let Some(slot) = adj.get_mut(a as usize) {
+                    slot.push(b);
+                }
+                if let Some(slot) = adj.get_mut(b as usize) {
+                    slot.push(a);
+                }
             }
             // Breadth-first and capped like the indexed walk (crate::local_graph).
             let mut order: Vec<u32> = vec![fi];
@@ -144,9 +155,11 @@ pub(crate) fn assemble_graph(
                 }
                 let mut ties: HashMap<u32, usize> = HashMap::new();
                 for &n in &frontier {
-                    for &m in &adj[n as usize] {
-                        if !keep.contains(&m) {
-                            *ties.entry(m).or_default() += 1;
+                    if let Some(neighbors) = adj.get(n as usize) {
+                        for &m in neighbors {
+                            if !keep.contains(&m) {
+                                *ties.entry(m).or_default() += 1;
+                            }
                         }
                     }
                 }
@@ -163,14 +176,19 @@ pub(crate) fn assemble_graph(
             let remap = nodes.retain(&keep);
             edge_list.retain(|(a, b)| keep.contains(a) && keep.contains(b));
             let total_edges = edge_list.len() as u64;
-            let rank: HashMap<u32, usize> =
-                order.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+            let mut rank: HashMap<u32, usize> = HashMap::with_capacity(order.len());
+            for (i, n) in order.iter().enumerate() {
+                rank.insert(*n, i);
+            }
             let (capped, dropped) = crate::local_graph::cap_edges(&rank, edge_list);
             truncated |= dropped;
-            let edges: Vec<u32> = capped
-                .iter()
-                .flat_map(|(a, b)| [remap[a], remap[b]])
-                .collect();
+            let mut edges: Vec<u32> = Vec::with_capacity(capped.len().saturating_mul(2));
+            for (a, b) in &capped {
+                if let (Some(&ra), Some(&rb)) = (remap.get(a), remap.get(b)) {
+                    edges.push(ra);
+                    edges.push(rb);
+                }
+            }
             let mut payload = finish_graph(nodes, edges, truncated, orphans_ok);
             if truncated {
                 payload.total_nodes = Some(found);
@@ -191,19 +209,25 @@ pub(crate) fn assemble_graph(
             truncated = true;
             let mut deg: Vec<u32> = vec![0; nodes.len()];
             for (a, b) in &edge_list {
-                deg[*a as usize] += 1;
-                deg[*b as usize] += 1;
+                if let Some(d) = deg.get_mut(*a as usize) {
+                    *d = d.saturating_add(1);
+                }
+                if let Some(d) = deg.get_mut(*b as usize) {
+                    *d = d.saturating_add(1);
+                }
             }
             edge_list.select_nth_unstable_by_key(budget, |(a, b)| {
-                (
-                    std::cmp::Reverse(deg[*a as usize] + deg[*b as usize]),
-                    *a,
-                    *b,
-                )
+                let da = deg.get(*a as usize).copied().unwrap_or(0);
+                let db = deg.get(*b as usize).copied().unwrap_or(0);
+                (std::cmp::Reverse(da.saturating_add(db)), *a, *b)
             });
             edge_list.truncate(budget);
         }
-        let edges: Vec<u32> = edge_list.iter().flat_map(|(a, b)| [*a, *b]).collect();
+        let mut edges: Vec<u32> = Vec::with_capacity(edge_list.len().saturating_mul(2));
+        for &(a, b) in &edge_list {
+            edges.push(a);
+            edges.push(b);
+        }
         let mut payload = finish_graph(nodes, edges, truncated, orphans_ok);
         if truncated {
             payload.total_edges = Some(total_edges);
@@ -226,6 +250,17 @@ pub(crate) struct NodeTable {
 }
 
 impl NodeTable {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            paths: Vec::with_capacity(cap),
+            titles: Vec::with_capacity(cap),
+            flags: Vec::with_capacity(cap),
+            type_raw: Vec::with_capacity(cap),
+            service: Vec::with_capacity(cap),
+            tags: Vec::with_capacity(cap),
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.paths.len()
     }
@@ -249,25 +284,28 @@ impl NodeTable {
         i
     }
 
-    /// Keep only `keep` (order-preserving); returns the old → new index map.
+    /// Keep only `keep` (order-preserving, in-place across all 6 parallel arrays
+    /// using a dense mask instead of 5× HashMap-probing allocations); returns
+    /// the old → new index map.
     pub(crate) fn retain(&mut self, keep: &HashSet<u32>) -> HashMap<u32, u32> {
+        let len = self.paths.len();
+        let mut mask = vec![false; len];
         let mut remap = HashMap::with_capacity(keep.len());
         let mut next = 0u32;
-        let mut i = 0u32;
-        self.paths.retain(|_| {
-            let k = keep.contains(&i);
-            if k {
-                remap.insert(i, next);
+        for (i, slot) in mask.iter_mut().enumerate() {
+            let id = i as u32;
+            if keep.contains(&id) {
+                *slot = true;
+                remap.insert(id, next);
                 next += 1;
             }
-            i += 1;
-            k
-        });
-        self.titles = take_kept(std::mem::take(&mut self.titles), &remap);
-        self.flags = take_kept(std::mem::take(&mut self.flags), &remap);
-        self.type_raw = take_kept(std::mem::take(&mut self.type_raw), &remap);
-        self.service = take_kept(std::mem::take(&mut self.service), &remap);
-        self.tags = take_kept(std::mem::take(&mut self.tags), &remap);
+        }
+        retain_by_mask(&mut self.paths, &mask);
+        retain_by_mask(&mut self.titles, &mask);
+        retain_by_mask(&mut self.flags, &mask);
+        retain_by_mask(&mut self.type_raw, &mask);
+        retain_by_mask(&mut self.service, &mask);
+        retain_by_mask(&mut self.tags, &mask);
         remap
     }
 }
@@ -310,28 +348,32 @@ pub(crate) fn tags_links_sig(note: &crate::prepare::PreparedNote) -> u64 {
     h.finish()
 }
 
-/// Keep the entries whose original index survived into `remap`.
-fn take_kept<T>(v: Vec<T>, remap: &HashMap<u32, u32>) -> Vec<T> {
-    v.into_iter()
-        .enumerate()
-        .filter(|(i, _)| remap.contains_key(&(*i as u32)))
-        .map(|(_, x)| x)
-        .collect()
+/// Retain entries in place using a precomputed O(1) dense mask.
+fn retain_by_mask<T>(v: &mut Vec<T>, mask: &[bool]) {
+    let mut i = 0usize;
+    v.retain(|_| {
+        let keep = mask.get(i).copied().unwrap_or(false);
+        i += 1;
+        keep
+    });
 }
 
 /// Intern a per-node string attribute into ids + a label table.
 fn intern(values: &[String]) -> (Vec<u16>, Vec<String>) {
     let mut ids: HashMap<&str, u16> = HashMap::new();
     let mut labels: Vec<String> = Vec::new();
-    let out = values
-        .iter()
-        .map(|v| {
-            *ids.entry(v.as_str()).or_insert_with(|| {
+    let mut out = Vec::with_capacity(values.len());
+    for v in values {
+        let id = *ids.entry(v.as_str()).or_insert_with(|| {
+            if let Ok(next_id) = u16::try_from(labels.len()) {
                 labels.push(v.clone());
-                (labels.len() - 1) as u16
-            })
-        })
-        .collect();
+                next_id
+            } else {
+                u16::MAX
+            }
+        });
+        out.push(id);
+    }
     (out, labels)
 }
 
@@ -340,19 +382,37 @@ fn intern(values: &[String]) -> (Vec<u16>, Vec<String>) {
 /// smallest, keeping the payload deterministic across scans).
 fn intern_types(values: &[String]) -> (Vec<u16>, Vec<String>) {
     let mut ids: HashMap<String, u16> = HashMap::new();
-    let mut casings: Vec<HashMap<String, usize>> = Vec::new();
+    let mut casings: Vec<HashMap<&str, usize>> = Vec::new();
     let mut out = Vec::with_capacity(values.len());
+    let mut lower_buf = String::new();
     for v in values {
-        let display = if v.trim().is_empty() {
+        let trimmed = v.trim();
+        let display = if trimmed.is_empty() {
             TYPE_UNTYPED
         } else {
-            v.trim()
+            trimmed
         };
-        let id = *ids.entry(display.to_lowercase()).or_insert_with(|| {
+        lower_buf.clear();
+        if display.is_ascii() {
+            lower_buf.reserve(display.len());
+            for b in display.bytes() {
+                lower_buf.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            lower_buf.extend(display.chars().flat_map(char::to_lowercase));
+        }
+        let id = if let Some(&existing) = ids.get(lower_buf.as_str()) {
+            existing
+        } else if let Ok(next_id) = u16::try_from(casings.len()) {
             casings.push(HashMap::new());
-            (casings.len() - 1) as u16
-        });
-        *casings[id as usize].entry(display.to_string()).or_default() += 1;
+            ids.insert(lower_buf.clone(), next_id);
+            next_id
+        } else {
+            u16::MAX
+        };
+        if let Some(bucket) = casings.get_mut(id as usize) {
+            *bucket.entry(display).or_default() += 1;
+        }
         out.push(id);
     }
     let labels = casings
@@ -360,7 +420,7 @@ fn intern_types(values: &[String]) -> (Vec<u16>, Vec<String>) {
         .map(|c| {
             c.iter()
                 .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
-                .map(|(s, _)| s.clone())
+                .map(|(&s, _)| s.to_string())
                 .unwrap_or_default()
         })
         .collect();
@@ -371,14 +431,19 @@ fn intern_types(values: &[String]) -> (Vec<u16>, Vec<String>) {
 fn intern_tags(per_node: &[Vec<String>]) -> (Vec<u32>, Vec<u16>, Vec<String>) {
     let mut ix: HashMap<&str, u16> = HashMap::new();
     let mut labels: Vec<String> = Vec::new();
+    let total_tags: usize = per_node.iter().map(Vec::len).sum();
     let mut off: Vec<u32> = Vec::with_capacity(per_node.len() + 1);
-    let mut ids: Vec<u16> = Vec::new();
+    let mut ids: Vec<u16> = Vec::with_capacity(total_tags);
     off.push(0);
     for tags in per_node {
         for t in tags {
             let id = *ix.entry(t.as_str()).or_insert_with(|| {
-                labels.push(t.clone());
-                (labels.len() - 1) as u16
+                if let Ok(next_id) = u16::try_from(labels.len()) {
+                    labels.push(t.clone());
+                    next_id
+                } else {
+                    u16::MAX
+                }
             });
             ids.push(id);
         }

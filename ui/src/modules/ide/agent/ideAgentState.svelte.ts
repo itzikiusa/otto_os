@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // Lightweight reactive state bag shared between the eager `ideAgent` shell
 // (`store/ideAgentController.svelte.ts`, <180 LOC, zero Threads imports) and
 // the lazily loaded `ideAgentEngine` (`agent/ideAgentEngine.svelte.ts`).
@@ -74,7 +75,7 @@ function consumeStoredHandoff(): IdeThreadHandoff | null {
   if (!raw) return null;
   lsRemove(IDE_OPEN_HANDOFF_KEY);
   try {
-    const parsed = JSON.parse(raw) as { root?: unknown; sessionId?: unknown; ts?: unknown };
+    const parsed = safeJsonParse<{ root?: unknown; sessionId?: unknown; ts?: unknown } | null>(raw, null); if (!parsed) return null;
     const ts = typeof parsed.ts === 'number' ? parsed.ts : 0;
     if (Date.now() - ts > 30_000) return null;
     const root = typeof parsed.root === 'string' ? parsed.root.trim() : '';

@@ -3,6 +3,7 @@
 import { compareSavedReports, InputError, type ReportComparison, type ReportReference } from './compareReports.mjs';
 
 import { fileIdentity, type Pair } from './comparisonNotes';
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 export type Compared = { result: ReportComparison; pair?: Pair } | { error: string };
 const send = self.postMessage as (message: Compared) => void;
 
@@ -16,8 +17,12 @@ function byLocation(a: ReportReference, b: ReportReference) {
 
 self.onmessage = async ({ data }: MessageEvent<{ saved: Blob; candidate: File }>) => {
   try {
-    const left = JSON.parse(await data.saved.text());
-    const right = JSON.parse(await data.candidate.text());
+    const leftRes = safeJsonParseResult<unknown>(await data.saved.text());
+    if (!leftRes.ok) throw leftRes.error;
+    const rightRes = safeJsonParseResult<unknown>(await data.candidate.text());
+    if (!rightRes.ok) throw rightRes.error;
+    const left = leftRes.value;
+    const right = rightRes.value;
     const result = await compareSavedReports(left, right, { details: true, allowUnverified: true });
     const { leftOnly, rightOnly, ambiguous, common } = result.details;
     leftOnly.sort(byLocation);

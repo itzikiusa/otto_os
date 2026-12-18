@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../../lib/intlCache';
   import Icon from '../../../lib/components/Icon.svelte';
   import { plural } from '../../../lib/plural';
   import type { Snippet } from 'svelte';
@@ -16,7 +17,7 @@
   } = $props();
 
   const current = $derived(overview?.scans.find(scan => scan.id === selected));
-  const date = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: '2-digit', hour: 'numeric', minute: '2-digit' });
+  const date = getDateTimeFormat(undefined, { month: 'short', day: 'numeric', year: '2-digit', hour: 'numeric', minute: '2-digit' });
   let optionsOpen = $state(false);
   let lastEmpty: boolean | null = null;
   $effect(() => {

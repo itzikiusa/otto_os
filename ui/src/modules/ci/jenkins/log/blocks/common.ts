@@ -1,3 +1,4 @@
+import { getNumberFormat } from '../../../../../lib/intlCache.ts';
 // Shared pieces of the block renderers (design §4.3): every renderer turns one
 // typed part of a block's body into rows; whatever it does not format stays
 // the part's own lines.
@@ -15,7 +16,7 @@ export function lineRows([from, end]: JenkinsLogRange, lang?: string, numbered =
 
 export const plainPart: PartRenderer = (p) => lineRows(p.lines);
 
-export const BLOCK_INT_FMT = new Intl.NumberFormat();
+export const BLOCK_INT_FMT = getNumberFormat();
 export const count = (n: number, one: string, many = `${one}s`): string => `${BLOCK_INT_FMT.format(n)} ${n === 1 ? one : many}`;
 
 /** Keep the first `keep` rows; the rest go into one closed fold ("12 more lines"). */

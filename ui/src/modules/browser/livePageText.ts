@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../lib/safeJson.ts';
 // "Ask about this page" on a LIVE tab: the agent can't fetch a logged-in page
 // itself, so the ask carries what the tab shows. The desktop webview is read
 // here (`browser_eval`). A streamed (remote Chromium) tab sends no text: the
@@ -19,7 +20,7 @@ export const LIVE_TEXT_JS = `(function(){var b=document.body;return b?String(b.i
 export function decodeEvalText(raw: unknown): string {
   const s = typeof raw === 'string' ? raw : '';
   try {
-    const v: unknown = JSON.parse(s);
+    const v: unknown = safeJsonParse<unknown>(s, null);
     if (typeof v === 'string') return v;
   } catch {
     /* not JSON: the raw text itself */

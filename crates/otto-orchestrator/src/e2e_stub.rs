@@ -119,9 +119,7 @@ fn publish_vault_artifact(path: &std::path::Path, contents: &str) -> std::io::Re
             "offline Vault result path is not a server-owned temporary artifact",
         ));
     }
-    let temporary = path.with_extension("e2e.tmp");
-    std::fs::write(&temporary, contents)?;
-    std::fs::rename(temporary, path)
+    otto_core::fs_atomic::write_atomic(path, contents.as_bytes())
 }
 
 /// Build a `spawn_sessions` plan by matching the instruction against the

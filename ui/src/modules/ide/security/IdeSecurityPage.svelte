@@ -1,5 +1,5 @@
 <script lang="ts">
-  import SecurityFirstReport from './SecurityFirstReport.svelte';
+  import SecurityFirstReport from './SecurityFirstReport.svelte'; import { formatDate, formatDateTime } from '../../../lib/intlCache';
   import { reportOpener, type ReportView } from './reportEditor';
   import { onMount, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
@@ -149,7 +149,7 @@
   const active = $derived(overview?.scans.find((scan) => scan.status === 'running' || scan.status === 'queued'));
   const grant = $derived(passive?.active_schedule.grant ?? null);
   const scheduledActiveOn = $derived(!!grant && !grant.invalidated_at);
-  const day = (date: string) => new Date(date).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  const day = (date: string) => formatDate(date, { day: 'numeric', month: 'short', year: 'numeric' });
   const scheduledActiveLine = $derived(scheduledActiveOn && grant ? `On for ${grant.target_url} until ${day(grant.expires_at)}`
     : grant?.invalid_reason ? `Paused: ${grant.invalid_reason}`
     : passive?.active_schedule.blocked ? `Off · ${passive.active_schedule.blocked}` : 'Off');
@@ -184,7 +184,7 @@
   );
   const completed = $derived((overview?.scans ?? []).filter((scan) => scan.status === 'completed'));
   const hasHistory = $derived(existing.size > 0 || completed.some(s => s.created_at < (detail?.scan.created_at ?? '')));
-  const when = (date: string, timeZone?: string) => Number.isFinite(Date.parse(date)) ? new Date(date).toLocaleString(undefined, { timeZone }) : 'Date unavailable';
+  const when = (date: string, timeZone?: string) => Number.isFinite(Date.parse(date)) ? formatDateTime(date, { timeZone }) : 'Date unavailable';
 
   $effect(() => {
     const q = search;

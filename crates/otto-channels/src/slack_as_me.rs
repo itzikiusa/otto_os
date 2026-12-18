@@ -117,7 +117,12 @@ pub async fn team_refusal(
     let scope = match s.slack_as_me(auth).await {
         Ok(AsMe::All) => return None,
         Ok(scope) => scope,
-        Err(e) => return Some(e.to_string()),
+        Err(e) => {
+            if matches!(e, Error::Internal(_)) {
+                tracing::error!(error = %e, "slack_as_me scope internal error");
+            }
+            return Some(e.public_message());
+        }
     };
     let Some(want) = args
         .get("team")
@@ -133,11 +138,21 @@ pub async fn team_refusal(
     };
     let teams = match store::list(s.secrets(), &auth.effective_user.id).await {
         Ok(t) => t,
-        Err(e) => return Some(e.to_string()),
+        Err(e) => {
+            if matches!(e, Error::Internal(_)) {
+                tracing::error!(error = %e, "slack_as_me team list internal error");
+            }
+            return Some(e.public_message());
+        }
     };
     let allowed = match store::pick(&teams, Some(want), &scope) {
         Ok(m) => m.team_id.clone(),
-        Err(e) => return Some(e.to_string()),
+        Err(e) => {
+            if matches!(e, Error::Internal(_)) {
+                tracing::error!(error = %e, "slack_as_me team pick internal error");
+            }
+            return Some(e.public_message());
+        }
     };
     match store::pick(&teams, Some(want), &AsMe::All) {
         Ok(m) if m.team_id == allowed => None,

@@ -178,7 +178,8 @@ impl LocalGit {
             if ok {
                 break;
             }
-            let gone: Vec<&str> = stderr.lines().filter_map(absent_delete_ref).collect();
+            let gone: std::collections::HashSet<&str> =
+                stderr.lines().filter_map(absent_delete_ref).collect();
             if retry || gone.is_empty() {
                 return Err(upstream_err(&stderr, &stdout, code));
             }

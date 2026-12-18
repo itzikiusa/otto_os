@@ -61,9 +61,17 @@ pub(in crate::workflow_engine) async fn execute(
     let rel = canvas_rel(run_id, &node.id, ext);
     let path = ctx.data_dir.join(&rel);
     if let Some(parent) = path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
+        if let Err(e) = tokio::fs::create_dir_all(parent).await {
+            tracing::warn!(run_id = %run_id, path = %parent.display(), error = %e, "canvas node: create_dir_all failed");
+        }
     }
-    let written = tokio::fs::write(&path, &diagram).await.is_ok();
+    let written = match otto_core::fs_atomic::write_atomic_async(&path, diagram.as_bytes()).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(run_id = %run_id, path = %path.display(), error = %e, "canvas node: atomic write failed");
+            false
+        }
+    };
     let key = super::super::step_thread::id_key(ctx, &env.run_id, provider).await;
     Ok((
         json!({ "scene_id": rel, "path": path.to_string_lossy(), "mode": mode,

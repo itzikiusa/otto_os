@@ -94,27 +94,37 @@ impl McpServersRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<McpServer> {
-        let r = sqlx::query("SELECT * FROM mcp_servers WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("mcp server"))?;
+        let r = sqlx::query(
+            "SELECT id, workspace_id, name, command, args_json, env_json, secret_env_keys, \
+                    secret_ref, enabled, created_by, created_at, updated_at \
+             FROM mcp_servers WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("mcp server"))?;
         row_to_server(&r)
     }
 
     pub async fn list_for_ws(&self, ws: &Id) -> Result<Vec<McpServer>> {
-        let rows = sqlx::query("SELECT * FROM mcp_servers WHERE workspace_id = ? ORDER BY name")
-            .bind(ws)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("mcp servers"))?;
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, name, command, args_json, env_json, secret_env_keys, \
+                    secret_ref, enabled, created_by, created_at, updated_at \
+             FROM mcp_servers WHERE workspace_id = ? ORDER BY name",
+        )
+        .bind(ws)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("mcp servers"))?;
         rows.iter().map(row_to_server).collect()
     }
 
     /// Only the enabled servers for a workspace — the set merged into `.mcp.json`.
     pub async fn list_enabled(&self, ws: &Id) -> Result<Vec<McpServer>> {
         let rows = sqlx::query(
-            "SELECT * FROM mcp_servers WHERE workspace_id = ? AND enabled = 1 AND NOT EXISTS (SELECT 1 FROM resource_access_policies p WHERE p.resource_kind = 'mcp_server' AND p.resource_id = mcp_servers.id AND p.mode = 'enforced') ORDER BY name",
+            "SELECT id, workspace_id, name, command, args_json, env_json, secret_env_keys, \
+                    secret_ref, enabled, created_by, created_at, updated_at \
+             FROM mcp_servers WHERE workspace_id = ? AND enabled = 1 AND NOT EXISTS (SELECT 1 FROM resource_access_policies p WHERE p.resource_kind = 'mcp_server' AND p.resource_id = mcp_servers.id AND p.mode = 'enforced') ORDER BY name",
         )
         .bind(ws)
         .fetch_all(&self.pool)

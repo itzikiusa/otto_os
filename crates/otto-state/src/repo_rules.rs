@@ -64,29 +64,38 @@ impl RepoRulesRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<RepoRule> {
-        let row = sqlx::query("SELECT * FROM repo_rules WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("get repo rule"))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, title, body, category, severity, glob, source_finding_id, \
+                    enabled, created_by, created_at, updated_at \
+             FROM repo_rules WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("get repo rule"))?;
         Self::row(&row)
     }
 
     /// All rules for a workspace, newest first.
     pub async fn list(&self, workspace_id: &str) -> Result<Vec<RepoRule>> {
-        let rows =
-            sqlx::query("SELECT * FROM repo_rules WHERE workspace_id = ? ORDER BY created_at DESC")
-                .bind(workspace_id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("list repo rules"))?;
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, title, body, category, severity, glob, source_finding_id, \
+                        enabled, created_by, created_at, updated_at \
+                 FROM repo_rules WHERE workspace_id = ? ORDER BY created_at DESC",
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list repo rules"))?;
         rows.iter().map(Self::row).collect()
     }
 
     /// Only enabled rules, oldest first (stable order for the rendered block).
     pub async fn list_enabled(&self, workspace_id: &str) -> Result<Vec<RepoRule>> {
         let rows = sqlx::query(
-            "SELECT * FROM repo_rules WHERE workspace_id = ? AND enabled = 1 ORDER BY created_at",
+            "SELECT id, workspace_id, title, body, category, severity, glob, source_finding_id, \
+                    enabled, created_by, created_at, updated_at \
+             FROM repo_rules WHERE workspace_id = ? AND enabled = 1 ORDER BY created_at",
         )
         .bind(workspace_id)
         .fetch_all(&self.pool)

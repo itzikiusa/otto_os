@@ -11,10 +11,10 @@ const ACCOUNTS_TTL_MS = 60_000;
 const FAILED_RETRY_MS = 30_000;
 
 class BranchPrs {
-  private byKey = $state<Record<string, PrSummary | null>>({});
+  private byKey = $state.raw<Record<string, PrSummary | null>>({});
   /** Keys whose repo has no account and the person none for its forge:
    *  "no PR" there means "can't look", which the surface says. */
-  private unlinked = $state<Record<string, boolean>>({});
+  private unlinked = $state.raw<Record<string, boolean>>({});
   private inflight = new Set<string>();
   private genByKey = new Map<string, number>();
   private accountProviders: Set<GitProviderKind> | null = null;

@@ -7,6 +7,7 @@ import {
   parseCsvLineSpans,
   type CsvDelimiter,
 } from '../../../lib/components/cm-ide-csv';
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 
 export interface SparseCsvTable {
   isJsonl: boolean;
@@ -111,8 +112,9 @@ export function parseSparseTable(
       if (t) {
         rowStartLines.push(lineNo);
         rowOffsets.push({ from: pos, to: rawEnd });
-        try {
-          const obj = JSON.parse(t) as unknown;
+        const res = safeJsonParseResult<unknown>(t);
+        if (res.ok) {
+          const obj = res.value;
           if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
             const rec = obj as Record<string, unknown>;
             jsonlRecords.push(rec);
@@ -121,7 +123,7 @@ export function parseSparseTable(
             jsonlRecords.push({ value: obj });
             keySet.add('value');
           }
-        } catch {
+        } else {
           jsonlRecords.push({ _raw: t });
           keySet.add('_raw');
         }

@@ -49,9 +49,18 @@ pub(super) async fn run_capture(
             "Could not start local recognition/summary program: {e}"
         ))
     })?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Upstream("Local process stdout pipe unavailable".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::Upstream("Local process stderr pipe unavailable".into()))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| Error::Upstream("Local process stdin pipe unavailable".into()))?;
     let result = tokio::time::timeout(timeout, async {
         let write = async {
             stdin.write_all(input).await.map_err(|e| Error::Upstream(format!("Could not provide summary input: {e}")))?;

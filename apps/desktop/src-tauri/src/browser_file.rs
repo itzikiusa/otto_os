@@ -86,7 +86,10 @@ pub fn preview(uri: &tauri::http::Uri) -> tauri::http::Response<&'static [u8]> {
         || uri.path() != "/file-preview.html"
         || uri.query().is_some()
     {
-        return Response::builder().status(404).body(&[][..]).unwrap();
+        return Response::builder()
+            .status(404)
+            .body(&[][..])
+            .unwrap_or_else(|_| Response::new(&[][..]));
     }
     Response::builder()
         .header("Content-Type", "text/html; charset=utf-8")
@@ -98,7 +101,7 @@ pub fn preview(uri: &tauri::http::Uri) -> tauri::http::Response<&'static [u8]> {
              base-uri 'none'; form-action 'none'; frame-ancestors tauri://localhost",
         )
         .body(&include_bytes!("../../../../ui/public/file-preview.html")[..])
-        .unwrap()
+        .unwrap_or_else(|_| Response::new(&[][..]))
 }
 
 #[cfg(test)]

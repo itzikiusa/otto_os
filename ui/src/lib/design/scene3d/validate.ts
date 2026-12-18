@@ -12,6 +12,7 @@
 // Malformed v2 pieces are dropped with a warning; only what Rust would also
 // refuse outright (a gltf with neither/both refs, a bad src) is fatal.
 import { TOKEN_COLOR_REF } from '../tokenGrammar.ts';
+import { safeJsonParseResult } from '../../safeJson.ts';
 import {
   EASINGS,
   ENV_PRESET_IDS,
@@ -702,13 +703,11 @@ function stateOverride(ov: Record<string, unknown>, path: string, ctx: Ctx): Sce
 
 /** Parse + validate a `scene.json` body. */
 export function parseScene(text: string): ValidationResult {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch (e) {
-    return { ok: false, doc: null, issues: [{ path: '', message: `invalid JSON: ${(e as Error).message}` }] };
+  const res = safeJsonParseResult<unknown>(text);
+  if (!res.ok) {
+    return { ok: false, doc: null, issues: [{ path: '', message: `invalid JSON: ${(res.error as Error).message}` }] };
   }
-  return validate(parsed);
+  return validate(res.value);
 }
 
 /** Stable, human-diffable serialization (2-space indent, key order as authored). */

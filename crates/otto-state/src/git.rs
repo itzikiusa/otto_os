@@ -122,29 +122,41 @@ impl GitStore {
     }
 
     pub async fn get_account(&self, id: &Id) -> Result<GitAccount> {
-        let r = sqlx::query("SELECT * FROM git_accounts WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("git account"))?;
+        let r = sqlx::query(
+            "SELECT id, user_id, provider, label, username, token_ref, api_base_url, \
+                    namespace, token_expires_at, created_at \
+             FROM git_accounts WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("git account"))?;
         row_to_account(&r)
     }
 
     pub async fn list_accounts(&self, user_id: &Id) -> Result<Vec<GitAccount>> {
-        let rows = sqlx::query("SELECT * FROM git_accounts WHERE user_id = ? ORDER BY created_at")
-            .bind(user_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("git accounts"))?;
+        let rows = sqlx::query(
+            "SELECT id, user_id, provider, label, username, token_ref, api_base_url, \
+                    namespace, token_expires_at, created_at \
+             FROM git_accounts WHERE user_id = ? ORDER BY created_at",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("git accounts"))?;
         rows.iter().map(row_to_account).collect()
     }
 
     /// Every git account across all users. Used by the credential monitor.
     pub async fn list_all_accounts(&self) -> Result<Vec<GitAccount>> {
-        let rows = sqlx::query("SELECT * FROM git_accounts ORDER BY created_at")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("git accounts"))?;
+        let rows = sqlx::query(
+            "SELECT id, user_id, provider, label, username, token_ref, api_base_url, \
+                    namespace, token_expires_at, created_at \
+             FROM git_accounts ORDER BY created_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("git accounts"))?;
         rows.iter().map(row_to_account).collect()
     }
 
@@ -253,7 +265,10 @@ impl GitStore {
 
     /// The repo registered at `path` (already normalized), if any.
     pub async fn get_repo_by_path(&self, path: &str) -> Result<Option<Repo>> {
-        let row = sqlx::query("SELECT * FROM repos WHERE path = ?")
+        let row = sqlx::query(
+            "SELECT id, workspace_id, name, path, remote_url, provider, git_account_id, created_at \
+             FROM repos WHERE path = ?",
+        )
             .bind(path)
             .fetch_optional(&self.pool)
             .await
@@ -262,7 +277,10 @@ impl GitStore {
     }
 
     pub async fn get_repo(&self, id: &Id) -> Result<Repo> {
-        let r = sqlx::query("SELECT * FROM repos WHERE id = ?")
+        let r = sqlx::query(
+            "SELECT id, workspace_id, name, path, remote_url, provider, git_account_id, created_at \
+             FROM repos WHERE id = ?",
+        )
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -271,7 +289,10 @@ impl GitStore {
     }
 
     pub async fn list_repos(&self, ws: &Id) -> Result<Vec<Repo>> {
-        let rows = sqlx::query("SELECT * FROM repos WHERE workspace_id = ? ORDER BY name")
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, name, path, remote_url, provider, git_account_id, created_at \
+             FROM repos WHERE workspace_id = ? ORDER BY name",
+        )
             .bind(ws)
             .fetch_all(&self.pool)
             .await
@@ -284,7 +305,10 @@ impl GitStore {
     /// the caller filters the result to the workspaces it may view (root sees
     /// all). Cheap — repos are a small, hand-registered set.
     pub async fn list_all_repos(&self) -> Result<Vec<Repo>> {
-        let rows = sqlx::query("SELECT * FROM repos ORDER BY name")
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, name, path, remote_url, provider, git_account_id, created_at \
+             FROM repos ORDER BY name",
+        )
             .fetch_all(&self.pool)
             .await
             .map_err(dberr("repos"))?;

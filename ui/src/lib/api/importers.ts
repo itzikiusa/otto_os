@@ -3,6 +3,7 @@
 
 import type { ApiAuth, ApiBodyMode, ApiKeyVal, ApiCollection, ApiRequest, ApiRequestExtras } from './types';
 import { isSecretRef } from './types';
+import { safeJsonParseObject, safeJsonParseResult } from '../safeJson.ts';
 
 export interface ImportedRequest {
   folderPath: string[];
@@ -59,11 +60,9 @@ const kv = (key: string, value: string): ApiKeyVal => ({ key, value, enabled: tr
 export function detectAndParse(input: string | Record<string, unknown>, filename: string): ImportedDoc {
   let json: Record<string, unknown>;
   if (typeof input === 'string') {
-    try {
-      json = JSON.parse(input);
-    } catch {
-      throw new Error('File is not valid JSON');
-    }
+    const parsed = safeJsonParseObject<Record<string, unknown> | null>(input, null);
+    if (!parsed) throw new Error('File is not valid JSON');
+    json = parsed;
   } else if (input && typeof input === 'object' && !Array.isArray(input)) {
     json = input;
   } else {
@@ -423,19 +422,19 @@ function pmItem(r: ApiRequest): Record<string, unknown> {
         return { key: safeDec(k), value: safeDec(v) };
       }) };
     } else if (r.body_mode === 'multipart') {
-      try {
-        const rows = JSON.parse(r.body) as { key?: string; type?: string; value?: string; filename?: string }[];
-        if (Array.isArray(rows)) {
+      const parsedRows = safeJsonParseResult<{ key?: string; type?: string; value?: string; filename?: string }[]>(r.body);
+      if (parsedRows.ok) {
+        if (Array.isArray(parsedRows.value)) {
           request.body = {
             mode: 'formdata',
-            formdata: rows.map((row) =>
+            formdata: parsedRows.value.map((row) =>
               row.type === 'file'
                 ? { key: row.key ?? '', type: 'file', src: row.filename || '' }
                 : { key: row.key ?? '', type: 'text', value: row.value ?? '' },
             ),
           };
         }
-      } catch {
+      } else {
         request.body = { mode: 'raw', raw: r.body };
       }
     } else if (r.body_mode === 'graphql') {

@@ -17,7 +17,7 @@
   let busy = $state(false);
   let error = $state('');
   let status = $state('');
-  let loginSession = $state<Session | null>(null);
+  let loginSession = $state.raw<Session | null>(null);
   let listLoading = $state(false);
   let listError = $state('');
   let accountLoadSeq = 0;

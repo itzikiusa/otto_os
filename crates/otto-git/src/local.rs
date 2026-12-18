@@ -249,7 +249,7 @@ fn commit_graph_enabled() -> bool {
 pub(crate) use otto_git_cmd::HARDENED_GIT_CONFIG;
 /// [`HARDENED_GIT_CONFIG`] for a [`HOOK_VERBS`] spawn: the repo's hooks run.
 pub(crate) const HOOKED_GIT_CONFIG: &str =
-    "'core.fsmonitor=false' 'protocol.ext.allow=never' 'gc.auto=0' 'maintenance.auto=false'";
+    "'core.fsmonitor=false' 'protocol.ext.allow=never' 'gc.auto=0' 'maintenance.auto=false' 'core.precomposeUnicode=true'";
 
 /// Verbs a person runs deliberately (commit / merge / push / branch switch…)
 /// whose hooks (pre-commit, commit-msg, pre-push, LFS post-checkout) they
@@ -894,7 +894,8 @@ impl LocalGit {
             .env("GIT_HTTP_LOW_SPEED_TIME", stall_secs().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         if let Some(parent) = self.repo_path.parent().filter(|_| self.at_root) {
             cmd.env("GIT_CEILING_DIRECTORIES", parent);
         }
@@ -1349,13 +1350,31 @@ impl LocalGit {
             // under the time budget: written up front, a large patch could block
             // forever on a full pipe (git waiting on its own full stdout), and an
             // early git exit surfaced as "Broken pipe" instead of git's stderr.
-            let stdin_pipe = stdin.map(|bytes| (child.stdin.take().expect("piped stdin"), bytes));
-            let pid = child.id().expect("spawned") as libc::pid_t;
+            let stdin_pipe = match stdin {
+                Some(bytes) => {
+                    let si = child
+                        .stdin
+                        .take()
+                        .ok_or_else(|| SpawnErr::Spawn("piped git stdin unavailable".into()))?;
+                    Some((si, bytes))
+                }
+                None => None,
+            };
+            let pid = child
+                .id()
+                .ok_or_else(|| SpawnErr::Spawn("spawned git child has no pid".into()))?
+                as libc::pid_t;
             pid_cell.store(pid, std::sync::atomic::Ordering::SeqCst);
             let tracked = (class == SpawnClass::Remote).then(|| cancel::Tracked::new(&repo, pid));
             let kill_pid = (class == SpawnClass::LocalRead).then_some(pid);
-            let stdout = child.stdout.take().expect("piped stdout");
-            let stderr = child.stderr.take().expect("piped stderr");
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| SpawnErr::Spawn("piped git stdout unavailable".into()))?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| SpawnErr::Spawn("piped git stderr unavailable".into()))?;
             let feed = async move {
                 use tokio::io::AsyncWriteExt;
                 let Some((mut si, bytes)) = stdin_pipe else {
@@ -1810,7 +1829,7 @@ impl LocalGit {
     pub async fn worktree_attach(&self, path: &str, branch: &str) -> Result<()> {
         Self::guard_ref(path)?;
         Self::guard_ref(branch)?;
-        self.run(&["worktree", "add", "--force", path, branch])
+        self.run(&["worktree", "add", "--force", "--", path, branch])
             .await?;
         Ok(())
     }
@@ -1829,7 +1848,7 @@ impl LocalGit {
         Self::guard_ref(path)?;
         Self::guard_ref(branch)?;
         Self::guard_ref(base)?;
-        self.run(&["worktree", "add", "--force", "-B", branch, path, base])
+        self.run(&["worktree", "add", "--force", "-B", branch, "--", path, base])
             .await?;
         Ok(())
     }
@@ -1850,20 +1869,22 @@ impl LocalGit {
         if !ok {
             return false;
         }
-        let want = std::fs::canonicalize(path).ok();
-        stdout
-            .lines()
-            .filter_map(|l| l.strip_prefix("worktree "))
-            .any(|registered| {
-                let registered = registered.trim();
-                if registered == path {
+        let want = tokio::fs::canonicalize(path).await.ok();
+        for line in stdout.lines() {
+            let Some(registered) = line.strip_prefix("worktree ") else {
+                continue;
+            };
+            let registered = registered.trim();
+            if registered == path {
+                return true;
+            }
+            if let Some(w) = want.as_ref() {
+                if tokio::fs::canonicalize(registered).await.ok().as_ref() == Some(w) {
                     return true;
                 }
-                match (std::fs::canonicalize(registered).ok(), want.as_ref()) {
-                    (Some(r), Some(w)) => &r == w,
-                    _ => false,
-                }
-            })
+            }
+        }
+        false
     }
 
     /// Non-destructive worktree provisioning for multi-turn agents.
@@ -1900,7 +1921,7 @@ impl LocalGit {
             Self::guard_ref(base)?;
             // The existence probe can fail or race another creator. `-b`
             // refuses an existing branch atomically; `-B` would reset its work.
-            self.run(&["worktree", "add", "-b", branch, path, base])
+            self.run(&["worktree", "add", "-b", branch, "--", path, base])
                 .await?;
         }
         Ok(true)
@@ -3045,7 +3066,10 @@ impl LocalGit {
         // `glob` magic only `**/` crosses `/`, and it also matches the root.
         let excludes: Vec<String> = otto_core::paths::LAUNCHER_ARTIFACTS
             .iter()
-            .map(|p| format!(":(exclude,glob)[{}]{}", &p[..1], &p[1..]))
+            .filter_map(|p| {
+                let c = p.chars().next()?;
+                Some(format!(":(exclude,glob)[{c}]{}", &p[c.len_utf8()..]))
+            })
             .collect();
         let mut args = vec!["add", "-A", "--", "."];
         args.extend(excludes.iter().map(String::as_str));
@@ -3830,7 +3854,7 @@ impl LocalGit {
     /// restored so the message says where they are instead of implying they
     /// were lost.
     pub(crate) async fn restore_autostash(&self, err: Error, sha: &str, origin: &str) -> Error {
-        let short = &sha[..sha.len().min(12)];
+        let short = &sha[..sha.floor_char_boundary(12)];
         let here = self.head_label().await;
         let mut back = true;
         if here.as_deref() != Some(origin) {
@@ -3938,8 +3962,9 @@ impl LocalGit {
         }
         // Output: the tree OID record, then one record per conflicted file.
         let mut conflicted_files: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for name in nul_records(&stdout).skip(1) {
-            if !conflicted_files.iter().any(|n| n == name) {
+            if seen.insert(name) {
                 conflicted_files.push(name.to_string());
             }
         }
@@ -4178,7 +4203,7 @@ impl LocalGit {
             // We auto-stashed and the merge conflicted: do NOT pop onto a
             // conflicted tree. Leave the stash saved and tell the user.
             let note = stash.map(|sha| {
-                let short = &sha[..sha.len().min(12)];
+                let short = &sha[..sha.floor_char_boundary(12)];
                 format!(
                     "Your uncommitted changes were stashed before the merge, which then \
                      conflicted. Resolve the conflicts and commit, then restore your changes \

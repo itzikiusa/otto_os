@@ -2,11 +2,12 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
+import { safeJsonParse } from '../src/lib/safeJson.ts';
 import ts from 'typescript';
 function setup(extra:Record<string,unknown>={}) {
   const sockets: any[]=[];
   class Socket {onopen:any;onmessage:any;onclose:any;onerror:any;sent:string[]=[];closed=false;url:string;constructor(url:string){this.url=url;sockets.push(this);}send(s:string){this.sent.push(s);}close(){this.closed=true;}}
-  const context:any={exports:{} as any,$state:Object.assign((v:any)=>v,{raw:(v:any)=>v}),URL,WebSocket:Socket,require:()=>({baseUrl:()=> 'http://localhost:7700',getToken:()=> 'token'}),...extra};
+  const context:any={exports:{} as any,$state:Object.assign((v:any)=>v,{raw:(v:any)=>v}),URL,WebSocket:Socket,require:()=>({baseUrl:()=> 'http://localhost:7700',getToken:()=> 'token',safeJsonParse}),...extra};
   runInNewContext(ts.transpileModule(readFileSync(new URL('../src/lib/stores/apiStream.svelte.ts',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,context);
   return {v:context.exports.apiStream,sockets};
 }
@@ -99,7 +100,7 @@ test('retainOwner and reconcileTabs are idempotent without bumping rev when unch
 });
 
 test('background relay retry keeps the foreground console and outbound messages on its own tab',async () => {
-  const {v,sockets}=setup({require:()=>({baseUrl:()=> 'http://localhost:7700',getToken:()=> 'token',confirmNewHost:async () => true})});
+  const {v,sockets}=setup({require:()=>({baseUrl:()=> 'http://localhost:7700',getToken:()=> 'token',confirmNewHost:async () => true,safeJsonParse})});
   const req={url:'wss://a.test',method:'GET',headers:[]};
   v.connect('A','websocket',req,'a');
   v.connect('A','websocket',{...req,url:'wss://b.test'},'b');

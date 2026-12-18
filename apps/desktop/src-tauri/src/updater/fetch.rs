@@ -3,6 +3,7 @@
 //! bytes are parsed or verified (the plugin's own `check`/`download` follow
 //! any redirect and buffer any size — D-017).
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::{redirect, StatusCode, Url};
@@ -54,7 +55,11 @@ fn test_seam(_: &Url) -> bool {
 }
 
 fn client() -> Result<reqwest::Client, FetchError> {
-    reqwest::Client::builder()
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let built = reqwest::Client::builder()
         .user_agent(concat!("Otto/", env!("CARGO_PKG_VERSION"), " updater"))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(60))
@@ -70,7 +75,8 @@ fn client() -> Result<reqwest::Client, FetchError> {
             }
         }))
         .build()
-        .map_err(|e| FetchError::Refused(format!("could not build the HTTP client: {e}")))
+        .map_err(|e| FetchError::Refused(format!("could not build the HTTP client: {e}")))?;
+    Ok(CLIENT.get_or_init(|| built).clone())
 }
 
 fn net_error(e: reqwest::Error) -> FetchError {
@@ -113,7 +119,9 @@ pub async fn get(
     if total.is_some_and(|n| n > max) {
         return Err(too_big(max));
     }
-    let mut buf = Vec::with_capacity(total.unwrap_or(0) as usize);
+    // Cap upfront allocation so a lying Content-Length header on a large limit
+    // (e.g. 512 MiB ARCHIVE_MAX) cannot force an immediate huge allocation.
+    let mut buf = Vec::with_capacity(total.unwrap_or(0).min(4 * 1024 * 1024) as usize);
     while let Some(chunk) = res.chunk().await.map_err(net_error)? {
         if buf.len() as u64 + chunk.len() as u64 > max {
             return Err(too_big(max));

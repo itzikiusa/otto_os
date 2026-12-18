@@ -48,10 +48,21 @@ impl ResourceAccess {
         }
         let groups: Arc<[Id]> = self.repo.groups_for_user(user_id).await?.into();
         if group_membership_generation() == gen {
-            if self.groups_cache.len() >= MAX_GROUP_CACHE_ENTRIES {
+            if self.groups_cache.len() >= MAX_GROUP_CACHE_ENTRIES
+                && !self.groups_cache.contains_key(user_id)
+            {
                 self.groups_cache.retain(|_, (g, _)| *g == gen);
                 if self.groups_cache.len() >= MAX_GROUP_CACHE_ENTRIES {
-                    self.groups_cache.clear();
+                    let evict_n = (MAX_GROUP_CACHE_ENTRIES / 8).max(1);
+                    let doomed: Vec<Id> = self
+                        .groups_cache
+                        .iter()
+                        .take(evict_n)
+                        .map(|e| e.key().clone())
+                        .collect();
+                    for k in doomed {
+                        self.groups_cache.remove(&k);
+                    }
                 }
             }
             self.groups_cache

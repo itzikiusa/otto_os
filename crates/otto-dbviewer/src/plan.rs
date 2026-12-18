@@ -16,27 +16,55 @@ use crate::types::PlanNode;
 /// Cap a detail string so a giant predicate can't blow up the plan tree.
 fn short(s: &str) -> String {
     const MAX: usize = 160;
-    if s.chars().count() > MAX {
-        let kept: String = s.chars().take(MAX - 1).collect();
-        format!("{kept}…")
-    } else {
-        s.to_string()
+    if s.len() <= MAX {
+        return s.to_string();
     }
+    let mut indices = s.char_indices();
+    if let Some((cut, _)) = indices.nth(MAX - 1) {
+        if indices.next().is_some() {
+            let mut out = String::with_capacity(cut + '…'.len_utf8());
+            out.push_str(&s[..cut]);
+            out.push('…');
+            return out;
+        }
+    }
+    s.to_string()
 }
 
-/// Recursively test whether `key` appears anywhere in `v` with a `true` value —
-/// used to surface MySQL's `using_filesort` / `using_temporary_table` flags,
-/// which can sit at the query-block, ordering, or grouping level.
-fn json_flag_true(v: &Value, key: &str) -> bool {
+/// Recursively detect MySQL's `using_filesort` and `using_temporary_table`
+/// flags in a single pass over the EXPLAIN JSON tree.
+fn mysql_plan_flags(v: &Value, filesort: &mut bool, temp_table: &mut bool) {
+    if *filesort && *temp_table {
+        return;
+    }
     match v {
         Value::Object(m) => {
-            if m.get(key).and_then(Value::as_bool) == Some(true) {
-                return true;
+            if !*filesort && m.get("using_filesort").and_then(Value::as_bool) == Some(true) {
+                *filesort = true;
             }
-            m.values().any(|x| json_flag_true(x, key))
+            if !*temp_table && m.get("using_temporary_table").and_then(Value::as_bool) == Some(true)
+            {
+                *temp_table = true;
+            }
+            if *filesort && *temp_table {
+                return;
+            }
+            for x in m.values() {
+                mysql_plan_flags(x, filesort, temp_table);
+                if *filesort && *temp_table {
+                    return;
+                }
+            }
         }
-        Value::Array(a) => a.iter().any(|x| json_flag_true(x, key)),
-        _ => false,
+        Value::Array(a) => {
+            for x in a {
+                mysql_plan_flags(x, filesort, temp_table);
+                if *filesort && *temp_table {
+                    return;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -49,10 +77,12 @@ fn json_flag_true(v: &Value, key: &str) -> bool {
 pub fn from_mysql_json(v: &Value) -> PlanNode {
     let qb = v.get("query_block").unwrap_or(v);
     let mut root = PlanNode::op("query_block");
-    if json_flag_true(v, "using_filesort") {
+    let (mut filesort, mut temp_table) = (false, false);
+    mysql_plan_flags(v, &mut filesort, &mut temp_table);
+    if filesort {
         root.warnings.push("Using filesort".into());
     }
-    if json_flag_true(v, "using_temporary_table") {
+    if temp_table {
         root.warnings.push("Using temporary".into());
     }
     collect_mysql_tables(qb, &mut root.children);
@@ -96,7 +126,10 @@ fn collect_mysql_tables(v: &Value, out: &mut Vec<PlanNode>) {
                 // table`, or a "Table scan on …" operation label.
                 if access.eq_ignore_ascii_case("ALL")
                     || access.eq_ignore_ascii_case("table")
-                    || operation.to_ascii_lowercase().starts_with("table scan")
+                    || operation
+                        .as_bytes()
+                        .get(..10)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"table scan"))
                 {
                     n.warnings.push("full table scan".into());
                 }

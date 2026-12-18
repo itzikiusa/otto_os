@@ -31,7 +31,7 @@
   let error = $state<string | null>(null);
   let skipped = $state(0);
   let connId = $state('');
-  let nextCursor = $state<AllHistoryCursor | null>(null);
+  let nextCursor = $state.raw<AllHistoryCursor | null>(null);
   let loadSeq = 0;
   let activeAc: AbortController | null = null;
 
@@ -96,16 +96,20 @@
     return () => clearTimeout(t);
   });
 
+  let openReqId = 0;
   async function open(h: AllHistoryRow): Promise<void> {
+    const reqId = typeof openReqId === 'number' ? ++openReqId : 0;
+    const isLatest = () => typeof openReqId !== 'number' || reqId === openReqId;
     try {
       let statement = h.statement;
       if (h.statement_len != null) {
         statement = (await api.get<DbHistoryEntry>(`/connections/${encodeURIComponent(h.connection_id)}/db/history/${encodeURIComponent(h.id)}`)).statement;
       }
+      if (!isLatest()) return;
       if (database.selectedConnId !== h.connection_id) await database.openConnection(h.connection_id);
-      if (database.selectedConnId === h.connection_id) database.newTab(statement);
+      if (isLatest() && database.selectedConnId === h.connection_id) database.newTab(statement);
     } catch (e) {
-      toastError('Couldn’t open this history entry', e);
+      if (isLatest()) toastError('Couldn’t open this history entry', e);
     }
   }
 </script>

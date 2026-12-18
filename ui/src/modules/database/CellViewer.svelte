@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
+  import { formatDateTime, formatNumber } from '../../lib/intlCache';
   import { formatBytes } from '../../lib/metric-format';
   import { focusOnMount } from '../../lib/focusOnMount';
   // The expandable cell viewer: full value in a modal, SQL formatting toggle,
@@ -14,6 +16,7 @@
   import { prettySource, validJson } from '../../lib/database/blob-text';
   import { downloadBlob } from '../../lib/downloadBlob';
   import { imageMime } from './grid-format';
+  import { safeJsonParseResult } from '../../lib/safeJson';
 
   interface Props {
     flow: EditFlow;
@@ -103,11 +106,8 @@
     const trimmed = v.raw.trim();
     if (!((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']')))) return undefined;
     if (trimmed.length > 512 * 1024) return undefined;
-    try {
-      return JSON.parse(trimmed);
-    } catch {
-      return undefined;
-    }
+    const res = safeJsonParseResult<unknown>(trimmed);
+    return res.ok ? res.value : undefined;
   });
   const displayText = $derived.by(() => {
     if (parsedJson !== undefined) {
@@ -138,7 +138,7 @@
         const ms = Number.parseInt(hexMs, 16);
         if (Number.isFinite(ms)) {
           const d = new Date(ms);
-          if (!Number.isNaN(d.getTime())) items.push({ k: 'Timestamp (UTC)', v: d.toISOString() }, { k: 'Local', v: d.toLocaleString() });
+          if (!Number.isNaN(d.getTime())) items.push({ k: 'Timestamp (UTC)', v: d.toISOString() }, { k: 'Local', v: formatDateTime(d) });
         }
       }
       return { label: 'UUID', items };
@@ -153,7 +153,7 @@
           label: raw.length === 10 ? 'Unix epoch (s)' : 'Unix epoch (ms)',
           items: [
             { k: 'UTC', v: d.toISOString() },
-            { k: 'Local', v: d.toLocaleString() },
+            { k: 'Local', v: formatDateTime(d) },
           ],
         };
       }
@@ -165,7 +165,7 @@
         return {
           label: 'Timestamp',
           items: [
-            { k: 'Local', v: d.toLocaleString() },
+            { k: 'Local', v: formatDateTime(d) },
             { k: 'UTC', v: d.toISOString() },
             { k: 'Epoch ms', v: String(d.getTime()) },
           ],
@@ -263,7 +263,7 @@
           {/if}
         </div>
       {:else if bytes}
-        <div class="cv-binary">Binary · {bytes.length.toLocaleString()} {bytes.length === 1 ? 'byte' : 'bytes'} · Read-only hex</div>
+        <div class="cv-binary">Binary · {formatNumber(bytes.length)} {bytes.length === 1 ? 'byte' : 'bytes'} · Read-only hex</div>
       {:else if flow.viewer.binary}
         <div class="cv-binary">Read-only · The full bytes are unavailable. Check whether this result is shortened or masked.</div>
       {/if}
@@ -278,7 +278,7 @@
           use:focusOnMount
           onkeydown={(e) => {
             if (e.key === 'Escape') { e.stopPropagation(); flow.closeViewer(); } // a changed draft is parked (C-277)
-            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) flow.saveViewerEdit();
+            if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) flow.saveViewerEdit();
           }}
         ></textarea>
         <div id="cv-error" class="cv-err" role="alert">{flow.viewerErr ?? ''}</div>

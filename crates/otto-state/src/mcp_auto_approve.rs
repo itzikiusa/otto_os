@@ -153,7 +153,10 @@ impl McpAutoApproveRepo {
     /// within a scope (the display order of the control-plane list).
     pub async fn list(&self) -> Result<Vec<McpAutoApproveRule>> {
         let rows = sqlx::query(
-            "SELECT * FROM mcp_auto_approve_rules
+            "SELECT id, name, enabled, scope, workspace_id, session_id, runtime_session_id, \
+                    target_kind, target, allow_irreversible, note, args_match, created_by, \
+                    created_at, updated_at \
+             FROM mcp_auto_approve_rules
              ORDER BY CASE scope WHEN 'global' THEN 0 WHEN 'workspace' THEN 1 ELSE 2 END,
                       created_at, id",
         )
@@ -172,7 +175,10 @@ impl McpAutoApproveRepo {
         session_id: Option<&str>,
     ) -> Result<Vec<McpAutoApproveRule>> {
         let rows = sqlx::query(
-            "SELECT * FROM mcp_auto_approve_rules
+            "SELECT id, name, enabled, scope, workspace_id, session_id, runtime_session_id, \
+                    target_kind, target, allow_irreversible, note, args_match, created_by, \
+                    created_at, updated_at \
+             FROM mcp_auto_approve_rules
              WHERE enabled = 1
                AND (scope = 'global'
                     OR (scope = 'workspace' AND workspace_id = ?)
@@ -188,11 +194,16 @@ impl McpAutoApproveRepo {
     }
 
     pub async fn get(&self, id: &str) -> Result<McpAutoApproveRule> {
-        let r = sqlx::query("SELECT * FROM mcp_auto_approve_rules WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("auto-approve rule"))?;
+        let r = sqlx::query(
+            "SELECT id, name, enabled, scope, workspace_id, session_id, runtime_session_id, \
+                    target_kind, target, allow_irreversible, note, args_match, created_by, \
+                    created_at, updated_at \
+             FROM mcp_auto_approve_rules WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("auto-approve rule"))?;
         Ok(row_to_rule(&r))
     }
 

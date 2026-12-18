@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDate } from '../../../lib/intlCache';
   // My creations: everything made in this workspace, newest first — scenes,
   // characters and things, and voice lines — each opening its result. Things
   // still being made come first, with where they are ("Making 3 of 15"),
@@ -106,7 +107,7 @@
         ...prods.map((p): Entry => ({ key: `p:${p.id}`, at: p.updated_at, type: 'scene', p })),
         ...arts.filter((a) => a.format === 'glb' && !inside.has(a.id)).map((a): Entry => ({ key: `a:${a.id}`, at: a.created_at, type: 'model', a })),
         ...clips.filter((c) => !inside.has(c.id)).map((c): Entry => ({ key: `c:${c.id}`, at: c.created_at, type: 'clip', c })),
-      ].sort((x, y) => y.at.localeCompare(x.at));
+      ].sort((x, y) => (x.at < y.at ? 1 : x.at > y.at ? -1 : 0));
     } catch (e) {
       // A quiet refresh that fails keeps what is shown.
       if (mine === generation && (!quiet || !entries.length)) error = loadErrorText(e);
@@ -118,7 +119,7 @@
   const when = (iso: string): string => {
     const d = new Date(iso);
     const days = Math.floor((Date.now() - d.getTime()) / 86_400_000);
-    return days <= 0 ? 'Today' : days === 1 ? 'Yesterday' : d.toLocaleDateString();
+    return days <= 0 ? 'Today' : days === 1 ? 'Yesterday' : formatDate(d);
   };
   const kindWord = (a: DesignArtifact): string =>
     (a.meta as { create?: CreationMeta } | undefined)?.create?.kind === 'character' ? 'Person' : (a.meta as { create?: CreationMeta } | undefined)?.create?.kind === 'object' ? 'Thing' : 'Model';

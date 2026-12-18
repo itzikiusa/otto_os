@@ -7,6 +7,7 @@
 //  - hypotheses — editable, attributed to you or to a named agent.
 // A handoff is composed from the investigation, filtered for its audience,
 // and only ever copied by the person: nothing here sends anything.
+import { safeJsonParseArray } from '../../../lib/safeJson.ts';
 import { connectionOf, joinReport, scopeLine, scopeOf, type Connection, type Scope } from './scope.ts';
 
 export const ENVIRONMENTS = ['dev', 'staging', 'prod'] as const;
@@ -121,10 +122,8 @@ export function investigationOf(v: unknown): Investigation | null {
 
 export function parseStore(raw: string | null): Investigation[] {
   if (!raw) return [];
-  try {
-    const v = JSON.parse(raw);
-    return Array.isArray(v) ? v.slice(0, LIMITS.investigations).map(investigationOf).filter((x): x is Investigation => !!x) : [];
-  } catch { return []; }
+  const v = safeJsonParseArray<unknown>(raw, []);
+  return v.slice(0, LIMITS.investigations).map(investigationOf).filter((x): x is Investigation => !!x);
 }
 
 export type EvidenceInput = Omit<Evidence, 'id' | 'capturedAt' | 'staleFrom'>;

@@ -1,5 +1,6 @@
-const COL_INT_FMT = new Intl.NumberFormat();
-const COL_DEC_FMT = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+import { getNumberFormat } from '../../lib/intlCache.ts';
+const COL_INT_FMT = getNumberFormat();
+const COL_DEC_FMT = getNumberFormat(undefined, { maximumFractionDigits: 2 });
 const NUM_STR_RE = /^-?\d+(?:\.\d+)?$/;
 
 /** Aggregate the current view in batches. Publish only a finished summary.

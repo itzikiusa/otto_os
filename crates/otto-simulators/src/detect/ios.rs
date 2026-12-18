@@ -37,7 +37,12 @@ pub fn count_available_ios_runtimes(stdout: &[u8]) -> usize {
                 .unwrap_or(false);
             let id = rt.get("identifier").and_then(|s| s.as_str()).unwrap_or("");
             let name = rt.get("name").and_then(|s| s.as_str()).unwrap_or("");
-            avail && (id.contains("iOS") || name.to_ascii_lowercase().starts_with("ios"))
+            avail
+                && (id.contains("iOS")
+                    || name
+                        .as_bytes()
+                        .get(..3)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"ios")))
         })
         .count()
 }

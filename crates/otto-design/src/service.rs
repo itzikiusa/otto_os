@@ -106,8 +106,11 @@ async fn canonical_design_root(raw: &Path) -> Result<PathBuf> {
         .await
         .map_err(|e| Error::Internal(format!("design root identity: {e}")))?;
     let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= 1024 {
-        map.clear();
+    if map.len() >= 1024 && !map.contains_key(raw) {
+        let doomed: Vec<_> = map.keys().take(128).cloned().collect();
+        for k in doomed {
+            map.remove(&k);
+        }
     }
     map.insert(raw.to_path_buf(), canon.clone());
     Ok(canon)
@@ -822,19 +825,20 @@ impl DesignService {
 
         // Mirror into the working copy (best-effort: the blob is the truth).
         if let Some(path) = self.work_file(&artifact) {
-            if let Some(parent) = path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            // Same-directory replacement never exposes a partially written file.
-            let temp = path.with_file_name(format!(".otto-save-{}", new_id()));
-            let mirrored = async {
-                tokio::fs::write(&temp, &bytes).await?;
-                tokio::fs::rename(&temp, &path).await
-            }
+            // Symlink-safe `create_new` sibling temp + `sync_all` + atomic rename.
+            let bytes_copy = bytes.clone();
+            let mirrored = tokio::task::spawn_blocking(move || {
+                otto_core::fs_atomic::write_atomic(&path, &bytes_copy)
+            })
             .await;
-            if let Err(e) = mirrored {
-                let _ = tokio::fs::remove_file(&temp).await;
-                tracing::warn!(artifact = %artifact.id, "design working copy not written: {e}");
+            match mirrored {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(artifact = %artifact.id, "design working copy not written: {e}");
+                }
+                Err(e) => {
+                    tracing::warn!(artifact = %artifact.id, "design working copy worker failed: {e}");
+                }
             }
         }
 
@@ -1447,7 +1451,8 @@ impl DesignService {
                 if bytes.len() > MAX_THUMB_BYTES {
                     return Err(Error::PayloadTooLarge("thumbnail exceeds 2 MB".into()));
                 }
-                let png = format::spec("png").expect("png is a known format");
+                let png = format::spec("png")
+                    .ok_or_else(|| Error::Internal("png format spec unavailable".into()))?;
                 format::validate(png, &bytes)?;
                 Ok(bytes)
             };
@@ -1462,7 +1467,9 @@ impl DesignService {
         // A replaced thumbnail is a cache, not history (S7-04): GC it like
         // `set_thumbnail` does, once nothing references it any more.
         if let Some(old) = prev_thumb.filter(|o| updated.thumb_blob.as_ref() != Some(o)) {
-            let _ = self.gc_blobs(vec![old]).await;
+            if let Err(e) = self.gc_blobs(vec![old]).await {
+                tracing::warn!(artifact_id = %updated.id, error = %e, "failed to gc replaced thumbnail blob");
+            }
         }
         if updated.status != prev_status {
             let (kind, payload) = if updated.status == "shipped" {
@@ -1874,8 +1881,10 @@ impl DesignService {
         }
         if shas.len() == 1 {
             let mut removed = Vec::new();
-            if self.blobs.remove(&shas[0]).await? {
-                removed.push(shas.into_iter().next().unwrap());
+            if let Some(sha) = shas.into_iter().next() {
+                if self.blobs.remove(&sha).await? {
+                    removed.push(sha);
+                }
             }
             return Ok(removed);
         }

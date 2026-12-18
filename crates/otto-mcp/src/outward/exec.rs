@@ -269,19 +269,33 @@ pub fn arg_str_allow_empty(args: &Value, key: &str) -> Result<String, Error> {
 /// {session_id:".."}` → `POST /api/v1/message`); those dots are encoded as
 /// `%252E`, which the route decodes to a literal, unmatched `%2E` id.
 /// Shared with the stdio bridge (`ottod mcp-tools`). Pure — unit-tested.
-pub fn seg(s: &str) -> String {
+fn push_seg(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     if !s.is_empty() && s.bytes().all(|b| b == b'.') {
-        return "%252E".repeat(s.len());
+        out.reserve(s.len() * 5);
+        for _ in 0..s.len() {
+            out.push_str("%252E");
+        }
+        return;
     }
-    let mut out = String::with_capacity(s.len());
+    out.reserve(s.len());
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
         }
     }
+}
+
+pub fn seg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_seg(&mut out, s);
     out
 }
 
@@ -311,16 +325,34 @@ pub fn u64_lenient(v: &Value) -> Option<u64> {
 /// bool, append `&key=value` (strings percent-encoded). Returns the string with
 /// the leading `&` stripped so callers can place it right after `?`.
 pub fn opt_query(args: &Value, pairs: &[(&str, &str)]) -> String {
+    use std::fmt::Write as _;
     let mut q = String::new();
     for (key, arg) in pairs {
         match args.get(arg) {
-            Some(Value::String(s)) if !s.is_empty() => q.push_str(&format!("&{key}={}", seg(s))),
-            Some(Value::Number(n)) => q.push_str(&format!("&{key}={n}")),
-            Some(Value::Bool(b)) => q.push_str(&format!("&{key}={b}")),
+            Some(Value::String(s)) if !s.is_empty() => {
+                if !q.is_empty() {
+                    q.push('&');
+                }
+                q.push_str(key);
+                q.push('=');
+                push_seg(&mut q, s);
+            }
+            Some(Value::Number(n)) => {
+                if !q.is_empty() {
+                    q.push('&');
+                }
+                let _ = write!(q, "{key}={n}");
+            }
+            Some(Value::Bool(b)) => {
+                if !q.is_empty() {
+                    q.push('&');
+                }
+                let _ = write!(q, "{key}={b}");
+            }
             _ => {}
         }
     }
-    q.trim_start_matches('&').to_string()
+    q
 }
 
 /// `otto.design_resolve_comment`'s `resolved`: true unless `false` (or the
@@ -393,24 +425,30 @@ impl SelfCall {
 fn issue_route(tool: &str, args: &Value) -> Result<SelfCall, Error> {
     Ok(match tool {
         "search_issues" => {
+            use std::fmt::Write as _;
             let acc = arg_str(args, "account_id")?;
-            let mut path = format!("/api/v1/issue/search?account_id={}", seg(&acc));
+            let mut path = String::with_capacity(64 + acc.len());
+            path.push_str("/api/v1/issue/search?account_id=");
+            push_seg(&mut path, &acc);
             if let Some(q) = args.get("query").and_then(Value::as_str) {
-                path.push_str(&format!("&q={}", seg(q)));
+                path.push_str("&q=");
+                push_seg(&mut path, q);
             }
             if let Some(p) = args
                 .get("project")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                path.push_str(&format!("&project={}", seg(p)));
+                path.push_str("&project=");
+                push_seg(&mut path, p);
             }
             if let Some(j) = args
                 .get("jql")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
-                path.push_str(&format!("&jql={}", seg(j)));
+                path.push_str("&jql=");
+                push_seg(&mut path, j);
             }
             // Linear IssueFilter: an object, or the same JSON already as text.
             let filter = match args.get("filter") {
@@ -419,13 +457,14 @@ fn issue_route(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 _ => None,
             };
             if let Some(f) = filter {
-                path.push_str(&format!("&filter={}", seg(&f)));
+                path.push_str("&filter=");
+                push_seg(&mut path, &f);
             }
             if let Some(n) = args.get("start_at").and_then(u64_lenient) {
-                path.push_str(&format!("&start_at={n}"));
+                let _ = write!(path, "&start_at={n}");
             }
             if let Some(n) = args.get("limit").and_then(u64_lenient) {
-                path.push_str(&format!("&limit={n}"));
+                let _ = write!(path, "&limit={n}");
             }
             SelfCall::get(path)
         }
@@ -1265,10 +1304,12 @@ fn code_search_call(args: &Value) -> Result<SelfCall, Error> {
         seg(&q)
     );
     if let Some(p) = args.get("path").and_then(Value::as_str) {
-        path.push_str(&format!("&path={}", seg(p)));
+        path.push_str("&path=");
+        push_seg(&mut path, p);
     }
     if let Some(m) = args.get("max_results").and_then(u64_lenient) {
-        path.push_str(&format!("&max={m}"));
+        use std::fmt::Write as _;
+        let _ = write!(path, "&max={m}");
     }
     Ok(SelfCall::get(path))
 }
@@ -1281,6 +1322,9 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
         return call;
     }
     if let Some(call) = team_route(tool, args).or_else(|| admin_route(tool, args)) {
+        return call;
+    }
+    if let Some(call) = aws_route(tool, args).or_else(|| k8s_route(tool, args)) {
         return call;
     }
     Ok(match tool {
@@ -1464,7 +1508,8 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                path.push_str(&format!("?workspace_id={}", seg(ws)));
+                path.push_str("?workspace_id=");
+                push_seg(&mut path, ws);
             }
             SelfCall::get(path)
         }
@@ -1720,8 +1765,14 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                     .filter(|s| !s.trim().is_empty())
             };
             match (opt("cql"), opt("query")) {
-                (Some(cql), _) => path.push_str(&format!("&cql={}", seg(cql))),
-                (None, Some(q)) => path.push_str(&format!("&q={}", seg(q))),
+                (Some(cql), _) => {
+                    path.push_str("&cql=");
+                    push_seg(&mut path, cql);
+                }
+                (None, Some(q)) => {
+                    path.push_str("&q=");
+                    push_seg(&mut path, q);
+                }
                 (None, None) => {
                     return Err(Error::Invalid(
                         "search_confluence needs `query` or `cql`".into(),
@@ -1733,7 +1784,8 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
             }
             for k in ["start", "limit"] {
                 if let Some(n) = args.get(k).and_then(u64_lenient) {
-                    path.push_str(&format!("&{k}={n}"));
+                    use std::fmt::Write as _;
+                    let _ = write!(path, "&{k}={n}");
                 }
             }
             if let Some(s) = args
@@ -1741,7 +1793,8 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                path.push_str(&format!("&space={}", seg(s)));
+                path.push_str("&space=");
+                push_seg(&mut path, s);
             }
             SelfCall::get(path)
         }
@@ -1944,12 +1997,15 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(if focus.is_some() { "local" } else { "full" });
-            path.push_str(&format!("?mode={}", seg(mode)));
+            path.push_str("?mode=");
+            push_seg(&mut path, mode);
             if let Some(f) = focus {
-                path.push_str(&format!("&path={}", seg(f)));
+                path.push_str("&path=");
+                push_seg(&mut path, f);
             }
             if let Some(d) = args.get("depth").and_then(u64_lenient) {
-                path.push_str(&format!("&depth={d}"));
+                use std::fmt::Write as _;
+                let _ = write!(path, "&depth={d}");
             }
             SelfCall::get(path)
         }
@@ -2011,7 +2067,8 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                path.push_str(&format!("&version={}", seg(v)));
+                path.push_str("&version=");
+                push_seg(&mut path, v);
             }
             SelfCall::get(path)
         }
@@ -2309,13 +2366,17 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 (None, None) => "&tail=true".to_string(),
             };
             let limit = args.get("limit").and_then(i64_lenient).unwrap_or(50);
-            q.push_str(&format!("&limit={limit}"));
+            {
+                use std::fmt::Write as _;
+                let _ = write!(q, "&limit={limit}");
+            }
             if let Some(sid) = args
                 .get("session_id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                q.push_str(&format!("&session_id={}", seg(sid)));
+                q.push_str("&session_id=");
+                push_seg(&mut q, sid);
             }
             SelfCall::get(format!(
                 "/api/v1/agent-rooms/{}/messages?{}",
@@ -2376,326 +2437,352 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
             let id = arg_str(args, "task_id")?;
             SelfCall::delete(format!("/api/v1/scheduled-tasks/{}", seg(&id)))
         }
-        // ---- AWS console (docs/design/aws-k8s-consoles.md §2) ----
-        "aws_list_accounts" => SelfCall::get("/api/v1/aws/accounts".into()),
-        "aws_s3_list_buckets" => SelfCall::get(format!(
-            "/api/v1/aws/accounts/{}/s3/buckets?{}",
-            seg(&arg_str(args, "account_id")?),
-            opt_query(args, &[("region", "region")])
-        )),
-        "aws_s3_list_objects" => SelfCall::get(format!(
-            "/api/v1/aws/accounts/{}/s3/buckets/{}/objects?{}",
-            seg(&arg_str(args, "account_id")?),
-            seg(&arg_str(args, "bucket")?),
-            opt_query(
-                args,
-                &[
-                    ("prefix", "prefix"),
-                    ("token", "token"),
-                    ("max", "max"),
-                    ("region", "region")
-                ]
-            )
-        )),
-        "aws_s3_preview" => {
-            let extra = opt_query(args, &[("max_bytes", "max_bytes"), ("region", "region")]);
-            let mut path = format!(
-                "/api/v1/aws/accounts/{}/s3/buckets/{}/preview?key={}",
-                seg(&arg_str(args, "account_id")?),
-                seg(&arg_str(args, "bucket")?),
-                seg(&arg_str(args, "key")?)
-            );
-            if !extra.is_empty() {
-                path.push('&');
-                path.push_str(&extra);
-            }
-            SelfCall::get(path)
-        }
-        "aws_sqs_list_queues" => SelfCall::get(format!(
-            "/api/v1/aws/accounts/{}/sqs/queues?{}",
-            seg(&arg_str(args, "account_id")?),
-            opt_query(args, &[("prefix", "prefix"), ("region", "region")])
-        )),
-        "aws_sqs_peek" => {
-            // receive-message with visibility timeout pinned to 0 (nothing
-            // hidden; the receive count still rises); `max` clamped to 1..10.
-            let mut body = json!({"url": arg_str(args, "url")?, "visibility_timeout": 0});
-            if let Some(max) = args.get("max").and_then(u64_lenient) {
-                body["max"] = json!(max.clamp(1, 10));
-            }
-            SelfCall::post(
-                format!(
-                    "/api/v1/aws/accounts/{}/sqs/queues/peek?{}",
-                    seg(&arg_str(args, "account_id")?),
-                    opt_query(args, &[("region", "region")])
-                ),
-                body,
-            )
-        }
-        "aws_sqs_send" => {
-            let mut body = json!({"url": arg_str(args, "url")?, "body": arg_str(args, "body")?});
-            if let Some(d) = args.get("delay_seconds").and_then(u64_lenient) {
-                body["delay_seconds"] = json!(d);
-            }
-            for k in ["group_id", "dedup_id"] {
-                if let Some(v) = args
-                    .get(k)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    body[k] = json!(v);
-                }
-            }
-            if let Some(attrs) = args.get("message_attributes").filter(|v| v.is_object()) {
-                body["message_attributes"] = attrs.clone();
-            }
-            SelfCall::post(
-                format!(
-                    "/api/v1/aws/accounts/{}/sqs/queues/send?{}",
-                    seg(&arg_str(args, "account_id")?),
-                    opt_query(args, &[("region", "region")])
-                ),
-                body,
-            )
-        }
-        "aws_ec2_list_instances" => SelfCall::get(format!(
-            "/api/v1/aws/accounts/{}/ec2/instances?{}",
-            seg(&arg_str(args, "account_id")?),
-            opt_query(
-                args,
-                &[("region", "region"), ("state", "state"), ("q", "q")]
-            )
-        )),
-        "aws_athena_list_tables" => {
-            let extra = opt_query(args, &[("catalog", "catalog"), ("region", "region")]);
-            let mut path = format!(
-                "/api/v1/aws/accounts/{}/athena/tables?database={}",
-                seg(&arg_str(args, "account_id")?),
-                seg(&arg_str(args, "database")?)
-            );
-            if !extra.is_empty() {
-                path.push('&');
-                path.push_str(&extra);
-            }
-            SelfCall::get(path)
-        }
-        "aws_athena_query" => {
-            let mut body = json!({"sql": arg_str(args, "sql")?});
-            for k in ["database", "workgroup", "output_location"] {
-                if let Some(v) = args
-                    .get(k)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    body[k] = json!(v);
-                }
-            }
-            SelfCall::post(
-                format!(
-                    "/api/v1/aws/accounts/{}/athena/query?{}",
-                    seg(&arg_str(args, "account_id")?),
-                    opt_query(args, &[("region", "region")])
-                ),
-                body,
-            )
-        }
-        "aws_athena_get_query" => SelfCall::get(format!(
-            "/api/v1/aws/accounts/{}/athena/query/{}?{}",
-            seg(&arg_str(args, "account_id")?),
-            seg(&arg_str(args, "query_execution_id")?),
-            opt_query(
-                args,
-                &[("token", "token"), ("max", "max"), ("region", "region")]
-            )
-        )),
-        "aws_eks_list_clusters" => SelfCall::get(format!(
-            "/api/v1/aws/accounts/{}/eks/clusters?{}",
-            seg(&arg_str(args, "account_id")?),
-            opt_query(args, &[("region", "region")])
-        )),
-        "aws_logs_list_groups" => SelfCall::get(format!(
-            "/api/v1/aws/accounts/{}/logs/groups?{}",
-            seg(&arg_str(args, "account_id")?),
-            opt_query(
-                args,
-                &[
-                    ("prefix", "prefix"),
-                    ("token", "token"),
-                    ("max", "max"),
-                    ("region", "region")
-                ]
-            )
-        )),
-        "aws_logs_filter" => {
-            let extra = opt_query(
-                args,
-                &[
-                    ("pattern", "pattern"),
-                    ("streams", "streams"),
-                    ("start", "start"),
-                    ("end", "end"),
-                    ("token", "token"),
-                    ("max", "max"),
-                    ("region", "region"),
-                ],
-            );
-            let mut path = format!(
-                "/api/v1/aws/accounts/{}/logs/events?group={}",
-                seg(&arg_str(args, "account_id")?),
-                seg(&arg_str(args, "group")?)
-            );
-            if !extra.is_empty() {
-                path.push('&');
-                path.push_str(&extra);
-            }
-            SelfCall::get(path)
-        }
-        "aws_logs_insights" => {
-            let mut body = json!({
-                "groups": args.get("groups").cloned().unwrap_or(json!([])),
-                "query": arg_str(args, "query")?,
-                "start": args.get("start").and_then(Value::as_i64).unwrap_or(0),
-                "end": args.get("end").and_then(Value::as_i64).unwrap_or(0),
-            });
-            if let Some(limit) = args.get("limit").and_then(Value::as_u64) {
-                body["limit"] = json!(limit);
-            }
-            SelfCall::post(
-                format!(
-                    "/api/v1/aws/accounts/{}/logs/insights?{}",
-                    seg(&arg_str(args, "account_id")?),
-                    opt_query(args, &[("region", "region")])
-                ),
-                body,
-            )
-        }
-        "aws_logs_get_insights" => SelfCall::get(format!(
-            "/api/v1/aws/accounts/{}/logs/insights/{}?{}",
-            seg(&arg_str(args, "account_id")?),
-            seg(&arg_str(args, "query_id")?),
-            opt_query(args, &[("region", "region")])
-        )),
-        // ---- Kubernetes console (§3) — `namespace` → `ns`; omitted ⇒ all (-A) ----
-        "k8s_list_clusters" => SelfCall::get("/api/v1/k8s/clusters".into()),
-        "k8s_get_resources" => {
-            let extra = opt_query(args, &[("ns", "namespace"), ("label", "label"), ("q", "q")]);
-            let mut path = format!(
-                "/api/v1/k8s/clusters/{}/resources?kind={}",
-                seg(&arg_str(args, "cluster_id")?),
-                seg(&arg_str(args, "kind")?)
-            );
-            if !extra.is_empty() {
-                path.push('&');
-                path.push_str(&extra);
-            }
-            SelfCall::get(path)
-        }
-        // `ns` is omitted for cluster-scoped kinds (nodes, namespaces); the
-        // route requires it for namespaced ones and says so.
-        "k8s_describe" => {
-            let mut path = format!(
-                "/api/v1/k8s/clusters/{}/resource?kind={}&name={}",
-                seg(&arg_str(args, "cluster_id")?),
-                seg(&arg_str(args, "kind")?),
-                seg(&arg_str(args, "name")?)
-            );
-            if let Some(ns) = args
-                .get("namespace")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                path.push_str(&format!("&ns={}", seg(ns)));
-            }
-            SelfCall::get(path)
-        }
-        // text/plain route — `run_tool` wraps the body as `{text}`; `follow` is
-        // deliberately never forwarded (a stream would hang the call).
-        "k8s_logs" => SelfCall::get(format!(
-            "/api/v1/k8s/clusters/{}/pods/{}/{}/logs?{}",
-            seg(&arg_str(args, "cluster_id")?),
-            seg(&arg_str(args, "namespace")?),
-            seg(&arg_str(args, "pod")?),
-            opt_query(
-                args,
-                &[
-                    ("container", "container"),
-                    ("tail", "tail"),
-                    ("since", "since"),
-                    ("previous", "previous"),
-                    ("timestamps", "timestamps"),
-                ]
-            )
-        )),
-        "k8s_top" => SelfCall::get(format!(
-            "/api/v1/k8s/clusters/{}/metrics?{}",
-            seg(&arg_str(args, "cluster_id")?),
-            opt_query(args, &[("ns", "namespace")])
-        )),
-        "k8s_health" => SelfCall::get(format!(
-            "/api/v1/k8s/clusters/{}/monitor/health?{}",
-            seg(&arg_str(args, "cluster_id")?),
-            opt_query(args, &[("window", "window")])
-        )),
-        "k8s_action" => SelfCall::post(
-            format!(
-                "/api/v1/k8s/clusters/{}/actions",
-                seg(&arg_str(args, "cluster_id")?)
-            ),
-            json!({
-                "action": arg_str(args, "action")?,
-                "kind": arg_str(args, "kind")?,
-                "ns": arg_str(args, "namespace")?,
-                "name": arg_str(args, "name")?,
-                "params": args.get("params").cloned().unwrap_or(json!({})),
-            }),
-        ),
-        "k8s_pod_actions_list" => SelfCall::get(format!(
-            "/api/v1/k8s/clusters/{}/pod-actions?{}",
-            seg(&arg_str(args, "cluster_id")?),
-            opt_query(
-                args,
-                &[
-                    ("namespace", "namespace"),
-                    ("workload_kind", "workload_kind"),
-                    ("workload", "workload")
-                ]
-            )
-        )),
-        "k8s_pod_http" => {
-            let mut body = json!({
-                "namespace": arg_str(args, "namespace")?,
-                "port": args
-                    .get("port")
-                    .and_then(u64_lenient)
-                    .ok_or_else(|| Error::Invalid("missing argument 'port'".into()))?,
-                "method": arg_str(args, "method")?,
-                "path": arg_str(args, "path")?,
-            });
-            // Forwarded verbatim: the route owns validation and the prod
-            // confirm_name guard.
-            for k in [
-                "pod",
-                "workload",
-                "headers",
-                "body",
-                "timeout_ms",
-                "max_concurrency",
-                "confirm_name",
-            ] {
-                if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
-                    body[k] = v.clone();
-                }
-            }
-            SelfCall::post(
-                format!(
-                    "/api/v1/k8s/clusters/{}/pod-http",
-                    seg(&arg_str(args, "cluster_id")?)
-                ),
-                body,
-            )
-        }
         other => return super::goals::route_for(other, args),
     })
+}
+
+fn aws_route(tool: &str, args: &Value) -> Option<Result<SelfCall, Error>> {
+    if !tool.starts_with("aws_") {
+        return None;
+    }
+    let call = || -> Result<SelfCall, Error> {
+        Ok(match tool {
+            // ---- AWS console (docs/design/aws-k8s-consoles.md §2) ----
+            "aws_list_accounts" => SelfCall::get("/api/v1/aws/accounts".into()),
+            "aws_s3_list_buckets" => SelfCall::get(format!(
+                "/api/v1/aws/accounts/{}/s3/buckets?{}",
+                seg(&arg_str(args, "account_id")?),
+                opt_query(args, &[("region", "region")])
+            )),
+            "aws_s3_list_objects" => SelfCall::get(format!(
+                "/api/v1/aws/accounts/{}/s3/buckets/{}/objects?{}",
+                seg(&arg_str(args, "account_id")?),
+                seg(&arg_str(args, "bucket")?),
+                opt_query(
+                    args,
+                    &[
+                        ("prefix", "prefix"),
+                        ("token", "token"),
+                        ("max", "max"),
+                        ("region", "region")
+                    ]
+                )
+            )),
+            "aws_s3_preview" => {
+                let extra = opt_query(args, &[("max_bytes", "max_bytes"), ("region", "region")]);
+                let mut path = format!(
+                    "/api/v1/aws/accounts/{}/s3/buckets/{}/preview?key={}",
+                    seg(&arg_str(args, "account_id")?),
+                    seg(&arg_str(args, "bucket")?),
+                    seg(&arg_str(args, "key")?)
+                );
+                if !extra.is_empty() {
+                    path.push('&');
+                    path.push_str(&extra);
+                }
+                SelfCall::get(path)
+            }
+            "aws_sqs_list_queues" => SelfCall::get(format!(
+                "/api/v1/aws/accounts/{}/sqs/queues?{}",
+                seg(&arg_str(args, "account_id")?),
+                opt_query(args, &[("prefix", "prefix"), ("region", "region")])
+            )),
+            "aws_sqs_peek" => {
+                // receive-message with visibility timeout pinned to 0 (nothing
+                // hidden; the receive count still rises); `max` clamped to 1..10.
+                let mut body = json!({"url": arg_str(args, "url")?, "visibility_timeout": 0});
+                if let Some(max) = args.get("max").and_then(u64_lenient) {
+                    body["max"] = json!(max.clamp(1, 10));
+                }
+                SelfCall::post(
+                    format!(
+                        "/api/v1/aws/accounts/{}/sqs/queues/peek?{}",
+                        seg(&arg_str(args, "account_id")?),
+                        opt_query(args, &[("region", "region")])
+                    ),
+                    body,
+                )
+            }
+            "aws_sqs_send" => {
+                let mut body =
+                    json!({"url": arg_str(args, "url")?, "body": arg_str(args, "body")?});
+                if let Some(d) = args.get("delay_seconds").and_then(u64_lenient) {
+                    body["delay_seconds"] = json!(d);
+                }
+                for k in ["group_id", "dedup_id"] {
+                    if let Some(v) = args
+                        .get(k)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        body[k] = json!(v);
+                    }
+                }
+                if let Some(attrs) = args.get("message_attributes").filter(|v| v.is_object()) {
+                    body["message_attributes"] = attrs.clone();
+                }
+                SelfCall::post(
+                    format!(
+                        "/api/v1/aws/accounts/{}/sqs/queues/send?{}",
+                        seg(&arg_str(args, "account_id")?),
+                        opt_query(args, &[("region", "region")])
+                    ),
+                    body,
+                )
+            }
+            "aws_ec2_list_instances" => SelfCall::get(format!(
+                "/api/v1/aws/accounts/{}/ec2/instances?{}",
+                seg(&arg_str(args, "account_id")?),
+                opt_query(
+                    args,
+                    &[("region", "region"), ("state", "state"), ("q", "q")]
+                )
+            )),
+            "aws_athena_list_tables" => {
+                let extra = opt_query(args, &[("catalog", "catalog"), ("region", "region")]);
+                let mut path = format!(
+                    "/api/v1/aws/accounts/{}/athena/tables?database={}",
+                    seg(&arg_str(args, "account_id")?),
+                    seg(&arg_str(args, "database")?)
+                );
+                if !extra.is_empty() {
+                    path.push('&');
+                    path.push_str(&extra);
+                }
+                SelfCall::get(path)
+            }
+            "aws_athena_query" => {
+                let mut body = json!({"sql": arg_str(args, "sql")?});
+                for k in ["database", "workgroup", "output_location"] {
+                    if let Some(v) = args
+                        .get(k)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        body[k] = json!(v);
+                    }
+                }
+                SelfCall::post(
+                    format!(
+                        "/api/v1/aws/accounts/{}/athena/query?{}",
+                        seg(&arg_str(args, "account_id")?),
+                        opt_query(args, &[("region", "region")])
+                    ),
+                    body,
+                )
+            }
+            "aws_athena_get_query" => SelfCall::get(format!(
+                "/api/v1/aws/accounts/{}/athena/query/{}?{}",
+                seg(&arg_str(args, "account_id")?),
+                seg(&arg_str(args, "query_execution_id")?),
+                opt_query(
+                    args,
+                    &[("token", "token"), ("max", "max"), ("region", "region")]
+                )
+            )),
+            "aws_eks_list_clusters" => SelfCall::get(format!(
+                "/api/v1/aws/accounts/{}/eks/clusters?{}",
+                seg(&arg_str(args, "account_id")?),
+                opt_query(args, &[("region", "region")])
+            )),
+            "aws_logs_list_groups" => SelfCall::get(format!(
+                "/api/v1/aws/accounts/{}/logs/groups?{}",
+                seg(&arg_str(args, "account_id")?),
+                opt_query(
+                    args,
+                    &[
+                        ("prefix", "prefix"),
+                        ("token", "token"),
+                        ("max", "max"),
+                        ("region", "region")
+                    ]
+                )
+            )),
+            "aws_logs_filter" => {
+                let extra = opt_query(
+                    args,
+                    &[
+                        ("pattern", "pattern"),
+                        ("streams", "streams"),
+                        ("start", "start"),
+                        ("end", "end"),
+                        ("token", "token"),
+                        ("max", "max"),
+                        ("region", "region"),
+                    ],
+                );
+                let mut path = format!(
+                    "/api/v1/aws/accounts/{}/logs/events?group={}",
+                    seg(&arg_str(args, "account_id")?),
+                    seg(&arg_str(args, "group")?)
+                );
+                if !extra.is_empty() {
+                    path.push('&');
+                    path.push_str(&extra);
+                }
+                SelfCall::get(path)
+            }
+            "aws_logs_insights" => {
+                let mut body = json!({
+                    "groups": args.get("groups").cloned().unwrap_or(json!([])),
+                    "query": arg_str(args, "query")?,
+                    "start": args.get("start").and_then(Value::as_i64).unwrap_or(0),
+                    "end": args.get("end").and_then(Value::as_i64).unwrap_or(0),
+                });
+                if let Some(limit) = args.get("limit").and_then(Value::as_u64) {
+                    body["limit"] = json!(limit);
+                }
+                SelfCall::post(
+                    format!(
+                        "/api/v1/aws/accounts/{}/logs/insights?{}",
+                        seg(&arg_str(args, "account_id")?),
+                        opt_query(args, &[("region", "region")])
+                    ),
+                    body,
+                )
+            }
+            "aws_logs_get_insights" => SelfCall::get(format!(
+                "/api/v1/aws/accounts/{}/logs/insights/{}?{}",
+                seg(&arg_str(args, "account_id")?),
+                seg(&arg_str(args, "query_id")?),
+                opt_query(args, &[("region", "region")])
+            )),
+            _ => return Err(Error::Invalid(format!("unknown tool otto.{tool}"))),
+        })
+    };
+    Some(call())
+}
+
+fn k8s_route(tool: &str, args: &Value) -> Option<Result<SelfCall, Error>> {
+    if !tool.starts_with("k8s_") {
+        return None;
+    }
+    let call = || -> Result<SelfCall, Error> {
+        Ok(match tool {
+            // ---- Kubernetes console (§3) — `namespace` → `ns`; omitted ⇒ all (-A) ----
+            "k8s_list_clusters" => SelfCall::get("/api/v1/k8s/clusters".into()),
+            "k8s_get_resources" => {
+                let extra = opt_query(args, &[("ns", "namespace"), ("label", "label"), ("q", "q")]);
+                let mut path = format!(
+                    "/api/v1/k8s/clusters/{}/resources?kind={}",
+                    seg(&arg_str(args, "cluster_id")?),
+                    seg(&arg_str(args, "kind")?)
+                );
+                if !extra.is_empty() {
+                    path.push('&');
+                    path.push_str(&extra);
+                }
+                SelfCall::get(path)
+            }
+            // `ns` is omitted for cluster-scoped kinds (nodes, namespaces); the
+            // route requires it for namespaced ones and says so.
+            "k8s_describe" => {
+                let mut path = format!(
+                    "/api/v1/k8s/clusters/{}/resource?kind={}&name={}",
+                    seg(&arg_str(args, "cluster_id")?),
+                    seg(&arg_str(args, "kind")?),
+                    seg(&arg_str(args, "name")?)
+                );
+                if let Some(ns) = args
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    path.push_str("&ns=");
+                    push_seg(&mut path, ns);
+                }
+                SelfCall::get(path)
+            }
+            // text/plain route — `run_tool` wraps the body as `{text}`; `follow` is
+            // deliberately never forwarded (a stream would hang the call).
+            "k8s_logs" => SelfCall::get(format!(
+                "/api/v1/k8s/clusters/{}/pods/{}/{}/logs?{}",
+                seg(&arg_str(args, "cluster_id")?),
+                seg(&arg_str(args, "namespace")?),
+                seg(&arg_str(args, "pod")?),
+                opt_query(
+                    args,
+                    &[
+                        ("container", "container"),
+                        ("tail", "tail"),
+                        ("since", "since"),
+                        ("previous", "previous"),
+                        ("timestamps", "timestamps"),
+                    ]
+                )
+            )),
+            "k8s_top" => SelfCall::get(format!(
+                "/api/v1/k8s/clusters/{}/metrics?{}",
+                seg(&arg_str(args, "cluster_id")?),
+                opt_query(args, &[("ns", "namespace")])
+            )),
+            "k8s_health" => SelfCall::get(format!(
+                "/api/v1/k8s/clusters/{}/monitor/health?{}",
+                seg(&arg_str(args, "cluster_id")?),
+                opt_query(args, &[("window", "window")])
+            )),
+            "k8s_action" => SelfCall::post(
+                format!(
+                    "/api/v1/k8s/clusters/{}/actions",
+                    seg(&arg_str(args, "cluster_id")?)
+                ),
+                json!({
+                    "action": arg_str(args, "action")?,
+                    "kind": arg_str(args, "kind")?,
+                    "ns": arg_str(args, "namespace")?,
+                    "name": arg_str(args, "name")?,
+                    "params": args.get("params").cloned().unwrap_or(json!({})),
+                }),
+            ),
+            "k8s_pod_actions_list" => SelfCall::get(format!(
+                "/api/v1/k8s/clusters/{}/pod-actions?{}",
+                seg(&arg_str(args, "cluster_id")?),
+                opt_query(
+                    args,
+                    &[
+                        ("namespace", "namespace"),
+                        ("workload_kind", "workload_kind"),
+                        ("workload", "workload")
+                    ]
+                )
+            )),
+            "k8s_pod_http" => {
+                let mut body = json!({
+                    "namespace": arg_str(args, "namespace")?,
+                    "port": args
+                        .get("port")
+                        .and_then(u64_lenient)
+                        .ok_or_else(|| Error::Invalid("missing argument 'port'".into()))?,
+                    "method": arg_str(args, "method")?,
+                    "path": arg_str(args, "path")?,
+                });
+                // Forwarded verbatim: the route owns validation and the prod
+                // confirm_name guard.
+                for k in [
+                    "pod",
+                    "workload",
+                    "headers",
+                    "body",
+                    "timeout_ms",
+                    "max_concurrency",
+                    "confirm_name",
+                ] {
+                    if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
+                        body[k] = v.clone();
+                    }
+                }
+                SelfCall::post(
+                    format!(
+                        "/api/v1/k8s/clusters/{}/pod-http",
+                        seg(&arg_str(args, "cluster_id")?)
+                    ),
+                    body,
+                )
+            }
+            _ => return Err(Error::Invalid(format!("unknown tool otto.{tool}"))),
+        })
+    };
+    Some(call())
 }
 
 /// Tools whose route answers `text/plain` rather than JSON; [`run_tool`] wraps
@@ -2802,6 +2889,47 @@ pub async fn self_delete(client: &reqwest::Client, token: &str, url: &str) -> Re
         .map_err(|e| Error::Upstream(format!("self-call: {e}")))?;
     parse_self(resp).await
 }
+/// Hard cap on a 2xx self-call response body (32 MiB) so a runaway endpoint
+/// response can never exhaust daemon memory.
+pub const MAX_SELF_OK_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Stream a 2xx self-call response body with a hard [`MAX_SELF_OK_BODY_BYTES`]
+/// cap. Transport errors or oversized bodies return `Error::Upstream` (never an
+/// empty string that would falsely parse as `{"ok": true}`).
+pub async fn read_self_ok_body(
+    mut response: reqwest::Response,
+    status: reqwest::StatusCode,
+) -> Result<String, Error> {
+    if let Some(cl) = response.content_length() {
+        if cl > MAX_SELF_OK_BODY_BYTES as u64 {
+            return Err(Error::Upstream(format!(
+                "{status}: self-call response exceeds {} MiB limit",
+                MAX_SELF_OK_BODY_BYTES / (1024 * 1024)
+            )));
+        }
+    }
+    let initial = response
+        .content_length()
+        .map(|n| (n as usize).min(1024 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| Error::Upstream(format!("{status}: reading the response failed: {e}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_SELF_OK_BODY_BYTES {
+            return Err(Error::Upstream(format!(
+                "{status}: self-call response exceeds {} MiB limit",
+                MAX_SELF_OK_BODY_BYTES / (1024 * 1024)
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| Error::Upstream(format!("{status}: non-UTF-8 response body: {e}")))
+}
+
 pub async fn parse_self(resp: reqwest::Response) -> Result<Value, Error> {
     let status = resp.status();
     if !status.is_success() {
@@ -2811,10 +2939,7 @@ pub async fn parse_self(resp: reqwest::Response) -> Result<Value, Error> {
     // A body that broke off mid-read is NOT success: an empty 2xx reads as
     // `{"ok": true}`, so a reset during a mutating call told the agent it
     // had worked.
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| Error::Upstream(format!("{status}: reading the response failed: {e}")))?;
+    let text = read_self_ok_body(resp, status).await?;
     Ok(parse_self_ok(&text))
 }
 
@@ -2892,10 +3017,8 @@ pub async fn self_get_text(
     }
     // As in `parse_self`: a 2xx whose body broke off mid-read is NOT "the pod
     // printed nothing" — an agent investigating an incident would trust it.
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| Error::Upstream(format!("{status}: reading the response failed: {e}")))?;
+    // Bounded via `read_self_ok_body` so a runaway text response cannot OOM.
+    let text = read_self_ok_body(resp, status).await?;
     let n = text.chars().count();
     let (text, truncated) = if n > MAX_TEXT_CHARS {
         let start = text
@@ -2929,5 +3052,79 @@ mod thread_alias_tests {
         assert!(thread_alias("otto.list_sessions", &args, true).is_none());
         // The stdio spelling too.
         assert!(thread_alias("otto_open_session", &args, true).is_some());
+    }
+
+    #[test]
+    fn seg_and_opt_query_parity_and_microbench() {
+        fn legacy_seg(s: &str) -> String {
+            if !s.is_empty() && s.bytes().all(|b| b == b'.') {
+                return "%252E".repeat(s.len());
+            }
+            let mut out = String::with_capacity(s.len());
+            for b in s.bytes() {
+                match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        out.push(b as char)
+                    }
+                    _ => out.push_str(&format!("%{b:02X}")),
+                }
+            }
+            out
+        }
+        fn legacy_opt_query(args: &Value, pairs: &[(&str, &str)]) -> String {
+            let mut q = String::new();
+            for (key, arg) in pairs {
+                match args.get(arg) {
+                    Some(Value::String(s)) if !s.is_empty() => {
+                        q.push_str(&format!("&{key}={}", legacy_seg(s)))
+                    }
+                    Some(Value::Number(n)) => q.push_str(&format!("&{key}={n}")),
+                    Some(Value::Bool(b)) => q.push_str(&format!("&{key}={b}")),
+                    _ => {}
+                }
+            }
+            q.trim_start_matches('&').to_string()
+        }
+
+        let args = json!({
+            "query": "project = GS AND status in (\"In Progress\", \"Code Review\") AND summary ~ \"foo/bar?baz=1&x=2\"",
+            "jql": "updated >= -7d ORDER BY priority DESC, created ASC",
+            "project": "GS/Platform & Core",
+            "limit": 100,
+            "include_archived": true
+        });
+        let pairs = [
+            ("q", "query"),
+            ("jql", "jql"),
+            ("project", "project"),
+            ("limit", "limit"),
+            ("archived", "include_archived"),
+        ];
+        assert_eq!(seg(".."), legacy_seg(".."));
+        assert_eq!(seg("a/b c?d=1&e=2#f"), legacy_seg("a/b c?d=1&e=2#f"));
+        assert_eq!(opt_query(&args, &pairs), legacy_opt_query(&args, &pairs));
+
+        let iters = 20_000;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(legacy_opt_query(
+                std::hint::black_box(&args),
+                std::hint::black_box(&pairs),
+            ));
+        }
+        let legacy_dur = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(opt_query(
+                std::hint::black_box(&args),
+                std::hint::black_box(&pairs),
+            ));
+        }
+        let fast_dur = t1.elapsed();
+        let speedup = legacy_dur.as_secs_f64() / fast_dur.as_secs_f64().max(1e-9);
+        eprintln!(
+            "BENCH opt_query+seg ({iters} iters): legacy={legacy_dur:?} fast={fast_dur:?} speedup={speedup:.2}x"
+        );
     }
 }

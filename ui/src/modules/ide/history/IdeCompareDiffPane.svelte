@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createRafCoalescer } from '../../../lib/rafCoalesce';
   // Interactive Side-by-Side (and Unified) Comparison Pane with syntax coloring,
   // word-diff marks, `↑`/`↓` hunk navigation, clickable per-hunk `>>` (`Revert ⌃⌘→`)
   // buttons, live editable `Current` right pane, and `ℹ Contents are identical` banner.
@@ -90,11 +91,13 @@
     if (!el) return;
     cmpViewportH = el.clientHeight || 480;
     if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
-      cmpViewportH = el.clientHeight || 480;
+    const scheduleH = createRafCoalescer(() => {
+      const next = el.clientHeight || 480;
+      if (next !== cmpViewportH) cmpViewportH = next;
     });
+    const ro = new ResizeObserver(scheduleH);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => { scheduleH.cancel(); ro.disconnect(); };
   });
 
   let lastFilePath = untrack(() => filePath);

@@ -222,11 +222,9 @@ fn dispatch_event(tx: &broadcast::Sender<FanItem>, subs: &Mutex<Vec<SubEntry>>, 
     let mut frame: Option<Arc<EventFrame>> = None;
     let mut ev_opt = Some(event);
     for sub in guard.iter() {
-        let ev_ref = frame
-            .as_ref()
-            .map(|f| &f.event)
-            .or(ev_opt.as_ref())
-            .expect("event present");
+        let Some(ev_ref) = frame.as_ref().map(|f| &f.event).or(ev_opt.as_ref()) else {
+            break;
+        };
         if !pre_eligible(ev_ref, &sub.user_id, sub.is_root) {
             continue;
         }
@@ -239,18 +237,24 @@ fn dispatch_event(tx: &broadcast::Sender<FanItem>, subs: &Mutex<Vec<SubEntry>>, 
         if !topic_ok {
             continue;
         }
-        let f = Arc::clone(frame.get_or_insert_with(|| {
-            Arc::new(EventFrame::new(ev_opt.take().expect("event present")))
-        }));
+        let f = match frame.as_ref() {
+            Some(existing) => Arc::clone(existing),
+            None => {
+                let Some(ev) = ev_opt.take() else {
+                    break;
+                };
+                Arc::clone(frame.insert(Arc::new(EventFrame::new(ev))))
+            }
+        };
         if let Err(mpsc::error::TrySendError::Full(_)) = sub.tx.try_send(FanItem::Event(f)) {
             sub.lagged.fetch_add(1, Ordering::Relaxed);
         }
     }
     drop(guard);
     if has_broadcast {
-        let f = frame
-            .unwrap_or_else(|| Arc::new(EventFrame::new(ev_opt.take().expect("event present"))));
-        let _ = tx.send(FanItem::Event(f));
+        if let Some(f) = frame.or_else(|| ev_opt.take().map(|ev| Arc::new(EventFrame::new(ev)))) {
+            let _ = tx.send(FanItem::Event(f));
+        }
     }
 }
 

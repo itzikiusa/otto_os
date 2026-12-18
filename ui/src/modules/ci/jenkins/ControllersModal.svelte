@@ -35,7 +35,7 @@
   const canAdmin = $derived(auth.can('ci', 'admin'));
 
   // null = the list; 'new' = add form; a controller = edit form.
-  let editing = $state<JenkinsController | 'new' | null>(null);
+  let editing = $state.raw<JenkinsController | 'new' | null>(null);
   let name = $state('');
   let url = $state('');
   let username = $state('');
@@ -48,7 +48,7 @@
   let error = $state('');
 
   const testRev = new Map<string, number>();
-  let tests = $state<Record<string, JenkinsTestResp | 'running'>>({});
+  let tests = $state.raw<Record<string, JenkinsTestResp | 'running'>>({});
 
   function openForm(c: JenkinsController | 'new'): void {
     editing = c;
@@ -107,6 +107,7 @@
   }
 
   async function save(): Promise<void> {
+    if (busy) return;
     busy = true;
     error = '';
     try {
@@ -136,18 +137,23 @@
     }
   }
 
+  const removingIds = new Set<string>();
   async function remove(c: JenkinsController): Promise<void> {
-    const ok = await confirmer.ask(
-      `Remove “${c.name}”? Otto forgets the controller and deletes its API token from the Keychain. Nothing changes in Jenkins.`,
-      { title: 'Remove controller', confirmLabel: 'Remove', danger: true },
-    );
-    if (!ok) return;
+    if (removingIds.has(c.id)) return;
+    removingIds.add(c.id);
     try {
+      const ok = await confirmer.ask(
+        `Remove “${c.name}”? Otto forgets the controller and deletes its API token from the Keychain. Nothing changes in Jenkins.`,
+        { title: 'Remove controller', confirmLabel: 'Remove', danger: true },
+      );
+      if (!ok) return;
       await jenkinsApi.deleteController(c.id);
       toasts.success('Controller removed', c.name);
       onchange();
     } catch (e) {
       toasts.error('Couldn’t remove the controller', loadErrorText(e));
+    } finally {
+      removingIds.delete(c.id);
     }
   }
 

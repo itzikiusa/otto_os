@@ -1,5 +1,6 @@
 <script lang="ts">
-  const SE_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const SE_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtSeTime = (ts: string): string => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : SE_TIME_FMT.format(d); };
   import { toastError } from '../../lib/toastError';
   // Skills Evaluator module: a left list of past runs + "New evaluation", and a

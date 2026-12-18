@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Create-PR sheet: source/target branch, title, markdown description.
   // The message can be drafted by an agent from the branch diff, and the branch
   // is pushed automatically (with --set-upstream) right before the PR is opened.
@@ -56,7 +57,7 @@
     draftCtl?.abort();
   });
 
-  let branches: BranchInfo[] = $state([]);
+  let branches: BranchInfo[] = $state.raw([]);
   /** Why the branch list failed to load — shown inline (the selects would
    *  otherwise sit empty with Create silently disabled). */
   let branchesError = $state<string | null>(null);
@@ -67,7 +68,7 @@
   let source = $state('');
   let target = $state('');
   /** Target choices: local branches plus remote-only ones (`prTargetNames`). */
-  let targetNames: string[] = $state([]);
+  let targetNames: string[] = $state.raw([]);
   let title = $state(untrack(() => initialDraft?.title ?? ''));
   let description = $state(untrack(() => initialDraft?.description ?? ''));
   /** The repo's PR template the description was prefilled with (G-348). */
@@ -100,9 +101,9 @@
   // Reviewers (optional): chips + provider-backed typeahead. When the
   // collaborator lookup fails (no account, unsupported plan, network), the
   // input degrades to free text — names are passed through verbatim.
-  let reviewers: string[] = $state([]);
+  let reviewers: string[] = $state.raw([]);
   let revQuery = $state('');
-  let revSuggestions: Collaborator[] = $state([]);
+  let revSuggestions: Collaborator[] = $state.raw([]);
   let revLookupFailed = $state(false);
   /** Keyboard-highlighted suggestion (combobox active option). */
   let revActive = $state(0);
@@ -122,7 +123,8 @@
         .get<Collaborator[]>(`/repos/${repoId}/collaborators?q=${encodeURIComponent(q)}`)
         .then((list) => {
           if (!alive || seq !== revSeq) return;
-          revSuggestions = list.filter((c) => !reviewers.includes(c.name)).slice(0, 8);
+          const reviewerSet = new Set(reviewers);
+          revSuggestions = list.filter((c) => !reviewerSet.has(c.name)).slice(0, 8);
           revActive = 0;
         })
         .catch(() => {
@@ -154,7 +156,7 @@
       e.preventDefault();
       e.stopPropagation();
       revSuggestions = [];
-    } else if (e.key === 'Enter' && revQuery.trim() !== '') {
+    } else if (e.key === 'Enter' && !isImeComposing(e) && revQuery.trim() !== '') {
       e.preventDefault();
       addReviewer((revOpen ? revSuggestions[revActive]?.name : undefined) ?? revQuery);
     } else if (e.key === 'Backspace' && revQuery === '' && reviewers.length > 0) {
@@ -217,7 +219,12 @@
     draftElapsed = 0;
     draftCtl?.abort();
     const ctl = (draftCtl = new AbortController());
-    const tick = setInterval(() => (draftElapsed += 1), 1000);
+    const draftStartedAt = Date.now();
+    const tick = setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        draftElapsed = Math.floor((Date.now() - draftStartedAt) / 1000);
+      }
+    }, 1000);
     if (typeof draftTick !== 'undefined') {
       if (draftTick !== null) clearInterval(draftTick);
       draftTick = tick;

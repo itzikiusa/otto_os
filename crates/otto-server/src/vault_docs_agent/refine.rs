@@ -277,7 +277,7 @@ pub(super) async fn refine(
                 on_ready,
             )
             .await;
-            let _ = std::fs::remove_file(&done_path);
+            let _ = tokio::fs::remove_file(&done_path).await;
 
             // The turn is over either way — clear `running` + finish the
             // recorded turn (this task survives a client disconnect, so the

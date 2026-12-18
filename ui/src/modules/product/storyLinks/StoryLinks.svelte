@@ -57,12 +57,15 @@
     }
     rev++;
   }
+  let loadSeq = 0;
   async function load(): Promise<void> {
+    const seq = ++loadSeq;
     loadErr = '';
     try {
       const list = await api.get<Repo[]>('/git/repos');
+      if (seq !== loadSeq) return;
       repos = list.map((r) => ({ id: r.id, workspace_id: r.workspace_id, name: r.name, path: r.path, remote_url: r.remote_url }));
-    } catch (e) { loadErr = loadErrorText(e); }
+    } catch (e) { if (seq === loadSeq) loadErr = loadErrorText(e); }
   }
   void load();
 

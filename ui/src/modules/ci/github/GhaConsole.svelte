@@ -1,6 +1,7 @@
 <script module lang="ts">
   import type { GhaPin, GhaRunPage as GhaRunList, GhaRunView, GhaStatusResp } from '../../../lib/api/types';
   import type { WorkflowsState } from './ghaModel';
+  import { safeJsonParse } from '../../../lib/safeJson';
   // Page memory per connection (DESIGN §11 "Return to the CI page"): the
   // pane's data, the open workflow's runs and the last run read, so a return
   // paints at once and refreshes after.
@@ -98,7 +99,7 @@
   let runsError = $state('');
   let view = $state.raw<GhaRunView | null>(null);
   let viewError = $state('');
-  let dispatchFor = $state<{ repo: string; workflow: number; ref?: string } | null>(null);
+  let dispatchFor = $state.raw<{ repo: string; workflow: number; ref?: string } | null>(null);
   let reviewOpen = $state(false);
   /** Bumped after an action: the run is read again now (and followed while it runs). */
   let runNonce = $state(0);
@@ -188,7 +189,8 @@
   }
 
   // A repository's workflows are read when it is opened (all of them while the filter has text).
-  const wanted = $derived(q.trim() ? conn.repos : conn.repos.filter((r) => openRepos.includes(r) || r === sel?.repo));
+  const openRepoSet = $derived(new Set(openRepos));
+  const wanted = $derived(q.trim() ? conn.repos : conn.repos.filter((r) => openRepoSet.has(r) || r === sel?.repo));
   $effect(() => {
     const id = connId;
     const list = wanted;
@@ -266,7 +268,9 @@
     void runSig;
     void runNonce;
     if (!k) return;
-    const [id, repo, rid, attempt] = JSON.parse(k) as [string, string, number, number | null];
+    const parsed = safeJsonParse<[string, string, number, number | null] | null>(k, null);
+    if (!Array.isArray(parsed) || parsed.length < 4) return;
+    const [id, repo, rid, attempt] = parsed;
     untrack(() => {
       const m = memFor(id).view;
       if (view?.run.id !== rid) view = m?.key === k ? m.view : null;

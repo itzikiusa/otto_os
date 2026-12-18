@@ -494,6 +494,288 @@ fn cryptojs_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
     None
 }
 
+/// Deterministic, linear-time catastrophic backtracking (ReDoS, CWE-1333) detector for regex
+/// patterns. Detects:
+/// 1. Nested unbounded quantifiers: `(...+...)+`, `(...*...)+`, `(...+...)*`, `(...+...){n,}`
+///    (correctly ignoring escaped metacharacters and `[...]` character classes).
+/// 2. Overlapping alternation branches under an unbounded quantifier: `(a|aa)+`, `(\w|\w)*`.
+pub(crate) fn has_nested_quantifier_redos(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_char_class = false;
+    // Stack of open groups: (start_byte_of_group_body, contains_unbounded_quantifier).
+    let mut group_stack: Vec<(usize, bool)> = Vec::new();
+
+    let parse_quantifier = |pos: usize| -> Option<(usize, bool)> {
+        let &b = bytes.get(pos)?;
+        match b {
+            b'+' | b'*' => Some((pos + 1, true)),
+            b'{' => {
+                // Parse `{m}` or `{m,}` or `{m,n}`.
+                let mut j = pos + 1;
+                let m_start = j;
+                while j < len && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j == m_start {
+                    return None;
+                }
+                let m: u32 = pattern[m_start..j].parse().unwrap_or(0);
+                if bytes.get(j) == Some(&b'}') {
+                    // Fixed `{m}` is unbounded-like for outer nesting only if m >= 10.
+                    return Some((j + 1, m >= 10));
+                }
+                if bytes.get(j) != Some(&b',') {
+                    return None;
+                }
+                j += 1;
+                let n_start = j;
+                while j < len && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if bytes.get(j) != Some(&b'}') {
+                    return None;
+                }
+                let is_unbounded = j == n_start || {
+                    let n: u32 = pattern[n_start..j].parse().unwrap_or(0);
+                    n >= 10
+                };
+                Some((j + 1, is_unbounded))
+            }
+            _ => None,
+        }
+    };
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_char_class {
+            if b == b']' {
+                in_char_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'[' => {
+                in_char_class = true;
+                i += 1;
+            }
+            b'(' => {
+                // Skip optional group header `(?:`, `(?=`, `(?!`, `(?<=`, `(?<!`, `(?<name>`.
+                let mut body_start = i + 1;
+                if bytes.get(body_start) == Some(&b'?') {
+                    body_start += 1;
+                    if matches!(bytes.get(body_start), Some(b':' | b'=' | b'!')) {
+                        body_start += 1;
+                    } else if bytes.get(body_start) == Some(&b'<') {
+                        body_start += 1;
+                        if matches!(bytes.get(body_start), Some(b'=' | b'!')) {
+                            body_start += 1;
+                        } else {
+                            while body_start < len && bytes[body_start] != b'>' {
+                                body_start += 1;
+                            }
+                            if body_start < len {
+                                body_start += 1;
+                            }
+                        }
+                    }
+                }
+                group_stack.push((body_start, false));
+                i = body_start;
+            }
+            b')' => {
+                if let Some((body_start, inner_unbounded)) = group_stack.pop() {
+                    let body = &pattern[body_start..i];
+                    let after = i + 1;
+                    if let Some((next_i, outer_unbounded)) = parse_quantifier(after) {
+                        if outer_unbounded {
+                            if inner_unbounded || has_overlapping_alternation(body) {
+                                return true;
+                            }
+                            // Propagate unbounded quantifier up to any enclosing group.
+                            if let Some(parent) = group_stack.last_mut() {
+                                parent.1 = true;
+                            }
+                        }
+                        i = next_i;
+                        continue;
+                    } else if inner_unbounded {
+                        // Inner group had an unbounded quantifier; propagate to enclosing group.
+                        if let Some(parent) = group_stack.last_mut() {
+                            parent.1 = true;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            b'+' | b'*' | b'{' => {
+                if let Some((next_i, is_unbounded)) = parse_quantifier(i) {
+                    if is_unbounded {
+                        if let Some(top) = group_stack.last_mut() {
+                            top.1 = true;
+                        }
+                    }
+                    i = next_i;
+                    continue;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// Checks if a repeated group body like `a|aa` or `\w|\w` has top-level alternation branches
+/// where one branch is an exact prefix of another (causing exponential backtracking under `+`/`*`).
+fn has_overlapping_alternation(body: &str) -> bool {
+    if !body.contains('|') {
+        return false;
+    }
+    let mut branches: Vec<&str> = Vec::new();
+    let bytes = body.as_bytes();
+    let mut depth = 0i32;
+    let mut in_class = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'[' => in_class = true,
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'|' if depth == 0 => {
+                branches.push(&body[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    branches.push(&body[start..]);
+    if branches.len() < 2 {
+        return false;
+    }
+    for (idx, &a) in branches.iter().enumerate() {
+        if a.is_empty() {
+            continue;
+        }
+        for &b in branches.iter().skip(idx + 1) {
+            if b.is_empty() {
+                continue;
+            }
+            if a == b || a.starts_with(b) || b.starts_with(a) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// CWE-1333: Dynamic `new RegExp(tainted)` / `RegExp(tainted)` or static catastrophic-backtracking
+/// nested-quantifier regex patterns passed to `RegExp("([a-z]+)+")`.
+pub(super) fn redos_sink(
+    c: &Callee,
+    m: &str,
+    args: &[AbstractValue],
+    _raw: &str,
+) -> Option<FrameworkSinkHit> {
+    if m != "RegExp"
+        || !(c.bare() || (c.n() == 2 && c.root_in(&["window", "globalThis", "global"])))
+    {
+        return None;
+    }
+    if let Some(pat) = const_str(args.first()) {
+        if has_nested_quantifier_redos(pat) {
+            return hit(
+                "CWE-1333",
+                MASK_NONE,
+                "otto.verifier.js.redos",
+                "Regular expression contains nested quantifiers vulnerable to ReDoS.",
+                SinkArgScope::Unconditional,
+            );
+        }
+        return None;
+    }
+    hit(
+        "CWE-1333",
+        MASK_NONE,
+        "otto.verifier.js.redos",
+        "Tainted input passed to RegExp constructor risks Regular Expression Denial of Service (ReDoS).",
+        SinkArgScope::Index(0),
+    )
+}
+
+/// CWE-347: JWT flaws (`algorithms: ['none']` / `alg: 'none'`, hardcoded string literal secret in
+/// `jwt.sign` / `jwt.verify`). Unverified `jwt.decode` without `jwt.verify` is handled in
+/// `polyglot.rs` with enclosing-function context.
+pub(super) fn jwt_sink(
+    c: &Callee,
+    m: &str,
+    args: &[AbstractValue],
+    raw: &str,
+) -> Option<FrameworkSinkHit> {
+    let jwt_recv = c.root_in(&["jwt", "jsonwebtoken", "jose"]) || c.recv_lower().contains("jwt");
+    if !jwt_recv {
+        return None;
+    }
+    let sq = squash_ws(raw).to_ascii_lowercase();
+    if matches!(m, "verify" | "sign" | "jwtVerify") {
+        let alg_none = sq.contains("algorithms:['none'")
+            || sq.contains("algorithms:[\"none\"")
+            || sq.contains("'none']")
+            || sq.contains("\"none\"]")
+            || sq.contains(",'none'")
+            || sq.contains(",\"none\"")
+            || sq.contains("algorithm:'none'")
+            || sq.contains("algorithm:\"none\"")
+            || sq.contains("alg:'none'")
+            || sq.contains("alg:\"none\"");
+        if alg_none {
+            return hit(
+                "CWE-347",
+                MASK_NONE,
+                "otto.verifier.js.jwt-alg-none",
+                "JWT verification/signing permits the insecure 'none' algorithm.",
+                SinkArgScope::Unconditional,
+            );
+        }
+        if matches!(m, "sign" | "verify") {
+            if let Some(secret) = const_str(args.get(1)) {
+                if secret.len() >= 4 && !crate::secrets_scanner::is_placeholder_value(secret) {
+                    return hit(
+                        "CWE-347",
+                        MASK_NONE,
+                        "otto.verifier.js.jwt-hardcoded-secret",
+                        "Hardcoded string literal secret passed to jwt.sign/jwt.verify.",
+                        SinkArgScope::Unconditional,
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
 /// CWE-502 (`node-serialize`, `js-yaml` unsafe schema), CWE-643 (`xpath`), CWE-611 (`libxmljs`
 /// with `noent: true`), CWE-90 (`ldapjs` search filter/base injection).
 pub(super) fn misc_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {

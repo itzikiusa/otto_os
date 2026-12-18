@@ -131,7 +131,7 @@ export function readingRuns(t: Terminal, limit: number, styled = true) {
     for (let x = 0; x < end; x++) {
       const c = row.getCell(x, cell);
       if (!c?.getWidth()) continue;
-      const text = c.isInvisible() ? ' '.repeat(c.getWidth()) : c.getChars() || ' ';
+      const text = c.isInvisible() ? ' '.repeat(Math.max(0, c.getWidth())) : c.getChars() || ' ';
       append(styled && runs.length < 2000 ? attributes(c, theme) : '', text);
     }
   }

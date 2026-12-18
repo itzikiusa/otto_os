@@ -74,6 +74,32 @@ fn db_error(e: impl fmt::Display) -> EngineError {
     EngineError::Internal(e.to_string())
 }
 
+/// Zero-allocation byte counter that aborts serialization immediately once
+/// `limit` bytes are exceeded.
+struct BoundedCounter {
+    len: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for BoundedCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(buf.len());
+        if self.len > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "Dataset exceeds 1 MiB.",
+            ));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn validate_run(options: &StartApiAutomationRunReq, step_count: usize) -> Result<(), String> {
     if step_count == 0 {
         return Err("Add at least one saved request before running.".into());
@@ -81,12 +107,16 @@ pub fn validate_run(options: &StartApiAutomationRunReq, step_count: usize) -> Re
     if step_count.saturating_mul(options.dataset.len().max(1)) > 1000 {
         return Err("A run supports at most 1000 request executions across dataset rows.".into());
     }
-    if serde_json::to_vec(&options.dataset)
-        .map_err(|e| e.to_string())?
-        .len()
-        > 1024 * 1024
-    {
-        return Err("Dataset exceeds 1 MiB.".into());
+    let mut counter = BoundedCounter {
+        len: 0,
+        limit: 1024 * 1024,
+        exceeded: false,
+    };
+    if let Err(e) = serde_json::to_writer(&mut counter, &options.dataset) {
+        if counter.exceeded {
+            return Err("Dataset exceeds 1 MiB.".into());
+        }
+        return Err(e.to_string());
     }
     Ok(())
 }
@@ -255,7 +285,7 @@ pub async fn start_run(
                 {
                     *text = api_secrets::scrub_str(text, &secret_values);
                 }
-                let hist_resp = serde_json::to_value(&result).expect("serializable step");
+                let hist_resp = serde_json::to_value(&result).unwrap_or(Value::Null);
                 let (inserted, appended) = tokio::join!(
                     api.insert_history(NewApiHistory {
                         workspace_id: wid.clone(), method: request.method.clone(), url: api_secrets::scrub_str(&request.url, &secret_values),
@@ -935,5 +965,25 @@ mod tests {
         eprintln!(
             "I4C-4 start_run (20 steps): BEFORE 20 XPCs + 21 DB ops -> AFTER {xpcs} XPCs + {ops_after} DB ops"
         );
+    }
+
+    #[test]
+    fn validate_run_enforces_dataset_cap_without_panic() {
+        let mut big = serde_json::Map::new();
+        big.insert("blob".into(), Value::String("a".repeat(1_100_000)));
+        let req = StartApiAutomationRunReq {
+            dataset: vec![big],
+            ..Default::default()
+        };
+        let err = validate_run(&req, 1).unwrap_err();
+        assert!(err.contains("1 MiB"), "unexpected error: {err}");
+
+        let mut small = serde_json::Map::new();
+        small.insert("k".into(), Value::String("v".into()));
+        let req = StartApiAutomationRunReq {
+            dataset: vec![small],
+            ..Default::default()
+        };
+        assert!(validate_run(&req, 1).is_ok());
     }
 }

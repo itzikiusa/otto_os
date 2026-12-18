@@ -70,14 +70,10 @@ pub fn load(path: &Path) -> Registry {
         .unwrap_or_default()
 }
 
-/// Atomic save: write a sibling temp file, then rename over the target.
+/// Atomic save: stream pretty JSON into a `create_new` sibling temp file,
+/// `sync_all`, then rename over the target.
 pub fn save(path: &Path, reg: &Registry) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(reg).unwrap_or_default())?;
-    fs::rename(&tmp, path)
+    crate::fs_atomic::write_atomic_json_pretty(path, reg, None)
 }
 
 /// Clamp a frame onto the available monitors (each `(x, y, w, h)` in physical
@@ -981,5 +977,34 @@ mod tests {
             .collect();
         allowed.sort_unstable();
         assert_eq!(allowed, ["http://*", "https://*", "mailto:*"]);
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("otto-windows-atomic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("windows.json");
+        let reg = Registry {
+            next_id: 2,
+            windows: vec![WinFrame {
+                label: "main".into(),
+                x: 100,
+                y: 200,
+                w: 1280,
+                h: 800,
+                fullscreen: false,
+            }],
+        };
+        save(&path, &reg).expect("atomic save succeeds");
+        let loaded = load(&path);
+        assert_eq!(loaded, reg);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

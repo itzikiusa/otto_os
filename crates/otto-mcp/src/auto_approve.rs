@@ -240,9 +240,10 @@ pub fn rules_covering_tool(rules: &[McpAutoApproveRule], short: &str) -> Vec<Val
 /// the approval prompt for a capability already granted. Calls remain audited
 /// (`auto_approved`, naming the rule).
 pub fn approval_exempt_tools(rules: &[McpAutoApproveRule]) -> Vec<String> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut out: Vec<String> = Vec::new();
     for r in rules.iter().filter(|r| is_active_catalog_toggle(r)) {
-        if !out.contains(&r.target) {
+        if seen.insert(r.target.as_str()) {
             out.push(r.target.clone());
         }
     }

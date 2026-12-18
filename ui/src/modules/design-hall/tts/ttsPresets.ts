@@ -1,3 +1,5 @@
+import { getCollator } from '../../../lib/intlCache.ts';
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // Pure TTS Studio helpers: game-dev character voice presets (stored per
 // workspace in localStorage) and multi-line dialogue script parsing
 // (`CHARACTER: line` → speaker + text pairs). Unit-tested in ui/unit/ttsStudio.test.ts.
@@ -72,7 +74,7 @@ export function loadCharacterPresets(workspaceId: string | null): CharacterVoice
   try {
     const raw = localStorage.getItem(`${STORAGE_PREFIX}${workspaceId}`);
     if (!raw) return DEFAULT_CHARACTER_PRESETS.map((p) => ({ ...p }));
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = safeJsonParse<unknown>(raw, null);
     if (!Array.isArray(parsed) || parsed.length === 0) return DEFAULT_CHARACTER_PRESETS.map((p) => ({ ...p }));
     return parsed.filter(
       (x): x is CharacterVoicePreset =>
@@ -158,7 +160,7 @@ export function resolveVoiceId(voices: readonly VoiceLike[], wanted: string | nu
   return (voices.find((v) => v.id === wanted) ?? voices.find((v) => v.id.startsWith(`${wanted} (`)))?.id ?? null;
 }
 
-const TTS_COLLATOR = new Intl.Collator();
+const TTS_COLLATOR = getCollator();
 
 /** The voice picker's `<optgroup>`s: voices grouped by locale (A–Z), names
  *  A–Z inside a group; voices without a locale come last under ''. */

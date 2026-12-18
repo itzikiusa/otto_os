@@ -55,7 +55,7 @@ fn room_name(raw: &str) -> Result<&str, ApiError> {
     if name.is_empty() {
         return Err(ApiError(Error::Invalid("name is required".into())));
     }
-    if name.chars().count() > MAX_ROOM_NAME_CHARS {
+    if name.chars().nth(MAX_ROOM_NAME_CHARS).is_some() {
         return Err(ApiError(Error::Invalid(format!(
             "room name is longer than {MAX_ROOM_NAME_CHARS} characters"
         ))));

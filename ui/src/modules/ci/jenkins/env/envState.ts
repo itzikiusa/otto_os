@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../../lib/safeJson.ts';
 // Kept state of the build page's Environments tab (DESIGN §6 "Other tabs":
 // the two rows compared, the releases filter; plus the source card's kind and
 // the tab's scroll), per connection + job and per window. In memory for an
@@ -33,7 +34,7 @@ function loaded(): Map<string, EnvViewState> {
   if (mem) return mem;
   mem = new Map();
   try {
-    const raw = JSON.parse(lsGet(winKey(KEY)) ?? '{}') as Record<string, Partial<EnvViewState>>;
+    const raw = safeJsonParse<Record<string, Partial<EnvViewState>>>(lsGet(winKey(KEY)), {});
     const cutoff = Date.now() - MAX_AGE_MS;
     for (const [k, s] of Object.entries(raw)) {
       if (s && typeof s === 'object' && (s.at ?? 0) >= cutoff) mem.set(k, { ...fresh(), ...s });

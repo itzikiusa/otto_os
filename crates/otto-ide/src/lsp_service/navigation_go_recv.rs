@@ -251,13 +251,19 @@ fn go_local_var_regexes(var_name: &str) -> GoLocalVarRegexPair {
         }
     }
     let esc = regex::escape(var_name);
-    let ext_re = regex::Regex::new(&format!(
+    let ext_re = regex::RegexBuilder::new(&format!(
         r"\b{esc}\s+\*?[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\b|\b{esc}(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)?\s*:?=\s*&?[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\b"
     ))
+    .size_limit(1 << 20)
+    .dfa_size_limit(1 << 20)
+    .build()
     .ok();
-    let local_re = regex::Regex::new(&format!(
+    let local_re = regex::RegexBuilder::new(&format!(
         r"(?:^\s*{esc}\s+\*?([A-Z][A-Za-z0-9_]*)\b|\bvar\s+{esc}\s+\*?([A-Z][A-Za-z0-9_]*)\b|\b{esc}\s*:=\s*&?([A-Z][A-Za-z0-9_]*)\s*\{{|\(\s*{esc}\s+\*?([A-Z][A-Za-z0-9_]*)\b)"
     ))
+    .size_limit(1 << 20)
+    .dfa_size_limit(1 << 20)
+    .build()
     .ok();
     let pair = (ext_re, local_re);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());

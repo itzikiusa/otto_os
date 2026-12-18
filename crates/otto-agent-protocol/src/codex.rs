@@ -1734,8 +1734,7 @@ impl StructuredDriver for CodexDriver {
     }
 
     fn snapshot_state_raw(&self) -> Box<serde_json::value::RawValue> {
-        serde_json::value::to_raw_value(self)
-            .unwrap_or_else(|_| serde_json::value::RawValue::from_string("null".into()).unwrap())
+        serde_json::value::to_raw_value(self).unwrap_or_default()
     }
 
     fn restore_state(&mut self, state: &Value) -> Result<(), DriverError> {

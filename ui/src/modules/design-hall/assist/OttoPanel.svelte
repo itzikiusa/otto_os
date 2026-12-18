@@ -106,11 +106,11 @@
   let text = $state('');
   let applying = $state<string | null>(null);
   /** version id → reason label (this person's 👎 on a variant). */
-  let rejected = $state<Record<string, string>>({});
+  let rejected = $state.raw<Record<string, string>>({});
   let dismissed = $state<Set<string>>(new Set());
   let keptCurrent = $state<Set<string>>(new Set());
   let appliedNote = $state<string | null>(null);
-  let ruleTexts = $state<Record<string, string>>({});
+  let ruleTexts = $state.raw<Record<string, string>>({});
   /** Findings a fix turn was started for (posted as `a11y_fix` when it lands). */
   const pendingFix = new Map<string, Finding[]>();
 
@@ -335,7 +335,7 @@
     });
   }
   function onComposerKey(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       sendText();
     }
@@ -343,7 +343,7 @@
 
   // ── Findings / conflicts ──────────────────────────────────────────────────
   function dismiss(turn: DesignAssistTurn, f: Finding): void {
-    dismissed = new Set([...dismissed, `${turn.turn_id}:${f.index}`]);
+    dismissed = new Set(dismissed).add(`${turn.turn_id}:${f.index}`);
     recordDismissFindingSignal(artifact.id, turn, f);
   }
 
@@ -450,7 +450,7 @@
     void thread.length;
     void running?.status;
     const el = threadEl;
-    if (el) requestAnimationFrame(() => (el.scrollTop = el.scrollHeight));
+    if (el) { const raf = requestAnimationFrame(() => { el.scrollTop = el.scrollHeight; }); return () => cancelAnimationFrame(raf); }
   });
 
   const placeholder = $derived(sel ? 'Ask Otto to change the selected section…' : 'Ask Otto to change this design…');

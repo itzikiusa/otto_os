@@ -65,7 +65,7 @@
   const binary = $derived(k === 'image' || k === 'pdf');
   // Large JSON documents require an explicit render click so live typing pauses
   // don't repeatedly parse a huge object graph on the main thread.
-  let manualJson = $state<{ path: string; text: string } | null>(null);
+  let manualJson = $state.raw<{ path: string; text: string } | null>(null);
   const jsonPaused = $derived(
     k === 'json' &&
       text.length > PREVIEW_LARGE_JSON_CHARS &&
@@ -105,8 +105,12 @@
         let url = u;
         if (kk === 'pdf') {
           // Re-type the bytes: the frame only ever renders them as a PDF.
-          const bytes = await (await fetch(u)).blob();
-          if (u.startsWith('blob:')) URL.revokeObjectURL(u);
+          let bytes: Blob;
+          try {
+            bytes = await (await fetch(u)).blob();
+          } finally {
+            if (u.startsWith('blob:')) URL.revokeObjectURL(u);
+          }
           url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
         }
         if (!live) {

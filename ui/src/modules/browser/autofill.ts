@@ -87,7 +87,7 @@ export function buildFillScript(domain: string, username: string, password: stri
     'var proto = typeof HTMLInputElement !== \'undefined\' && HTMLInputElement.prototype;' +
     'var desc = proto && Object.getOwnPropertyDescriptor(proto, \'value\');' +
     'if (desc && typeof desc.set === \'function\') { desc.set.call(el, v); applied = true; }' +
-    '} catch (_) {}' +
+    '} catch (_) { /* fall back to direct el.value assignment */ }' +
     'if (!applied) el.value = v;' +
     "el.dispatchEvent(new Event('input', {bubbles: true}));" +
     "el.dispatchEvent(new Event('change', {bubbles: true}));" +

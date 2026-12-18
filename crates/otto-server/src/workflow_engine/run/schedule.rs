@@ -553,7 +553,11 @@ async fn run_attempts(
                         board.publish(cx, idx, st).await;
                     }
                 }
-                () = async { unpark.as_mut().expect("guarded").await }, if unpark.is_some() => {
+                () = async {
+                    if let Some(fut) = unpark.as_mut() {
+                        fut.await;
+                    }
+                }, if unpark.is_some() => {
                     unpark = None;
                 }
                 () = tokio::time::sleep_until(tokio::time::Instant::from_std(

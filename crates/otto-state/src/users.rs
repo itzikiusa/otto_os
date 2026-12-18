@@ -111,11 +111,14 @@ impl UsersRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<User> {
-        let r = sqlx::query("SELECT * FROM users WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("user"))?;
+        let r = sqlx::query(
+            "SELECT id, username, display_name, is_root, disabled, created_at \
+             FROM users WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("user"))?;
         row_to_user(&r)
     }
 
@@ -156,11 +159,14 @@ impl UsersRepo {
     }
 
     pub async fn get_by_username(&self, username: &str) -> Result<UserRecord> {
-        let r = sqlx::query("SELECT * FROM users WHERE username = ?")
-            .bind(username)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("user"))?;
+        let r = sqlx::query(
+            "SELECT id, username, display_name, is_root, disabled, created_at, password_hash \
+             FROM users WHERE username = ?",
+        )
+        .bind(username)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("user"))?;
         Ok(UserRecord {
             password_hash: r.get("password_hash"),
             user: row_to_user(&r)?,
@@ -177,10 +183,13 @@ impl UsersRepo {
     }
 
     pub async fn list(&self) -> Result<Vec<User>> {
-        let rows = sqlx::query("SELECT * FROM users ORDER BY created_at")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("users"))?;
+        let rows = sqlx::query(
+            "SELECT id, username, display_name, is_root, disabled, created_at \
+             FROM users ORDER BY created_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("users"))?;
         rows.iter().map(row_to_user).collect()
     }
 

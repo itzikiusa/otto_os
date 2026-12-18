@@ -4,6 +4,7 @@
 // URLs, titles, log lines or errors. Anything not on this list is dropped at
 // the door, so a source cannot widen what a recording keeps.
 
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 /** A module visit. Incidental: shown in review, removed from the draft. */
 export type NavigateAction = { kind: 'navigate'; module: string };
 /** A Jenkins build opened in the CI console (controller id, job, number). */
@@ -134,10 +135,8 @@ export function draftKey(user: string, workspace: string): string {
 /** Parse a stored recording; anything unexpected is dropped, never trusted. */
 export function storedOf(raw: string | null): StoredRecording | null {
   if (!raw) return null;
-  let v: unknown;
-  try { v = JSON.parse(raw); } catch { return null; }
-  if (!v || typeof v !== 'object') return null;
-  const r = v as Record<string, unknown>;
+  const r = safeJsonParseObject<Record<string, unknown>>(raw, {});
+  if (Object.keys(r).length === 0) return null;
   if (r.v !== DRAFT_VERSION || !positive(r.recordedAt) || !Array.isArray(r.actions)) return null;
   const actions = r.actions.slice(0, MAX_ACTIONS).map(actionOf).filter((a): a is RecordedAction => !!a);
   return actions.length ? { v: DRAFT_VERSION, recordedAt: r.recordedAt, actions } : null;

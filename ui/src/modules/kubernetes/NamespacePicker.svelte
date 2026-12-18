@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
+  import { effectiveCssZoom } from '../../lib/anchorPlace';
   // Namespace combobox: type to filter, "All namespaces" pinned first, arrow
   // keys + Enter/Esc. The popup is `position: fixed`, CLAMPED into the viewport
   // and height-capped (scrolls) so a cluster with hundreds of namespaces stays
@@ -51,30 +53,35 @@
 
   function place(): void {
     if (!inputEl) return;
+    const z = effectiveCssZoom(inputEl);
     const r = inputEl.getBoundingClientRect();
     const pad = 8;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const width = Math.max(220, Math.min(360, r.width));
-    const left = Math.max(pad, Math.min(r.left, vw - width - pad));
-    const below = vh - r.bottom - pad;
+    const vw = window.innerWidth / z;
+    const vh = window.innerHeight / z;
+    const rLeft = r.left / z;
+    const rTop = r.top / z;
+    const rBottom = r.bottom / z;
+    const rWidth = r.width / z;
+    const width = Math.max(220, Math.min(360, rWidth));
+    const left = Math.max(pad, Math.min(rLeft, Math.max(pad, vw - width - pad)));
+    const below = vh - rBottom - pad;
     // Prefer below; if there's more room above, open upward but keep it capped
     // and INSIDE the viewport (never a negative top).
-    const above = r.top - pad;
+    const above = rTop - pad;
     const wantH = 320;
     let top: number;
     let maxH: number;
     if (below >= Math.min(wantH, 160) || below >= above) {
-      top = r.bottom + 4;
+      top = rBottom + 4;
       maxH = Math.max(120, Math.min(wantH, below - 4));
     } else {
       maxH = Math.max(120, Math.min(wantH, above - 4));
-      top = Math.max(pad, r.top - 4 - maxH);
+      top = Math.max(pad, rTop - 4 - maxH);
     }
     // The 120px floor can still overrun a short window — keep the whole popup
     // on screen (and never above the top edge).
-    maxH = Math.min(maxH, vh - 2 * pad);
-    top = Math.max(pad, Math.min(top, vh - pad - maxH));
+    maxH = Math.max(40, Math.min(maxH, vh - 2 * pad));
+    top = Math.max(pad, Math.min(top, Math.max(pad, vh - pad - maxH)));
     pos = { top, left, width, maxH };
   }
 
@@ -113,7 +120,7 @@
   }
 
   function onKey(e: KeyboardEvent): void {
-    if (!open && (e.key === 'ArrowDown' || e.key === 'Enter')) {
+    if (!open && (e.key === 'ArrowDown' || (e.key === 'Enter' && !isImeComposing(e)))) {
       e.preventDefault();
       void show();
       return;

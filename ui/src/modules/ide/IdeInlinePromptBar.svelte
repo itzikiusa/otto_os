@@ -79,16 +79,20 @@
     }
   }
 
+  let handoffRaf = 0;
+  $effect(() => () => { if (handoffRaf) { cancelAnimationFrame(handoffRaf); handoffRaf = 0; } });
   function handoffToChat(): void {
     pickerOpen = false;
     ideAgent.handoffInlineToChat();
+    if (handoffRaf) cancelAnimationFrame(handoffRaf);
     let tries = 0;
     const step = (): void => {
+      handoffRaf = 0;
       const el = document.querySelector<HTMLElement>('[data-testid="ide-agent-composer"]');
       if (el) el.focus();
-      else if (++tries < 15) requestAnimationFrame(step);
+      else if (++tries < 15) handoffRaf = requestAnimationFrame(step);
     };
-    requestAnimationFrame(step);
+    handoffRaf = requestAnimationFrame(step);
   }
 </script>
 

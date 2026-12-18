@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { getDateTimeFormat, getNumberFormat } from '../../lib/intlCache';
+  import { safeJsonParse } from '../../lib/safeJson';
   import { rowMenu } from '../../lib/rowMenu';
   import Badge from '../../lib/components/Badge.svelte';
   import { plural } from '../../lib/plural';
@@ -64,7 +66,7 @@
   let selectedUrl = $state<string | null>(null);
   const selected = $derived(queues?.find((q) => q.url === selectedUrl) ?? null);
   const attrs = $derived(selectedUrl ? (aws.sqsAttrs[selectedUrl] ?? null) : null);
-  let attrStatus = $state<Record<string, { loading: boolean; error: string }>>({});
+  let attrStatus = $state.raw<Record<string, { loading: boolean; error: string }>>({});
   const selectedAttrState = $derived(selectedUrl ? (attrStatus[selectedUrl] ?? null) : null);
   const attrMgr = new SqsAttrManager({
     fetch: (id, url, rg) => awsApi.sqsAttributes(id, url, rg || undefined, aws.inventorySignal(id)),
@@ -257,11 +259,7 @@
   }
 
   function parsedBody(m: SqsMessage): unknown {
-    try {
-      return JSON.parse(m.body);
-    } catch {
-      return undefined;
-    }
+    return safeJsonParse<unknown>(m.body, undefined);
   }
 
   // ── send ──
@@ -269,8 +267,8 @@
   let sendDelay = $state(0);
   let sendGroup = $state('');
   let sendDedup = $state('');
-  const SQS_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
-  const SQS_INT_FMT = new Intl.NumberFormat();
+  const SQS_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const SQS_INT_FMT = getNumberFormat();
   function fmtSqsTs(raw: string | undefined): string {
     if (!raw) return '';
     const d = new Date(Number(raw));

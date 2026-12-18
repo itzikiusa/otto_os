@@ -288,6 +288,7 @@ impl Job<'_> {
                 relevance: None,
                 mitigation_reason: None,
                 reachability: None,
+                suppressions: Vec::new(),
             },
         });
     }

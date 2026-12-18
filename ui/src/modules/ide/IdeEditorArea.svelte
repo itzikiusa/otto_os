@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createRafCoalescer } from '../../lib/rafCoalesce';
   import { projectSecurity } from './security/projectSecurity.svelte';
   import { onScratches } from './shell/ideScratches.svelte';
   import { ideGoOpt } from './goopt/ideGoOptState.svelte';
@@ -49,9 +50,9 @@
   import type { ideGit as IdeGitSingleton } from './git/ideGitController.svelte';
   import type { IdeGutterHunk } from './git/ideGutterHunks';
   import type { IdeOutlineNode } from './editor/ideLangAnalyzer';
-  let langAnalyzerMod = $state<typeof import('./editor/ideLangAnalyzer') | null>(null);
-  let gutterHunksMod = $state<typeof import('./git/ideGutterHunks') | null>(null);
-  let liveGit = $state<typeof IdeGitSingleton | null>(null);
+  let langAnalyzerMod = $state.raw<typeof import('./editor/ideLangAnalyzer') | null>(null);
+  let gutterHunksMod = $state.raw<typeof import('./git/ideGutterHunks') | null>(null);
+  let liveGit = $state.raw<typeof IdeGitSingleton | null>(null);
   const fastDocKind = (filePath: string, language?: string): string =>
     fastIdeDocKind(filePath, language, langAnalyzerMod?.detectIdeDocKind);
 
@@ -86,8 +87,8 @@
   let everMountedEditor = false;
   let structureOpen = $state(false);
   let clipboardModalOpen = $state(false);
-  let bpEditor = $state<{ path: string; line: number; x: number; y: number } | null>(null);
-  let hunkPopover = $state<{ path: string; hunkIndex: number; x: number; y: number } | null>(null);
+  let bpEditor = $state.raw<{ path: string; line: number; x: number; y: number } | null>(null);
+  let hunkPopover = $state.raw<{ path: string; hunkIndex: number; x: number; y: number } | null>(null);
   let intentionState = $state<{
     path: string; line: number; col: number; x: number; y: number; symbol?: string;
     manifestDep: CmIdeDepsMod.IdeDepItem | null;
@@ -352,13 +353,17 @@
   $effect(() => { ide.registerEditorHandle('primary', primaryEditorRef ? toIdeEditorHandle(primaryEditorRef) : null); return () => ide.registerEditorHandle('primary', null); });
   $effect(() => { ide.registerEditorHandle('split', splitEditorRef ? toIdeEditorHandle(splitEditorRef) : null); return () => ide.registerEditorHandle('split', null); });
 
+  let focusAgentRaf = 0;
+  $effect(() => () => { if (focusAgentRaf) { cancelAnimationFrame(focusAgentRaf); focusAgentRaf = 0; } });
   function focusAgentComposer(): void {
+    if (focusAgentRaf) cancelAnimationFrame(focusAgentRaf);
     let tries = 0;
     const step = (): void => {
+      focusAgentRaf = 0;
       const el = document.querySelector<HTMLElement>('[data-testid="ide-agent-composer"]');
-      if (el) el.focus(); else if (++tries < 12) requestAnimationFrame(step);
+      if (el) el.focus(); else if (++tries < 12) focusAgentRaf = requestAnimationFrame(step);
     };
-    requestAnimationFrame(step);
+    focusAgentRaf = requestAnimationFrame(step);
   }
 
   async function saveWithOptionalFormat(targetPath: string): Promise<void> {
@@ -424,9 +429,10 @@
     if (!el || typeof ResizeObserver === 'undefined') { narrowSplit = false; return; }
     const update = () => { narrowSplit = isSplitVertical(el, ide.splitDirection, ideLayout.stack); };
     update();
-    const ro = new ResizeObserver(update);
+    const scheduleUpdate = createRafCoalescer(update);
+    const ro = new ResizeObserver(scheduleUpdate);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => { scheduleUpdate.cancel(); ro.disconnect(); };
   });
   const effectiveSplitDown = $derived(ide.splitDirection === 'down' || ideLayout.stack || narrowSplit);
 

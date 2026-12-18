@@ -68,7 +68,14 @@ impl SkillReviewsRepo {
             .begin()
             .await
             .map_err(dberr("begin skill review recovery"))?;
-        let rows = sqlx::query("SELECT * FROM skill_reviews WHERE status = 'running' OR EXISTS (SELECT 1 FROM json_each(agents_json) WHERE json_extract(value, '$.status') IN ('pending','running','waiting')) OR json_extract(fix_json, '$.status') IN ('pending','running','waiting')")
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, skill_name, skill_source, status, agent_mode, instructions, \
+                    agents_json, fix_json, static_json, summary_json, error, created_at, updated_at \
+             FROM skill_reviews \
+             WHERE status = 'running' \
+                OR EXISTS (SELECT 1 FROM json_each(agents_json) WHERE json_extract(value, '$.status') IN ('pending','running','waiting')) \
+                OR json_extract(fix_json, '$.status') IN ('pending','running','waiting')",
+        )
             .fetch_all(&mut *tx).await.map_err(dberr("read interrupted skill reviews"))?;
         let count = rows.len() as u64;
         struct RecoveryRow {
@@ -216,7 +223,11 @@ impl SkillReviewsRepo {
 
     /// Fetch one review by id.
     pub async fn get(&self, id: &Id) -> Result<SkillReview> {
-        let row = sqlx::query("SELECT * FROM skill_reviews WHERE id = ?")
+        let row = sqlx::query(
+            "SELECT id, workspace_id, skill_name, skill_source, status, agent_mode, instructions, \
+                    agents_json, fix_json, static_json, summary_json, error, created_at, updated_at \
+             FROM skill_reviews WHERE id = ?",
+        )
             .bind(id)
             .fetch_optional(&self.pool)
             .await
@@ -228,7 +239,9 @@ impl SkillReviewsRepo {
     /// All reviews for a workspace, newest first.
     pub async fn list(&self, workspace_id: &Id) -> Result<Vec<SkillReview>> {
         let rows = sqlx::query(
-            "SELECT * FROM skill_reviews WHERE workspace_id = ? ORDER BY created_at DESC",
+            "SELECT id, workspace_id, skill_name, skill_source, status, agent_mode, instructions, \
+                    agents_json, fix_json, static_json, summary_json, error, created_at, updated_at \
+             FROM skill_reviews WHERE workspace_id = ? ORDER BY created_at DESC",
         )
         .bind(workspace_id)
         .fetch_all(&self.pool)

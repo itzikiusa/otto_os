@@ -44,7 +44,8 @@
   const items = $derived((production.plan?.items ?? []).filter((i) => i.enabled));
   // A person standing in the scene while its skeleton is still coming (`made: "mesh"`) is there too.
   const inScene = (i: ProductionItem) => i.status === 'done' || i.made === 'mesh';
-  const made = (id: string | undefined) => !id || items.some((i) => i.id === id && inScene(i));
+  const inSceneIds = $derived(new Set(items.filter(inScene).map((i) => i.id)));
+  const made = (id: string | undefined) => !id || inSceneIds.has(id);
   // A line whose speaker wasn't made isn't offered (no growl without a monster).
   const voices = $derived(items.filter((i) => i.kind === 'voice_line' && i.status === 'done' && i.result?.clip_id && made(i.details?.speaker)));
   const sounds = $derived(items.filter((i) => i.kind === 'sound' || i.kind === 'music'));
@@ -53,7 +54,10 @@
   const pieces = $derived(items.filter((i) => i.kind === 'character' || i.kind === 'object'));
   // While it is being made, a person already in the scene whose skeleton is still coming is in the picture too.
   const models = $derived(pieces.filter((i) => i.result?.artifact_id && (inScene(i) || (making && i.status === 'working'))));
-  const missing = $derived(pieces.filter((i) => !models.includes(i)));
+  const missing = $derived.by(() => {
+    const modelSet = new Set(models);
+    return pieces.filter((i) => !modelSet.has(i));
+  });
   const title = $derived(production.plan?.title || 'My scene');
   /** What is still coming while it is being made (the pieces, voices and sounds not made yet). */
   const coming = $derived(making ? items.filter((i) => (i.status === 'waiting' && i.made !== 'mesh') || i.status === 'working') : []);

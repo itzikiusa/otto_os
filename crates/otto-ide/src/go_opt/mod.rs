@@ -183,17 +183,18 @@ pub fn plan_modules(roots: &[PathBuf], paths: &[String]) -> Result<Vec<ModulePla
             )));
         };
         let pattern = pattern_for(&module, &dir, !is_file);
-        let plan = match plans.iter_mut().position(|p| p.dir == module) {
-            Some(i) => &mut plans[i],
+        let plan_idx = match plans.iter().position(|p| p.dir == module) {
+            Some(i) => i,
             None => {
                 plans.push(ModulePlan {
                     dir: module,
                     patterns: Vec::new(),
                     files: Some(Vec::new()),
                 });
-                plans.last_mut().expect("just pushed")
+                plans.len() - 1
             }
         };
+        let plan = &mut plans[plan_idx];
         if !plan.patterns.contains(&pattern) {
             plan.patterns.push(pattern);
         }
@@ -238,7 +239,8 @@ pub async fn run_go(
         .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     crate::target::ssh_exec::run_command_bounded_with_caps(
         cmd,
         None,
@@ -262,10 +264,7 @@ pub fn tail(text: &str, max: usize) -> String {
     if t.len() <= max {
         return t.to_string();
     }
-    let mut cut = t.len() - max;
-    while !t.is_char_boundary(cut) {
-        cut += 1;
-    }
+    let cut = t.ceil_char_boundary(t.len().saturating_sub(max));
     format!("…{}", &t[cut..])
 }
 

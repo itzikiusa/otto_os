@@ -6,6 +6,7 @@
   // Esc, an outside click and Close return focus to the strip.
   import { untrack } from 'svelte';
   import { dialogFocus } from '../../../lib/dialogFocus';
+  import { effectiveCssZoom, measureNaturalPanelSize } from '../../../lib/anchorPlace';
   import { ui } from '../../../lib/stores/ui.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
@@ -43,11 +44,13 @@
   let maxH = $state(320);
 
   function updatePlacement(): void {
+    const z = effectiveCssZoom(el ?? anchor);
     const r = anchor.getBoundingClientRect();
+    const naturalH = el ? measureNaturalPanelSize(el).height : 0;
     const placed = computePopoverPlacement(
-      { left: r.left, top: r.top, bottom: r.bottom },
-      { width: window.innerWidth, height: window.innerHeight },
-      el?.offsetHeight ?? 0,
+      { left: r.left / z, top: r.top / z, bottom: r.bottom / z },
+      { width: window.innerWidth / z, height: window.innerHeight / z },
+      naturalH,
       W,
     );
     x = placed.x;

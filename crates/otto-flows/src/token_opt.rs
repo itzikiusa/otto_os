@@ -431,22 +431,21 @@ pub(crate) async fn context_file(
         (dir.join(".gitignore"), "*\n".to_string()),
         (path.clone(), body),
     ] {
-        // Replace, never follow, a link left in the folder.
-        let _ = tokio::fs::remove_file(&file).await;
-        tokio::fs::write(&file, body).await.map_err(internal)?;
+        // Atomic rename replaces (never follows) any symlink left in the folder.
+        otto_core::fs_atomic::write_atomic_async(&file, body.as_bytes())
+            .await
+            .map_err(internal)?;
     }
-    let index: String = items
-        .iter()
-        .map(|item| {
-            let id = item[key]
-                .as_str()
-                .map_or_else(|| item[key].to_string(), str::to_string);
-            format!(
-                "\n{id}. {}",
-                clip(item["title"].as_str().unwrap_or_default(), 120)
-            )
-        })
-        .collect();
+    let mut index = String::with_capacity(items.len() * 48);
+    for item in items {
+        use std::fmt::Write as _;
+        let title = clip(item["title"].as_str().unwrap_or_default(), 120);
+        if let Some(id) = item[key].as_str() {
+            let _ = write!(index, "\n{id}. {title}");
+        } else {
+            let _ = write!(index, "\n{}. {title}", item[key]);
+        }
+    }
     Ok(format!(
         "{} item(s); read the whole file {} (a JSON array, every field) before answering. Index:{index}",
         items.len(),

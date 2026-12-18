@@ -314,6 +314,13 @@ pub async fn set_pin(
 
 /// `name` holds a word of `pattern` (comma-separated, case-insensitive).
 pub fn is_prod(pattern: &str, name: &str) -> bool {
+    if name.is_ascii() && pattern.is_ascii() {
+        let nb = name.as_bytes();
+        return pattern.split(',').map(str::trim).any(|w| {
+            let wb = w.as_bytes();
+            !wb.is_empty() && nb.windows(wb.len()).any(|win| win.eq_ignore_ascii_case(wb))
+        });
+    }
     let name = name.to_lowercase();
     pattern
         .split(',')

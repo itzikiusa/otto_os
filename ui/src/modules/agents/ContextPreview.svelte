@@ -32,7 +32,7 @@
   }
   let { wsId, provider, overrides = {} }: Props = $props();
 
-  let result: ContextPreviewProvider | null = $state(null);
+  let result: ContextPreviewProvider | null = $state.raw(null);
   let loading = $state(false);
   let previewError = $state<string | null>(null);
   const requestKey = $derived(JSON.stringify([wsId, provider, overrides]));

@@ -1,5 +1,6 @@
 <script lang="ts" module>
-  const FULL_TIME_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+  import { getDateTimeFormat } from '../../../lib/intlCache';
+  const FULL_TIME_FMT = getDateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
   // Hoisted out of per-turn instances so long chats don't recompile regexes up to 300x.
   const IMAGE_LINE = /^(?:\[Image:\s*(.+?)\]|(file:\/\/(?:localhost)?\/[^\s]+\.(?:png|jpe?g|gif|webp|svg|avif|bmp)(?:[?#][^\s]*)?))\s*$/gim;
   const PEER_MESSAGE_RE = /^\[Message from (?:session\s+)?([^\]]+)\]:?\s*([\s\S]*)$/i;

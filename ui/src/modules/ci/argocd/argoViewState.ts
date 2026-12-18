@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // Kept state of the CI/CD page's Argo CD console (DESIGN §6 row "Argo CD"),
 // per connection and per window: the selected application, its tab, the list
 // filter and chip, the folded project groups, the folded nodes of each
@@ -60,7 +61,7 @@ function loaded(): Map<string, ArgoViewState> {
   if (byConnection) return byConnection;
   byConnection = new Map();
   try {
-    const raw = JSON.parse(lsGet(winKey(KEY)) ?? '{}') as Record<string, Partial<ArgoViewState>>;
+    const raw = safeJsonParse<Record<string, Partial<ArgoViewState>>>(lsGet(winKey(KEY)), {});
     const cutoff = Date.now() - MAX_AGE_MS;
     for (const [id, s] of Object.entries(raw)) {
       if (s && typeof s === 'object' && (s.at ?? 0) >= cutoff) byConnection.set(id, { ...fresh(), ...s });

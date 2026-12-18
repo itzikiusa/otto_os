@@ -136,10 +136,13 @@ impl Driver for PostgresDriver {
         let pool = match self.pool(cfg).await {
             Ok(pool) => pool,
             Err(e) => {
+                if matches!(e, otto_core::Error::Internal(_)) {
+                    tracing::error!(error = %e, "postgres connection test internal error");
+                }
                 return Ok(TestResult {
                     ok: false,
                     latency_ms: None,
-                    message: e.to_string(),
+                    message: e.public_message(),
                     server_version: None,
                 });
             }
@@ -156,7 +159,7 @@ impl Driver for PostgresDriver {
                 return Ok(TestResult {
                     ok: false,
                     latency_ms: None,
-                    message: e.to_string(),
+                    message: crate::errors::sqlx_message(&e),
                     server_version: None,
                 });
             }
@@ -446,13 +449,13 @@ impl Driver for PostgresDriver {
             || parent.get("view").is_some()
             || parent.get("matview").is_some()
         {
-            let obj = parent
+            if let Some(obj) = parent
                 .get("table")
                 .or_else(|| parent.get("view"))
                 .or_else(|| parent.get("matview"))
-                .unwrap()
-                .to_string();
-            return self.columns_of(cfg, &schema, &obj, parent, filter).await;
+            {
+                return self.columns_of(cfg, &schema, obj, parent, filter).await;
+            }
         }
 
         // db:<schema>/folder:<f> → the objects in that folder.
@@ -1643,22 +1646,22 @@ impl PostgresDriver {
             }
         }
 
-        let mut by_table: HashMap<String, Vec<FieldSnap>> = HashMap::new();
-        let mut order: Vec<String> = Vec::new();
+        let mut by_table: HashMap<String, Vec<FieldSnap>> = HashMap::with_capacity(tables.len());
+        let mut order: Vec<String> = Vec::with_capacity(tables.len());
         for (t, c, ty) in cols {
             let key = (t.to_ascii_lowercase(), c.to_ascii_lowercase());
             let r = rank.get(&key).copied().unwrap_or(Rank::Plain);
-            by_table.entry(t.clone()).or_insert_with(|| {
-                order.push(t.clone());
-                Vec::new()
-            });
-            by_table
-                .get_mut(&t)
-                .unwrap()
-                .push(FieldSnap::new(c, Some(ty), r));
+            let fields = match by_table.get_mut(&t) {
+                Some(v) => v,
+                None => {
+                    order.push(t.clone());
+                    by_table.entry(t).or_default()
+                }
+            };
+            fields.push(FieldSnap::new(c, Some(ty), r));
         }
 
-        let mut objects: Vec<ObjectSnap> = Vec::new();
+        let mut objects: Vec<ObjectSnap> = Vec::with_capacity(tables.len());
         for (name, ttype) in tables {
             let kind = if ttype.eq_ignore_ascii_case("VIEW") {
                 ObjKind::View
@@ -1819,18 +1822,24 @@ fn format_table_ddl(
                 line.push_str(" NOT NULL");
             }
             if let Some(d) = &c.default {
-                line.push_str(&format!(" DEFAULT {d}"));
+                line.push_str(" DEFAULT ");
+                line.push_str(d);
             }
             line
         })
         .collect();
     out.push_str(&col_lines.join(",\n"));
     for (name, def) in cons {
-        out.push_str(&format!(",\n    CONSTRAINT {} {}", quote_ident(name), def));
+        out.push_str(",\n    CONSTRAINT ");
+        out.push_str(&quote_ident(name));
+        out.push(' ');
+        out.push_str(def);
     }
     out.push_str("\n);");
     for (def,) in idx {
-        out.push_str(&format!("\n{def};"));
+        out.push('\n');
+        out.push_str(def);
+        out.push(';');
     }
     out
 }
@@ -1883,9 +1892,12 @@ fn session_setup_sql(schema: Option<&str>, timeout_ms: Option<u64>) -> String {
 /// its scope in the same simple-protocol round trip (both revert with the
 /// transaction), instead of three separate trips.
 fn governed_begin_sql(schema: Option<&str>, timeout_ms: Option<u64>) -> String {
-    let mut sql = format!("BEGIN READ ONLY; {}", search_path_sql(schema));
+    use std::fmt::Write as _;
+    let mut sql = String::with_capacity(96);
+    sql.push_str("BEGIN READ ONLY; ");
+    sql.push_str(&search_path_sql(schema));
     if let Some(ms) = timeout_ms.filter(|ms| *ms > 0) {
-        sql.push_str(&format!("; SET LOCAL statement_timeout = {ms}"));
+        let _ = write!(sql, "; SET LOCAL statement_timeout = {ms}");
     }
     sql
 }
@@ -1928,9 +1940,13 @@ async fn acquire_session(
 /// and only then returns to the pool.
 fn reset_timeout_in_background(mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>) {
     tokio::spawn(async move {
-        let _ = sqlx::raw_sql("RESET statement_timeout")
+        if let Err(e) = sqlx::raw_sql("RESET statement_timeout")
             .execute(&mut *conn)
-            .await;
+            .await
+        {
+            tracing::warn!(error = %e, "postgres RESET statement_timeout failed; dropping connection instead of returning to pool");
+            let _ = conn.detach().close().await;
+        }
     });
 }
 
@@ -2658,24 +2674,40 @@ fn numeric_text(b: &[u8]) -> Option<String> {
             .copied()
             .unwrap_or(0)
     };
-    let mut out = String::from(if neg { "-" } else { "" });
+    let cap = usize::from(neg)
+        + if weight >= 0 {
+            (usize::from(weight as u16) + 1).saturating_mul(4)
+        } else {
+            1
+        }
+        + if dscale > 0 {
+            1 + usize::from(dscale)
+        } else {
+            0
+        };
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(cap);
+    if neg {
+        out.push('-');
+    }
     if weight < 0 {
         out.push('0');
     } else {
-        out += &group(0).to_string();
+        let _ = write!(out, "{}", group(0));
         for i in 1..=i32::from(weight) {
-            out += &format!("{:04}", group(i));
+            let _ = write!(out, "{:04}", group(i));
         }
     }
     if dscale > 0 {
-        let mut frac = String::new();
+        out.push('.');
+        let frac_start = out.len();
+        let want = usize::from(dscale);
         let mut i = i32::from(weight) + 1;
-        while frac.len() < usize::from(dscale) {
-            frac += &format!("{:04}", group(i));
+        while out.len() - frac_start < want {
+            let _ = write!(out, "{:04}", group(i));
             i += 1;
         }
-        frac.truncate(usize::from(dscale));
-        out = format!("{out}.{frac}");
+        out.truncate(frac_start + want);
     }
     Some(out)
 }
@@ -2685,16 +2717,16 @@ fn numeric_text(b: &[u8]) -> Option<String> {
 fn bit_text(b: &[u8]) -> Option<String> {
     let len = usize::try_from(i32::from_be_bytes(b.get(..4)?.try_into().ok()?)).ok()?;
     let bits = b.get(4..)?;
-    (len <= bits.len() * 8).then(|| {
-        (0..len)
-            .map(|i| {
-                if bits[i / 8] & (0x80 >> (i % 8)) != 0 {
-                    '1'
-                } else {
-                    '0'
-                }
-            })
-            .collect()
+    (len <= bits.len().saturating_mul(8)).then(|| {
+        let mut out = String::with_capacity(len);
+        for i in 0..len {
+            out.push(if bits[i / 8] & (0x80 >> (i % 8)) != 0 {
+                '1'
+            } else {
+                '0'
+            });
+        }
+        out
     })
 }
 
@@ -2725,20 +2757,22 @@ fn raw_cell_fallback(
 /// shape; `PT0S` when zero). Months/days stay separate — Postgres does not
 /// normalize them into each other.
 fn interval_to_string(i: &sqlx::postgres::types::PgInterval) -> String {
-    let mut out = String::from("P");
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(24);
+    out.push('P');
     if i.months != 0 {
-        out.push_str(&format!("{}M", i.months));
+        let _ = write!(out, "{}M", i.months);
     }
     if i.days != 0 {
-        out.push_str(&format!("{}D", i.days));
+        let _ = write!(out, "{}D", i.days);
     }
     if i.microseconds != 0 || (i.months == 0 && i.days == 0) {
         let secs = i.microseconds as f64 / 1_000_000.0;
         // Trim trailing zeros for whole-second values (PT90S not PT90.000000S).
         if (secs - secs.trunc()).abs() < f64::EPSILON {
-            out.push_str(&format!("T{}S", secs as i64));
+            let _ = write!(out, "T{}S", secs as i64);
         } else {
-            out.push_str(&format!("T{secs}S"));
+            let _ = write!(out, "T{secs}S");
         }
     }
     out

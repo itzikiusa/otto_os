@@ -1,5 +1,8 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
+  import { getCollator } from '../../lib/intlCache';
   import { announceShown } from '../../lib/announce.svelte';
+  const LINKS_COLLATOR = getCollator();
   import { radioKey } from '../../lib/radioKey';
   // Right panel → Links: what this design USES (outgoing) and where it is USED
   // IN (incoming), each row with its relation, version policy and Open. Links a
@@ -147,12 +150,18 @@
     picked = hits[next].artifact;
   }
   let t: ReturnType<typeof setTimeout> | null = null;
+  onDestroy(() => {
+    if (t) {
+      clearTimeout(t);
+      t = null;
+    }
+  });
   function onQuery(): void {
     if (t) clearTimeout(t);
     t = setTimeout(() => void runSearch(q.trim()), 200);
   }
 
-  const stories = $derived(Object.values(library.stories).sort((a, b) => a.source_key.localeCompare(b.source_key)));
+  const stories = $derived(Object.values(library.stories).sort((a, b) => LINKS_COLLATOR.compare(a.source_key, b.source_key)));
   const valid = $derived(
     target === 'artifact' ? !!picked : target === 'story' ? !!storyId : /^https?:\/\/\S+$/i.test(url.trim()),
   );

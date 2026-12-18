@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // "All connections" query history. The daemon serves history per connection
 // (`GET …/db/history`); this view asks each database connection for its recent
 // rows and merges them newest first, so a query run yesterday on another
@@ -53,7 +54,7 @@ export function buildAllHistoryPath(opts: {
   return `/db/history?${params.toString()}`;
 }
 
-const HIST_COLLATOR = new Intl.Collator();
+const HIST_COLLATOR = getCollator();
 const histHaystackCache = new WeakMap<DbHistoryEntry, string>();
 function histHaystack(h: DbHistoryEntry): string {
   let hay = histHaystackCache.get(h);

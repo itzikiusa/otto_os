@@ -32,6 +32,7 @@
   import { isReleased, releasedRows, resultBudget } from '../../lib/stores/db-result-budget';
   import { findInPage } from '../../lib/findinpage.svelte';
   import { toasts } from '../../lib/toast.svelte';
+  import { downloadBlob } from '../../lib/downloadBlob';
   import { copyTextOrThrow } from '../../lib/clipboard';
   import {
     database,
@@ -1173,15 +1174,7 @@
     }
   }
   function download(parts: string[], name: string, mime: string): void {
-    const blob = new Blob(parts, { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    downloadBlob(new Blob(parts, { type: mime }), name);
   }
   async function exportCsv(): Promise<void> {
     if (!canExport || filterStale) return;
@@ -1328,11 +1321,12 @@
     const names = result?.columns.map((c) => c.name) ?? [];
     const setHidden = (next: string[]) => { hiddenCols.showAll(hideScope, colKey); for (const n of next) hiddenCols.hide(hideScope, colKey, n, names); };
     const empty = liveRows.length ? names.filter((_n, ci) => liveRows.every((r) => r[ci] == null)) : [];
-    const items: MenuItem[] = go ? names.flatMap((n, ci) => (hiddenNow.includes(n) ? [] : [{ label: n, action: () => gridView?.revealColumn(ci) }])) : [
+    const hiddenSet = new Set(hiddenNow);
+    const items: MenuItem[] = go ? names.flatMap((n, ci) => (hiddenSet.has(n) ? [] : [{ label: n, action: () => gridView?.revealColumn(ci) }])) : [
       { label: 'Show all columns', icon: 'eye', pinned: true, disabled: !hiddenNow.length, action: () => setHidden([]) },
       { label: `Hide empty columns (${empty.length})`, icon: 'eyeOff', pinned: true, disabled: !empty.length, title: 'Columns that are NULL in every loaded row', action: () => setHidden([...new Set([...hiddenNow, ...empty])]) },
       { separator: true, pinned: true },
-      ...names.map((n) => ({ label: n, checked: !hiddenNow.includes(n), action: () => setHidden(hiddenNow.includes(n) ? hiddenNow.filter((x) => x !== n) : [...hiddenNow, n]) })),
+      ...names.map((n) => ({ label: n, checked: !hiddenSet.has(n), action: () => setHidden(hiddenSet.has(n) ? hiddenNow.filter((x) => x !== n) : [...hiddenNow, n]) })),
     ];
     setTimeout(() => ctxMenu.showAt(btn, items, { filter: true, filterPlaceholder: 'Find a column…' }));
   }
@@ -1715,7 +1709,7 @@
                 placeholder="+ value"
                 aria-label="Add a value to the {cond.column} filter"
                 bind:value={addValText[ci]}
-                onkeydown={(e) => { if (e.key === 'Enter') submitFilterValue(ci); }}
+                onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) submitFilterValue(ci); }}
               />
               <button class="cond-x" title="Remove filter" aria-label="Remove filter" onclick={() => database.removeFilterCond(ci)}><Icon name="x" size={12} /></button>
             </span>
@@ -1928,7 +1922,7 @@
           <span class="pager">
             <button class="pg-btn" disabled={offset <= 0} onclick={() => database.runPage(-1)} title="Previous page" aria-label="Previous page"><Icon name="chevronLeft" size={12} />Prev</button>
             <input dir="ltr" class="pg-num mono" inputmode="numeric" size="3" value={Math.floor(offset / pageSize) + 1} aria-label="Page" title="Page: type a number, then Enter"
-              onkeydown={(e) => { const p = Number(e.currentTarget.value); if (e.key === 'Enter' && Number.isSafeInteger(p) && p >= 1) void (e.preventDefault(), database.runPage({ page: p })); }} />
+              onkeydown={(e) => { if (e.isComposing || e.keyCode === 229) return; const p = Number(e.currentTarget.value); if (e.key === 'Enter' && Number.isSafeInteger(p) && p >= 1) void (e.preventDefault(), database.runPage({ page: p })); }} />
             <span class="pg-range mono">rows {INT_FMT.format(pageFrom)}–{INT_FMT.format(pageTo)}</span>
             <button class="pg-btn" disabled={!hasNextPage} onclick={() => database.runPage(1)} title="Next page" aria-label="Next page">Next<Icon name="chevronRight" size={12} /></button>
             {#if !hasOrderBy}<span class="pg-unordered" title="Without an ORDER BY, row order can shift between pages">unordered</span>{/if}

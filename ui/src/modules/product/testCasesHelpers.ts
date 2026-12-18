@@ -1,4 +1,5 @@
 // Pure grouping, sorting, step parsing, and label/tone helpers for TestCasesTab.
+import { safeJsonParseObject } from '../../lib/safeJson.ts';
 import type { IconName } from '../../lib/components/Icon.svelte';
 import type { BadgeTone } from '../../lib/status';
 import type { ProductTestcase, TestcaseSteps } from './types';
@@ -52,11 +53,8 @@ export const IDLE_ACTION: CaseAction = Object.freeze({
 export const EMPTY_STEPS: TestcaseSteps = Object.freeze({ preconditions: [], steps: [], expected: '' });
 
 export function parseTestcaseSteps(json: string): TestcaseSteps {
-  try {
-    return JSON.parse(json) as TestcaseSteps;
-  } catch {
-    return EMPTY_STEPS;
-  }
+  const parsed = safeJsonParseObject<Record<string, unknown>>(json, {});
+  return Object.keys(parsed).length ? (parsed as unknown as TestcaseSteps) : EMPTY_STEPS;
 }
 
 export function buildStepsFromEdit(action: CaseAction): TestcaseSteps {

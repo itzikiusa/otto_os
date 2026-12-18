@@ -105,7 +105,8 @@ impl NetBridgeInstance {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+            let _ = tokio::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+                .await;
         }
 
         let token_bytes: [u8; 16] = rand::random();

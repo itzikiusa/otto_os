@@ -234,8 +234,8 @@ fn record(a: &Args, out: &mut String) -> Result<u8, String> {
             format!("outputs/{i:03}.stdout"),
             format!("outputs/{i:03}.stderr"),
         );
-        std::fs::write(dir.join(&stdout), &first.stdout).map_err(io)?;
-        std::fs::write(dir.join(&stderr), &first.stderr).map_err(io)?;
+        otto_core::fs_atomic::write_atomic(&dir.join(&stdout), &first.stdout).map_err(io)?;
+        otto_core::fs_atomic::write_atomic(&dir.join(&stderr), &first.stderr).map_err(io)?;
         if let Some(r) = &reason {
             problems.push(format!("unstable {}: {r}", spec.name));
         }
@@ -261,8 +261,32 @@ fn record(a: &Args, out: &mut String) -> Result<u8, String> {
         harness: hash_files(&harness)?,
         cases,
     };
-    let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("manifest.json"), &bytes).map_err(io)?;
+    let mut hasher = Sha256::new();
+    otto_core::fs_atomic::write_atomic_with(&dir.join("manifest.json"), None, |file| {
+        struct HashingWriter<'a, W> {
+            inner: W,
+            hasher: &'a mut Sha256,
+        }
+        impl<W: Write> Write for HashingWriter<'_, W> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = self.inner.write(buf)?;
+                self.hasher.update(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        let mut writer = HashingWriter {
+            inner: std::io::BufWriter::new(&*file),
+            hasher: &mut hasher,
+        };
+        serde_json::to_writer_pretty(&mut writer, &manifest)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        writer.flush()
+    })
+    .map_err(io)?;
+    let manifest_digest = digest_to_hex(hasher.finalize());
 
     let stable = manifest.cases.iter().filter(|c| c.stable).count();
     list(out, &problems);
@@ -270,7 +294,7 @@ fn record(a: &Args, out: &mut String) -> Result<u8, String> {
         let _ = writeln!(out, "no stable case: nothing to replay");
     }
     let _ = writeln!(out, "recording {}", dir.display());
-    let _ = writeln!(out, "digest {}", sha256_hex(&bytes));
+    let _ = writeln!(out, "digest {manifest_digest}");
     let _ = writeln!(out, "recorded {stable} cases ({} unstable)", problems.len());
     let _ = writeln!(out, "OTTO_METRIC cases_recorded={stable}");
     Ok(if stable == 0 { 1 } else { 0 })
@@ -724,11 +748,19 @@ fn hash_files(dir: &Path) -> Result<BTreeMap<String, String>, String> {
         .collect()
 }
 
+fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = digest.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    digest_to_hex(Sha256::digest(bytes))
 }
 
 /// (max - min) / median, as a percentage.

@@ -1,3 +1,4 @@
+import { formatNumber } from '../../lib/intlCache.ts';
 // Rectangular cell-range selection in the results grid, over VIEW positions
 // (`r` = viewRows index, `c` = display column), and its TSV copy. Pure, so
 // node tests import it; GridView owns the anchor / cursor state and painting.
@@ -144,7 +145,7 @@ export function rangeStats(vals: readonly unknown[]): string {
     const s = typeof v === 'number' || typeof v === 'bigint' ? String(v) : typeof v === 'string' ? v.trim() : '';
     if (/^-?\d+(?:\.\d+)?$/.test(s)) nums.push(s);
   }
-  const cells = `${vals.length.toLocaleString()} cells`;
+  const cells = `${formatNumber(vals.length)} cells`;
   if (!nums.length) return cells;
   const scale = nums.reduce((m, s) => Math.max(m, (s.split('.')[1] ?? '').length), 0);
   let total = 0n;
@@ -156,7 +157,7 @@ export function rangeStats(vals: readonly unknown[]): string {
   const digits = (total < 0n ? -total : total).toString().padStart(scale + 1, '0');
   const sum = `${total < 0n ? '-' : ''}${digits.slice(0, digits.length - scale)}${scale ? `.${digits.slice(-scale)}`.replace(/\.?0+$/, '') : ''}`;
   const byNum = nums.map(Number);
-  const fmt = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 4 });
+  const fmt = (n: number) => formatNumber(n, { maximumFractionDigits: 4 });
   const min = nums[byNum.indexOf(byNum.reduce((a, b) => Math.min(a, b)))];
   const max = nums[byNum.indexOf(byNum.reduce((a, b) => Math.max(a, b)))];
   return `${cells} · sum ${sum} · avg ${fmt(Number(sum) / nums.length)} · min ${min} · max ${max}`;

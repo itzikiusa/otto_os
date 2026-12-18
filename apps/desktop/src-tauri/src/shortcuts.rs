@@ -120,17 +120,13 @@ fn load_config(app: &AppHandle) -> Config {
     cfg
 }
 
-/// Atomic write (temp + rename), like windows.rs — a crash mid-write must not
-/// lose every chord.
+/// Atomic write (`create_new` sibling temp + `sync_all` + `rename`) — a crash
+/// mid-write must not lose every chord.
 fn save_config(app: &AppHandle, cfg: &Config) {
     let Some(dir) = config_dir(app) else { return };
-    let _ = fs::create_dir_all(&dir);
     let path = dir.join("shortcuts.json");
-    let tmp = path.with_extension("json.tmp");
-    if let Ok(raw) = serde_json::to_vec_pretty(cfg) {
-        if fs::write(&tmp, raw).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-        }
+    if let Err(e) = crate::fs_atomic::write_atomic_json_pretty(&path, cfg, None) {
+        eprintln!("shortcuts: save failed: {e}");
     }
 }
 

@@ -388,11 +388,13 @@ fn session_title(text: &str, channel_label: &str) -> String {
     if first.is_empty() {
         return format!("{channel_label} chat");
     }
-    let truncated: String = first.chars().take(MAX).collect();
-    if first.chars().count() > MAX {
-        format!("{truncated}…")
+    if let Some((cut, _)) = first.char_indices().nth(MAX) {
+        let mut out = String::with_capacity(cut + '…'.len_utf8());
+        out.push_str(&first[..cut]);
+        out.push('…');
+        out
     } else {
-        truncated
+        first.to_string()
     }
 }
 
@@ -759,7 +761,11 @@ impl Bridge {
     async fn map_session(&self, key: ConvKey, sid: Id) {
         let mut map = self.sessions.lock().await;
         if map.len() >= SESSION_MAP_CAP && !map.contains_key(&key) {
-            map.clear();
+            let evict_n = (SESSION_MAP_CAP / 8).max(1);
+            let doomed: Vec<_> = map.keys().take(evict_n).cloned().collect();
+            for k in doomed {
+                map.remove(&k);
+            }
         }
         map.insert(key, sid);
     }
@@ -1297,7 +1303,9 @@ impl Bridge {
                     /new      — detach the current session so the next message starts fresh\n\
                     /restart  — restart the current session (equivalent to /new)\n\
                     /who      — show which session this conversation is mapped to";
-                let _ = adapter.send(&msg.chat, msg.thread.as_deref(), help).await;
+                if let Err(e) = adapter.send(&msg.chat, msg.thread.as_deref(), help).await {
+                    warn!("bridge /help reply failed: {e}");
+                }
                 true
             }
             "/sessions" => {
@@ -1310,9 +1318,12 @@ impl Bridge {
                     Ok(list) => list,
                     Err(e) => {
                         warn!("bridge /sessions: {e}");
-                        let _ = adapter
+                        if let Err(send_err) = adapter
                             .send(&msg.chat, msg.thread.as_deref(), "Error listing sessions.")
-                            .await;
+                            .await
+                        {
+                            warn!("bridge /sessions error reply failed: {send_err}");
+                        }
                         return true;
                     }
                 };
@@ -1333,7 +1344,9 @@ impl Bridge {
                 } else {
                     lines.join("\n")
                 };
-                let _ = adapter.send(&msg.chat, msg.thread.as_deref(), &reply).await;
+                if let Err(e) = adapter.send(&msg.chat, msg.thread.as_deref(), &reply).await {
+                    warn!("bridge /sessions reply failed: {e}");
+                }
                 true
             }
             "/stop" => {
@@ -1387,7 +1400,9 @@ impl Bridge {
                 } else {
                     "session restarted — next message starts a new session"
                 };
-                let _ = adapter.send(&msg.chat, msg.thread.as_deref(), reply).await;
+                if let Err(e) = adapter.send(&msg.chat, msg.thread.as_deref(), reply).await {
+                    warn!("bridge {cmd} reply failed: {e}");
+                }
                 true
             }
             "/who" => {
@@ -1413,7 +1428,9 @@ impl Bridge {
                         }
                     },
                 };
-                let _ = adapter.send(&msg.chat, msg.thread.as_deref(), &reply).await;
+                if let Err(e) = adapter.send(&msg.chat, msg.thread.as_deref(), &reply).await {
+                    warn!("bridge /who reply failed: {e}");
+                }
                 true
             }
             _ => false,

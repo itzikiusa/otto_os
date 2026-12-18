@@ -53,9 +53,16 @@ pub fn decode_docker_log_stream(raw: &[u8], timestamps: bool) -> Vec<ContainerLo
         return lines;
     }
     let text = String::from_utf8_lossy(raw);
-    text.lines()
-        .map(|line| split_log_line("tty", line, timestamps))
-        .collect()
+    let est_lines = raw
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        .saturating_add(1);
+    let mut lines = Vec::with_capacity(est_lines);
+    for line in text.lines() {
+        lines.push(split_log_line("tty", line, timestamps));
+    }
+    lines
 }
 
 /// Output of [`TailLogCollector::finish`].
@@ -342,9 +349,42 @@ fn append_capped(acc: &mut LineAccumulator, piece: &[u8]) {
     let remaining = MAX_LOG_LINE_BYTES.saturating_sub(acc.buf.len());
     if piece.len() > remaining {
         acc.buf.extend_from_slice(&piece[..remaining]);
+        // Trim any trailing incomplete UTF-8 multi-byte codepoint so clamping
+        // never splits an emoji/CJK/Hebrew character into U+FFFD right before
+        // `… [truncated]`.
+        trim_incomplete_utf8_tail(&mut acc.buf);
         acc.clamped = true;
     } else {
         acc.buf.extend_from_slice(piece);
+    }
+}
+
+fn trim_incomplete_utf8_tail(buf: &mut Vec<u8>) {
+    // Walk back past up to 3 trailing UTF-8 continuation bytes (10xxxxxx).
+    let len = buf.len();
+    let mut back = 0usize;
+    while back < 3 && back < len && (buf[len - 1 - back] & 0b1100_0000) == 0b1000_0000 {
+        back += 1;
+    }
+    if back == len {
+        return;
+    }
+    let lead_idx = len - 1 - back;
+    let lead = buf[lead_idx];
+    let expected_len = if lead < 0x80 {
+        1
+    } else if (lead & 0b1110_0000) == 0b1100_0000 {
+        2
+    } else if (lead & 0b1111_0000) == 0b1110_0000 {
+        3
+    } else if (lead & 0b1111_1000) == 0b1111_0000 {
+        4
+    } else {
+        return;
+    };
+    let present = back + 1;
+    if present < expected_len {
+        buf.truncate(lead_idx);
     }
 }
 
@@ -527,5 +567,24 @@ mod tail_collector_tests {
             parse_rfc3339_unix_secs("2026-01-01T02:00:00+02:00"),
             Some(1_767_225_600)
         );
+    }
+
+    #[test]
+    fn clamping_preserves_multibyte_utf8_boundaries() {
+        let mut col = TailLogCollector::new(false, 10, 1024 * 1024);
+        // Place a 4-byte emoji right across MAX_LOG_LINE_BYTES (65536):
+        // 65534 ASCII 'a's + 4-byte '🔥' + '\n'.
+        let mut line = vec![b'a'; MAX_LOG_LINE_BYTES - 2];
+        line.extend_from_slice("🔥中文שלום\n".as_bytes());
+        col.push_chunk(&line);
+        let res = col.finish(true);
+        assert!(res.truncated);
+        assert_eq!(res.lines.len(), 1);
+        assert!(
+            !res.lines[0].text.contains('\u{FFFD}'),
+            "clamping split a multi-byte UTF-8 char: {:?}",
+            &res.lines[0].text[res.lines[0].text.len().saturating_sub(32)..]
+        );
+        assert!(res.lines[0].text.ends_with(TRUNCATED_LINE_SUFFIX));
     }
 }

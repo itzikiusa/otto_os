@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../safeJson';
 // Streaming API-client transport store. Manages per-tab live connections (SSE
 // or WebSocket) bridged through the daemon's `/ws/api-client/stream` relay,
 // keyed by `tabId` (bounded to MAX_OPEN_STREAMS concurrent open streams).
@@ -213,12 +214,8 @@ class ApiStreamStore {
     };
     sock.onmessage = (e) => {
       if (slot.ws !== sock || this.slots.get(key) !== slot) return;
-      let msg: DaemonMsg;
-      try {
-        msg = JSON.parse(typeof e.data === 'string' ? e.data : '');
-      } catch {
-        return;
-      }
+      const msg = safeJsonParse<DaemonMsg | null>(typeof e.data === 'string' ? e.data : null, null);
+      if (!msg) return;
       this.handle(slot, msg);
     };
     sock.onerror = () => {

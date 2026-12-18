@@ -12,8 +12,10 @@ use tokio::process::Command;
 /// - `protocol.ext.allow=never` — forbid `ext::` arbitrary-command transports.
 /// - `gc.auto=0` / `maintenance.auto=false` — no auto-gc or maintenance child
 ///   runs inside a spawn's budget and holds its locks (G-039).
+/// - `core.precomposeUnicode=true` — macOS APFS/HFS+ NFD paths match NFC
+///   queries from the UI and web clients consistently.
 pub const HARDENED_GIT_CONFIG: &str = "'core.fsmonitor=false' 'core.hooksPath=/dev/null' \
-     'protocol.ext.allow=never' 'gc.auto=0' 'maintenance.auto=false'";
+     'protocol.ext.allow=never' 'gc.auto=0' 'maintenance.auto=false' 'core.precomposeUnicode=true'";
 
 /// Inherited variables that would point a daemon git at another repository,
 /// index or config, or make it trace (G-037): a daemon started from a shell
@@ -207,5 +209,10 @@ mod tests {
         test_hermetic(&mut cmd);
         assert_eq!(env_of(&cmd, "GIT_CONFIG_NOSYSTEM").as_deref(), Some("1"));
         assert!(env_of(&cmd, "GIT_CONFIG_GLOBAL").is_some());
+    }
+
+    #[test]
+    fn hardened_config_precomposes_macos_unicode() {
+        assert!(HARDENED_GIT_CONFIG.contains("'core.precomposeUnicode=true'"));
     }
 }

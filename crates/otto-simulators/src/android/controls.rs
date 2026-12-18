@@ -7,12 +7,20 @@ use std::time::Duration;
 use crate::detect::ResolvedAndroidTools;
 use crate::exec::{CmdSpec, CommandRunner, HostProbe, LogStreamHandle};
 use crate::types::{
-    extract_localhost_port, image_dimensions, is_safe_token, resolve_point, validate_open_url,
-    ActionOkResp, Appearance, InputAction, OpenSimUrlResp, Orientation, PortForward, ScreenMetrics,
-    ScreenshotData, MAX_CAPTURE_BYTES, MAX_CAPTURE_PIXELS, MAX_INPUT_TEXT_CHARS,
+    extract_localhost_port, image_dimensions, is_safe_serial, is_safe_token, resolve_point,
+    validate_open_url, ActionOkResp, Appearance, InputAction, OpenSimUrlResp, Orientation,
+    PortForward, ScreenMetrics, ScreenshotData, MAX_CAPTURE_BYTES, MAX_CAPTURE_PIXELS,
+    MAX_INPUT_TEXT_CHARS,
 };
 
 use super::require_adb;
+
+fn require_safe_serial(serial: &str) -> otto_core::Result<()> {
+    if !is_safe_serial(serial) {
+        return Err(otto_core::Error::Invalid("invalid device serial".into()));
+    }
+    Ok(())
+}
 
 pub async fn open_url(
     runner: &dyn CommandRunner,
@@ -21,6 +29,7 @@ pub async fn open_url(
     raw_url: &str,
     auto_forward_localhost: bool,
 ) -> otto_core::Result<OpenSimUrlResp> {
+    require_safe_serial(serial)?;
     let adb = require_adb(tools)?;
     let url = validate_open_url(raw_url)?;
     let (effective_url, local_port) = extract_localhost_port(&url);
@@ -76,6 +85,7 @@ pub async fn screenshot(
     tools: &ResolvedAndroidTools,
     serial: &str,
 ) -> otto_core::Result<ScreenshotData> {
+    require_safe_serial(serial)?;
     let adb = require_adb(tools)?;
     let out = runner
         .run(
@@ -123,6 +133,7 @@ pub async fn send_input(
     orientation: Orientation,
     action: &InputAction,
 ) -> otto_core::Result<ActionOkResp> {
+    require_safe_serial(serial)?;
     let adb = require_adb(tools)?;
     let args: Vec<String> = match action {
         InputAction::Tap { x, y, normalized } => {
@@ -165,7 +176,10 @@ pub async fn send_input(
             ]
         }
         InputAction::Text { text } => {
-            if text.is_empty() || text.chars().count() > MAX_INPUT_TEXT_CHARS {
+            if text.is_empty()
+                || (text.len() > MAX_INPUT_TEXT_CHARS
+                    && text.chars().nth(MAX_INPUT_TEXT_CHARS).is_some())
+            {
                 return Err(otto_core::Error::Invalid(
                     "text input must be 1..=16384 characters".into(),
                 ));
@@ -276,6 +290,7 @@ pub async fn list_port_forwards(
     tools: &ResolvedAndroidTools,
     serial: &str,
 ) -> otto_core::Result<Vec<PortForward>> {
+    require_safe_serial(serial)?;
     let adb = require_adb(tools)?;
     let out = runner
         .run(
@@ -319,6 +334,7 @@ pub async fn add_port_forward(
     remote_port: u16,
     local_port: u16,
 ) -> otto_core::Result<PortForward> {
+    require_safe_serial(serial)?;
     if remote_port == 0 || local_port == 0 {
         return Err(otto_core::Error::Invalid("ports must be 1..=65535".into()));
     }
@@ -350,6 +366,7 @@ pub async fn remove_port_forward(
     serial: &str,
     remote_port: u16,
 ) -> otto_core::Result<()> {
+    require_safe_serial(serial)?;
     if remote_port == 0 {
         return Err(otto_core::Error::Invalid(
             "remote_port must be 1..=65535".into(),
@@ -521,11 +538,8 @@ pub fn validate_android_keycode(raw: &str) -> otto_core::Result<String> {
             "numeric Android keycode must be 0..=320".into(),
         ));
     }
-    let normalized = trimmed
-        .to_ascii_uppercase()
-        .strip_prefix("KEYCODE_")
-        .unwrap_or(&trimmed.to_ascii_uppercase())
-        .to_string();
+    let upper = trimmed.to_ascii_uppercase();
+    let normalized = upper.strip_prefix("KEYCODE_").unwrap_or(&upper);
     const ALLOWED: &[&str] = &[
         "HOME",
         "BACK",
@@ -552,7 +566,7 @@ pub fn validate_android_keycode(raw: &str) -> otto_core::Result<String> {
         "WAKEUP",
         "SLEEP",
     ];
-    if ALLOWED.contains(&normalized.as_str()) {
+    if ALLOWED.contains(&normalized) {
         Ok(format!("KEYCODE_{normalized}"))
     } else {
         Err(otto_core::Error::Invalid(format!(
@@ -568,9 +582,10 @@ pub async fn recent_logs(
     serial: &str,
     max_lines: usize,
 ) -> otto_core::Result<String> {
+    require_safe_serial(serial)?;
     let adb = require_adb(tools)?;
     // Over-fetch for the level/filter applied after; the handler caps max_lines at 500.
-    let fetch = (max_lines * 4).min(1000);
+    let fetch = max_lines.saturating_mul(4).min(1000);
     let fetch_str = fetch.to_string();
     let out = runner
         .run(
@@ -790,5 +805,35 @@ mod tests {
         assert_eq!(validate_android_keycode("66").unwrap(), "66");
         assert!(validate_android_keycode("EVIL;rm").is_err());
         assert!(validate_android_keycode("999").is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_flag_injected_serial_and_overflow_max_lines() {
+        let runner = FakeCommandRunner::new();
+        let tools = ready_android_tools();
+        assert!(matches!(
+            recent_logs(&runner, &tools, "--evil-flag", 10).await,
+            Err(otto_core::Error::Invalid(_))
+        ));
+        assert!(runner.recorded().is_empty());
+
+        runner.on_exact(
+            "adb",
+            &[
+                "-s",
+                "emulator-5554",
+                "logcat",
+                "-d",
+                "-v",
+                "time",
+                "-t",
+                "1000",
+            ],
+            ok_out(b"ok\n"),
+        );
+        let out = recent_logs(&runner, &tools, "emulator-5554", usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(out, "ok\n");
     }
 }

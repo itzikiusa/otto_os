@@ -99,7 +99,7 @@ async fn run_lens_session(
     on_session: Option<&(dyn Fn(&Id) + Send + Sync)>,
 ) -> RunOutcome {
     // Clear any stale output from a previous run.
-    let _ = std::fs::remove_file(out_path);
+    let _ = tokio::fs::remove_file(out_path).await;
 
     // Carry model into meta so SessionManager can inject `--model <name>` for
     // providers that support it (claude/codex); for others it is attribution-only.
@@ -202,7 +202,7 @@ async fn run_lens_session(
 
             // No new output since baseline for REPASTE_IDLE_THRESHOLD → repaste.
             let idle_since_baseline = baseline
-                .map(|b| Instant::now().duration_since(b))
+                .map(|b| Instant::now().saturating_duration_since(b))
                 .unwrap_or(REPASTE_IDLE_THRESHOLD);
             if idle_since_baseline >= REPASTE_IDLE_THRESHOLD {
                 if repaste_attempts >= REPASTE_MAX_ATTEMPTS {

@@ -944,17 +944,24 @@ pub(crate) async fn handoff_review(
     }
 
     // Build the handoff prompt.
-    let mut prompt = String::from(
+    use std::fmt::Write as _;
+    let mut prompt = String::with_capacity(192 + comments_to_send.len() * 128);
+    prompt.push_str(
         "A code review of the changes in this repository found the following issues. \
          Please review each and fix the ones that are valid, then summarize what you changed:\n\n",
     );
     for c in &comments_to_send {
-        let loc = match (&c.path, c.line) {
-            (Some(p), Some(l)) => format!("{}:{}", p, l),
-            (Some(p), None) => p.clone(),
-            _ => "(general)".to_string(),
-        };
-        prompt.push_str(&format!("- {} [{}] {}\n", loc, c.severity.as_str(), c.body));
+        match (&c.path, c.line) {
+            (Some(p), Some(l)) => {
+                let _ = writeln!(prompt, "- {p}:{l} [{}] {}", c.severity.as_str(), c.body);
+            }
+            (Some(p), None) => {
+                let _ = writeln!(prompt, "- {p} [{}] {}", c.severity.as_str(), c.body);
+            }
+            _ => {
+                let _ = writeln!(prompt, "- (general) [{}] {}", c.severity.as_str(), c.body);
+            }
+        }
     }
 
     // Spawn the agent session.

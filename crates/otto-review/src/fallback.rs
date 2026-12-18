@@ -61,8 +61,10 @@ pub fn deterministic_summary(batches: &[Vec<ReviewFinding>]) -> String {
         }
     }
 
-    let mut slots: Vec<Slot> = Vec::new();
-    let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let total_input: usize = batches.iter().map(|b| b.len()).sum();
+    let mut slots: Vec<Slot> = Vec::with_capacity(total_input);
+    let mut by_key: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(total_input);
     for f in batches.iter().flatten() {
         let key = fallback_dedupe_key(f.path.as_deref(), f.line, &f.body);
         match by_key.get(&key) {

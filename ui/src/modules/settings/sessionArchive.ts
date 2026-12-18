@@ -5,8 +5,9 @@
 
 /** Upper bound the form accepts (~100 years); the daemon treats anything
  *  too large for a date as "never", but a typo shouldn't get that far. */
+import { formatNumber } from '../../lib/intlCache.ts';
 export const MAX_ARCHIVE_DAYS = 36_500;
-export const MAX_ARCHIVE_DAYS_LABEL = MAX_ARCHIVE_DAYS.toLocaleString('en-US');
+export const MAX_ARCHIVE_DAYS_LABEL = formatNumber(MAX_ARCHIVE_DAYS, undefined, 'en-US');
 
 /** The stored value as the form shows it (0 = never). */
 export function archiveDaysFrom(settings: Record<string, unknown>): number {

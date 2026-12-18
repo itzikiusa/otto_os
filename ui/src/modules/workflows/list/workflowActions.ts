@@ -12,7 +12,12 @@ import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
 import { canSeeScheduledBy } from '../scheduledBy';
 
+let creatingBlankWorkflow = false;
+const duplicatingWorkflowIds = new Set<string>();
+
 export async function createBlankWorkflow(wsId: string): Promise<Workflow | null> {
+  if (creatingBlankWorkflow) return null;
+  creatingBlankWorkflow = true;
   try {
     return await api.post<Workflow>(`/workspaces/${encodeURIComponent(wsId)}/workflows`, {
       name: 'Untitled workflow',
@@ -21,11 +26,15 @@ export async function createBlankWorkflow(wsId: string): Promise<Workflow | null
   } catch (e) {
     toastError('Couldn’t create the workflow', e);
     return null;
+  } finally {
+    creatingBlankWorkflow = false;
   }
 }
 
 /** A full copy of the current graph and instructions (fetched fresh, not the list row's). */
 export async function duplicateWorkflow(wsId: string, wf: Pick<Workflow, 'id'>): Promise<Workflow | null> {
+  if (duplicatingWorkflowIds.has(wf.id)) return null;
+  duplicatingWorkflowIds.add(wf.id);
   try {
     const src = await api.get<Workflow>(`/workflows/${encodeURIComponent(wf.id)}`);
     const copy = await api.post<Workflow>(`/workspaces/${encodeURIComponent(wsId)}/workflows`, {
@@ -42,6 +51,8 @@ export async function duplicateWorkflow(wsId: string, wf: Pick<Workflow, 'id'>):
   } catch (e) {
     toastError('Couldn’t duplicate the workflow', e);
     return null;
+  } finally {
+    duplicatingWorkflowIds.delete(wf.id);
   }
 }
 

@@ -6,6 +6,7 @@
   // into view; without it (onselect absent) the boxes are plain. Status is an
   // icon and a word in the accessible name, never colour alone. A graph wider
   // than its pane fades at the edge it scrolls to (as the shared Tabs strip).
+  import { createRafCoalescer } from '../../../lib/rafCoalesce';
   import Icon, { type IconName } from '../../../lib/components/Icon.svelte';
   import type { JenkinsStage } from '../../../lib/api/types';
   import { durationText, stageAccessibleLabel, stageStatus, stageTooltip } from './jenkinsModel';
@@ -33,9 +34,10 @@
     void stages;
     if (!graph) return;
     edges();
-    const ro = new ResizeObserver(edges);
+    const scheduleEdges = createRafCoalescer(edges);
+    const ro = new ResizeObserver(scheduleEdges);
     ro.observe(graph);
-    return () => ro.disconnect();
+    return () => { scheduleEdges.cancel(); ro.disconnect(); };
   });
   $effect(() => {
     if (selected) graph?.querySelector('.stage.sel')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });

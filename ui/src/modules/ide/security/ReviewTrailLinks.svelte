@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../../lib/intlCache';
   import { onDestroy, untrack } from 'svelte';
   import { api, ApiError } from '../../../lib/api/client';
   import type { PrSummary } from '../../../lib/api/types';
@@ -51,7 +52,7 @@
         const { detail } = await jenkinsApi.verifyBuild(c.id, build.job, build.number, signal);
         if (!ready() || !auth.can('ci', 'view')) return;
         if (detail.number !== build.number) { message = 'Jenkins returned a different build.'; return; }
-        buildStatus = (detail.building ? 'Running' : detail.result || 'Unknown') + ' · Checked ' + new Date().toLocaleString();
+        buildStatus = (detail.building ? 'Running' : detail.result || 'Unknown') + ' · Checked ' + formatDateTime(Date.now());
       } else if (kind === 'pr' && pr && auth.can('git', 'view')) {
         prStatus = '';
         const target = pr;
@@ -60,7 +61,7 @@
         if (result.number !== target.number) { message = 'Git returned a different pull request.'; return; }
         const label = result.state === 'merged' ? 'Merged' : result.state === 'declined' ? 'Closed without merge'
           : result.state === 'open' ? (result.draft ? 'Draft' : 'Open') : 'Unknown';
-        prStatus = label + ' · Checked ' + new Date().toLocaleString() + ' · Review unchanged';
+        prStatus = label + ' · Checked ' + formatDateTime(Date.now()) + ' · Review unchanged';
       }
     } catch (e) {
       if (ready()) message = e instanceof ApiError && [403, 404].includes(e.status)

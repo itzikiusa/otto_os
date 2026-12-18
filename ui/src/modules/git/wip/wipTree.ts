@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // The WIP panel's file-list model (split out of WipPanel.svelte): the folder
 // tree, the flat list, the visible-row walk the windowed sections render, and
 // the status letters. Pure — no Svelte state — so the row shapes are
@@ -59,7 +60,7 @@ export function conflictWord(xy: string | undefined): string {
 
 // One collator for every compare: `localeCompare` re-resolves the locale
 // per call, which dominated sorting a 20k-file tree.
-const collator = new Intl.Collator();
+const collator = getCollator();
 function sortLevel(nodes: TNode[]): void {
   nodes.sort((a, b) => {
     if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;

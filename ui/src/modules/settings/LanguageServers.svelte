@@ -93,7 +93,7 @@
       { title: `Install ${langLabel(lang)} server`, confirmLabel: 'Install', danger: false },
     );
     if (!ok || destroyed || wsId !== targetWs || installing.has(lang) || installingAll) return;
-    installing = new Set([...installing, lang]);
+    installing = new Set(installing).add(lang);
     try {
       const session = await api.post<Session>(`/workspaces/${encodeURIComponent(targetWs)}/lsp/install`, { langs: [lang] });
       if (destroyed || wsId !== targetWs) return;
@@ -102,7 +102,11 @@
     } catch (e) {
       if (!destroyed) toasts.error("Couldn’t start the install", loadErrorText(e));
     } finally {
-      if (!destroyed) installing = new Set([...installing].filter((l) => l !== lang));
+      if (!destroyed) {
+        const nextInst = new Set(installing);
+        nextInst.delete(lang);
+        installing = nextInst;
+      }
     }
   }
 

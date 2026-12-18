@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../safeJson.ts';
 // "Allow writes on ‹where› for this session" — the write-confirm memory behind
 // an agent's UI-control writes (lib/uiCommands.ts `confirmWrite`, kept by
 // stores/uiControl.svelte.ts). Pure and storage-injected so the rules are
@@ -42,7 +43,7 @@ export class WriteMemory {
   private all(): Record<string, string[]> {
     let v: unknown = null;
     try {
-      v = JSON.parse(this.storage.get(WRITES_KEY) ?? 'null');
+      v = safeJsonParse<unknown>(this.storage.get(WRITES_KEY), null);
     } catch {
       v = null;
     }

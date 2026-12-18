@@ -231,8 +231,21 @@ export function voiceReadiness(
   const selectedPreset = presets.find(p => p.id === activePresetId);
   const voiceIssue = !loadingVoices && !voiceId && selectedPreset && missing.has(selectedPreset.id)
     ? `${selectedPreset.voice_id} isn’t available for ${selectedPreset.name}. Choose a replacement voice.` : null;
-  const missingSpeaker = parsedLines.map(l => matchPresetByCharacter(presets, l.character)).find(p => p && missing.has(p.id));
-  const needDefault = !voiceId && parsedLines.some(l => !matchPresetByCharacter(presets, l.character));
+  const presetByCharacter = new Map<string | null, CharacterVoicePreset | null>();
+  const resolveCharPreset = (character: string | null) => {
+    if (presetByCharacter.has(character)) return presetByCharacter.get(character) ?? null;
+    const matched = matchPresetByCharacter(presets, character);
+    presetByCharacter.set(character, matched);
+    return matched;
+  };
+  let missingSpeaker: CharacterVoicePreset | undefined;
+  let needDefault = false;
+  for (const l of parsedLines) {
+    const p = resolveCharPreset(l.character);
+    if (!missingSpeaker && p && missing.has(p.id)) missingSpeaker = p;
+    if (!voiceId && !p) needDefault = true;
+    if (missingSpeaker && (voiceId || needDefault)) break;
+  }
   const batchIssue = missingSpeaker ? `Choose an available voice and save the preset for ${missingSpeaker.name}.`
     : needDefault ? 'Choose a voice for unassigned lines.' : null;
   const blockingProviderIssue = batchMode ? batchProviderIssues[0] ?? batchIssue : activeProviderIssue ?? voiceIssue;

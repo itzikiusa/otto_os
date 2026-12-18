@@ -802,9 +802,11 @@ async fn restore_owned(
     // mutates document bytes and makes restored notes immediately discoverable.
     for root in &archive.roots {
         if root.kind == "vault" {
-            if let Some(id) = root.owner_id.as_deref().and_then(|s| s.parse::<i64>().ok()) {
-                if !rows.skipped_vaults.contains(&id.to_string()) {
-                    let _ = ctx.vault.scan(id).await;
+            if let Some(owner) = root.owner_id.as_deref() {
+                if let Ok(id) = owner.parse::<i64>() {
+                    if !rows.skipped_vaults.contains(owner) {
+                        let _ = ctx.vault.scan(id).await;
+                    }
                 }
             }
         }
@@ -831,7 +833,7 @@ async fn restore_owned(
                     keep_enabled.remove(dir_slug);
                 }
                 if rest.ends_with("/otto-ide-plugin.json") {
-                    if let Ok(bytes) = std::fs::read(ctx.data_dir.join(rel)) {
+                    if let Ok(bytes) = tokio::fs::read(ctx.data_dir.join(rel)).await {
                         if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
                             if let Some(slug) = doc.get("slug").and_then(Value::as_str) {
                                 keep_enabled.remove(slug);
@@ -970,8 +972,11 @@ fn publish_renamed(
     use rustix::io::Errno;
     let fail = |e: Errno| internal(&format!("Publish asset '{relative}': {e}"));
     let parts = files::relative(relative)?;
+    let Some((&leaf, parents)) = parts.split_last() else {
+        return Err(invalid("Archive asset path is empty"));
+    };
     let mut fd = rfs::open(data_dir, dir_flags(), Mode::empty()).map_err(fail)?;
-    for part in &parts[..parts.len() - 1] {
+    for part in parents {
         let child = match rfs::openat(&fd, *part, dir_flags(), Mode::empty()) {
             Ok(child) => child,
             Err(Errno::NOENT) => {
@@ -985,7 +990,6 @@ fn publish_renamed(
         };
         fd = child;
     }
-    let leaf = parts[parts.len() - 1];
     match rfs::renameat_with(stage_fd, name, &fd, leaf, RenameFlags::NOREPLACE) {
         Ok(()) => Ok(Some(true)),
         Err(Errno::EXIST) => Ok(Some(false)),

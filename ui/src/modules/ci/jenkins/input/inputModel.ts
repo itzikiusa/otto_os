@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../../lib/safeJson.ts';
 // Input steps (approvals), design ci-redesign §5: the pure part of the
 // approval dialog — the form's first values, what is sent, the production
 // gate — and its kept drafts. A half-filled form survives looking away, a
@@ -85,7 +86,7 @@ function all(): Record<string, Kept> {
   if (cache) return cache;
   let saved: unknown = null;
   try {
-    saved = JSON.parse(lsGet(KEY) ?? 'null');
+    saved = safeJsonParse<typeof saved>(lsGet(KEY), null);
   } catch {
     saved = null;
   }

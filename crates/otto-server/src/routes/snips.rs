@@ -236,7 +236,9 @@ async fn load_snip(ctx: &ServerCtx, id: &str) -> Result<Snip, Error> {
         .map_err(|_| Error::NotFound(format!("snip {id}")))?;
     let mut snip: Snip =
         serde_json::from_slice(&raw).map_err(|e| Error::Internal(format!("snip sidecar: {e}")))?;
-    snip.has_annotated = annotated_path(ctx, id)?.exists();
+    snip.has_annotated = tokio::fs::try_exists(annotated_path(ctx, id)?)
+        .await
+        .unwrap_or(false);
     snip.path = png_path(ctx, id)?.to_string_lossy().into_owned();
     Ok(snip)
 }
@@ -245,13 +247,8 @@ pub(crate) async fn store_snip(ctx: &ServerCtx, bytes: &[u8], source: &str) -> R
     let (width, height) =
         png_dims(bytes).ok_or_else(|| Error::Invalid("payload is not a PNG image".into()))?;
     let id = otto_core::new_id();
-    let dir = snips_dir(ctx);
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|e| Error::Internal(format!("create snips dir: {e}")))?;
-    tokio::fs::write(png_path(ctx, &id)?, bytes)
-        .await
-        .map_err(|e| Error::Internal(format!("write snip: {e}")))?;
+    let png = png_path(ctx, &id)?;
+    let sidecar = sidecar_path(ctx, &id)?;
     let snip = Snip {
         id: id.clone(),
         created_at: Utc::now().to_rfc3339(),
@@ -259,13 +256,19 @@ pub(crate) async fn store_snip(ctx: &ServerCtx, bytes: &[u8], source: &str) -> R
         height,
         source: source.into(),
         has_annotated: false,
-        path: png_path(ctx, &id)?.to_string_lossy().into_owned(),
+        path: png.to_string_lossy().into_owned(),
     };
-    let sidecar = serde_json::to_vec(&snip)
-        .map_err(|e| Error::Internal(format!("encode snip sidecar: {e}")))?;
-    tokio::fs::write(sidecar_path(ctx, &id)?, sidecar)
-        .await
-        .map_err(|e| Error::Internal(format!("write snip sidecar: {e}")))?;
+    let png_bytes = bytes.to_vec();
+    let snip_for_write = snip.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), Error> {
+        otto_core::fs_atomic::write_atomic(&png, &png_bytes)
+            .map_err(|e| Error::Internal(format!("write snip: {e}")))?;
+        otto_core::fs_atomic::write_atomic_json(&sidecar, &snip_for_write, None)
+            .map_err(|e| Error::Internal(format!("write snip sidecar: {e}")))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("write snip join: {e}")))??;
     prune_old(ctx).await;
     Ok(snip)
 }
@@ -279,7 +282,7 @@ pub(crate) async fn store_snip(ctx: &ServerCtx, bytes: &[u8], source: &str) -> R
 async fn prune_old(ctx: &ServerCtx) {
     let now_s = Utc::now().timestamp();
     let last = LAST_PRUNE.load(Ordering::Relaxed);
-    if now_s - last < PRUNE_EVERY_SECS
+    if now_s.saturating_sub(last) < PRUNE_EVERY_SECS
         || LAST_PRUNE
             .compare_exchange(last, now_s, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -287,9 +290,13 @@ async fn prune_old(ctx: &ServerCtx) {
         return;
     }
     let cutoff = Utc::now() - chrono::Duration::days(RETENTION_DAYS);
-    let cutoff_sys =
-        std::time::SystemTime::now() - Duration::from_secs(60 * 60 * 24 * RETENTION_DAYS as u64);
-    let pending_cutoff = std::time::SystemTime::now() - Duration::from_secs(60 * 60);
+    let now_sys = std::time::SystemTime::now();
+    let cutoff_sys = now_sys
+        .checked_sub(Duration::from_secs(60 * 60 * 24 * RETENTION_DAYS as u64))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let pending_cutoff = now_sys
+        .checked_sub(Duration::from_secs(60 * 60))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
     let Ok(mut entries) = tokio::fs::read_dir(snips_dir(ctx)).await else {
         return;
     };
@@ -542,14 +549,14 @@ pub async fn list_snips(State(ctx): State<ServerCtx>) -> ApiResult<Json<Vec<Snip
         let Ok(entries) = std::fs::read_dir(&dir) else {
             return Vec::new();
         };
-        let mut names = std::collections::HashSet::new();
+        let mut annotated_ids = std::collections::HashSet::new();
         let mut ids = Vec::new();
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str() {
                 if let Some(id) = name.strip_suffix(".json").filter(|id| valid_id(id)) {
                     ids.push(id.to_owned());
-                } else if name.ends_with(".annotated.png") {
-                    names.insert(name.to_owned());
+                } else if let Some(id) = name.strip_suffix(".annotated.png") {
+                    annotated_ids.insert(id.to_owned());
                 }
             }
         }
@@ -563,7 +570,7 @@ pub async fn list_snips(State(ctx): State<ServerCtx>) -> ApiResult<Json<Vec<Snip
             let Ok(mut snip) = serde_json::from_slice::<Snip>(&raw) else {
                 continue;
             };
-            snip.has_annotated = names.contains(&format!("{id}.annotated.png"));
+            snip.has_annotated = annotated_ids.contains(id.as_str());
             snip.path = dir.join(format!("{id}.png")).to_string_lossy().into_owned();
             out.push(snip);
         }
@@ -609,8 +616,12 @@ async fn serve_cached_png(
         .map_err(|_| ApiError(missing()))?;
     let mut resp = serve_png(bytes, name)?;
     let h = resp.headers_mut();
-    h.insert(header::ETAG, tag.parse().expect("ascii etag"));
-    h.insert(header::CACHE_CONTROL, cache.parse().expect("ascii"));
+    if let Ok(v) = tag.parse() {
+        h.insert(header::ETAG, v);
+    }
+    if let Ok(v) = cache.parse() {
+        h.insert(header::CACHE_CONTROL, v);
+    }
     Ok(resp)
 }
 
@@ -671,7 +682,7 @@ pub async fn save_annotated(
     let snip = load_snip(&ctx, &id).await.map_err(ApiError)?;
     let bytes = body_png(&headers, body).await.map_err(ApiError)?;
     let path = annotated_path(&ctx, &snip.id).map_err(ApiError)?;
-    tokio::fs::write(&path, &bytes)
+    otto_core::fs_atomic::write_atomic_async(&path, &bytes)
         .await
         .map_err(|e| ApiError(Error::Internal(format!("write annotated snip: {e}"))))?;
     let copied = copy_png_to_clipboard(&ctx, &path).await;

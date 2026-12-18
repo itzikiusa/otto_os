@@ -281,6 +281,7 @@ function resolveAddress(
   // "fix login tests: …" for a session titled that). A lone word of a
   // multi-word title never addresses it — that text goes to the planner.
   const matched: string[] = [];
+  const matchedSet = new Set<string>();
   let consumedN = 0;
   for (let i = 0; i < tokens.length; ) {
     const bare = tokens[i].toLowerCase().replace(/[:,]+$/, '');
@@ -290,7 +291,12 @@ function resolveAddress(
     }
     const hit = matchNameAt(ctx.nameable, tokens, i);
     if (hit.len === 0) break;
-    for (const id of hit.ids) if (!matched.includes(id)) matched.push(id);
+    for (const id of hit.ids) {
+      if (!matchedSet.has(id)) {
+        matchedSet.add(id);
+        matched.push(id);
+      }
+    }
     i += hit.len;
     consumedN = i;
     if (tokens[i - 1].endsWith(':')) break;

@@ -41,13 +41,20 @@ pub(crate) async fn run_pty_session(
     // The agent writes its report here; the watcher returns its contents.
     let out_path = crate::personal_agent_threads::report_path(cwd, run_id);
     if let Some(p) = out_path.parent() {
-        let _ = tokio::fs::create_dir_all(p).await;
+        if let Err(e) = tokio::fs::create_dir_all(p).await {
+            tracing::warn!(run_id = %run_id, path = %p.display(), error = %e, "personal_agent: create report dir failed");
+        }
     }
     let _ = tokio::fs::remove_file(&out_path).await;
     let augmented = ctx.augment_report_prompt(prompt, &out_path.to_string_lossy());
 
-    // Pre-trust so the session doesn't stall on the "trust this folder?" prompt.
-    otto_sessions::trust::ensure_trusted(&agent.provider, cwd);
+    // Pre-trust off the async worker so the session doesn't stall on the "trust this folder?" prompt.
+    let trust_provider = agent.provider.clone();
+    let trust_cwd = cwd.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        otto_sessions::trust::ensure_trusted(&trust_provider, &trust_cwd);
+    })
+    .await;
 
     let captured_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let attempts = Arc::new(std::sync::atomic::AtomicI64::new(0));

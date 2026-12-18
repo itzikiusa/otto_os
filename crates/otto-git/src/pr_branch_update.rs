@@ -199,6 +199,7 @@ async fn finish_move(
             "{branch} changed — re-check: a commit landed on it while it was being updated; nothing was changed"
         )));
     }
+    LocalGit::guard_ref(upstream)?;
     if let Err(e) = git.run(&["reset", "--keep", upstream]).await {
         // Refused: nothing moved, so the backup made for this attempt goes too.
         drop_backup(git, &backup, tip, created).await;

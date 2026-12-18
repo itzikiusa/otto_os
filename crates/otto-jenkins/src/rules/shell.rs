@@ -451,27 +451,31 @@ fn merge_runs(p: &Parsed, stmts: &[Stmt], out: &mut Vec<Finding>) {
         let mut j = i + 1;
         while j < stmts.len()
             && mergeable(p, &stmts[j]).is_some_and(|(_, _, k)| k == key)
-            && text[stmts[j - 1].span().end..stmts[j].span().start]
-                .chars()
-                .all(|c| c.is_whitespace() || c == ';')
+            && text
+                .get(stmts[j - 1].span().end..stmts[j].span().start)
+                .is_some_and(|gap| gap.chars().all(|c| c.is_whitespace() || c == ';'))
         {
             j += 1;
         }
         if j - i >= 2 {
-            out.push(merge(p, &stmts[i..j]));
+            if let Some(finding) = merge(p, &stmts[i..j]) {
+                out.push(finding);
+            }
         }
         i = j;
     }
 }
 
-fn merge(p: &Parsed, run: &[Stmt]) -> Finding {
+fn merge(p: &Parsed, run: &[Stmt]) -> Option<Finding> {
     let text = p.text();
     let parts: Vec<(&Call, &StrLit)> = run
         .iter()
         .filter_map(|st| mergeable(p, st).map(|(c, s, _)| (c, s)))
         .collect();
-    let name = parts[0].0.name.as_str();
-    let span = Span::new(run[0].span().start, run[run.len() - 1].span().end);
+    let first_part = parts.first()?;
+    let (first_stmt, last_stmt) = (run.first()?, run.last()?);
+    let name = first_part.0.name.as_str();
+    let span = Span::new(first_stmt.span().start, last_stmt.span().end);
     let interpolating = |q: Quote| matches!(q, Quote::Double | Quote::TripleDouble);
     let family: HashSet<Option<bool>> = parts
         .iter()
@@ -489,7 +493,7 @@ fn merge(p: &Parsed, run: &[Stmt]) -> Finding {
             // variable stays inside it, as it did in its own sh step, and under
             // the step's -e a failing script still stops the rest.
             let q = if *gstring { "\"\"\"" } else { "'''" };
-            let indent = indent_at(text, run[0].span().start);
+            let indent = indent_at(text, first_stmt.span().start);
             let mut lines = Vec::new();
             for (_, s) in &parts {
                 lines.push(format!("{indent}    ("));
@@ -520,11 +524,11 @@ fn merge(p: &Parsed, run: &[Stmt]) -> Finding {
         title: format!("Merge the {} {name} steps into one", parts.len()),
         edits: vec![
             Edit {
-                span: parts[0].1.span,
+                span: first_part.1.span,
                 text: m,
             },
             Edit {
-                span: Span::new(run[0].span().end, span.end),
+                span: Span::new(first_stmt.span().end, span.end),
                 text: String::new(),
             },
         ],
@@ -538,7 +542,7 @@ fn merge(p: &Parsed, run: &[Stmt]) -> Finding {
         Some(reason) => format!(" Otto offers no automatic merge: {reason}."),
         None => String::new(),
     };
-    Finding {
+    Some(Finding {
         rule: "JX008",
         severity: Severity::Info,
         message: format!(
@@ -547,7 +551,7 @@ fn merge(p: &Parsed, run: &[Stmt]) -> Finding {
         ),
         span,
         fix,
-    }
+    })
 }
 
 /// Why the scripts cannot be merged without changing what they run: the

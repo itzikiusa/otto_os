@@ -4,6 +4,7 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { safeJsonParseObject } from '../../lib/safeJson';
   import { toasts } from '../../lib/toast.svelte';
   import type { McpApproval, McpSlackPreview, RuntimeSession } from '../../lib/api/types';
   import { mcpCpExtraApi } from './cp-api';
@@ -17,14 +18,11 @@
   const source = untrack(() => approval);
   const original: Record<string, unknown> = untrack(() => {
     if (!source) return {};
-    try {
-      const args = JSON.parse(source.args_redacted_json) as Record<string, unknown>;
-      // A stored decision carries the resolved identity. The daemon must
-      // establish it again using the signed-in person's credentials.
-      delete args.slack_member_id;
-      return args;
-    }
-    catch { return {}; }
+    const args = { ...safeJsonParseObject<Record<string, unknown>>(source.args_redacted_json, {}) };
+    // A stored decision carries the resolved identity. The daemon must
+    // establish it again using the signed-in person's credentials.
+    delete args.slack_member_id;
+    return args;
   });
   const workspace = $derived(source?.workspace_id || ws.currentId || '');
   const label = $derived(ws.workspaceById.get(workspace)?.name || workspace);

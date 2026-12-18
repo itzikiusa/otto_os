@@ -12,10 +12,16 @@
 
   const path = $derived.by(() => {
     const n = points.length;
-    if (n === 0) return '';
-    if (n === 1) return `M0,${height / 2} L${width},${height / 2}`;
-    let min = Math.min(...points);
-    let max = Math.max(...points);
+    if (n === 0 || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return '';
+    if (n === 1) return Number.isFinite(points[0]) ? `M0,${height / 2} L${width},${height / 2}` : '';
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const v = points[i];
+      if (!Number.isFinite(v)) return '';
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
     if (!Number.isFinite(min) || !Number.isFinite(max)) return '';
     if (max === min) {
       max = min + 1;
@@ -23,10 +29,11 @@
     }
     const pad = 2;
     const dx = (width - 2 * pad) / (n - 1);
+    const span = max - min;
     return points
       .map((v, i) => {
         const x = pad + i * dx;
-        const y = pad + (height - 2 * pad) * (1 - (v - min) / (max - min));
+        const y = pad + (height - 2 * pad) * (1 - (v - min) / span);
         return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
       })
       .join(' ');

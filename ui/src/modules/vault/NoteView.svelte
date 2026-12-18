@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { VAULT_INT_FMT } from './graphTruncation';
+  import { VAULT_INT_FMT } from './graphTruncation'; import { formatNumber } from '../../lib/intlCache';
   // The note pane: breadcrumb + edit⇄split⇄read toggle, CodeMirror markdown
   // editor (autosave + wikilink completion + md-assist bar) and sanitized
   // reading view (wikilink nav, interactive checklists, lightbox zoom, note
@@ -107,7 +107,7 @@
   }
 
   // -- image & diagram lightbox ------------------------------------------------
-  let lightbox = $state<{ src: string; alt: string; path: string | null; revoke?: boolean } | null>(null);
+  let lightbox = $state.raw<{ src: string; alt: string; path: string | null; revoke?: boolean } | null>(null);
   let lastZoomTrigger: HTMLElement | null = null;
   function revokeLightbox(): void { if (lightbox?.revoke) URL.revokeObjectURL(lightbox.src); lightbox = null; }
   function openLightbox(next: { src: string; alt: string; path: string | null; revoke?: boolean }): void { if (lightbox?.revoke && lightbox.src !== next.src) URL.revokeObjectURL(lightbox.src); lightbox = next; }
@@ -630,7 +630,7 @@
         <button type="button" class="icon-btn nav-action" aria-label="Copy wikilink" title={`Copy [[${(vault.notePath ?? '').replace(/\.md$/i, '')}]]`} onclick={copyNoteWikilink}><Icon name="link" size={12} /></button>
       </nav>
       <div class="actions">
-        <span class="read-stats num" title={statsTitle}>{stats.label}<span class="char-count"> · {noteText.length.toLocaleString()} chars</span></span>
+        <span class="read-stats num" title={statsTitle}>{stats.label}<span class="char-count"> · {formatNumber(noteText.length)} chars</span></span>
         {#if vault.saving}<span class="save-state" use:announceShown={'Saving…'}>Saving…</span>
         {:else if vault.dirty && !vault.saveError}<button type="button" class="btn small ghost" title="Save now (⌘S)" onclick={() => void vault.saveNow()}>Unsaved</button>
         {:else if savedFlash && !vault.saveError}<span class="save-state ok">Saved</span>{/if}

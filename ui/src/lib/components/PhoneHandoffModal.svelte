@@ -36,15 +36,15 @@
 
   const next = $derived(validNext(route));
 
-  let status = $state<PhoneAccessStatus | null>(null);
+  let status = $state.raw<PhoneAccessStatus | null>(null);
   let loading = $state(true);
   let loadError = $state('');
   let deviceCount = $state(0);
   /** 'continue' shows the deep-link QR; 'pair' runs the pairing flow. */
   let mode = $state<'continue' | 'pair'>('pair');
 
-  let pairing = $state<PairingCreated | null>(null);
-  let view = $state<PairingView | null>(null);
+  let pairing = $state.raw<PairingCreated | null>(null);
+  let view = $state.raw<PairingView | null>(null);
   let creating = $state(false);
   let createError = $state('');
   let deciding = $state(false);

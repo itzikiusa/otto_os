@@ -9,6 +9,7 @@
 
 import type { McpApproval } from '../../../lib/api/types';
 import type { ApprovalWireMeta } from './protocol';
+import { safeJsonParseObject, safeJsonParseResult } from '../../../lib/safeJson.ts';
 
 export type ApprovalChoice = 'approve' | 'deny' | 'take_over';
 
@@ -46,11 +47,8 @@ function formatBodyPreview(raw: unknown): string | null {
   if (!text) return null;
   // Pretty-print compact JSON payloads so reviewers can scan keys quickly.
   if (text.startsWith('{') || text.startsWith('[')) {
-    try {
-      text = JSON.stringify(JSON.parse(text), null, 2);
-    } catch {
-      /* truncated or non-JSON text: display as-is */
-    }
+    const parsed = safeJsonParseResult(text);
+    if (parsed.ok) text = JSON.stringify(parsed.value, null, 2);
   }
   return text.length > BODY_PREVIEW_MAX ? `${text.slice(0, BODY_PREVIEW_MAX)}…` : text;
 }
@@ -77,15 +75,9 @@ export function approvalFacts(
   profile: string | null,
   wire?: ApprovalWireMeta | null,
 ): ApprovalFacts {
-  let args: Record<string, unknown> = {};
-  if (a?.args_redacted_json) {
-    try {
-      const v = JSON.parse(a.args_redacted_json);
-      if (v && typeof v === 'object' && !Array.isArray(v)) args = v as Record<string, unknown>;
-    } catch {
-      /* unreadable args: show what the row itself says */
-    }
-  }
+  const args: Record<string, unknown> = a?.args_redacted_json
+    ? safeJsonParseObject<Record<string, unknown>>(a.args_redacted_json, {})
+    : {};
   const origin = pick(args, ['origin', 'page_origin', 'from']);
   const method = pick(args, ['method', 'http_method']);
   const resourceType = pick(args, ['resource_type', 'kind', 'transport']) ?? wire?.resourceType ?? null;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   import { newId } from '../../lib/id';
   // Shared review-agent configuration modal for BOTH PR ReviewPanel and
   // LocalReviewPanel so local-only repositories (and repos without PRs) can
@@ -66,11 +67,11 @@
     model: '',
     prompt: '',
   });
-  let editPresets: ReviewAgentCfg[] = $state([]);
+  let editPresets: ReviewAgentCfg[] = $state.raw([]);
   let configScope: 'global' | 'repo' = $state('global');
-  let globalCfg: ReviewConfig | null = $state(null);
-  let repoCfg: RepoReviewConfigResp | null = $state(null);
-  let namedPresets: ReviewConfigPreset[] = $state([]);
+  let globalCfg: ReviewConfig | null = $state.raw(null);
+  let repoCfg: RepoReviewConfigResp | null = $state.raw(null);
+  let namedPresets: ReviewConfigPreset[] = $state.raw([]);
   // '' = repo-only custom config (no preset backing it).
   let selectedPresetId = $state('');
   let presetSaveOpen = $state(false);
@@ -79,7 +80,7 @@
   // doesn't show (set via API / MCP / preset) survive.
   let editBase: ReviewConfig | null = null;
   let editAdvanced: ReviewAdvanced = $state(advancedOf(null));
-  let skillPresets: ReviewerPreset[] = $state([]);
+  let skillPresets: ReviewerPreset[] = $state.raw([]);
   /** Preserve per-scope unsaved drafts while toggling between Global and Repo tabs. */
   let scopeDrafts: Record<'global' | 'repo', { cfg: ReviewConfig; presetId: string } | null> = {
     global: null,
@@ -253,6 +254,7 @@
   }
 
   async function saveAsNamedPreset(): Promise<void> {
+    if (configSaving) return;
     const name = presetNameDraft.trim();
     if (name === '') return;
     configSaving = true;
@@ -394,6 +396,7 @@
   }
 
   async function saveConfig(): Promise<void> {
+    if (configSaving) return;
     configSaving = true;
     try {
       if (configScope === 'global') {
@@ -494,7 +497,7 @@
               class="cfg-input"
               bind:value={presetNameDraft}
               placeholder="Preset name (e.g. Backend services)"
-              onkeydown={(e) => { if (e.key === 'Enter') void saveAsNamedPreset(); }}
+              onkeydown={(e) => { if (e.key === 'Enter' && !isImeComposing(e)) void saveAsNamedPreset(); }}
             />
             <button
               class="btn small primary"

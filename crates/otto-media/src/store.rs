@@ -192,7 +192,11 @@ impl MediaStore {
     pub async fn list_3d_providers(&self) -> Result<Vec<Media3dProviderRecord>> {
         self.ensure_builtins().await?;
         let rows = sqlx::query(
-            "SELECT * FROM media_3d_providers
+            "SELECT id, name, kind, transport, builtin, enabled, license_warning, endpoint_url,
+                    cli_binary, cli_args_json, cli_workdir, auth_header, secret_key_ref,
+                    allow_local_network, timeout_secs, max_output_bytes, default_params_json,
+                    created_at, updated_at
+             FROM media_3d_providers
              ORDER BY CASE id
                  WHEN 'otto-forge' THEN 0
                  WHEN 'trellis-2' THEN 1
@@ -208,11 +212,17 @@ impl MediaStore {
 
     pub async fn get_3d_provider(&self, id: &str) -> Result<Option<Media3dProviderRecord>> {
         self.ensure_builtins().await?;
-        let row = sqlx::query("SELECT * FROM media_3d_providers WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("media.3d_providers.get"))?;
+        let row = sqlx::query(
+            "SELECT id, name, kind, transport, builtin, enabled, license_warning, endpoint_url,
+                    cli_binary, cli_args_json, cli_workdir, auth_header, secret_key_ref,
+                    allow_local_network, timeout_secs, max_output_bytes, default_params_json,
+                    created_at, updated_at
+             FROM media_3d_providers WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("media.3d_providers.get"))?;
         row.as_ref().map(row_3d_provider).transpose()
     }
 
@@ -370,11 +380,18 @@ impl MediaStore {
     }
 
     pub async fn get_3d_job(&self, id: &str) -> Result<Option<Media3dJob>> {
-        let row = sqlx::query("SELECT * FROM media_3d_jobs WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("media.3d_jobs.get"))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, project_id, provider_id, provider_kind, pipeline_stage,
+                    then_stages_json, source_artifact_id, source_version_id, target_artifact_id,
+                    title, prompt, output_format, preset, poly_budget, seed, status, progress_pct,
+                    stage, artifact_id, version_id, exported_path, size_bytes, manifest_json,
+                    error, created_by, created_at, updated_at, finished_at
+             FROM media_3d_jobs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("media.3d_jobs.get"))?;
         row.as_ref().map(row_3d_job).transpose()
     }
 
@@ -398,7 +415,12 @@ impl MediaStore {
         let rows = match (workspace_id, artifact_id) {
             (Some(ws), None) => {
                 sqlx::query(
-                    "SELECT * FROM media_3d_jobs
+                    "SELECT id, workspace_id, project_id, provider_id, provider_kind, pipeline_stage,
+                            then_stages_json, source_artifact_id, source_version_id, target_artifact_id,
+                            title, prompt, output_format, preset, poly_budget, seed, status, progress_pct,
+                            stage, artifact_id, version_id, exported_path, size_bytes, manifest_json,
+                            error, created_by, created_at, updated_at, finished_at
+                      FROM media_3d_jobs
                       WHERE workspace_id = ?
                       ORDER BY created_at DESC, id DESC
                       LIMIT ?",
@@ -410,7 +432,12 @@ impl MediaStore {
             }
             (None, None) => {
                 sqlx::query(
-                    "SELECT * FROM media_3d_jobs
+                    "SELECT id, workspace_id, project_id, provider_id, provider_kind, pipeline_stage,
+                            then_stages_json, source_artifact_id, source_version_id, target_artifact_id,
+                            title, prompt, output_format, preset, poly_budget, seed, status, progress_pct,
+                            stage, artifact_id, version_id, exported_path, size_bytes, manifest_json,
+                            error, created_by, created_at, updated_at, finished_at
+                      FROM media_3d_jobs
                       ORDER BY created_at DESC, id DESC
                       LIMIT ?",
                 )
@@ -420,7 +447,12 @@ impl MediaStore {
             }
             (Some(ws), Some(aid)) => {
                 sqlx::query(
-                    "SELECT * FROM media_3d_jobs
+                    "SELECT id, workspace_id, project_id, provider_id, provider_kind, pipeline_stage,
+                            then_stages_json, source_artifact_id, source_version_id, target_artifact_id,
+                            title, prompt, output_format, preset, poly_budget, seed, status, progress_pct,
+                            stage, artifact_id, version_id, exported_path, size_bytes, manifest_json,
+                            error, created_by, created_at, updated_at, finished_at
+                      FROM media_3d_jobs
                       WHERE workspace_id = ?
                         AND (artifact_id = ? OR target_artifact_id = ? OR source_artifact_id = ?)
                       ORDER BY created_at DESC, id DESC
@@ -436,7 +468,12 @@ impl MediaStore {
             }
             (None, Some(aid)) => {
                 sqlx::query(
-                    "SELECT * FROM media_3d_jobs
+                    "SELECT id, workspace_id, project_id, provider_id, provider_kind, pipeline_stage,
+                            then_stages_json, source_artifact_id, source_version_id, target_artifact_id,
+                            title, prompt, output_format, preset, poly_budget, seed, status, progress_pct,
+                            stage, artifact_id, version_id, exported_path, size_bytes, manifest_json,
+                            error, created_by, created_at, updated_at, finished_at
+                      FROM media_3d_jobs
                       WHERE artifact_id = ? OR target_artifact_id = ? OR source_artifact_id = ?
                       ORDER BY created_at DESC, id DESC
                       LIMIT ?",
@@ -588,7 +625,9 @@ impl MediaStore {
     pub async fn list_tts_providers(&self) -> Result<Vec<TtsProviderRecord>> {
         self.ensure_builtins().await?;
         let rows = sqlx::query(
-            "SELECT * FROM media_tts_providers ORDER BY builtin DESC, created_at ASC, id ASC",
+            "SELECT id, name, kind, builtin, enabled, endpoint_url, default_model, default_voice,
+                    auth_header, secret_key_ref, allow_local_network, created_at, updated_at
+             FROM media_tts_providers ORDER BY builtin DESC, created_at ASC, id ASC",
         )
         .fetch_all(&self.pool)
         .await
@@ -598,11 +637,15 @@ impl MediaStore {
 
     pub async fn get_tts_provider(&self, id: &str) -> Result<Option<TtsProviderRecord>> {
         self.ensure_builtins().await?;
-        let row = sqlx::query("SELECT * FROM media_tts_providers WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("media.tts_providers.get"))?;
+        let row = sqlx::query(
+            "SELECT id, name, kind, builtin, enabled, endpoint_url, default_model, default_voice,
+                    auth_header, secret_key_ref, allow_local_network, created_at, updated_at
+             FROM media_tts_providers WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("media.tts_providers.get"))?;
         row.as_ref().map(row_tts_provider).transpose()
     }
 
@@ -723,11 +766,17 @@ impl MediaStore {
     }
 
     pub async fn get_tts_clip(&self, id: &str) -> Result<Option<TtsClipRecord>> {
-        let row = sqlx::query("SELECT * FROM media_tts_clips WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("media.tts_clips.get"))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, story_id, artifact_id, provider_id, provider_kind, voice_id,
+                    title, character_name, text, format, mime, speed, size_bytes, duration_ms,
+                    file_name, exported_path, visemes_json, created_by, created_at, kind,
+                    manifest_json
+             FROM media_tts_clips WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("media.tts_clips.get"))?;
         row.as_ref().map(row_tts_clip).transpose()
     }
 
@@ -747,7 +796,11 @@ impl MediaStore {
     ) -> Result<Vec<TtsClip>> {
         let limit = limit.clamp(1, 200);
         let rows = sqlx::query(
-            "SELECT * FROM media_tts_clips
+            "SELECT id, workspace_id, story_id, artifact_id, provider_id, provider_kind, voice_id,
+                    title, character_name, text, format, mime, speed, size_bytes, duration_ms,
+                    file_name, exported_path, visemes_json, created_by, created_at, kind,
+                    manifest_json
+             FROM media_tts_clips
              WHERE workspace_id = ?
                AND (? IS NULL OR story_id = ?)
                AND (? IS NULL OR artifact_id = ?)
@@ -781,7 +834,10 @@ impl MediaStore {
         }
         let limit = limit.clamp(1, 200);
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "SELECT * FROM media_tts_clips WHERE workspace_id IN (",
+            "SELECT id, workspace_id, story_id, artifact_id, provider_id, provider_kind, voice_id, \
+             title, character_name, text, format, mime, speed, size_bytes, duration_ms, \
+             file_name, exported_path, visemes_json, created_by, created_at, kind, \
+             manifest_json FROM media_tts_clips WHERE workspace_id IN (",
         );
         {
             let mut sep = qb.separated(", ");

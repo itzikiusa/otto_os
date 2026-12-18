@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { formatBytes } from '../../lib/metric-format';
+  import { formatBytes } from '../../lib/metric-format'; import { formatNumber } from '../../lib/intlCache';
   import { pluralNoun } from '../../lib/plural';
   import Badge from '../../lib/components/Badge.svelte';
   // Object structure: a columns table (name/type/nullable/default/key), primary
@@ -265,7 +265,7 @@
   // button. No engine here can alter an index in place, so "edit" means
   // "prepare a drop + recreate" — this also carries the engine-native options
   // (Mongo sparse/TTL/partialFilter, the SQL access method) we must not lose.
-  let idxEditing = $state<DbIndexDef | null>(null);
+  let idxEditing = $state.raw<DbIndexDef | null>(null);
 
   // Every field the picker can offer: the object's indexable fields, plus any
   // already-selected field the sampler didn't surface (a Mongo index can name a
@@ -302,7 +302,7 @@
   // Per-key sort direction (Mongo). Only meaningful for a COMPOUND index whose
   // sort mixes directions — but the builder previously hard-coded `1`, so there
   // was no way to express `{ brand: 1, whenUpdated: -1 }` at all.
-  let idxDirs = $state<Record<string, 1 | -1>>({});
+  let idxDirs = $state.raw<Record<string, 1 | -1>>({});
   function idxDirOf(c: string): 1 | -1 {
     return idxDirs[c] ?? 1;
   }
@@ -694,7 +694,7 @@
         <h2 class="mono">{detail.name}</h2>
         <span class="kind-chip">{detail.kind}</span>
         {#if detail.row_count != null}
-          <span class="rowcount">{detail.row_count.toLocaleString()} {pluralNoun(detail.row_count, 'row')}</span>
+          <span class="rowcount">{formatNumber(detail.row_count)} {pluralNoun(detail.row_count, 'row')}</span>
         {/if}
       </div>
       <div class="st-head-actions">

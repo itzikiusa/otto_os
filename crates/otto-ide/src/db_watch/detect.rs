@@ -299,7 +299,8 @@ fn scan_literals(text: &str, lang: Lang) -> (Vec<Literal>, String) {
         prev_end = Some(end);
         i = end;
     }
-    let code = String::from_utf8(code).expect("comments start and end on ASCII bytes");
+    let code = String::from_utf8(code)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     (literals, code)
 }
 
@@ -425,21 +426,24 @@ impl HitSite<'_> {
         } else {
             file_engine
         };
-        let ctes: HashSet<String> = p
+        let ctes: Vec<&str> = p
             .sql_cte
             .captures_iter(&sql)
-            .map(|c| c[1].to_ascii_lowercase())
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
             .collect();
         let mut hit = |cap: &Captures, first: usize, op: &str| {
+            let Some(first_m) = cap.get(first) else {
+                return;
+            };
             let (db, table) = match cap.get(first + 1) {
-                Some(table) => (Some(&cap[first]), table.as_str()),
-                None => (None, &cap[first]),
+                Some(table) => (Some(first_m.as_str()), table.as_str()),
+                None => (None, first_m.as_str()),
             };
             let at = line
                 + sql[..cap.get(0).map_or(0, |m| m.start())]
                     .matches('\n')
                     .count() as u32;
-            if !ctes.contains(&table.to_ascii_lowercase()) {
+            if !ctes.iter().any(|c| c.eq_ignore_ascii_case(table)) {
                 self.record(engine, IdeDetectedDbKind::Table, db, table, op, at);
             }
         };
@@ -507,7 +511,9 @@ fn scan_source_text(
                     kind: IdeDetectedDbKind,
                     op: fn(&Captures) -> &'static str| {
         for cap in re.captures_iter(&code) {
-            let m = cap.get(group).expect("group in pattern");
+            let Some(m) = cap.get(group) else {
+                continue;
+            };
             let (db, name) = match m.as_str().split_once('.') {
                 Some((db, name))
                     if kind == IdeDetectedDbKind::Table && !db.is_empty() && !name.is_empty() =>
@@ -539,7 +545,9 @@ fn scan_source_text(
     }
     for (re, group) in [(&p.redis_call, 2), (&p.redis_fmt_key, 1)] {
         for cap in re.captures_iter(&code) {
-            let m = cap.get(group).expect("group in pattern");
+            let Some(m) = cap.get(group) else {
+                continue;
+            };
             if m.as_str().contains("//") {
                 continue; // a URL, not a key
             }

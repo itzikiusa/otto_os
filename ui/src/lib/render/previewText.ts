@@ -3,6 +3,8 @@
 // URLs, the CSV/TSV table parse, and the sandboxed HTML frame document.
 // Import-free so unit tests and the Workbench's kinds.ts load it directly.
 
+import { safeJsonParseResult } from '../safeJson.ts';
+
 /** 1-based line/column of a 0-based character offset in `text`. */
 export function lineColAt(text: string, offset: number): { line: number; col: number } {
   const o = Math.max(0, Math.min(offset, text.length));
@@ -30,16 +32,15 @@ export interface JsonParse {
  *  says nothing — so fall back to scanning for the first offending spot. */
 export function parseJsonWithPos(text: string): JsonParse {
   if (!text.trim()) return { ok: false, error: 'Empty document' };
-  try {
-    return { ok: true, value: JSON.parse(text) };
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    const lc = /line (\d+) column (\d+)/i.exec(msg);
-    if (lc) return { ok: false, error: msg, line: Number(lc[1]), col: Number(lc[2]) };
-    const pos = /position (\d+)/i.exec(msg);
-    if (pos) return { ok: false, error: msg, ...lineColAt(text, Number(pos[1])) };
-    return { ok: false, error: msg };
-  }
+  const res = safeJsonParseResult<unknown>(text);
+  if (res.ok) return { ok: true, value: res.value };
+  const e = res.error;
+  const msg = e instanceof Error ? e.message : String(e);
+  const lc = /line (\d+) column (\d+)/i.exec(msg);
+  if (lc) return { ok: false, error: msg, line: Number(lc[1]), col: Number(lc[2]) };
+  const pos = /position (\d+)/i.exec(msg);
+  if (pos) return { ok: false, error: msg, ...lineColAt(text, Number(pos[1])) };
+  return { ok: false, error: msg };
 }
 
 /** SVG text → a data URL for an `<img>` (images never run scripts). */

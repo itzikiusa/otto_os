@@ -1,5 +1,6 @@
 <script lang="ts" module>
-  const CHART_FULL_FMT = new Intl.DateTimeFormat(undefined, {
+  import { getDateTimeFormat } from '../intlCache';
+  const CHART_FULL_FMT = getDateTimeFormat(undefined, {
     year: 'numeric',
     month: 'numeric',
     day: 'numeric',
@@ -203,7 +204,7 @@
 
   // ── hover ──────────────────────────────────────────────────────────────────
   let svgEl = $state<SVGSVGElement | null>(null);
-  let hover = $state<{ t: number; px: number; values: (number | null)[] } | null>(null);
+  let hover = $state.raw<{ t: number; px: number; values: (number | null)[] } | null>(null);
 
   /** All distinct sample times (sorted) — hover snaps to these. */
   const times = $derived.by(() => {

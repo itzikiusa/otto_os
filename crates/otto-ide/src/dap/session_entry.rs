@@ -66,10 +66,7 @@ impl OutputIngress {
             return;
         }
         let (chunk, clipped_single) = if text.len() > MAX_OUTPUT_INGRESS_BYTES {
-            let mut end = MAX_OUTPUT_INGRESS_BYTES;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = text.floor_char_boundary(MAX_OUTPUT_INGRESS_BYTES);
             (&text[..end], true)
         } else {
             (text, false)
@@ -899,7 +896,7 @@ impl SessionEntry {
             f(snap);
             true
         })
-        .expect("unconditional mutation always applies")
+        .unwrap_or_else(|| self.read_snapshot())
     }
 
     pub(super) fn mutate_and_broadcast_if(
@@ -949,10 +946,7 @@ impl SessionEntry {
             return;
         }
         let clipped = if text.len() > 16_384 {
-            let mut end = 16_384;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = text.floor_char_boundary(16_384);
             format!("{}…\n", &text[..end])
         } else {
             text

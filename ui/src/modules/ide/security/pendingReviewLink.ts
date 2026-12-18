@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 import { sha256Hex } from '../../../lib/sha256';
 
 export type PendingLink = { repo: string; number: number };
@@ -21,7 +22,7 @@ export function readReceipt(key?: string): PendingLink | undefined {
   try {
     const raw = localStorage.getItem(key);
     if (!raw || raw.length > 512) return;
-    const p: unknown = JSON.parse(raw);
+    const p: unknown = safeJsonParse<unknown>(raw, null);
     if (valid(p)) return { repo: p.repo, number: p.number };
   } catch { /* Storage is optional in private views. */ }
 }

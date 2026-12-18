@@ -329,7 +329,6 @@ pub(super) async fn run_reviewer_slot(runner: Arc<dyn ReviewTurnRunner>, args: R
         otto_agent_run::fanout::Slot::Reviewer(index),
         &ctl,
         || {
-            let _ = std::fs::write(&results_path, "");
             let (done_path, done_line) = done_marker();
             let attempt_prompt = format!("{prompt}{done_line}");
             let ready_reg = reg.clone();
@@ -364,14 +363,16 @@ pub(super) async fn run_reviewer_slot(runner: Arc<dyn ReviewTurnRunner>, args: R
                 results_path.clone(),
             );
             async move {
+                if let Err(e) = tokio::fs::write(&results_path, "").await {
+                    tracing::warn!(path = %results_path.display(), error = %e, "vault_docs: reset reviewer results file failed");
+                }
                 let turn = runner.run_turn(request, Box::new(on_ready)).await;
-                let _ = std::fs::remove_file(&done_path);
-                let (sid, findings) = turn.and_then(|(_reply, sid)| {
-                    std::fs::read_to_string(&results_path)
-                        .map_err(|error| format!("read reviewer output: {error}"))
-                        .and_then(|content| parse_review_findings(&content))
-                        .map(|findings| (sid, findings))
-                })?;
+                let _ = tokio::fs::remove_file(&done_path).await;
+                let (_reply, sid) = turn?;
+                let content = tokio::fs::read_to_string(&results_path)
+                    .await
+                    .map_err(|error| format!("read reviewer output: {error}"))?;
+                let findings = parse_review_findings(&content)?;
                 with_run(&reg, &run_id, |run| {
                     update_reviewer_state(run, iteration, index, |reviewer| {
                         reviewer.session_id = Some(sid.to_string());
@@ -384,7 +385,7 @@ pub(super) async fn run_reviewer_slot(runner: Arc<dyn ReviewTurnRunner>, args: R
         },
     )
     .await;
-    let _ = std::fs::remove_file(results_path);
+    let _ = tokio::fs::remove_file(results_path).await;
 }
 
 /// The run's cancel flag as the slot runner's predicate.
@@ -496,7 +497,6 @@ pub(super) async fn run_revision_turn(
     ctl.key = Arc::new(move |_: otto_agent_run::fanout::Slot| revision_retry_key(iteration));
     let result =
         otto_agent_run::fanout::attempts(otto_agent_run::fanout::Slot::Summarizer, &ctl, || {
-            let _ = std::fs::write(&result_path, "");
             let (done_path, done_line) = done_marker();
             let attempt_prompt = format!("{prompt}{done_line}");
             let ready_reg = reg.clone();
@@ -535,17 +535,17 @@ pub(super) async fn run_revision_turn(
             };
             let (runner, result_path) = (Arc::clone(&runner), result_path.clone());
             async move {
+                if let Err(e) = tokio::fs::write(&result_path, "").await {
+                    tracing::warn!(path = %result_path.display(), error = %e, "vault_docs: reset revision results file failed");
+                }
                 let turn = runner.run_turn(request, Box::new(on_ready)).await;
-                let _ = std::fs::remove_file(done_path);
-                turn.and_then(|_| {
-                    std::fs::read_to_string(&result_path)
-                        .map_err(|error| format!("read revision output: {error}"))
-                        .and_then(|content| {
-                            parse_results(&content).ok_or_else(|| {
-                                "revision output must contain {\"written\": [...]}".into()
-                            })
-                        })
-                })
+                let _ = tokio::fs::remove_file(done_path).await;
+                turn?;
+                let content = tokio::fs::read_to_string(&result_path)
+                    .await
+                    .map_err(|error| format!("read revision output: {error}"))?;
+                parse_results(&content)
+                    .ok_or_else(|| "revision output must contain {\"written\": [...]}".into())
             }
         })
         .await
@@ -556,7 +556,7 @@ pub(super) async fn run_revision_turn(
                 failure.error
             }
         });
-    let _ = std::fs::remove_file(result_path);
+    let _ = tokio::fs::remove_file(result_path).await;
     result
 }
 

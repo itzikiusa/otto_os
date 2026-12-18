@@ -36,8 +36,8 @@ pub async fn put_settings(
             "Use absolute executable/model paths, auto/en/he language and 1–4 threads".into(),
         ));
     }
-    ctx.put_setting("room_recap_engine", &serde_json::to_value(&req).unwrap())
-        .await?;
+    let value = serde_json::to_value(&req).map_err(|e| Error::Internal(e.to_string()))?;
+    ctx.put_setting("room_recap_engine", &value).await?;
     Ok(req)
 }
 pub async fn capabilities(ctx: &dyn RoomsCtx) -> Result<serde_json::Value> {

@@ -82,9 +82,11 @@ impl ServerLog {
             return Ok(());
         }
         let mut tail = Vec::with_capacity(LOG_CAP as usize);
-        f.seek(SeekFrom::Start(len - LOG_CAP))?;
+        f.seek(SeekFrom::Start(len.saturating_sub(LOG_CAP)))?;
         (&mut f).take(LOG_CAP).read_to_end(&mut tail)?;
-        std::fs::write(&old, tail)?;
+        // Atomic write via unified `otto_core::fs_atomic` (`create_new` + sync + rename)
+        // so a crash mid-rotation never leaves a truncated `.1` log file.
+        otto_core::fs_atomic::write_atomic(&old, &tail)?;
         f.set_len(0)
     }
 
@@ -98,8 +100,13 @@ impl ServerLog {
         // A rotation between open and now restarts the file at 0.
         let since = if since > len { 0 } else { since };
         let from = since.max(len.saturating_sub(TAIL_BYTES));
-        let mut buf = Vec::new();
-        if f.seek(SeekFrom::Start(from)).is_err() || f.read_to_end(&mut buf).is_err() {
+        let mut buf = Vec::with_capacity(TAIL_BYTES as usize);
+        if f.seek(SeekFrom::Start(from)).is_err()
+            || (&mut f)
+                .take(TAIL_BYTES.saturating_add(1024))
+                .read_to_end(&mut buf)
+                .is_err()
+        {
             return String::new();
         }
         let text = String::from_utf8_lossy(&buf);

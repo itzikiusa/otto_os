@@ -1,7 +1,8 @@
 <script module lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   // Hoisted once per module so typing or message renders don't allocate encoders/formatters.
   const utf8Encoder = new TextEncoder();
-  const chatTimeFmt = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+  const chatTimeFmt = getDateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
   function formatChatTime(iso: string): string {
     const d = new Date(iso);
     return Number.isNaN(d.getTime()) ? iso : chatTimeFmt.format(d);

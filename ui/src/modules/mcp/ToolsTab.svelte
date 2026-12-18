@@ -12,6 +12,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Switch from '../../lib/components/Switch.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { mcpCpApi } from '../../lib/api/mcp';
   import { toasts } from '../../lib/toast.svelte';
@@ -266,12 +267,12 @@
     let args: unknown = {};
     argError = null;
     if (argsText.trim()) {
-      try {
-        args = JSON.parse(argsText);
-      } catch (e) {
-        argError = `Arguments must be valid JSON: ${loadErrorText(e)}`;
+      const res = safeJsonParseResult<unknown>(argsText);
+      if (!res.ok) {
+        argError = `Arguments must be valid JSON: ${loadErrorText(res.error)}`;
         return;
       }
+      args = res.value;
     }
     running = true;
     result = null;

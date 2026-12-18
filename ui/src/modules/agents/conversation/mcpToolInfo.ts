@@ -1,6 +1,7 @@
 // Recognizes Otto session-to-session and database MCP tool calls across
 // Claude Code (`mcp__otto__otto_*`), Codex, outward `otto.*`, and Antigravity
 // (`call_mcp_tool` with `{ ServerName: 'otto', ToolName, Arguments }`).
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 import type { ToolCallBlock } from './format';
 
 export interface PeerToolCardData {
@@ -53,11 +54,8 @@ function parseResultJson(text: string | null | undefined): Record<string, unknow
   if (!text) return null;
   const trimmed = text.trim();
   if (!trimmed.startsWith('{')) return null;
-  try {
-    return asRecord(JSON.parse(trimmed));
-  } catch {
-    return null;
-  }
+  const parsed = safeJsonParseResult(trimmed);
+  return parsed.ok ? asRecord(parsed.value) : null;
 }
 
 /** Normalize MCP tool name + unwrap `call_mcp_tool` wrapper arguments. */

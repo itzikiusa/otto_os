@@ -12,8 +12,44 @@ pub(super) fn match_rust_system_sink(
     args_txt: &[&str],
 ) -> Option<FrameworkSinkHit> {
     match_rust_crypto_tls_sink(f, mname, args_txt)
+        .or_else(|| match_rust_unsafe_memory_sink(f, mname))
         .or_else(|| match_rust_process_fs_sink(f, mname))
         .or_else(|| match_rust_eval_sink(f, mname))
+}
+
+/// Unsafe memory operations (CWE-119 / CWE-787): `std::mem::transmute` / `transmute_copy` and
+/// raw pointer / slice construction (`slice::from_raw_parts`, `ptr::read`, `ptr::copy_nonoverlapping`).
+fn match_rust_unsafe_memory_sink(f: &str, mname: &str) -> Option<FrameworkSinkHit> {
+    use SinkArgScope::{All, Index};
+    let (recv, _) = split_callee(f);
+    let tail = tail_segment(recv);
+    if matches!(mname, "transmute" | "transmute_copy")
+        && (tail == "mem" || recv.is_empty() || recv.ends_with("::mem"))
+    {
+        return Some(hit(
+            "CWE-119",
+            NO_SANITIZER_MASK,
+            "otto.verifier.rust.unsafe-transmute",
+            "Unsafe std::mem::transmute on untrusted/unvalidated input without size guard.",
+            Index(0),
+        ));
+    }
+    if (tail == "slice" && matches!(mname, "from_raw_parts" | "from_raw_parts_mut"))
+        || (tail == "ptr"
+            && matches!(
+                mname,
+                "read" | "read_unaligned" | "copy_nonoverlapping" | "copy"
+            ))
+    {
+        return Some(hit(
+            "CWE-119",
+            NO_SANITIZER_MASK,
+            "otto.verifier.rust.unsafe-raw-ptr",
+            "Unsafe raw pointer dereference or slice construction with tainted input.",
+            All,
+        ));
+    }
+    None
 }
 
 /// RustCrypto (`md-5`, `sha-1`, `md4`, `ripemd`, `des`, `rc4`, `blowfish`, `rc2`), `openssl`,

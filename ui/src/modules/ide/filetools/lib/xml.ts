@@ -1,3 +1,4 @@
+import { compileSafeRegExp, escapeRegExp } from '../../../../lib/regexCache.ts';
 // A small, safe XML/HTML/SVG pretty-printer for the Workbench "Format" action.
 //
 // Tokenises tags / text / comments / CDATA / doctype / processing
@@ -34,19 +35,9 @@ const BLOCK = new Set([
 ]);
 const INLINE_MAX = 100;
 const OPEN_TAG_RE = /<([A-Za-z_][\w:.-]*)/y;
-const RAW_CLOSE_RE = new Map<string, RegExp>();
-const MAX_RAW_CLOSE_CACHE = 32;
 
 function getRawCloseRe(lname: string): RegExp {
-  let re = RAW_CLOSE_RE.get(lname);
-  if (!re) {
-    if (RAW_CLOSE_RE.size >= MAX_RAW_CLOSE_CACHE) RAW_CLOSE_RE.clear();
-    const esc = lname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    re = new RegExp(`</${esc}\\s*>`, 'gi');
-    RAW_CLOSE_RE.set(lname, re);
-  }
-  re.lastIndex = 0;
-  return re;
+  return compileSafeRegExp(`</${escapeRegExp(lname)}\\s*>`, 'gi') ?? /(?!)/g;
 }
 
 type Node =

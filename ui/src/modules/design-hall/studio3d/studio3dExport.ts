@@ -2,6 +2,7 @@
 // for Studio3D.svelte (keeps Studio3D.svelte strictly below its LOC cap).
 import type * as THREE_NS from 'three';
 import * as dapi from '../../../lib/api/design';
+import { downloadBlob } from '../../../lib/downloadBlob';
 import type { DesignArtifact } from '../../../lib/api/types';
 import { exportObjectToGlb, exportObjectToUsdz, glbFileName } from '../../../lib/design/scene3d';
 
@@ -12,12 +13,7 @@ export interface ExportableViewport {
 }
 
 export function saveBlob(blob: Blob, name: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  downloadBlob(blob, name);
 }
 
 export function bytesToB64(bytes: Uint8Array): string {

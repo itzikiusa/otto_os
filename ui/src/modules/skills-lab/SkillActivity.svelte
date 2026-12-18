@@ -1,12 +1,14 @@
 <script module lang="ts">
-  const SKILL_COLLATOR = new Intl.Collator();
-  const SKILL_DATE_FMT = new Intl.DateTimeFormat();
-  const SKILL_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  import { getCollator, getDateTimeFormat } from '../../lib/intlCache';
+  const SKILL_COLLATOR = getCollator();
+  const SKILL_DATE_FMT = getDateTimeFormat();
+  const SKILL_FULL_FMT = getDateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
   const fmtSkillDate = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : SKILL_DATE_FMT.format(d); };
   const fmtSkillFull = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : SKILL_FULL_FMT.format(d); };
 </script>
 
 <script lang="ts">
+  import { formatDateTime } from '../../lib/intlCache';
   // Skills Lab → Skills → Evals / Usage for one skill, from data Otto already
   // keeps (no new API):
   //   Evals — Skills Evaluator runs whose source skill is this one: the latest
@@ -48,6 +50,7 @@
     onview?: (v: 'evals' | 'usage') => void;
   }
   let { group, savedBody, view, wsId, onevaluate, onreview, onopenrun, onopenreview, onview }: Props = $props();
+  const driftedSet = $derived(new Set(group.driftedSources));
 
   // This skill's runs only, as summary rows (was: every run of the workspace
   // with every iteration, filtered here).
@@ -275,7 +278,7 @@
           </span>
           <span class="src-name">{sourceLabel(v.source)}</span>
           <span class="grow dim mono ellipsis" dir="ltr" title={location(v.source)}>{location(v.source)}</span>
-          {#if group.driftedSources.includes(v.source)}<Badge tone="warn" label="Drifted" />{/if}
+          {#if driftedSet.has(v.source)}<Badge tone="warn" label="Drifted" />{/if}
           {#if v.source === 'bundled'}
             <span class="chip">v{v.bundledVersion}{v.bundledState === 'not_installed' ? ' · not installed' : ''}</span>
           {/if}
@@ -290,7 +293,7 @@
   <section class="block">
     <div class="list-head">
       <h3 class="section-title">Otto activity in this workspace</h3>
-      {#if lastActivity}<span class="dim" title={new Date(lastActivity).toLocaleString()}>Last {rel(lastActivity)}</span>{/if}
+      {#if lastActivity}<span class="dim" title={formatDateTime(lastActivity)}>Last {rel(lastActivity)}</span>{/if}
     </div>
     <div class="stats">
       <button

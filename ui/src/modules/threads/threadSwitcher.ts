@@ -5,6 +5,7 @@
 // drops it), then the rest; inside a rank, the order the sidebar shows them
 // (threadNav.order). The words are the
 // sidebar's (threadInbox `statusWord`). Pure: unit/threadsSwitcher.test.ts.
+import { getCollator } from '../../lib/intlCache.ts';
 import type { PaletteThreadTone } from '../../lib/paletteThreads.svelte';
 import { inboxScore, type InboxClass } from './threadInbox.ts';
 
@@ -14,11 +15,12 @@ const rank = (c: InboxClass): number => (c === 'working' ? inboxScore('done') + 
  *  (threads it does not show follow, newest first). */
 export function switcherOrder<T extends { id: string; cls: InboxClass; lastActive: string }>(items: readonly T[], sidebarOrder: readonly string[]): T[] {
   const at = new Map(sidebarOrder.map((id, i) => [id, i] as const));
+  const col = getCollator();
   return [...items].sort(
     (a, b) =>
       rank(a.cls) - rank(b.cls) ||
       (at.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (at.get(b.id) ?? Number.MAX_SAFE_INTEGER) ||
-      b.lastActive.localeCompare(a.lastActive),
+      col.compare(b.lastActive, a.lastActive),
   );
 }
 

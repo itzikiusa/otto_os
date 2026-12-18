@@ -81,8 +81,8 @@
   const scanCache = new Map<ImportSource, ImportScanResult>();
 
   // Step 2 — scan of one tool or a picked file.
-  let activeSource = $state<ImportSource | null>(null);
-  let activeSourceStatus = $state<SourceStatus | null>(null);
+  let activeSource = $state.raw<ImportSource | null>(null);
+  let activeSourceStatus = $state.raw<SourceStatus | null>(null);
   let fileName = $state<string | null>(null);
   let fileInput = $state<HTMLInputElement | null>(null);
   let retryLoad: (() => Promise<ImportScanResult>) | null = null;
@@ -104,7 +104,7 @@
   let targets = $state<string[]>([]);
   /** A created row's environment: Production when its name or host reads as prod, so prod arrives guarded. */
   let envs = $state<Environment[]>([]);
-  let rowOutcomes = $state<Record<number, ImportRowOutcome>>({});
+  let rowOutcomes = $state.raw<Record<number, ImportRowOutcome>>({});
   let importBanner = $state('');
   let filterQuery = $state('');
   let targetSectionId = $state('');
@@ -172,16 +172,21 @@
     };
   });
 
+  let sourcesReqId = 0;
   async function loadSources(): Promise<void> {
+    const reqId = ++sourcesReqId;
     loadingSources = true;
     sourcesError = '';
     try {
-      sources = await importSources(wsId);
+      const next = await importSources(wsId);
+      if (reqId !== sourcesReqId) return;
+      sources = next;
     } catch (e) {
+      if (reqId !== sourcesReqId) return;
       sourcesError = loadErrorText(e);
       sources = [];
     } finally {
-      loadingSources = false;
+      if (reqId === sourcesReqId) loadingSources = false;
     }
   }
 

@@ -162,7 +162,7 @@ impl Room {
                 if tool == RoomAnnotationTool::Highlight && points.len() != 2 {
                     return Err(invalid("Highlight requires two corners"));
                 }
-                let m = self.members.get_mut(actor).unwrap();
+                let m = self.member_mut(actor)?;
                 m.annotation_rate.take(32.0, 48.0, RATE_LIMITED)?;
                 if tool == RoomAnnotationTool::Pointer {
                     if m.pointer_at
@@ -219,7 +219,7 @@ impl Room {
                     .presentations
                     .iter_mut()
                     .find(|p| p.id == source_id)
-                    .unwrap();
+                    .ok_or_else(|| invalid("Presentation source not found"))?;
                 p.clear_epoch += 1;
                 let epoch = p.clear_epoch;
                 self.marks.retain(|m| m.source_id != source_id);

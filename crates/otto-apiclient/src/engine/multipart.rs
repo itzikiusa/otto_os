@@ -53,8 +53,9 @@ pub(crate) fn build_multipart(
                 let mime = guess_mime(&filename);
                 let mut part = reqwest::multipart::Part::bytes(bytes).file_name(filename);
                 if let Some(mime) = mime {
-                    // guess_mime only returns valid static MIME strings.
-                    part = part.mime_str(mime).expect("valid static mime");
+                    part = part
+                        .mime_str(mime)
+                        .map_err(|e| format!("Invalid MIME type '{mime}': {e}"))?;
                 }
                 form = form.part(key, part);
             } else {

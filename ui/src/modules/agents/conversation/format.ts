@@ -1,3 +1,4 @@
+import { getDateTimeFormat } from '../../../lib/intlCache.ts';
 // Pure helpers for the conversation view: durations, per-tool-kind chrome,
 // unified-patch → `DiffResp` (so `git/DiffViewer` renders edit results), and
 // the turn → render-item grouping that turns the parser's flat `Turn[]` into
@@ -30,9 +31,9 @@ export function fmtTokens(n: number | null | undefined): string {
   return n == null ? '' : formatCount(n);
 }
 
-const CONV_CLOCK_FMT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
-const CONV_DAY_SAME_YEAR_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
-const CONV_DAY_OTHER_YEAR_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+const CONV_CLOCK_FMT = getDateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+const CONV_DAY_SAME_YEAR_FMT = getDateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+const CONV_DAY_OTHER_YEAR_FMT = getDateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 
 /** Clock time for a turn timestamp ("14:07"), or '' when unknown. */
 export function fmtClock(ts: string | null): string {

@@ -405,9 +405,9 @@ impl Mirror {
         info!(session = %session_id, ?path, "mirror: starting transcript tailer");
 
         // --- Step 2: run the tailer ---
-        // Shared state for the closure (can't async in sync FnMut, so we use
-        // a channel to pass events to an async task).
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TranscriptEvent>();
+        // Bounded channel so a runaway transcript burst cannot grow RAM without limit.
+        const TRANSCRIPT_EVENT_CAP: usize = 2048;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<TranscriptEvent>(TRANSCRIPT_EVENT_CAP);
         let cancel_clone = Arc::clone(&cancel);
         let poll_active = typing_active.subscribe();
 
@@ -416,7 +416,9 @@ impl Mirror {
                 path,
                 Some(since),
                 move |evt| {
-                    let _ = tx.send(evt);
+                    if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(evt) {
+                        warn!("mirror transcript channel full; dropping event under backpressure");
+                    }
                 },
                 cancel_clone,
                 poll_active,
@@ -450,8 +452,9 @@ impl Mirror {
         // "done — N steps", post the reply, and run self-improvement if wired.
         let mut activity_lines: VecDeque<String> = VecDeque::with_capacity(MAX_ACTIVITY_LINES + 1);
         let mut rolling_msg_id: Option<String> = None;
-        // Allow the first edit immediately.
-        let mut last_edit = Instant::now() - EDIT_THROTTLE * 2;
+        // Allow the first edit immediately without subtracting from `Instant::now()`
+        // (which can underflow on short-uptime hosts/containers).
+        let mut last_edit: Option<Instant> = None;
         // Queued identity prevents duplicate transcript records from enqueueing
         // the same reply; delivery success is tracked per part below.
         let mut last_queued_final: Option<String> = None;
@@ -488,7 +491,7 @@ impl Mirror {
                 activity_lines.clear();
                 last_queued_final = None;
                 status_idx = 0;
-                last_edit = Instant::now() - EDIT_THROTTLE * 2; // post the new turn's first update at once
+                last_edit = None; // post the new turn's first update at once
                 feed = FeedHealth::new();
                 typing_active.send_replace(true);
                 watchdog.begin_turn(Instant::now());
@@ -512,7 +515,9 @@ impl Mirror {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let mut pending = pending_replies.pop_front().expect("guarded nonempty queue");
+                    let Some(mut pending) = pending_replies.pop_front() else {
+                        continue;
+                    };
                     match pending.delivery.attempt(&pending.adapter, &pending.chat, pending.thread.as_deref()).await {
                         Ok(()) => {}
                         Err(error) if classify_send_error(&error) == FeedSend::RateLimited => {
@@ -563,8 +568,10 @@ impl Mirror {
                             if activity_lines.len() > MAX_ACTIVITY_LINES {
                                 activity_lines.pop_front();
                             }
-                            if feed.can_send() && last_edit.elapsed() >= EDIT_THROTTLE {
-                                last_edit = Instant::now();
+                            if feed.can_send()
+                                && last_edit.is_none_or(|t| t.elapsed() >= EDIT_THROTTLE)
+                            {
+                                last_edit = Some(Instant::now());
                                 let body = render_feed_lines(
                                     &status_header(status_idx),
                                     activity_lines.iter().map(String::as_str),
@@ -591,7 +598,7 @@ impl Mirror {
                                 &header,
                                 activity_lines.iter().map(String::as_str),
                             );
-                            last_edit = Instant::now();
+                            last_edit = Some(Instant::now());
                             if feed.can_send() {
                                 feed.apply(post_or_edit_feed(&adapter, &chat, thread.as_deref(), &mut rolling_msg_id, &done_body).await);
                             }
@@ -722,8 +729,10 @@ impl Mirror {
                     // `interval`'s first tick fires immediately, so rendering before
                     // the increment makes "Analyzing…" (idx 0) the opening phrase.
                     if !idle {
-                        if feed.can_send() && last_edit.elapsed() >= EDIT_THROTTLE {
-                            last_edit = Instant::now();
+                        if feed.can_send()
+                            && last_edit.is_none_or(|t| t.elapsed() >= EDIT_THROTTLE)
+                        {
+                            last_edit = Some(Instant::now());
                             let body = render_feed_lines(
                                 &status_header(status_idx),
                                 activity_lines.iter().map(String::as_str),

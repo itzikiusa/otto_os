@@ -5,6 +5,7 @@
 </script>
 
 <script lang="ts">
+  import { formatDateTime } from '../../../lib/intlCache';
   import { onMount } from 'svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
@@ -62,7 +63,7 @@
   let choice = $state<Exclude<ReviewOutcome, 'open'>>('deferred');
   const stop = new AbortController();
   const labels = { occurrence: 'Matching occurrence', report: 'This report only', project: 'Project suppression' };
-  const time = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const time = (iso: string) => formatDateTime(iso, { dateStyle: 'medium', timeStyle: 'short' });
   const decisionLabel = (value: FindingDecision | null) => {
     if (!value || value.state === 'reopen') return 'Open';
     if (value.state === 'in_progress') return `In progress · ${value.repo_id} #${value.number}`;

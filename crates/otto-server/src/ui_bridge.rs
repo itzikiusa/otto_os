@@ -712,7 +712,8 @@ impl UiBridge {
                             self.cancel(id, "timeout", None);
                             let mut msg = "the Otto window did not finish the command in time".to_string();
                             if let Some(n) = note {
-                                msg.push_str(&format!(" (last progress: {n})"));
+                                use std::fmt::Write as _;
+                                let _ = write!(msg, " (last progress: {n})");
                             }
                             return Err(UiError::new("timeout", msg));
                         }
@@ -844,7 +845,7 @@ impl UiBridge {
         let mut m = self.last_request.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         match m.get(session_id) {
-            Some(t) if now.duration_since(*t) < REQUEST_EVERY => false,
+            Some(t) if now.saturating_duration_since(*t) < REQUEST_EVERY => false,
             _ => {
                 m.insert(session_id.to_string(), now);
                 true
@@ -857,7 +858,7 @@ impl UiBridge {
         let mut reqs = self.last_request.lock().unwrap_or_else(|e| e.into_inner());
         let mut removed = reqs.len();
         reqs.retain(|_, t| t.elapsed() < REQUEST_EVERY);
-        removed -= reqs.len();
+        removed = removed.saturating_sub(reqs.len());
         if reqs.is_empty() {
             reqs.shrink_to_fit();
         }
@@ -1265,11 +1266,20 @@ async fn headless(
                 .filter(|q| !q.is_empty())
             {
                 if let Some(items) = v.get_mut("items").and_then(Value::as_array_mut) {
+                    let q_ascii = q.is_ascii();
+                    let q_bytes = q.as_bytes();
                     items.retain(|it| {
                         ["name", "kind"].iter().any(|k| {
-                            it.get(*k)
-                                .and_then(Value::as_str)
-                                .is_some_and(|s| s.to_lowercase().contains(&q))
+                            it.get(*k).and_then(Value::as_str).is_some_and(|s| {
+                                if q_ascii {
+                                    otto_sessions::host_util::contains_ascii_icase(
+                                        s.as_bytes(),
+                                        q_bytes,
+                                    )
+                                } else {
+                                    !s.is_ascii() && s.to_lowercase().contains(&q)
+                                }
+                            })
                         })
                     });
                 }
@@ -1360,7 +1370,7 @@ async fn self_post(
             _ => Error::Upstream(msg),
         });
     }
-    let text = resp.text().await.unwrap_or_default();
+    let text = crate::mcp_outward::read_self_ok_body(resp, status).await?;
     Ok(crate::mcp_outward::parse_self_ok(&text))
 }
 

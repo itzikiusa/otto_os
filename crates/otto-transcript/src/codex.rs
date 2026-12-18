@@ -1322,10 +1322,11 @@ fn command_line(c: Option<&Value>) -> String {
 
 /// `changes` (object keyed by absolute path) → one unified diff + first path.
 fn changes_to_patch(changes: &Value) -> (Option<String>, Option<String>) {
+    use std::fmt::Write as _;
     let Some(obj) = changes.as_object() else {
         return (None, None);
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(obj.len().saturating_mul(256));
     let mut first = None;
     for (path, ch) in obj {
         if first.is_none() {
@@ -1333,16 +1334,18 @@ fn changes_to_patch(changes: &Value) -> (Option<String>, Option<String>) {
         }
         match str_of(ch, "type") {
             Some("add") => {
-                out.push_str(&format!("--- /dev/null\n+++ b/{path}\n"));
+                let _ = writeln!(out, "--- /dev/null\n+++ b/{path}");
                 for l in str_of(ch, "content").unwrap_or("").lines() {
                     out.push('+');
                     out.push_str(l);
                     out.push('\n');
                 }
             }
-            Some("delete") => out.push_str(&format!("--- a/{path}\n+++ /dev/null\n")),
+            Some("delete") => {
+                let _ = writeln!(out, "--- a/{path}\n+++ /dev/null");
+            }
             _ => {
-                out.push_str(&format!("--- a/{path}\n+++ b/{path}\n"));
+                let _ = writeln!(out, "--- a/{path}\n+++ b/{path}");
                 if let Some(d) = str_of(ch, "unified_diff") {
                     out.push_str(d);
                     if !d.ends_with('\n') {

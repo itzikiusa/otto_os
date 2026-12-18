@@ -470,10 +470,15 @@ async fn import_create(
         match result {
             Ok(conn) if is_update => updated.push(conn),
             Ok(conn) => created.push(conn),
-            Err(e) => failed.push(ImportFailure {
-                name,
-                error: e.to_string(),
-            }),
+            Err(e) => {
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(name = %name, error = %e, "connection import internal error");
+                }
+                failed.push(ImportFailure {
+                    name,
+                    error: e.public_message(),
+                });
+            }
         }
     }
     Ok(Json(ImportCreateResult {

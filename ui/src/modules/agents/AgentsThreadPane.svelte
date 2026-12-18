@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // A structured thread as an Agents pane (spec A2: terminals and chats tile
   // together). ONE header line, the terminal pane's — status word · title ·
   // folder or branch · ⋯ (· ✕ in a split) — over the Threads conversation and
@@ -189,7 +190,7 @@
           use:focusOnMount
           onblur={() => void commitRename()}
           onkeydown={(e) => {
-            if (e.key === 'Enter') void commitRename();
+            if (e.key === 'Enter' && !isImeComposing(e)) void commitRename();
             else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
           }}
           onmousedown={(e) => e.stopPropagation()}

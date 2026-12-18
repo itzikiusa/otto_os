@@ -597,7 +597,11 @@
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.font = `600 ${a.font}px ui-sans-serif, system-ui, sans-serif`;
     const lines = mod.wrapTextLines(ctx, a.text ?? '', maxW);
-    const width = Math.max(...lines.map((line) => ctx.measureText(line).width));
+    let width = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const w = ctx.measureText(lines[i]).width;
+      if (w > width) width = w;
+    }
     ctx.restore();
     const x = Math.max(4, Math.min(a.x1, img.width - width - 4));
     const y = Math.max(4, Math.min(a.y1, img.height - a.font * 1.25 * lines.length - 4));

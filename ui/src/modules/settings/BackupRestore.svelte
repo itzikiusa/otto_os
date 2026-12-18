@@ -1,10 +1,12 @@
 <script lang="ts">
-  const BR_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const BR_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtBrTime = (ts: string): string => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : BR_TIME_FMT.format(d); };
   import { onDestroy } from 'svelte';
   import { plural } from '../../lib/plural';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { toastError } from '../../lib/toastError';
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { sectionLabel } from './sections';
   import PageBody from '../../lib/components/PageBody.svelte';
   // Settings export/import and state backup/restore (C3).
@@ -119,13 +121,12 @@
     readingSettings = true;
     const failure = restore ? 'Couldn’t restore settings' : 'Couldn’t import settings';
     try {
-      let data: Partial<StateBackupResp>;
-      try {
-        data = JSON.parse(await file.text());
-      } catch {
+      const parsedFile = safeJsonParseResult<Partial<StateBackupResp>>(await file.text());
+      if (!parsedFile.ok) {
         if (alive) toasts.error(failure, `“${file.name}” isn’t valid JSON.`);
         return;
       }
+      const data = parsedFile.value;
       if (!alive) return;
       const manifest = data?.manifest;
       if (!data?.settings || typeof data.settings !== 'object' || Array.isArray(data.settings) ||
@@ -139,7 +140,7 @@
       }
       const count = plural(Object.keys(data.settings).length, 'setting');
       const snap = restore && manifest?.snapshot_at
-        ? (typeof fmtBrTime === 'function' ? fmtBrTime(manifest.snapshot_at) : new Date(manifest.snapshot_at).toLocaleString())
+        ? (typeof fmtBrTime === 'function' ? fmtBrTime(manifest.snapshot_at) : manifest.snapshot_at)
         : 'an unknown date';
       const ok = restore
         ? await confirmer.ask(

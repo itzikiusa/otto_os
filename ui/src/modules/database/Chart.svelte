@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../lib/intlCache';
   // Hand-rolled inline-SVG charts (no chart dependency). Maps a QueryResult onto
   // a viz: number (first cell), table (mini grid), line/bar/area/pie. `mapping.x`
   // picks the label column; `mapping.y[]` pick the numeric series.
@@ -79,7 +80,7 @@
   function fmtNum(v: unknown): string {
     const n = toNum(v);
     if (Number.isNaN(n)) return String(v ?? '');
-    return n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+    return formatNumber(n, { maximumFractionDigits: 2 });
   }
 
   // ── Geometry helpers (viewBox 0..W x 0..H) ─────────────────────────────────
@@ -136,7 +137,7 @@
     if (resolved) {
       for (const s of resolved.series) {
         for (const v of s.values) {
-          if (Number.isNaN(v)) continue;
+          if (!Number.isFinite(v)) continue;
           if (v < lo) lo = v;
           if (v > hi) hi = v;
         }
@@ -153,7 +154,7 @@
   function y(v: number): number {
     const span = H - PAD.t - PAD.b;
     const { lo, hi } = domain;
-    const val = Number.isNaN(v) ? 0 : v;
+    const val = Number.isFinite(v) ? v : 0;
     return PAD.t + span - (span * (val - lo)) / (hi - lo);
   }
   /** y of the zero line — the baseline; bars grow from here in both directions. */
@@ -314,7 +315,7 @@
           {/each}
         {/if}
         {#if resolved.aggregated > 0}
-          <li class="dim" data-testid="chart-aggregated">{resolved.aggregated.toLocaleString()} points {viz === 'bar' ? 'averaged' : 'sampled'}</li>
+          <li class="dim" data-testid="chart-aggregated">{formatNumber(resolved.aggregated)} points {viz === 'bar' ? 'averaged' : 'sampled'}</li>
         {/if}
       </ul>
     {/if}

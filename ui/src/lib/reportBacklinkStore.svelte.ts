@@ -12,7 +12,7 @@ import { taskTargets } from './taskTargets.svelte';
 import { winKey } from './win';
 
 // Keep only the local destination identity. The report owns the occurrence bookmark.
-let link = $state<ReportBacklinkTarget | null>(null);
+let link = $state.raw<ReportBacklinkTarget | null>(null);
 let stopWatch: (() => void) | null = null;
 let attempt = 0;
 

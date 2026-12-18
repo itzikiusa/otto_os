@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
+  import { safeJsonParse } from '../../../lib/safeJson';
   // Live Simulator / Emulator Mirror & Control Stage inside Otto Browser.
   // Streams frames over `WS /ws/simulators/{id}/stream` (binary envelope via
   // `decodeSimFrame`), routes capability-gated tap/swipe/text/key/rotate/
@@ -45,7 +47,7 @@
     onclose,
   }: Props = $props();
 
-  let liveDevice = $state<SimDevice | null>(null);
+  let liveDevice = $state.raw<SimDevice | null>(null);
   const dev = $derived(liveDevice ?? device);
   const activeDeviceId = $derived(dev.id);
   const booted = $derived(dev.state === 'booted');
@@ -232,6 +234,7 @@
       rafId = requestAnimationFrame(() => {
         rafId = 0;
         const r = c.getBoundingClientRect();
+        if (r.width === box.width && r.height === box.height) return;
         box = { width: r.width, height: r.height };
         draw();
       });
@@ -311,7 +314,7 @@
     ws.onmessage = (ev) => {
       if (typeof ev.data !== 'string' || logSock !== ws) return;
       try {
-        const msg = JSON.parse(ev.data) as SimLogServerMsg;
+        const msg = safeJsonParse<SimLogServerMsg | null>(typeof ev.data === 'string' ? ev.data : null, null); if (!msg) return;
         if (msg.type === 'log') {
           pendingLogs.push({ ...msg, id: ++logSeq });
           // rAF doesn't run while hidden: O(1) amortized ring trim at the drawer's limit.
@@ -654,7 +657,7 @@
         placeholder="Type text to send to {dev.name}…"
         aria-label="Text to send to simulator"
         onkeydown={(e) => {
-          if (e.key === 'Enter') {
+          if (e.key === 'Enter' && !isImeComposing(e)) {
             e.preventDefault();
             void doSendText();
           } else if (e.key === 'Escape') {

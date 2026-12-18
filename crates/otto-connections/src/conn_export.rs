@@ -180,8 +180,14 @@ fn sanitize(value: &mut Value, include_passwords: bool) {
             } else if !include_passwords {
                 *text = without_uri_credentials(text);
                 if text.contains("PRIVATE KEY-----")
-                    || text.to_ascii_lowercase().starts_with("bearer ")
-                    || text.to_ascii_lowercase().starts_with("basic ")
+                    || text
+                        .as_bytes()
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+                    || text
+                        .as_bytes()
+                        .get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"basic "))
                 {
                     *text = String::new();
                 }
@@ -310,12 +316,14 @@ fn mongo_uri(record: &Value, password: Option<&str>, include: bool) -> Result<St
             );
         } else if let Some(secret) = password {
             if extract_password(&uri)?.is_none() {
-                let start = uri.find("://").unwrap() + 3;
-                let end = uri[start..]
-                    .find(['/', '?', '#'])
-                    .map_or(uri.len(), |i| start + i);
-                if let Some(at) = uri[start..end].rfind('@').map(|i| start + i) {
-                    uri.insert_str(at, &format!(":{}", encode_password(secret)));
+                if let Some(scheme_sep) = uri.find("://") {
+                    let start = scheme_sep + 3;
+                    let end = uri[start..]
+                        .find(['/', '?', '#'])
+                        .map_or(uri.len(), |i| start + i);
+                    if let Some(at) = uri[start..end].rfind('@').map(|i| start + i) {
+                        uri.insert_str(at, &format!(":{}", encode_password(secret)));
+                    }
                 }
             }
         }
@@ -526,12 +534,17 @@ pub fn render(
                     csv += &csv_row(&values);
                 }
                 "nosqlbooster" => {
+                    use std::fmt::Write as _;
                     let uri = mongo_uri(
                         &profile.record,
                         profile.password.as_deref(),
                         include_passwords,
                     )?;
-                    uri_list += &format!("// {}\n{uri}\n", name.replace(['\r', '\n'], " "));
+                    uri_list.push_str("// ");
+                    for ch in name.chars() {
+                        uri_list.push(if matches!(ch, '\r' | '\n') { ' ' } else { ch });
+                    }
+                    let _ = writeln!(uri_list, "\n{uri}");
                 }
                 "dbeaver_mysql" | "dbeaver_mongodb" => {
                     let (h, po, database, url, user) = if kind == "mysql" {
@@ -587,7 +600,13 @@ pub fn render(
                         ("preferred" | "prefer", _) => "1",
                         _ => "0",
                     };
-                    workbench+=&format!("<value type=\"object\" struct-name=\"db.mgmt.Connection\" id=\"{}\"><link type=\"object\" struct-name=\"db.mgmt.Driver\" key=\"driver\">com.mysql.rdbms.mysql.driver.native</link>{}<value type=\"dict\" key=\"parameterValues\">",xml(&id),xml_value("name",&name,"string"));
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        workbench,
+                        "<value type=\"object\" struct-name=\"db.mgmt.Connection\" id=\"{}\"><link type=\"object\" struct-name=\"db.mgmt.Driver\" key=\"driver\">com.mysql.rdbms.mysql.driver.native</link>{}<value type=\"dict\" key=\"parameterValues\">",
+                        xml(&id),
+                        xml_value("name", &name, "string")
+                    );
                     for (key, value, ty) in [
                         ("hostName", h.as_str(), "string"),
                         ("port", po.as_str(), "int"),

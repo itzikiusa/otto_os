@@ -220,11 +220,15 @@ impl CanvasRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<Option<CanvasScene>> {
-        let row = sqlx::query("SELECT * FROM canvas_scenes WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("get canvas scene"))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, story_id, title, doc_json, thumbnail, provider, section, \
+                    session_id, created_by, created_at, updated_at \
+             FROM canvas_scenes WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("get canvas scene"))?;
         row.as_ref().map(row_to_scene).transpose()
     }
 
@@ -237,11 +241,15 @@ impl CanvasRepo {
             .begin()
             .await
             .map_err(dberr("portable canvas begin"))?;
-        let row = sqlx::query("SELECT * FROM canvas_scenes WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(dberr("portable canvas scene"))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, story_id, title, doc_json, thumbnail, provider, section, \
+                    session_id, created_by, created_at, updated_at \
+             FROM canvas_scenes WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(dberr("portable canvas scene"))?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -714,15 +722,18 @@ impl CanvasRepo {
             // INSERT OR IGNOREd files, if new, go with it).
             return Ok(false);
         }
-        for sha in &ext.refs {
-            sqlx::query(
-                "INSERT OR IGNORE INTO canvas_version_files (version_id, sha256) VALUES (?, ?)",
-            )
-            .bind(vid)
-            .bind(sha)
-            .execute(&mut *tx)
-            .await
-            .map_err(dberr("insert canvas version file"))?;
+        // Batch version-file references in chunks of 400 (800 binds < SQLite's 999 bind limit).
+        for chunk in ext.refs.chunks(400) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT OR IGNORE INTO canvas_version_files (version_id, sha256) ",
+            );
+            qb.push_values(chunk, |mut b, sha| {
+                b.push_bind(vid).push_bind(sha);
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("insert canvas version files"))?;
         }
         tx.commit().await.map_err(dberr("canvas snapshot commit"))?;
         Ok(true)

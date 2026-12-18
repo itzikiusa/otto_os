@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // Pure, dependency-free helpers for Otto's Containers module (compose grouping,
 // initial selection, search/state filtering, env secret masking, port
 // formatting, run-modal parsers, and status mapping). Kept free of Svelte/DOM
@@ -121,7 +122,7 @@ export function compareContainers(a: ContainerSummary, b: ContainerSummary): num
   const rb = rank(b.state);
   if (ra !== rb) return ra - rb;
   if (a.created !== b.created) return b.created - a.created;
-  return a.name.localeCompare(b.name);
+  return getCollator().compare(a.name, b.name);
 }
 
 /** Group containers by `com.docker.compose.project`. Named projects come first
@@ -173,7 +174,7 @@ export function groupContainersByProject(containers: readonly ContainerSummary[]
   return groups;
 }
 
-const CONTAINER_COLLATOR = new Intl.Collator();
+const CONTAINER_COLLATOR = getCollator();
 const isNewerContainer = (a: ContainerSummary, b: ContainerSummary): boolean =>
   a.created !== b.created ? a.created > b.created : CONTAINER_COLLATOR.compare(a.name, b.name) < 0;
 

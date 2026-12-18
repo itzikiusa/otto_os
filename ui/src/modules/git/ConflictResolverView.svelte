@@ -59,7 +59,7 @@
   // Files still conflicted (pulled from merge status). When a file is resolved
   // we move it from `pending` to `resolved` locally so the user sees progress
   // without a full reload.
-  let pending = $state<string[]>([]);
+  let pending = $state.raw<string[]>([]);
   let resolved = $state<Set<string>>(new Set());
   let selected = $state<string | null>(null);
   /** Partial per-hunk choices per file: kept across file switches and across
@@ -104,8 +104,9 @@
         op = s.op ?? null;
         // Prefer the daemon's authoritative list; fall back to the seed.
         const files = s.conflicted_files;
+        const fileSet = new Set(files);
         choicesByFile = conflictChoices(id, `${s.op}\0${s.source}\0${s.step?.sha}`);
-        for (const f of [...choicesByFile.keys()]) if (!files.includes(f)) choicesByFile.delete(f);
+        for (const f of [...choicesByFile.keys()]) if (!fileSet.has(f)) choicesByFile.delete(f);
         pending = [...files];
         resolved = new Set();
         selected = files[0] ?? null;

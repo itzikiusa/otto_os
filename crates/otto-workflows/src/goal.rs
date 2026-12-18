@@ -86,27 +86,51 @@ pub fn validate_spec(spec: &GoalSpec) -> Result<(), String> {
 const WORK_RULES: &str = "Working rules: local edits only in this working directory. Never stage, commit, push, publish, merge, open pull requests or send messages. Respect changes that were already there. Budget exhaustion or a check you could not run is incomplete, never success.";
 
 fn list(out: &mut String, head: &str, items: &[String]) {
+    use std::fmt::Write as _;
     if !items.is_empty() {
-        out.push_str(&format!("\n\n{head}:\n"));
+        let _ = writeln!(out, "\n\n{head}:");
         for item in items {
-            out.push_str(&format!("- {}\n", item.trim()));
+            let _ = writeln!(out, "- {}", item.trim());
         }
     }
 }
 
-fn how_checked(c: &Criterion) -> String {
-    let or_empty = |v: &Option<String>| v.clone().unwrap_or_default();
+fn write_how_checked(out: &mut String, c: &Criterion) {
+    use std::fmt::Write as _;
     match c.verify {
-        VerifyKind::Command => format!("a command will be run: {}", or_empty(&c.command)),
-        VerifyKind::Human => format!("a person will check: {}", c.how),
-        VerifyKind::Expr => format!("a rule over this iteration: {}", or_empty(&c.expr)),
-        _ => format!("an independent checker will look for evidence: {}", c.how),
+        VerifyKind::Command => {
+            let _ = write!(
+                out,
+                "a command will be run: {}",
+                c.command.as_deref().unwrap_or("")
+            );
+        }
+        VerifyKind::Human => {
+            let _ = write!(out, "a person will check: {}", c.how);
+        }
+        VerifyKind::Expr => {
+            let _ = write!(
+                out,
+                "a rule over this iteration: {}",
+                c.expr.as_deref().unwrap_or("")
+            );
+        }
+        _ => {
+            let _ = write!(
+                out,
+                "an independent checker will look for evidence: {}",
+                c.how
+            );
+        }
     }
 }
 
 /// The Work step's prompt: the only authored text of a goal.
 pub fn work_prompt(spec: &GoalSpec, instructions: Option<&str>) -> String {
-    let mut out = format!("Goal: {}\n\n{}", spec.title.trim(), spec.goal.trim());
+    use std::fmt::Write as _;
+    let mut out =
+        String::with_capacity(512 + spec.title.len() + spec.goal.len() + spec.criteria.len() * 128);
+    let _ = write!(out, "Goal: {}\n\n{}", spec.title.trim(), spec.goal.trim());
     list(&mut out, "Objectives", &spec.objectives);
     list(&mut out, "Constraints", &spec.constraints);
     list(&mut out, "Out of scope", &spec.out_of_scope);
@@ -114,16 +138,14 @@ pub fn work_prompt(spec: &GoalSpec, instructions: Option<&str>) -> String {
     list(&mut out, "Skills to use", &spec.skills);
     out.push_str("\n\nDone when every criterion is met with evidence:\n");
     for c in &spec.criteria {
-        out.push_str(&format!(
-            "- [{}] {} ({})\n",
-            c.id,
-            c.text.trim(),
-            how_checked(c)
-        ));
+        let _ = write!(out, "- [{}] {} (", c.id, c.text.trim());
+        write_how_checked(&mut out, c);
+        out.push_str(")\n");
     }
-    out.push_str(&format!("\n{WORK_RULES}\n\nFrom the second iteration on, your input holds the last check's results (feedback_md) and the full table is in the previous Check criteria step file. Close the unmet criteria first."));
+    let _ = write!(out, "\n{WORK_RULES}\n\nFrom the second iteration on, your input holds the last check's results (feedback_md) and the full table is in the previous Check criteria step file. Close the unmet criteria first.");
     if let Some(extra) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str(&format!("\n\n{extra}"));
+        out.push_str("\n\n");
+        out.push_str(extra);
     }
     out
 }
@@ -516,7 +538,8 @@ pub fn goal_spec_from_loop_args(
     };
     let mut goal = some(&definition.summary).unwrap_or_else(|| definition.title.clone());
     if let Some(signal) = some(&definition.success_signal) {
-        goal.push_str(&format!("\n\nSuccess looks like: {signal}"));
+        goal.push_str("\n\nSuccess looks like: ");
+        goal.push_str(&signal);
     }
     let spec = GoalSpec {
         title: definition.title.trim().chars().take(120).collect(),
@@ -549,40 +572,54 @@ pub fn goal_spec_from_loop_args(
 /// Continue as a goal (goal.md §5.3, DR-116): what the older loop had learnt
 /// goes into the goal text; a graph loop's tasks are listed in order.
 pub fn carry_loop_context(spec: &mut GoalSpec, loop_: &GoalLoop) {
+    use std::fmt::Write as _;
     let prior = &loop_.definition;
     list(&mut spec.goal, "Original constraints", &prior.constraints);
     list(&mut spec.goal, "Out of scope", &prior.out_of_scope);
     list(&mut spec.goal, "Original objectives", &prior.objectives);
     if let Some(signal) = some(&prior.success_signal) {
-        spec.goal
-            .push_str(&format!("\n\nOriginal success signal: {signal}"));
+        let _ = write!(spec.goal, "\n\nOriginal success signal: {signal}");
     }
     if let Some(graph) = &loop_.config.graph {
         spec.goal
             .push_str("\n\nOriginal task graph (complete dependencies first):");
         for task in &graph.nodes {
-            spec.goal.push_str(&format!(
+            let _ = write!(
+                spec.goal,
                 "\n- {} · {}: {}",
                 task.id, task.title, task.instructions
-            ));
+            );
             if !task.depends_on.is_empty() {
-                spec.goal
-                    .push_str(&format!(" (depends on {})", task.depends_on.join(", ")));
+                spec.goal.push_str(" (depends on ");
+                for (i, d) in task.depends_on.iter().enumerate() {
+                    if i > 0 {
+                        spec.goal.push_str(", ");
+                    }
+                    spec.goal.push_str(d);
+                }
+                spec.goal.push(')');
             }
             if !task.criterion_ids.is_empty() {
-                spec.goal
-                    .push_str(&format!(" (verify {})", task.criterion_ids.join(", ")));
+                spec.goal.push_str(" (verify ");
+                for (i, cid) in task.criterion_ids.iter().enumerate() {
+                    if i > 0 {
+                        spec.goal.push_str(", ");
+                    }
+                    spec.goal.push_str(cid);
+                }
+                spec.goal.push(')');
             }
         }
     }
     if let Some(digest) = some(&loop_.context_digest) {
-        spec.goal
-            .push_str(&format!("\n\nWhere the earlier loop got to: {digest}"));
+        let _ = write!(spec.goal, "\n\nWhere the earlier loop got to: {digest}");
     }
     if let Some(next) = some(&loop_.ledger.next_action) {
-        spec.goal.push_str(&format!("\n\nNext action: {next}"));
+        let _ = write!(spec.goal, "\n\nNext action: {next}");
     }
-    spec.goal = spec.goal.chars().take(8_000).collect();
+    if let Some((idx, _)) = spec.goal.char_indices().nth(8_000) {
+        spec.goal.truncate(idx);
+    }
 }
 
 /// A research goal's working folder (goal.md §2.5, DR-109): `research_dir:

@@ -1,3 +1,4 @@
+import { getCollator, getDateTimeFormat } from '../../lib/intlCache.ts';
 // Pure helpers for the Personal Agents home (rail + conversation + panel).
 
 import type { PersonalAgent } from '../../lib/api/types';
@@ -16,9 +17,9 @@ export function about(a: Pick<PersonalAgent, 'soul_md'>): string {
   return chars.length > 160 ? `${chars.slice(0, 160).join('')}…` : line;
 }
 
-const AGENT_COLLATOR = new Intl.Collator();
-const AGENT_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-const AGENT_DATE_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+const AGENT_COLLATOR = getCollator();
+const AGENT_TIME_FMT = getDateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const AGENT_DATE_FMT = getDateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
 
 /** Rail order: the main agent first, then by name. Stable — pausing an
  *  agent never moves its row (the selected row used to jump). */

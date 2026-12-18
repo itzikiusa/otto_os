@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // Kept state of the CI/CD page's Jenkins console (DESIGN §6 rows "Page" and
 // "Other tabs"), per connection and per window: the job, build, stage and tab,
 // the jobs filter, which groups and folders are open, the jobs list's scroll
@@ -87,7 +88,7 @@ function loaded(): Map<string, JenkinsControllerViewState> {
   if (byController) return byController;
   byController = new Map();
   try {
-    const raw = JSON.parse(lsGet(winKey(KEY)) ?? '{}') as Record<string, Partial<JenkinsControllerViewState>>;
+    const raw = safeJsonParse<Record<string, Partial<JenkinsControllerViewState>>>(lsGet(winKey(KEY)), {});
     const cutoff = Date.now() - MAX_AGE_MS;
     // The `hot` landing (0.7.13): a reload opens the latest failed or running
     // build, so the saved build is not restored (the rest of the view is).

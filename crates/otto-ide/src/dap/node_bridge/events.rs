@@ -237,7 +237,7 @@ async fn handle_node_cdp_reply<W: AsyncWrite + Unpin>(
                     .and_then(|arr| arr.first())
                     .and_then(|l| l.get("lineNumber"))
                     .and_then(Value::as_u64)
-                    .map(|n| n as u32 + 1)
+                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX).saturating_add(1))
             };
             if let Some(ref b) = bid {
                 let ids = if is_mapped {
@@ -245,7 +245,11 @@ async fn handle_node_cdp_reply<W: AsyncWrite + Unpin>(
                 } else {
                     &mut st.bp_ids_by_file
                 };
-                ids.entry(path.clone()).or_default().push(b.clone());
+                if let Some(list) = ids.get_mut(&path) {
+                    list.push(b.clone());
+                } else {
+                    ids.insert(path.clone(), vec![b.clone()]);
+                }
             }
             let unbound_msg = if st.is_browser_attach {
                 "Unbound: browser has not bound a script location for this source path (source maps are not resolved in the built-in browser CDP bridge)"

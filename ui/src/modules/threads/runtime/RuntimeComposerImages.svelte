@@ -8,7 +8,7 @@
   import Lightbox from '../../../lib/components/Lightbox.svelte';
 
   let { images, onremove }: { images: ComposerFile[]; onremove: (index: number) => void } = $props();
-  let opened = $state<ComposerFile | null>(null);
+  let opened = $state.raw<ComposerFile | null>(null);
   const fileSize = (b64: string): string => formatBytes(Math.max(0, Math.round((b64.length * 3) / 4)));
 
   // Cache decoded Blob object URLs per ComposerFile so multi-MB base64 strings

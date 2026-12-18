@@ -58,7 +58,7 @@
   let query = $state('');
   let debouncedQuery = $state('');
   let stateFilter = $state<ContainerStateFilter>('all');
-  let collapsed = $state<Record<string, boolean>>({});
+  let collapsed = $state.raw<Record<string, boolean>>({});
 
   $effect(() => {
     const q = query;

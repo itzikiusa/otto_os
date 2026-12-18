@@ -2,6 +2,7 @@
 // API delegates for `IdeStore` so `ideStore.svelte.ts` stays focused and under 800 lines.
 
 import { api } from '../../../lib/api/client';
+import { compileSafeRegExp } from '../../../lib/regexCache.ts';
 import type { IdeRenameResp } from '../../../lib/api/types/ide-intelligence';
 import { renameBody } from './ideRenameRequest';
 import { readIdePreferences } from '../../../lib/components/cm-ide-prefs';
@@ -92,8 +93,6 @@ function isPathWithinScope(resolvedPath: string, resolvedScope: string): boolean
   return normP === normS || normP.startsWith(`${normS}/`);
 }
 
-let lastReplaceReKey = '';
-let lastReplaceRe: RegExp | null | undefined;
 
 function bufferCouldMatchReplace(
   content: string,
@@ -102,16 +101,8 @@ function bufferCouldMatchReplace(
 ): boolean {
   if (!query) return false;
   if (opts.regex) {
-    const key = `${opts.caseSensitive ? 1 : 0}:${query}`;
-    if (key !== lastReplaceReKey) {
-      lastReplaceReKey = key;
-      try {
-        lastReplaceRe = new RegExp(query, opts.caseSensitive ? 'm' : 'im');
-      } catch {
-        lastReplaceRe = null;
-      }
-    }
-    return lastReplaceRe ? lastReplaceRe.test(content) : true;
+    const re = compileSafeRegExp(query, opts.caseSensitive ? 'm' : 'im');
+    return re ? re.test(content) : true;
   }
   return opts.caseSensitive
     ? content.includes(query)

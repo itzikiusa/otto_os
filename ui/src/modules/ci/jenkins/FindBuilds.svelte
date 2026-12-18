@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
+  import { ListWindow } from '../../../lib/listWindow.svelte';
   // Find builds (DESIGN §3, §7; mockup 4): search across jobs by version,
   // branch, commit, parameter value or person — on the daemon's build-facts
   // cache (no request to Jenkins). One connection or all. The cache covers
@@ -37,6 +39,8 @@
   let loading = $state(false);
   let error = $state('');
   let active = $state(0);
+  let hitsEl = $state<HTMLUListElement | undefined>(undefined);
+  const hitWin = new ListWindow('li:not(.lw-spacer)', { min: 150, rowH: 48, overscan: 12, selfScroll: true });
   let fill = $state.raw<JenkinsFillState | null>(null);
   let seq = 0;
 
@@ -108,12 +112,14 @@
   }
 
   const rows = $derived(res?.rows ?? []);
+  const hitRange = $derived(hitWin.range(rows.length));
+  $effect(() => { void hitRange; hitWin.measure(hitsEl); });
   function keys(e: KeyboardEvent): void {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       if (rows.length) active = (active + (e.key === 'ArrowDown' ? 1 : rows.length - 1)) % rows.length;
       document.getElementById(`fb-hit-${active}`)?.scrollIntoView({ block: 'nearest' });
-    } else if (e.key === 'Enter' && rows[active]) {
+    } else if (e.key === 'Enter' && !isImeComposing(e) && rows[active]) {
       e.preventDefault();
       onopen(rows[active]);
     } else if (e.key === 'Tab' && !e.shiftKey && e.target instanceof HTMLInputElement) {
@@ -155,8 +161,10 @@
     {:else if res && rows.length === 0}
       <p class="hint">No builds match “{q.trim()}” in the {res.jobs_searched} jobs Otto has read.</p>
     {:else}
-      <ul class="hits" id="fb-hits" role="listbox" aria-label="Builds">
-        {#each rows as h, i (`${h.controller_id}|${h.job}#${h.number}`)}
+      <ul class="hits" id="fb-hits" role="listbox" aria-label="Builds" bind:this={hitsEl} bind:clientHeight={hitWin.viewH} onscroll={hitWin.onscroll}>
+        {#if hitRange.top}<li class="lw-spacer" aria-hidden="true" style:block-size="{hitRange.top}px"></li>{/if}
+        {#each rows.slice(hitRange.start, hitRange.end) as h, offset (`${h.controller_id}|${h.job}#${h.number}`)}
+          {@const i = hitRange.start + offset}
           {@const st = buildStatus(h)}
           <li role="option" id="fb-hit-{i}" aria-selected={i === active}>
             <button type="button" class="hit" class:active={i === active} onclick={() => onopen(h)} onmouseenter={() => (active = i)}>
@@ -173,6 +181,7 @@
             </button>
           </li>
         {/each}
+        {#if hitRange.bottom}<li class="lw-spacer" aria-hidden="true" style:block-size="{hitRange.bottom}px"></li>{/if}
       </ul>
     {/if}
 

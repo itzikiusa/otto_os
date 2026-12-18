@@ -1,7 +1,7 @@
 //! Manifest line-span parsers for `package.json`, `Cargo.toml`, and Python
 //! `requirements.txt` / `pyproject.toml`.
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -133,16 +133,18 @@ fn cargo_dep_section(header: &str) -> Option<&'static str> {
 }
 
 pub fn parse_cargo_toml(content: &str) -> Vec<IdeDepItem> {
-    static RE_SIMPLE: OnceLock<Regex> = OnceLock::new();
-    static RE_TABLE: OnceLock<Regex> = OnceLock::new();
-    static RE_VERSION: OnceLock<Regex> = OnceLock::new();
-    let simple_re =
-        RE_SIMPLE.get_or_init(|| Regex::new(r#"^\s*([A-Za-z0-9_-]+)\s*=\s*"([^"]+)""#).unwrap());
-    let table_re = RE_TABLE.get_or_init(|| {
-        Regex::new(r#"^\s*([A-Za-z0-9_-]+)\s*=\s*\{[^}]*?\bversion\s*=\s*"([^"]+)""#).unwrap()
+    static RE_SIMPLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^\s*([A-Za-z0-9_-]+)\s*=\s*"([^"]+)""#).expect("valid static regex")
     });
-    let version_re =
-        RE_VERSION.get_or_init(|| Regex::new(r#"^\s*version\s*=\s*"([^"]+)""#).unwrap());
+    static RE_TABLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^\s*([A-Za-z0-9_-]+)\s*=\s*\{[^}]*?\bversion\s*=\s*"([^"]+)""#)
+            .expect("valid static regex")
+    });
+    static RE_VERSION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"^\s*version\s*=\s*"([^"]+)""#).expect("valid static regex"));
+    let simple_re = &*RE_SIMPLE;
+    let table_re = &*RE_TABLE;
+    let version_re = &*RE_VERSION;
     let mut section = "";
     // `[dependencies.<name>]`: (name, header line no, name start/end cols).
     let mut dotted: Option<(String, u32, u32, u32)> = None;
@@ -174,21 +176,20 @@ pub fn parse_cargo_toml(content: &str) -> Vec<IdeDepItem> {
             let Some(cap) = version_re.captures(line) else {
                 continue;
             };
-            (n.clone(), *hl, *sc, *ec, cap.get(1).unwrap())
+            let Some(ver_m) = cap.get(1) else {
+                continue;
+            };
+            (n.clone(), *hl, *sc, *ec, ver_m)
         } else {
             let Some(cap) = simple_re.captures(line).or_else(|| table_re.captures(line)) else {
                 continue;
             };
-            let n = cap.get(1).unwrap();
+            let (Some(n), Some(ver_m)) = (cap.get(1), cap.get(2)) else {
+                continue;
+            };
             let start = (line[..n.start()].chars().count() + 1) as u32;
             let end = (line[..n.end()].chars().count() + 1) as u32;
-            (
-                n.as_str().to_string(),
-                line_no,
-                start,
-                end,
-                cap.get(2).unwrap(),
-            )
+            (n.as_str().to_string(), line_no, start, end, ver_m)
         };
         items.push(IdeDepItem {
             name,
@@ -251,10 +252,11 @@ pub fn apply_cargo_lock_versions(items: &mut [IdeDepItem], lock: &str) {
 /// `<op> <version>` at the start of a requirement's version part; `op` is
 /// empty for a bare version (Poetry's exact pin).
 fn version_spec_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"^\s*(===|==|>=|~=|<=|!=|\^|~|>|<)?\s*([0-9][A-Za-z0-9_.*+-]*)"#).unwrap()
-    })
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^\s*(===|==|>=|~=|<=|!=|\^|~|>|<)?\s*([0-9][A-Za-z0-9_.*+-]*)"#)
+            .expect("valid static regex")
+    });
+    &RE
 }
 
 /// A dependency `name` (at `name_span`) whose version spec `spec` starts at byte `spec_at`.
@@ -273,7 +275,9 @@ fn push_spec(
     let Some(cap) = version_spec_re().captures(spec) else {
         return;
     };
-    let v = cap.get(2).unwrap();
+    let Some(v) = cap.get(2) else {
+        return;
+    };
     // Only `==` (or a bare Poetry version) names the installed version.
     let range = !matches!(cap.get(1).map(|m| m.as_str()), None | Some("==" | "==="));
     let ver_span = (spec_at + v.start(), spec_at + v.end());
@@ -296,13 +300,16 @@ fn push_requirement(
     indirect: bool,
     items: &mut Vec<IdeDepItem>,
 ) {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let name_re =
-        RE.get_or_init(|| Regex::new(r#"^\s*([A-Za-z0-9_.-]+)\s*(?:\[[^\]]*\])?"#).unwrap());
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^\s*([A-Za-z0-9_.-]+)\s*(?:\[[^\]]*\])?"#).expect("valid static regex")
+    });
+    let name_re = &*RE;
     let Some(cap) = name_re.captures(req) else {
         return;
     };
-    let (n, all) = (cap.get(1).unwrap(), cap.get(0).unwrap());
+    let (Some(n), Some(all)) = (cap.get(1), cap.get(0)) else {
+        return;
+    };
     let name_span = (at + n.start(), at + n.end());
     push_spec(
         content,
@@ -424,16 +431,20 @@ pub fn parse_python_deps(fname: &str, content: &str) -> Vec<IdeDepItem> {
 
 /// Parse `build.zig.zon` `.dependencies = .{ .<name> = .{ .url = "...", .hash = "...", .path = "..." } }`.
 pub fn parse_build_zig_zon(content: &str) -> Vec<IdeDepItem> {
-    static RE_DEP_OPEN: OnceLock<Regex> = OnceLock::new();
-    static RE_URL: OnceLock<Regex> = OnceLock::new();
-    static RE_HASH: OnceLock<Regex> = OnceLock::new();
-    static RE_PATH: OnceLock<Regex> = OnceLock::new();
-    let dep_open_re = RE_DEP_OPEN.get_or_init(|| {
-        Regex::new(r#"^\s*\.(?:@"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))\s*=\s*\.\{"#).unwrap()
+    static RE_DEP_OPEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^\s*\.(?:@"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))\s*=\s*\.\{"#)
+            .expect("valid static regex")
     });
-    let url_re = RE_URL.get_or_init(|| Regex::new(r#"\.url\s*=\s*"([^"]+)""#).unwrap());
-    let hash_re = RE_HASH.get_or_init(|| Regex::new(r#"\.hash\s*=\s*"([^"]+)""#).unwrap());
-    let path_re = RE_PATH.get_or_init(|| Regex::new(r#"\.path\s*=\s*"([^"]+)""#).unwrap());
+    static RE_URL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\.url\s*=\s*"([^"]+)""#).expect("valid static regex"));
+    static RE_HASH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\.hash\s*=\s*"([^"]+)""#).expect("valid static regex"));
+    static RE_PATH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\.path\s*=\s*"([^"]+)""#).expect("valid static regex"));
+    let dep_open_re = &*RE_DEP_OPEN;
+    let url_re = &*RE_URL;
+    let hash_re = &*RE_HASH;
+    let path_re = &*RE_PATH;
 
     let lines: Vec<&str> = content.lines().collect();
     let mut items = Vec::new();
@@ -467,7 +478,10 @@ pub fn parse_build_zig_zon(content: &str) -> Vec<IdeDepItem> {
 
         if deps_depth == 1 {
             if let Some(cap) = dep_open_re.captures(code) {
-                let name_m = cap.get(1).or_else(|| cap.get(2)).unwrap();
+                let Some(name_m) = cap.get(1).or_else(|| cap.get(2)) else {
+                    i += 1;
+                    continue;
+                };
                 let name = name_m.as_str().to_string();
                 let start_line = (i + 1) as u32;
                 let name_col = (raw[..name_m.start()].chars().count() + 1) as u32;
@@ -483,21 +497,18 @@ pub fn parse_build_zig_zon(content: &str) -> Vec<IdeDepItem> {
                 while end_idx < lines.len() {
                     let eline = lines[end_idx];
                     let ecode = strip_zig_line_comment(eline);
-                    if let Some(c) = url_re.captures(ecode) {
-                        let m = c.get(1).unwrap();
+                    if let Some(m) = url_re.captures(ecode).and_then(|c| c.get(1)) {
                         ver_str = Some(extract_zig_zon_dep_label(m.as_str()));
                         ver_line = (end_idx + 1) as u32;
                         ver_col = (eline[..m.start()].chars().count() + 1) as u32;
                         ver_end_col = (eline[..m.end()].chars().count() + 1) as u32;
                     } else if ver_str.is_none() {
-                        if let Some(c) = path_re.captures(ecode) {
-                            let m = c.get(1).unwrap();
+                        if let Some(m) = path_re.captures(ecode).and_then(|c| c.get(1)) {
                             ver_str = Some(format!("path:{}", m.as_str()));
                             ver_line = (end_idx + 1) as u32;
                             ver_col = (eline[..m.start()].chars().count() + 1) as u32;
                             ver_end_col = (eline[..m.end()].chars().count() + 1) as u32;
-                        } else if let Some(c) = hash_re.captures(ecode) {
-                            let m = c.get(1).unwrap();
+                        } else if let Some(m) = hash_re.captures(ecode).and_then(|c| c.get(1)) {
                             let h = m.as_str();
                             ver_str = Some(h.chars().take(16).collect());
                             ver_line = (end_idx + 1) as u32;
@@ -686,17 +697,18 @@ pub fn parse_conanfile_txt(content: &str) -> Vec<IdeDepItem> {
 
 /// Parse `CMakeLists.txt` `find_package(Pkg [ver] ...)` and `FetchContent_Declare(Name ...)`.
 pub fn parse_cmake_deps(content: &str) -> Vec<IdeDepItem> {
-    static RE_FIND_PKG: OnceLock<Regex> = OnceLock::new();
-    static RE_FETCH: OnceLock<Regex> = OnceLock::new();
-    let re_find = RE_FIND_PKG.get_or_init(|| {
+    static RE_FIND_PKG: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"(?i)\bfind_package\s*\(\s*([A-Za-z_][A-Za-z0-9_.:-]*)(?:\s+([0-9][0-9A-Za-z_.-]*))?",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_fetch = RE_FETCH.get_or_init(|| {
-        Regex::new(r"(?i)\bFetchContent_Declare\s*\(\s*([A-Za-z_][A-Za-z0-9_.-]*)").unwrap()
+    static RE_FETCH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bFetchContent_Declare\s*\(\s*([A-Za-z_][A-Za-z0-9_.-]*)")
+            .expect("valid static regex")
     });
+    let re_find = &*RE_FIND_PKG;
+    let re_fetch = &*RE_FETCH;
     let mut items = Vec::new();
     let mut offset = 0usize;
     for raw_line in content.split_inclusive('\n') {
@@ -705,7 +717,9 @@ pub fn parse_cmake_deps(content: &str) -> Vec<IdeDepItem> {
         let line = raw_line.trim_end_matches(['\n', '\r']);
         let code = line.split('#').next().unwrap_or("");
         if let Some(cap) = re_find.captures(code) {
-            let n = cap.get(1).unwrap();
+            let Some(n) = cap.get(1) else {
+                continue;
+            };
             let (ver, v_span) = match cap.get(2) {
                 Some(v) => (v.as_str(), (at + v.start(), at + v.end())),
                 None => ("system", (at + n.start(), at + n.end())),
@@ -719,8 +733,7 @@ pub fn parse_cmake_deps(content: &str) -> Vec<IdeDepItem> {
                 (at + n.start(), at + n.end()),
                 v_span,
             ));
-        } else if let Some(cap) = re_fetch.captures(code) {
-            let n = cap.get(1).unwrap();
+        } else if let Some(n) = re_fetch.captures(code).and_then(|c| c.get(1)) {
             items.push(dep_at(
                 content,
                 n.as_str(),
@@ -774,15 +787,18 @@ pub fn parse_unreal_plugins(content: &str) -> Vec<IdeDepItem> {
 /// Parse .NET NuGet dependencies from `*.csproj`, `*.fsproj`, `*.vbproj`,
 /// `Directory.Packages.props`, or legacy `packages.config`.
 pub fn parse_dotnet_deps(content: &str) -> Vec<IdeDepItem> {
-    static RE_PKG_REF: OnceLock<Regex> = OnceLock::new();
-    static RE_VER_ELEM: OnceLock<Regex> = OnceLock::new();
-    static RE_PKG_CFG: OnceLock<Regex> = OnceLock::new();
-    let pkg_ref_re = RE_PKG_REF.get_or_init(|| {
-        Regex::new(r#"(?i)<(?:PackageReference|PackageVersion)\b([^>]*?)(/?)>"#).unwrap()
+    static RE_PKG_REF: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)<(?:PackageReference|PackageVersion)\b([^>]*?)(/?)>"#)
+            .expect("valid static regex")
     });
-    let ver_elem_re =
-        RE_VER_ELEM.get_or_init(|| Regex::new(r"(?i)<Version>\s*([^<\s]+)\s*</Version>").unwrap());
-    let pkg_cfg_re = RE_PKG_CFG.get_or_init(|| Regex::new(r#"(?i)<package\b([^>]*?)/?>"#).unwrap());
+    static RE_VER_ELEM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)<Version>\s*([^<\s]+)\s*</Version>").expect("valid static regex")
+    });
+    static RE_PKG_CFG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)<package\b([^>]*?)/?>"#).expect("valid static regex"));
+    let pkg_ref_re = &*RE_PKG_REF;
+    let ver_elem_re = &*RE_VER_ELEM;
+    let pkg_cfg_re = &*RE_PKG_CFG;
 
     fn extract_attr(attrs: &str, name: &str) -> Option<(String, usize, usize)> {
         let lower_attrs = attrs.to_ascii_lowercase();
@@ -791,11 +807,15 @@ pub fn parse_dotnet_deps(content: &str) -> Vec<IdeDepItem> {
         while let Some(rel) = lower_attrs[search_from..].find(&key) {
             let pos = search_from + rel;
             let prev_ok = pos == 0
-                || attrs.as_bytes()[pos - 1].is_ascii_whitespace()
-                || attrs.as_bytes()[pos - 1] == b'<';
+                || attrs
+                    .as_bytes()
+                    .get(pos - 1)
+                    .is_some_and(|&b| b.is_ascii_whitespace() || b == b'<');
             let val_start = pos + key.len();
             if prev_ok {
-                let rest = &attrs[val_start..];
+                let Some(rest) = attrs.get(val_start..) else {
+                    break;
+                };
                 let ws_len = rest.len() - rest.trim_start().len();
                 let trimmed = &rest[ws_len..];
                 if let Some(q) = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'') {
@@ -851,8 +871,7 @@ pub fn parse_dotnet_deps(content: &str) -> Vec<IdeDepItem> {
                 {
                     let mut j = i + 1;
                     while j < lines.len() && j <= i + 10 {
-                        if let Some(vc) = ver_elem_re.captures(lines[j]) {
-                            let vm = vc.get(1).unwrap();
+                        if let Some(vm) = ver_elem_re.captures(lines[j]).and_then(|vc| vc.get(1)) {
                             version = vm.as_str().trim().to_string();
                             version_line = (j + 1) as u32;
                             ver_col = (vm.start() + 1) as u32;

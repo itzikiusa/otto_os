@@ -131,7 +131,7 @@
   async function openFile(path: string): Promise<void> {
     try {
       const url = await authedBlobUrl(path);
-      window.open(url, '_blank', 'noopener');
+      window.open(url, '_blank', 'noopener,noreferrer');
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
     } catch (e) {
       toastError('Couldn’t open the evidence file', e);

@@ -1,6 +1,7 @@
 <script module lang="ts">
-  const STOR_INT_FMT = new Intl.NumberFormat();
-  const STOR_TIME_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  import { getDateTimeFormat, getNumberFormat } from '../../lib/intlCache';
+  const STOR_INT_FMT = getNumberFormat();
+  const STOR_TIME_FMT = getDateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   const fmtStorTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : STOR_TIME_FMT.format(d); };
 </script>
 
@@ -45,22 +46,27 @@
 
   $effect(() => saveStorageView({ open: view.open, days: { ...view.days }, scroll: view.scroll }));
 
+  let loadSeq = 0;
   async function load(refresh = false): Promise<void> {
     if (loading) return;
+    const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;
     loading = true;
     if (typeof previewSeq === 'number') previewSeq++;
     preview = null;
     if (typeof previewFor !== 'undefined') previewFor = null;
     loadError = '';
     try {
-      report = await api.get<StorageReport>(refresh ? '/admin/storage?refresh=true' : '/admin/storage');
-      storageCache.report = report;
+      const next = await api.get<StorageReport>(refresh ? '/admin/storage?refresh=true' : '/admin/storage');
+      if (typeof loadSeq === 'number' && seq !== loadSeq) return;
+      report = next;
+      storageCache.report = next;
     } catch (e) {
+      if (typeof loadSeq === 'number' && seq !== loadSeq) return;
       // The stale notice is local to this view. A new mount must retry.
       if (storageCache.report === report) storageCache.report = null;
       loadError = loadErrorText(e);
     } finally {
-      loading = false;
+      if (typeof loadSeq !== 'number' || seq === loadSeq) loading = false;
     }
   }
 

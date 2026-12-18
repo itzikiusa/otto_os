@@ -1,3 +1,4 @@
+import { safeJsonParseArray } from '../safeJson.ts';
 // Structured runtime sessions (Threads) are not in the workspace store's
 // session list. The ids of those waiting on a person (an approval, a
 // question, a secret) are kept here, from the rows' own status (on every
@@ -22,7 +23,7 @@ export interface RuntimeWaiting {
 /** Older builds stored a bare id array; both shapes read. */
 export function parseWaiting(raw: string | null): Record<Id, RuntimeWaiting> {
   try {
-    const v: unknown = JSON.parse(raw ?? '[]');
+    const v: unknown = safeJsonParseArray<unknown>(raw, []);
     const out: Record<Id, RuntimeWaiting> = {};
     for (const x of Array.isArray(v) ? v : []) {
       if (typeof x === 'string') out[x] = { id: x, title: '', at: 0 };

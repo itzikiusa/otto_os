@@ -1,10 +1,11 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 import type { SecurityScanDetail, SecuritySeverity } from '../../../lib/api/types';
 import { lsGet, lsRemove, lsSet } from '../../../lib/storage';
 import { SEVERITY_ORDER } from './securityViewModel';
 
 function readHidden(key: string): SecuritySeverity[] {
   try {
-    const saved: unknown = JSON.parse(lsGet(key) ?? '[]');
+    const saved: unknown = safeJsonParse<unknown>(lsGet(key), []);
     return Array.isArray(saved) ? SEVERITY_ORDER.filter(level => saved.includes(level)) : [];
   } catch {
     return [];

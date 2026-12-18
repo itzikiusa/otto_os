@@ -90,16 +90,25 @@ fn summarize_edits(edits: &[ImprovementEdit]) -> Option<String> {
         return None;
     }
 
-    let mut msg = String::from("🛠️ Self-improvement: ");
+    use std::fmt::Write as _;
+    let mut msg = String::with_capacity(64 + applied.len() * 24);
+    msg.push_str("🛠️ Self-improvement: ");
     if applied.is_empty() {
-        msg.push_str(&format!(
+        let _ = write!(
+            msg,
             "{pending} change{} proposed, awaiting approval",
             if pending == 1 { "" } else { "s" }
-        ));
+        );
     } else {
-        msg.push_str(&format!("updated {}", applied.join(", ")));
+        msg.push_str("updated ");
+        for (idx, item) in applied.iter().enumerate() {
+            if idx > 0 {
+                msg.push_str(", ");
+            }
+            msg.push_str(item);
+        }
         if pending > 0 {
-            msg.push_str(&format!(" · {pending} more awaiting approval"));
+            let _ = write!(msg, " · {pending} more awaiting approval");
         }
     }
     Some(msg)

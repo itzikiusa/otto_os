@@ -102,12 +102,16 @@ impl ChildTransport for InMemory {
             let feed = Arc::clone(&feed);
             async move {
                 while let Some(line) = stdin_rx.recv().await {
-                    let sent = feed.lock().unwrap().as_ref().map(|f| f.send(line));
+                    let sent = feed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|f| f.send(line));
                     if !matches!(sent, Some(Ok(()))) {
                         break;
                     }
                 }
-                feed.lock().unwrap().take();
+                feed.lock().unwrap_or_else(|e| e.into_inner()).take();
             }
         });
 
@@ -149,7 +153,7 @@ impl ChildTransport for InMemory {
             let Some(c) = control_rx.recv().await else {
                 return;
             };
-            feed.lock().unwrap().take();
+            feed.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let ChildControl::Stop(grace) = c {
                 let _ = tokio::time::timeout(grace, ended.notified()).await;
             }

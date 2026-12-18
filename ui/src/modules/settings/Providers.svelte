@@ -1,7 +1,7 @@
 <script lang="ts">
-  const PROV_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const PROV_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtProvTime = (ts: string): string => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? ts : PROV_TIME_FMT.format(d); };
-  import { onDestroy } from 'svelte';
+  import { onDestroy } from 'svelte'; import { getDateTimeFormat } from '../../lib/intlCache';
   import { serialLatest } from '../../lib/latest'; import { announceShown } from '../../lib/announce.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { NO_WORKSPACE } from '../../lib/labels';
@@ -57,7 +57,7 @@
   let loadError = $state('');
   let saving = $state(false);
   let updating = $state(false);
-  let custom: Record<string, ProviderDef> = $state({});
+  let custom: Record<string, ProviderDef> = $state.raw({});
   // PUT upserts exactly its payload. Send and acknowledge only the changed
   // keys, since concurrent replies can carry older snapshots of other fields.
   let allSettings: Record<string, unknown> = $state({});

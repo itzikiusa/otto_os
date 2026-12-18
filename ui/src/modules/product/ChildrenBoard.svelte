@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getCollator } from '../../lib/intlCache';
   // ChildrenBoard — the epic Overview's "Children" board (design §3.2): one column
   // per folder (unfiled first), a card per child story / doc, and a roll-up of
   // counts across the whole epic. Clicking a card opens the child; the epic's
@@ -15,7 +16,7 @@
   }
   const { epicId, onaddchild }: Props = $props();
 
-  const FOLDER_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' });
+  const FOLDER_COLLATOR = getCollator(undefined, { sensitivity: 'base' });
   const children = $derived<ProductStory[]>(product.childrenOf(epicId));
   /** Folder → children (unfiled `''` first, then A→Z). */
   const folders = $derived.by(() => {

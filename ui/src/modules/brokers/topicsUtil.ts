@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // Pure filtering, sorting, and policy-lookup helpers for TopicsTab.svelte.
 import type { TopicStats, TopicSummary } from '../../lib/api/types';
 
@@ -29,7 +30,7 @@ export function collectCleanupOptions(
   ].sort();
 }
 
-const TOPIC_COLLATOR = new Intl.Collator();
+const TOPIC_COLLATOR = getCollator();
 
 export function filterAndSortTopics(opts: {
   baseTopics: TopicSummary[];

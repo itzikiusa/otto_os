@@ -86,11 +86,11 @@ async fn list(
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<Vec<DatabaseChange>>> {
     service::token_gate(&auth)?;
-    let mut out = Vec::new();
-    for change in DatabaseChangesRepo::new(ctx.pool.clone())
+    let changes = DatabaseChangesRepo::new(ctx.pool.clone())
         .list(q.before.as_deref())
-        .await?
-    {
+        .await?;
+    let mut out = Vec::with_capacity(changes.len());
+    for change in changes {
         if q.connection_id
             .as_ref()
             .is_none_or(|id| change.targets.iter().any(|t| &t.connection_id == id))
@@ -108,8 +108,9 @@ async fn detail(
 ) -> ApiResult<Json<Detail>> {
     let change = service::load_visible(&ctx, &auth, &id).await?;
     let repo = DatabaseChangesRepo::new(ctx.pool.clone());
-    let mut history = Vec::new();
-    for item in repo.history(&id).await? {
+    let (items, attempts) = tokio::try_join!(repo.history(&id), repo.attempts(&id))?;
+    let mut history = Vec::with_capacity(items.len());
+    for item in items {
         // Revision snapshots can contain targets that are no longer in the
         // current revision. Authorize their original scope before returning SQL.
         if let Some(targets) = item.data.get("targets") {
@@ -124,7 +125,6 @@ async fn detail(
         }
         history.push(item);
     }
-    let attempts = repo.attempts(&id).await?;
     let ids = [&change.author_id, &change.real_author_id]
         .into_iter()
         .chain(change.executor_id.iter())
@@ -132,7 +132,11 @@ async fn detail(
         .chain(change.approved_real_by.iter())
         .chain(attempts.iter().map(|a| &a.executor_id))
         .chain(history.iter().flat_map(|e| [&e.actor_id, &e.real_actor_id]));
-    let unique_ids: Vec<String> = ids.map(ToString::to_string).collect();
+    let mut seen = std::collections::HashSet::new();
+    let unique_ids: Vec<String> = ids
+        .filter(|id| seen.insert(id.as_str()))
+        .map(ToString::to_string)
+        .collect();
     let people: std::collections::BTreeMap<String, String> = UsersRepo::new(ctx.pool.clone())
         .display_names_by_ids(&unique_ids)
         .await?
@@ -359,18 +363,22 @@ async fn executors(
 ) -> ApiResult<Json<Vec<Executor>>> {
     let change = service::load_visible(&ctx, &auth, &id).await?;
     service::authorize(&ctx, &auth.effective_user, &change.targets, "change_submit").await?;
-    let mut out = Vec::new();
-    for user in UsersRepo::new(ctx.pool.clone()).list().await? {
-        if service::authorize(&ctx, &user, &change.targets, "change_execute")
-            .await
-            .is_ok()
-        {
-            out.push(Executor {
-                id: user.id,
-                display_name: user.display_name,
-                username: user.username,
-            });
+    let users = UsersRepo::new(ctx.pool.clone()).list().await?;
+    let checks = futures_util::future::join_all(users.into_iter().map(|user| {
+        let ctx = &ctx;
+        let targets = &change.targets;
+        async move {
+            service::authorize(ctx, &user, targets, "change_execute")
+                .await
+                .is_ok()
+                .then_some(Executor {
+                    id: user.id,
+                    display_name: user.display_name,
+                    username: user.username,
+                })
         }
-    }
+    }))
+    .await;
+    let out: Vec<Executor> = checks.into_iter().flatten().collect();
     Ok(Json(out))
 }

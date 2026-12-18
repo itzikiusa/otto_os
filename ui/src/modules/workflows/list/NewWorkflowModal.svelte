@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   // "New workflow" (ux.md §8; a lazy chunk): describe the flow and Generate,
   // start from a template, or start blank. Each lands in the editor of the
   // new workflow (`oncreated`). The describe-it text survives closing (it is
@@ -34,7 +35,7 @@
   let tplQuery = $state('');
   let tplCat = $state('All');
   let busy = $state(false);
-  let failure = $state<{ template: WorkflowTemplate; detail: string } | null>(null);
+  let failure = $state.raw<{ template: WorkflowTemplate; detail: string } | null>(null);
   let closed = false;
   let alive = true;
   onDestroy(() => { alive = false; });
@@ -149,7 +150,7 @@
       <label for="wf-prompt">Describe the workflow</label>
       <textarea dir="auto" id="wf-prompt" rows="3" use:focusOnMount bind:value={workflowsUi.prompt} disabled={busy}
         placeholder="Summarize changes since the last release and draft a Slack update for review."
-        onkeydown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); generate(); } }}></textarea>
+        onkeydown={(e) => { if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) { e.preventDefault(); generate(); } }}></textarea>
       <div class="generate">
         <span class="ts">An agent drafts the steps. You decide when to run them.</span>
         <button type="button" class="btn primary" disabled={busy || workflowsUi.generating || !workflowsUi.prompt.trim()}

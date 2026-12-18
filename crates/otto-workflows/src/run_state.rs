@@ -230,9 +230,10 @@ pub fn write_brief(
         .map(|d| crate::attachments::read(std::path::Path::new(&d)))
         .unwrap_or_default();
     if !refs.is_empty() {
+        use std::fmt::Write as _;
         brief.push_str("\n## Attachments\n\n");
         for line in crate::attachments::brief_lines(&refs) {
-            brief.push_str(&format!("- {line}\n"));
+            let _ = writeln!(brief, "- {line}");
         }
     }
     files.write_brief(&brief);

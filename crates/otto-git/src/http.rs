@@ -779,7 +779,12 @@ pub(crate) fn api_base_url_shape(url: &str, allow_http: bool) -> Result<reqwest:
         .filter(|h| !h.is_empty())
         .ok_or_else(|| bad("has no host"))?;
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+    if host.eq_ignore_ascii_case("localhost")
+        || host
+            .len()
+            .checked_sub(".localhost".len())
+            .is_some_and(|start| host.as_bytes()[start..].eq_ignore_ascii_case(b".localhost"))
+    {
         return Err(bad("must not point at this machine"));
     }
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
@@ -1331,7 +1336,9 @@ async fn clone_into_workspace(
         ));
     }
     // The chosen parent must exist for `git clone <url> <dest>` to succeed.
-    let _ = tokio::fs::create_dir_all(&base).await;
+    tokio::fs::create_dir_all(&base)
+        .await
+        .map_err(|e| Error::Internal(format!("create clone parent directory {base}: {e}")))?;
     if tokio::fs::metadata(&dest).await.is_ok() {
         return Err(Error::Conflict(format!(
             "destination already exists: {}",
@@ -1491,7 +1498,11 @@ fn pick_account(
     let mut owning = mine.into_iter().filter(|a| {
         a.namespace.as_deref().is_some_and(|ns| {
             let ns = ns.trim().trim_matches('/').to_ascii_lowercase();
-            !ns.is_empty() && (owner == ns || owner.starts_with(&format!("{ns}/")))
+            !ns.is_empty()
+                && (owner == ns
+                    || owner
+                        .strip_prefix(ns.as_str())
+                        .is_some_and(|rest| rest.starts_with('/')))
         })
     });
     // Several owning accounts under ONE login (e.g. a re-added token) are the
@@ -1699,7 +1710,10 @@ pub(crate) async fn refresh_remote(s: &dyn GitCtx, repo: Repo) -> Result<Repo> {
     collaborators_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|key, _| !key.starts_with(&format!("{}\u{1f}", repo.id)));
+        .retain(|key, _| {
+            !key.strip_prefix(repo.id.as_str())
+                .is_some_and(|rest| rest.starts_with('\u{1f}'))
+        });
     // The recorded remote is also the identity approved when this account was
     // bound. Refreshing metadata must never silently transfer that approval to
     // another forge (including a same-provider, same-project namesake).

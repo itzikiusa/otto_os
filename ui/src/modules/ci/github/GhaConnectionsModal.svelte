@@ -32,7 +32,7 @@
   const canEdit = $derived(auth.can('ci', 'edit'));
   const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
-  let editing = $state<GhaConnection | 'new' | null>(null);
+  let editing = $state.raw<GhaConnection | 'new' | null>(null);
   let accountId = $state('');
   let name = $state('');
   let repos = $state.raw<string[]>([]);
@@ -116,6 +116,7 @@
   const canSave = $derived(!busy && !accountsError && !!accounts?.some(a => a.id === accountId) && repos.length > 0 && repos.length <= 50);
 
   async function save(): Promise<void> {
+    if (busy) return;
     busy = true;
     error = '';
     try {
@@ -131,19 +132,24 @@
     }
   }
 
+  const removingIds = new Set<string>();
   async function remove(c: GhaConnection): Promise<void> {
-    const ok = await confirmer.ask(`Remove “${c.name}”? Otto stops showing its repositories here and forgets its pins. The git account and its token stay; nothing changes on GitHub.`, {
-      title: 'Remove connection',
-      confirmLabel: 'Remove',
-      danger: true,
-    });
-    if (!ok) return;
+    if (removingIds.has(c.id)) return;
+    removingIds.add(c.id);
     try {
+      const ok = await confirmer.ask(`Remove “${c.name}”? Otto stops showing its repositories here and forgets its pins. The git account and its token stay; nothing changes on GitHub.`, {
+        title: 'Remove connection',
+        confirmLabel: 'Remove',
+        danger: true,
+      });
+      if (!ok) return;
       await ghaApi.deleteConnection(c.id);
       toasts.success('Connection removed', c.name);
       onchange();
     } catch (e) {
       toasts.error('Couldn’t remove the connection', loadErrorText(e));
+    } finally {
+      removingIds.delete(c.id);
     }
   }
 </script>

@@ -86,20 +86,24 @@ pub(in crate::workflow_engine) async fn execute(
         ));
     }
     if progress.enabled() {
-        let mut msg = format!(
-                    "💡 *Self-improvement* — {} improvement(s) *offered* (queued for approval; none auto-applied).",
-                    offered.len()
-                );
+        use std::fmt::Write as _;
+        let mut msg = String::with_capacity(128 + edits.len().min(8) * 96);
+        let _ = write!(
+            msg,
+            "💡 *Self-improvement* — {} improvement(s) *offered* (queued for approval; none auto-applied).",
+            offered.len()
+        );
         for e in edits.iter().take(8) {
-            msg.push_str(&format!(
+            let _ = write!(
+                msg,
                 "\n • [{}] `{}` — {}",
                 e.risk.as_str(),
                 e.target_ref,
                 truncate(&e.rationale, 140)
-            ));
+            );
         }
         if !summary.trim().is_empty() {
-            msg.push_str(&format!("\n_Summary:_ {}", truncate(&summary, 280)));
+            let _ = write!(msg, "\n_Summary:_ {}", truncate(&summary, 280));
         }
         progress.post(msg);
     }

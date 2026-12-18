@@ -143,7 +143,8 @@ pub(super) async fn resolve_native_refs(
             path.push_str(&format!("&ref={}", seg(r)));
         }
         if let Some(ws) = ctx.workspace_id.as_deref().filter(|s| !s.is_empty()) {
-            path.push_str(&format!("&prefer_workspace_id={}", seg(ws)));
+            use std::fmt::Write as _;
+            let _ = write!(path, "&prefer_workspace_id={}", seg(ws));
         }
         path
     };
@@ -153,10 +154,11 @@ pub(super) async fn resolve_native_refs(
             async move { (arg, kind, ctx.get_json(&path).await) }
         });
         futures_util::future::join_all(futs).await
-    } else {
-        let (arg, kind, reference) = plan.into_iter().next().unwrap();
+    } else if let Some((arg, kind, reference)) = plan.into_iter().next() {
         let path = build_path(arg, kind, reference.as_deref());
         vec![(arg, kind, ctx.get_json(&path).await)]
+    } else {
+        return Ok(None);
     };
     for (arg, kind, res) in responses {
         let v = match res {

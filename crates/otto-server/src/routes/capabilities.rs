@@ -198,14 +198,19 @@ fn resolve_provider_batch(
     let stale = guard
         .as_ref()
         .is_none_or(|c| c.path_var != path_var || c.born.elapsed() >= CACHE_TTL);
-    if stale {
-        *guard = Some(PathCache {
+    let cache = if stale {
+        guard.insert(PathCache {
             path_var: path_var.clone(),
             born: Instant::now(),
             entries: HashMap::new(),
-        });
-    }
-    let cache = guard.as_mut().expect("path cache initialized");
+        })
+    } else {
+        guard.get_or_insert_with(|| PathCache {
+            path_var: path_var.clone(),
+            born: Instant::now(),
+            entries: HashMap::new(),
+        })
+    };
     specs
         .into_iter()
         .map(|(name, raw_cmd, binary)| {

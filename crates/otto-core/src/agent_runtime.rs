@@ -824,10 +824,7 @@ fn truncate_compact_str(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = s.floor_char_boundary(max_bytes);
     format!("{}…", &s[..end])
 }
 
@@ -835,10 +832,7 @@ fn truncate_compact_markdown(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = s.floor_char_boundary(max_bytes);
     let mut slice = s[..end].to_string();
     let fences = slice
         .lines()
@@ -1661,15 +1655,14 @@ pub fn embedded_meta(
                 o.kind
             )));
         }
-        let id_len = o.id.chars().count();
-        if o.id.trim().is_empty() || id_len > EMBEDDED_ORIGIN_MAX_CHARS {
+        if o.id.trim().is_empty() || o.id.chars().nth(EMBEDDED_ORIGIN_MAX_CHARS).is_some() {
             return Err(invalid(format!(
                 "origin id must be 1–{EMBEDDED_ORIGIN_MAX_CHARS} characters"
             )));
         }
         if o.label
             .as_ref()
-            .is_some_and(|l| l.chars().count() > EMBEDDED_ORIGIN_MAX_CHARS)
+            .is_some_and(|l| l.chars().nth(EMBEDDED_ORIGIN_MAX_CHARS).is_some())
         {
             return Err(invalid(format!(
                 "origin label must be at most {EMBEDDED_ORIGIN_MAX_CHARS} characters"

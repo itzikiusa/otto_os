@@ -1,3 +1,5 @@
+import { safeJsonParse } from '../safeJson.ts';
+
 /** Navigation state shared by every folder/file picker instance. */
 export interface FolderHistory { paths: string[]; index: number }
 export const emptyHistory = (): FolderHistory => ({ paths: [], index: -1 });
@@ -67,13 +69,12 @@ export const emptyShortcuts = (): FolderShortcuts => ({ favorites: [], recents: 
 /** Browser preferences never authorize filesystem access; every jump still
  *  goes through the daemon's normal browse permission checks. */
 export function parseShortcuts(raw: string | null): FolderShortcuts {
-  try {
-    const value = JSON.parse(raw ?? '{}');
-    const paths = (list: unknown, limit: number) => Array.isArray(list)
-      ? [...new Set(list.filter((path): path is string => typeof path === 'string' && path.startsWith('/')))].slice(0, limit)
-      : [];
-    return { favorites: paths(value?.favorites, Infinity), recents: paths(value?.recents, 20) };
-  } catch { return emptyShortcuts(); }
+  const value = safeJsonParse<{ favorites?: unknown; recents?: unknown } | null>(raw, null);
+  if (!value || typeof value !== 'object') return emptyShortcuts();
+  const paths = (list: unknown, limit: number) => Array.isArray(list)
+    ? [...new Set(list.filter((path): path is string => typeof path === 'string' && path.startsWith('/')))].slice(0, limit)
+    : [];
+  return { favorites: paths(value.favorites, Infinity), recents: paths(value.recents, 20) };
 }
 
 export function rememberFolder(shortcuts: FolderShortcuts, path: string): FolderShortcuts {

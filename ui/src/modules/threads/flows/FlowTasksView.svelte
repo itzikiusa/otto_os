@@ -1,5 +1,6 @@
 <script module lang="ts">
-  const FLOW_TASK_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../../lib/intlCache';
+  const FLOW_TASK_COLLATOR = getCollator();
 </script>
 
 <script lang="ts">

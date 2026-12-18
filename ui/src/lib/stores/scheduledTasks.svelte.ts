@@ -17,7 +17,7 @@ class ScheduledTasksStore {
   /** task_id → its recent runs (loaded on demand when a task is expanded). */
   runsByTask: Record<string, ScheduledTaskRun[]> = $state.raw({});
   /** task_id → why its run history failed to load (absent = ok). */
-  runsError: Record<string, string> = $state({});
+  runsError: Record<string, string> = $state.raw({});
   private wsId = '';
   /** Per-task run-history ordering: a run's start and finish events each fire
    *  `loadRuns`; the START snapshot landing last stuck the row on "Running". */

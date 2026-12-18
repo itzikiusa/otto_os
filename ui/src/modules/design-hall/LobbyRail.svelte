@@ -1,6 +1,7 @@
 <script module lang="ts">
-  const LOBBY_COLLATOR = new Intl.Collator();
-  const LOBBY_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  import { getCollator, getDateTimeFormat } from '../../lib/intlCache';
+  const LOBBY_COLLATOR = getCollator();
+  const LOBBY_FULL_FMT = getDateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
   const fmtLobbyTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : LOBBY_FULL_FMT.format(d); };
 </script>
 

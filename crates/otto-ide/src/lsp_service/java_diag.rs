@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -276,16 +276,18 @@ pub(crate) fn analyze_java_diagnostics(
     let mut declared_types = HashSet::new();
     let mut declared_vars = HashSet::new();
 
-    static RE_TYPE_DECL: OnceLock<Regex> = OnceLock::new();
-    static RE_ANNOT: OnceLock<Regex> = OnceLock::new();
-    static RE_GENERICS: OnceLock<Regex> = OnceLock::new();
-    let type_decl_re = RE_TYPE_DECL.get_or_init(|| {
+    static RE_TYPE_DECL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:class|interface|enum|record|@interface)\s+([A-Za-z_$][A-Za-z0-9_$]*)")
-            .unwrap()
+            .expect("valid static regex")
     });
-    let annot_re = RE_ANNOT.get_or_init(|| Regex::new(r"@([A-Za-z_$][A-Za-z0-9_$.]*)").unwrap());
-    let generics_re = RE_GENERICS
-        .get_or_init(|| Regex::new(r"<([A-Z][A-Za-z0-9_$,\s?&extendsSuper]*)>").unwrap());
+    static RE_ANNOT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"@([A-Za-z_$][A-Za-z0-9_$.]*)").expect("valid static regex"));
+    static RE_GENERICS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"<([A-Z][A-Za-z0-9_$,\s?&extendsSuper]*)>").expect("valid static regex")
+    });
+    let type_decl_re = &*RE_TYPE_DECL;
+    let annot_re = &*RE_ANNOT;
+    let generics_re = &*RE_GENERICS;
 
     let mut in_block = false;
     let mut code_lines: Vec<String> = Vec::with_capacity(lines.len());
@@ -807,20 +809,21 @@ fn collect_declared_vars_on_line(
     declared_vars: &mut HashSet<String>,
     declared_types: &mut HashSet<String>,
 ) {
-    static RE_METHOD_GEN: OnceLock<Regex> = OnceLock::new();
-    let mg_re = RE_METHOD_GEN.get_or_init(|| Regex::new(r"<([A-Z][A-Za-z0-9_]*)>").unwrap());
+    static RE_METHOD_GEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"<([A-Z][A-Za-z0-9_]*)>").expect("valid static regex"));
+    let mg_re = &*RE_METHOD_GEN;
     for cap in mg_re.captures_iter(trimmed) {
         if cap[1].len() <= 2 {
             declared_types.insert(cap[1].to_string());
         }
     }
-    static RE_VAR: OnceLock<Regex> = OnceLock::new();
-    let var_re = RE_VAR.get_or_init(|| {
+    static RE_VAR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"\b(?:[A-Za-z_$][A-Za-z0-9_$<>,.\[\]?]*)\s+([a-z_$][A-Za-z0-9_$]*)\s*(?:=|;|,|\)|:)",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
+    let var_re = &*RE_VAR;
     for cap in var_re.captures_iter(trimmed) {
         declared_vars.insert(cap[1].to_string());
     }

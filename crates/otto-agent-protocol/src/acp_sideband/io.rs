@@ -492,7 +492,12 @@ async fn fetch_gemini_json(
     // Tokio worker and the driver mutex (files can reach 8 MiB).
     let read_path = target.clone();
     let doc = tokio::task::spawn_blocking(move || {
-        let bytes = std::fs::read(&read_path).ok()?;
+        use std::io::Read as _;
+        let file = std::fs::File::open(&read_path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(GEMINI_SNAPSHOT_CAP + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
         if (bytes.len() as u64) > GEMINI_SNAPSHOT_CAP {
             return None;
         }

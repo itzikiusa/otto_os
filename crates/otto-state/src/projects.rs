@@ -131,9 +131,12 @@ impl Project {
             ("Artifacts", &self.artifacts),
         ] {
             if !items.is_empty() {
-                out.push_str(&format!("\n## {label}\n"));
+                out.push_str("\n## ");
+                out.push_str(label);
+                out.push('\n');
                 for item in items {
-                    out.push_str(&format!("\n- {item}"));
+                    out.push_str("\n- ");
+                    out.push_str(item);
                 }
                 out.push('\n');
             }
@@ -141,10 +144,7 @@ impl Project {
         // Legacy Swarm project text predates the edit limits. Keep launch
         // arguments bounded without changing those persisted user documents.
         if out.len() > 64 * 1024 {
-            let mut end = 64 * 1024 - 100;
-            while !out.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = out.floor_char_boundary(64 * 1024 - 100);
             out.truncate(end);
             out.push_str(
                 "\n\n[Project context shortened; open the project for the full saved content.]\n",
@@ -195,7 +195,10 @@ impl ProjectsRepo {
     }
     pub async fn list(&self, workspace_id: &Id) -> Result<Vec<Project>> {
         let rows = sqlx::query(
-            "SELECT * FROM swarm_projects WHERE workspace_id = ? ORDER BY updated_at DESC, id",
+            "SELECT id, workspace_id, swarm_id, name, description, repo_path, goal_md, \
+                    instructions_md, references_json, memory_md, decisions_md, artifacts_json, \
+                    status, context_version, created_by, created_at, updated_at \
+             FROM swarm_projects WHERE workspace_id = ? ORDER BY updated_at DESC, id",
         )
         .bind(workspace_id)
         .fetch_all(&self.pool)
@@ -204,11 +207,16 @@ impl ProjectsRepo {
         rows.iter().map(row).collect()
     }
     pub async fn get(&self, id: &Id) -> Result<Project> {
-        row(&sqlx::query("SELECT * FROM swarm_projects WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("project"))?)
+        row(&sqlx::query(
+            "SELECT id, workspace_id, swarm_id, name, description, repo_path, goal_md, \
+                    instructions_md, references_json, memory_md, decisions_md, artifacts_json, \
+                    status, context_version, created_by, created_at, updated_at \
+             FROM swarm_projects WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("project"))?)
     }
     pub async fn create(
         &self,
@@ -270,7 +278,11 @@ impl ProjectsRepo {
         before: Option<(&str, &str)>,
         limit: i64,
     ) -> Result<ProjectSessionPage> {
-        let mut query = sqlx::QueryBuilder::new("SELECT * FROM sessions WHERE workspace_id=");
+        let mut query = sqlx::QueryBuilder::new(
+            "SELECT id, workspace_id, kind, provider, title, status, cwd, provider_session_id, \
+                    connection_id, created_by, created_at, last_active_at, archived, meta_json \
+             FROM sessions WHERE workspace_id=",
+        );
         query
             .push_bind(workspace_id)
             .push(" AND json_extract(meta_json, '$.project_id')=")

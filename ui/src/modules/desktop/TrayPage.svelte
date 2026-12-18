@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatTime } from '../../lib/intlCache';
   // Menu-bar popover (`#/tray`, the desktop shell's `otto-tray` panel, 360×520
   // over native popover vibrancy). Built lazily on first click: it reads the
   // existing endpoints — sessions, pending MCP approvals, notifications — only
@@ -197,7 +198,7 @@
   let working: Session[] | null = $state(null);
   let approvals: McpApproval[] | null = $state(null);
   let notices: Notice[] | null = $state(null);
-  let errors: Record<string, string> = $state({});
+  let errors: Record<string, string> = $state.raw({});
   let askChord = $state('');
 
   const loaded = $derived(workspaces !== null && working !== null && approvals !== null && notices !== null);
@@ -227,7 +228,7 @@
   }
 
   function timeOf(iso: string): string {
-    return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return formatTime(iso, { hour: '2-digit', minute: '2-digit' });
   }
 
   /** `Alt+Space` → `⌥Space` (menu-bar glyph style). */

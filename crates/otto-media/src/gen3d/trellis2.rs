@@ -78,18 +78,16 @@ pub fn build_trellis2_http_payload(
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let mut body = json!({
-        "model": "trellis-2-4b",
-        "resolution": resolution,
-        "steps": steps,
-        "guidance_scale": guidance_scale,
-        "decimation_target": decimation_target,
-        "texture_size": texture_size,
-        "remesh": remesh,
-        "pbr": pbr,
-        "output_format": "glb",
-    });
-    let obj = body.as_object_mut().expect("json object");
+    let mut obj = serde_json::Map::with_capacity(12);
+    obj.insert("model".into(), json!("trellis-2-4b"));
+    obj.insert("resolution".into(), json!(resolution));
+    obj.insert("steps".into(), json!(steps));
+    obj.insert("guidance_scale".into(), json!(guidance_scale));
+    obj.insert("decimation_target".into(), json!(decimation_target));
+    obj.insert("texture_size".into(), json!(texture_size));
+    obj.insert("remesh".into(), json!(remesh));
+    obj.insert("pbr".into(), json!(pbr));
+    obj.insert("output_format".into(), json!("glb"));
     if let Some(img) = &req.image_bytes {
         obj.insert(
             "image".into(),
@@ -102,7 +100,7 @@ pub fn build_trellis2_http_payload(
     if let Some(seed) = req.seed {
         obj.insert("seed".into(), json!(seed));
     }
-    Ok(body)
+    Ok(Value::Object(obj))
 }
 
 #[async_trait]

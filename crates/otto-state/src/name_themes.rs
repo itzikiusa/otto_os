@@ -49,22 +49,26 @@ impl NameThemesRepo {
 
     /// All custom themes owned by `owner`, newest-first.
     pub async fn list_for_owner(&self, owner: &Id) -> Result<Vec<CustomTheme>> {
-        let rows =
-            sqlx::query("SELECT * FROM name_themes WHERE owner_id = ? ORDER BY created_at DESC")
-                .bind(owner)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("list name themes"))?;
+        let rows = sqlx::query(
+            "SELECT id, owner_id, label, names_json, created_at \
+                 FROM name_themes WHERE owner_id = ? ORDER BY created_at DESC",
+        )
+        .bind(owner)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list name themes"))?;
         rows.iter().map(row_to_theme).collect()
     }
 
     /// Fetch one custom theme by id (any owner).
     pub async fn get(&self, id: &Id) -> Result<CustomTheme> {
-        let row = sqlx::query("SELECT * FROM name_themes WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("get name theme"))?;
+        let row = sqlx::query(
+            "SELECT id, owner_id, label, names_json, created_at FROM name_themes WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("get name theme"))?;
         row_to_theme(&row)
     }
 

@@ -108,28 +108,35 @@ impl ConnectionSectionsRepo {
             .execute(&mut *tx)
             .await
             .map_err(dberr("reparent section"))?;
-        let row = sqlx::query("SELECT * FROM connection_sections WHERE id = ?")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(dberr("reparent section"))?;
+        let row = sqlx::query(
+            "SELECT id, workspace_id, parent_id, name, position, scope, created_by, created_at \
+             FROM connection_sections WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(dberr("reparent section"))?;
         let section = row_to_section(&row)?;
         tx.commit().await.map_err(dberr("reparent commit"))?;
         Ok(section)
     }
 
     pub async fn get(&self, id: &Id) -> Result<ConnectionSection> {
-        let r = sqlx::query("SELECT * FROM connection_sections WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("section"))?;
+        let r = sqlx::query(
+            "SELECT id, workspace_id, parent_id, name, position, scope, created_by, created_at \
+             FROM connection_sections WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("section"))?;
         row_to_section(&r)
     }
 
     pub async fn list_for_ws(&self, ws: &Id, scope: &str) -> Result<Vec<ConnectionSection>> {
         let rows = sqlx::query(
-            "SELECT * FROM connection_sections WHERE workspace_id = ? AND scope = ?
+            "SELECT id, workspace_id, parent_id, name, position, scope, created_by, created_at \
+             FROM connection_sections WHERE workspace_id = ? AND scope = ?
              ORDER BY position, name",
         )
         .bind(ws)
@@ -143,10 +150,13 @@ impl ConnectionSectionsRepo {
     /// Every section, across all workspaces and scopes — the single global tree
     /// shared by the Connections page and the DB Explorer.
     pub async fn list_all(&self) -> Result<Vec<ConnectionSection>> {
-        let rows = sqlx::query("SELECT * FROM connection_sections ORDER BY position, name")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("sections"))?;
+        let rows = sqlx::query(
+            "SELECT id, workspace_id, parent_id, name, position, scope, created_by, created_at \
+             FROM connection_sections ORDER BY position, name",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("sections"))?;
         rows.iter().map(row_to_section).collect()
     }
 

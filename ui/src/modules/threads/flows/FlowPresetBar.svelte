@@ -53,6 +53,8 @@
   let dismissedShortcutId: string | null = null;
   let busy = $state(false);
   let mounted = true;
+  let navTimer: ReturnType<typeof setTimeout> | null = null;
+  $effect(() => () => { if (navTimer !== null) { clearTimeout(navTimer); navTimer = null; } });
   let modal = $state<{ id: string | null } | null>(null);
   /** Security Review: its set-up dialog is open on this step (null = closed). */
   let setupAt = $state<number | null>(null);
@@ -184,13 +186,16 @@
         const sid = snap.run.root_session_id;
         if (sid) await runtimeThreads.loadOne(sid).catch(() => undefined);
         const phone = viewport.isPhone || viewport.isShort;
-        setTimeout(() => {
+        if (typeof navTimer !== 'undefined' && navTimer !== null) clearTimeout(navTimer);
+        const timerId = setTimeout(() => {
+          if (typeof navTimer !== 'undefined' && navTimer === timerId) navTimer = null;
           // Only take over navigation if this draft stage is still mounted,
           // active, and on the workspace + folder the flow started from.
           if (!mounted || !current() || !threads.newDraftMode || workspaceId !== targetWorkspaceId || (draftKey ?? threads.stageCwd) !== startKey) return;
           if (sid) threads.selectThread(sid);
           if (!phone) threads.setInspectorTab('flow');
         });
+        if (typeof navTimer !== 'undefined') navTimer = timerId;
         toasts.success(
           `${p.name} started`,
           phone ? 'Tap Monitor in the flow bar to follow tasks and progress.' : 'Follow it live in the Flow Monitor.',

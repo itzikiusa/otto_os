@@ -163,12 +163,12 @@ fn ensure_cpp_formatters_script(data_dir: &Path) -> Option<PathBuf> {
         .map(|s| s == CPP_LLDB_FORMATTERS_PY)
         .unwrap_or(false);
     if !up_to_date {
-        std::fs::write(&script_path, CPP_LLDB_FORMATTERS_PY).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o600));
-        }
+        crate::atomic_fs::atomic_write_bytes_mode(
+            &script_path,
+            CPP_LLDB_FORMATTERS_PY.as_bytes(),
+            Some(0o600),
+        )
+        .ok()?;
     }
     Some(script_path)
 }
@@ -894,7 +894,7 @@ async fn compile_cpp_debug_artifact(
         ));
     };
 
-    let is_c = src_file.to_ascii_lowercase().ends_with(".c");
+    let is_c = crate::scratches::ends_with_ascii_ci(&src_file, ".c");
     let compiler = resolve_cpp_compiler(req, ctx, cwd, env, is_c).await?;
     // SSH: the SSH user's private cache, never the shared `/tmp` (SEC3-1).
     let remote_dir = if is_local {
@@ -1059,18 +1059,33 @@ fn cpp_debug_cache_bin_path(
     hasher.update(b"::");
     hasher.update(source.as_bytes());
     let digest = hex::encode(hasher.finalize());
-    let stem = Path::new(source)
+    let short_digest = digest.get(..12).unwrap_or(&digest);
+    let raw_stem = Path::new(source)
         .file_stem()
         .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
         .unwrap_or("cpp_app");
+    let stem: String = raw_stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if stem.is_empty() {
+        "cpp_app"
+    } else {
+        stem.as_str()
+    };
     if let Some(dir) = remote_dir {
-        Ok(format!("{dir}/{}-{stem}-bin", &digest[..12]))
+        Ok(format!("{dir}/{short_digest}-{stem}-bin"))
     } else {
         let dir = data_dir
             .join("ide-build-cache")
             .join("cpp")
-            .join(&digest[..12]);
+            .join(short_digest);
         std::fs::create_dir_all(&dir)
             .map_err(|e| Error::Internal(format!("create cpp debug cache dir: {e}")))?;
         Ok(dir
@@ -1113,7 +1128,7 @@ fn infer_cmake_target_hint(project_dir: &Path, raw_prog: &str, want_test: bool) 
     if want_test {
         if let Some(t) = targets
             .iter()
-            .find(|t| t.to_ascii_lowercase().contains("test"))
+            .find(|t| crate::scratches::contains_ascii_ci_lower(t, b"test"))
         {
             return Some(t.clone());
         }
@@ -1147,7 +1162,7 @@ fn find_cmake_executable(
     if want_test {
         if let Some((_, _, p)) = found
             .iter()
-            .find(|(_, name, _)| name.to_ascii_lowercase().contains("test"))
+            .find(|(_, name, _)| crate::scratches::contains_ascii_ci_lower(name, b"test"))
         {
             return Some(p.to_string_lossy().into_owned());
         }

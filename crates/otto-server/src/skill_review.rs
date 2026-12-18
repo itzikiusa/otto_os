@@ -921,7 +921,7 @@ async fn run_skill_review_agent(
     cancel: &Arc<AtomicBool>,
 ) -> Vec<SkillFinding> {
     let out = findings_path(review_id, index);
-    let _ = std::fs::remove_file(&out);
+    let _ = tokio::fs::remove_file(&out).await;
     let repo = &ctx.skill_reviews_store;
     let cwd = dir.to_string_lossy().into_owned();
 
@@ -1100,7 +1100,7 @@ async fn run_fix_agent(
         return;
     }
     let out = fix_result_path(review_id);
-    let _ = std::fs::remove_file(&out);
+    let _ = tokio::fs::remove_file(&out).await;
     let repo = &ctx.skill_reviews_store;
     let cwd = dir.to_string_lossy().into_owned();
 
@@ -1340,12 +1340,15 @@ struct RawFinding {
 }
 
 fn norm_severity(s: &str) -> String {
-    match s.trim().to_lowercase().as_str() {
-        "critical" => "Critical",
-        "high" => "High",
-        "low" => "Low",
-        "" | "medium" => "Medium",
-        _ => "Medium",
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("critical") {
+        "Critical"
+    } else if t.eq_ignore_ascii_case("high") {
+        "High"
+    } else if t.eq_ignore_ascii_case("low") {
+        "Low"
+    } else {
+        "Medium"
     }
     .to_string()
 }
@@ -1371,7 +1374,7 @@ fn slice_json(text: &str, open: char, close: char) -> Option<&str> {
             '"' => in_str = true,
             x if x == open => depth += 1,
             x if x == close => {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
                 if depth == 0 {
                     return Some(&text[start..start + i + c.len_utf8()]);
                 }

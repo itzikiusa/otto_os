@@ -462,7 +462,7 @@ async fn import_attachments(
     // (new artifact id, the attachment it was rendered from) — resolved after
     // every attachment is mirrored.
     let mut derived: Vec<(String, String)> = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(rows.len());
     for r in &rows {
         let row = AttachmentRow::from_row(r);
         seen.insert(row.id.clone());
@@ -651,7 +651,7 @@ async fn import_scenes(
         .await
         .map_err(|e| Error::Internal(format!("design import: list canvas scenes: {e}")))?;
 
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(heads.len());
     for h in &heads {
         let id: String = h.get("id");
         let updated_at: String = h.get("updated_at");

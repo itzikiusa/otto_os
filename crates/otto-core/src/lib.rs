@@ -19,6 +19,7 @@ pub mod eval_score;
 pub mod event;
 pub mod expr;
 pub mod finding;
+pub mod fs_atomic;
 pub mod hooks;
 pub mod id;
 pub mod keyed_lock;

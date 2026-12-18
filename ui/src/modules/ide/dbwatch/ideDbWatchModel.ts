@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 // Pure helpers for the IDE DB Watch panel, its store and the Debug-panel strip:
 // target choice (never a saved or prod connection nobody picked), the
 // per-project memory, and the row projections that keep a 40-column table
@@ -105,7 +106,7 @@ export const DB_WATCH_OFF = '{"off":true}';
 export function parseMemory(raw: string | null): DbWatchMemory | null {
   if (!raw) return null;
   try {
-    const m = JSON.parse(raw) as DbWatchMemory;
+    const m = safeJsonParseObject<Partial<DbWatchMemory>>(raw, {}) as DbWatchMemory;
     const t = m?.target;
     const okTarget = (t?.kind === 'saved' && typeof t.connection_id === 'string') || (t?.kind === 'auto' && typeof t.engine === 'string');
     if (!okTarget || !Array.isArray(m.items)) return null;

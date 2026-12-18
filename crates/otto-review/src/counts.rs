@@ -44,10 +44,9 @@ pub fn review_finding_briefs(all: &[otto_state::ReviewFindingRow], max: usize) -
                 .find(|l| !l.trim().is_empty())
                 .unwrap_or("")
                 .trim();
-            let body = if first.chars().count() > 140 {
-                format!("{}…", first.chars().take(140).collect::<String>())
-            } else {
-                first.to_string()
+            let body: std::borrow::Cow<'_, str> = match first.char_indices().nth(140) {
+                Some((end, _)) => std::borrow::Cow::Owned(format!("{}…", &first[..end])),
+                None => std::borrow::Cow::Borrowed(first),
             };
             match &f.path {
                 Some(p) if !p.is_empty() => {
@@ -79,11 +78,28 @@ pub fn review_open_counts_by_severity(all: &[otto_state::ReviewFindingRow]) -> (
         // major/minor). Bucket by synonym — an unrecognized severity counts as
         // the middle tier, NOT info: silently down-weighting unknown severities
         // let 5-high/10-medium reviews score 80 "passed".
-        match f.severity.to_ascii_lowercase().as_str() {
-            "bug" | "blocker" | "critical" | "high" => bug += 1,
-            "warn" | "warning" | "major" | "medium" | "minor" => warn += 1,
-            "info" | "nit" | "note" | "low" => info += 1,
-            _ => warn += 1,
+        let sev = f.severity.as_str();
+        if sev.eq_ignore_ascii_case("bug")
+            || sev.eq_ignore_ascii_case("blocker")
+            || sev.eq_ignore_ascii_case("critical")
+            || sev.eq_ignore_ascii_case("high")
+        {
+            bug += 1;
+        } else if sev.eq_ignore_ascii_case("warn")
+            || sev.eq_ignore_ascii_case("warning")
+            || sev.eq_ignore_ascii_case("major")
+            || sev.eq_ignore_ascii_case("medium")
+            || sev.eq_ignore_ascii_case("minor")
+        {
+            warn += 1;
+        } else if sev.eq_ignore_ascii_case("info")
+            || sev.eq_ignore_ascii_case("nit")
+            || sev.eq_ignore_ascii_case("note")
+            || sev.eq_ignore_ascii_case("low")
+        {
+            info += 1;
+        } else {
+            warn += 1;
         }
     }
     (bug, warn, info)

@@ -53,7 +53,16 @@ pub enum Kind {
 
 impl Kind {
     pub fn parse(s: &str) -> Option<Self> {
-        Some(match s.trim().to_ascii_lowercase().as_str() {
+        let trimmed = s.trim();
+        let mut buf = [0u8; 32];
+        if trimmed.len() > buf.len() || !trimmed.is_ascii() {
+            return None;
+        }
+        for (dst, &b) in buf.iter_mut().zip(trimmed.as_bytes()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&buf[..trimmed.len()]).ok()?;
+        Some(match lower {
             "pods" | "pod" | "po" => Kind::Pods,
             "deployments" | "deployment" | "deploy" => Kind::Deployments,
             "statefulsets" | "statefulset" | "sts" => Kind::Statefulsets,
@@ -1763,11 +1772,7 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
     }
     let first = needle_lower[0];
     hb.windows(n).any(|w| {
-        w[0].to_ascii_lowercase() == first
-            && w[1..]
-                .iter()
-                .zip(&needle_lower[1..])
-                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        w[0].to_ascii_lowercase() == first && w[1..].eq_ignore_ascii_case(&needle_lower[1..])
     })
 }
 
@@ -1938,9 +1943,10 @@ fn remember_pod_metrics(key: &str, pods: &[PodMetrics], from_cache: bool) {
 }
 
 pub(crate) fn clear_pod_metrics_cache() {
-    if let Ok(mut m) = pod_metrics_cache().lock() {
-        m.clear();
-    }
+    pod_metrics_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// Upstream `limit` for the next page: never more rows than still fit under
@@ -2531,12 +2537,16 @@ pub async fn metrics_detailed_via(
             Err(Error::Invalid(m))
         }
         Err(e) => {
-            tracing::debug!("metrics transiently unavailable: {e}");
+            if matches!(e, Error::Internal(_)) {
+                tracing::error!(error = %e, "k8s metrics internal error");
+            } else {
+                tracing::debug!("metrics transiently unavailable: {e}");
+            }
             Ok(MetricsResult {
                 pods: vec![],
                 available: false,
                 status: "unavailable",
-                error: Some(e.to_string()),
+                error: Some(e.public_message()),
             })
         }
     }
@@ -2932,8 +2942,11 @@ pub async fn detail_sections(
             out.insert("events".into(), json!(events));
         }
         Some(Err(e)) => {
+            if matches!(e, Error::Internal(_)) {
+                tracing::error!(error = %e, "k8s resource events internal error");
+            }
             out.insert("events".into(), json!([]));
-            out.insert("events_error".into(), Value::String(e.to_string()));
+            out.insert("events_error".into(), Value::String(e.public_message()));
         }
         None => {
             out.insert("events".into(), json!([]));
@@ -2949,7 +2962,7 @@ fn sanitize_describe(kind: Kind, text: &str) -> String {
     if kind != Kind::Secrets {
         return text.to_string();
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
     let mut in_data = false;
     for line in text.lines() {
         if line.starts_with("Data") {

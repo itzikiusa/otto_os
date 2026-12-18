@@ -121,7 +121,8 @@ pub fn render_status(
         clock(run_elapsed(view, overview, nodes))
     );
     if let Some(t) = overview.typical_ms {
-        first.push_str(&format!(" (usually {})", approx(t)));
+        use std::fmt::Write as _;
+        let _ = write!(first, " (usually {})", approx(t));
     }
     let allow_reached = overview.hold.is_none() && overview.state != RunState::Blocked;
     let mut header = vec![first];
@@ -135,12 +136,22 @@ pub fn render_status(
             (ok, status_line(view, n, *s))
         })
         .collect();
-    let full = header
+    let total_bytes: usize = header.iter().map(String::len).sum::<usize>()
+        + lines.iter().map(|(_, l)| l.len()).sum::<usize>()
+        + header.len()
+        + lines.len();
+    let mut full = String::with_capacity(total_bytes);
+    for (idx, s) in header
         .iter()
-        .cloned()
-        .chain(lines.iter().map(|(_, l)| l.clone()))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .map(String::as_str)
+        .chain(lines.iter().map(|(_, l)| l.as_str()))
+        .enumerate()
+    {
+        if idx > 0 {
+            full.push('\n');
+        }
+        full.push_str(s);
+    }
     if full.chars().count() <= STATUS_FOLD_CHARS {
         return full;
     }
@@ -169,9 +180,10 @@ fn status_line(view: &ChatView, node: &WorkflowNode, state: Option<&NodeRunState
     match s.status {
         NodeStatus::Pending => format!("◻ {name}"),
         NodeStatus::Success => {
+            use std::fmt::Write as _;
             let mut line = format!("✅ {name} · {}", clock(s.duration_ms.unwrap_or(0)));
             if let Some(b) = s.brief.as_deref().filter(|b| !b.trim().is_empty()) {
-                line.push_str(&format!(" — {}", clip(b, 100)));
+                let _ = write!(line, " — {}", clip(b, 100));
             }
             line
         }
@@ -198,7 +210,8 @@ fn status_line(view: &ChatView, node: &WorkflowNode, state: Option<&NodeRunState
                     .unwrap_or(0);
                 let mut line = format!("▶ {name} · {}", clock(elapsed));
                 if let Some(words) = crate::overview::fan_words(&node.kind, s) {
-                    line.push_str(&format!(" — {words}"));
+                    line.push_str(" — ");
+                    line.push_str(&words);
                 }
                 line
             }
@@ -374,11 +387,11 @@ fn budget_deliverable_lines(deliv_lines: &[String], max_chars: usize) -> Vec<Str
     if joined_chars(deliv_lines) <= max_chars {
         return deliv_lines.to_vec();
     }
-    let mut kept: Vec<String> = Vec::new();
+    let mut kept: Vec<String> = Vec::with_capacity(deliv_lines.len());
     let mut used: usize = 0;
     for (idx, line) in deliv_lines.iter().enumerate() {
         let sep = usize::from(!kept.is_empty());
-        let remaining_after = deliv_lines.len() - 1 - idx;
+        let remaining_after = deliv_lines.len().saturating_sub(idx + 1);
         let fold_reserve = if remaining_after > 0 { 28 } else { 0 };
         let avail = max_chars.saturating_sub(used + sep + fold_reserve);
         if avail < 16 {
@@ -466,7 +479,10 @@ fn budget_goal_block(
             continue;
         }
         // Reserve room for an "… N earlier rounds" line if earlier rounds remain.
-        let earlier_after_this = actual_rounds.len() - 1 - idx + pre_omitted;
+        let earlier_after_this = actual_rounds
+            .len()
+            .saturating_sub(idx + 1)
+            .saturating_add(pre_omitted);
         let fold_reserve = if earlier_after_this > 0 { 24 } else { 0 };
         let avail = remaining.saturating_sub(fold_reserve);
         if line.chars().count() <= avail {
@@ -531,7 +547,8 @@ pub fn render_needs_you(
         view.workflow
     );
     if let Some(url) = link {
-        out.push_str(&format!("\n[Open in Otto]({url})"));
+        use std::fmt::Write as _;
+        let _ = write!(out, "\n[Open in Otto]({url})");
     }
     out
 }

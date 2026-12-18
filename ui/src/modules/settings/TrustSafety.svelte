@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  import { ListWindow } from '../../lib/listWindow.svelte';
   import { latestOnly } from '../../lib/latest';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { sectionLabel } from './sections';
@@ -26,6 +28,7 @@
   import { daemonStatus } from './daemonStatus.svelte';
 
   const PAGE_SIZE = 100;
+  const auditWin = new ListWindow('tbody tr:not(.tw-spacer)', { min: 200, rowH: 34, overscan: 15 });
 
   // The actions we audit today; drives the filter dropdown. Free-form on the
   // wire, so an unknown action still renders — this is just the curated list.
@@ -41,7 +44,7 @@
     { value: 'db.write_confirmed', label: 'DB write confirmed' },
   ];
   const KNOWN_ACTION_LABELS = new Map(KNOWN_ACTIONS.map((k) => [k.value, k.label]));
-  const AUDIT_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  const AUDIT_TIME_FMT = getDateTimeFormat(undefined, {
     year: 'numeric',
     month: 'numeric',
     day: 'numeric',
@@ -55,6 +58,7 @@
   let postureError = $state('');
 
   let entries: AuditEntry[] = $state.raw([]);
+  const auditRange = $derived(auditWin.range(entries.length));
   let total = $state(0);
   let logLoading = $state(true);
   let logError = $state('');
@@ -89,23 +93,30 @@
     void loadLog();
   });
 
+  let postureReqId = 0;
   async function loadPosture(): Promise<void> {
+    const reqId = ++postureReqId;
     postureLoading = true;
     try {
-      posture = await api.get<SecurityPostureResp>('/security-posture');
+      const next = await api.get<SecurityPostureResp>('/security-posture');
+      if (reqId !== postureReqId) return;
+      posture = next;
       daemonStatus.posture = posture; // the status bar's listener indicator
       postureError = '';
     } catch (e) {
       // Inline, with Retry — a toast vanished and left an empty strip.
-      postureError = loadErrorText(e);
+      if (reqId === postureReqId) postureError = loadErrorText(e);
     } finally {
-      postureLoading = false;
+      if (reqId === postureReqId) postureLoading = false;
     }
   }
 
+  let usersReqId = 0;
   async function loadUsers(): Promise<void> {
+    const reqId = ++usersReqId;
     try {
       const users = await api.get<User[]>('/users');
+      if (reqId !== usersReqId) return;
       const map: Record<string, string> = {};
       for (const u of users) map[u.id] = u.username;
       usernames = map;
@@ -199,13 +210,17 @@
 
   // Per-entry copy: tracks which entry is being copied (for brief feedback).
   let copyingId: string | null = $state(null);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  $effect(() => () => { if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; } });
 
   async function copyEntry(e: AuditEntry): Promise<void> {
     try {
       await copyAsJson(e);
       copyingId = e.id;
+      if (copyTimer) clearTimeout(copyTimer);
       // Brief check mark so the user sees it landed.
-      setTimeout(() => {
+      copyTimer = setTimeout(() => {
+        copyTimer = null;
         if (copyingId === e.id) copyingId = null;
       }, 1200);
     } catch {
@@ -404,7 +419,7 @@
         />
       {/if}
     {:else}
-      <table class="audit-table">
+      <table class="audit-table" {@attach auditWin.attach}>
         <thead>
           <tr>
             <th class="col-time" scope="col">Time</th>
@@ -417,7 +432,8 @@
           </tr>
         </thead>
         <tbody>
-          {#each entries as e (e.id)}
+          {#if auditRange.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="7" style:block-size="{auditRange.top}px"></td></tr>{/if}
+          {#each entries.slice(auditRange.start, auditRange.end) as e (e.id)}
             {@const detail = detailText(e)}
             <tr>
               <td class="col-time mono">{fmtTime(e.ts)}</td>
@@ -440,6 +456,7 @@
               </td>
             </tr>
           {/each}
+          {#if auditRange.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="7" style:block-size="{auditRange.bottom}px"></td></tr>{/if}
         </tbody>
       </table>
     {/if}
@@ -449,6 +466,7 @@
 
 <style>
   .checks { margin: 12px 16px; color: var(--warning); }
+  .tw-spacer td { padding: 0; border: 0; }
   /* Section chrome: shared PageHeader bar + scrolling PageBody. */
   .settings-section {
     display: flex;

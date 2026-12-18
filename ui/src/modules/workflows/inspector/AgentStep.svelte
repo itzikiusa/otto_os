@@ -69,6 +69,8 @@
     }));
   });
 
+  let insertRaf = 0;
+  $effect(() => () => { if (insertRaf) { cancelAnimationFrame(insertRaf); insertRaf = 0; } });
   function insertVar(token: string): void {
     const cur = paramStr(node, 'prompt');
     const el = promptEl;
@@ -77,7 +79,10 @@
       const end = el.selectionEnd ?? start;
       const next = cur.slice(0, start) + token + cur.slice(end);
       set('prompt', next);
-      requestAnimationFrame(() => {
+      if (insertRaf) cancelAnimationFrame(insertRaf);
+      insertRaf = requestAnimationFrame(() => {
+        insertRaf = 0;
+        if (!el.isConnected) return;
         el.focus();
         const pos = start + token.length;
         el.setSelectionRange(pos, pos);

@@ -1,5 +1,6 @@
 // Pure helpers for TopicDetail.svelte (scoped shortcuts, exact export
 // hydration, produce draft revision comparison, and live-tail partition checks).
+import { safeJsonParseResult } from '../../lib/safeJson.ts';
 import type { KafkaMessage, MessageHeader } from '../../lib/api/types';
 
 export interface ProduceDraftSnapshot {
@@ -144,11 +145,8 @@ export function parseSelectedJson(
   ) {
     return { ok: false };
   }
-  try {
-    return { ok: true, value: JSON.parse(txt) };
-  } catch {
-    return { ok: false };
-  }
+  const parsed = safeJsonParseResult(txt);
+  return parsed.ok ? { ok: true, value: parsed.value } : { ok: false };
 }
 
 /** Strip ASCII whitespace and normalize URL-safe base64 (`-`/`_`) to standard (`+`/`/`). */
@@ -272,17 +270,7 @@ export function getProduceJsonState(
   const t = pValue.trim();
   if (!t) return 'none';
   if (!t.startsWith('{') && !t.startsWith('[') && !t.startsWith('"')) {
-    try {
-      JSON.parse(t);
-      return 'valid';
-    } catch {
-      return 'none';
-    }
+    return safeJsonParseResult(t).ok ? 'valid' : 'none';
   }
-  try {
-    JSON.parse(t);
-    return 'valid';
-  } catch {
-    return 'invalid';
-  }
+  return safeJsonParseResult(t).ok ? 'valid' : 'invalid';
 }

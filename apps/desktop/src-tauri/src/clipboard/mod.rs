@@ -20,8 +20,7 @@ pub mod history;
 mod mac;
 
 use std::fs;
-use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Condvar, Mutex};
@@ -118,17 +117,10 @@ fn on_main<T: Send + 'static>(
 
 // ---- storage ---------------------------------------------------------------
 
-/// Owner-only, atomic (temp + rename).
+/// Owner-only, atomic (`create_new` sibling temp + mode `0o600` + `sync_all` + `rename`).
+/// Requires the caller's `0700` private directory to already exist.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(bytes)?;
-    fs::rename(&tmp, path)
+    crate::fs_atomic::write_atomic_mode_existing_dir(path, bytes, Some(0o600))
 }
 
 fn private_dir(dir: &Path) -> std::io::Result<()> {
@@ -313,6 +305,9 @@ fn forget_images(dir: &Path, gone: &[Entry]) {
 
 /// `sips` (always on macOS) converts/shrinks images to PNG; outputs 0600.
 fn sips_png(src: &Path, dst: &Path, max_px: Option<u32>) -> bool {
+    if src.to_string_lossy().starts_with('-') || dst.to_string_lossy().starts_with('-') {
+        return false;
+    }
     let mut cmd = Command::new("/usr/bin/sips");
     cmd.args(["-s", "format", "png"]);
     if let Some(px) = max_px {
@@ -322,6 +317,7 @@ fn sips_png(src: &Path, dst: &Path, max_px: Option<u32>) -> bool {
         .arg(src)
         .arg("--out")
         .arg(dst)
+        .stdin(std::process::Stdio::null())
         .output()
         .is_ok_and(|o| o.status.success());
     ok && fs::set_permissions(dst, fs::Permissions::from_mode(0o600)).is_ok()
@@ -715,6 +711,9 @@ pub fn clipboard_open_settings(pane: String) -> Result<(), String> {
         .arg(format!(
             "x-apple.systempreferences:com.apple.preference.security?{anchor}"
         ))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -818,16 +817,28 @@ pub async fn clipboard_icon(
     }
     let icons = with_store(|s| s.dir.join("icons"))?;
     let png = icons.join(format!("{bundle_id}.png"));
-    if !png.exists() {
+    let png_exists = {
+        let png_check = png.clone();
+        tauri::async_runtime::spawn_blocking(move || png_check.exists())
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    if !png_exists {
         let id = bundle_id.clone();
         let tiff = on_main(&app, move || mac::app_icon_tiff(&id))
             .flatten()
             .ok_or("no icon")?;
         let tmp = icons.join(format!("{bundle_id}.tiff"));
-        let ok = private_dir(&icons).is_ok()
-            && write_private(&tmp, &tiff).is_ok()
-            && sips_png(&tmp, &png, Some(64));
-        let _ = fs::remove_file(&tmp);
+        let png_out = png.clone();
+        let ok = tauri::async_runtime::spawn_blocking(move || {
+            let ok = private_dir(&icons).is_ok()
+                && write_private(&tmp, &tiff).is_ok()
+                && sips_png(&tmp, &png_out, Some(64));
+            let _ = fs::remove_file(&tmp);
+            ok
+        })
+        .await
+        .map_err(|e| e.to_string())?;
         if !ok {
             return Err("no icon".into());
         }

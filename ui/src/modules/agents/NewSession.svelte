@@ -99,7 +99,7 @@
   // into a batch — "2 codex and 3 claude and 1 shell" in one go, which until
   // now was only reachable by typing it at the command palette or repeating
   // this sheet once per session.
-  let counts = $state<Record<string, number>>({});
+  let counts = $state.raw<Record<string, number>>({});
   // Model pinned for THIS session only ('' = provider default). Reset on
   // provider switch — model ids are provider-specific.
   let model = $state('');
@@ -162,7 +162,7 @@
   let batchFailures = $state.raw<string[]>([]);
   let batchSuccesses = $state.raw<string[]>([]);
   let preserveBatchSuccesses = $state(false);
-  let batchProgress = $state<{ done: number; total: number } | null>(null);
+  let batchProgress = $state.raw<{ done: number; total: number } | null>(null);
   let savedTerminalCounts: Record<string, number> | null = null;
   let savedTerminalProvider = '';
   let savedTerminalModel = '';
@@ -496,7 +496,7 @@
     }
     if (pendingSpawns.length) { await retryFailed(); return; }
     if (!total) return;
-    if (Object.keys(counts).some(p => !chosen.includes(p))) {
+    const chosenSet = new Set(chosen); if (Object.keys(counts).some((p) => !chosenSet.has(p))) {
       toasts.error('A selected provider is no longer available', 'Select the providers again before starting.'); return;
     }
     const unavailable = chosen.find((p) => !providerReadiness(p).available);

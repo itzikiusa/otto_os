@@ -155,7 +155,9 @@ pub fn launch(spec: &LaunchSpec) -> std::io::Result<Launched> {
 /// Profile / download dirs hold cookies and session state: owner-only.
 pub fn restrict_dir(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+        tracing::warn!(dir = %dir.display(), "browser: failed to restrict dir to 0o700: {e}");
+    }
 }
 
 #[cfg(test)]

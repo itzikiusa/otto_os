@@ -51,7 +51,10 @@ export function disambiguateRepoNames(roots: readonly string[]): Map<string, str
       continue;
     }
     const split = group.map((root) => root.split('/').filter(Boolean));
-    const maxDepth = Math.max(...split.map((parts) => parts.length));
+    let maxDepth = 0;
+    for (let i = 0; i < split.length; i++) {
+      if (split[i].length > maxDepth) maxDepth = split[i].length;
+    }
     let depth = 2;
     while (depth <= maxDepth) {
       const candidates = split.map((parts) => parts.slice(-depth).join('/'));

@@ -122,29 +122,31 @@ fn row_key(
     key_indices: &[usize],
     occurrence: &mut BTreeMap<String, usize>,
 ) -> String {
-    let base = if !key_indices.is_empty() {
-        key_indices
-            .iter()
-            .map(|&idx| {
-                let col = columns.get(idx).map(String::as_str).unwrap_or("key");
-                let val = row.get(idx).map(compact_value_key).unwrap_or_default();
-                if key_indices.len() == 1 {
-                    val
-                } else {
-                    format!("{col}={val}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+    let base = if key_indices.len() == 1 {
+        let idx = key_indices[0];
+        row.get(idx).map(compact_value_key).unwrap_or_default()
+    } else if !key_indices.is_empty() {
+        let mut s = String::new();
+        for (pos, &idx) in key_indices.iter().enumerate() {
+            if pos > 0 {
+                s.push_str(", ");
+            }
+            let col = columns.get(idx).map(String::as_str).unwrap_or("key");
+            let val = row.get(idx).map(compact_value_key).unwrap_or_default();
+            s.push_str(col);
+            s.push('=');
+            s.push_str(&val);
+        }
+        s
     } else {
         serde_json::to_string(row).unwrap_or_default()
     };
-    let seq = occurrence.entry(base.clone()).or_insert(0);
-    *seq += 1;
-    if *seq == 1 {
-        base
-    } else {
+    if let Some(seq) = occurrence.get_mut(&base) {
+        *seq += 1;
         format!("{base}#{seq}")
+    } else {
+        occurrence.insert(base.clone(), 1);
+        base
     }
 }
 

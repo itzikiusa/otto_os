@@ -412,9 +412,8 @@ pub fn yaml_value(text: &str, key: &str) -> Option<String> {
 /// The word after `ver:` / `version:` in a deploy commit's subject
 /// (`svc ver: 1.2.3-45-abc1234 commit: abc1234`).
 pub fn version_from_subject(subject: &str) -> Option<String> {
-    let lower = subject.to_ascii_lowercase();
     ["version:", "ver:"].iter().find_map(|tag| {
-        let at = lower.find(tag)? + tag.len();
+        let at = crate::reads::find_ascii_ci(subject, tag)? + tag.len();
         subject
             .get(at..)?
             .split_whitespace()

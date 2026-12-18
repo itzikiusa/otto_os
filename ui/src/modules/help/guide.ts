@@ -17,6 +17,8 @@
 // "Keyboard shortcuts" table's first column holds the keys as code spans; those
 // are indexed so a search for "⌘K" or "cmd shift d" finds the right guide.
 
+import { getCollator } from '../../lib/intlCache.ts';
+
 export const GUIDE_GROUPS = ['Basics', 'Work', 'Automate', 'Build', 'Infrastructure', 'Insight', 'Plugins'] as const;
 export type GuideGroup = (typeof GUIDE_GROUPS)[number];
 
@@ -132,11 +134,12 @@ export function orderSections(sections: GuideSection[], moduleOrder: string[] = 
   const modRank = new Map<string, number>(moduleOrder.map((id, i) => [id, i]));
   const rank = (s: GuideSection): number =>
     (s.group === 'Basics' ? BASICS_RANK : modRank).get(s.id) ?? Number.MAX_SAFE_INTEGER;
+  const col = getCollator();
   return [...sections].sort(
     (a, b) =>
       (GUIDE_GROUP_RANK.get(a.group) ?? -1) - (GUIDE_GROUP_RANK.get(b.group) ?? -1) ||
       rank(a) - rank(b) ||
-      a.title.localeCompare(b.title),
+      col.compare(a.title, b.title),
   );
 }
 

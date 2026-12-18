@@ -3,6 +3,7 @@
   not a line (⌘↵ sends), with who receives it and who can't said above it.
 -->
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   import { onMount } from 'svelte';
   import Modal from '../../../lib/components/Modal.svelte';
   import { paneMessage } from './paneMessage.svelte';
@@ -33,7 +34,7 @@
   }
 
   function onKey(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+    if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       send();
     }

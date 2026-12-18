@@ -82,11 +82,12 @@
   /** Selected user for the by-user view. */
   let memberUserId: string = $state('');
   /** workspace id → its full member list. Loaded for the by-user view. */
-  let allMembers: Record<string, MemberEntry[]> = $state({});
+  let allMembers: Record<string, MemberEntry[]> = $state.raw({});
   let allMembersLoading = $state(false);
   let allMembersError = $state('');
   /** Workspace ids currently mid-save (disables that row's buttons). */
   let savingWs: string[] = $state.raw([]);
+  const savingWsSet = $derived(new Set(savingWs));
   let roleSaving = $state(false);
   const savingRoles = $derived(roleSaving || savingWs.length > 0);
   // Both views replace a complete member list. A late read from an inactive
@@ -186,7 +187,7 @@
   /** Selected user for the grant matrix (non-root only). */
   let grantUserId: string = $state('');
   /** Working copy of grants for the selected user: feature → capability. */
-  let grantMap: Record<string, Capability> = $state({});
+  let grantMap: Record<string, Capability> = $state.raw({});
   let grantLoading = $state(false);
   // Grants replace the entire feature list. Only allow one write at a time.
   let grantSaving = $state(false);
@@ -286,16 +287,13 @@
     }
   }
 
-  async function loadUsers(): Promise<void> {
-    loading = true;
+  let usersSeq = 0; async function loadUsers(): Promise<void> {
+    const seq = ++usersSeq; loading = true;
     try {
-      users = await api.get<User[]>('/users');
-      loadError = '';
-    } catch (e) {
-      loadError = loadErrorText(e);
-    } finally {
-      loading = false;
-    }
+      const next = await api.get<User[]>('/users');
+      if (seq === usersSeq) { users = next; loadError = ''; }
+    } catch (e) { if (seq === usersSeq) loadError = loadErrorText(e); }
+    finally { if (seq === usersSeq) loading = false; }
   }
 
   function openCreate(): void {
@@ -636,7 +634,7 @@
                 <button
                   class:active={roleIn(w.id, memberUserId) === r}
                   aria-pressed={roleIn(w.id, memberUserId) === r}
-                  disabled={savingWs.includes(w.id)}
+                  disabled={savingWsSet.has(w.id)}
                   onclick={() => void setRoleIn(w.id, memberUserId, r)}
                 >
                   {ROLE_LABEL[r]}

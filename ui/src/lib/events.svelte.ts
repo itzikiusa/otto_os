@@ -3,6 +3,7 @@
 
 import { api, getToken, resumeAltLoopback, suspendAltLoopback, wsConnect } from './api/client';
 import { inLane } from './api/lane';
+import { safeJsonParseResult } from './safeJson';
 import { auth } from './stores/auth.svelte';
 import { appLive, type LiveEvent } from './live';
 import type { EventsResyncFrame, NodeRunState, OttoEvent, RunOverview, UiHelloAckFrame } from './api/types';
@@ -665,12 +666,9 @@ class EventsClient {
     };
     this.sock.onmessage = (ev: MessageEvent) => {
       if (typeof ev.data !== 'string') return;
-      let data: unknown;
-      try {
-        data = JSON.parse(ev.data);
-      } catch {
-        return; // malformed frame — ignore
-      }
+      const parsed = safeJsonParseResult(typeof ev.data === 'string' ? ev.data : null);
+      if (!parsed.ok) return; // malformed frame — ignore
+      const data = parsed.value;
       try {
         // Per-connection `resync` (ws.md): the daemon's bounded bus dropped
         // events for this socket — refetch like after a reconnect.

@@ -5,6 +5,7 @@
 // frames, cursor sanitising, driver/closed copy) so they can be unit-tested
 // in node — type-only imports keep it import-free at runtime.
 
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 import { BINARY_FRAME_VERSION, decodeBinaryFrame } from '../../../lib/api/binaryFrame.ts';
 import type {
   BrowserLiveClientMsg,
@@ -52,12 +53,9 @@ export function encode(msg: ClientMsg): string {
 
 /** Parse one JSON text frame; unknown/invalid input yields null (ignored). */
 export function parseServer(raw: string): ServerMsg | null {
-  let v: unknown;
-  try {
-    v = JSON.parse(raw);
-  } catch {
-    return null;
-  }
+  const parsed = safeJsonParseResult(raw);
+  if (!parsed.ok) return null;
+  const v = parsed.value;
   if (!v || typeof v !== 'object' || typeof (v as { type?: unknown }).type !== 'string') return null;
   return v as ServerMsg;
 }

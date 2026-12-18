@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../../lib/intlCache';
   import { announce } from '../../../lib/announce.svelte';
   // An agent's outward action held for a person, drawn over the live frame
   // (plan §4.6, mockup panel 1). While an agent drives, the daemon holds any
@@ -112,7 +113,7 @@
     <span title={detail?.requested_by ?? undefined}>{facts.requester}</span>
     {#if detail?.created_at}
       <span aria-hidden="true">·</span>
-      <time datetime={detail.created_at} title={new Date(detail.created_at).toLocaleString()}>{rel(detail.created_at)}</time>
+      <time datetime={detail.created_at} title={formatDateTime(detail.created_at)}>{rel(detail.created_at)}</time>
     {/if}
   </p>
 

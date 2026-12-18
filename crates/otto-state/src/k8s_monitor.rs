@@ -156,11 +156,16 @@ impl K8sMonitorRepo {
     }
 
     pub async fn get_config(&self, cluster_id: &str) -> Result<Option<K8sMonitorConfigRow>> {
-        let r = sqlx::query("SELECT * FROM k8s_monitor_configs WHERE cluster_id = ?")
-            .bind(cluster_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("k8s monitor config"))?;
+        let r = sqlx::query(
+            "SELECT cluster_id, enabled, interval_secs, namespaces_json, probes_json, \
+                    exclusions_json, transport, concurrency, retention_days, series_cap, \
+                    metrics_server, request_labels, saved_probes_json, updated_at \
+             FROM k8s_monitor_configs WHERE cluster_id = ?",
+        )
+        .bind(cluster_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("k8s monitor config"))?;
         Ok(r.as_ref().map(row_to_config))
     }
 
@@ -210,20 +215,28 @@ impl K8sMonitorRepo {
 
     /// Every enabled config (the scheduler's reconcile input), cluster-sorted.
     pub async fn list_enabled(&self) -> Result<Vec<K8sMonitorConfigRow>> {
-        let rows =
-            sqlx::query("SELECT * FROM k8s_monitor_configs WHERE enabled = 1 ORDER BY cluster_id")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("list k8s monitor configs"))?;
+        let rows = sqlx::query(
+            "SELECT cluster_id, enabled, interval_secs, namespaces_json, probes_json, \
+                        exclusions_json, transport, concurrency, retention_days, series_cap, \
+                        metrics_server, request_labels, saved_probes_json, updated_at \
+                 FROM k8s_monitor_configs WHERE enabled = 1 ORDER BY cluster_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list k8s monitor configs"))?;
         Ok(rows.iter().map(row_to_config).collect())
     }
 
     pub async fn get_status(&self, cluster_id: &str) -> Result<Option<K8sMonitorStatusRow>> {
-        let r = sqlx::query("SELECT * FROM k8s_monitor_status WHERE cluster_id = ?")
-            .bind(cluster_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("k8s monitor status"))?;
+        let r = sqlx::query(
+            "SELECT cluster_id, last_cycle_at, last_ok_at, last_error, transport_used, \
+                    metrics_server, pods_seen, pods_scraped, pods_failed, cycle_ms, snapshot_json \
+             FROM k8s_monitor_status WHERE cluster_id = ?",
+        )
+        .bind(cluster_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("k8s monitor status"))?;
         Ok(r.as_ref().map(row_to_status))
     }
 

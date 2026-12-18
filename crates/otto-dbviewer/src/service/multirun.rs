@@ -50,7 +50,9 @@ impl CompiledTemplate {
                 .params
                 .iter()
                 .find(|p| p.name == v.name)
-                .expect("combo names come from params");
+                .ok_or_else(|| {
+                    Error::Invalid(format!("unknown multi-run parameter '{}'", v.name))
+                })?;
             values.insert(
                 v.name.clone(),
                 params::render_value(&v.name, &v.value, p.var_type, p.escape, self.engine)?,
@@ -318,7 +320,8 @@ impl DbViewerService {
             }
             conns.push(conn);
         }
-        let engine = engine.expect("at least one target");
+        let engine =
+            engine.ok_or_else(|| Error::Invalid("at least one target is required".into()))?;
 
         // Placeholders: every one referenced needs a value; a swept parameter
         // the script never uses would just repeat the same statement.
@@ -761,7 +764,8 @@ impl DbViewerService {
             }
             conns.push(conn);
         }
-        let engine = engine.expect("at least one target");
+        let engine =
+            engine.ok_or_else(|| Error::Invalid("at least one target is required".into()))?;
         let mode = PlaceholderMode::for_engine(engine);
         let placeholders = params::placeholder_names(template_sql, mode);
         let param_names: std::collections::HashSet<&str> =
@@ -926,12 +930,13 @@ impl DbViewerService {
                 });
             }
         }
-        let computed_hash: String = hasher
-            .finalize()
-            .iter()
-            .take(16)
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = hasher.finalize();
+        let mut computed_hash = String::with_capacity(32);
+        for &b in &digest[..16] {
+            computed_hash.push(HEX[(b >> 4) as usize] as char);
+            computed_hash.push(HEX[(b & 0x0f) as usize] as char);
+        }
 
         if let Some(expected) = req.plan_hash.as_deref().filter(|h| !h.is_empty()) {
             if expected != computed_hash {
@@ -1151,10 +1156,13 @@ impl DbViewerService {
         let statement = match template.render_for_target(&values, applied.as_deref()) {
             Ok((s, _, _)) => s,
             Err(e) => {
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(error = %e, "multirun render internal error");
+                }
                 let mut j = lock(job);
                 j.bump(idx);
                 j.items[idx].view.status = RunStatus::Failed;
-                j.items[idx].view.error = Some(e.to_string());
+                j.items[idx].view.error = Some(e.public_message());
                 if j.stop_on_error {
                     j.stopping = true;
                 }
@@ -1223,13 +1231,16 @@ impl DbViewerService {
                     keep = Some(res);
                 }
                 Err(e) => {
+                    if matches!(e, Error::Internal(_)) {
+                        tracing::error!(error = %e, "multirun item internal error");
+                    }
                     if cancelled {
                         it.view.status = RunStatus::Cancelled;
                     } else {
                         failed = true;
                         it.view.status = RunStatus::Failed;
                     }
-                    it.view.error = Some(e.to_string());
+                    it.view.error = Some(e.public_message());
                 }
             }
         }

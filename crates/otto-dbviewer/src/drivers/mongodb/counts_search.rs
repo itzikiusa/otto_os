@@ -56,13 +56,22 @@ impl MongoDriver {
             Some(dur) => tokio::time::timeout(dur, fut).await.unwrap_or_default(),
             None => fut.await,
         };
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(raw.len());
         let now = Instant::now();
         let mut cache = self.count_cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= 2048 {
             cache.retain(|_, (_, at)| at.elapsed() < COUNT_CACHE_TTL);
             if cache.len() >= 2048 {
-                cache.clear();
+                let mut by_age: Vec<_> =
+                    cache.iter().map(|(k, (_, at))| (k.clone(), *at)).collect();
+                let evict_n = 256.min(by_age.len());
+                if by_age.len() > evict_n {
+                    by_age.select_nth_unstable_by_key(evict_n, |(_, at)| *at);
+                    by_age.truncate(evict_n);
+                }
+                for (k, _) in by_age {
+                    cache.remove(&k);
+                }
             }
         }
         for (label, detail) in raw.into_iter().flatten() {
@@ -276,13 +285,17 @@ impl MongoDriver {
         truncated |= databases_omitted;
         if !needle.is_empty() && !truncated {
             let mut cache = self.search_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if cache.len() >= 128 {
-                cache.clear();
+            let key = (cache_key, schema_key);
+            if cache.len() >= 128 && !cache.contains_key(&key) {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, (_, _, _, at))| *at)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
             }
-            cache.insert(
-                (cache_key, schema_key),
-                (needle, hits.clone(), truncated, Instant::now()),
-            );
+            cache.insert(key, (needle, hits.clone(), truncated, Instant::now()));
         }
 
         Ok(ObjectSearchResult {

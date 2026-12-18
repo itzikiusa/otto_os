@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createRafCoalescer } from '../rafCoalesce';
   import { tick } from 'svelte';
   import type { Terminal } from '@xterm/xterm';
   import type { Grid } from './termGridSync';
@@ -69,10 +70,11 @@
     const changed = () => { dirty = true; schedule(); };
     const parsed = t.onWriteParsed(changed);
     const resized = t.onResize(changed);
-    const resize = new ResizeObserver(() => {
+    const scheduleResize = createRafCoalescer(() => {
       el.tabIndex = el.scrollHeight > el.clientHeight ? 0 : -1;
       if (following) el.scrollTop = el.scrollHeight;
     });
+    const resize = new ResizeObserver(scheduleResize);
     resize.observe(el);
     el.onscroll = () => {
       following = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
@@ -88,6 +90,7 @@
       clearTimeout(timer);
       parsed.dispose();
       resized.dispose();
+      scheduleResize.cancel();
       resize.disconnect();
       document.removeEventListener('selectionchange', schedule);
       document.removeEventListener('visibilitychange', schedule);

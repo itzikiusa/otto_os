@@ -9,6 +9,7 @@
   // Coordinates are relative, so pins survive resize. Pins render at
   //   left:{x_pct*100}% top:{y_pct*100}%.
   import { tick } from 'svelte';
+  import { createRafCoalescer } from '../../lib/rafCoalesce';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
@@ -44,16 +45,16 @@
   // Geometry of the render box, tracked so the absolute overlay stays aligned
   // and percentage-positioned pins survive resize. Relative to .render-wrap
   // (the box's offset parent).
-  let geom = $state({ left: 0, top: 0, width: 0, height: 0 });
+  let geom = $state.raw({ left: 0, top: 0, width: 0, height: 0 });
 
   function measure(): void {
     if (!box) return;
-    geom = {
-      left: box.offsetLeft,
-      top: box.offsetTop,
-      width: box.offsetWidth,
-      height: box.offsetHeight,
-    };
+    const left = box.offsetLeft;
+    const top = box.offsetTop;
+    const width = box.offsetWidth;
+    const height = box.offsetHeight;
+    if (left === geom.left && top === geom.top && width === geom.width && height === geom.height) return;
+    geom = { left, top, width, height };
   }
 
   // ── Load on mount / attachment change ───────────────────────────────────────
@@ -71,12 +72,14 @@
   $effect(() => {
     if (!box) return;
     measure();
-    const ro = new ResizeObserver(() => measure());
+    const schedule = createRafCoalescer(measure);
+    const ro = new ResizeObserver(schedule);
     ro.observe(box);
-    window.addEventListener('resize', measure);
+    window.addEventListener('resize', schedule);
     return () => {
+      schedule.cancel();
       ro.disconnect();
-      window.removeEventListener('resize', measure);
+      window.removeEventListener('resize', schedule);
     };
   });
 

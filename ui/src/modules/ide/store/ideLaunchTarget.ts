@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // What Run / Debug / ⌃R / ⌃D launch. The default is the file the person is
 // looking at ("Current file"); a saved or auto-detected configuration wins only
 // once the person picks it, and that pick is remembered per project. When the
@@ -25,7 +26,7 @@ type TabLike = Pick<IdeOpenTab, 'name' | 'language'> | null | undefined;
 export function loadLaunchMemory(target: TargetKeyed): IdeLaunchMemory {
   if (!target.root) return { selected: null, lastUsed: null };
   try {
-    const raw = JSON.parse(lsGet(KEY_PREFIX + ideTargetKey(target)) ?? 'null') as Partial<IdeLaunchMemory> | null;
+    const raw = safeJsonParse<Partial<IdeLaunchMemory> | null>(lsGet(KEY_PREFIX + ideTargetKey(target)), null);
     return {
       selected: typeof raw?.selected === 'string' ? raw.selected : null,
       lastUsed: typeof raw?.lastUsed === 'string' ? raw.lastUsed : null,

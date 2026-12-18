@@ -83,7 +83,7 @@
   let firstCommand = $state(existing?.first_command ?? '');
   let busy         = $state(false);
   let saveError    = $state<string | null>(null);
-  let fieldErrors  = $state<Record<string, string>>({});
+  let fieldErrors  = $state.raw<Record<string, string>>({});
   // ── Environment + write guardrail ──────────────────────────────────────────
   // `prod` connections (and any read-only profile) refuse writes/DDL in the DB
   // Explorer unless the user types a confirmation — see the database module.
@@ -140,17 +140,17 @@
     if (!ws.currentId || isGlobal) return;
     void connectionList.ensure();
   });
-  // Flatten the section tree into indented <option>s ("Platform / AWS").
-  function buildOptions(parentId: string | null, depth: number): { id: string; label: string }[] {
-    return sections
-      .filter((s) => (s.parent_id ?? null) === parentId)
-      .sort((a, b) => a.position - b.position || a.name.localeCompare(b.name))
-      .flatMap((s) => [
-        { id: s.id, label: `${'   '.repeat(depth)}${depth > 0 ? '↳ ' : ''}${s.name}` },
-        ...buildOptions(s.id, depth + 1),
-      ]);
-  }
-  const sectionOptions = $derived(buildOptions(null, 0));
+  // Flatten the section tree into indented <option>s ("Platform / AWS") in O(N log N).
+  const sectionOptions = $derived.by(() => {
+    const byParent = new Map<string | null, typeof sections>();
+    for (const s of sections) { const p = s.parent_id ?? null; const list = byParent.get(p); if (list) list.push(s); else byParent.set(p, [s]); }
+    const out: { id: string; label: string }[] = [];
+    const walk = (parentId: string | null, depth: number): void => {
+      const kids = byParent.get(parentId); if (!kids) return;
+      kids.sort((a, b) => a.position - b.position || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const s of kids) { out.push({ id: s.id, label: `${'\u00a0\u00a0\u00a0'.repeat(depth)}${depth > 0 ? '↳ ' : ''}${s.name}` }); walk(s.id, depth + 1); }
+    }; walk(null, 0); return out;
+  });
   async function createSection(): Promise<void> {
     const nm = newSectionName.trim();
     if (!nm || !ws.currentId) return;
@@ -363,7 +363,7 @@
   let testing = $state(false);
   /** `detail` is the full outcome line; `hint` says what to change on a
    *  recognised failure; `warn` carries the key-permission warning. */
-  let testResult = $state<{ ok: boolean; detail: string; latencyMs?: number; hint?: string; warn?: string; stderr?: string; argv?: boolean } | null>(null);
+  let testResult = $state.raw<{ ok: boolean; detail: string; latencyMs?: number; hint?: string; warn?: string; stderr?: string; argv?: boolean } | null>(null);
   let testPanel = $state<HTMLElement | null>(null);
   // Password on the client's command line: the last Test's `warn_argv` (the daemon's verdict), else the same rule locally.
   const argvWarn = $derived.by(() => argvWarningFor(kind, testResult?.argv, fConnString, secret !== '' || !!existing?.secret_ref));
@@ -488,7 +488,7 @@
           aria-describedby={dsnError ? 'dsn-err' : undefined}
           oninput={() => (dsnError = null)}
           onkeydown={(e) => {
-            if (e.key === 'Enter') commitDsn();
+            if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) commitDsn();
           }}
         />
         <button class="btn small primary" disabled={!dsnValue.trim()} onclick={commitDsn}>Continue</button>
@@ -717,7 +717,7 @@
             bind:value={newSectionName}
             placeholder="New section name"
             onkeydown={(e) => {
-              if (e.key === 'Enter') createSection();
+              if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) createSection();
               else if (e.key === 'Escape') {
                 creatingSection = false;
                 newSectionName = '';

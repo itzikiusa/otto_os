@@ -274,7 +274,7 @@ pub(super) async fn sync_all_breakpoints(
             if let Err(ref e) = resp_res {
                 if !need_halt_resume
                     && snap_before.state == IdeDebugState::Running
-                    && e.to_string().to_ascii_lowercase().contains("running")
+                    && crate::scratches::contains_ascii_ci_lower(&e.to_string(), b"running")
                 {
                     entry
                         .suppress_transient_pause

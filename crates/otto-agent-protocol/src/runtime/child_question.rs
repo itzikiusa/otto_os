@@ -48,21 +48,28 @@ pub(super) fn on_waiting(inner: &Inner, st: &State) {
 /// What the parent's agent reads: who asks, how to answer, then each
 /// question with its options.
 fn question_text(child: &RuntimeSession, request_id: &str, r: &RuntimeRequest) -> String {
-    let mut body = String::new();
+    use std::fmt::Write as _;
+    let mut body = String::with_capacity(64 + r.questions.len() * 96);
     if let Some(t) = r.question_title.as_deref().filter(|t| !t.trim().is_empty()) {
         body.push_str(t.trim());
         body.push_str("\n\n");
     }
     for q in &r.questions {
-        body.push_str(&format!(
+        let _ = write!(
+            body,
             "- {} (question_id {}, {:?})",
             q.prompt.trim(),
             q.id,
             q.kind
-        ));
-        let opts: Vec<&str> = q.options.iter().map(|o| o.value.as_str()).collect();
-        if !opts.is_empty() {
-            body.push_str(&format!(": {}", opts.join(" | ")));
+        );
+        if !q.options.is_empty() {
+            body.push_str(": ");
+            for (idx, opt) in q.options.iter().enumerate() {
+                if idx > 0 {
+                    body.push_str(" | ");
+                }
+                body.push_str(&opt.value);
+            }
         }
         body.push('\n');
     }

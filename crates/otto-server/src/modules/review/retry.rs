@@ -202,7 +202,8 @@ pub(crate) async fn retry_review_agent(
     // is the legacy fallback for reviews that predate migration 0100.
     let prompt = match ctx.reviews_store.get_agent_prompt(&review_id, index).await {
         Ok(Some(p)) => p,
-        _ => std::fs::read_to_string(otto_review::session::prompt_path(&review_id, index))
+        _ => tokio::fs::read_to_string(otto_review::session::prompt_path(&review_id, index))
+            .await
             .map_err(|_| {
                 crate::error::ApiError(Error::Invalid(
                     "cannot retry: this agent's prompt is no longer available — re-run the review"

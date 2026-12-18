@@ -1,3 +1,4 @@
+import { safeJsonParseArray } from '../lib/safeJson.ts';
 // The workspace switcher at scale (a dozen workspaces): the recently used
 // ones first, and live activity per workspace from rows the store already
 // holds (no extra requests). Pure — unit/workspaceSwitch.test.ts.
@@ -14,7 +15,7 @@ export const RECENT_MAX = 4;
 
 export function parseRecent(raw: string | null): Id[] {
   try {
-    const v: unknown = JSON.parse(raw ?? '[]');
+    const v: unknown = safeJsonParseArray<unknown>(raw, []);
     return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, RECENT_MAX) : [];
   } catch {
     return [];

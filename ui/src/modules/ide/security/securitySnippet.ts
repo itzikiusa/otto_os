@@ -1,4 +1,5 @@
 import { api } from '../../../lib/api/client';
+import { compileSafeRegExp } from '../../../lib/regexCache.ts';
 import type { SecurityFinding } from '../../../lib/api/types';
 
 export interface IdeSnippetFileResp {
@@ -63,7 +64,8 @@ export function findManifestLine(lines: readonly string[], packageName?: string 
   }
 
   for (const candidate of candidates) {
-    const boundary = new RegExp(`(^|[\\s"'<>/=:@(])${escapeRegExp(candidate)}($|[\\s"'<>/=:@),;])`, 'i');
+    const boundary = compileSafeRegExp(`(^|[\\s"'<>/=:@(])${escapeRegExp(candidate)}($|[\\s"'<>/=:@),;])`, 'i');
+    if (!boundary) continue;
     for (let i = 0; i < lines.length; i += 1) {
       const trimmed = lines[i].trim();
       if (!trimmed || isCommentLine(trimmed)) continue;

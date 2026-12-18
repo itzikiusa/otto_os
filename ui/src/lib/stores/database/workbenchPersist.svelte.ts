@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from '../../safeJson.ts';
 // Database Explorer store — workbench persistence: each connection's query
 // tabs (debounced draft writes, quota handling, restore), which connections
 // are open, and each connection's main / side pane and view mode, so a reload
@@ -216,7 +217,7 @@ export class DbWorkbenchPersistStore {
       fallback ?? localStorage.getItem(key) ?? (legacy ? localStorage.getItem(legacy) : null);
     if (!raw) return null;
     try {
-      const p = JSON.parse(raw) as {
+      const p = safeJsonParseObject<{
         tabs?: {
           uid?: unknown;
           name?: string;
@@ -244,7 +245,7 @@ export class DbWorkbenchPersistStore {
         }[];
         activeTab?: number;
         activeDb?: string | null;
-      };
+      }>(raw, {});
       const seenUids = new Set<string>();
       const tabs = (p.tabs ?? []).map((t) => ({
         ...blankTab(t.tooLarge ? '-- This query was over 512 KB and was not kept across the restart.\n' : t.statement ?? ''),
@@ -367,7 +368,7 @@ export class DbWorkbenchPersistStore {
     const key = this.viewKey(connId);
     try {
       const raw = localStorage.getItem(key);
-      const p = raw ? (JSON.parse(raw) as { main?: unknown }) : null;
+      const p = raw ? safeJsonParseObject<{ main?: unknown }>(raw, {}) : null;
       if (p?.main !== 'builder') return;
       if (active) active.mode = 'visual';
       localStorage.setItem(key, JSON.stringify({ ...p, main: 'query' }));
@@ -388,7 +389,7 @@ export class DbWorkbenchPersistStore {
       const raw =
         localStorage.getItem(this.viewKey(connId)) ?? (legacy ? localStorage.getItem(legacy) : null);
       if (!raw) return null;
-      const p = JSON.parse(raw) as { main?: string; side?: string; view?: unknown };
+      const p = safeJsonParseObject<{ main?: string; side?: string; view?: unknown }>(raw, {});
       const mains: DbMainTab[] = ['query', 'structure', 'diagram', 'dashboards'];
       const sides: DbSideTab[] = ['schema', 'saved', 'history'];
       const main = mains.includes(p.main as DbMainTab) ? (p.main as DbMainTab) : 'query';
@@ -407,7 +408,7 @@ export class DbWorkbenchPersistStore {
       const raw =
         localStorage.getItem(this.openKey()) ?? (legacy ? localStorage.getItem(legacy) : null);
       if (!raw) return null;
-      const parsed = JSON.parse(raw) as { open?: unknown; selected?: unknown };
+      const parsed = safeJsonParseObject<{ open?: unknown; selected?: unknown }>(raw, {});
       const open = Array.isArray(parsed.open)
         ? parsed.open.filter((id): id is Id => typeof id === 'string')
         : [];
@@ -488,7 +489,8 @@ export class DbWorkbenchPersistStore {
       const active = this.db.conn.openConnection(priorityId);
       if (this.db.conn.warmRestored === 'background' && others.length > 0) {
         void active.finally(() => {
-          const live = others.filter((id) => this.db.openConnIds.includes(id));
+          const openSet = new Set(this.db.openConnIds);
+          const live = others.filter((id) => openSet.has(id));
           if (live.length > 0) void this.db.conn.warmMany(live);
         });
       }
@@ -517,7 +519,8 @@ export class DbWorkbenchPersistStore {
       // the deep-link opens immediately without waiting on an unrelated DB.
       if (this.db.conn.warmRestored === 'background' && open.length > 0) {
         setTimeout(() => {
-          const live = open.filter((id) => this.db.openConnIds.includes(id));
+          const openSet = new Set(this.db.openConnIds);
+          const live = open.filter((id) => openSet.has(id));
           if (live.length > 0) void this.db.conn.warmMany(live);
         }, 0);
       }

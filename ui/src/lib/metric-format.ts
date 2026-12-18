@@ -1,3 +1,4 @@
+import { getNumberFormat } from './intlCache.ts';
 // Shared shapes + human formatting for `MetricChart.svelte` and any stat row
 // that sits next to it (AWS CloudWatch cards today). Kept out of the component
 // so callers can format values without instantiating a chart.
@@ -25,12 +26,12 @@ export interface MetricChartSeries {
 }
 
 const numFmtByDigits = new Map<number, Intl.NumberFormat>();
-const USD_INT_FMT = new Intl.NumberFormat('en-US');
+const USD_INT_FMT = getNumberFormat('en-US');
 
 function trim(n: number, digits: number): string {
   let fmt = numFmtByDigits.get(digits);
   if (!fmt) {
-    fmt = new Intl.NumberFormat(undefined, { maximumFractionDigits: digits });
+    fmt = getNumberFormat(undefined, { maximumFractionDigits: digits });
     numFmtByDigits.set(digits, fmt);
   }
   return fmt.format(n);

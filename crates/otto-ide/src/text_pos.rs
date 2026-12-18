@@ -56,20 +56,14 @@ pub fn utf16_col_to_byte_idx(line: &str, utf16_col_0based: usize) -> usize {
 /// within `strip_cr(line)`.
 pub fn byte_idx_to_utf16_col(line: &str, byte_idx: usize) -> usize {
     let clean = strip_cr(line);
-    let mut end = byte_idx.min(clean.len());
-    while end > 0 && !clean.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = clean.floor_char_boundary(byte_idx.min(clean.len()));
     clean[..end].chars().map(char::len_utf16).sum()
 }
 
 /// Convert a UTF-8 byte offset in `text` into a `1`-based `(line, utf16_col)` pair,
 /// treating `\r\n` as a single line break without counting `\r` as a visible column.
 pub fn byte_offset_to_line_utf16_col(text: &str, byte_offset: usize) -> (u32, u32) {
-    let mut clamped = byte_offset.min(text.len());
-    while clamped > 0 && !text.is_char_boundary(clamped) {
-        clamped -= 1;
-    }
+    let clamped = text.floor_char_boundary(byte_offset.min(text.len()));
     let bytes = text.as_bytes();
     let mut line = 1u32;
     let mut col = 1u32;

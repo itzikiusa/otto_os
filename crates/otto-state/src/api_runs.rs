@@ -124,7 +124,7 @@ impl ApiRunsRepo {
                 .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
             run.report.steps.push(result);
             run.result_rows
-                .push(s.try_get::<i64, _>("dataset_row")? as usize);
+                .push(usize::try_from(s.try_get::<i64, _>("dataset_row")?).unwrap_or(0));
             run.result_ids.push(s.try_get("step_result_id")?);
         }
         Ok(run)
@@ -140,6 +140,9 @@ impl ApiRunsRepo {
         automation: Option<&str>,
         before: Option<&str>,
     ) -> Result<Vec<ApiAutomationRun>, sqlx::Error> {
+        if wids.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT record_json, steps_total, steps_passed, steps_in_table FROM api_automation_runs WHERE workspace_id IN (");
         let mut list = qb.separated(", ");
         for wid in wids {
@@ -163,8 +166,8 @@ impl ApiRunsRepo {
                     (s.len(), s.iter().filter(|s| s.ok).count())
                 } else {
                     (
-                        row.try_get::<i64, _>("steps_total")? as usize,
-                        row.try_get::<i64, _>("steps_passed")? as usize,
+                        usize::try_from(row.try_get::<i64, _>("steps_total")?).unwrap_or(0),
+                        usize::try_from(row.try_get::<i64, _>("steps_passed")?).unwrap_or(0),
                     )
                 };
                 run.report.steps.clear();
@@ -559,5 +562,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(orphan_steps, 0);
+    }
+
+    #[tokio::test]
+    async fn list_with_empty_workspaces_returns_empty_instead_of_sql_error() {
+        let repo = ApiRunsRepo(pool().await);
+        let rows = repo.list(&[], None, None).await.unwrap();
+        assert!(rows.is_empty());
     }
 }

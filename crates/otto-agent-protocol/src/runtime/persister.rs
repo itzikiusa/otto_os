@@ -107,11 +107,15 @@ impl PendingRow {
 }
 
 fn queue_row(sequence: u64, queue: &[QueuedRecord]) -> RawRuntimeEntityRow {
+    let payload_json = serde_json::to_string(queue).unwrap_or_else(|e| {
+        tracing::error!(error = %e, "persister: failed to serialize runtime queue");
+        "[]".into()
+    });
     RawRuntimeEntityRow {
         kind: K_QUEUE.into(),
         entity_id: "queue".into(),
         sequence,
-        payload_json: serde_json::to_string(queue).expect("serializable queue"),
+        payload_json,
     }
 }
 

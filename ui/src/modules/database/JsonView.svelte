@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../lib/intlCache';
   // JSON result view: one JSON object PER ROW (not one big array) so row
   // boundaries are unmistakable — each row is its own bordered, numbered,
   // copyable block. Same data the server returned; only the rendering differs.
@@ -14,6 +15,7 @@
   import type { QueryResult, DbEngine } from '../../lib/api/types';
   import type { EditFlow } from './EditFlow.svelte';
   import { toasts } from '../../lib/toast.svelte';
+  import { downloadBlob } from '../../lib/downloadBlob';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import {
     CHUNK,
@@ -87,7 +89,7 @@
   function expandAll(): void {
     const total = objRows.reduce((n, r) => n + estimateNodes(r.obj, EXPAND_ALL_WARN), 0);
     if (total >= EXPAND_ALL_WARN) {
-      toasts.info('Expanding everything', `${objRows.length} records with ~${total.toLocaleString()}+ fields — this can take a moment`);
+      toasts.info('Expanding everything', `${objRows.length} records with ~${formatNumber(total)}+ fields — this can take a moment`);
     }
     setExpansionMode(exp, 'all');
   }
@@ -171,15 +173,7 @@
   // Local copy of ResultsGrid's `download()` (see VerticalView) — flagged for
   // the reviewer to fold into one helper.
   function download(text: string, name: string, mime: string): void {
-    const blob = new Blob([text], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    downloadBlob(new Blob([text], { type: mime }), name);
   }
   let comparePick = $state<number | null>(null);
   $effect(() => {
@@ -240,8 +234,8 @@
           class="vv-tool"
           disabled={flow.filterStale}
           onclick={oncopyall}
-          title="Copy all {totalRows.toLocaleString()} filtered records as a JSON array"
-        >Copy all filtered ({totalRows.toLocaleString()})</button>
+          title="Copy all {formatNumber(totalRows)} filtered records as a JSON array"
+        >Copy all filtered ({formatNumber(totalRows)})</button>
       {/if}
     </div>
   {/if}
@@ -385,7 +379,7 @@
     background: var(--surface-2);
     color: var(--text-dim);
     font-size: var(--fs-xs);
-    padding: 3px 8px;
+    padding: 4px 8px;
     border-bottom: 1px solid var(--border);
   }
   .jrec-copy {

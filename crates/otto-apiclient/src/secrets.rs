@@ -303,18 +303,25 @@ pub fn redact_auth(auth: &Value) -> Value {
     Value::Object(out)
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Heuristic used by `secure-all` to decide an environment variable is
 /// secret-shaped by NAME (the value itself is never inspected).
 pub fn secret_shaped(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    k.contains("token")
-        || k.contains("secret")
-        || k.contains("passw")
-        || k.contains("apikey")
-        || k.contains("api_key")
-        || k.contains("api-key")
-        || k.contains("authorization")
-        || k.contains("credential")
+    contains_ascii_ci(key, b"token")
+        || contains_ascii_ci(key, b"secret")
+        || contains_ascii_ci(key, b"passw")
+        || contains_ascii_ci(key, b"apikey")
+        || contains_ascii_ci(key, b"api_key")
+        || contains_ascii_ci(key, b"api-key")
+        || contains_ascii_ci(key, b"authorization")
+        || contains_ascii_ci(key, b"credential")
 }
 
 /// Whether a header/query-row key commonly carries a credential.
@@ -322,15 +329,12 @@ pub fn sensitive_header_key(key: &str) -> bool {
     if secret_shaped(key) {
         return true;
     }
-    matches!(
-        key.to_ascii_lowercase().as_str(),
-        "authorization"
-            | "proxy-authorization"
-            | "cookie"
-            | "set-cookie"
-            | "x-api-key"
-            | "x-auth-token"
-    )
+    key.eq_ignore_ascii_case("authorization")
+        || key.eq_ignore_ascii_case("proxy-authorization")
+        || key.eq_ignore_ascii_case("cookie")
+        || key.eq_ignore_ascii_case("set-cookie")
+        || key.eq_ignore_ascii_case("x-api-key")
+        || key.eq_ignore_ascii_case("x-auth-token")
 }
 
 /// Mask values in `[{key,value,enabled}]` rows whose keys are secret-shaped.

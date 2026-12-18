@@ -1,6 +1,7 @@
 import type { TriggerKind, WorkflowTrigger } from '../../lib/api/types';
 import { pickerTime } from '../../lib/cadenceFields.ts';
 import { runAtLocal } from '../../lib/cadence.ts';
+import { safeJsonParseResult } from '../../lib/safeJson.ts';
 
 /** The event kinds a workflow trigger can fire on, with their UI labels. The
  *  ids must equal the daemon's fireable list in
@@ -81,9 +82,9 @@ export function buildTriggerSpec(form: TriggerForm, original: Record<string, unk
       else if (original.timezone === '') spec.timezone = '';
     }
   } else if (form.kind === 'event') {
-    let filter: unknown;
-    try { filter = JSON.parse(form.filter || '{}'); }
-    catch { throw new Error('Event filter must be a valid JSON object of field/value pairs.'); }
+    const res = safeJsonParseResult<unknown>(form.filter || '{}');
+    if (!res.ok) throw new Error('Event filter must be a valid JSON object of field/value pairs.');
+    const filter = res.value;
     if (!filter || typeof filter !== 'object' || Array.isArray(filter)) throw new Error('Event filter must be a JSON object of field/value pairs.');
     Object.assign(spec, { event_kind: form.eventKind, filter_json: filter });
   } else if (form.kind === 'chat') {
@@ -147,8 +148,11 @@ export function validateTriggerForm(form: TriggerForm): TriggerFieldErrors {
       errors.timezone = 'Enter a valid IANA timezone (e.g. UTC or America/New_York).';
     }
   } else if (form.kind === 'event') {
-    try {
-      const parsed: unknown = JSON.parse(form.filter || '{}');
+    const res = safeJsonParseResult<unknown>(form.filter || '{}');
+    if (!res.ok) {
+      errors.filter = res.error instanceof Error ? res.error.message : 'Event filter must be valid JSON.';
+    } else {
+      const parsed = res.value;
       const known = EVENT_FIELDS[form.eventKind] ?? [];
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         errors.filter = 'Event filter must be a JSON object of field/value pairs.';
@@ -156,8 +160,6 @@ export function validateTriggerForm(form: TriggerForm): TriggerFieldErrors {
         const bad = Object.keys(parsed).find((k) => !known.includes(k));
         if (bad) errors.filter = `“${bad}” isn’t a field of this event. Use ${known.join(', ')}.`;
       }
-    } catch (e) {
-      errors.filter = e instanceof Error ? e.message : 'Event filter must be valid JSON.';
     }
   }
   return errors;

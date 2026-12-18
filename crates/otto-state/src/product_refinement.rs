@@ -137,18 +137,24 @@ impl ProductRefinementRepo {
     }
 
     pub async fn get_thread(&self, id: &Id) -> Result<Option<RefinementThread>> {
-        let row = sqlx::query("SELECT * FROM product_refinement_threads WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("get refinement thread"))?;
+        let row = sqlx::query(
+            "SELECT id, story_id, workspace_id, discovery_run_id, cwd, title, status, model, \
+                    created_by, created_at, updated_at \
+             FROM product_refinement_threads WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("get refinement thread"))?;
         row.as_ref().map(row_to_thread).transpose()
     }
 
     /// List threads for a story, newest first.
     pub async fn list_threads_for_story(&self, story_id: &Id) -> Result<Vec<RefinementThread>> {
         let rows = sqlx::query(
-            "SELECT * FROM product_refinement_threads WHERE story_id = ? ORDER BY created_at DESC",
+            "SELECT id, story_id, workspace_id, discovery_run_id, cwd, title, status, model, \
+                    created_by, created_at, updated_at \
+             FROM product_refinement_threads WHERE story_id = ? ORDER BY created_at DESC",
         )
         .bind(story_id)
         .fetch_all(&self.pool)
@@ -196,11 +202,14 @@ impl ProductRefinementRepo {
     }
 
     async fn get_message_required(&self, id: &Id) -> Result<RefinementMessage> {
-        let row = sqlx::query("SELECT * FROM product_refinement_messages WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(dberr("get refinement message"))?;
+        let row = sqlx::query(
+            "SELECT id, thread_id, role, body, meta_json, created_at \
+             FROM product_refinement_messages WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("get refinement message"))?;
         row.as_ref()
             .map(row_to_message)
             .transpose()?
@@ -210,7 +219,8 @@ impl ProductRefinementRepo {
     /// List messages for a thread, oldest first (chronological for replay).
     pub async fn list_messages(&self, thread_id: &Id) -> Result<Vec<RefinementMessage>> {
         let rows = sqlx::query(
-            "SELECT * FROM product_refinement_messages WHERE thread_id = ? ORDER BY created_at ASC",
+            "SELECT id, thread_id, role, body, meta_json, created_at \
+             FROM product_refinement_messages WHERE thread_id = ? ORDER BY created_at ASC",
         )
         .bind(thread_id)
         .fetch_all(&self.pool)
@@ -230,7 +240,8 @@ impl ProductRefinementRepo {
     ) -> Result<Vec<RefinementMessage>> {
         let limit = limit.min(i64::MAX as usize) as i64;
         let rows = sqlx::query(
-            "SELECT * FROM product_refinement_messages
+            "SELECT id, thread_id, role, body, meta_json, created_at \
+             FROM product_refinement_messages
              WHERE thread_id = ?1 AND (?2 IS NULL OR id != ?2)
              ORDER BY created_at DESC, rowid DESC
              LIMIT ?3",

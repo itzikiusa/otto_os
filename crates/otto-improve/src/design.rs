@@ -115,7 +115,16 @@ pub fn parse_rules(content: &str) -> Vec<(String, String)> {
 /// is already present.
 pub fn with_rule(current: Option<&str>, key: &str, rule: &str) -> Option<String> {
     let base = current.map(str::to_string).unwrap_or_else(skill_header);
-    if parse_rules(&base).iter().any(|(k, _)| k == key) {
+    let already_present = base.lines().any(|l| {
+        l.trim()
+            .strip_prefix(RULE_PREFIX)
+            .and_then(|rest| rest.split_once(']'))
+            .is_some_and(|(k, _)| {
+                let k = k.trim();
+                valid_key(k) && k == key
+            })
+    });
+    if already_present {
         return None;
     }
     let mut out = base;
@@ -130,9 +139,11 @@ pub fn with_rule(current: Option<&str>, key: &str, rule: &str) -> Option<String>
 /// The rule(s) an edit ADDS (rule lines in `after` that `before` lacks).
 pub fn added_rules(edit: &ImprovementEdit) -> Vec<(String, String)> {
     let before = parse_rules(edit.before_content.as_deref().unwrap_or(""));
+    let before_keys: std::collections::HashSet<&str> =
+        before.iter().map(|(k, _)| k.as_str()).collect();
     parse_rules(&edit.after_content)
         .into_iter()
-        .filter(|(k, _)| !before.iter().any(|(b, _)| b == k))
+        .filter(|(k, _)| !before_keys.contains(k.as_str()))
         .collect()
 }
 

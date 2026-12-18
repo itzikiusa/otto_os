@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../lib/intlCache';
   // The pull request's ONE details card (lib DetailsCard, patterns.md "Details
   // card"), heading the PR workspace's Detail pane: branch, the timeline and
   // the review agents (the page's other views), reviewers, CI checks, merge
@@ -176,7 +177,7 @@
           >{pr.head_sha.slice(0, 8)}</button>
         </dd>
       {/if}
-      {#if pr.created_at}<dt>Opened</dt><dd title={new Date(pr.created_at).toLocaleString()}>{rel(pr.created_at)}</dd>{/if}
+      {#if pr.created_at}<dt>Opened</dt><dd title={formatDateTime(pr.created_at)}>{rel(pr.created_at)}</dd>{/if}
     </dl>
   </section>
 </div>

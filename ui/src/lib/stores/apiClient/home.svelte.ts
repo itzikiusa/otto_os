@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../safeJson.ts';
 // The API client's home workspace. The daemon lists the person's rows of ALL
 // their workspaces whichever workspace a path names, so the store sticks to
 // one: the workspace active when this device first opened the API client
@@ -100,11 +101,11 @@ export function mergeWorkspaceSlots(home: Id, only: Id | null = null): void {
   const merge = <T>(key: (wid: Id) => string, join: (into: T, from: T) => T, empty: T): void => {
     try {
       const prefix = key('');
-      let into: T = JSON.parse(localStorage.getItem(key(home)) ?? 'null') ?? empty;
+      let into: T = safeJsonParse<T | null>(localStorage.getItem(key(home)), null) ?? empty;
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
         if (!k?.startsWith(prefix) || k === key(home) || (only !== null && k !== key(only))) continue;
-        try { into = join(into, JSON.parse(localStorage.getItem(k) ?? 'null') ?? empty); }
+        try { into = join(into, safeJsonParse<T | null>(localStorage.getItem(k), null) ?? empty); }
         catch { /* One malformed legacy slot must not suppress later workspaces. */ }
       }
       // ApiPage distinguishes first launch from a persisted blank tab.

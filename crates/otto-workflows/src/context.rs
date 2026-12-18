@@ -250,12 +250,15 @@ pub fn slug(name: &str) -> String {
 /// inner index (only when the caller needs disambiguation) and the iteration
 /// suffix the user's convention mandates: `step3-review-iter2`.
 pub fn step_base_name(n: usize, name: &str, iter: Option<u64>, inner_idx: Option<usize>) -> String {
-    let mut out = format!("step{n}-{}", slug(name));
+    use std::fmt::Write as _;
+    let s = slug(name);
+    let mut out = String::with_capacity(16 + s.len());
+    let _ = write!(out, "step{n}-{s}");
     if let Some(k) = inner_idx {
-        out.push_str(&format!("-{k}"));
+        let _ = write!(out, "-{k}");
     }
     if let Some(i) = iter {
-        out.push_str(&format!("-iter{i}"));
+        let _ = write!(out, "-iter{i}");
     }
     out
 }
@@ -277,14 +280,15 @@ pub fn render_brief(
     has_instructions: bool,
     has_prompt: bool,
 ) -> String {
-    let mut md = String::new();
-    md.push_str(&format!("# Workflow run: {wf_name}\n\n"));
+    use std::fmt::Write as _;
+    let mut md = String::with_capacity(1024 + repos.len() * 96 + steps.len() * 48);
+    let _ = write!(md, "# Workflow run: {wf_name}\n\n");
     if !wf_desc.trim().is_empty() {
-        md.push_str(&format!("{}\n\n", wf_desc.trim()));
+        let _ = write!(md, "{}\n\n", wf_desc.trim());
     }
-    md.push_str(&format!("- Run id: `{run_id}`\n"));
+    let _ = writeln!(md, "- Run id: `{run_id}`");
     if let Some(t) = input.get("trigger").and_then(Value::as_str) {
-        md.push_str(&format!("- Trigger: {t}\n"));
+        let _ = writeln!(md, "- Trigger: {t}");
     }
     md.push('\n');
 
@@ -308,17 +312,18 @@ pub fn render_brief(
             if key == "msg" && Some(v) == prompt_val {
                 continue;
             }
-            mission.push_str(&format!("- **{label}:** {v}\n"));
+            let _ = writeln!(mission, "- **{label}:** {v}");
         }
     }
     for (key, label) in [("goals", "Goals"), ("relevant_info", "Relevant info")] {
         if let Some(items) = input.get(key).and_then(Value::as_array) {
-            let strs: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
-            if !strs.is_empty() {
-                mission.push_str(&format!("- **{label}:**\n"));
-                for s in strs {
-                    mission.push_str(&format!("  - {s}\n"));
+            let mut wrote_header = false;
+            for s in items.iter().filter_map(Value::as_str) {
+                if !wrote_header {
+                    let _ = writeln!(mission, "- **{label}:**");
+                    wrote_header = true;
                 }
+                let _ = writeln!(mission, "  - {s}");
             }
         }
     }
@@ -340,13 +345,9 @@ pub fn render_brief(
     } else {
         md.push_str("| repo | type | work | source | worktree |\n|---|---|---|---|---|\n");
         for e in repos {
-            let status = e
-                .error
-                .as_deref()
-                .map(|err| format!(" ⚠ {err}"))
-                .unwrap_or_default();
-            md.push_str(&format!(
-                "| {} | {} | {} | {} | {}{status} |\n",
+            let _ = write!(
+                md,
+                "| {} | {} | {} | {} | {}",
                 e.repo,
                 e.kind,
                 e.name,
@@ -355,7 +356,12 @@ pub fn render_brief(
                     .or(e.base.as_deref())
                     .unwrap_or("(auto)"),
                 e.worktree.as_deref().unwrap_or("-"),
-            ));
+            );
+            if let Some(err) = e.error.as_deref() {
+                md.push_str(" ⚠ ");
+                md.push_str(err);
+            }
+            md.push_str(" |\n");
         }
         md.push('\n');
         md.push_str("The machine-readable version of this table is `repos.json` in this directory — it is kept up to date as the run progresses and is the authoritative list.\n\n");
@@ -364,7 +370,7 @@ pub fn render_brief(
     if !steps.is_empty() {
         md.push_str("## Planned steps\n\n");
         for (i, (name, kind)) in steps.iter().enumerate() {
-            md.push_str(&format!("{}. {name} ({kind})\n", i + 1));
+            let _ = writeln!(md, "{}. {name} ({kind})", i + 1);
         }
         md.push('\n');
     }
@@ -378,9 +384,10 @@ pub fn render_brief(
     if has_prompt {
         md.push_str("- `prompt.md` — the ask that started this run.\n");
     }
-    md.push_str(&format!(
-        "- This file (`{RUN_BRIEF_FILE}`) is the run's mission brief.\n"
-    ));
+    let _ = writeln!(
+        md,
+        "- This file (`{RUN_BRIEF_FILE}`) is the run's mission brief."
+    );
     if !repos.is_empty() {
         md.push_str(
             "- `repos.json` — machine-readable registry of every repo/branch/worktree in play.\n",
@@ -404,14 +411,16 @@ pub fn render_step_md(
     logs: &[String],
     error: Option<&str>,
 ) -> String {
-    let mut md = format!("# {name} ({kind})\n\n");
+    use std::fmt::Write as _;
+    let mut md = String::with_capacity(256 + logs.len() * 64);
+    let _ = write!(md, "# {name} ({kind})\n\n");
     if let Some(e) = error {
-        md.push_str(&format!("## Error\n\n{e}\n\n"));
+        let _ = write!(md, "## Error\n\n{e}\n\n");
     }
     if !logs.is_empty() {
         md.push_str("## Logs\n\n");
         for l in logs {
-            md.push_str(&format!("- {l}\n"));
+            let _ = writeln!(md, "- {l}");
         }
         md.push('\n');
     }
@@ -428,8 +437,9 @@ pub fn render_step_md(
                         &self,
                         serializer: S,
                     ) -> Result<S::Ok, S::Error> {
-                        // Mirror the original map's removal order while borrowing
-                        // potentially large values from the step's output.
+                        // Mirror the original map's removal order (e.g. IndexMap swap_remove
+                        // when serde_json/preserve_order is active) while borrowing potentially
+                        // large values from the step's output.
                         let mut keys: serde_json::Map<String, Value> = self
                             .0
                             .keys()
@@ -439,16 +449,18 @@ pub fn render_step_md(
                         serializer.collect_map(keys.keys().map(|key| (key, &self.0[key])))
                     }
                 }
-                md.push_str(&format!(
+                let _ = write!(
+                    md,
                     "```json\n{}\n```\n",
                     RunContextFiles::bounded_pretty_json(&WithoutReply(map), OUTPUT_JSON_CAP)
-                ));
+                );
             }
         } else {
-            md.push_str(&format!(
+            let _ = write!(
+                md,
                 "```json\n{}\n```\n",
                 RunContextFiles::bounded_pretty_json(out, OUTPUT_JSON_CAP)
-            ));
+            );
         }
     }
     md
@@ -464,12 +476,12 @@ pub fn agent_preamble(
     prior_mds: &[String],
     own_md: &str,
 ) -> String {
-    let prior = if prior_mds.is_empty() {
-        "(none yet — you are the first step)".to_string()
-    } else {
-        prior_mds.join(", ")
-    };
-    let mut md = format!("[workflow context]\nContext directory: {dir}\nRead, in order:\n");
+    use std::fmt::Write as _;
+    let mut md = String::with_capacity(640 + dir.len() * 2 + own_md.len());
+    let _ = write!(
+        md,
+        "[workflow context]\nContext directory: {dir}\nRead, in order:\n"
+    );
     if has_instructions {
         md.push_str(
             "- instructions.md — standing instructions for this workflow; follow them **by the letter** in every step.\n",
@@ -478,21 +490,34 @@ pub fn agent_preamble(
     if has_prompt {
         md.push_str("- prompt.md — the ask that started this run.\n");
     }
-    md.push_str(&format!(
-        "- {RUN_BRIEF_FILE} — the run's mission, goals, and the repos/branches (source and destination) it operates on.\n"
-    ));
+    let _ = writeln!(
+        md,
+        "- {RUN_BRIEF_FILE} — the run's mission, goals, and the repos/branches (source and destination) it operates on."
+    );
     if repos_present {
         md.push_str(
             "- repos.json — machine-readable list of every repo/branch/worktree in play.\n",
         );
     }
-    md.push_str(&format!(
-        "- Prior step summaries: {prior}\n\
+    md.push_str("- Prior step summaries: ");
+    if prior_mds.is_empty() {
+        md.push_str("(none yet — you are the first step)");
+    } else {
+        for (idx, item) in prior_mds.iter().enumerate() {
+            if idx > 0 {
+                md.push_str(", ");
+            }
+            md.push_str(item);
+        }
+    }
+    let _ = write!(
+        md,
+        "\n\
          Read the files you need before starting.\n\n\
          [your handoff — required]\n\
          When finished, write a complete summary of what you did/found/changed (files touched, decisions, anything the next step needs) to: {dir}/{own_md}\n\
          (the engine treats this file as your done signal — write it once, at the very end, after every sub-agent or background task you started has reported back)\n\n"
-    ));
+    );
     md
 }
 

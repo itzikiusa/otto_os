@@ -264,10 +264,7 @@ async fn list_apps(
 ) -> ApiResult<Json<Vec<ArgoCdApp>>> {
     let (_, c) = open(ctx.as_ref(), &id).await?;
     let list = c
-        .get(
-            &APPS,
-            &[("projects", q.project.clone().unwrap_or_default())],
-        )
+        .get(&APPS, &[("projects", q.project.unwrap_or_default())])
         .await?;
     let needle = q.q.as_deref().map(str::to_lowercase).unwrap_or_default();
     let ascii_needle = needle.is_ascii();

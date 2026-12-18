@@ -2,6 +2,7 @@
 // (`otto:auth-changed` with a different stored token) the client must drop the
 // old socket and connect again — as a FIRST connect for the new identity — and
 // stop() must not leave debounced timers behind.
+import * as safeJson from '../src/lib/safeJson.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -25,6 +26,7 @@ function setup() {
   };
   const fire = (t: string) => (listeners.get(t) ?? []).forEach((fn) => fn());
   const require = (p: string): unknown => {
+    if (p === './safeJson' || p === './safeJson.ts') return safeJson;
     if (p === './api/client') {
       return {
         getToken: () => token,

@@ -253,10 +253,17 @@ async fn impact_route(
                     };
                     let path = blob_root.join(&sha);
                     inflight.spawn_blocking(move || {
-                        let text = std::fs::read(&path)
+                        let within_cap = std::fs::metadata(&path)
                             .ok()
-                            .filter(|b| b.len() <= MAX_SCAN_BYTES)
-                            .and_then(|b| String::from_utf8(b).ok());
+                            .is_some_and(|m| m.len() <= MAX_SCAN_BYTES as u64);
+                        let text = if within_cap {
+                            std::fs::read(&path)
+                                .ok()
+                                .filter(|b| b.len() <= MAX_SCAN_BYTES)
+                                .and_then(|b| String::from_utf8(b).ok())
+                        } else {
+                            None
+                        };
                         (idx, text)
                     });
                 }

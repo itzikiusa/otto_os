@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from './safeJson.ts';
 // DB Explorer "auto-Vertical" preference — pure (no Svelte, no storage) so the
 // resolution + one-time migration are unit-testable. The ui store owns the
 // localStorage side (`ui.dbAutoVertical`).
@@ -55,7 +56,7 @@ export function resolveAutoVertical(
 ): { value: AutoVerticalPrefs; migrated: boolean } {
   if (stored) {
     try {
-      const raw = JSON.parse(stored) as Partial<Record<string, unknown>>;
+      const raw = safeJsonParseObject<Partial<Record<string, unknown>>>(stored, {});
       if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
         const value = { ...AUTO_VERTICAL_DEFAULTS };
         for (const { id } of AUTO_VERTICAL_ENGINES) {

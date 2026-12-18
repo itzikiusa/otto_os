@@ -1,3 +1,4 @@
+import { safeJsonParseResult } from './safeJson.ts';
 import type { McpApproval } from './api/types.ts';
 
 /** Review posts even if their redacted arguments can no longer be parsed. */
@@ -12,11 +13,9 @@ export function isSlackPost(a: McpApproval): boolean {
 export function slackMessage(a: McpApproval) {
   if (!isSlackPost(a)) return null;
   let args: Record<string, unknown>;
-  try {
-    args = JSON.parse(a.args_redacted_json);
-  } catch {
-    return null;
-  }
+  const parsed = safeJsonParseResult(a.args_redacted_json);
+  if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) return null;
+  args = parsed.value as Record<string, unknown>;
   if (
     !args ||
     typeof args.channel !== 'string' ||

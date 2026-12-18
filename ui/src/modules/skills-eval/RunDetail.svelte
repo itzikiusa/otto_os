@@ -1,5 +1,6 @@
 <script lang="ts">
-  const RD_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const RD_TIME_FMT = getDateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtPollTime = (ms: number): string => { if (!Number.isFinite(ms)) return ''; const d = new Date(ms); return Number.isNaN(d.getTime()) ? '' : RD_TIME_FMT.format(d); };
   import { announce } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
@@ -265,7 +266,9 @@
     } catch (e) {
       toastError('Couldn’t re-run the validation', e);
     } finally {
-      retrying = new Set([...retrying].filter((k) => k !== key));
+      const nextRetrying = new Set(retrying);
+      nextRetrying.delete(key);
+      retrying = nextRetrying;
     }
   }
 
@@ -285,7 +288,11 @@
       if (disposed || run?.id !== runId) return;
       implDiffErrors = { ...implDiffErrors, [itId]: loadErrorText(e) };
     } finally {
-      if (!disposed && run?.id === runId) implDiffLoading = new Set([...implDiffLoading].filter((k) => k !== itId));
+      if (!disposed && run?.id === runId) {
+        const nextLoading = new Set(implDiffLoading);
+        nextLoading.delete(itId);
+        implDiffLoading = nextLoading;
+      }
     }
   }
   function toggleImplDiff(it: EvalIteration): void {

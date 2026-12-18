@@ -1,6 +1,7 @@
 <script module lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   // Hoisted once per module — avoids constructing a locale formatter per row on every render.
-  const auditTimeFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  const auditTimeFmt = getDateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
   function formatAuditTime(iso: string): string {
     const d = new Date(iso);
     return Number.isNaN(d.getTime()) ? iso : auditTimeFmt.format(d);
@@ -8,6 +9,7 @@
 </script>
 
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   import { formatBytes } from '../../lib/metric-format';
   import { untrack } from 'svelte';
   import { plural } from '../../lib/plural';
@@ -239,7 +241,7 @@
           bind:value={fTool}
           placeholder="Filter tool…"
           class="input mono filter-field"
-          onkeydown={(e) => e.key === 'Enter' && void load()}
+          onkeydown={(e) => e.key === 'Enter' && !isImeComposing(e) && void load()}
         />
         <select class="input filter-field" aria-label="Decision" bind:value={fDecision}>
           <option value="">All decisions</option>

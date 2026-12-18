@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // Cohesive reactive sub-stores for `IdeStore`:
 // - `IdeTargetEnvState`: toolchains, SDKs, environments, run configurations, active runs, and build-tool flags
 // - `IdeDebugState`: breakpoints, debugger session snapshot, variables, watches, and REPL
@@ -696,7 +697,7 @@ export function computeIdeProjectRoots(primaryRoot: string, additionalRoots: rea
   return out.map((r, i) => (labels[i] === r.name ? r : { ...r, name: labels[i] }));
 }
 
-const folderOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+const folderOrder = getCollator(undefined, { numeric: true, sensitivity: 'base' });
 
 // Keep attachment order for path resolution and the daemon's project_folders.
 export function sortedProjectFolders<T extends IdeProjectRoot>(roots: readonly T[]): T[] {

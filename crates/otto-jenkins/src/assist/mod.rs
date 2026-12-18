@@ -351,7 +351,7 @@ fn interpolated_member(p: &Parsed, s: &StrLit, offset: usize) -> Option<(Spot, u
             Spot::Member {
                 receiver: receiver.to_string(),
             },
-            offset - (before.len() - head.len()),
+            offset.saturating_sub(before.len().saturating_sub(head.len())),
         )
     })
 }

@@ -1,15 +1,11 @@
 import { api, rawRequest } from '../../../lib/api/client';
+import { downloadBlob } from '../../../lib/downloadBlob';
 import type { RouteDiscoveryReport } from '../../../lib/api/types';
 import { savedReviewCounts } from './savedReviewCounts';
 import { sarifExportOutcome, type ExportOutcome } from './sarifCompleteness.ts';
 
 function triggerDownload(content: string, mime: string, filename: string): void {
-  const url = URL.createObjectURL(new Blob([content], { type: mime }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadBlob(new Blob([content], { type: mime }), filename);
 }
 
 export async function downloadSarifReport(base: string, scanId: string): Promise<ExportOutcome> {

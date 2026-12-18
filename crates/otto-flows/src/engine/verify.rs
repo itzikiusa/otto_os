@@ -1415,53 +1415,61 @@ pub(crate) fn evidence_type(name: &str) -> Option<&'static str> {
 
 /// A fix task's brief for one failed check, with its failing evidence.
 pub(super) fn fix_brief(c: &ThreadFlowCheck) -> String {
-    let mut brief = format!("Make this check pass: {}", c.title);
+    use std::fmt::Write as _;
+    let mut brief = String::with_capacity(256);
+    let _ = write!(brief, "Make this check pass: {}", c.title);
     for (label, text) in [
         ("How to judge", &c.detail),
         ("Expected", &c.expect),
         ("Procedure", &c.how),
     ] {
         if !text.trim().is_empty() {
-            brief.push_str(&format!("\n{label}: {text}"));
+            let _ = write!(brief, "\n{label}: {text}");
         }
     }
     if let Some(command) = &c.command {
-        brief.push_str(&format!("\nCommand: {command}"));
+        let _ = write!(brief, "\nCommand: {command}");
     }
     if let Some(e) = c.evidence.last() {
-        brief.push_str(&format!(
+        let _ = write!(
+            brief,
             "\nFailing evidence (round {}): {}",
             e.round, e.summary
-        ));
+        );
         if let Some(command) = &e.command {
-            let exit = e
-                .exit_code
-                .map(|code| format!(" (exit {code})"))
-                .unwrap_or_default();
-            brief.push_str(&format!("\nRan: {command}{exit}"));
+            let _ = write!(brief, "\nRan: {command}");
+            if let Some(code) = e.exit_code {
+                let _ = write!(brief, " (exit {code})");
+            }
         }
         if !e.output_tail.is_empty() {
-            brief.push_str(&format!("\nOutput tail:\n{}", e.output_tail));
+            let _ = write!(brief, "\nOutput tail:\n{}", e.output_tail);
         }
     }
     brief
 }
 
 fn checklist_summary(checks: &[ThreadFlowCheck]) -> String {
-    let count = |status| checks.iter().filter(|c| c.status == status).count();
-    let mut summary = format!(
-        "Checklist: {} of {} passed",
-        count(CheckStatus::Passed),
-        checks.len()
-    );
-    for (status, label) in [
-        (CheckStatus::Skipped, "skipped"),
-        (CheckStatus::NotRelevant, "not relevant"),
-        (CheckStatus::Pending, "for you to judge"),
+    use std::fmt::Write as _;
+    let (mut passed, mut skipped, mut not_relevant, mut pending) = (0usize, 0usize, 0usize, 0usize);
+    for c in checks {
+        match c.status {
+            CheckStatus::Passed => passed += 1,
+            CheckStatus::Skipped => skipped += 1,
+            CheckStatus::NotRelevant => not_relevant += 1,
+            CheckStatus::Pending => pending += 1,
+            _ => {}
+        }
+    }
+    let mut summary = String::with_capacity(96);
+    let _ = write!(summary, "Checklist: {passed} of {} passed", checks.len());
+    for (n, label) in [
+        (skipped, "skipped"),
+        (not_relevant, "not relevant"),
+        (pending, "for you to judge"),
     ] {
-        let n = count(status);
         if n > 0 {
-            summary.push_str(&format!(", {n} {label}"));
+            let _ = write!(summary, ", {n} {label}");
         }
     }
     summary.push('.');

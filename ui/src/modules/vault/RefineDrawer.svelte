@@ -63,7 +63,7 @@
     provider: string;
     at: number;
   }
-  let result = $state<RefineResult | null>(null);
+  let result = $state.raw<RefineResult | null>(null);
   let showDiff = $state(false);
   let undoing = $state(false);
   let resetting = $state(false);
@@ -77,7 +77,8 @@
   }
   $effect(() => {
     void prompt;
-    requestAnimationFrame(resizePrompt);
+    const raf = requestAnimationFrame(resizePrompt);
+    return () => cancelAnimationFrame(raf);
   });
 
   /** Rough line delta (multiset diff) — enough for a "+N / −M lines" summary. */

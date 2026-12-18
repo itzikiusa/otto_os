@@ -111,10 +111,13 @@ impl Driver for RedisDriver {
         let mut conn = match self.connect(cfg, default_db(cfg)).await {
             Ok(c) => c,
             Err(e) => {
+                if matches!(e, otto_core::Error::Internal(_)) {
+                    tracing::error!(error = %e, "redis connection test internal error");
+                }
                 return Ok(TestResult {
                     ok: false,
                     latency_ms: Some(started.elapsed().as_millis() as u64),
-                    message: e.to_string(),
+                    message: e.public_message(),
                     server_version: None,
                 });
             }
@@ -524,10 +527,9 @@ impl Driver for RedisDriver {
 
         // Single-command fast path: preserves the exact top-level wire shape
         // (`statement: None`, `more_results: []`, and HTTP error on failure).
-        if commands.len() == 1 {
-            let (_, parts) = commands.into_iter().next().unwrap();
+        if let [(_, parts)] = commands.as_slice() {
             let started = Instant::now();
-            let reply = exec_command(&mut conn, &parts, timeout).await?;
+            let reply = exec_command(&mut conn, parts, timeout).await?;
             let duration_ms = started.elapsed().as_millis() as u64;
             let mut result = shape_reply(reply, max_rows).await?;
             result.stats.duration_ms = duration_ms;
@@ -556,7 +558,10 @@ impl Driver for RedisDriver {
                     results.push(r);
                 }
                 Err(e) => {
-                    results.push(types::errored_batch_entry(preview, e.to_string()));
+                    if matches!(e, otto_core::Error::Internal(_)) {
+                        tracing::error!(error = %e, "redis batch query internal error");
+                    }
+                    results.push(types::errored_batch_entry(preview, e.public_message()));
                     if !req.continue_on_error {
                         break;
                     }
@@ -633,6 +638,20 @@ impl Driver for RedisDriver {
 
 // --- Connection -------------------------------------------------------------
 
+/// Uppercase a short ASCII Redis command/subcommand token onto a stack buffer
+/// without heap allocation. Returns `None` if non-ASCII or longer than the buffer.
+#[inline]
+fn stack_ascii_upper<'a, const N: usize>(raw: &str, buf: &'a mut [u8; N]) -> Option<&'a str> {
+    let bytes = raw.as_bytes();
+    if bytes.len() > N || !raw.is_ascii() {
+        return None;
+    }
+    for (dst, &b) in buf.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_uppercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
+}
+
 /// True for simple single non-blocking read-only commands that cannot mutate
 /// connection state or block other callers on a shared multiplexed connection.
 fn is_poolable_readonly_command(parts: &[Vec<u8>]) -> bool {
@@ -642,8 +661,12 @@ fn is_poolable_readonly_command(parts: &[Vec<u8>]) -> bool {
     let Ok(cmd) = std::str::from_utf8(first) else {
         return false;
     };
+    let mut cmd_buf = [0u8; 16];
+    let Some(upper) = stack_ascii_upper(cmd, &mut cmd_buf) else {
+        return false;
+    };
     matches!(
-        cmd.to_ascii_uppercase().as_str(),
+        upper,
         "GET"
             | "MGET"
             | "HGET"
@@ -911,13 +934,23 @@ async fn build_key_nodes(
 /// A key as the tree shows it: verbatim when UTF-8, else the console's quoted
 /// `\xHH` form, which [`key_bytes`] (and the console) parse back to the bytes.
 fn key_text(raw: Vec<u8>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     String::from_utf8(raw).unwrap_or_else(|e| {
-        let mut s = String::from("\"");
-        for &b in e.as_bytes() {
+        let bytes = e.as_bytes();
+        let mut s = String::with_capacity(bytes.len() + 2);
+        s.push('"');
+        for &b in bytes {
             match b {
-                b'"' | b'\\' => s.extend(['\\', b as char]),
+                b'"' | b'\\' => {
+                    s.push('\\');
+                    s.push(b as char);
+                }
                 0x20..=0x7e => s.push(b as char),
-                _ => s.push_str(&format!("\\x{b:02x}")),
+                _ => {
+                    s.push_str("\\x");
+                    s.push(HEX[(b >> 4) as usize] as char);
+                    s.push(HEX[(b & 0x0f) as usize] as char);
+                }
             }
         }
         s.push('"');
@@ -1769,10 +1802,19 @@ fn refuse_connection_state_command(parts: &[String]) -> Result<()> {
     let Some(head) = parts.first() else {
         return Ok(());
     };
-    let name = head.to_ascii_uppercase();
-    let sub = parts.get(1).map(|s| s.to_ascii_uppercase());
-    let arg2 = parts.get(2).map(|s| s.to_ascii_uppercase());
-    let why = match name.as_str() {
+    let mut name_buf = [0u8; 16];
+    let Some(name) = stack_ascii_upper(head, &mut name_buf) else {
+        return Ok(());
+    };
+    let mut sub_buf = [0u8; 16];
+    let sub = parts
+        .get(1)
+        .and_then(|s| stack_ascii_upper(s, &mut sub_buf));
+    let mut arg2_buf = [0u8; 16];
+    let arg2 = parts
+        .get(2)
+        .and_then(|s| stack_ascii_upper(s, &mut arg2_buf));
+    let why = match name {
         "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE"
         | "SUNSUBSCRIBE" | "MONITOR" | "SYNC" | "PSYNC" => {
             "continuous pub/sub, replication, and MONITOR streams are not supported in the request/response console — use a terminal redis-cli session"
@@ -1781,13 +1823,13 @@ fn refuse_connection_state_command(parts: &[String]) -> Result<()> {
             "connection credentials and protocol are managed by the connection settings"
         }
         "CLIENT"
-            if sub.as_deref() == Some("REPLY")
-                && matches!(arg2.as_deref(), Some("OFF" | "SKIP")) =>
+            if sub == Some("REPLY")
+                && matches!(arg2, Some("OFF" | "SKIP")) =>
         {
             "CLIENT REPLY OFF/SKIP suppresses server replies and desynchronizes request/response framing"
         }
         "CLIENT"
-            if sub.as_deref() == Some("TRACKING") && arg2.as_deref() == Some("ON") =>
+            if sub == Some("TRACKING") && arg2 == Some("ON") =>
         {
             "CLIENT TRACKING ON injects unsolicited invalidation push frames"
         }
@@ -1795,7 +1837,7 @@ fn refuse_connection_state_command(parts: &[String]) -> Result<()> {
     };
     Err(types::invalid(format!(
         "redis: {name}{} is not supported in the console — {why}",
-        match (name.as_str(), sub.as_deref()) {
+        match (name, sub) {
             ("CLIENT", Some(sub)) => format!(" {sub}"),
             _ => String::new(),
         }
@@ -1861,15 +1903,19 @@ fn command_is_read_only(parts: &[Vec<u8>]) -> bool {
     let Some(cmd) = parts.first().and_then(|b| std::str::from_utf8(b).ok()) else {
         return false;
     };
-    let upper = cmd.to_ascii_uppercase();
+    let mut cmd_buf = [0u8; 32];
+    let Some(upper) = stack_ascii_upper(cmd, &mut cmd_buf) else {
+        return false;
+    };
+    let mut sub_buf = [0u8; 32];
     let sub = parts
         .get(1)
         .and_then(|b| std::str::from_utf8(b).ok())
-        .map(str::to_ascii_uppercase);
+        .and_then(|s| stack_ascii_upper(s, &mut sub_buf));
 
-    match upper.as_str() {
+    match upper {
         // A CONFIG GET pattern that can match a credential parameter is not a read.
-        "CONFIG" => match sub.as_deref() {
+        "CONFIG" => match sub {
             Some("GET") => parts[2..].iter().all(|p| {
                 let Ok(s) = std::str::from_utf8(p) else {
                     return false;
@@ -1884,14 +1930,14 @@ fn command_is_read_only(parts: &[Vec<u8>]) -> bool {
             _ => false,
         },
         "CLIENT" => matches!(
-            sub.as_deref(),
+            sub,
             Some("ID" | "INFO" | "LIST" | "GETNAME" | "GETREDIR" | "TRACKINGINFO" | "HELP")
         ),
         "MEMORY" => matches!(
-            sub.as_deref(),
+            sub,
             Some("USAGE" | "STATS" | "DOCTOR" | "MALLOC-STATS" | "HELP")
         ),
-        "ACL" => match sub.as_deref() {
+        "ACL" => match sub {
             // LIST and GETUSER return password hashes: not offered as reads.
             Some("WHOAMI" | "USERS" | "CAT" | "DRYRUN" | "HELP") => true,
             Some("LOG") => match parts.get(2).and_then(|b| std::str::from_utf8(b).ok()) {
@@ -1900,15 +1946,15 @@ fn command_is_read_only(parts: &[Vec<u8>]) -> bool {
             },
             _ => false,
         },
-        "SLOWLOG" => matches!(sub.as_deref(), Some("GET" | "LEN" | "HELP")),
+        "SLOWLOG" => matches!(sub, Some("GET" | "LEN" | "HELP")),
         "LATENCY" => matches!(
-            sub.as_deref(),
+            sub,
             Some("LATEST" | "HISTORY" | "GRAPH" | "DOCTOR" | "HISTOGRAM" | "HELP")
         ),
-        "FUNCTION" => matches!(sub.as_deref(), Some("LIST" | "STATS" | "DUMP" | "HELP")),
-        "SCRIPT" => matches!(sub.as_deref(), Some("EXISTS" | "SHOW" | "HELP")),
+        "FUNCTION" => matches!(sub, Some("LIST" | "STATS" | "DUMP" | "HELP")),
+        "SCRIPT" => matches!(sub, Some("EXISTS" | "SHOW" | "HELP")),
         "CLUSTER" => matches!(
-            sub.as_deref(),
+            sub,
             Some(
                 "INFO"
                     | "NODES"
@@ -1925,21 +1971,18 @@ fn command_is_read_only(parts: &[Vec<u8>]) -> bool {
                     | "HELP"
             )
         ),
-        "MODULE" => matches!(sub.as_deref(), Some("LIST" | "HELP")),
+        "MODULE" => matches!(sub, Some("LIST" | "HELP")),
         "OBJECT" => matches!(
-            sub.as_deref(),
+            sub,
             Some("ENCODING" | "FREQ" | "IDLETIME" | "REFCOUNT" | "HELP")
         ),
-        "XINFO" => matches!(
-            sub.as_deref(),
-            Some("CONSUMERS" | "GROUPS" | "STREAM" | "HELP")
-        ),
+        "XINFO" => matches!(sub, Some("CONSUMERS" | "GROUPS" | "STREAM" | "HELP")),
         "PUBSUB" => matches!(
-            sub.as_deref(),
+            sub,
             Some("CHANNELS" | "NUMSUB" | "NUMPAT" | "SHARDCHANNELS" | "SHARDNUMSUB" | "HELP")
         ),
         "COMMAND" => matches!(
-            sub.as_deref(),
+            sub,
             None | Some(
                 "COUNT" | "DOCS" | "GETKEYS" | "GETKEYSANDFLAGS" | "INFO" | "LIST" | "HELP"
             )

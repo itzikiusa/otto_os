@@ -76,7 +76,7 @@ async fn list(
 ) -> ApiResult<Json<Vec<NetworkProfile>>> {
     check(&ctx, &user, &id, false).await?;
     let profiles = repo(&ctx).list(&id).await?;
-    let mut visible = Vec::new();
+    let mut visible = Vec::with_capacity(profiles.len());
     for profile in profiles {
         if otto_sessions::network::authorize(&ctx.pool, &user, &profile)
             .await

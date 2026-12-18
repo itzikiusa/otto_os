@@ -86,12 +86,8 @@ pub(super) fn write_codex_creds(
         "code_mode": code_mode,
     })
     .to_string();
-    std::fs::write(&path, body)?;
-    // Lock down to owner-only — it holds a bearer token.
-    use std::os::unix::fs::PermissionsExt;
-    let mut perms = std::fs::metadata(&path)?.permissions();
-    perms.set_mode(0o600);
-    std::fs::set_permissions(&path, perms)?;
+    // Write atomically with owner-only 0600 mode from creation — it holds a bearer token.
+    otto_core::fs_atomic::write_atomic_mode(&path, body.as_bytes(), Some(0o600))?;
     Ok(path)
 }
 

@@ -6,7 +6,7 @@
   // workload, pod), the table grouping / sort and the events sort are all
   // persisted per device, and every row is a drill-down (cluster → namespace
   // → workload → pod → events).
-  import { loadErrorText } from '../../../lib/loadError';
+  import { loadErrorText } from '../../../lib/loadError'; import { getCollator, getDateTimeFormat, getNumberFormat } from '../../../lib/intlCache';
   import { onDestroy, tick, untrack } from 'svelte';
   import { radioKey } from '../../../lib/radioKey';
   import { router } from '../../../lib/router.svelte';
@@ -113,14 +113,14 @@
   const clusterOpts = $derived(filters?.clusters ?? []);
   const nsOpts = $derived.by(() => {
     const set = new Set<string>();
-    for (const n of filters?.namespaces ?? []) if (clusters.length === 0 || clusters.includes(n.cluster_id)) set.add(n.namespace);
+    for (const n of filters?.namespaces ?? []) if (clusterSet.size === 0 || clusterSet.has(n.cluster_id)) set.add(n.namespace);
     if (ns) set.add(ns);
     return [...set].sort();
   });
   const wlOpts = $derived.by(() => {
     const set = new Set<string>();
     for (const w of filters?.workloads ?? []) {
-      if (clusters.length && !clusters.includes(w.cluster_id)) continue;
+      if (clusterSet.size && !clusterSet.has(w.cluster_id)) continue;
       if (ns && w.namespace !== ns) continue;
       set.add(w.workload);
     }
@@ -345,9 +345,9 @@
       evDir = k === 'ts' ? 'desc' : 'asc';
     }
   }
-  const FLEET_TS_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  const FLEET_INT_FMT = new Intl.NumberFormat();
-  const FLEET_COLLATOR = new Intl.Collator();
+  const FLEET_TS_FMT = getDateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const FLEET_INT_FMT = getNumberFormat();
+  const FLEET_COLLATOR = getCollator();
   const fmtTs = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : FLEET_TS_FMT.format(d); };
   function eventMsg(e: K8sFleetEvent): string {
     const d = (e.detail ?? {}) as Record<string, unknown>;

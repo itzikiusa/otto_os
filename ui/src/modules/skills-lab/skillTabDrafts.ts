@@ -1,3 +1,4 @@
+import { safeJsonParseResult } from '../../lib/safeJson.ts';
 import { ssGet, ssSet, ssRemove } from '../../lib/storage.ts';
 
 // A manual checkpoint for this tab, purged with account data by auth.svelte.
@@ -15,10 +16,12 @@ export function draftKey(origin: string, owner: string | undefined, actor: strin
 }
 
 function slots(): Record<string, SkillTabDraft> | null {
-  try {
-    const value = JSON.parse(ssGet(STORAGE) ?? '{}');
-    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
-  } catch { return null; }
+  const res = safeJsonParseResult(ssGet(STORAGE) ?? '{}');
+  if (!res.ok) return null;
+  const value = res.value;
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, SkillTabDraft>)
+    : null;
 }
 
 export function tabDraft(key: string | null): SkillTabDraft | null {

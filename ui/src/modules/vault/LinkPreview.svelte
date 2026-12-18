@@ -3,6 +3,7 @@
   // into the viewport: hangs under the anchor, flips above it only when that
   // fits, otherwise pins to the bottom edge; height capped + scrollable.
   import { LINK_PREVIEW_ID, linkPreview } from './previewStore.svelte';
+  import { effectiveCssZoom } from '../../lib/anchorPlace';
   import { vault } from './vault.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
 
@@ -22,13 +23,16 @@
   const style = $derived.by(() => {
     const p = linkPreview.current;
     if (!p) return '';
-    const vw = window.innerWidth, vh = window.innerHeight;
-    const w = Math.min(320, vw - 16);
-    const left = Math.max(8, Math.min(p.x, vw - w - 8));
-    const maxH = Math.max(80, Math.min(360, vh - 16));
+    const z = effectiveCssZoom(el ?? document.documentElement);
+    const vw = window.innerWidth / z, vh = window.innerHeight / z;
+    const px = p.x / z, py = p.y / z, pTop = p.top / z;
+    const w = Math.max(120, Math.min(320, vw - 16));
+    const left = Math.max(8, Math.min(px, Math.max(8, vw - w - 8)));
+    const maxH = Math.max(40, Math.min(360, vh - 16));
     const height = Math.min(h, maxH);
-    let top = p.y;
-    if (top + height > vh - 8) top = p.top - 6 - height >= 8 ? p.top - 6 - height : Math.max(8, vh - height - 8);
+    let top = py;
+    if (top + height > vh - 8) top = pTop - 6 - height >= 8 ? pTop - 6 - height : Math.max(8, vh - height - 8);
+    top = Math.max(8, Math.min(top, Math.max(8, vh - height - 8)));
     return `left:${left}px;top:${top}px;width:${w}px;max-height:${maxH}px`;
   });
 </script>

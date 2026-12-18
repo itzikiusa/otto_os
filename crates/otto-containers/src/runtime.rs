@@ -500,22 +500,33 @@ impl RotatingLogSink {
         if self.current_bytes > 0
             && self.current_bytes.saturating_add(slice.len() as u64) > self.max_bytes
         {
-            let _ = self.file.flush().await;
+            if let Err(e) = self.file.flush().await {
+                tracing::warn!(path = %self.path.display(), error = %e, "failed to flush kiri log before rotation");
+            }
             rotate_log_files(&self.path, self.max_rotations).await;
-            if let Ok(fresh) = fs::OpenOptions::new()
+            match fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
                 .open(&self.path)
                 .await
             {
-                self.file = fresh;
-                self.current_bytes = 0;
+                Ok(fresh) => {
+                    self.file = fresh;
+                    self.current_bytes = 0;
+                }
+                Err(e) => {
+                    tracing::warn!(path = %self.path.display(), error = %e, "failed to reopen rotated kiri log");
+                }
             }
         }
-        if self.file.write_all(slice).await.is_ok() {
-            let _ = self.file.flush().await;
-            self.current_bytes = self.current_bytes.saturating_add(slice.len() as u64);
+        match self.file.write_all(slice).await {
+            Ok(()) => {
+                self.current_bytes = self.current_bytes.saturating_add(slice.len() as u64);
+            }
+            Err(e) => {
+                tracing::warn!(path = %self.path.display(), error = %e, "failed to append kiri log");
+            }
         }
     }
 }
@@ -526,18 +537,39 @@ fn rotated_log_path(base: &Path, index: usize) -> PathBuf {
     PathBuf::from(os)
 }
 
+async fn remove_log_if_exists(path: &Path) {
+    if let Err(e) = fs::remove_file(path).await {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(path = %path.display(), error = %e, "failed to remove rotated kiri log");
+        }
+    }
+}
+
+async fn rename_log_if_exists(from: &Path, to: &Path) {
+    if let Err(e) = fs::rename(from, to).await {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                from = %from.display(),
+                to = %to.display(),
+                error = %e,
+                "failed to rotate kiri log"
+            );
+        }
+    }
+}
+
 async fn rotate_log_files(base: &Path, max_rotations: usize) {
     if max_rotations == 0 {
-        let _ = fs::remove_file(base).await;
+        remove_log_if_exists(base).await;
         return;
     }
-    let _ = fs::remove_file(rotated_log_path(base, max_rotations)).await;
+    remove_log_if_exists(&rotated_log_path(base, max_rotations)).await;
     for idx in (1..max_rotations).rev() {
         let from = rotated_log_path(base, idx);
         let to = rotated_log_path(base, idx + 1);
-        let _ = fs::rename(&from, &to).await;
+        rename_log_if_exists(&from, &to).await;
     }
-    let _ = fs::rename(base, rotated_log_path(base, 1)).await;
+    rename_log_if_exists(base, &rotated_log_path(base, 1)).await;
 }
 
 async fn pump_kiri_logs(

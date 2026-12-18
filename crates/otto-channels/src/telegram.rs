@@ -44,7 +44,10 @@ fn build_http_client() -> reqwest::Client {
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(REQUEST_TIMEOUT)
                 .build()
-                .expect("build Telegram HTTP client")
+                .unwrap_or_else(|e| {
+                    tracing::warn!("build Telegram HTTP client failed, using default: {e}");
+                    reqwest::Client::new()
+                })
         })
         .clone()
 }
@@ -60,7 +63,10 @@ fn build_long_poll_client() -> reqwest::Client {
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(LONG_POLL_REQUEST_TIMEOUT)
                 .build()
-                .expect("build Telegram long-poll client")
+                .unwrap_or_else(|e| {
+                    tracing::warn!("build Telegram long-poll client failed, using default: {e}");
+                    reqwest::Client::new()
+                })
         })
         .clone()
 }
@@ -75,7 +81,10 @@ fn build_upload_client() -> reqwest::Client {
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(UPLOAD_TIMEOUT)
                 .build()
-                .expect("build Telegram upload client")
+                .unwrap_or_else(|e| {
+                    tracing::warn!("build Telegram upload client failed, using default: {e}");
+                    reqwest::Client::new()
+                })
         })
         .clone()
 }
@@ -642,13 +651,17 @@ fn offsets() -> &'static std::sync::Mutex<OffsetTable> {
 }
 
 fn load_offset(token: &str) -> i64 {
-    offsets().lock().map(|m| m.load(token)).unwrap_or(0)
+    offsets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .load(token)
 }
 
 fn store_offset(token: &str, offset: i64) {
-    if let Ok(mut m) = offsets().lock() {
-        m.store(token, offset);
-    }
+    offsets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .store(token, offset);
 }
 
 /// One poller per bot token in this process, keyed by a non-reversible token

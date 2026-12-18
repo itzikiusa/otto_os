@@ -1,3 +1,4 @@
+import { getDateTimeFormat } from '../../lib/intlCache.ts';
 // Keep this view local to the loaded conversation. Only return numeric evidence
 // and known labels. In particular, never keep commands, patches or tool output.
 import type { ProviderTurn, RuntimeSession, Turn, TurnItem } from '../../lib/api/types';
@@ -80,7 +81,7 @@ export function workerCounts(entries: readonly { row: WorkRow; state: WorkState 
   return counts;
 }
 
-const WORK_EV_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+const WORK_EV_FULL_FMT = getDateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
 
 export function checkpoint(state: WorkState, row: WorkRow, runtime?: RuntimeSession | null, now = Date.now()) {
   switch (state) {

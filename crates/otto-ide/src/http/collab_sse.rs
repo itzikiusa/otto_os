@@ -433,11 +433,9 @@ pub(super) async fn collab_guest_debug_action(
         latest_snap = Some(updated);
     }
 
-    let skip_cmd = latest_snap.is_some()
-        && req.action == IdeDebugAction::SelectFrame
-        && req.frame_id.is_none();
-    let session = if skip_cmd {
-        let snap = latest_snap.unwrap();
+    let session = if let Some(snap) =
+        latest_snap.filter(|_| req.action == IdeDebugAction::SelectFrame && req.frame_id.is_none())
+    {
         ctx.ide()
             .collab
             .publish_debug_snapshot(Some(&target), Some(host_user.id.as_str()), &snap);

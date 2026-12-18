@@ -47,8 +47,13 @@ pub fn find_skill_file(dir: &Path) -> Option<PathBuf> {
 pub fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
     std::fs::create_dir_all(dest)
         .map_err(|e| Error::Internal(format!("create extract dir: {e}")))?;
-    let name = archive.to_string_lossy().to_lowercase();
-    let status = if name.ends_with(".zip") {
+    let name = archive.to_string_lossy();
+    let ends_ci = |suffix: &str| {
+        name.len()
+            .checked_sub(suffix.len())
+            .is_some_and(|start| name.as_bytes()[start..].eq_ignore_ascii_case(suffix.as_bytes()))
+    };
+    let status = if ends_ci(".zip") {
         std::process::Command::new("unzip")
             .args(["-o", "-P", "", "--"])
             .arg(archive)
@@ -56,9 +61,9 @@ pub fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
             .arg(dest)
             .stdin(std::process::Stdio::null())
             .status()
-    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".gz") {
+    } else if ends_ci(".tar.gz") || ends_ci(".tgz") || ends_ci(".gz") {
         std::process::Command::new("tar")
-            .arg("-xzf")
+            .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
             .arg(archive)
             .arg("-C")
             .arg(dest)
@@ -77,16 +82,48 @@ pub fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
     }
 }
 
-/// Read a skill file up to [`MAX_SKILL_FILE_BYTES`].
+/// Read a skill file up to [`MAX_SKILL_FILE_BYTES`] with a single bounded read
+/// (no TOCTOU gap and refuses symlinks).
 pub fn read_skill_file_capped(path: &Path) -> Result<String> {
-    let meta =
-        std::fs::metadata(path).map_err(|e| Error::Internal(format!("stat skill file: {e}")))?;
-    if meta.len() > MAX_SKILL_FILE_BYTES {
+    use std::io::Read as _;
+    let sym = std::fs::symlink_metadata(path)
+        .map_err(|e| Error::Internal(format!("stat skill file: {e}")))?;
+    if sym.file_type().is_symlink() {
+        return Err(Error::Forbidden("skill file must not be a symlink".into()));
+    }
+    if sym.len() > MAX_SKILL_FILE_BYTES {
         return Err(Error::PayloadTooLarge(
             "skill file exceeds 1 MiB limit".into(),
         ));
     }
-    std::fs::read_to_string(path).map_err(|e| Error::Internal(format!("read skill file: {e}")))
+    let file =
+        std::fs::File::open(path).map_err(|e| Error::Internal(format!("read skill file: {e}")))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| Error::Internal(format!("stat opened skill file: {e}")))?;
+    if !opened.is_file() {
+        return Err(Error::Forbidden("skill file must be a regular file".into()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (sym.dev(), sym.ino()) != (opened.dev(), opened.ino()) {
+            return Err(Error::Forbidden(
+                "skill file changed during open (possible symlink swap)".into(),
+            ));
+        }
+    }
+    let mut bytes = Vec::with_capacity((opened.len() as usize).min(MAX_SKILL_FILE_BYTES as usize));
+    file.take(MAX_SKILL_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error::Internal(format!("read skill file: {e}")))?;
+    if bytes.len() as u64 > MAX_SKILL_FILE_BYTES {
+        return Err(Error::PayloadTooLarge(
+            "skill file exceeds 1 MiB limit".into(),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| Error::Invalid(format!("skill file is not valid UTF-8: {e}")))
 }
 
 /// Confine a non-root caller's skill path to `ws_root` and reject secret paths.
@@ -101,4 +138,34 @@ pub fn confine_non_root_path(ws_root: &Path, candidate: &Path) -> Result<PathBuf
         ));
     }
     Ok(confined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_skill_file_capped_rejects_symlinks_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_file = dir.path().join("SKILL.md");
+        std::fs::write(&ok_file, "# Skill\nbody\n").unwrap();
+        assert_eq!(read_skill_file_capped(&ok_file).unwrap(), "# Skill\nbody\n");
+
+        let big_file = dir.path().join("BIG.md");
+        std::fs::write(&big_file, vec![b'a'; (MAX_SKILL_FILE_BYTES as usize) + 1]).unwrap();
+        assert!(matches!(
+            read_skill_file_capped(&big_file),
+            Err(Error::PayloadTooLarge(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.md");
+            std::os::unix::fs::symlink(&ok_file, &link).unwrap();
+            assert!(matches!(
+                read_skill_file_capped(&link),
+                Err(Error::Forbidden(_))
+            ));
+        }
+    }
 }

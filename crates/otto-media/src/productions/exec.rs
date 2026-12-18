@@ -323,7 +323,10 @@ impl MediaService {
         planner: Arc<dyn ProductionPlanner>,
     ) -> Result<Production> {
         let description = req.description.trim().to_string();
-        if description.is_empty() || description.chars().count() > MAX_DESCRIPTION_CHARS {
+        if description.is_empty()
+            || (description.len() > MAX_DESCRIPTION_CHARS
+                && description.chars().nth(MAX_DESCRIPTION_CHARS).is_some())
+        {
             return Err(Error::Invalid(format!(
                 "description must be 1-{MAX_DESCRIPTION_CHARS} characters"
             )));
@@ -430,10 +433,15 @@ impl MediaService {
         user_id: &str,
     ) -> Result<Production> {
         let comment = req.comment.trim().to_string();
-        if comment.is_empty() || comment.chars().count() > 2_000 {
+        if comment.is_empty() || (comment.len() > 2_000 && comment.chars().nth(2_000).is_some()) {
             return Err(Error::Invalid("comment must be 1-2000 characters".into()));
         }
-        if req.pins.len() > 20 || req.pins.iter().any(|p| p.note.chars().count() > 300) {
+        if req.pins.len() > 20
+            || req
+                .pins
+                .iter()
+                .any(|p| p.note.len() > 300 && p.note.chars().nth(300).is_some())
+        {
             return Err(Error::Invalid(
                 "at most 20 pins with notes of ≤ 300 characters".into(),
             ));

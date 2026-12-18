@@ -8,6 +8,7 @@
   import { vault } from './vault.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { VAULT_COLLATOR } from './graphTruncation';
+  import { ListWindow } from '../../lib/listWindow.svelte';
 
   interface Props {
     views: Snippet;
@@ -17,6 +18,7 @@
 
   let filter = $state('');
   let sortBy = $state<'count' | 'alpha'>('count');
+  const tagsLw = new ListWindow('.side-row', { min: 100, overscan: 15, rowH: 30 });
   const shown = $derived.by(() => {
     const q = filter.trim().toLowerCase();
     const list = q ? vault.tags.filter((t) => t.tag.toLowerCase().includes(q)) : [...vault.tags];
@@ -27,6 +29,7 @@
     }
     return list;
   });
+  const tagsWin = $derived(tagsLw.range(shown.length));
 </script>
 
 <ListPane {views} {primary} count={vault.tags.length || null} testid="vault-tags">
@@ -73,11 +76,15 @@
         <button type="button" class="btn small ghost" onclick={() => (filter = '')}>Clear filter</button>
       </div>
     {/if}
-    {#each shown as t (t.tag)}
-      <SideRow icon="tag" title="#{t.tag}" testid="vault-tag-row" onclick={() => vault.searchTag(t.tag)}>
-        {#snippet trailing()}{t.count}{/snippet}
-      </SideRow>
-    {/each}
+    <div {@attach tagsLw.attach}>
+      {#if tagsWin.top}<div style:height="{tagsWin.top}px" aria-hidden="true"></div>{/if}
+      {#each shown.slice(tagsWin.start, tagsWin.end) as t (t.tag)}
+        <SideRow icon="tag" title="#{t.tag}" testid="vault-tag-row" onclick={() => vault.searchTag(t.tag)}>
+          {#snippet trailing()}{t.count}{/snippet}
+        </SideRow>
+      {/each}
+      {#if tagsWin.bottom}<div style:height="{tagsWin.bottom}px" aria-hidden="true"></div>{/if}
+    </div>
   </LoadState>
   </div>
 </ListPane>

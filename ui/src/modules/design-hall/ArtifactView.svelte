@@ -88,7 +88,7 @@
   let mirrorRefused = $state(false);
   let adopting = $state(false);
   /** An older version shown alone in the stage (read-only). */
-  let viewing = $state<Viewing | null>(null);
+  let viewing = $state.raw<Viewing | null>(null);
 
   const vlist = new VersionList();
   const comments = $derived(commentsFor(id)); // review comments: the stage's pins + the Comments tab
@@ -121,7 +121,7 @@
   const head = $derived<DesignVersion | null>(detail?.head ?? null);
   const project = $derived(library.projectOf(artifact?.project_id));
   /** Seqs of OTHER artifacts' versions that links pin (resolved lazily below). */
-  let pinnedSeqs = $state<Record<string, number>>({});
+  let pinnedSeqs = $state.raw<Record<string, number>>({});
   const ownSeq = $derived(seqLookup(versions));
   const seqOf = $derived((vid: string): number | null => ownSeq(vid) ?? pinnedSeqs[vid] ?? null);
   const split = $derived(artifact ? splitLinks(artifact.id, links?.links ?? [], links?.artifacts ?? [], storyLabel) : { uses: [], usedIn: [] });

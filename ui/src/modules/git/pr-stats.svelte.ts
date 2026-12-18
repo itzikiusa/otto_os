@@ -4,6 +4,7 @@
 // keyed by the PR's head commit and kept in localStorage, so a PR is counted
 // once per push, never again on the next visit. Two requests at a time, and
 // rows scrolled past before their turn are skipped.
+import { safeJsonParseObject } from '../../lib/safeJson';
 import { fileStat } from '../../lib/diff/diff-model';
 import { SvelteMap } from 'svelte/reactivity';
 import type { PrSummary } from '../../lib/api/types';
@@ -21,9 +22,7 @@ const CONCURRENCY = 2;
 
 function readStore(): Record<string, PrStat> {
   try {
-    const raw = localStorage.getItem(STORE_KEY);
-    const v = raw ? (JSON.parse(raw) as unknown) : null;
-    return v && typeof v === 'object' ? (v as Record<string, PrStat>) : {};
+    return safeJsonParseObject<Record<string, PrStat>>(localStorage.getItem(STORE_KEY), {});
   } catch {
     return {};
   }

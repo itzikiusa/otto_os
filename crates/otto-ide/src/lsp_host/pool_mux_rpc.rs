@@ -107,7 +107,10 @@ fn scan_top_level_rpc(text: &str) -> Option<TopLevelRpc<'_>> {
         i = skip_ws(b, i);
         let key_start = i;
         let key_end = skip_json_string(b, key_start)?;
-        let key_inner = &text[key_start + 1..key_end - 1];
+        if key_end < key_start + 2 {
+            return None;
+        }
+        let key_inner = text.get(key_start + 1..key_end - 1)?;
         if key_inner.as_bytes().contains(&b'\\') {
             return None;
         }
@@ -164,7 +167,10 @@ fn scan_publish_diagnostics_uri(text: &str) -> Option<&str> {
     while b.get(i).copied() != Some(b'}') {
         let key_start = i;
         let key_end = skip_json_string(b, key_start)?;
-        let key = &text[key_start + 1..key_end - 1];
+        if key_end < key_start + 2 {
+            return None;
+        }
+        let key = text.get(key_start + 1..key_end - 1)?;
         i = skip_ws(b, key_end);
         if b.get(i).copied() != Some(b':') {
             return None;
@@ -226,7 +232,10 @@ fn scan_text_document_uri(text: &str) -> Option<&str> {
     while i < b.len() && b[i] != b'}' {
         let key_start = i;
         let key_end = skip_json_string(b, key_start)?;
-        let key_inner = &text[key_start + 1..key_end - 1];
+        if key_end < key_start + 2 {
+            return None;
+        }
+        let key_inner = text.get(key_start + 1..key_end - 1)?;
         i = skip_ws(b, key_end);
         if b.get(i).copied() != Some(b':') {
             return None;
@@ -254,7 +263,18 @@ fn scan_text_document_uri(text: &str) -> Option<&str> {
 
 #[inline]
 fn rewrite_json_span(text: &str, span: Range<usize>, replacement: &str) -> String {
-    let mut out = String::with_capacity(text.len() - (span.end - span.start) + replacement.len());
+    if span.start > span.end
+        || span.end > text.len()
+        || !text.is_char_boundary(span.start)
+        || !text.is_char_boundary(span.end)
+    {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(
+        text.len()
+            .saturating_sub(span.end - span.start)
+            .saturating_add(replacement.len()),
+    );
     out.push_str(&text[..span.start]);
     out.push_str(replacement);
     out.push_str(&text[span.end..]);
@@ -1057,11 +1077,15 @@ impl Mux {
                 let newly = self
                     .clients
                     .get_mut(&client)
-                    .is_some_and(|c| c.open.insert(uri.clone()));
+                    .is_some_and(|c| !c.open.contains(&uri) && c.open.insert(uri.clone()));
                 let holders = if newly {
-                    let n = self.docs.entry(uri.clone()).or_insert(0);
-                    *n += 1;
-                    let count = *n;
+                    let count = if let Some(n) = self.docs.get_mut(&uri) {
+                        *n += 1;
+                        *n
+                    } else {
+                        self.docs.insert(uri.clone(), 1);
+                        1
+                    };
                     self.open_docs.store(self.docs.len(), Ordering::Release);
                     count
                 } else {
@@ -1710,5 +1734,21 @@ mod rust_settings_tests {
             doc.pointer(&super::dotted_section_json_pointer("java.a/b.c~d")),
             Some(&serde_json::json!(42))
         );
+    }
+
+    #[test]
+    fn rewrite_json_span_handles_invalid_and_non_utf8_boundaries_safely() {
+        let s = r#"{"uri":"file:///漢🎉/main.rs"}"#;
+        // Mid-codepoint byte indices must not panic.
+        let mid_cjk = s.find('漢').unwrap() + 1;
+        assert_eq!(super::rewrite_json_span(s, mid_cjk..mid_cjk + 2, "x"), s);
+        // Out-of-bounds and inverted spans must not panic.
+        assert_eq!(super::rewrite_json_span(s, 999..1005, "x"), s);
+        let (inv_start, inv_end) = (10usize, 2usize);
+        assert_eq!(super::rewrite_json_span(s, inv_start..inv_end, "x"), s);
+        // Valid span still rewrites accurately.
+        let start = s.find("main.rs").unwrap();
+        let rewritten = super::rewrite_json_span(s, start..start + 7, "lib.rs");
+        assert_eq!(rewritten, r#"{"uri":"file:///漢🎉/lib.rs"}"#);
     }
 }

@@ -192,7 +192,11 @@ pub(super) async fn migrate(sink: &dyn MonitorSink, retention: u32) -> Result<bo
             .split(';')
             .map(str::trim)
             .find(|s| s.starts_with(&view_prefix))
-            .expect("every backfill target has a view");
+            .ok_or_else(|| {
+                otto_core::Error::Internal(format!(
+                    "missing materialized view DDL for backfill target '{view}'"
+                ))
+            })?;
         if let Plan::TopUp { after, after_t } = plan_for(sink, table).await? {
             // S6-10: a tier added by a release, or one view lost to a failed
             // CREATE, must not trade 90 days of hour rollups for a rebuild

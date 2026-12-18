@@ -196,12 +196,17 @@ impl MemoryService {
         let sources = self.repo().get_many(ws, &req.ids).await?;
         let by_id: std::collections::HashMap<&str, &Memory> =
             sources.iter().map(|m| (m.id.as_str(), m)).collect();
+        let Some((first_id, rest_ids)) = req.ids.split_first() else {
+            return Err(Error::Invalid(
+                "merge requires at least 2 source memories".into(),
+            ));
+        };
         let first = by_id
-            .get(req.ids[0].as_str())
+            .get(first_id.as_str())
             .copied()
             .ok_or_else(|| Error::NotFound("memory".into()))?;
         let mut visibility = first.visibility.clone();
-        for id in &req.ids[1..] {
+        for id in rest_ids {
             let src = by_id
                 .get(id.as_str())
                 .copied()
@@ -489,10 +494,13 @@ fn split_markdown_sections(text: &str) -> Vec<(String, String)> {
     for line in text.lines() {
         if let Some(heading) = line.strip_prefix("## ") {
             if !current_body.trim().is_empty() {
-                sections.push((current_title.clone(), current_body.clone()));
+                let title = std::mem::replace(&mut current_title, heading.trim().to_string());
+                let body = std::mem::take(&mut current_body);
+                sections.push((title, body));
+            } else {
+                current_title = heading.trim().to_string();
+                current_body.clear();
             }
-            current_title = heading.trim().to_string();
-            current_body = String::new();
         } else {
             current_body.push_str(line);
             current_body.push('\n');

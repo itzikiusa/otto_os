@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createRafCoalescer } from '../lib/rafCoalesce';
   import { isTopNavigation } from '../lib/workspaceLooks';
   import { rowMenu } from '../lib/rowMenu';
   // Collapsed 44px icon rail (⌘1 expands to the Navigator), in the
@@ -75,9 +76,10 @@
     const el = listEl;
     if (!el) return;
     syncScrollMasks();
-    const ro = new ResizeObserver(syncScrollMasks);
+    const scheduleMasks = createRafCoalescer(syncScrollMasks);
+    const ro = new ResizeObserver(scheduleMasks);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => { scheduleMasks.cancel(); ro.disconnect(); };
   });
   $effect(() => {
     void router.parts.join('/');
@@ -126,6 +128,8 @@
     return { shown: modules.slice(0, count), more: [...modules.slice(count), ...split.more] };
   });
 
+  let focusHeadingRaf = 0;
+  $effect(() => () => { if (focusHeadingRaf) { cancelAnimationFrame(focusHeadingRaf); focusHeadingRaf = 0; } });
   function openCustomizeSidebar(): void {
     ui.sidebarEditMode = true;
     if (viewport.isTablet) viewport.toggleTabletRail(true);
@@ -138,7 +142,10 @@
       return true;
     };
     void tick().then(() => {
-      if (!focusHeading()) requestAnimationFrame(() => void focusHeading());
+      if (!focusHeading()) {
+        if (focusHeadingRaf) cancelAnimationFrame(focusHeadingRaf);
+        focusHeadingRaf = requestAnimationFrame(() => { focusHeadingRaf = 0; void focusHeading(); });
+      }
     });
   }
 

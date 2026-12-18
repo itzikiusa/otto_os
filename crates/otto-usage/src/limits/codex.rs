@@ -240,13 +240,17 @@ pub(crate) fn schedule_refresh(
 /// Refresh subscription-profile Codex homes concurrently,
 /// respecting the same TTL, single-flight, and bounded inline wait rules.
 pub(crate) async fn refresh_homes(program: &str, homes: &[PathBuf], force: bool) {
-    let mut handles = Vec::new();
-    let mut seen = Vec::new();
+    let mut handles = Vec::with_capacity(homes.len());
+    let mut seen: std::collections::HashSet<&std::path::Path> =
+        std::collections::HashSet::with_capacity(homes.len());
     for home in homes {
-        if !home.is_dir() || seen.iter().any(|p| p == home) {
+        if !seen.insert(home.as_path()) {
             continue;
         }
-        seen.push(home.clone());
+        let is_dir = tokio::fs::metadata(home).await.is_ok_and(|m| m.is_dir());
+        if !is_dir {
+            continue;
+        }
         if let Some((rx, _)) = schedule_refresh(program.to_string(), home.clone(), force, true) {
             handles.push(rx);
         }

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { createRafCoalescer } from '../../lib/rafCoalesce';
+  import { getDateTimeFormat } from '../../lib/intlCache';
   // Outputs — the artifacts an agent session produced (files written, PRs,
   // images, reports, URLs) folded from its transcript, with inline preview,
   // copy content and download actions.
@@ -10,6 +12,7 @@
   import { authedBlobUrl, authedText } from '../../lib/api/client';
   import { renderNote } from '../../lib/render/markdown';
   import { toasts } from '../../lib/toast.svelte';
+  import { downloadBlob } from '../../lib/downloadBlob';
   import { rel } from '../../lib/stores/now.svelte';
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -213,16 +216,10 @@
 
   function downloadRaw(a: Artifact): void {
     if (!preview?.raw) return;
-    const blob = new Blob([preview.raw], { type: preview.mime ?? 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = downloadName(a);
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadBlob(new Blob([preview.raw], { type: preview.mime ?? 'text/plain;charset=utf-8' }), downloadName(a));
   }
 
-  const OUTPUT_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const OUTPUT_FULL_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   function absTime(iso: string | null): string {
     if (!iso) return '';
     const d = new Date(iso);
@@ -247,12 +244,13 @@
       event.stopPropagation();
     };
     node.addEventListener('keydown', onKey);
-    const resize = new ResizeObserver(update);
-    const content = new MutationObserver(update);
+    const scheduleUpdate = createRafCoalescer(update);
+    const resize = new ResizeObserver(scheduleUpdate);
+    const content = new MutationObserver(scheduleUpdate);
     resize.observe(node);
     content.observe(node, { childList: true, subtree: true, characterData: true });
     update();
-    return { destroy() { resize.disconnect(); content.disconnect(); node.removeEventListener('keydown', onKey); } };
+    return { destroy() { scheduleUpdate.cancel(); resize.disconnect(); content.disconnect(); node.removeEventListener('keydown', onKey); } };
   }
 
   function downloadName(a: Artifact): string {

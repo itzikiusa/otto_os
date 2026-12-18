@@ -36,6 +36,21 @@ pub enum Rule {
     Agent,
 }
 
+impl Rule {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Parallel => "parallel",
+            Self::GitCheckout => "git_checkout",
+            Self::GoGatesScript => "go_gates_script",
+            Self::StepTimeout => "step_timeout",
+            Self::SingleRepoSkip => "single_repo_skip",
+            Self::PostReviewComments => "post_review_comments",
+            Self::ReviewDeclaredLenses => "review_declared_lenses",
+            Self::Agent => "agent",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
@@ -171,14 +186,20 @@ pub fn apply(
         ..*opts
     };
     let built = build(&wf.graph, history, &opts);
+    let applied: std::collections::HashSet<&str> =
+        built.applied.iter().map(String::as_str).collect();
     for id in change_ids {
-        if built.applied.iter().any(|a| a == id) {
+        if applied.contains(id.as_str()) {
             continue;
         }
         let why = built
             .not_offered
             .iter()
-            .find(|n| change_id(n.rule, &n.nodes[0]) == *id)
+            .find(|n| {
+                n.nodes
+                    .first()
+                    .is_some_and(|node| change_id(n.rule, node) == *id)
+            })
             .map_or("it no longer applies to this version", |n| {
                 n.reason.as_str()
             });
@@ -189,20 +210,17 @@ pub fn apply(
 
 /// The version note: "Optimized by <user>: <change titles>".
 pub fn version_note(user: &str, changes: &[OptimizeChange], change_ids: &[String]) -> String {
+    let selected: HashSet<&str> = change_ids.iter().map(String::as_str).collect();
     let titles: Vec<&str> = changes
         .iter()
-        .filter(|c| change_ids.contains(&c.id))
+        .filter(|c| selected.contains(c.id.as_str()))
         .map(|c| c.title.as_str())
         .collect();
     format!("Optimized by {user}: {}", titles.join("; "))
 }
 
 fn change_id(rule: Rule, node: &str) -> String {
-    let r = serde_json::to_value(rule).ok();
-    format!(
-        "{}:{node}",
-        r.as_ref().and_then(Value::as_str).unwrap_or_default()
-    )
+    format!("{}:{node}", rule.as_str())
 }
 
 // ---------------------------------------------------------------- rules --
@@ -295,12 +313,13 @@ fn outward(n: &WorkflowNode) -> bool {
     match n.kind.as_str() {
         "agent_prompt" => {
             let p = prompt(n);
-            mutating_tools()
+            mutating_tools().iter().any(|t| {
+                has_word(&p, t)
+                    || p.match_indices("otto_")
+                        .any(|(idx, _)| p[idx + 5..].starts_with(t.as_str()))
+            }) || ["curl", "wget", "gh", "otto_mcp_token"]
                 .iter()
-                .any(|t| has_word(&p, t) || p.contains(&format!("otto_{t}")))
-                || ["curl", "wget", "gh", "otto_mcp_token"]
-                    .iter()
-                    .any(|w| has_word(&p, w))
+                .any(|w| has_word(&p, w))
                 || p.contains("git push")
                 || p.contains("127.0.0.1:7700")
                 || skills(n)
@@ -1592,17 +1611,76 @@ fn io(n: &WorkflowNode) -> Io {
     io
 }
 
-/// `*`-glob match either way (a reader's `jira-*.md` meets a writer's).
-fn glob_eq(a: &str, b: &str) -> bool {
-    fn m(p: &[u8], s: &[u8]) -> bool {
-        match (p.first(), s.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => m(&p[1..], s) || (!s.is_empty() && m(p, &s[1..])),
-            (Some(x), Some(y)) if x.eq_ignore_ascii_case(y) => m(&p[1..], &s[1..]),
-            _ => false,
+/// Iterative O(P * S) wildcard (`*`) ASCII-case-insensitive matcher (replaces
+/// exponential O(2^N) recursive backtracking).
+fn glob_match_bytes(p: &[u8], s: &[u8]) -> bool {
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+    while si < s.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            // Collapse consecutive `*` so repeated wildcards never waste steps.
+            while pi < p.len() && p[pi] == b'*' {
+                pi += 1;
+            }
+            if pi == p.len() {
+                return true;
+            }
+            star_pi = Some(pi);
+            star_si = si;
+        } else if pi < p.len() && p[pi].eq_ignore_ascii_case(&s[si]) {
+            pi += 1;
+            si += 1;
+        } else if let Some(sp) = star_pi {
+            star_si += 1;
+            si = star_si;
+            pi = sp;
+        } else {
+            return false;
         }
     }
-    m(a.as_bytes(), b.as_bytes()) || m(b.as_bytes(), a.as_bytes())
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Exact polynomial-time `*`-glob language intersection (ASCII case-insensitive):
+/// returns `true` iff there exists at least one byte string matched by both `a`
+/// and `b`.
+///
+/// - Neither has `*`: O(N) case-insensitive equality.
+/// - Exactly one has `*`: O(P * S) iterative matcher (`glob_match_bytes`).
+/// - Both have `*`: O(|a| + |b|) exact prefix/suffix compatibility check (since
+///   each pattern contains at least one `*`, any compatible prefix/suffix pair
+///   has a witness `max_prefix + mids(a) + mids(b) + max_suffix`).
+fn globs_intersect(a: &[u8], b: &[u8]) -> bool {
+    let a_first = a.iter().position(|&c| c == b'*');
+    let b_first = b.iter().position(|&c| c == b'*');
+    match (a_first, b_first) {
+        (None, None) => a.eq_ignore_ascii_case(b),
+        (Some(_), None) => glob_match_bytes(a, b),
+        (None, Some(_)) => glob_match_bytes(b, a),
+        (Some(af), Some(bf)) => {
+            let ap = &a[..af];
+            let bp = &b[..bf];
+            let p_len = ap.len().min(bp.len());
+            if !ap[..p_len].eq_ignore_ascii_case(&bp[..p_len]) {
+                return false;
+            }
+            let al = a.iter().rposition(|&c| c == b'*').unwrap_or(af);
+            let bl = b.iter().rposition(|&c| c == b'*').unwrap_or(bf);
+            let asuf = &a[al + 1..];
+            let bsuf = &b[bl + 1..];
+            let s_len = asuf.len().min(bsuf.len());
+            asuf[asuf.len() - s_len..].eq_ignore_ascii_case(&bsuf[bsuf.len() - s_len..])
+        }
+    }
+}
+
+/// `*`-glob intersection (a reader's `reports/*.md` meets a writer's `*/summary.md`).
+fn glob_eq(a: &str, b: &str) -> bool {
+    globs_intersect(a.as_bytes(), b.as_bytes())
 }
 
 /// Precompute every node's [`Io`] once per graph so `detect`, `parallel_deps`,

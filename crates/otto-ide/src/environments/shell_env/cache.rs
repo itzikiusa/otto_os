@@ -6,13 +6,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 pub(super) const SHELL_ENV_CACHE_FILENAME: &str = "ide-shell-env-cache.json";
 const CACHE_SCHEMA_VERSION: u32 = 1;
@@ -126,8 +124,9 @@ pub(super) fn load_cached_shell_env(
     cache_path: &Path,
     expected_fp: &str,
 ) -> Option<CachedShellEnvDisk> {
-    let raw = fs::read(cache_path).ok()?;
-    let mut disk: CachedShellEnvDisk = serde_json::from_slice(&raw).ok()?;
+    let file = fs::File::open(cache_path).ok()?;
+    let mut disk: CachedShellEnvDisk =
+        serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
     if disk.version != CACHE_SCHEMA_VERSION || disk.fingerprint != expected_fp {
         return None;
     }
@@ -136,39 +135,7 @@ pub(super) fn load_cached_shell_env(
 }
 
 pub(super) fn save_cached_shell_env(cache_path: &Path, disk: &CachedShellEnvDisk) {
-    let Some(parent) = cache_path.parent() else {
-        return;
-    };
-    if fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let Ok(bytes) = serde_json::to_vec(disk) else {
-        return;
-    };
-    let nonce = Uuid::new_v4().simple().to_string();
-    let file_name = cache_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(SHELL_ENV_CACHE_FILENAME);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{nonce}"));
-    let write_res = {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        opts.open(&tmp_path)
-            .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.flush()))
-    };
-    if write_res.is_ok() {
-        if fs::rename(&tmp_path, cache_path).is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-    } else {
-        let _ = fs::remove_file(&tmp_path);
-    }
+    let _ = otto_core::fs_atomic::write_atomic_json(cache_path, disk, Some(0o600));
 }
 
 #[cfg(test)]

@@ -260,7 +260,9 @@ export class RoomMediaClient {
       this.ownSource = null;
       this.geometry = new CaptureGeometry(settings.width ?? 1920, settings.height ?? 1080);
       if (this.geometryTimer) clearInterval(this.geometryTimer);
-      this.geometryTimer = setInterval(() => this.checkGeometry(), 500);
+      this.geometryTimer = setInterval(() => {
+        if (typeof document === 'undefined' || !document.hidden) this.checkGeometry();
+      }, 500);
       this.send({ type: 'start_present', title: track.label?.slice(0, 120) || 'Shared screen', width: Math.min(8192, settings.width ?? 1920), height: Math.min(8192, settings.height ?? 1080) });
       if (this.captureDeadline) clearTimeout(this.captureDeadline);
       this.captureDeadline = setTimeout(() => { if (!this.ownSource && this.screen.value) {
@@ -300,7 +302,8 @@ export class RoomMediaClient {
       for (const peer of this.peers.values()) try { peer.pc.setConfiguration(this.rtc); } catch { this.closePeer(peer.id); }
       if (this.iceRefresh) clearTimeout(this.iceRefresh);
       const remaining = Date.parse(event.expires_at) - Date.now() - 60_000;
-      this.iceRefresh = setTimeout(() => this.send({ type: 'request_ice' }), Math.max(30_000, Math.min(remaining, 30 * 60_000)));
+      const delayMs = Number.isFinite(remaining) ? Math.max(30_000, Math.min(remaining, 30 * 60_000)) : 30 * 60_000;
+      this.iceRefresh = setTimeout(() => this.send({ type: 'request_ice' }), delayMs);
       this.mediaRev++; this.emit(); this.schedule(); return;
     }
     if (event.type === 'subscription' && this.isHost) {

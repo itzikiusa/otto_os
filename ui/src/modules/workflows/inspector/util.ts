@@ -1,6 +1,7 @@
 // Node-inspector helpers (pure): read a node's params for the per-kind forms,
 // and build the next value a form writes back through the page's `onParam`.
 // Split out of WorkflowsPage.svelte with the forms (inspector/<kind>.svelte).
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 import type { BrokerCluster, Connection, IssueAccount, TopicSummary, WorkflowNode } from '../../../lib/api/types';
 import type { ProductStory } from '../../../lib/api/types/product';
 import { AUTO_VERTICAL_ENGINES } from '../../../lib/db-view-prefs.ts';
@@ -68,11 +69,7 @@ export function withParam(current: unknown, field: string, value: unknown): Para
 /** A JSON field's typed text: the parsed value, or the raw string while it
  *  isn't valid JSON (the user sees what they typed; the engine rejects it on run). */
 export function jsonValue(raw: string): unknown {
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return raw;
-  }
+  return safeJsonParse(raw, raw);
 }
 
 /** One-per-line text → string[] (blank lines dropped; none → removed). */

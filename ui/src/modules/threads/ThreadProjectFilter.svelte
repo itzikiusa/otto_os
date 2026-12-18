@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // The sidebar's project filter (T3): "Search projects…", "Group by project"
   // (folders instead of one inbox list, remembered here), All projects, then
   // each project with a check (multi-select), a pin star and a ⚙ for the
@@ -29,6 +30,7 @@
   let searchEl = $state<HTMLInputElement | null>(null);
   let pos = $state<AnchorPlacement>({ top: -9999, left: 0, maxH: 420 });
 
+  const projectFilterSet = $derived(new Set(threads.projectFilters));
   const shown = $derived.by(() => {
     const q = query.trim().toLowerCase();
     const list = q ? projects.filter((p) => `${p.label} ${p.cwd}`.toLowerCase().includes(q)) : [...projects];
@@ -98,7 +100,7 @@
       const cur = rows.indexOf(document.activeElement as HTMLButtonElement);
       const next = cur < 0 ? (e.key === 'ArrowDown' ? 0 : rows.length - 1) : (cur + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length;
       rows[next]?.focus();
-    } else if (e.key === 'Enter' && document.activeElement === searchEl && shown.length > 0) {
+    } else if (e.key === 'Enter' && !isImeComposing(e) && document.activeElement === searchEl && shown.length > 0) {
       e.preventDefault();
       threads.toggleProjectFilter(shown[0].key);
     }
@@ -144,7 +146,7 @@
       <span class="pf-name">All projects</span>
     </button>
     {#each shown as p (p.key)}
-      {@const on = threads.projectFilters.includes(p.key)}
+      {@const on = projectFilterSet.has(p.key)}
       {@const pinned = threads.isProjectPinned(p.key)}
       <div class="pf-rowwrap reveal-host">
         <button type="button" class="pf-row" aria-pressed={on} title={p.cwd} onclick={() => threads.toggleProjectFilter(p.key)}>

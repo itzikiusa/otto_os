@@ -1,6 +1,7 @@
 // Export a coding-agent conversation transcript as clean, paste-ready Markdown.
 
 import { copyWithToast } from '../../../lib/clipboard';
+import { downloadBlob } from '../../../lib/downloadBlob';
 import { fetchTranscript } from '../../../lib/stores/transcript.svelte';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
@@ -34,15 +35,7 @@ export function downloadLoadedTranscriptMarkdown(opts: ExportTranscriptOptions):
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 60) || 'transcript';
-  const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${slug}.md`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadBlob(new Blob([md], { type: 'text/markdown;charset=utf-8' }), `${slug}.md`);
   toasts.info('Exported', `${slug}.md`);
   return true;
 }

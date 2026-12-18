@@ -16,7 +16,7 @@ pub mod zip_jdk;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -344,9 +344,10 @@ pub fn parse_pom_module_scoped(
 
     let mut submodules = Vec::new();
     if let Some(mods_block) = extract_first_tag_block(&header, "modules") {
-        static RE_MOD: OnceLock<Regex> = OnceLock::new();
-        let mod_re =
-            RE_MOD.get_or_init(|| Regex::new(r"<module>\s*([^<\s]+)\s*</module>").unwrap());
+        static RE_MOD: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"<module>\s*([^<\s]+)\s*</module>").expect("valid static regex")
+        });
+        let mod_re = &*RE_MOD;
         for cap in mod_re.captures_iter(mods_block) {
             submodules.push(cap[1].trim().to_string());
         }
@@ -354,8 +355,10 @@ pub fn parse_pom_module_scoped(
 
     let without_dm = remove_all_tag_blocks(&stripped, "dependencyManagement");
     let mut dependencies = Vec::new();
-    static RE_DEP: OnceLock<Regex> = OnceLock::new();
-    let dep_re = RE_DEP.get_or_init(|| Regex::new(r"(?s)<dependency>(.*?)</dependency>").unwrap());
+    static RE_DEP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)<dependency>(.*?)</dependency>").expect("valid static regex")
+    });
+    let dep_re = &*RE_DEP;
     for cap in dep_re.captures_iter(&without_dm) {
         let body = &cap[1];
         let body_no_excl = remove_all_tag_blocks(body, "exclusions");
@@ -425,10 +428,11 @@ pub fn parse_pom_properties_scoped(
 }
 
 fn extract_kv_tags(block: &str, out: &mut HashMap<String, String>) {
-    static RE_KV: OnceLock<Regex> = OnceLock::new();
-    let re = RE_KV.get_or_init(|| {
-        Regex::new(r"<([A-Za-z0-9_.-]+)>\s*([^<]*?)\s*</([A-Za-z0-9_.-]+)>").unwrap()
+    static RE_KV: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"<([A-Za-z0-9_.-]+)>\s*([^<]*?)\s*</([A-Za-z0-9_.-]+)>")
+            .expect("valid static regex")
     });
+    let re = &*RE_KV;
     for cap in re.captures_iter(block) {
         if cap[1] == cap[3] {
             out.insert(cap[1].to_string(), cap[2].trim().to_string());
@@ -456,14 +460,23 @@ pub fn resolve_pom_props(val: &str, props: &HashMap<String, String>) -> String {
 }
 
 fn parse_gradle_module(dir: &Path, raw: &str) -> WorkspaceJavaModule {
-    static RE_GROUP: OnceLock<Regex> = OnceLock::new();
-    static RE_VER: OnceLock<Regex> = OnceLock::new();
-    static RE_COORD: OnceLock<Regex> = OnceLock::new();
-    static RE_PROJ: OnceLock<Regex> = OnceLock::new();
-    let group_re =
-        RE_GROUP.get_or_init(|| Regex::new(r#"(?m)^\s*group\s*=?\s*['"]([^'"]+)['"]"#).unwrap());
-    let ver_re =
-        RE_VER.get_or_init(|| Regex::new(r#"(?m)^\s*version\s*=?\s*['"]([^'"]+)['"]"#).unwrap());
+    static RE_GROUP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)^\s*group\s*=?\s*['"]([^'"]+)['"]"#).expect("valid static regex")
+    });
+    static RE_VER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)^\s*version\s*=?\s*['"]([^'"]+)['"]"#).expect("valid static regex")
+    });
+    static RE_COORD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?:implementation|api|compileOnly|runtimeOnly|testImplementation)\s*\(?\s*['"]([^:'"]+):([^:'"]+)(?::([^'"]+))?['"]"#,
+        )
+        .expect("valid static regex")
+    });
+    static RE_PROJ: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"project\s*\(\s*['"]:([^'"]+)['"]\s*\)"#).expect("valid static regex")
+    });
+    let group_re = &*RE_GROUP;
+    let ver_re = &*RE_VER;
     let group_id = group_re
         .captures(raw)
         .map(|c| c[1].trim().to_string())
@@ -479,12 +492,7 @@ fn parse_gradle_module(dir: &Path, raw: &str) -> WorkspaceJavaModule {
         .to_string();
 
     let mut dependencies = Vec::new();
-    let coord_re = RE_COORD.get_or_init(|| {
-        Regex::new(
-            r#"(?:implementation|api|compileOnly|runtimeOnly|testImplementation)\s*\(?\s*['"]([^:'"]+):([^:'"]+)(?::([^'"]+))?['"]"#,
-        )
-        .unwrap()
-    });
+    let coord_re = &*RE_COORD;
     for cap in coord_re.captures_iter(raw) {
         dependencies.push(JavaDepCoord {
             group_id: cap[1].to_string(),
@@ -492,8 +500,7 @@ fn parse_gradle_module(dir: &Path, raw: &str) -> WorkspaceJavaModule {
             version: cap.get(3).map(|m| m.as_str().to_string()),
         });
     }
-    let proj_re =
-        RE_PROJ.get_or_init(|| Regex::new(r#"project\s*\(\s*['"]:([^'"]+)['"]\s*\)"#).unwrap());
+    let proj_re = &*RE_PROJ;
     for cap in proj_re.captures_iter(raw) {
         let sub = cap[1].rsplit(':').next().unwrap_or(&cap[1]).to_string();
         dependencies.push(JavaDepCoord {
@@ -524,8 +531,9 @@ pub fn strip_xml_comments(xml: &str) -> String {
     if !xml.contains("<!--") {
         return xml.to_string();
     }
-    static RE_XML_COMMENT: OnceLock<Regex> = OnceLock::new();
-    let re = RE_XML_COMMENT.get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+    static RE_XML_COMMENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").expect("valid static regex"));
+    let re = &*RE_XML_COMMENT;
     re.replace_all(xml, |caps: &regex::Captures<'_>| {
         caps[0]
             .chars()

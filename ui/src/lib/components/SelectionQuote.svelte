@@ -4,6 +4,7 @@
   // `onquote` and clears it. Fixed-positioned above the selection and clamped
   // into the viewport (RTL-aware, tracks scroll/resize).
   import Icon from './Icon.svelte';
+  import { effectiveCssZoom } from '../anchorPlace';
   import { placeSelectionQuote } from '../quote/quote';
 
   interface Props {
@@ -13,7 +14,7 @@
   }
   let { root, within, onquote }: Props = $props();
 
-  let pick = $state<{ text: string; top: number; inlineStart: number } | null>(null);
+  let pick = $state.raw<{ text: string; top: number; inlineStart: number } | null>(null);
 
   function read(): void {
     const sel = typeof window === 'undefined' ? null : window.getSelection();
@@ -38,8 +39,13 @@
       pick = null;
       return;
     }
+    const z = effectiveCssZoom(root);
     const rtl = document.documentElement.dir === 'rtl';
-    const pos = placeSelectionQuote(r, { width: window.innerWidth, height: window.innerHeight }, rtl);
+    const pos = placeSelectionQuote(
+      { top: r.top / z, left: r.left / z, width: r.width / z },
+      { width: window.innerWidth / z, height: window.innerHeight / z },
+      rtl,
+    );
     pick = { text, top: pos.top, inlineStart: pos.inlineStart };
   }
 

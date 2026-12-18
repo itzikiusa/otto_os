@@ -8,6 +8,7 @@
 </script>
 
 <script lang="ts">
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { onTabKey } from './tabKeys';
   import LoadState from '../../lib/components/LoadState.svelte';
   // Compare two versions — of this artifact, or this artifact against a
@@ -50,9 +51,9 @@
   // Version lists per artifact (for the pickers), paged with independent error
   // state + retry (Codex UX #91 & #92) and a direct seq fallback for old versions.
   const VERSION_PAGE_SIZE = 200;
-  let versionsOf = $state<Record<string, DesignVersion[]>>({});
-  let versionsTotalOf = $state<Record<string, number | null>>({});
-  let versionsErrorOf = $state<Record<string, string | null>>({});
+  let versionsOf = $state.raw<Record<string, DesignVersion[]>>({});
+  let versionsTotalOf = $state.raw<Record<string, number | null>>({});
+  let versionsErrorOf = $state.raw<Record<string, string | null>>({});
   let versionsLoading = $state<ReadonlySet<string>>(new Set());
   const inFlightVersions = new Set<string>();
 
@@ -110,8 +111,8 @@
     seq: number | null;
     error: string | null;
   }
-  let loadedL = $state<Loaded | null>(null);
-  let loadedR = $state<Loaded | null>(null);
+  let loadedL = $state.raw<Loaded | null>(null);
+  let loadedR = $state.raw<Loaded | null>(null);
   /** Bumped by Retry: a side that failed loads again. */
   let retry = $state(0);
 
@@ -167,11 +168,8 @@
   function pretty(format: string, t: string | null): string {
     if (t == null) return '';
     if (!isJsonFormat(format)) return t;
-    try {
-      return JSON.stringify(JSON.parse(t), null, 2);
-    } catch {
-      return t;
-    }
+    const parsed = safeJsonParseResult(t);
+    return parsed.ok ? JSON.stringify(parsed.value, null, 2) : t;
   }
 
   function seqOf(side: CompareSide, loaded: Loaded | null): number | null {

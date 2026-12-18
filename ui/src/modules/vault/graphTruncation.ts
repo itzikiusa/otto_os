@@ -1,11 +1,12 @@
+import { formatNumber, getCollator, getNumberFormat } from '../../lib/intlCache.ts';
 // The graph status line when the server left nodes or links out: a local
 // graph keeps the nearest 300 notes / 1,500 links, the full graph keeps an
 // edge budget. Say how much is shown instead of silently drawing a part.
 import type { VaultGraphPayload } from '../../lib/api/types';
 
 /** Cached locale formatters shared by Vault graph/note views (zero per-render Intl churn). */
-export const VAULT_COLLATOR = new Intl.Collator();
-export const VAULT_INT_FMT = new Intl.NumberFormat();
+export const VAULT_COLLATOR = getCollator();
+export const VAULT_INT_FMT = getNumberFormat();
 
 export interface TruncationNote {
   label: string;
@@ -73,7 +74,7 @@ export function buildCsrAdjacency(
 
 export function truncationNote(p: Counted): TruncationNote | null {
   if (!p.truncated) return null;
-  const n = (x: number) => x.toLocaleString();
+  const n = (x: number) => formatNumber(x);
   if (p.total_nodes != null) {
     return {
       label: `Showing ${n(p.paths.length)} of ${n(p.total_nodes)}+ notes`,

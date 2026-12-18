@@ -57,10 +57,14 @@ export function computeNotebookWindow(
   endIdx = Math.min(n, endIdx + NB_OVERSCAN_CELLS);
 
   const pinSet = new Set<number>();
-  for (const pid of pinnedIds) {
-    if (!pid) continue;
-    const idx = cellIds.indexOf(pid);
-    if (idx >= 0) pinSet.add(idx);
+  if (pinnedIds.length > 0) {
+    const indexById = new Map<string, number>();
+    for (let i = 0; i < cellIds.length; i++) indexById.set(cellIds[i], i);
+    for (const pid of pinnedIds) {
+      if (!pid) continue;
+      const idx = indexById.get(pid);
+      if (idx !== undefined) pinSet.add(idx);
+    }
   }
 
   // Pinned cells outside the window are rendered, so the spacers leave out their height.

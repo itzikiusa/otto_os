@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // The per-finding action bar for the Findings workflow board: the two headline
   // actions (ask an agent to fix / verify resolved) inline, and everything else
   // (jira / false-positive / require-approval / repo-rule / regression-test,
@@ -398,7 +399,7 @@
       aria-label="Project or team key"
       bind:value={jiraKey}
       onkeydown={(e) => {
-        if (e.key === 'Enter') void submitJira();
+        if (e.key === 'Enter' && !isImeComposing(e)) void submitJira();
         if (e.key === 'Escape') cancelJira();
       }}
     />

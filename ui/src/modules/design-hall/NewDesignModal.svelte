@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { getCollator } from '../../lib/intlCache';
   import { announceShown } from '../../lib/announce.svelte';
+  const DESIGN_COLLATOR = getCollator();
   import { radioKey } from '../../lib/radioKey';
   // "New design" sheet: title, studio (+ format where a studio has several),
   // an optional starter template, the project to file it in and the story it
@@ -64,7 +66,7 @@
   const formats = $derived(studioInfo(studio).formats);
   const templates = $derived(templatesFor(format));
   const stories = $derived(
-    Object.values(library.stories).sort((a, b) => a.source_key.localeCompare(b.source_key)),
+    Object.values(library.stories).sort((a, b) => DESIGN_COLLATOR.compare(a.source_key, b.source_key)),
   );
   const storyOf = $derived(stories.find((s) => s.id === storyId));
 

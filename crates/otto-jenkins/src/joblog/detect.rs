@@ -315,15 +315,15 @@ impl Detect<'_> {
             if len < 2 {
                 return None;
             }
-            let mut order: Vec<String> = Vec::new();
-            let mut steps: BTreeMap<String, Value> = BTreeMap::new();
+            let mut order: Vec<&str> = Vec::new();
+            let mut steps: BTreeMap<&str, Value> = BTreeMap::new();
             let mut image: Option<String> = None;
             for (k, s) in self.l[i..i + len].iter().enumerate() {
                 let s = s.trim_start();
                 let (id, rest) = s.split_once(' ').unwrap_or((s, ""));
                 let n = self.line_no(i + k);
-                let st = steps.entry(id.to_string()).or_insert_with(|| {
-                    order.push(id.to_string());
+                let st = steps.entry(id).or_insert_with(|| {
+                    order.push(id);
                     json!({ "id": id.trim_start_matches('#'), "name": "", "instruction": "", "cached": false, "done": false, "error": false, "lines": [n, n + 1] })
                 });
                 st["lines"][1] = (n + 1).into();
@@ -448,7 +448,9 @@ impl Detect<'_> {
         for s in &self.l[i..i + len] {
             let s = s.trim_start();
             if let Some(st) = layer_state(s) {
-                ids.insert(&s[..12]);
+                if let Some(id) = s.get(..12) {
+                    ids.insert(id);
+                }
                 match st {
                     "Pushed" => pushed += 1,
                     "Pull complete" => pulled += 1,
@@ -751,11 +753,15 @@ impl Detect<'_> {
     fn table(&self, i: usize) -> Option<(usize, Part)> {
         let h = self.l[i].as_str();
         let starts = header_columns(h)?;
+        let last_start = starts.last().copied().unwrap_or(0);
         let fits = |s: &str| {
             !s.trim().is_empty()
-                && s.len() >= starts[starts.len() - 1]
+                && s.len() >= last_start
                 && starts[1..].iter().all(|&c| {
-                    s.is_char_boundary(c) && s.is_char_boundary(c - 1) && &s[c - 1..c] == " "
+                    c > 0
+                        && s.is_char_boundary(c)
+                        && s.is_char_boundary(c - 1)
+                        && &s[c - 1..c] == " "
                 })
         };
         let rows = self.run(i + 1, fits);
@@ -1286,10 +1292,9 @@ enum Front {
 /// Angular / Vite / webpack / esbuild output lines.
 fn frontend_line(line: &str) -> Option<Front> {
     let t = line.trim();
-    let low = t.to_ascii_lowercase();
-    if low.contains("chunk files") && t.contains('|')
-        || low.starts_with("initial total")
-        || low.starts_with("lazy chunk files")
+    if (crate::reads::contains_ascii_ci(t, "chunk files") && t.contains('|'))
+        || crate::reads::starts_with_ascii_ci(t, "initial total")
+        || crate::reads::starts_with_ascii_ci(t, "lazy chunk files")
     {
         return Some(Front::Header);
     }

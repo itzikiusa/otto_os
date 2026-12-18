@@ -328,20 +328,34 @@ async fn run_shell_bridge_loop(
                         }
                         bps_by_file.insert(canon, file_bps);
                         let encoded = encode_bp_list(&bps_by_file);
-                        let _ = write_ipc_file_0600(&ipc_dir, &bps_file, format!("{encoded}\n").as_bytes());
-                        if !started || paused.is_some() {
-                            let _ = cmd_pipe.write_all(format!("BPS{encoded}\n").as_bytes()).await;
+                        if let Err(e) = write_ipc_file_0600(&ipc_dir, &bps_file, format!("{encoded}\n").as_bytes()) {
+                            tracing::warn!(error = %e, "shell DAP: failed to write breakpoints IPC file");
                         }
-                        let _ = dap_out.send_response(req.seq, "setBreakpoints", Ok(Some(json!({ "breakpoints": ack })))).await;
+                        if !started || paused.is_some() {
+                            if let Err(e) = cmd_pipe.write_all(format!("BPS{encoded}\n").as_bytes()).await {
+                                tracing::warn!(error = %e, "shell DAP: failed to send BPS command to pipe");
+                            }
+                        }
+                        if let Err(e) = dap_out.send_response(req.seq, "setBreakpoints", Ok(Some(json!({ "breakpoints": ack })))).await {
+                            tracing::debug!(error = %e, "shell DAP: send setBreakpoints response failed");
+                        }
                     }
                     "configurationDone" => {
                         started = true;
-                        let _ = cmd_pipe.write_all(b"RUN|run\n").await;
-                        let _ = dap_out.send_response(req.seq, "configurationDone", Ok(Some(json!({})))).await;
+                        if let Err(e) = cmd_pipe.write_all(b"RUN|run\n").await {
+                            tracing::warn!(error = %e, "shell DAP: failed to send RUN command to pipe");
+                        }
+                        if let Err(e) = dap_out.send_response(req.seq, "configurationDone", Ok(Some(json!({})))).await {
+                            tracing::debug!(error = %e, "shell DAP: send configurationDone response failed");
+                        }
                     }
                     "pause" => {
-                        let _ = write_ipc_file_0600(&ipc_dir, &pause_file, b"1");
-                        let _ = dap_out.send_response(req.seq, "pause", Ok(Some(json!({})))).await;
+                        if let Err(e) = write_ipc_file_0600(&ipc_dir, &pause_file, b"1") {
+                            tracing::warn!(error = %e, "shell DAP: failed to write pause IPC file");
+                        }
+                        if let Err(e) = dap_out.send_response(req.seq, "pause", Ok(Some(json!({})))).await {
+                            tracing::debug!(error = %e, "shell DAP: send pause response failed");
+                        }
                     }
                     "threads" => {
                         let _ = dap_out.send_response(req.seq, "threads", Ok(Some(json!({
@@ -398,35 +412,59 @@ async fn run_shell_bridge_loop(
                                 expr.replace('\n', "; ")
                             };
                             pending_eval_seq = Some(req.seq);
-                            let _ = cmd_pipe.write_all(format!("EVAL|{eval_cmd}\n").as_bytes()).await;
-                        } else {
-                            let _ = dap_out.send_response(req.seq, "evaluate", Err("Shell is not paused".into())).await;
+                            if let Err(e) = cmd_pipe.write_all(format!("EVAL|{eval_cmd}\n").as_bytes()).await {
+                                tracing::warn!(error = %e, "shell DAP: failed to send EVAL command to pipe");
+                            }
+                        } else if let Err(e) = dap_out.send_response(req.seq, "evaluate", Err("Shell is not paused".into())).await {
+                            tracing::debug!(error = %e, "shell DAP: send evaluate error response failed");
                         }
                     }
                     "continue" => {
                         paused = None;
-                        let _ = cmd_pipe.write_all(b"CONT\n").await;
-                        let _ = dap_out.send_response(req.seq, "continue", Ok(Some(json!({ "allThreadsContinued": true })))).await;
+                        if let Err(e) = cmd_pipe.write_all(b"CONT\n").await {
+                            tracing::warn!(error = %e, "shell DAP: failed to send CONT command");
+                        }
+                        if let Err(e) = dap_out.send_response(req.seq, "continue", Ok(Some(json!({ "allThreadsContinued": true })))).await {
+                            tracing::debug!(error = %e, "shell DAP: send continue response failed");
+                        }
                     }
                     "next" => {
                         paused = None;
-                        let _ = cmd_pipe.write_all(b"NEXT\n").await;
-                        let _ = dap_out.send_response(req.seq, "next", Ok(Some(json!({})))).await;
+                        if let Err(e) = cmd_pipe.write_all(b"NEXT\n").await {
+                            tracing::warn!(error = %e, "shell DAP: failed to send NEXT command");
+                        }
+                        if let Err(e) = dap_out.send_response(req.seq, "next", Ok(Some(json!({})))).await {
+                            tracing::debug!(error = %e, "shell DAP: send next response failed");
+                        }
                     }
                     "stepIn" => {
                         paused = None;
-                        let _ = cmd_pipe.write_all(b"STEP\n").await;
-                        let _ = dap_out.send_response(req.seq, "stepIn", Ok(Some(json!({})))).await;
+                        if let Err(e) = cmd_pipe.write_all(b"STEP\n").await {
+                            tracing::warn!(error = %e, "shell DAP: failed to send STEP command");
+                        }
+                        if let Err(e) = dap_out.send_response(req.seq, "stepIn", Ok(Some(json!({})))).await {
+                            tracing::debug!(error = %e, "shell DAP: send stepIn response failed");
+                        }
                     }
                     "stepOut" => {
                         paused = None;
-                        let _ = cmd_pipe.write_all(b"OUT\n").await;
-                        let _ = dap_out.send_response(req.seq, "stepOut", Ok(Some(json!({})))).await;
+                        if let Err(e) = cmd_pipe.write_all(b"OUT\n").await {
+                            tracing::warn!(error = %e, "shell DAP: failed to send OUT command");
+                        }
+                        if let Err(e) = dap_out.send_response(req.seq, "stepOut", Ok(Some(json!({})))).await {
+                            tracing::debug!(error = %e, "shell DAP: send stepOut response failed");
+                        }
                     }
                     "terminate" | "disconnect" => {
-                        let _ = cmd_pipe.write_all(b"QUIT\n").await;
-                        let _ = dap_out.send_response(req.seq, &req.command, Ok(Some(json!({})))).await;
-                        let _ = dap_out.send_event("terminated", Some(json!({}))).await;
+                        if let Err(e) = cmd_pipe.write_all(b"QUIT\n").await {
+                            tracing::debug!(error = %e, "shell DAP: failed to send QUIT command");
+                        }
+                        if let Err(e) = dap_out.send_response(req.seq, &req.command, Ok(Some(json!({})))).await {
+                            tracing::debug!(error = %e, "shell DAP: send terminate response failed");
+                        }
+                        if let Err(e) = dap_out.send_event("terminated", Some(json!({}))).await {
+                            tracing::debug!(error = %e, "shell DAP: send terminated event failed");
+                        }
                         break;
                     }
                     other => {

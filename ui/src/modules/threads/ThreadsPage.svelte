@@ -531,7 +531,7 @@
       untrack(() => void ws.loadArchived(ws.archivedLoaded).catch(() => { /* The History fold owns Retry. */ }));
     } else if (ws.archivedLoaded) {
       if (threads.historyExpanded) historyView.archivePages = ws.archivedPages;
-      historyView.viewingArchive = threads.paneIds.some(id => ws.archivedSessions.some(s => s.id === id));
+      const paneSet = new Set(threads.paneIds); historyView.viewingArchive = ws.archivedSessions.some((s) => paneSet.has(s.id));
     }
   });
   const listEmpty = $derived(

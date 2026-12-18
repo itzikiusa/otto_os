@@ -35,6 +35,7 @@ use super::FrameworkSinkHit;
 use callee::{method_or, Callee};
 
 pub(crate) use sanitizers::{is_jsts_path_normalizer, jsts_sanitizer_mask};
+pub(crate) use sinks_extra::has_nested_quantifier_redos;
 pub(crate) use sinks_web::{match_jsts_assignment_sink, match_jsts_html_attr_sink};
 pub(crate) use sources::{
     is_jsts_source_call, is_jsts_source_member, is_jsts_source_param,
@@ -243,6 +244,8 @@ pub(crate) fn match_jsts_sink(
         .or_else(|| sinks_web::redirect_sink(&c, m, args, raw_call_txt))
         .or_else(|| sinks_web::ssrf_sink(&c, m, raw_call_txt))
         .or_else(|| sinks_extra::crypto_sink(&c, m, args, raw_call_txt))
+        .or_else(|| sinks_extra::jwt_sink(&c, m, args, raw_call_txt))
+        .or_else(|| sinks_extra::redos_sink(&c, m, args, raw_call_txt))
         .or_else(|| sinks_extra::misc_sink(&c, m, raw_call_txt))
 }
 
@@ -407,13 +410,22 @@ const JSTS_SINK_TOKENS: &[&str] = &[
     "bent(",
     ".goto(",
     "WebSocket",
-    // crypto / deser / xml / xpath / ldap
+    // crypto / jwt / redos / prototype-pollution / deser / xml / xpath / ldap
     "createHash",
     "createCipher",
     "createDecipher",
     "CryptoJS",
     "cryptoJs",
     "cryptoJS",
+    "jwt.",
+    "jsonwebtoken",
+    "RegExp",
+    "+)",
+    "*)",
+    "__proto__",
+    "prototype",
+    "] =",
+    "]=",
     "unserialize",
     "FULL_SCHEMA",
     "xpath",

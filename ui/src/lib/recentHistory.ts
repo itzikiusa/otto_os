@@ -1,6 +1,7 @@
 // Device history contains navigation metadata only. A task visit points
 // back to an existing link, never a second copy of its label or contents.
 import { lsGet, lsRemove, lsSet } from './storage.ts';
+import { safeJsonParse } from './safeJson.ts';
 import { newId } from './id.ts';
 import { cleanTaskLink, linkIdentity, taskId, type TaskLink, type TaskScope } from './workspaceTasks.ts';
 
@@ -35,8 +36,8 @@ function clean(value: unknown): Visit | null {
 
 export function readHistory(scope: TaskScope): History {
   const out: History = { since: timestamp(Number(lsGet(cutoff(scope)))), hidden: {}, entries: [] };
-  try {
-    const source = JSON.parse(lsGet(recentKey(scope)) ?? '{}');
+  const source = safeJsonParse<{ since?: unknown; hidden?: Record<string, unknown>; entries?: { id?: unknown; visit?: unknown; at?: unknown }[] } | null>(lsGet(recentKey(scope)), null);
+  if (source && typeof source === 'object') {
     out.since = Math.max(out.since, timestamp(source?.since));
     for (const [key, at] of Object.entries(source?.hidden ?? {})) {
       if (/^(design|session|task):[a-zA-Z0-9_-]+$/.test(key) && timestamp(at)) out.hidden[key] = timestamp(at);
@@ -52,7 +53,7 @@ export function readHistory(scope: TaskScope): History {
       out.entries.push({ id: entry.id, at, visit });
       if (out.entries.length >= MAX_VISITS) break;
     }
-  } catch { /* a corrupt history never blocks opening Home */ }
+  }
   return out;
 }
 

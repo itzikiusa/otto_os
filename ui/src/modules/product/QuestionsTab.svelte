@@ -159,7 +159,7 @@
       await product.updateQuestion(id, req);
       if (!owns()) return false;
       if (req.status === 'answered' || req.status === 'discarded') {
-        selectedIds = new Set([...selectedIds].filter((key) => key !== id));
+        const nextSel = new Set(selectedIds); nextSel.delete(id); selectedIds = nextSel;
       }
       return true;
     } catch (e) {
@@ -211,7 +211,7 @@
     try {
       await product.deleteQuestion(q.id);
       if (!owns()) return;
-      selectedIds = new Set([...selectedIds].filter((id) => id !== q.id));
+      const nextSel = new Set(selectedIds); nextSel.delete(q.id); selectedIds = nextSel;
     } catch (e) {
       if (owns()) toastError('Couldn’t delete question', e);
     } finally {

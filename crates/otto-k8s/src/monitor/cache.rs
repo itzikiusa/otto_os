@@ -60,7 +60,7 @@ pub fn generation() -> u64 {
 }
 
 pub fn get_arc(key: &str, cycle: &str) -> Option<Arc<Value>> {
-    let m = map().lock().ok()?;
+    let m = map().lock().unwrap_or_else(|e| e.into_inner());
     let e = m.get(key)?;
     (e.stamp == cycle && e.at.elapsed() < MAX_AGE).then(|| e.value.clone())
 }
@@ -70,24 +70,23 @@ pub fn get(key: &str, cycle: &str) -> Option<Value> {
 }
 
 pub fn put_arc(key: String, cycle: &str, value: Arc<Value>) {
-    if let Ok(mut m) = map().lock() {
-        if m.len() >= CAP && !m.contains_key(&key) {
-            m.retain(|_, e| e.at.elapsed() < MAX_AGE);
-            if m.len() >= CAP {
-                if let Some(oldest) = m.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) {
-                    m.remove(&oldest);
-                }
+    let mut m = map().lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() >= CAP && !m.contains_key(&key) {
+        m.retain(|_, e| e.at.elapsed() < MAX_AGE);
+        if m.len() >= CAP {
+            if let Some(oldest) = m.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) {
+                m.remove(&oldest);
             }
         }
-        m.insert(
-            key,
-            Entry {
-                stamp: cycle.to_string(),
-                at: Instant::now(),
-                value,
-            },
-        );
     }
+    m.insert(
+        key,
+        Entry {
+            stamp: cycle.to_string(),
+            at: Instant::now(),
+            value,
+        },
+    );
 }
 
 pub fn put(key: String, cycle: &str, value: &Value) {
@@ -96,10 +95,10 @@ pub fn put(key: String, cycle: &str, value: &Value) {
 
 /// Fleet entry as a shared `Arc<Value>` (zero deep-clone on cache hits).
 pub fn get_fleet_arc(key: &str) -> Option<Arc<Value>> {
-    let m = map().lock().ok()?;
+    let m = map().lock().unwrap_or_else(|e| e.into_inner());
     let e = m.get(key)?;
     let age = e.at.elapsed();
-    let same_gen = e.stamp == generation().to_string();
+    let same_gen = e.stamp.parse::<u64>().ok() == Some(generation());
     (age < FLEET_FLOOR || (same_gen && age < MAX_AGE)).then(|| e.value.clone())
 }
 
@@ -133,35 +132,34 @@ fn closed_map() -> &'static Mutex<HashMap<String, Closed>> {
 
 /// A closed span's cached answer, while still inside its validity.
 pub fn get_closed(sql: &str) -> Option<Value> {
-    let m = closed_map().lock().ok()?;
+    let m = closed_map().lock().unwrap_or_else(|e| e.into_inner());
     let e = m.get(sql)?;
     (Instant::now() < e.until).then(|| (*e.value).clone())
 }
 
 /// Cache a closed span's answer for `ttl` (until the next bucket boundary).
 pub fn put_closed(sql: String, value: &Value, ttl: Duration) {
-    if let Ok(mut m) = closed_map().lock() {
-        if m.len() >= CAP && !m.contains_key(&sql) {
-            let now = Instant::now();
-            m.retain(|_, e| e.until > now);
-            if m.len() >= CAP {
-                if let Some(soonest) = m
-                    .iter()
-                    .min_by_key(|(_, e)| e.until)
-                    .map(|(k, _)| k.clone())
-                {
-                    m.remove(&soonest);
-                }
+    let mut m = closed_map().lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() >= CAP && !m.contains_key(&sql) {
+        let now = Instant::now();
+        m.retain(|_, e| e.until > now);
+        if m.len() >= CAP {
+            if let Some(soonest) = m
+                .iter()
+                .min_by_key(|(_, e)| e.until)
+                .map(|(k, _)| k.clone())
+            {
+                m.remove(&soonest);
             }
         }
-        m.insert(
-            sql,
-            Closed {
-                until: Instant::now() + ttl.min(MAX_AGE * 6),
-                value: Arc::new(value.clone()),
-            },
-        );
     }
+    m.insert(
+        sql,
+        Closed {
+            until: Instant::now() + ttl.min(MAX_AGE * 6),
+            value: Arc::new(value.clone()),
+        },
+    );
 }
 
 /// Wait for (then hold) the single flight for `key`. Re-check the cache

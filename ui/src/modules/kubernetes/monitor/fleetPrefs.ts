@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 import type { K8sFleetEventSort, K8sFleetGroup, K8sFleetSeriesBy, K8sFleetSortKey } from '../../../lib/api/types';
 import { WINDOWS, isWindow } from './monitor-util.ts';
 
@@ -26,7 +27,7 @@ export function loadFleetPrefs(): FleetPrefs {
   try {
     const raw = localStorage.getItem(LS);
     if (!raw) return d;
-    const o = JSON.parse(raw) as Partial<FleetPrefs>;
+    const o = safeJsonParseObject<Partial<FleetPrefs>>(raw, {});
     const str = (v: unknown): string => (typeof v === 'string' ? v : '');
     return {
       window: isWindow(str(o.window)) ? (o.window as FleetPrefs['window']) : d.window,

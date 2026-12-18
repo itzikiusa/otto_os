@@ -48,7 +48,7 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { untrack } from 'svelte'; import { getDateTimeFormat } from '../../lib/intlCache';
   import { announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
   import { plural } from '../../lib/plural';
@@ -63,6 +63,7 @@
   import { snapshotFromResponse } from './responseDiff';
   import { formatResponseTextSize, looksBinary, mimeOf } from './responseKind';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { isTouchFirst } from '../../lib/enterSends';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -101,7 +102,7 @@
   const failure = $derived(apiClient.lastError);
   /** Set when this tab shows a history entry's stored response (not a send). */
   const fromHistory = $derived(apiClient.responseFromHistory);
-  const RESP_HIST_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const RESP_HIST_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   function historyWhen(at: string): string { const d = new Date(at); return Number.isNaN(d.getTime()) ? at : RESP_HIST_FMT.format(d); }
   // ── Pretty-print: memoized + 1 MB auto ceiling (+ on-demand large format) ──
   let manualFormatted = $state.raw<{ body: string; parsed: unknown; pretty: string } | null>(null);
@@ -144,8 +145,8 @@
     const entry = getBodyCache(r);
     if (!entry.parsedOk) {
       entry.parsedOk = true;
-      try { entry.parsed = JSON.parse(r.body); }
-      catch { entry.parsed = undefined; }
+      const res = safeJsonParseResult(r.body);
+      entry.parsed = res.ok ? res.value : undefined;
       touchBodyCache(r, entry);
     }
     return entry.parsed;
@@ -163,12 +164,11 @@
     // Yield one macrotask so the "Formatting…" label paints before heavy work.
     setTimeout(() => {
       try {
-        const nextParsed = JSON.parse(targetBody);
+        const parsedRes = safeJsonParseResult(targetBody);
+        if (!parsedRes.ok) return void toasts.error('Couldn’t format JSON', 'The response isn’t valid JSON.');
         const { text: nextPretty } = safeReindentJson(targetBody);
-        if (resp?.body === targetBody) manualFormatted = { body: targetBody, parsed: nextParsed, pretty: nextPretty };
-      } catch {
-        toasts.error('Couldn’t format JSON', 'The response isn’t valid JSON.');
-      } finally {
+        if (resp?.body === targetBody) manualFormatted = { body: targetBody, parsed: parsedRes.value, pretty: nextPretty };
+      } catch { toasts.error('Couldn’t format JSON', 'The response isn’t valid JSON.'); } finally {
         formattingLarge = false;
       }
     }, 0);
@@ -493,7 +493,7 @@
       await apiClient.setAllowLocal(true);
       toasts.success('Private addresses allowed', 'Send the request again.');
     } catch (e) {
-      toasts.error('Couldn’t allow private addresses', e instanceof Error ? loadErrorText(e) : 'Only an admin can change it.');
+      toasts.error('Couldn’t allow private addresses', loadErrorText(e) || 'Only an admin can change it.');
     }
   }
 </script>

@@ -7,11 +7,15 @@ use otto_state::{ProductAnalysis, ProductLearning, ProductQuestion, ProductStory
 
 fn truncate(s: &str, n: usize) -> String {
     let s = s.trim();
-    if s.chars().count() <= n {
+    if s.char_indices().nth(n).is_none() {
         s.to_string()
     } else {
-        let t: String = s.chars().take(n.saturating_sub(1)).collect();
-        format!("{t}…")
+        let take = n.saturating_sub(1);
+        let end = s.char_indices().nth(take).map_or(s.len(), |(i, _)| i);
+        let mut out = String::with_capacity(end + '…'.len_utf8());
+        out.push_str(&s[..end]);
+        out.push('…');
+        out
     }
 }
 
@@ -71,18 +75,21 @@ pub fn from_learning(l: &ProductLearning) -> NewMemory {
     }
 }
 
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
 /// Classify a summary bullet into a memory `kind` by its leading marker.
 fn classify_line(line: &str) -> &'static str {
-    let l = line.to_lowercase();
-    if l.starts_with("decision") || l.starts_with("decided") {
+    if starts_with_ci(line, "decision") || starts_with_ci(line, "decided") {
         "decision"
-    } else if l.starts_with("constraint")
-        || l.starts_with("must ")
-        || l.starts_with("never ")
-        || l.starts_with("cannot ")
+    } else if starts_with_ci(line, "constraint")
+        || starts_with_ci(line, "must ")
+        || starts_with_ci(line, "never ")
+        || starts_with_ci(line, "cannot ")
     {
         "constraint"
-    } else if l.starts_with("requirement") || l.starts_with("require") {
+    } else if starts_with_ci(line, "requirement") || starts_with_ci(line, "require") {
         "requirement"
     } else {
         "fact"
@@ -98,9 +105,7 @@ pub fn from_analysis_summary(story_id: &str, a: &ProductAnalysis) -> Vec<NewMemo
                 .trim()
                 .trim_start_matches(['-', '*', '•', '#', ' '])
                 .trim();
-            if t.chars().count() < 8 {
-                return None;
-            }
+            t.chars().nth(7)?;
             let kind = classify_line(t);
             Some(NewMemory {
                 collection: "product".into(),

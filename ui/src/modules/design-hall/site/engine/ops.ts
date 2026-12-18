@@ -13,10 +13,11 @@
 import { itemDef, sectionDef } from './catalog';
 import { validateSite } from './validate';
 import { loadErrorText } from '../../../../lib/loadError.ts';
+import { safeJsonClone, safeJsonParseResult } from '../../../../lib/safeJson.ts';
 import type { SiteBlock, SiteDoc, SitePage, SiteProps, SiteResponsive, SiteSection, SiteStyle, SiteIssue } from './types';
 
 export function clone<T>(v: T): T {
-  return JSON.parse(JSON.stringify(v)) as T;
+  return safeJsonClone(v);
 }
 
 export function emptySite(title = ''): SiteDoc {
@@ -31,12 +32,11 @@ export interface ParsedSite {
 /** Parse + validate the stored JSON; a doc without `pages` reads as empty. */
 export function parseSite(source: string | null): ParsedSite {
   if (source == null || !source.trim()) return { doc: emptySite(), issues: [] };
-  let raw: unknown;
-  try {
-    raw = JSON.parse(source);
-  } catch (e) {
-    return { doc: null, issues: [{ path: '', message: `not valid JSON: ${loadErrorText(e)}` }] };
+  const res = safeJsonParseResult<unknown>(source);
+  if (!res.ok) {
+    return { doc: null, issues: [{ path: '', message: `not valid JSON: ${loadErrorText(res.error)}` }] };
   }
+  const raw = res.value;
   const issues = validateSite(raw);
   if (issues.length) return { doc: null, issues };
   const doc = raw as SiteDoc;

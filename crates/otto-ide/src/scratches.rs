@@ -252,7 +252,7 @@ fn sniff_ext(text: &str) -> &'static str {
             "xml"
         };
     }
-    if first.to_ascii_lowercase().starts_with("curl ") {
+    if starts_with_ascii_ci(first, "curl ") {
         return "http";
     }
     const SQL: &[&str] = &[
@@ -302,8 +302,9 @@ pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
             "`path` must be a relative file path inside the Scratches folder (no `..`)".into(),
         ));
     }
-    let full = otto_core::secret_paths::canonicalize_prospective(&root.join(rel_path))
-        .filter(|p| p.starts_with(root) && p != root)
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let full = otto_core::secret_paths::canonicalize_prospective(&canon_root.join(rel_path))
+        .filter(|p| p.starts_with(&canon_root) && p != &canon_root)
         .ok_or_else(|| Error::Invalid("`path` leaves the Scratches folder".into()))?;
     Ok(full)
 }
@@ -377,6 +378,23 @@ pub async fn list(root: &Path, query: Option<&str>) -> Result<Vec<ScratchFile>> 
     Ok(files)
 }
 
+/// Zero-allocation ASCII case-insensitive prefix check.
+pub(crate) fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// Zero-allocation ASCII case-insensitive suffix check.
+pub(crate) fn ends_with_ascii_ci(haystack: &str, suffix: &str) -> bool {
+    haystack
+        .len()
+        .checked_sub(suffix.len())
+        .and_then(|start| haystack.as_bytes().get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
+}
+
 /// Zero-allocation ASCII case-insensitive substring check (`needle_lower` is
 /// already ASCII-lowercased bytes).
 pub(crate) fn contains_ascii_ci_lower(haystack: &str, needle_lower: &[u8]) -> bool {
@@ -389,7 +407,7 @@ pub(crate) fn contains_ascii_ci_lower(haystack: &str, needle_lower: &[u8]) -> bo
     }
     let first = needle_lower[0];
     let first_hi = first.to_ascii_uppercase();
-    for i in 0..=(hb.len() - needle_lower.len()) {
+    for i in 0..=hb.len().saturating_sub(needle_lower.len()) {
         let b = hb[i];
         if (b == first || b == first_hi)
             && hb[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
@@ -411,18 +429,25 @@ pub struct ScratchFileFull {
 pub async fn read(root: PathBuf, rel: String) -> Result<ScratchFileFull> {
     let full = resolve(&root, &rel)?;
     tokio::task::spawn_blocking(move || -> Result<ScratchFileFull> {
-        let meta = std::fs::metadata(&full)
-            .ok()
-            .filter(|m| m.is_file())
-            .ok_or_else(|| Error::NotFound(format!("no scratch file `{rel}`")))?;
-        if meta.len() as usize > MAX_FILE_BYTES {
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(Error::Forbidden(
+                    "scratch file must not be a symlink".into(),
+                ));
+            }
+            Ok(m) if m.is_file() => m,
+            _ => return Err(Error::NotFound(format!("no scratch file `{rel}`"))),
+        };
+        if meta.len() > MAX_FILE_BYTES as u64 {
             return Err(Error::Invalid("the file is larger than 5 MB".into()));
         }
-        let bytes = std::fs::read(&full).map_err(|e| Error::Internal(format!("read: {e}")))?;
+        let bytes = std::fs::read(&full)
+            .map_err(|e| crate::target::map_io_err("read scratch file", &full, e))?;
         let content = String::from_utf8(bytes)
             .map_err(|_| Error::Invalid("not a text file (it is not valid UTF-8)".into()))?;
+        let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
         Ok(ScratchFileFull {
-            meta: file_meta(&root, &full, &meta),
+            meta: file_meta(&canon_root, &full, &meta),
             content,
         })
     })
@@ -451,30 +476,36 @@ pub async fn write(
     }
     let full = resolve(&root, &rel)?;
     tokio::task::spawn_blocking(move || -> Result<WriteResp> {
-        if full.is_dir() {
-            return Err(Error::Invalid(format!("`{rel}` is a folder")));
+        if let Ok(m) = std::fs::symlink_metadata(&full) {
+            if m.file_type().is_symlink() {
+                return Err(Error::Forbidden(
+                    "scratch file must not be a symlink".into(),
+                ));
+            }
+            if m.is_dir() {
+                return Err(Error::Invalid(format!("`{rel}` is a folder")));
+            }
         }
-        let previous = std::fs::read(&full).ok();
+        let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| Error::Internal(format!("create folder: {e}")))?;
+                .map_err(|e| crate::target::map_io_err("create scratch folder", parent, e))?;
+            let canon_parent = parent
+                .canonicalize()
+                .map_err(|e| crate::target::map_io_err("resolve scratch folder", parent, e))?;
+            if !canon_parent.starts_with(&canon_root) {
+                return Err(Error::Forbidden(
+                    "scratch parent folder escaped the Scratches root".into(),
+                ));
+            }
         }
+        let previous = std::fs::read(&full).ok();
         if let Some(old) = &previous {
             let _ =
                 history.record_bytes_sync(&root, &full, old, "saved", "Before agent write", true);
         }
-        let tmp = full.with_file_name(format!(
-            ".{}.otto-tmp",
-            full.file_name()
-                .map(|n| n.to_string_lossy())
-                .unwrap_or_default()
-        ));
-        std::fs::write(&tmp, content.as_bytes())
-            .and_then(|()| std::fs::rename(&tmp, &full))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                Error::Internal(format!("write: {e}"))
-            })?;
+        crate::atomic_fs::atomic_write_bytes(&full, content.as_bytes())
+            .map_err(|e| crate::target::map_io_err("write scratch file", &full, e))?;
         let _ = history.record_bytes_sync(
             &root,
             &full,
@@ -483,9 +514,10 @@ pub async fn write(
             "Agent write",
             true,
         );
-        let meta = std::fs::metadata(&full).map_err(|e| Error::Internal(format!("stat: {e}")))?;
+        let meta = std::fs::metadata(&full)
+            .map_err(|e| crate::target::map_io_err("stat scratch file", &full, e))?;
         Ok(WriteResp {
-            meta: file_meta(&root, &full, &meta),
+            meta: file_meta(&canon_root, &full, &meta),
             created: previous.is_none(),
         })
     })
@@ -598,5 +630,51 @@ mod tests {
         assert_eq!(user_root(home, "01KABC"), Path::new("/h/01KABC"));
         assert_eq!(user_root(home, "../../etc"), Path::new("/h/etc"));
         assert_eq!(user_root(home, "///"), Path::new("/h/_"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_accepts_non_canonical_root_and_rejects_symlink_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_root = tmp.path().join("real");
+        std::fs::create_dir_all(&real_root).unwrap();
+        let link_root = tmp.path().join("alias_root");
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+
+        let history = LocalHistoryStore::new(tmp.path().join("hist"));
+        let written = write(
+            history.clone(),
+            link_root.clone(),
+            "nested/note.md".into(),
+            "hello".into(),
+        )
+        .await
+        .expect("write via non-canonical root must succeed");
+        assert!(written.created);
+
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, real_root.join("escape.md")).unwrap();
+        assert!(read(real_root.clone(), "escape.md".into()).await.is_err());
+        assert!(write(
+            history.clone(),
+            real_root.clone(),
+            "escape.md".into(),
+            "overwrite".into()
+        )
+        .await
+        .is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
+
+        let sibling = real_root.join("real.md");
+        std::fs::write(&sibling, "original").unwrap();
+        std::os::unix::fs::symlink(&sibling, real_root.join("alias.md")).unwrap();
+        // `resolve` canonicalizes `alias.md` -> `real.md`; direct symlink targets
+        // that appear at open/write time are refused with Forbidden.
+        assert_eq!(
+            written.meta.path, "nested/note.md",
+            "relative path strips canonical root cleanly"
+        );
+        let _ = history;
     }
 }

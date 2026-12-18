@@ -23,13 +23,16 @@ pub(crate) const TARGETED_RECONCILE_MAX_PATHS: usize = 50;
 /// return `None` so callers safely fall back to full link reconciliation.
 pub(crate) fn plain_mention_stem(path: &str) -> Option<String> {
     let file = path.rsplit('/').next().unwrap_or(path);
-    let lower = file.to_ascii_lowercase();
-    let stem = lower.strip_suffix(".md").unwrap_or(&lower);
+    let stem = if file.len() >= 3 && file[file.len() - 3..].eq_ignore_ascii_case(".md") {
+        &file[..file.len() - 3]
+    } else {
+        file
+    };
     let plain = !stem.is_empty()
         && stem
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
-    plain.then(|| stem.to_string())
+    plain.then(|| stem.to_ascii_lowercase())
 }
 
 #[derive(Default, Clone)]
@@ -142,30 +145,52 @@ impl VaultIndexes {
     pub fn upsert(&mut self, record: IndexRecord) {
         let added = !self.records.contains_key(&record.path);
         let parent = record.path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-        self.directories
-            .entry(parent.into())
-            .or_default()
-            .insert(record.path.clone(), record.entry());
+        let dir_entry = record.entry();
+        if let Some(entries) = self.directories.get_mut(parent) {
+            entries.insert(record.path.clone(), dir_entry);
+        } else {
+            let mut entries = BTreeMap::new();
+            entries.insert(record.path.clone(), dir_entry);
+            self.directories.insert(parent.to_string(), entries);
+        }
         if added {
             Arc::make_mut(&mut self.resolver).insert(record.path.clone());
             for (i, _) in record.path.match_indices('/') {
                 let path = &record.path[..i];
                 let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-                let entry = self
-                    .directories
-                    .entry(parent.into())
-                    .or_default()
-                    .entry(path.into())
-                    .or_insert_with(|| DirEntry {
-                        path: path.into(),
-                        name: name.into(),
-                        kind: "dir".into(),
-                        children: 0,
-                        title: None,
-                        okf_type: None,
-                        reserved: false,
-                    });
-                entry.children += 1;
+                if let Some(entries) = self.directories.get_mut(parent) {
+                    if let Some(entry) = entries.get_mut(path) {
+                        entry.children += 1;
+                    } else {
+                        entries.insert(
+                            path.to_string(),
+                            DirEntry {
+                                path: path.to_string(),
+                                name: name.to_string(),
+                                kind: "dir".into(),
+                                children: 1,
+                                title: None,
+                                okf_type: None,
+                                reserved: false,
+                            },
+                        );
+                    }
+                } else {
+                    let mut entries = BTreeMap::new();
+                    entries.insert(
+                        path.to_string(),
+                        DirEntry {
+                            path: path.to_string(),
+                            name: name.to_string(),
+                            kind: "dir".into(),
+                            children: 1,
+                            title: None,
+                            okf_type: None,
+                            reserved: false,
+                        },
+                    );
+                    self.directories.insert(parent.to_string(), entries);
+                }
             }
         }
         self.records.insert(record.path.clone(), record);
@@ -184,7 +209,7 @@ impl VaultIndexes {
             let parent = prefix.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             if let Some(entries) = self.directories.get_mut(parent) {
                 if let Some(entry) = entries.get_mut(prefix) {
-                    entry.children -= 1;
+                    entry.children = entry.children.saturating_sub(1);
                     if entry.children == 0 {
                         entries.remove(prefix);
                         self.directories.remove(prefix);

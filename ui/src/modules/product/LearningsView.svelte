@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { plural } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
   // LearningsView — workspace-scoped knowledge base.
@@ -127,12 +128,8 @@
     draft.editTitle = l.title;
     draft.editBody = l.body;
     draft.editTags = l.tags ?? '';
-    try {
-      const parsed = JSON.parse(l.refs_json || '[]');
-      draft.editRefs = JSON.stringify(parsed, null, 2);
-    } catch {
-      draft.editRefs = l.refs_json ?? '';
-    }
+    const parsed = safeJsonParseResult(l.refs_json || '[]');
+    draft.editRefs = parsed.ok ? JSON.stringify(parsed.value, null, 2) : (l.refs_json ?? '');
   }
 
   // Cancel and successful saves return keyboard focus to the row's Edit button.

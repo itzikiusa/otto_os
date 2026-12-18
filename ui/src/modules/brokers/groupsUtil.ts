@@ -1,3 +1,4 @@
+import { formatDateTime } from '../../lib/intlCache.ts';
 // Pure helpers extracted from GroupsTab.svelte (state badge class + offset
 // reset payload/label formatting + incremental lag delta application).
 import type { GroupSummary } from '../../lib/api/types';
@@ -33,7 +34,7 @@ export function buildResetBody(opts: {
 
 export function resetTargetText(mode: ResetMode, offset: number, ts: string): string {
   if (mode === 'offset') return `to offset ${Number(offset)}`;
-  if (mode === 'timestamp') return `to ${new Date(ts).toLocaleString()}`;
+  if (mode === 'timestamp') return `to ${formatDateTime(ts)}`;
   return `to ${mode}`;
 }
 

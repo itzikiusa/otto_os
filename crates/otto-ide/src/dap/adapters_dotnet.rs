@@ -280,7 +280,7 @@ pub(super) async fn resolve_dotnet_adapter(
                 .into(),
         ));
     }
-    if raw_program.to_ascii_lowercase().starts_with("unity://") {
+    if crate::scratches::starts_with_ascii_ci(raw_program, "unity://") {
         return unity::resolve_unity_attach(data_dir, req, cwd, env).await;
     }
 
@@ -1295,7 +1295,7 @@ pub(crate) fn parse_msbuild_target_path(stdout: &str) -> Option<String> {
     stdout
         .lines()
         .map(str::trim)
-        .rfind(|l| !l.is_empty() && l.to_ascii_lowercase().ends_with(".dll"))
+        .rfind(|l| !l.is_empty() && crate::scratches::ends_with_ascii_ci(l, ".dll"))
         .map(str::to_string)
 }
 

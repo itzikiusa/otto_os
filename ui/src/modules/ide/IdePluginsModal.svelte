@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Runtime IDE Extensions & Plugins modal for the Otto Full IDE.
   // Installs, enables/disables, and removes declarative IDE packs (languages, LSP servers,
   // DAP debuggers, gutter test detectors, keymaps, snippets) at runtime with zero rebuild.
@@ -510,7 +511,7 @@
                     placeholder="/path/to/my-ide-plugin or https://github.com/org/otto-ide-pack.git"
                     bind:value={customSource}
                     onkeydown={(e) => {
-                      if (e.key === 'Enter') {
+                      if (e.key === 'Enter' && !isImeComposing(e)) {
                         e.preventDefault();
                         void handleInstallFromSource();
                       }

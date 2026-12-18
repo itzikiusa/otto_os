@@ -412,33 +412,32 @@ fn build_body(outcomes: &[UpdateOutcome], reload: Option<ReloadTally>) -> String
         .map(|o| format!("{} — {}", o.name, o.detail))
         .collect();
 
+    use std::fmt::Write as _;
     let mut body = if updated.is_empty() {
         "No CLIs updated.".to_string()
     } else {
         format!("Updated CLIs: {}.", updated.join(", "))
     };
     if !current.is_empty() {
-        body.push_str(&format!(" Already up to date: {}.", current.join(", ")));
+        let _ = write!(body, " Already up to date: {}.", current.join(", "));
     }
     if !failed.is_empty() {
-        body.push_str(&format!(" Failed: {}.", failed.join("; ")));
+        let _ = write!(body, " Failed: {}.", failed.join("; "));
     }
     if let Some(t) = reload {
-        body.push_str(&format!(" Reloaded {} open session(s)", t.reloaded));
+        let _ = write!(body, " Reloaded {} open session(s)", t.reloaded);
         if t.failed > 0 {
-            body.push_str(&format!(" ({} failed)", t.failed));
+            let _ = write!(body, " ({} failed)", t.failed);
         }
         if t.kept > 0 {
-            body.push_str(&format!(
+            let _ = write!(
+                body,
                 "; {} session(s) that can't resume their conversation keep the old version until they end",
                 t.kept
-            ));
+            );
         }
         if t.deferred > 0 {
-            body.push_str(&format!(
-                "; {} busy session(s) reload when idle",
-                t.deferred
-            ));
+            let _ = write!(body, "; {} busy session(s) reload when idle", t.deferred);
         }
         body.push('.');
     }

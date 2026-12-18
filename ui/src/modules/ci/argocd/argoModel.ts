@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // Pure model of the CI/CD page's Argo CD provider (DESIGN §8): status tones,
 // the version an application runs, the applications list (filter chips,
 // groups by project, folded groups) and the resource tree as foldable rows.
@@ -73,7 +74,7 @@ export type AppRow =
   | { kind: 'group'; project: string; count: number; open: boolean }
   | { kind: 'app'; key: string; app: ArgoCdApp };
 
-const ARGO_COLLATOR = new Intl.Collator();
+const ARGO_COLLATOR = getCollator();
 
 /** The list's rows: one group per project (sorted), its matching apps by name
  *  unless the group is folded. Projects with no match are left out. */
@@ -106,11 +107,12 @@ export function landingApp(rows: readonly AppRow[], apps: readonly ArgoCdApp[], 
 // ---- resource tree ----
 
 const KIND_ORDER = ['Rollout', 'Deployment', 'StatefulSet', 'DaemonSet', 'CronJob', 'Job', 'ReplicaSet', 'Pod', 'AnalysisRun', 'Experiment', 'Service', 'Ingress', 'ConfigMap', 'Secret'];
-const kindRank = (k: string): number => {
-  const i = KIND_ORDER.indexOf(k);
-  return i < 0 ? KIND_ORDER.length : i;
+const KIND_RANK = new Map(KIND_ORDER.map((k, i) => [k, i]));
+const kindRank = (k: string): number => KIND_RANK.get(k) ?? KIND_ORDER.length;
+const byKindName = (a: ArgoCdNode, b: ArgoCdNode): number => {
+  const col = getCollator();
+  return kindRank(a.kind) - kindRank(b.kind) || col.compare(a.kind, b.kind) || col.compare(a.name, b.name);
 };
-const byKindName = (a: ArgoCdNode, b: ArgoCdNode): number => kindRank(a.kind) - kindRank(b.kind) || a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name);
 
 export interface TreeRow {
   node: ArgoCdNode;

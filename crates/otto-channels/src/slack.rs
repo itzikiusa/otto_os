@@ -159,16 +159,20 @@ pub(crate) fn build_http_client() -> reqwest::Client {
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(REQUEST_TIMEOUT)
                 .build()
-                .expect("build Slack HTTP client")
+                .unwrap_or_else(|e| {
+                    warn!("build Slack HTTP client failed, using default: {e}");
+                    reqwest::Client::new()
+                })
         })
         .clone()
 }
 
 /// The process-wide SSRF-guarded HTTP client for downloading Slack attachment
 /// files; redirects are handled manually so `Authorization` is never forwarded
-/// off `*.slack.com`.
-fn build_download_client() -> reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+/// off `*.slack.com`. Fail-closed: never falls back to an unguarded client.
+fn build_download_client() -> std::result::Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
             otto_netguard::guarded_client_builder()
@@ -177,14 +181,18 @@ fn build_download_client() -> reqwest::Client {
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(DOWNLOAD_TIMEOUT)
                 .build()
-                .expect("build Slack download client")
+                .map_err(|e| format!("build Slack download client: {e}"))
         })
         .clone()
 }
 
 fn is_slack_host(host: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    h == "slack.com" || h.ends_with(".slack.com")
+    const SUFFIX: &[u8] = b".slack.com";
+    host.eq_ignore_ascii_case("slack.com")
+        || host
+            .len()
+            .checked_sub(SUFFIX.len())
+            .is_some_and(|start| host.as_bytes()[start..].eq_ignore_ascii_case(SUFFIX))
 }
 
 async fn validate_slack_download_url(
@@ -219,7 +227,10 @@ fn build_upload_client() -> reqwest::Client {
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(UPLOAD_TIMEOUT)
                 .build()
-                .expect("build Slack upload client")
+                .unwrap_or_else(|e| {
+                    warn!("build Slack upload client failed, using default: {e}");
+                    reqwest::Client::new()
+                })
         })
         .clone()
 }
@@ -1639,9 +1650,17 @@ pub(crate) async fn with_attachments(
     inbound: Inbound,
     bot_token: &str,
 ) -> Option<Inbound> {
-    with_attachments_with(event, inbound, bot_token, build_download_client(), true).await
+    let client = match build_download_client() {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("slack attachments skipped: {e}");
+            return Some(inbound);
+        }
+    };
+    with_attachments_with(event, inbound, bot_token, client, true).await
 }
 
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) async fn with_attachments_for_fixture(
     event: &serde_json::Value,
     inbound: Inbound,

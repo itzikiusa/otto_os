@@ -840,7 +840,7 @@ fn check_id<'a>(at: &str, id: &'a str, seen: &mut HashSet<&'a str>) -> Result<()
 }
 
 fn check_str(at: &str, s: &str, max: usize) -> Result<(), Error> {
-    if s.chars().count() > max {
+    if s.len() > max && s.chars().nth(max).is_some() {
         return Err(bad(format!("{at} exceeds {max} characters")));
     }
     Ok(())
@@ -877,14 +877,38 @@ fn check_color(at: &str, c: &str) -> Result<(), Error> {
 /// Parse a validated colour into linear-ish 0..1 RGB (sRGB values as-is —
 /// Blender's Principled Base Color socket expects sRGB-encoded floats from the
 /// UI, which is what agents author).
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex_byte(hi: u8, lo: u8) -> u8 {
+    match (hex_nibble(hi), hex_nibble(lo)) {
+        (Some(h), Some(l)) => (h << 4) | l,
+        _ => 0,
+    }
+}
+
 fn rgb(c: &str) -> (f64, f64, f64) {
-    let hex = c.trim_start_matches('#');
+    let hex = c.trim_start_matches('#').as_bytes();
+    if !hex.iter().all(u8::is_ascii_hexdigit) {
+        return (0.0, 0.0, 0.0);
+    }
     let (r, g, b) = if hex.len() == 3 {
-        let d = |i: usize| u8::from_str_radix(&hex[i..i + 1].repeat(2), 16).unwrap_or(0);
-        (d(0), d(1), d(2))
+        let d = |b: u8| hex_nibble(b).map_or(0, |n| n * 0x11);
+        (d(hex[0]), d(hex[1]), d(hex[2]))
+    } else if hex.len() >= 6 {
+        (
+            hex_byte(hex[0], hex[1]),
+            hex_byte(hex[2], hex[3]),
+            hex_byte(hex[4], hex[5]),
+        )
     } else {
-        let d = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0);
-        (d(0), d(2), d(4))
+        (0, 0, 0)
     };
     (
         f64::from(r) / 255.0,
@@ -951,22 +975,27 @@ pub fn to_blender_script(scene: &Scene3d) -> String {
             ambient += l.intensity.unwrap_or(1.0);
         }
     }
-    py.push_str(&format!(
-        "set_world(({}, {}, {}), {})\n",
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        py,
+        "set_world(({}, {}, {}), {})",
         num(br),
         num(bg),
         num(bb),
         num(ambient.max(0.05))
-    ));
+    );
 
     // Camera.
     match &scene.camera {
-        Some(c) => py.push_str(&format!(
-            "add_camera({}, {}, {})\n",
-            vec3(&c.position),
-            vec3(&c.target),
-            num(c.fov.unwrap_or(50.0))
-        )),
+        Some(c) => {
+            let _ = writeln!(
+                py,
+                "add_camera({}, {}, {})",
+                vec3(&c.position),
+                vec3(&c.target),
+                num(c.fov.unwrap_or(50.0))
+            );
+        }
         None => py.push_str("add_camera((6.0, 5.0, 8.0), (0.0, 1.0, 0.0), 50.0)\n"),
     }
 
@@ -979,8 +1008,9 @@ pub fn to_blender_script(scene: &Scene3d) -> String {
             LightKind::Ambient | LightKind::Hemisphere => continue,
         };
         let (r, g, b) = rgb(l.color.as_deref().unwrap_or("#ffffff"));
-        py.push_str(&format!(
-            "add_light({}, \"{}\", {}, {}, {}, ({}, {}, {}), {})\n",
+        let _ = writeln!(
+            py,
+            "add_light({}, \"{}\", {}, {}, {}, ({}, {}, {}), {})",
             py_str(&l.id),
             kind,
             vec3(&l.position.unwrap_or([5.0, 10.0, 5.0])),
@@ -990,7 +1020,7 @@ pub fn to_blender_script(scene: &Scene3d) -> String {
             num(g),
             num(b),
             py_bool(l.shadow.unwrap_or(true))
-        ));
+        );
     }
 
     // Objects.
@@ -1007,11 +1037,15 @@ pub fn to_blender_script(scene: &Scene3d) -> String {
             ObjectKind::Group => "group",
         };
         let name = o.name.as_deref().unwrap_or(&o.id);
-        let m = o.material.clone().unwrap_or_default();
-        let (cr, cg, cb) = rgb(export_color(m.color.as_deref(), "#cbd5e1"));
-        let (er, eg, eb) = rgb(export_color(m.emissive.as_deref(), "#000000"));
-        py.push_str(&format!(
-            "add_object({}, {}, \"{}\", {}, {}, {}, dict(color=({}, {}, {}), metalness={}, roughness={}, opacity={}, emissive=({}, {}, {}), wireframe={}), text={}, visible={})\n",
+        let m = o.material.as_ref();
+        let (cr, cg, cb) = rgb(export_color(m.and_then(|m| m.color.as_deref()), "#cbd5e1"));
+        let (er, eg, eb) = rgb(export_color(
+            m.and_then(|m| m.emissive.as_deref()),
+            "#000000",
+        ));
+        let _ = writeln!(
+            py,
+            "add_object({}, {}, \"{}\", {}, {}, {}, dict(color=({}, {}, {}), metalness={}, roughness={}, opacity={}, emissive=({}, {}, {}), wireframe={}), text={}, visible={})",
             py_str(&o.id),
             py_str(name),
             kind,
@@ -1021,27 +1055,33 @@ pub fn to_blender_script(scene: &Scene3d) -> String {
             num(cr),
             num(cg),
             num(cb),
-            num(m.metalness.unwrap_or(0.0)),
-            num(m.roughness.unwrap_or(0.6)),
-            num(m.opacity.unwrap_or(1.0)),
+            num(m.and_then(|m| m.metalness).unwrap_or(0.0)),
+            num(m.and_then(|m| m.roughness).unwrap_or(0.6)),
+            num(m.and_then(|m| m.opacity).unwrap_or(1.0)),
             num(er),
             num(eg),
             num(eb),
-            py_bool(m.wireframe.unwrap_or(false)),
+            py_bool(m.and_then(|m| m.wireframe).unwrap_or(false)),
             py_str(o.text.as_deref().unwrap_or("")),
             py_bool(o.visible.unwrap_or(true)),
-        ));
+        );
     }
 
     // Groups → empties with parented children.
     for g in &scene.groups {
-        let children: Vec<String> = g.children.iter().map(|c| py_str(c)).collect();
-        py.push_str(&format!(
-            "add_group({}, {}, [{}])\n",
+        let _ = write!(
+            py,
+            "add_group({}, {}, [",
             py_str(&g.id),
             py_str(g.name.as_deref().unwrap_or(&g.id)),
-            children.join(", ")
-        ));
+        );
+        for (idx, c) in g.children.iter().enumerate() {
+            if idx > 0 {
+                py.push_str(", ");
+            }
+            py.push_str(&py_str(c));
+        }
+        py.push_str("])\n");
     }
 
     py.push_str(EPILOGUE);
@@ -1074,6 +1114,7 @@ fn py_bool(b: bool) -> &'static str {
 /// return / tab and every other control character — nothing from the document
 /// can break out of the literal.
 fn py_str(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -1084,7 +1125,10 @@ fn py_str(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
+                let b = c as u8;
+                out.push_str("\\x");
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
             }
             c => out.push(c),
         }
@@ -1597,5 +1641,19 @@ add_group(\"g\", \"g\", [\"b\", \"t\"])
         assert!(py.contains("add_object(\"hero\", \"Hero\", \"gltf\""));
         // The attachment id never reaches the script (no fs path surface).
         assert!(!py.contains("01HXYZ"));
+    }
+
+    #[test]
+    fn rgb_survives_short_and_multibyte_utf8_inputs() {
+        assert_eq!(rgb("#fff"), (1.0, 1.0, 1.0));
+        assert_eq!(rgb("#00ff00"), (0.0, 1.0, 0.0));
+        // Short / malformed / multi-byte UTF-8 inputs across 3-byte and 6-byte boundaries must never panic.
+        assert_eq!(rgb(""), (0.0, 0.0, 0.0));
+        assert_eq!(rgb("#a"), (0.0, 0.0, 0.0));
+        assert_eq!(rgb("#1234"), (0.0, 0.0, 0.0));
+        assert_eq!(rgb("#éa"), (0.0, 0.0, 0.0)); // 3 bytes with multi-byte char
+        assert_eq!(rgb("#🔥ab"), (0.0, 0.0, 0.0)); // 6 bytes with 4-byte emoji
+        assert_eq!(rgb("#中文"), (0.0, 0.0, 0.0)); // 6 bytes of CJK
+        assert_eq!(rgb("#שלו"), (0.0, 0.0, 0.0)); // 6 bytes of Hebrew
     }
 }

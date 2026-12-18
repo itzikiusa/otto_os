@@ -212,7 +212,9 @@ fn behind(
     tokio::spawn(async move {
         let mut e = entry.lock().await;
         if !e.complete && e.due(paused) {
-            let _ = cache::sync(&mut e, &c, &job, number, &root).await;
+            if let Err(err) = cache::sync(&mut e, &c, &job, number, &root).await {
+                tracing::debug!(job = %job, number, error = %err, "jenkins joblog: background sync failed");
+            }
         }
         drop(e);
         RUNNING
@@ -287,7 +289,8 @@ fn paged(mut v: Value, next: Option<usize>) -> Json<Value> {
 }
 
 fn oversize(b: &Block) -> bool {
-    b.bytes[1] - b.bytes[0] > FORMAT_MAX_BYTES || b.lines[1] - b.lines[0] > FORMAT_MAX_LINES
+    b.bytes[1].saturating_sub(b.bytes[0]) > FORMAT_MAX_BYTES
+        || b.lines[1].saturating_sub(b.lines[0]) > FORMAT_MAX_LINES
 }
 
 fn header_of(b: &Block) -> Block {
@@ -417,7 +420,10 @@ pub async fn block<S: LogSource + ?Sized>(
         .get(q.block as usize)
         .cloned()
         .ok_or_else(|| Error::NotFound(format!("No block {} in this log.", q.block)))?;
-    let (bytes, n) = (b.bytes[1] - b.bytes[0], b.lines[1] - b.lines[0]);
+    let (bytes, n) = (
+        b.bytes[1].saturating_sub(b.bytes[0]),
+        b.lines[1].saturating_sub(b.lines[0]),
+    );
     let fits = if q.force {
         bytes <= FORCE_MAX_BYTES && n <= FORCE_MAX_LINES
     } else {
@@ -437,10 +443,15 @@ pub async fn block<S: LogSource + ?Sized>(
     let (log, bb) = (s.log.clone(), b.clone());
     let deadline = Instant::now() + if q.force { FORCE_TIME } else { FORMAT_TIME };
     let parts = blocking(move || {
-        let texts: Vec<String> = read::lines(&log, &o, bb.lines[0], bb.lines[1] - bb.lines[0])?
-            .into_iter()
-            .map(|l| l.text)
-            .collect();
+        let texts: Vec<String> = read::lines(
+            &log,
+            &o,
+            bb.lines[0],
+            bb.lines[1].saturating_sub(bb.lines[0]),
+        )?
+        .into_iter()
+        .map(|l| l.text)
+        .collect();
         Ok(if bb.kind == Kind::Loop {
             loop_parts(&o, &bb, &texts)
         } else {
@@ -467,14 +478,19 @@ fn loop_parts(o: &Outline, l: &Block, texts: &[String]) -> Vec<Part> {
     let mut prev: BTreeMap<Vec<String>, Vec<(String, String)>> = BTreeMap::new();
     members
         .chunks(period)
-        .map(|it| {
-            let lines = [it[0].lines[0], it[it.len() - 1].lines[1]];
+        .filter_map(|it| {
+            let (first, last) = (it.first()?, it.last()?);
+            let lines = [first.lines[0], last.lines[1]];
             let mut rows = Vec::new();
-            let mut title = it[0].title.clone();
+            let mut title = first.title.clone();
             for n in lines[0]..lines[1] {
-                let t = strip_ansi(&texts[(n - l.lines[0]) as usize])
-                    .trim()
-                    .to_string();
+                let Some(raw) = n
+                    .checked_sub(l.lines[0])
+                    .and_then(|idx| texts.get(idx as usize))
+                else {
+                    continue;
+                };
+                let t = strip_ansi(raw).trim().to_string();
                 if !t.contains('=') || super::parse::kv_pairs(&t) < 3 {
                     continue;
                 }
@@ -497,12 +513,12 @@ fn loop_parts(o: &Outline, l: &Block, texts: &[String]) -> Vec<Part> {
                 rows.push(json!({ "line": n, "fields": fields, "changed": changed }));
                 prev.insert(keys, fields);
             }
-            Part {
+            Some(Part {
                 kind: Kind::Fields,
                 lines,
                 title: Some(title),
                 data: Some(json!({ "rows": rows })),
-            }
+            })
         })
         .collect()
 }

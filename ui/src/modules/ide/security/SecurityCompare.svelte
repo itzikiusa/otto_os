@@ -12,6 +12,7 @@
   import { downloadJson } from '../../../lib/components/exporters';
   import DifferenceNote from './DifferenceNote.svelte';
   import { documented, exportNotes, hasNote, importNotes, noteKey, type DifferenceNote as Note, type Pair } from './comparisonNotes';
+  import { safeJsonParseResult } from '../../../lib/safeJson';
 
   let { base, scanId, onclose }: { base: string; scanId: string; onclose: () => void } = $props();
   let input: HTMLInputElement;
@@ -48,7 +49,9 @@
     reading = true;
     try {
       if (file.size > 16 * 1024 * 1024) throw new Error();
-      const loaded = importNotes(current, report.details, JSON.parse(await file.text()));
+      const parsedNotes = safeJsonParseResult<unknown>(await file.text());
+      if (!parsedNotes.ok) throw parsedNotes.error;
+      const loaded = importNotes(current, report.details, parsedNotes.value);
       if (!await discard() || current !== pair || previous !== editVersion) return;
       notes = new SvelteMap(loaded);
       explained = Array.from(loaded.values()).filter(documented).length;

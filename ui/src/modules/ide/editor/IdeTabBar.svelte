@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createRafCoalescer } from '../../../lib/rafCoalesce';
   // GoLand-style Multi-Tab Bar (locked 34px height, CLS = 0): Back/Forward cursor history,
   // smart middle-ellipsis + parent-folder disambiguation, dirty dot / pin / read-only lock,
   // Local History / Git context items, overflow tabs picker, and Split Right / Down controls.
@@ -103,9 +104,10 @@
     const el = stripEl;
     if (!el) return;
     updateScrollShadows();
-    const ro = new ResizeObserver(updateScrollShadows);
+    const scheduleShadows = createRafCoalescer(updateScrollShadows);
+    const ro = new ResizeObserver(scheduleShadows);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => { scheduleShadows.cancel(); ro.disconnect(); };
   });
 
   $effect(() => {

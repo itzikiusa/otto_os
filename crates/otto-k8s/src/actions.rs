@@ -77,6 +77,10 @@ pub fn step_label(step: &[String]) -> String {
 /// least one step already ran — partial, so `Ok` with `ok: false` and every
 /// step's fate instead of an error that hides what was applied.
 fn partial_failure(plan: &Plan, failed: usize, err: &Error, done_output: String) -> K8sActionResp {
+    if matches!(err, Error::Internal(_)) {
+        tracing::error!(step = failed + 1, error = %err, "k8s action partial failure internal error");
+    }
+    let public_err = err.public_message();
     let total = plan.steps.len();
     let steps = plan
         .steps
@@ -89,13 +93,13 @@ fn partial_failure(plan: &Plan, failed: usize, err: &Error, done_output: String)
                 std::cmp::Ordering::Equal => "failed",
                 std::cmp::Ordering::Greater => "skipped",
             },
-            error: (i == failed).then(|| err.to_string()),
+            error: (i == failed).then(|| public_err.clone()),
         })
         .collect();
     K8sActionResp {
         ok: false,
         message: format!(
-            "{} — FAILED at step {} of {total} after {failed} step(s) were applied: {err}",
+            "{} — FAILED at step {} of {total} after {failed} step(s) were applied: {public_err}",
             plan.message,
             failed + 1
         ),
@@ -260,8 +264,20 @@ pub fn plan(req: &K8sActionReq, now: DateTime<Utc>, inputs: &PlanInputs<'_>) -> 
     if ns.is_empty() && kind.namespaced() {
         return Err(Error::Invalid("ns is required".into()));
     }
-    if name.contains(char::is_whitespace) || name.starts_with('-') {
+    if name.contains(char::is_whitespace)
+        || name.starts_with('-')
+        || name.contains('/')
+        || name.chars().any(char::is_control)
+    {
         return Err(Error::Invalid("invalid resource name".into()));
+    }
+    if !ns.is_empty()
+        && (ns.contains(char::is_whitespace)
+            || ns.starts_with('-')
+            || ns.contains('/')
+            || ns.chars().any(char::is_control))
+    {
+        return Err(Error::Invalid("invalid namespace".into()));
     }
     let action = req.action.trim();
     let one = |step: Vec<String>, msg: String| Plan {
@@ -501,7 +517,7 @@ pub fn plan(req: &K8sActionReq, now: DateTime<Utc>, inputs: &PlanInputs<'_>) -> 
             let app = inputs.application.ok_or_else(|| {
                 Error::Internal("application manifest required to plan a restart".into())
             })?;
-            let want_kind = p_str(req, "resource_kind").map(|k| k.to_ascii_lowercase());
+            let want_kind = p_str(req, "resource_kind");
             let want_name = p_str(req, "resource_name");
             let dest_ns = app
                 .pointer("/spec/destination/namespace")
@@ -525,8 +541,8 @@ pub fn plan(req: &K8sActionReq, now: DateTime<Utc>, inputs: &PlanInputs<'_>) -> 
                 ) {
                     continue;
                 }
-                if let Some(w) = &want_kind {
-                    if w != &rk.to_ascii_lowercase() && w != k.as_str() {
+                if let Some(w) = want_kind {
+                    if !w.eq_ignore_ascii_case(rk) && !w.eq_ignore_ascii_case(k.as_str()) {
                         continue;
                     }
                 }
@@ -1396,5 +1412,41 @@ mod tests {
             .unwrap()
             .contains("forbidden"));
         assert_eq!(resp.output.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn plan_rejects_cli_flag_and_path_injection_in_ns_and_name() {
+        for bad_ns in ["--kubeconfig=/tmp/evil", "-A", "prod/sub", "prod\n--all"] {
+            let r = K8sActionReq {
+                action: "restart".into(),
+                kind: "deployments".into(),
+                ns: bad_ns.into(),
+                name: "web".into(),
+                params: None,
+            };
+            assert!(
+                matches!(
+                    plan(&r, now(), &PlanInputs::default()),
+                    Err(Error::Invalid(_))
+                ),
+                "expected invalid ns for {bad_ns:?}"
+            );
+        }
+        for bad_name in ["--all", "web/other", "web\0evil"] {
+            let r = K8sActionReq {
+                action: "restart".into(),
+                kind: "deployments".into(),
+                ns: "prod".into(),
+                name: bad_name.into(),
+                params: None,
+            };
+            assert!(
+                matches!(
+                    plan(&r, now(), &PlanInputs::default()),
+                    Err(Error::Invalid(_))
+                ),
+                "expected invalid name for {bad_name:?}"
+            );
+        }
     }
 }

@@ -5,6 +5,7 @@
   // self-contained file (reportHtml.ts). Root also gets the opt-in ccusage
   // cross-check below the tables.
   import { onMount } from 'svelte';
+  import { formatNumber } from '../../lib/intlCache';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -99,7 +100,7 @@
     // UX #121: note when the session table hit this file's 1,000-row cap while
     // summary totals above still reflect the full date range.
     if (full.sessions.length >= REPORT_SESSION_CAP) {
-      const note = `<p class="dim">Session list is capped at the top ${REPORT_SESSION_CAP.toLocaleString('en-US')} measured sessions. Totals above cover the full range.</p>`;
+      const note = `<p class="dim">Session list is capped at the top ${formatNumber(REPORT_SESSION_CAP, undefined, 'en-US')} measured sessions. Totals above cover the full range.</p>`;
       html = html.includes('</main>') ? html.replace('</main>', `${note}</main>`) : html.replace('</body>', `${note}</body>`);
     }
     downloadText(html, file, 'text/html');
@@ -198,7 +199,7 @@
         </button>
       </div>
     {:else if sessionsCapped}
-      <p class="dim small" data-testid="usage-report-sessions-cap">Showing the top {REPORT_SESSION_CAP.toLocaleString('en-US')} measured sessions. Open Session in the overview for more history.</p>
+      <p class="dim small" data-testid="usage-report-sessions-cap">Showing the top {formatNumber(REPORT_SESSION_CAP, undefined, 'en-US')} measured sessions. Open Session in the overview for more history.</p>
     {/if}
   {/if}
 

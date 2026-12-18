@@ -13,7 +13,7 @@ pub const MIN_PASSWORD_LEN: usize = 10;
 /// Validate a password against the shared policy. Returns `Error::Invalid` with
 /// a user-facing message when it does not meet the minimum length.
 pub fn validate_password(password: &str) -> Result<()> {
-    if password.chars().count() < MIN_PASSWORD_LEN {
+    if password.chars().nth(MIN_PASSWORD_LEN - 1).is_none() {
         return Err(Error::Invalid(format!(
             "password must be at least {MIN_PASSWORD_LEN} characters"
         )));

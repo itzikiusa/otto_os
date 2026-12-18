@@ -1,3 +1,5 @@
+import { safeJsonParseArray } from '../../lib/safeJson.ts';
+import { getCollator } from '../../lib/intlCache.ts';
 // Pure IDE project discovery, canonical path matching, alias table building,
 // and thread-to-IDE-project grouping for the Threads sidebar and `@` completion.
 // Zero Svelte/DOM runtime imports so `node --test` runs directly against it.
@@ -13,7 +15,7 @@ import {
   parseNamedIdeProjectsJson,
 } from '../../lib/ideProjectsModel.ts';
 
-const IDE_PROJ_COLLATOR = new Intl.Collator();
+const IDE_PROJ_COLLATOR = getCollator();
 export const IDE_NAMED_PROJECTS_KEY = LS_IDE_PROJECTS;
 export const IDE_LAST_ROOT_KEY = 'otto.ide.lastRoot';
 export const IDE_ROOTS_KEY_PREFIX = 'otto.ide.roots:local:';
@@ -98,13 +100,17 @@ export function parseNamedIdeProjects(raw: string | null | undefined): NamedIdeP
 export function parseSavedAdditionalRoots(raw: string | null | undefined): string[] {
   if (!raw) return [];
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
+    const parsed = safeJsonParseArray<unknown>(raw, []);
+    if (parsed.length === 0) return [];
     const out: string[] = [];
+    const seen = new Set<string>();
     for (let i = 0; i < parsed.length; i++) {
       if (typeof parsed[i] !== 'string') continue;
       const clean = trimTrailingSlashes(parsed[i] as string);
-      if (clean && clean !== '~' && !out.some((x) => canonicalIdePath(x) === canonicalIdePath(clean))) {
+      if (!clean || clean === '~') continue;
+      const canon = canonicalIdePath(clean);
+      if (!seen.has(canon)) {
+        seen.add(canon);
         out.push(clean);
       }
     }
@@ -124,6 +130,9 @@ export interface DiscoverIdeProjectsInput {
 
 export function discoverIdeProjects(input: DiscoverIdeProjectsInput): IdeSidebarProject[] {
   const out: IdeSidebarProject[] = [];
+  const indexById = new Map<string, number>();
+  const indexByRoot = new Map<string, number>();
+  const foldersCanonByIdx: Set<string>[] = [];
   const claimedRoots = new Set<string>();
 
   const registerProject = (proj: {
@@ -137,11 +146,15 @@ export function discoverIdeProjects(input: DiscoverIdeProjectsInput): IdeSidebar
     if (!primaryRoot || primaryRoot === '~') return;
     const primaryCanon = canonicalIdePath(primaryRoot);
     const folders: string[] = [];
+    const seenFolders = new Set<string>();
     const addFolder = (f: string): void => {
       const clean = trimTrailingSlashes(f);
       if (!clean || clean === '~') return;
       const canon = canonicalIdePath(clean);
-      if (!folders.some((x) => canonicalIdePath(x) === canon)) folders.push(clean);
+      if (!seenFolders.has(canon)) {
+        seenFolders.add(canon);
+        folders.push(clean);
+      }
     };
     addFolder(primaryRoot);
     for (let i = 0; i < proj.folders.length; i++) addFolder(proj.folders[i]);
@@ -153,15 +166,18 @@ export function discoverIdeProjects(input: DiscoverIdeProjectsInput): IdeSidebar
       }
     }
 
-    const existingIdx = out.findIndex(
-      (p) => p.id === proj.id || canonicalIdePath(p.primaryRoot) === primaryCanon,
-    );
+    const existingIdx = indexById.get(proj.id) ?? indexByRoot.get(primaryCanon) ?? -1;
     if (existingIdx >= 0) {
       const existing = out[existingIdx];
+      const existingCanon = foldersCanonByIdx[existingIdx];
       const mergedFolders = [...existing.folders];
       for (let i = 0; i < folders.length; i++) {
         const canon = canonicalIdePath(folders[i]);
-        if (!mergedFolders.some((x) => canonicalIdePath(x) === canon)) mergedFolders.push(folders[i]);
+        if (!existingCanon.has(canon)) {
+          existingCanon.add(canon);
+          mergedFolders.push(folders[i]);
+        }
+        claimedRoots.add(canon);
       }
       out[existingIdx] = {
         ...existing,
@@ -169,11 +185,14 @@ export function discoverIdeProjects(input: DiscoverIdeProjectsInput): IdeSidebar
         metaLabel: mergedFolders.length > 1 ? `${mergedFolders.length} repos` : null,
         pinned: existing.pinned || proj.pinned,
       };
-      for (let i = 0; i < mergedFolders.length; i++) claimedRoots.add(canonicalIdePath(mergedFolders[i]));
       return;
     }
 
-    for (let i = 0; i < folders.length; i++) claimedRoots.add(canonicalIdePath(folders[i]));
+    for (const canon of seenFolders) claimedRoots.add(canon);
+    const nextIdx = out.length;
+    indexById.set(proj.id, nextIdx);
+    indexByRoot.set(primaryCanon, nextIdx);
+    foldersCanonByIdx.push(seenFolders);
     out.push({
       id: proj.id,
       name: proj.name || basenameOfPath(primaryRoot) || primaryRoot,

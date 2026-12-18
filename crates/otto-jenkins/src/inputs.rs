@@ -177,11 +177,29 @@ pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
 /// Does `text` contain a word of `pattern` (comma-separated, trimmed,
 /// case-insensitive)? An empty pattern matches nothing.
 pub fn matches_pattern(pattern: &str, text: &str) -> bool {
-    let text = text.to_lowercase();
-    pattern
-        .split(',')
-        .map(|w| w.trim().to_lowercase())
-        .any(|w| !w.is_empty() && text.contains(&w))
+    let mut text_lower: Option<String> = None;
+    let mut word_lower = String::new();
+    for raw in pattern.split(',') {
+        let word = raw.trim();
+        if word.is_empty() {
+            continue;
+        }
+        if word.is_ascii() {
+            if crate::reads::contains_ascii_ci(text, word) {
+                return true;
+            }
+        } else {
+            let tl = text_lower.get_or_insert_with(|| text.to_lowercase());
+            word_lower.clear();
+            for ch in word.chars() {
+                word_lower.extend(ch.to_lowercase());
+            }
+            if tl.contains(word_lower.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn param_kind(type_name: &str) -> String {
@@ -730,7 +748,9 @@ fn step_or_err(steps: Vec<InputStep>, input_id: Option<&str>) -> Result<InputSte
                 "The build is no longer waiting on input \"{id}\" (it was answered, or it moved on)."
             ))
         }),
-        None if count == 1 => Ok(steps.into_iter().next().expect("one step")),
+        None if count == 1 => steps.into_iter().next().ok_or_else(|| {
+            Error::Conflict("The build is not waiting on an input.".into())
+        }),
         None if count == 0 => Err(Error::Conflict(
             "The build is not waiting on an input.".into(),
         )),

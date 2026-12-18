@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../lib/intlCache';
   // The Versions tab of the artifact view's side panel: the history, newest
   // first. Each row says what the version is (message, author — agents marked
   // — kind, approved) and offers View (that version alone, read-only), Compare
@@ -40,7 +41,7 @@
   let listEl = $state<HTMLUListElement | null>(null);
 
   function when(v: DesignVersion): string {
-    return new Date(v.created_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    return formatDateTime(v.created_at, { dateStyle: 'medium', timeStyle: 'short' });
   }
   function title(v: DesignVersion): string {
     return v.message?.trim() || (v.kind === 'autosave' ? 'Autosave' : `Version ${v.seq}`);

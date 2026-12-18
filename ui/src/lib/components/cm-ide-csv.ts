@@ -1,3 +1,4 @@
+import { safeJsonParseResult } from '../safeJson.ts';
 // Fast RFC-4180 CSV / TSV CodeMirror 6 extensions and quote-aware record parser:
 // - Auto-detected or preference-selected delimiter (`,`, `\t`, `;`, `|`)
 // - Quote-aware multiline record splitting (`""` escapes across `\r\n` and `\n`)
@@ -137,16 +138,17 @@ export function parseCsvOrJsonlTable(
       const t = rawLines[i].trim();
       if (!t) continue;
       rowStartLines.push(i + 1);
-      try {
-        const obj = JSON.parse(t) as Record<string, unknown>;
+      const parsed = safeJsonParseResult(t);
+      if (parsed.ok) {
+        const obj = parsed.value;
         if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-          objs.push(obj);
-          for (const k of Object.keys(obj)) keySet.add(k);
+          objs.push(obj as Record<string, unknown>);
+          for (const k of Object.keys(obj as Record<string, unknown>)) keySet.add(k);
         } else {
           objs.push({ value: obj });
           keySet.add('value');
         }
-      } catch {
+      } else {
         objs.push({ _raw: t });
         keySet.add('_raw');
       }
@@ -208,10 +210,14 @@ export function detectCsvDelimiter(sampleText: string, filePath = ''): CsvDelimi
   let bestDelim: CsvDelimiter = ',';
   let bestScore = -1;
   for (const delim of CANDIDATE_DELIMITERS) {
-    const counts = records.map((ln) => parseCsvLineSpans(ln, delim, 0).length);
-    const minCols = Math.min(...counts);
-    const maxCols = Math.max(...counts);
-    if (minCols <= 1) continue;
+    let minCols = Infinity;
+    let maxCols = 0;
+    for (let i = 0; i < records.length; i++) {
+      const c = parseCsvLineSpans(records[i], delim, 0).length;
+      if (c < minCols) minCols = c;
+      if (c > maxCols) maxCols = c;
+    }
+    if (minCols <= 1 || minCols === Infinity) continue;
     const consistentBonus = minCols === maxCols ? 100 : 0;
     const score = consistentBonus + minCols * 4 - (maxCols - minCols);
     if (score > bestScore) {

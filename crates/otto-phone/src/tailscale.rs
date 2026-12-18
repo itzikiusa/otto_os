@@ -121,15 +121,14 @@ impl SystemCli {
     }
 
     fn resolve_path(&self) -> Option<PathBuf> {
-        if let Ok(g) = self.path.lock() {
+        {
+            let g = self.path.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(p) = g.as_ref().filter(|p| p.is_file()) {
                 return Some(p.clone());
             }
         }
         let fresh = detect_candidate(self.override_path.as_deref());
-        if let Ok(mut g) = self.path.lock() {
-            *g = fresh.clone();
-        }
+        *self.path.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
         fresh
     }
 
@@ -139,10 +138,10 @@ impl SystemCli {
         addr: IpAddr,
         port: u16,
     ) -> Result<reqwest::Client, String> {
-        let key = (name.to_string(), addr, port);
-        if let Ok(g) = self.probe_client.lock() {
-            if let Some((cached_key, client)) = g.as_ref() {
-                if *cached_key == key {
+        {
+            let g = self.probe_client.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(((cached_name, cached_addr, cached_port), client)) = g.as_ref() {
+                if cached_name == name && *cached_addr == addr && *cached_port == port {
                     return Ok(client.clone());
                 }
             }
@@ -154,9 +153,8 @@ impl SystemCli {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| e.to_string())?;
-        if let Ok(mut g) = self.probe_client.lock() {
-            *g = Some((key, client.clone()));
-        }
+        *self.probe_client.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(((name.to_string(), addr, port), client.clone()));
         Ok(client)
     }
 }
@@ -168,24 +166,20 @@ impl TailscaleCli for SystemCli {
 
     fn cached_status(&self) -> Option<PhoneAccessStatus> {
         let port = daemon_port();
-        self.status_cache.lock().ok().and_then(|g| {
-            g.as_ref()
-                .filter(|(at, p, _)| *p == port && at.elapsed() < STATUS_CACHE_TTL)
-                .map(|(_, _, st)| st.clone())
-        })
+        let g = self.status_cache.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref()
+            .filter(|(at, p, _)| *p == port && at.elapsed() < STATUS_CACHE_TTL)
+            .map(|(_, _, st)| st.clone())
     }
 
     fn store_status(&self, status: &PhoneAccessStatus) {
-        if let Ok(mut g) = self.status_cache.lock() {
-            *g = Some((Instant::now(), daemon_port(), status.clone()));
-        }
+        *self.status_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), daemon_port(), status.clone()));
     }
 
     fn invalidate_status(&self) {
         self.status_gen.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut g) = self.status_cache.lock() {
-            *g = None;
-        }
+        *self.status_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn status_flight(&self) -> Option<&tokio::sync::Mutex<()>> {
@@ -326,20 +320,26 @@ pub fn parse_serve_status_checked(
         ));
     }
     let trimmed = output.stdout.trim();
-    if !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_err() {
-        return Err("could not parse `tailscale serve status` output".into());
+    if trimmed.is_empty() {
+        return Ok(ServeView::default());
     }
-    Ok(parse_serve_status(&output.stdout, daemon_port))
+    let v: Value = serde_json::from_str(trimmed)
+        .map_err(|_| "could not parse `tailscale serve status` output".to_string())?;
+    Ok(parse_serve_status_value(&v, daemon_port))
 }
 
 /// Parse `tailscale serve status --json` (an empty config prints `{}` or
 /// nothing at all).
 pub fn parse_serve_status(json: &str, daemon_port: u16) -> ServeView {
     let v: Value = serde_json::from_str(json.trim()).unwrap_or(Value::Null);
+    parse_serve_status_value(&v, daemon_port)
+}
+
+fn parse_serve_status_value(v: &Value, daemon_port: u16) -> ServeView {
     let mut view = ServeView::default();
     let tcp = v.get("TCP").and_then(Value::as_object);
-    let https_port = |port: u16| {
-        tcp.and_then(|t| t.get(&port.to_string()))
+    let https_port = |port_str: &str| {
+        tcp.and_then(|t| t.get(port_str))
             .and_then(|p| p.get("HTTPS"))
             .and_then(Value::as_bool)
             .unwrap_or(false)
@@ -347,10 +347,10 @@ pub fn parse_serve_status(json: &str, daemon_port: u16) -> ServeView {
     let mut otto_ports = Vec::new();
     if let Some(web) = v.get("Web").and_then(Value::as_object) {
         for (hostport, cfg) in web {
-            let Some((host, port)) = hostport.rsplit_once(':') else {
+            let Some((host, port_str)) = hostport.rsplit_once(':') else {
                 continue;
             };
-            let Ok(port) = port.parse::<u16>() else {
+            let Ok(port) = port_str.parse::<u16>() else {
                 continue;
             };
             let handlers = cfg.get("Handlers").and_then(Value::as_object);
@@ -362,7 +362,8 @@ pub fn parse_serve_status(json: &str, daemon_port: u16) -> ServeView {
                         .is_some_and(|t| is_otto_proxy(t, daemon_port))
             });
             if only_root_is_otto {
-                view.otto.push((host.to_string(), port, https_port(port)));
+                view.otto
+                    .push((host.to_string(), port, https_port(port_str)));
                 otto_ports.push(port);
                 let funnel = v
                     .get("AllowFunnel")
@@ -623,14 +624,18 @@ pub async fn enable(cli: &dyn TailscaleCli) -> Result<PhoneAccessStatus, String>
                 Ok(()) => {
                     // HTTPS works: drop a leftover plain-HTTP entry of Otto's.
                     if view.otto.iter().any(|m| m.1 == 80 && !m.2) {
-                        let _ = serve_off(cli, 80, false).await;
+                        if let Err(e) = serve_off(cli, 80, false).await {
+                            tracing::warn!(error = %e, "failed to remove leftover tailscale HTTP serve entry");
+                        }
                     }
                     let fresh = status_fresh(cli).await;
                     cli.store_status(&fresh);
                     return Ok(fresh);
                 }
                 Err(e) => {
-                    let _ = serve_off(cli, 443, true).await;
+                    if let Err(off_err) = serve_off(cli, 443, true).await {
+                        tracing::warn!(error = %off_err, "failed to roll back tailscale HTTPS serve entry after probe failure");
+                    }
                     e
                 }
             },
@@ -648,7 +653,9 @@ pub async fn enable(cli: &dyn TailscaleCli) -> Result<PhoneAccessStatus, String>
     }
     if let Err(e) = cli.probe(false, &name, &ip, 80).await {
         if created_http {
-            let _ = serve_off(cli, 80, false).await;
+            if let Err(off_err) = serve_off(cli, 80, false).await {
+                tracing::warn!(error = %off_err, "failed to roll back tailscale HTTP serve entry after probe failure");
+            }
         }
         cli.invalidate_status();
         return Err(format!(

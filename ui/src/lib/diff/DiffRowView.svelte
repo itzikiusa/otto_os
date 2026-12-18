@@ -1,5 +1,6 @@
 <script module lang="ts">
-  const DIFF_INT_FMT = new Intl.NumberFormat();
+  import { getNumberFormat } from '../intlCache';
+  const DIFF_INT_FMT = getNumberFormat();
 </script>
 
 <script lang="ts">

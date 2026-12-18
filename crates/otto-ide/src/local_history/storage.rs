@@ -183,43 +183,40 @@ pub(super) fn read_index(root_dir: &Path) -> Result<LoadedIndex> {
 }
 
 pub(super) fn write_index(root_dir: &Path, idx: &RootIndex) -> Result<()> {
-    let bytes = serde_json::to_vec(idx)
-        .map_err(|e| Error::Internal(format!("serialize local history index: {e}")))?;
-    write_atomic_sync(&root_dir.join("index.json"), &bytes)
+    let dest = root_dir.join("index.json");
+    otto_core::fs_atomic::write_atomic_json(&dest, idx, None).map_err(|e| {
+        Error::Internal(format!(
+            "write local history index '{}': {e}",
+            dest.display()
+        ))
+    })
 }
 
 pub(super) fn write_atomic_sync(dest: &Path, bytes: &[u8]) -> Result<()> {
-    write_atomic(dest, bytes, false)
+    otto_core::fs_atomic::write_atomic(dest, bytes)
+        .map_err(|e| crate::target::map_io_err("atomic write", dest, e))
 }
 
 fn write_atomic(dest: &Path, bytes: &[u8], create_only: bool) -> Result<()> {
+    if !create_only {
+        return write_atomic_sync(dest, bytes);
+    }
     use std::io::Write;
     let parent = dest
         .parent()
         .ok_or_else(|| Error::Invalid("path has no parent directory".into()))?;
-    let existing_perms = std::fs::metadata(dest).ok().map(|m| m.permissions());
     let mut tmp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|e| Error::Internal(format!("create temp file in '{}': {e}", parent.display())))?;
+        .map_err(|e| crate::target::map_io_err("create temp file", parent, e))?;
     tmp.write_all(bytes)
-        .map_err(|e| Error::Internal(format!("write temp file '{}': {e}", tmp.path().display())))?;
-    let _ = tmp.as_file().sync_all();
-    if let Some(perms) = existing_perms {
-        let _ = std::fs::set_permissions(tmp.path(), perms);
-    }
-    let published = if create_only {
-        tmp.persist_noclobber(dest)
-    } else {
-        tmp.persist(dest)
-    };
-    published.map_err(|e| {
-        if create_only && e.error.kind() == std::io::ErrorKind::AlreadyExists {
+        .map_err(|e| crate::target::map_io_err("write temp file", tmp.path(), e))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| crate::target::map_io_err("sync temp file", tmp.path(), e))?;
+    tmp.persist_noclobber(dest).map_err(|e| {
+        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
             return Error::Conflict("Another file appeared during Local History restore".into());
         }
-        Error::Internal(format!(
-            "commit atomic write '{}': {}",
-            dest.display(),
-            e.error
-        ))
+        crate::target::map_io_err("commit atomic write", dest, e.error)
     })?;
     Ok(())
 }
@@ -245,7 +242,10 @@ pub(super) fn prune_entries(
         }
     });
     if idx.entries.len() > MAX_HISTORY_ENTRIES_PER_ROOT {
-        let excess = idx.entries.len() - MAX_HISTORY_ENTRIES_PER_ROOT;
+        let excess = idx
+            .entries
+            .len()
+            .saturating_sub(MAX_HISTORY_ENTRIES_PER_ROOT);
         for s in idx.entries.drain(0..excess) {
             removed_shas.push(s.entry.sha256);
         }

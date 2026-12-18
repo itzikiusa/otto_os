@@ -148,35 +148,42 @@ pub fn three_d_skills_prompt_section(user_prompt: &str) -> String {
             out
         }
         ThreeDEngineIntent::Forma => {
+            use std::fmt::Write as _;
             let mut out = forma_skills_prompt_section();
             if let Some(body) = bundled_body(FORMA_SKILL_NAME).filter(|b| !b.trim().is_empty()) {
-                out.push_str(&format!(
-                    "SKILL `forma-3d` — follow it:\n{}\n\n",
-                    body.trim()
-                ));
+                let _ = write!(out, "SKILL `forma-3d` — follow it:\n{}\n\n", body.trim());
             }
             if !blender_names.is_empty() {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "FALLBACK BLENDER SKILLS ({} skills staged on disk in `./skills/blender-*/`):\n\
                      Not needed for this Forma turn. Only read `./skills/blender-core/SKILL.md` if you \
                      explicitly switch to Blender for organic sculpting, rigging, or Cycles rendering.\n\n",
                     blender_names.len()
-                ));
+                );
             }
             out
         }
         ThreeDEngineIntent::Auto => {
+            use std::fmt::Write as _;
             let mut out = forma_skills_prompt_section();
             if !blender_names.is_empty() {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "EMBEDDED BLENDER SKILLS (on-demand — {} skills staged in `./skills/blender-*/` and `./.claude/skills/blender-*/`):\n\
                      Do NOT load Blender skills if Forma handles the request. Only if the request requires \
                      organic sculpting, character rigging/animation, simulations, or Cycles photoreal shading, \
                      read `./skills/blender-core/SKILL.md` first and load only the matching specialized skill \
-                     from `./skills/`: {}.\n\n",
+                     from `./skills/`: ",
                     blender_names.len(),
-                    blender_specialized.join(", "),
-                ));
+                );
+                for (i, s) in blender_specialized.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(s);
+                }
+                out.push_str(".\n\n");
             }
             out
         }

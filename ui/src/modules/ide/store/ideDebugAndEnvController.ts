@@ -762,10 +762,14 @@ export async function sendDebugAction(
   }
 }
 
+const removingRunConfigIds = new Set<string>();
+
 export async function removeSavedRunConfig(
   host: DebugAndEnvHost & { targetQuery(): string },
   id: string,
 ): Promise<void> {
+  if (removingRunConfigIds.has(id)) return;
+  removingRunConfigIds.add(id);
   const target = host.target;
   try {
     await api.del(`/ide/run-configs/${encodeURIComponent(id)}?${host.targetQuery()}`);
@@ -777,5 +781,7 @@ export async function removeSavedRunConfig(
     }
   } catch (e) {
     toastError('Couldn’t delete run configuration', e);
+  } finally {
+    removingRunConfigIds.delete(id);
   }
 }

@@ -1,5 +1,6 @@
 <script lang="ts" module>
-  const COMPARE_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { getDateTimeFormat } from '../../../lib/intlCache';
+  const COMPARE_TIME_FMT = getDateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
 </script>
 
 <script lang="ts">

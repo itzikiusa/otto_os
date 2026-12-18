@@ -32,8 +32,8 @@ pub(super) const WARN_EVERY: Duration = Duration::from_secs(15 * 60);
 /// The delay before retry number `attempt` (0-based), in units of `unit`
 /// (a minute in production).
 pub(super) fn retry_delay(attempt: usize, unit: Duration) -> Duration {
-    let mins = RETRY_MINUTES[attempt.min(RETRY_MINUTES.len() - 1)];
-    unit * mins as u32
+    let mins = RETRY_MINUTES[attempt.min(RETRY_MINUTES.len().saturating_sub(1))];
+    unit.saturating_mul(mins as u32)
 }
 
 /// Shared recovery state: the retry trigger, a generation bumped by every

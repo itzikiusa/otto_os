@@ -384,7 +384,7 @@ impl Scheduler {
     /// A node that ran has settled (success, error or a chat skip).
     pub fn settle(&mut self, idx: usize, outcome: Outcome) {
         if self.slot[idx] == Slot::Running && self.slotted[idx] {
-            self.in_use -= 1;
+            self.in_use = self.in_use.saturating_sub(1);
         }
         self.set_settled(idx);
         self.errored[idx] |= outcome.errored;

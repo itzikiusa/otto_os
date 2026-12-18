@@ -160,7 +160,7 @@ fn write_version_marker(path: &Path, version: u32) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, version.to_string())
+    otto_core::fs_atomic::write_atomic(path, version.to_string().as_bytes())
 }
 
 /// Recursively copy every file in `src_dir` (an embedded `Dir`) into `dest_dir`
@@ -176,14 +176,8 @@ fn seed_dir(src_dir: &Dir<'_>, dest_dir: &Path) -> std::io::Result<()> {
             .file_name()
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no filename"))?;
         let dest = dest_dir.join(rel);
-        fs::write(&dest, file.contents())?;
-
-        // Make shell scripts executable on Unix.
-        #[cfg(unix)]
-        if dest.extension().and_then(|e| e.to_str()) == Some("sh") {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
-        }
+        let mode = (dest.extension().and_then(|e| e.to_str()) == Some("sh")).then_some(0o755);
+        otto_core::fs_atomic::write_atomic_mode(&dest, file.contents(), mode)?;
     }
 
     // Recurse into subdirectories.

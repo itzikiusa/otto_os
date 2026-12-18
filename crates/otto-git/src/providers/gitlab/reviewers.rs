@@ -28,12 +28,12 @@ pub(crate) fn next_reviewer_ids(current: &[Value], add: &[u64], remove: &[u64]) 
 
 /// One of the MR's current reviewers by username or name (case-insensitive).
 fn reviewer_id(current: &[Value], name: &str) -> Option<u64> {
-    let needle = name.trim().to_ascii_lowercase();
+    let needle = name.trim();
     current
         .iter()
         .find(|u| {
-            vstr(u, &["username"]).to_ascii_lowercase() == needle
-                || vstr(u, &["name"]).to_ascii_lowercase() == needle
+            vstr(u, &["username"]).eq_ignore_ascii_case(needle)
+                || vstr(u, &["name"]).eq_ignore_ascii_case(needle)
         })
         .map(|u| vu64(u, &["id"]))
         .filter(|id| *id != 0)

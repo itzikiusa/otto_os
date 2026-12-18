@@ -1,5 +1,6 @@
 <script lang="ts">
-  const UPD_TIME_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const UPD_TIME_FMT = getDateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   // Settings ▸ Updates (desktop app, root): the running version, the last
   // check, automatic download, release candidates, and the skipped version. The shell's updater
   // owns all of it (lib/stores/updates.svelte.ts); a source build only says

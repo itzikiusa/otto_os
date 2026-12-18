@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   // JetBrains `⌘⇧V` ("Choose Content to Paste") Clipboard History Modal + "Compare with Current File".
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -49,7 +50,7 @@
   function handleKeydown(e: KeyboardEvent): void {
     if (e.key === 'ArrowDown') { e.preventDefault(); selectedIdx = (selectedIdx + 1) % Math.max(1, filtered.length); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); selectedIdx = (selectedIdx - 1 + filtered.length) % Math.max(1, filtered.length); }
-    else if (e.key === 'Enter' && activeEntry && !readOnly) { e.preventDefault(); pasteSelected(activeEntry); }
+    else if (e.key === 'Enter' && !isImeComposing(e) && activeEntry && !readOnly) { e.preventDefault(); pasteSelected(activeEntry); }
   }
 </script>
 

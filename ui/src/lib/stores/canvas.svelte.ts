@@ -14,6 +14,7 @@ import { ws } from './workspace.svelte';
 import { defaultAgentProvider } from '../providers';
 import { loadErrorText } from '../loadError';
 import { emptyScene, parseScene } from '../canvas/scene';
+import { safeJsonParseObject } from '../safeJson.ts';
 import type {
   AssistMode,
   AssistResult,
@@ -275,12 +276,7 @@ class CanvasStore {
       this.#resetSceneGuard();
       this.currentId = row.id;
       this.scene = parseScene(row.doc_json, row.title);
-      let doc: CanvasDoc | null = null;
-      try {
-        doc = JSON.parse(row.doc_json) as CanvasDoc;
-      } catch {
-        doc = null;
-      }
+      let doc: CanvasDoc | null = safeJsonParseObject<CanvasDoc | null>(row.doc_json, null);
       // Unsaved local edits keep the stamp they were made on.
       if (!this.#drafts.has(id) || !this.#stamps.has(id)) this.#stamps.set(id, row.updated_at);
       doc = this.#drafts.get(id) ?? doc;
@@ -541,12 +537,7 @@ class CanvasStore {
     this.#drafts.delete(id);
     delete this.docSaveErrors[id];
     if (this.currentId !== id) return;
-    let doc: CanvasDoc | null = null;
-    try {
-      doc = JSON.parse(restored.doc_json) as CanvasDoc;
-    } catch {
-      doc = null;
-    }
+    const doc: CanvasDoc | null = safeJsonParseObject<CanvasDoc | null>(restored.doc_json, null);
     this.dirty = false;
     if (doc && typeof doc.source === 'string') {
       // Restore is an explicit edit. Supersede any completed turn's pin.
@@ -645,12 +636,7 @@ class CanvasStore {
         if (this.#savedSource !== null) this.#pinnedSource = this.#savedSource;
         return false;
       }
-      let doc: CanvasDoc | null = null;
-      try {
-        doc = JSON.parse(row.doc_json) as CanvasDoc;
-      } catch {
-        doc = null;
-      }
+      const doc: CanvasDoc | null = safeJsonParseObject<CanvasDoc | null>(row.doc_json, null);
       if (!doc || typeof doc.source !== 'string') return false;
       this.#stopHold = false;
       const applied = this.ingestDoc(doc, sceneId);

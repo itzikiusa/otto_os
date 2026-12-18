@@ -1,3 +1,4 @@
+import { safeJsonParseArray } from './safeJson.ts';
 // Single source of truth for the left-sidebar module list, shared by the
 // collapsed Rail, the expanded Navigator, the phone BottomNav, the ⌘K "Go to"
 // commands and the Settings → Appearance customizer. Users can reorder and hide
@@ -747,7 +748,7 @@ export function loadReconciledSidebarStorage(
   let knownModules: string[] | null = null;
   if (rawKnown !== null) {
     try {
-      const parsed: unknown = JSON.parse(rawKnown);
+      const parsed: unknown = safeJsonParseArray<unknown>(rawKnown, []);
       if (Array.isArray(parsed)) knownModules = parsed.filter((x): x is string => typeof x === 'string');
     } catch {
       /* malformed JSON treated as unknown */

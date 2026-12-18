@@ -20,6 +20,7 @@
 //! - Every frame is validated as UTF-8 and typed into [`DapMessage`].
 
 use std::io::{self, ErrorKind};
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -272,14 +273,14 @@ pub enum DapReadItem {
 
 /// `request_seq` of a response, from the first bytes of its JSON.
 fn response_request_seq(head: &[u8]) -> Option<i64> {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#""request_seq"\s*:\s*(\d+)"#).expect("static request_seq regex")
+    });
     let text = String::from_utf8_lossy(head);
     if !text.contains("\"response\"") {
         return None;
     }
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(r#""request_seq"\s*:\s*(\d+)"#).expect("static request_seq regex")
-    });
+    let re = &*RE;
     re.captures(&text)?.get(1)?.as_str().parse().ok()
 }
 

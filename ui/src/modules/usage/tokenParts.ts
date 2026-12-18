@@ -1,3 +1,4 @@
+import { formatNumber } from '../../lib/intlCache.ts';
 // Token buckets (input · cache write · cache read · output) and the labels the
 // Usage page's pieces share, so the chart, the "Where it went" rows and the
 // sessions list split tokens the same way and in the same colours.
@@ -35,7 +36,7 @@ export function tokenSegs(o: TokenParts): Seg[] {
 /** "Input 1,200 · Cache write 300 · …" — a row's tooltip. */
 export function breakdownTitle(o: TokenParts): string {
   return tokenSegs(o)
-    .map((s) => `${s.label} ${Number.isFinite(s.v) ? s.v.toLocaleString() : 'Not reported'}`)
+    .map((s) => `${s.label} ${Number.isFinite(s.v) ? formatNumber(s.v) : 'Not reported'}`)
     .join(' · ');
 }
 

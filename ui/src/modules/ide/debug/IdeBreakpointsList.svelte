@@ -20,7 +20,7 @@
   import { groupBreakpoints } from './ideBreakpointList';
 
   const toggleKey = $derived(ideShortcutLabel('toggleBreakpoint', ideKeymapPresetOf(idePreferences.current.keymapPreset)));
-  let editing = $state<{ path: string; line: number; x: number; y: number } | null>(null);
+  let editing = $state.raw<{ path: string; line: number; x: number; y: number } | null>(null);
 
   const groups = $derived(
     groupBreakpoints(ide.allBreakpoints, (p) => ide.tabs.find((t) => t.path === p)?.content ?? null),

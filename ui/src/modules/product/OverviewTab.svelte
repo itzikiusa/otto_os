@@ -1,7 +1,7 @@
 <script lang="ts">
-  const OV_DATE_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric' });
+  const OV_DATE_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric' });
   const fmtOvDate = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : OV_DATE_FMT.format(d); };
-  import { fmtLocalDateTime } from '../../lib/dateFmt';
+  import { fmtLocalDateTime } from '../../lib/dateFmt'; import { getDateTimeFormat } from '../../lib/intlCache';
   import { isHttpUrl } from '../../lib/safeUrl';
   import { rel } from '../../lib/stores/now.svelte';
   import { formatBytes } from '../../lib/metric-format';
@@ -259,7 +259,7 @@
         // `alt` comes from already-rendered HTML (entities escaped once):
         // decode, then escape for the attribute — escaping again showed
         // "&amp;amp;". A replacer function keeps `$&`/`$1` in alt literal.
-        const img = `<img class="body-attachment" alt="${escapeHtml(unescapeHtml(alt))}" src="${blobUrl}">`;
+        const img = `<img class="body-attachment" alt="${escapeHtml(unescapeHtml(alt))}" src="${escapeHtml(blobUrl)}">`;
         out = out.replace(full, () => img);
       }
     }
@@ -371,7 +371,7 @@
     }
     try {
       const url = await issues.attachmentBlobUrl(s.account_id, s.source_key, attId);
-      if (!onStory(s)) {
+      if (destroyed || !onStory(s)) {
         URL.revokeObjectURL(url);
         return;
       }
@@ -546,6 +546,7 @@
             aria-invalid={titleEmpty}
             aria-describedby={titleEmpty ? 'ov-title-err' : undefined}
             onkeydown={(e) => {
+              if (e.isComposing || e.keyCode === 229) return;
               if (e.key === 'Enter') { e.preventDefault(); void saveTitle(); }
               else if (e.key === 'Escape') { e.preventDefault(); cancelEditTitle(); }
             }}

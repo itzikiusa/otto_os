@@ -120,7 +120,9 @@ impl Preparation {
             } else {
                 parse::parse_note(&raw)
             };
-            let base = rel.rsplit('/').next().unwrap_or(&rel).to_ascii_lowercase();
+            let base = rel.rsplit('/').next().unwrap_or(&rel);
+            let reserved =
+                base.eq_ignore_ascii_case("index.md") || base.eq_ignore_ascii_case("log.md");
             let row = NoteRow {
                 title: parse::derive_title(&parsed, &rel),
                 path: rel,
@@ -137,7 +139,7 @@ impl Preparation {
                 size: size as i64,
                 mtime_ns: 0,
                 hash,
-                reserved: matches!(base.as_str(), "index.md" | "log.md"),
+                reserved,
                 has_frontmatter: parsed.has_frontmatter,
                 parse_error: parsed.parse_error,
                 content_index_status: if limited {
@@ -264,7 +266,8 @@ fn prepare_reader(
     } else {
         parse::parse_note(&body)
     };
-    let base = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    let reserved = base.eq_ignore_ascii_case("index.md") || base.eq_ignore_ascii_case("log.md");
     let row = NoteRow {
         path: rel.into(),
         title: parse::derive_title(&parsed, rel),
@@ -279,7 +282,7 @@ fn prepare_reader(
         size: size as i64,
         mtime_ns,
         hash: hex::encode(hash.finalize()),
-        reserved: matches!(base.as_str(), "index.md" | "log.md"),
+        reserved,
         has_frontmatter: parsed.has_frontmatter,
         parse_error: parsed.parse_error,
         content_index_status: if limited {

@@ -130,20 +130,20 @@ fn build_hunk_patch_dir(
         .map(|(n, &s)| (s, starts.get(n + 1).copied().unwrap_or(all.len())))
         .filter(|&(s, _)| diff_git_targets(all[s], path))
         .collect();
-    if blocks.is_empty() {
+    let Some(&first_block) = blocks.first() else {
         return Err(Error::NotFound(format!("no diff for {path}")));
-    }
+    };
     let hunks_in = |b: &[&[u8]]| b.iter().filter(|l| l.starts_with(b"@@")).count();
     let mut hunk_idx = hunk_idx;
-    let mut pick = blocks[0];
+    let mut pick = first_block;
     for &(f, t) in &blocks {
         pick = (f, t);
         let n = hunks_in(&all[f..t]);
         if hunk_idx < n {
             break;
         }
-        if (f, t) != *blocks.last().expect("non-empty") {
-            hunk_idx -= n;
+        if blocks.last() != Some(&(f, t)) {
+            hunk_idx = hunk_idx.saturating_sub(n);
         }
     }
     let (from, to) = pick;
@@ -185,15 +185,20 @@ fn build_hunk_patch_dir(
     // renders with; compare in that space (the header itself is ASCII bar the
     // function-context hint).
     let hunk = match hunks.get(hunk_idx) {
-        Some(h) if String::from_utf8_lossy(h[0]).trim() == hunk_header.trim() => *h,
+        Some(h)
+            if h.first()
+                .is_some_and(|hdr| String::from_utf8_lossy(hdr).trim() == hunk_header.trim()) =>
+        {
+            *h
+        }
         _ => return Err(Error::Conflict(STALE.into())),
     };
 
     // Pair each body line with the `\ No newline at end of file` marker that
     // follows it. Markers are not body lines: they neither consume an index nor
     // count towards the hunk's line counts.
-    let mut body: Vec<(&[u8], Option<&[u8]>)> = Vec::new();
-    for &l in &hunk[1..] {
+    let mut body: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(hunk.len().saturating_sub(1));
+    for &l in hunk.get(1..).unwrap_or(&[]) {
         if l.starts_with(b"\\") {
             if let Some(last) = body.last_mut() {
                 last.1 = Some(l);
@@ -248,7 +253,7 @@ fn build_hunk_patch_dir(
     // `-`. Reverse: `old` = context + kept `-` + converted `+`, `new` =
     // context + every `+` (kept or converted).
     let (mut old_count, mut new_count) = (0u32, 0u32);
-    let mut body_out: Vec<u8> = Vec::new();
+    let mut body_out: Vec<u8> = Vec::with_capacity(body.len().saturating_mul(64));
     for (i, (line, marker)) in body.iter().enumerate() {
         match line.first().copied().unwrap_or(b' ') {
             b'+' => {
@@ -260,7 +265,7 @@ fn build_hunk_patch_dir(
                     // Reverse: the unselected `+` is in the post-image the
                     // patch is applied against — it must survive → context.
                     body_out.push(b' ');
-                    body_out.extend_from_slice(&line[1..]);
+                    body_out.extend_from_slice(line.get(1..).unwrap_or(&[]));
                     push_marker(&mut body_out, *marker);
                     old_count += 1;
                     new_count += 1;
@@ -279,7 +284,7 @@ fn build_hunk_patch_dir(
                     old_count += 1;
                 } else {
                     body_out.push(b' ');
-                    body_out.extend_from_slice(&line[1..]);
+                    body_out.extend_from_slice(line.get(1..).unwrap_or(&[]));
                     push_marker(&mut body_out, *marker);
                     old_count += 1;
                     new_count += 1;
@@ -301,7 +306,8 @@ fn build_hunk_patch_dir(
     // the numbers are belt-and-braces — but a readable patch matters in a log.
     // The text after the closing `@@` (git's function-context hint) and the
     // line terminator are preserved verbatim.
-    let (mut old_start, mut new_start, trailer) = split_hunk_header(hunk[0])?;
+    let hunk_hdr = hunk.first().ok_or_else(|| Error::Conflict(STALE.into()))?;
+    let (mut old_start, mut new_start, trailer) = split_hunk_header(hunk_hdr)?;
 
     // A PARTIAL selection on a created/deleted file is no longer a creation or
     // deletion: unselected lines survive as context, so the pre-image of a

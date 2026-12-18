@@ -2,6 +2,7 @@
 // event stream and a notice all mention it. Never infer identity from text
 // or a session ID alone (one session can have several requests).
 import type { McpApproval } from '../api/types';
+import { safeJsonParse } from '../safeJson';
 import { auth } from './auth.svelte';
 import { nowMinute } from './now.svelte';
 import { lsGet, lsSet } from '../storage';
@@ -17,10 +18,8 @@ class ApprovalFeed {
   private revision = $state(0);
   private later = $derived.by(() => {
     void this.revision;
-    try {
-      const data = JSON.parse(lsGet(key(this.user)) || '{}');
-      if (data && typeof data === 'object' && !Array.isArray(data)) return data as Record<string, number>;
-    } catch { /* corrupted device preference */ }
+    const data = safeJsonParse<unknown>(lsGet(key(this.user)), null);
+    if (data && typeof data === 'object' && !Array.isArray(data)) return data as Record<string, number>;
     return {};
   });
   get user() { return auth.me?.id ?? ''; }

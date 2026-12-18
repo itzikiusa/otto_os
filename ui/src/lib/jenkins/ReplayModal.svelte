@@ -49,15 +49,15 @@
   // svelte-ignore state_referenced_locally
   const start: Phase = script === null ? 'edit' : job ? 'review' : 'pick';
   let phase = $state<Phase>(start);
-  let targets = $state<JenkinsReplayTargets | null>(null);
+  let targets = $state.raw<JenkinsReplayTargets | null>(null);
   // svelte-ignore state_referenced_locally
   let chosen = $state<string>(job ?? '');
   let pickError = $state('');
   let pickLoading = $state(false);
-  let basePreview = $state<JenkinsReplayPreview | null>(null);
+  let basePreview = $state.raw<JenkinsReplayPreview | null>(null);
   let baseError = $state('');
   let baseLoading = $state(false);
-  let reviewPreview = $state<JenkinsReplayPreview | null>(null);
+  let reviewPreview = $state.raw<JenkinsReplayPreview | null>(null);
   let reviewError = $state('');
   let reviewLoading = $state(false);
   // svelte-ignore state_referenced_locally

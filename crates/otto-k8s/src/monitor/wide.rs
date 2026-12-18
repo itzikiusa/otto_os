@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, Utc};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::classify::PodSnap;
 use super::parse::Sample;
@@ -292,25 +292,47 @@ pub fn pod_row(c: &mut Counters, pod: &PodSnap, samples: &[Sample]) -> PodRow {
     row
 }
 
+#[derive(serde::Serialize)]
+struct WirePodRow<'a> {
+    ts: &'a str,
+    cluster_id: &'a str,
+    namespace: &'a str,
+    workload: &'a str,
+    pod: &'a str,
+    mem: f64,
+    has_mem: u8,
+    req: f64,
+    err: f64,
+    lat_sum: f64,
+    lat_cnt: f64,
+    hist: &'a BTreeMap<String, f64>,
+}
+
+fn write_row_ndjson(buf: &mut Vec<u8>, ts: &str, cluster_id: &str, pod: &PodSnap, row: &PodRow) {
+    let wire = WirePodRow {
+        ts,
+        cluster_id,
+        namespace: &pod.namespace,
+        workload: &pod.workload,
+        pod: &pod.name,
+        mem: row.mem,
+        has_mem: u8::from(row.has_mem),
+        req: row.req,
+        err: row.err,
+        lat_sum: row.lat_sum,
+        lat_cnt: row.lat_cnt,
+        hist: &row.hist,
+    };
+    let _ = serde_json::to_writer(&mut *buf, &wire);
+    buf.push(b'\n');
+}
+
 /// The NDJSON line for one pod's row (`ts` in whole seconds).
 pub fn row_ndjson(cluster_id: &str, at: DateTime<Utc>, pod: &PodSnap, row: &PodRow) -> String {
-    let mut line = json!({
-        "ts": at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "cluster_id": cluster_id,
-        "namespace": pod.namespace,
-        "workload": pod.workload,
-        "pod": pod.name,
-        "mem": row.mem,
-        "has_mem": u8::from(row.has_mem),
-        "req": row.req,
-        "err": row.err,
-        "lat_sum": row.lat_sum,
-        "lat_cnt": row.lat_cnt,
-        "hist": row.hist,
-    })
-    .to_string();
-    line.push('\n');
-    line
+    let ts = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut buf = Vec::with_capacity(256);
+    write_row_ndjson(&mut buf, &ts, cluster_id, pod, row);
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 /// Wide rows for every pod of a cycle with memory or counter data, under
@@ -323,28 +345,30 @@ pub fn cycle_ndjson(
     samples: &HashMap<String, Vec<Sample>>,
 ) -> String {
     with_counters(cluster_id, |c| {
-        let mut out = String::new();
+        let ts = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut buf = Vec::with_capacity(pods.len().saturating_mul(256));
         for (key, pod) in pods {
             let Some(smp) = samples.get(key) else {
                 continue;
             };
             let row = pod_row(c, pod, smp);
             if row.has_mem || row.has_counters {
-                out.push_str(&row_ndjson(cluster_id, at, pod, &row));
+                write_row_ndjson(&mut buf, &ts, cluster_id, pod, &row);
             }
         }
-        let live: std::collections::HashSet<String> = pods
-            .values()
-            .map(|p| format!("{}/{}", p.namespace, p.name))
-            .collect();
+        let mut live = std::collections::HashSet::with_capacity(pods.len());
+        for p in pods.values() {
+            live.insert(format!("{}/{}", p.namespace, p.name));
+        }
         c.retain_pods(&live);
-        out
+        String::from_utf8(buf).unwrap_or_default()
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn s(metric: &str, labels: &[(&str, &str)], value: f64) -> Sample {
         Sample {

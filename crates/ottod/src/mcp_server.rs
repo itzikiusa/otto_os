@@ -39,6 +39,35 @@ struct Ctx {
     profiles: Option<String>,
 }
 
+/// Hard cap on JSON HTTP response bodies read by the stdio MCP bridge (32 MiB).
+const MAX_DAEMON_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+async fn read_bounded_body(mut resp: reqwest::Response) -> Result<String, String> {
+    if let Some(cl) = resp.content_length() {
+        if cl > MAX_DAEMON_BODY_BYTES as u64 {
+            return Err(format!(
+                "response exceeds {} MiB limit",
+                MAX_DAEMON_BODY_BYTES / (1024 * 1024)
+            ));
+        }
+    }
+    let mut bytes = Vec::with_capacity(
+        resp.content_length()
+            .map(|n| (n as usize).min(1024 * 1024))
+            .unwrap_or(0),
+    );
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read body: {e}"))? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_DAEMON_BODY_BYTES {
+            return Err(format!(
+                "response exceeds {} MiB limit",
+                MAX_DAEMON_BODY_BYTES / (1024 * 1024)
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|e| format!("non-UTF-8 response body: {e}"))
+}
+
 impl Ctx {
     async fn get_json(&self, path: &str) -> Result<Value, String> {
         let url = format!("{}/api/v1{}", self.base.trim_end_matches('/'), path);
@@ -50,7 +79,7 @@ impl Ctx {
             .await
             .map_err(|e| format!("request failed: {e}"))?;
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| format!("read body: {e}"))?;
+        let body = read_bounded_body(resp).await?;
         if !status.is_success() {
             return Err(format!(
                 "daemon returned {status}: {}",
@@ -72,7 +101,7 @@ impl Ctx {
             .await
             .map_err(|e| format!("request failed: {e}"))?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| format!("read body: {e}"))?;
+        let text = read_bounded_body(resp).await?;
         if !status.is_success() {
             return Err(format!(
                 "daemon returned {status}: {}",
@@ -117,13 +146,16 @@ impl Ctx {
                 })
             }
         };
+        let enabled_set: Option<std::collections::HashSet<&str>> = enabled
+            .as_ref()
+            .map(|e| e.iter().map(String::as_str).collect());
         let tools: Vec<Value> = otto_server::mcp_outward::otto_tool_specs_cached()
             .iter()
             .filter(|s| {
                 let name = s.get("name").and_then(Value::as_str).unwrap_or("");
-                enabled
+                enabled_set
                     .as_ref()
-                    .map(|e| e.iter().any(|n| n == name))
+                    .map(|e| e.contains(name))
                     .unwrap_or(true)
                     && filter.as_ref().is_none_or(|f: &ToolFilter| f.allows(name))
             })
@@ -150,13 +182,15 @@ impl Ctx {
     }
 
     fn encode_query_val(s: &str) -> String {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
         let mut out = String::with_capacity(s.len());
         for b in s.bytes() {
             if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b',') {
                 out.push(b as char);
             } else {
-                use std::fmt::Write as _;
-                let _ = write!(out, "%{b:02X}");
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
             }
         }
         out
@@ -266,14 +300,14 @@ async fn handle(ctx: &Ctx, msg: Value) -> Option<Value> {
         "tools/list" => Some(rpc_ok(id.unwrap_or(Value::Null), ctx.tools_list().await)),
         "tools/call" => {
             let id = id.unwrap_or(Value::Null);
-            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+            let params = msg.get("params");
             let name = params
-                .get("name")
+                .and_then(|p| p.get("name"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            Some(rpc_ok(id, ctx.tools_call(&name, &args).await))
+                .unwrap_or("");
+            let empty = Value::Object(serde_json::Map::new());
+            let args = params.and_then(|p| p.get("arguments")).unwrap_or(&empty);
+            Some(rpc_ok(id, ctx.tools_call(name, args).await))
         }
         _ => Some(rpc_err(
             id.unwrap_or(Value::Null),

@@ -196,14 +196,25 @@ const cellsOf = (t: string): string[] =>
 
 /** Align a pipe table's columns (the separator row keeps its `:` alignment). */
 export function formatTable(rows: string[]): string[] {
+  if (rows.length === 0) return [];
   const cells = rows.map(cellsOf);
-  const cols = Math.max(...cells.map((r) => r.length));
+  let cols = 0;
+  for (let r = 0; r < cells.length; r++) {
+    if (cells[r].length > cols) cols = cells[r].length;
+  }
   const isSep = (r: string[]): boolean => r.every((c) => /^:?-+:?$/.test(c));
-  const width = Array.from({ length: cols }, (_, i) =>
-    Math.max(3, ...cells.filter((r) => !isSep(r)).map((r) => (r[i] ?? '').length)),
-  );
-  return cells.map((r) => {
-    const sep = isSep(r);
+  const sepFlags = cells.map(isSep);
+  const width = new Array<number>(cols).fill(3);
+  for (let r = 0; r < cells.length; r++) {
+    if (sepFlags[r]) continue;
+    const row = cells[r];
+    for (let i = 0; i < cols; i++) {
+      const len = (row[i] ?? '').length;
+      if (len > width[i]) width[i] = len;
+    }
+  }
+  return cells.map((r, ri) => {
+    const sep = sepFlags[ri];
     const out = width.map((w, i) => {
       const c = r[i] ?? '';
       if (!sep) return c.padEnd(w);

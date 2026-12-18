@@ -1,3 +1,5 @@
+import { getNumberFormat } from '../intlCache.ts';
+import { compileSafeRegExp, escapeRegExp } from '../regexCache.ts';
 // Database Explorer error normaliser — turns an engine's raw error string into
 // a short headline, a likely cause, a fix hint, "did you mean" suggestions and
 // a statement position. The driver side (crates/otto-dbviewer/src/errors.rs)
@@ -94,7 +96,7 @@ function capital(s: string): string {
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
 }
 
-const ERR_US_INT_FMT = new Intl.NumberFormat('en-US');
+const ERR_US_INT_FMT = getNumberFormat('en-US');
 
 function fmtCount(n: number): string {
   return ERR_US_INT_FMT.format(n);
@@ -608,10 +610,10 @@ export function normalizeDbError(engine: string | null, raw: string, statement =
  *  A qualified token/suggestion (`default.userz` → `default.users`) falls back
  *  to its last segment when only that appears. `null` when it isn't there. */
 export function applySuggestion(statement: string, token: string, suggestion: string): string | null {
-  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const tryReplace = (from: string, to: string): string | null => {
-    const re = new RegExp(`(^|[^\\w$])${esc(from)}(?![\\w$])`, 'g');
-    if (!re.test(statement)) return null;
+    const re = compileSafeRegExp(`(^|[^\\w$])${escapeRegExp(from)}(?![\\w$])`, 'g');
+    if (!re || !re.test(statement)) return null;
+    re.lastIndex = 0;
     return statement.replace(re, (_m, pre: string) => `${pre}${to}`);
   };
   const direct = tryReplace(token, suggestion);

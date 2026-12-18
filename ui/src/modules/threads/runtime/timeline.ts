@@ -9,6 +9,7 @@
 //   client-runtime/src/work-log/presentation.ts (`summarizeToolGroup`) — tool
 //   calls grouped under one summary line, approvals folded into their tool.
 
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 import type {
   ApprovalDecision,
   ApprovalOption,
@@ -19,7 +20,7 @@ import type {
   RuntimeRequest,
   TurnItem,
 } from '../../../lib/api/types';
-import { getItemsDelta, getItemsRev, getItemsSubagentRev, type RuntimeProjection } from './projection.ts';
+import { getItemsDelta, getItemsRev, getItemsSubagentRev, type RuntimeProjection } from './projection.ts'; import { getDateTimeFormat } from '../../../lib/intlCache.ts';
 import { settingsChangeOf, type SettingsChange } from './settingsChange.ts';
 import { perfCount } from '../../../lib/perfCount.ts';
 import { keepIfSame, sameItems } from './stableMap.ts';
@@ -543,8 +544,8 @@ function cachedItemDay(i: TurnItem): { time: number; day: string } {
   return hit;
 }
 
-const DAY_LABEL_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
-const DAY_LABEL_YEAR_FMT = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+const DAY_LABEL_FMT = getDateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+const DAY_LABEL_YEAR_FMT = getDateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
 /** "Today", "Yesterday", "Wed, Nov 4" (a past year adds it: "Mon, Dec 29, 2025"). */
 export function dayLabel(ms: number, now: Date = new Date()): string {
   const d = new Date(ms);
@@ -681,7 +682,7 @@ export function plainToolError(raw: string): string {
   const t = raw.trim();
   if (t.startsWith('{')) {
     try {
-      const v = JSON.parse(t) as Record<string, unknown>;
+      const v = safeJsonParseObject<Record<string, unknown>>(t, {});
       const reason = [v.reason, v.message, v.error].find((x): x is string => typeof x === 'string' && x.trim() !== '');
       if (v.decision === 'denied') return `Not allowed${reason ? `: ${errorText(reason)}` : ''}`;
       if (reason) return errorText(reason);
@@ -757,7 +758,7 @@ export function openedTarget(item: TurnItem): OpenedTarget | null {
 }
 
 const idOr = (id: string | null, kind: OpenedTarget['kind']): OpenedTarget | null => (id ? { kind, id } : null);
-const SHORT_CLOCK_FMT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+const SHORT_CLOCK_FMT = getDateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
 const pad2 = (n: number): string => String(n).padStart(2, '0');
 const fmtLocalDate = (d: Date): string => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 const fmtLocalClockSec = (d: Date): string => `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;

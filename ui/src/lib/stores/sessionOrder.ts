@@ -1,3 +1,4 @@
+import { getCollator } from '../intlCache.ts';
 // Sidebar session order — the PURE half (no runes, no DOM) so `node --test`
 // can exercise it and the store file can re-export it. "Recent" is the list as
 // the store hands it over (no re-sort); "Manual" applies a persisted id order.
@@ -5,7 +6,7 @@ import type { Id } from '../api/types';
 
 export type OrderMode = 'recent' | 'manual' | 'tokens';
 export const LS_SESSION_ORDER = 'otto_session_order_'; // + ws key → { mode, order: Id[] }
-export const SESSION_COLLATOR = new Intl.Collator();
+export const SESSION_COLLATOR = getCollator();
 
 /** Manual order: ids NOT in `order` (new sessions) go on TOP, newest `last_active_at` first (string compare — ISO);
  *  then the known ids in `order`'s sequence. Ids in `order` with no session are ignored. */

@@ -316,7 +316,9 @@ impl AssistTarget for SceneTurn<'_> {
                 .unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             if let Some((prev_at, prev_hash)) = *guard {
-                if prev_hash == hash || now.duration_since(prev_at) < LIVE_EMIT_MIN_INTERVAL {
+                if prev_hash == hash
+                    || now.saturating_duration_since(prev_at) < LIVE_EMIT_MIN_INTERVAL
+                {
                     return;
                 }
             }
@@ -799,7 +801,7 @@ fn write_file_atomic_sync(path: &std::path::Path, bytes: &[u8]) -> std::io::Resu
     }
 
     let mut file = options.open(&tmp)?;
-    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
         return Err(e);

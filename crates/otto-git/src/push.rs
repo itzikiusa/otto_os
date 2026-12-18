@@ -266,10 +266,10 @@ impl LocalGit {
             .run_read(&["remote", "get-url", "--push", "--all", &remote])
             .await?;
         let urls: Vec<_> = urls.lines().filter(|s| !s.is_empty()).collect();
-        if urls.len() != 1 {
+        let [first_url] = urls.as_slice() else {
             return Err(Error::Conflict("push requires exactly one push URL".into()));
-        }
-        let url = urls[0].to_string();
+        };
+        let url = (*first_url).to_string();
         // Git has already applied the selected remote's rewrite. We pass the
         // resulting URL (never the alias) to push and bind its hash to review.
         // A further rewrite there would invalidate that binding.

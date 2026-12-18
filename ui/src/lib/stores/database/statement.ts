@@ -3,6 +3,9 @@
 // and the cell "Query by value" actions share. Pure, import-free; re-exported
 // by the DatabaseStore façade (../database.svelte.ts).
 
+import { getCollator } from '../../intlCache.ts';
+const STMT_COLLATOR = getCollator();
+
 // Drop line (`-- …`) and block (`/* … */`) comments, string-aware, so the
 // trailing-LIMIT probe below only ever sees real SQL — a `LIMIT` inside a
 // trailing comment must neither satisfy nor hide the match.
@@ -172,7 +175,7 @@ export function savedQueryGroups<T extends { name: string }>(qs: readonly T[]): 
     groups.get(folder)!.push({ q, leaf });
   }
   return [...groups]
-    .sort(([a], [b]) => (a === '' ? -1 : b === '' ? 1 : a.localeCompare(b)))
+    .sort(([a], [b]) => (a === '' ? -1 : b === '' ? 1 : STMT_COLLATOR.compare(a, b)))
     .map(([folder, items]) => ({ folder, items }));
 }
 

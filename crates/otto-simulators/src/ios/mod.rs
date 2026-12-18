@@ -262,7 +262,11 @@ pub async fn create_device(
 ) -> otto_core::Result<String> {
     let xcrun = require_xcrun(tools)?;
     let name = name.trim();
-    if name.is_empty() || name.len() > 120 || name.chars().any(|c| c.is_control()) {
+    if name.is_empty()
+        || name.len() > 120
+        || name.starts_with('-')
+        || name.chars().any(|c| c.is_control())
+    {
         return Err(otto_core::Error::Invalid("invalid simulator name".into()));
     }
     if !is_safe_token(device_type_id) || !is_safe_token(runtime_id) {
@@ -296,6 +300,9 @@ pub async fn delete_device(
     tools: &ResolvedIosTools,
     udid: &str,
 ) -> otto_core::Result<()> {
+    if !is_safe_token(udid) {
+        return Err(otto_core::Error::Invalid("invalid simulator udid".into()));
+    }
     let xcrun = require_xcrun(tools)?;
     let out = runner
         .run(CmdSpec::new(xcrun, ["simctl", "delete", udid]).with_timeout(Duration::from_secs(30)))
@@ -312,13 +319,20 @@ pub async fn boot_device(
     udid: &str,
     req: &BootSimDeviceReq,
 ) -> otto_core::Result<()> {
+    if !is_safe_token(udid) {
+        return Err(otto_core::Error::Invalid("invalid simulator udid".into()));
+    }
     let xcrun = require_xcrun(tools)?;
     let out = runner
         .run(CmdSpec::new(&xcrun, ["simctl", "boot", udid]).with_timeout(Duration::from_secs(30)))
         .await?;
     if !out.success() {
         let err = out.combined_err();
-        if !err.to_ascii_lowercase().contains("current state: booted") {
+        if !err
+            .as_bytes()
+            .windows(21)
+            .any(|w| w.eq_ignore_ascii_case(b"current state: booted"))
+        {
             return Err(otto_core::Error::Upstream(format!(
                 "simctl boot failed: {err}"
             )));
@@ -358,6 +372,9 @@ pub async fn shutdown_device(
     tools: &ResolvedIosTools,
     udid: &str,
 ) -> otto_core::Result<()> {
+    if !is_safe_token(udid) {
+        return Err(otto_core::Error::Invalid("invalid simulator udid".into()));
+    }
     let xcrun = require_xcrun(tools)?;
     let out = runner
         .run(
@@ -366,7 +383,11 @@ pub async fn shutdown_device(
         .await?;
     if !out.success() {
         let err = out.combined_err();
-        if !err.to_ascii_lowercase().contains("current state: shutdown") {
+        if !err
+            .as_bytes()
+            .windows(23)
+            .any(|w| w.eq_ignore_ascii_case(b"current state: shutdown"))
+        {
             return Err(otto_core::Error::Upstream(format!(
                 "simctl shutdown failed: {err}"
             )));
@@ -398,12 +419,17 @@ fn ios_capabilities(has_idb: bool) -> DeviceCapabilities {
 }
 
 fn parse_ios_state(raw: &str) -> DeviceState {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "booted" => DeviceState::Booted,
-        "booting" => DeviceState::Booting,
-        "shutdown" => DeviceState::Shutdown,
-        "shutting down" => DeviceState::ShuttingDown,
-        _ => DeviceState::Unknown,
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("booted") {
+        DeviceState::Booted
+    } else if t.eq_ignore_ascii_case("booting") {
+        DeviceState::Booting
+    } else if t.eq_ignore_ascii_case("shutdown") {
+        DeviceState::Shutdown
+    } else if t.eq_ignore_ascii_case("shutting down") {
+        DeviceState::ShuttingDown
+    } else {
+        DeviceState::Unknown
     }
 }
 
@@ -572,5 +598,34 @@ mod tests {
             delete_device(&runner, &tools, "CRASH-1").await,
             Err(otto_core::Error::Upstream(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn rejects_leading_dash_cli_flag_injection_in_name_and_udid() {
+        let runner = FakeCommandRunner::new();
+        let tools = ready_ios_tools(false);
+        assert!(matches!(
+            create_device(
+                &runner,
+                &tools,
+                "--help",
+                "com.apple.CoreSimulator.SimDeviceType.iPhone-16",
+                "com.apple.CoreSimulator.SimRuntime.iOS-18-2"
+            )
+            .await,
+            Err(otto_core::Error::Invalid(_))
+        ));
+        assert!(matches!(
+            delete_device(&runner, &tools, "--all").await,
+            Err(otto_core::Error::Invalid(_))
+        ));
+        assert!(matches!(
+            shutdown_device(&runner, &tools, "-bad").await,
+            Err(otto_core::Error::Invalid(_))
+        ));
+        assert!(
+            runner.recorded().is_empty(),
+            "must not spawn xcrun on invalid args"
+        );
     }
 }

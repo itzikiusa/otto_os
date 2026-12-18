@@ -1,7 +1,7 @@
 //! Gutter Run & Debug detectors for scripting languages, JSON task maps, and plugins.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
 
@@ -14,19 +14,21 @@ use crate::types::{
 // ---------------------------------------------------------------------------
 
 pub(super) fn detect_python(path: &str, dir: &str, content: &str, out: &mut Vec<IdeGutterItem>) {
-    static RE_MAIN: OnceLock<Regex> = OnceLock::new();
-    static RE_CLASS: OnceLock<Regex> = OnceLock::new();
-    static RE_DEF: OnceLock<Regex> = OnceLock::new();
-
-    let re_main = RE_MAIN
-        .get_or_init(|| Regex::new(r#"^\s*if\s+__name__\s*==\s*['"]__main__['"]\s*:"#).unwrap());
-    let re_class = RE_CLASS.get_or_init(|| {
-        Regex::new(r"^(\s*)class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*:").unwrap()
+    static RE_MAIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^\s*if\s+__name__\s*==\s*['"]__main__['"]\s*:"#).expect("valid static regex")
     });
-    let re_def = RE_DEF.get_or_init(|| {
+    static RE_CLASS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(\s*)class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*:")
+            .expect("valid static regex")
+    });
+    static RE_DEF: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(\s*)(?:async\s+)?def\s+(test_[A-Za-z0-9_]*|[A-Za-z0-9_]+_test)\s*\(")
-            .unwrap()
+            .expect("valid static regex")
     });
+
+    let re_main = &*RE_MAIN;
+    let re_class = &*RE_CLASS;
+    let re_def = &*RE_DEF;
 
     let mut active_test_class: Option<(String, usize)> = None;
 
@@ -164,21 +166,21 @@ pub(super) fn detect_js_ts(
     content: &str,
     out: &mut Vec<IdeGutterItem>,
 ) {
-    static RE_SUITE: OnceLock<Regex> = OnceLock::new();
-    static RE_TEST: OnceLock<Regex> = OnceLock::new();
-
-    let re_suite = RE_SUITE.get_or_init(|| {
+    static RE_SUITE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"^\s*(?:(?:test\.)?(?:describe|fdescribe|xdescribe)|suite)(?:\.(?:only|skip|fixme|serial|parallel|concurrent|sequential))?\s*\(\s*(?:'([^']+)'|"([^"]+)"|`([^`]+)`)"#,
         )
-        .unwrap()
+        .expect("valid static regex")
     });
-    let re_test = RE_TEST.get_or_init(|| {
+    static RE_TEST: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"^\s*(?:it|fit|xit|test)(?:\.(?:only|skip|fixme|concurrent|todo))?\s*\(\s*(?:'([^']+)'|"([^"]+)"|`([^`]+)`)"#,
         )
-        .unwrap()
+        .expect("valid static regex")
     });
+
+    let re_suite = &*RE_SUITE;
+    let re_test = &*RE_TEST;
 
     let uses_node_test = content.contains("node:test");
     let uses_playwright = content.contains("@playwright/test");
@@ -574,16 +576,17 @@ pub(super) fn detect_shell(
     content: &str,
     out: &mut Vec<IdeGutterItem>,
 ) {
-    static RE_BATS: OnceLock<Regex> = OnceLock::new();
-    static RE_SH_FN: OnceLock<Regex> = OnceLock::new();
-    let re_bats =
-        RE_BATS.get_or_init(|| Regex::new(r#"^\s*@test\s+(?:"([^"]+)"|'([^']+)')\s*\{"#).unwrap());
-    let re_sh_fn = RE_SH_FN.get_or_init(|| {
+    static RE_BATS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^\s*@test\s+(?:"([^"]+)"|'([^']+)')\s*\{"#).expect("valid static regex")
+    });
+    static RE_SH_FN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^\s*(?:function\s+([A-Za-z_][A-Za-z0-9_-]*)(?:\s*\(\s*\))?|([A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\))\s*\{?",
         )
-        .unwrap()
+        .expect("valid static regex")
     });
+    let re_bats = &*RE_BATS;
+    let re_sh_fn = &*RE_SH_FN;
 
     if base_name.ends_with(".bats") {
         let mut has_any = false;
@@ -707,9 +710,10 @@ pub(super) fn detect_shell(
 /// `declare`, `source`/`.` and comments, or it guards its entry point with `BASH_SOURCE[0]`.
 /// A script ending in `main "$@"` would run `main` before the chosen function.
 fn sourcing_only_defines(content: &str, re_sh_fn: &Regex) -> bool {
-    static RE_ASSIGN: OnceLock<Regex> = OnceLock::new();
-    let re_assign =
-        RE_ASSIGN.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=").unwrap());
+    static RE_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=").expect("valid static regex")
+    });
+    let re_assign = &*RE_ASSIGN;
     if content.contains("BASH_SOURCE[0]") {
         return true;
     }
@@ -761,15 +765,21 @@ fn infer_shell_interpreter(base_name: &str, content: &str) -> &'static str {
 // ---------------------------------------------------------------------------
 
 fn cached_plugin_regex(pattern: &str) -> Option<Regex> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<Regex>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
+    static CACHE: LazyLock<Mutex<HashMap<String, Option<Regex>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    {
+        let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = guard.get(pattern) {
             return hit.clone();
         }
     }
-    let compiled = Regex::new(pattern).ok();
-    if let Ok(mut guard) = cache.lock() {
+    let compiled = regex::RegexBuilder::new(pattern)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .build()
+        .ok();
+    {
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= 256 {
             guard.clear();
         }

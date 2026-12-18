@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // "Add row" form: one field per column of the target table, derived from its
   // schema (InsertFlow.open → insert-form.ts), so an EMPTY table can be
   // filled without hand-writing an INSERT. Each field is a Value / NULL /
@@ -56,7 +57,7 @@
   }
 
   function onKeydown(e: KeyboardEvent): void {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+    if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       flow.insert.submit();
     }

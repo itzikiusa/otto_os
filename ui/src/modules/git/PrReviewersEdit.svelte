@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // "Edit reviewers" on an open PR: tick people off, add people (typeahead
   // from the forge's collaborators; free text when that lookup fails), then
   // one confirm that names who is added and who is removed before anything is
@@ -29,9 +30,9 @@
   }
   let { repoId, number, current, where, providerName, onsaved, onclose }: Props = $props();
 
-  let removed = $state<string[]>([]);
+  let removed = $state.raw<string[]>([]);
   const removedSet = $derived(new Set(removed));
-  let added = $state<string[]>([]);
+  let added = $state.raw<string[]>([]);
   let query = $state('');
   let suggestions = $state.raw<Collaborator[]>([]);
   let busy = $state(false);
@@ -119,7 +120,7 @@
     {/if}
     <div class="rv-add">
       <input dir="auto" class="input rv-input" aria-label="Add a reviewer" placeholder="Add a reviewer…" list={listId} bind:value={query} disabled={busy}
-        use:focusFirstField oninput={() => lookup(query)} onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
+        use:focusFirstField oninput={() => lookup(query)} onkeydown={(e) => { if (e.key === 'Enter' && !isImeComposing(e)) { e.preventDefault(); add(); } }} />
       <datalist id={listId}>{#each suggestions as c (c.name)}<option value={c.name}>{c.display_name}</option>{/each}</datalist>
       <button class="btn small rv-btn" disabled={busy || query.trim() === ''} onclick={add}><Icon name="plus" size={12} /> Add</button>
     </div>

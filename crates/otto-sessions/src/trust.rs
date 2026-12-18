@@ -435,7 +435,10 @@ fn codex_with_trust(current: &str, variants: &[String]) -> Option<String> {
         if !next.is_empty() && !next.ends_with('\n') {
             next.push('\n');
         }
-        next.push_str(&format!("\n{header}\ntrust_level = \"trusted\"\n"));
+        {
+            use std::fmt::Write as _;
+            let _ = write!(next, "\n{header}\ntrust_level = \"trusted\"\n");
+        }
         changed = true;
     }
     changed.then_some(next)
@@ -508,26 +511,27 @@ fn grok_with_trust(current: &str, variants: &[String], home_str: &str, now: i64)
     // Otto left behind (they poison grok's parse of the file).
     let mut changed = false;
     let mut next = if current.contains("decided_at = \"") {
+        use std::fmt::Write as _;
         changed = true;
-        let repaired: Vec<String> = current
-            .lines()
-            .map(|l| {
-                let t = l.trim();
-                match t
-                    .strip_prefix("decided_at = \"")
-                    .and_then(|r| r.strip_suffix('"'))
-                {
-                    Some(v) => {
-                        let ts = chrono::DateTime::parse_from_rfc3339(v)
-                            .map(|d| d.timestamp())
-                            .unwrap_or(now);
-                        format!("decided_at = {ts}")
-                    }
-                    None => l.to_string(),
+        let mut s = String::with_capacity(current.len() + 16);
+        for (idx, l) in current.lines().enumerate() {
+            if idx > 0 {
+                s.push('\n');
+            }
+            let t = l.trim();
+            match t
+                .strip_prefix("decided_at = \"")
+                .and_then(|r| r.strip_suffix('"'))
+            {
+                Some(v) => {
+                    let ts = chrono::DateTime::parse_from_rfc3339(v)
+                        .map(|d| d.timestamp())
+                        .unwrap_or(now);
+                    let _ = write!(s, "decided_at = {ts}");
                 }
-            })
-            .collect();
-        let mut s = repaired.join("\n");
+                None => s.push_str(l),
+            }
+        }
         if !s.is_empty() && !s.ends_with('\n') {
             s.push('\n');
         }
@@ -547,7 +551,10 @@ fn grok_with_trust(current: &str, variants: &[String], home_str: &str, now: i64)
         if !next.is_empty() && !next.ends_with('\n') {
             next.push('\n');
         }
-        next.push_str(&format!("\n{header}\ntrusted = true\ndecided_at = {now}\n"));
+        {
+            use std::fmt::Write as _;
+            let _ = write!(next, "\n{header}\ntrusted = true\ndecided_at = {now}\n");
+        }
         changed = true;
     }
     changed.then_some(next)

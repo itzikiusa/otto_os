@@ -966,10 +966,7 @@ fn clip_utf8(s: &str, max_bytes: usize) -> String {
     }
     let ellipsis = "…";
     let cap = max_bytes.saturating_sub(ellipsis.len());
-    let mut end = cap.min(s.len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = s.floor_char_boundary(cap.min(s.len()));
     let mut out = String::with_capacity(end + ellipsis.len());
     out.push_str(&s[..end]);
     if cap > 0 {

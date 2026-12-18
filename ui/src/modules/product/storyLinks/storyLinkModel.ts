@@ -9,6 +9,7 @@
 // re-checked against the live repository list (a repository that is gone or
 // no longer visible shows as a lost link, never as a silent re-match).
 
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 export type RepoRef = { id: string; workspace_id: string; name: string; path: string; remote_url: string | null };
 export type JiraBranch = { name: string; url: string; repo: string };
 export type JiraPr = { id: string; name: string; url: string; status: string; repo: string };
@@ -47,7 +48,7 @@ export function repoAddress(url: string | null | undefined): string | null {
 export function correctionsOf(raw: string | null): Corrections {
   if (!raw) return {};
   try {
-    const v = JSON.parse(raw) as { v?: number; entries?: Record<string, unknown> };
+    const v = safeJsonParseObject<{ v?: number; entries?: Record<string, unknown> }>(raw, {});
     if (v?.v !== 1 || !v.entries || typeof v.entries !== 'object') return {};
     const out: Corrections = {};
     for (const [k, c] of Object.entries(v.entries).slice(0, 200)) {
@@ -63,16 +64,40 @@ export const serialize = (c: Corrections) => JSON.stringify({ v: 1, entries: c }
 
 /** Every Jira branch resolved against the visible repositories and the person's corrections. */
 export function resolve(branches: JiraBranch[], repos: RepoRef[], corrections: Corrections): LinkRow[] {
+  const byRemoteMap = new Map<string, RepoRef[]>();
+  const byNameMap = new Map<string, RepoRef[]>();
+  const byExactMap = new Map<string, RepoRef>();
+  for (const r of repos) {
+    byExactMap.set(`${r.id}\0${r.workspace_id}\0${r.path}`, r);
+    const rAddr = repoAddress(r.remote_url);
+    if (rAddr) {
+      const list = byRemoteMap.get(rAddr);
+      if (list) list.push(r); else byRemoteMap.set(rAddr, [r]);
+    }
+    const nameKey = r.name.toLowerCase();
+    const seenKeys = new Set<string>([nameKey]);
+    if (rAddr) {
+      let slash = rAddr.indexOf('/');
+      while (slash !== -1 && slash + 1 < rAddr.length) {
+        seenKeys.add(rAddr.slice(slash + 1));
+        slash = rAddr.indexOf('/', slash + 1);
+      }
+    }
+    for (const k of seenKeys) {
+      const list = byNameMap.get(k);
+      if (list) list.push(r); else byNameMap.set(k, [r]);
+    }
+  }
   return branches.map((branch) => {
     const key = branchKey(branch);
     const addr = repoAddress(branch.url);
-    const byRemote = addr ? repos.filter((r) => repoAddress(r.remote_url) === addr) : [];
-    const byName = repos.filter((r) => r.name.toLowerCase() === branch.repo.toLowerCase() || repoAddress(r.remote_url)?.endsWith('/' + branch.repo.toLowerCase()));
+    const byRemote = addr ? (byRemoteMap.get(addr) ?? []) : [];
+    const byName = byNameMap.get(branch.repo.toLowerCase()) ?? [];
     const candidates = byRemote.length ? byRemote : byName;
     const c = corrections[key];
     if (c && 'removed' in c) return { key, branch, state: 'removed', repo: null, candidates, why: 'You removed this link.' };
     if (c) {
-      const repo = repos.find((r) => r.id === c.repoId && r.workspace_id === c.workspaceId && r.path === c.path) ?? null;
+      const repo = byExactMap.get(`${c.repoId}\0${c.workspaceId}\0${c.path}`) ?? null;
       return repo
         ? { key, branch, state: 'picked', repo, candidates, why: 'You picked this repository.' }
         : { key, branch, state: 'lost', repo: null, candidates, why: 'The repository you picked is gone, moved or no longer visible to you. Pick again or remove the link.' };

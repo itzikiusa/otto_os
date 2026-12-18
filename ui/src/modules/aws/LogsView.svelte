@@ -375,7 +375,7 @@
     writeSavedQueries(SAVED_KEY, list);
   }
   let query = $state(DEFAULT_QUERY);
-  let insightGroups = $state.raw<string[]>([]);
+  let insightGroups = $state.raw<string[]>([]); const insightGroupSet = $derived(new Set(insightGroups));
   $effect(() => {
     const g = selected;
     if (g && !untrack(() => insightGroups).includes(g)) insightGroups = [...untrack(() => insightGroups), g];
@@ -629,9 +629,9 @@
           {#if tab === 'insights'}
             <SideRow
               title={g.name}
-              checked={insightGroups.includes(g.name)}
+              checked={insightGroupSet.has(g.name)}
               tip={g.name}
-              onclick={() => (insightGroups = insightGroups.includes(g.name) ? insightGroups.filter((x) => x !== g.name) : [...insightGroups, g.name])}
+              onclick={() => (insightGroups = insightGroupSet.has(g.name) ? insightGroups.filter((x) => x !== g.name) : [...insightGroups, g.name])}
             />
           {:else}
             <SideRow

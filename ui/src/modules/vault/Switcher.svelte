@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../lib/intlCache';
   // Quick switcher (⌘O / ⌘P inside the vault): server-side fuzzy over
   // title/aliases/path; Enter opens, ⌘Enter opens in a new tab, Shift+Enter creates.
   import { onDestroy } from 'svelte';
@@ -19,7 +20,7 @@
   let seq = 0;
   let loading = $state(false);
   let lookupError = $state('');
-  let openError = $state<{ hit: VaultSwitchHit; newTab: boolean; message: string } | null>(null);
+  let openError = $state.raw<{ hit: VaultSwitchHit; newTab: boolean; message: string } | null>(null);
   function setOpenError(next: { hit: VaultSwitchHit; newTab: boolean; message: string } | null): void {
     openError = next;
   }
@@ -45,7 +46,8 @@
         hits = orderSwitcherWithRecents([], vault.recentPaths, '');
       }
       scheduleRefresh('', 0);
-      requestAnimationFrame(() => input?.focus());
+      const raf = requestAnimationFrame(() => input?.focus());
+      return () => cancelAnimationFrame(raf);
     } else {
       cancelPending();
     }
@@ -134,7 +136,7 @@
       e.preventDefault();
       sel = visibleCount - 1;
       if (typeof document !== 'undefined') document.getElementById(`vs-opt-${sel}`)?.scrollIntoView({ block: 'nearest' });
-    } else if (e.key === 'Enter') {
+    } else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       if (e.shiftKey) createFromQuery(true);
       else if (loading || lookupError || resolvedQuery !== query) return;
@@ -198,7 +200,7 @@
         {/if}
       </div>
       {#if hits.length > MAX_SHOWN}
-        <div class="vs-foot">Showing {MAX_SHOWN} of {hits.length.toLocaleString()} matches · keep typing to narrow</div>
+        <div class="vs-foot">Showing {MAX_SHOWN} of {formatNumber(hits.length)} matches · keep typing to narrow</div>
       {/if}
     </div>
   </Modal>

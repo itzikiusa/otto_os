@@ -1,3 +1,13 @@
+import * as intlCache from '../src/lib/intlCache.ts';
+import * as safeJson from '../src/lib/safeJson.ts';
+import * as regexCache from '../src/lib/regexCache.ts';
+
+const PURE_HELPERS: Record<string, unknown> = {
+  intlCache,
+  safeJson,
+  regexCache,
+};
+
 /** A `require` for modules transpiled into a `node:vm` context: each import
  * path must be mapped EXPLICITLY (matched by suffix, first match wins). An
  * unmapped path throws instead of silently resolving to `{}` — a `{}` stub
@@ -6,6 +16,8 @@
 export function strictRequire(map: ReadonlyArray<readonly [suffix: string, exports: unknown]>): (p: string) => unknown {
   return (p: string) => {
     for (const [suffix, exports] of map) if (p.endsWith(suffix)) return exports;
+    const pure = /(?:^|\/)(intlCache|safeJson|regexCache)(?:\.ts)?$/.exec(p);
+    if (pure) return PURE_HELPERS[pure[1]];
     throw new Error(`unit harness: unmapped require('${p}') — add it to the strictRequire map`);
   };
 }

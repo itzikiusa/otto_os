@@ -56,7 +56,13 @@
     try {
       const blob = await previewTts({ workspace_id: workspace, provider_id: provider.id, voice_id: voice, speed, format, text: sample }, current.signal);
       if (current.signal.aborted || request !== current) return;
-      player = new Audio(URL.createObjectURL(blob));
+      const blobUrl = URL.createObjectURL(blob);
+      try {
+        player = new Audio(blobUrl);
+      } catch (audioErr) {
+        URL.revokeObjectURL(blobUrl);
+        throw audioErr;
+      }
       player.onended = stop;
       await player.play();
     } catch (e) {

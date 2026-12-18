@@ -145,35 +145,64 @@ pub fn var(name: &str) -> String {
 // Colour math (WCAG 2.x)
 // ---------------------------------------------------------------------------
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// `#rgb` / `#rrggbb` / `#rrggbbaa` / `rgb(r g b)` / `rgb(r, g, b)` → [r, g, b].
 pub fn parse_color(v: &str) -> Option<[f64; 3]> {
-    let s = v.trim().to_ascii_lowercase();
+    let s = v.trim();
     if let Some(h) = s.strip_prefix('#') {
-        if !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        let hb = h.as_bytes();
+        if !hb.iter().all(u8::is_ascii_hexdigit) {
             return None;
         }
-        let full: String = match h.len() {
-            3 => h.chars().flat_map(|c| [c, c]).collect(),
-            6 | 8 => h[..6].to_string(),
-            _ => return None,
+        return match hb.len() {
+            3 => Some([
+                f64::from(hex_nibble(hb[0])? * 0x11),
+                f64::from(hex_nibble(hb[1])? * 0x11),
+                f64::from(hex_nibble(hb[2])? * 0x11),
+            ]),
+            6 | 8 => Some([
+                f64::from((hex_nibble(hb[0])? << 4) | hex_nibble(hb[1])?),
+                f64::from((hex_nibble(hb[2])? << 4) | hex_nibble(hb[3])?),
+                f64::from((hex_nibble(hb[4])? << 4) | hex_nibble(hb[5])?),
+            ]),
+            _ => None,
         };
-        let byte = |i: usize| u8::from_str_radix(&full[i..i + 2], 16).ok().map(f64::from);
-        return Some([byte(0)?, byte(2)?, byte(4)?]);
     }
-    let rest = s.strip_prefix("rgba(").or_else(|| s.strip_prefix("rgb("))?;
-    let nums: Vec<f64> = rest
+    let sb = s.as_bytes();
+    let rest = if sb
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"rgba("))
+    {
+        &s[5..]
+    } else if sb.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(b"rgb(")) {
+        &s[4..]
+    } else {
+        return None;
+    };
+    let mut nums = [0.0f64; 3];
+    let mut count = 0usize;
+    for part in rest
         .split(|c: char| c.is_whitespace() || c == ',' || c == ')' || c == '/')
         .filter(|x| !x.is_empty())
         .take(3)
-        .map(|x| x.parse::<f64>())
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .ok()?;
-    if nums.len() == 3
-        && nums
-            .iter()
-            .all(|x| x.is_finite() && (0.0..=255.0).contains(x))
     {
-        Some([nums[0], nums[1], nums[2]])
+        let n = part.parse::<f64>().ok()?;
+        if !n.is_finite() || !(0.0..=255.0).contains(&n) {
+            return None;
+        }
+        nums[count] = n;
+        count += 1;
+    }
+    if count == 3 {
+        Some(nums)
     } else {
         None
     }
@@ -202,12 +231,15 @@ pub fn contrast(a: &str, b: &str) -> Option<f64> {
 
 /// `#aabbcc` mix of two colours (`t` = share of `b`); `a` when unparseable.
 pub fn mix(a: &str, b: &str, t: f64) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     match (parse_color(a), parse_color(b)) {
         (Some(ca), Some(cb)) => {
-            let mut out = String::from("#");
+            let mut out = String::with_capacity(7);
+            out.push('#');
             for (a, b) in ca.iter().zip(cb.iter()) {
                 let n = (a + (b - a) * t).round().clamp(0.0, 255.0) as u8;
-                out.push_str(&format!("{n:02x}"));
+                out.push(HEX[(n >> 4) as usize] as char);
+                out.push(HEX[(n & 0x0f) as usize] as char);
             }
             out
         }

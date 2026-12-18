@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // Pure helpers behind GraphView's ref sidebar rows and the commit-row ref
 // menu (the "▾ +N" multi-ref popover): branch folder grouping, ref-chip
 // types and ordering, and the middle-ellipsis split of long branch names.
@@ -28,7 +29,7 @@ export function withoutRemoteHeads(r: RefsResp): RefsResp {
     : r;
 }
 
-const REF_COLLATOR = new Intl.Collator();
+const REF_COLLATOR = getCollator();
 
 export function groupBranches(list: RefBranch[]): { loose: BranchLeaf[]; folders: BranchFolder[] } {
   const loose: BranchLeaf[] = [];

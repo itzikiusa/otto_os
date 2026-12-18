@@ -1,5 +1,6 @@
 <script lang="ts">
-  const SUBBAR_COLLATOR = new Intl.Collator();
+  import { getCollator } from '../../../lib/intlCache';
+  const SUBBAR_COLLATOR = getCollator();
   // Locked 30px crumbs row (CLS = 0): path › symbol crumbs, then only what applies to THIS
   // file — Go build tags when it has some, JSON tools for JSON, notices, the selection's
   // Agent / Edit / Wrap — and ONE ⋯ with the rest (ideEditorMoreMenu). Line/column,
@@ -451,8 +452,8 @@
 
 {#if ide.prefixSuffixOpen && ide.canEditCollab && !activeTab.readOnly}
   <div class="ide-ps-bar" role="region" aria-label="Multi-line prefix and suffix editor">
-    <input use:focusOnMount class="ide-ps-input" type="text" dir="ltr" aria-label="Before each line" placeholder="Before each line…" bind:value={linePrefix} onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); applyLineWrap(); } else if (e.key === 'Escape') { e.preventDefault(); closePrefixSuffix(true); } }} data-testid="ide-prefix-input" />
-    <input class="ide-ps-input" type="text" dir="ltr" aria-label="After each line" placeholder="After each line…" bind:value={lineSuffix} onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); applyLineWrap(); } else if (e.key === 'Escape') { e.preventDefault(); closePrefixSuffix(true); } }} data-testid="ide-suffix-input" />
+    <input use:focusOnMount class="ide-ps-input" type="text" dir="ltr" aria-label="Before each line" placeholder="Before each line…" bind:value={linePrefix} onkeydown={(e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') { e.preventDefault(); applyLineWrap(); } else if (e.key === 'Escape') { e.preventDefault(); closePrefixSuffix(true); } }} data-testid="ide-prefix-input" />
+    <input class="ide-ps-input" type="text" dir="ltr" aria-label="After each line" placeholder="After each line…" bind:value={lineSuffix} onkeydown={(e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') { e.preventDefault(); applyLineWrap(); } else if (e.key === 'Escape') { e.preventDefault(); closePrefixSuffix(true); } }} data-testid="ide-suffix-input" />
     <button type="button" class="btn small" disabled={(!linePrefix && !lineSuffix) || activeTab.readOnly || !ide.canEditCollab} onclick={applyLineWrap} data-testid="ide-apply-prefix-suffix">Apply to lines</button>
     <span class="ide-ps-tip">Tip: Hold ⌥ and drag vertically for column selection</span>
     <button type="button" class="icon-btn" aria-label="Close prefix and suffix bar" title="Close prefix and suffix bar" onclick={() => closePrefixSuffix(true)}><Icon name="x" size={12} /></button>

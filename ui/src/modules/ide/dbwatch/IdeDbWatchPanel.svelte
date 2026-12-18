@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../../lib/intlCache';
   // DB Watch: what did my code just write? ONE toolbar row — Target ▾ (with its
   // environment), Tables ▾ (ranked, checkable, "Add table…" from the target's
   // real tables), Since last stop | Since start, one primary (Snapshot / Start
@@ -66,7 +67,7 @@
     if (names.length === 0) return 'Tables';
     return names.length <= 2 ? names.join(', ') : `${names.slice(0, 2).join(', ')} +${names.length - 2}`;
   });
-  const DBW_TIME_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const DBW_TIME_FMT = getDateTimeFormat([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const caption = $derived.by(() => {
     const l = w?.latest;
     if (!l) return '';

@@ -1,3 +1,4 @@
+import { compileSafeRegExp, escapeRegExp } from './regexCache.ts';
 // Display-only HTML pretty-printer for viewers (vault Source view). Agents
 // emit mockups as one minified line; this re-indents tags + <style> CSS so the
 // source is readable. It never feeds back into the file — best-effort only.
@@ -20,27 +21,12 @@ const VOID = new Set([
 ]);
 /** Content copied verbatim (script/textarea) or CSS-formatted (style). */
 const RAW = new Set(['script', 'style', 'textarea', 'pre']);
-const rawCloseReCache = new Map<string, RegExp>();
-const inlineCloseReCache = new Map<string, RegExp>();
-
 function getRawCloseRe(name: string): RegExp {
-  let re = rawCloseReCache.get(name);
-  if (!re) {
-    if (rawCloseReCache.size >= 32) rawCloseReCache.clear();
-    re = new RegExp(`</\\s*${name}\\s*>`, 'gi');
-    rawCloseReCache.set(name, re);
-  }
-  return re;
+  return compileSafeRegExp(`</\\s*${escapeRegExp(name)}\\s*>`, 'gi') ?? /(?!)/g;
 }
 
 function getInlineCloseRe(name: string): RegExp {
-  let re = inlineCloseReCache.get(name);
-  if (!re) {
-    if (inlineCloseReCache.size >= 64) inlineCloseReCache.clear();
-    re = new RegExp(`([^<]{0,80})</\\s*${name}\\s*>`, 'iy');
-    inlineCloseReCache.set(name, re);
-  }
-  return re;
+  return compileSafeRegExp(`([^<]{0,80})</\\s*${escapeRegExp(name)}\\s*>`, 'iy') ?? /(?!)/y;
 }
 /** Kept inline with their text ("<b>x</b>" stays one line when short). */
 const INLINE = new Set([

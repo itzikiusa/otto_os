@@ -1905,10 +1905,11 @@ fn line_up(
     }
     let mut x = center - (width + gap * (stations.len() - 1) as f64) / 2.0;
     for (root, actor, anchor, lo, hi) in stations {
-        let s = spots.get_mut(root).expect("station exists");
-        s.center[0] += x - lo;
-        s.center[1] += depth - actor.center[1];
-        carry(spots, groups, &[], root, anchor);
+        if let Some(s) = spots.get_mut(root) {
+            s.center[0] += x - lo;
+            s.center[1] += depth - actor.center[1];
+            carry(spots, groups, &[], root, anchor);
+        }
         x += hi - lo + gap;
     }
 }
@@ -1958,8 +1959,10 @@ fn settle_lineup(
             continue;
         };
         let delta = deck.world_y(y) - feet.floor;
-        spots.get_mut(id).expect("placed performer").floor += delta;
-        carry(spots, groups, &[], id, was);
+        if let Some(spot) = spots.get_mut(id) {
+            spot.floor += delta;
+            carry(spots, groups, &[], id, was);
+        }
     }
 }
 
@@ -3017,9 +3020,10 @@ fn clear_rows<'a>(rows: &[(&'a str, i32)], spots: &mut BTreeMap<&'a str, Spot>) 
             };
             let dx = side * short * VIEW[0].hypot(VIEW[2]) / VIEW[2];
             for (id, _) in rows.iter().filter(|(_, r)| *r == row) {
-                let s = spots.get_mut(id).expect("placed");
-                if (s.center[0] - x0) * side >= 0.0 {
-                    s.center[0] += dx;
+                if let Some(s) = spots.get_mut(id) {
+                    if (s.center[0] - x0) * side >= 0.0 {
+                        s.center[0] += dx;
+                    }
                 }
             }
         }
@@ -3279,10 +3283,9 @@ impl<'m> Neighbours<'_, 'm> {
                     ))
                 });
                 if let Some(((player, anchor), _)) = pair {
-                    *self
-                        .spots
-                        .get_mut(l.to.as_str())
-                        .expect("placed instrument") = anchor;
+                    if let Some(slot) = self.spots.get_mut(l.to.as_str()) {
+                        *slot = anchor;
+                    }
                     resting = Some(player);
                 }
             }

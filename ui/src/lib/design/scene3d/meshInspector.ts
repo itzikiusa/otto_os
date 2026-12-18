@@ -1,3 +1,4 @@
+import { getNumberFormat } from '../../intlCache.ts';
 // Mesh topology inspection, sub-mesh hierarchy extraction, shading modes
 // (Shaded / Wireframe / Matcap / Normals), wireframe overlay, and 1.8m scale
 // reference helper. Pure stats/budget helpers stay testable without Three.js.
@@ -36,7 +37,7 @@ export const POLY_BUDGET_PRESETS = [
   { id: 'hero_mesh', label: 'Hero Mesh', maxTris: 60_000 },
 ] as const;
 
-const MESH_INT_FMT = new Intl.NumberFormat();
+const MESH_INT_FMT = getNumberFormat();
 
 export function polyBudgetStatus(
   triangles: number,

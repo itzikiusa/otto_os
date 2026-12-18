@@ -138,18 +138,22 @@ impl Validated {
 
 /// `GET|POST|PUT|PATCH|DELETE` (case-insensitive) → method.
 pub fn parse_method(m: &str) -> Result<hyper::Method> {
-    Ok(match m.trim().to_ascii_uppercase().as_str() {
-        "GET" => hyper::Method::GET,
-        "POST" => hyper::Method::POST,
-        "PUT" => hyper::Method::PUT,
-        "PATCH" => hyper::Method::PATCH,
-        "DELETE" => hyper::Method::DELETE,
-        _ => {
-            return Err(Error::Invalid(
-                "method must be GET, POST, PUT, PATCH or DELETE".into(),
-            ))
-        }
-    })
+    let trimmed = m.trim();
+    if trimmed.eq_ignore_ascii_case("GET") {
+        Ok(hyper::Method::GET)
+    } else if trimmed.eq_ignore_ascii_case("POST") {
+        Ok(hyper::Method::POST)
+    } else if trimmed.eq_ignore_ascii_case("PUT") {
+        Ok(hyper::Method::PUT)
+    } else if trimmed.eq_ignore_ascii_case("PATCH") {
+        Ok(hyper::Method::PATCH)
+    } else if trimmed.eq_ignore_ascii_case("DELETE") {
+        Ok(hyper::Method::DELETE)
+    } else {
+        Err(Error::Invalid(
+            "method must be GET, POST, PUT, PATCH or DELETE".into(),
+        ))
+    }
 }
 
 /// A plain absolute request path (+ optional query): starts with `/`, no
@@ -204,10 +208,13 @@ pub fn validate_headers(h: &BTreeMap<String, String>) -> Result<Vec<(String, Str
         if !token {
             return Err(Error::Invalid(format!("invalid header name '{k}'")));
         }
-        if matches!(
-            k.to_ascii_lowercase().as_str(),
-            "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade" | "te"
-        ) {
+        if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("transfer-encoding")
+            || k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("upgrade")
+            || k.eq_ignore_ascii_case("te")
+        {
             return Err(Error::Invalid(format!("header '{k}' cannot be set")));
         }
         if v.len() > 8192 || v.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
@@ -376,10 +383,11 @@ fn percent_decode_lossy(s: &str) -> String {
 
 /// Headers whose values never leave the daemon (responses + audit).
 pub fn is_secret_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key"
-    )
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("set-cookie")
+        || name.eq_ignore_ascii_case("x-api-key")
 }
 
 /// Copy of `h` with credential headers replaced by `[redacted]`.
@@ -792,7 +800,10 @@ async fn one_pod(k: &Kubectl, gw: Option<&KubeProxy>, v: &Validated, pod: String
             // A timeout is the app being slow, not the transport: retrying via
             // port-forward would double a (possibly mutating) call.
             Err(e) if e.to_string().contains("timeout") => {
-                return failed(pod, started, "proxy", e.to_string())
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(pod = %pod, error = %e, "k8s pod-http proxy internal error");
+                }
+                return failed(pod, started, "proxy", e.public_message());
             }
             // Only a failure that provably happened BEFORE the request left
             // (socket / handshake / request build) — or an idempotent read —
@@ -800,7 +811,10 @@ async fn one_pod(k: &Kubectl, gw: Option<&KubeProxy>, v: &Validated, pod: String
             // delivery ("connection closed before message completed", a body
             // cut mid-stream) would run the mutation twice (S6-07).
             Err(e) if v.mutating() && !proxy_failed_before_send(&e.to_string()) => {
-                return failed(pod, started, "proxy", e.to_string())
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(pod = %pod, error = %e, "k8s pod-http proxy internal error");
+                }
+                return failed(pod, started, "proxy", e.public_message());
             }
             Err(e) => tracing::debug!("k8s pod-http: proxy transport failed ({e}); port-forward"),
         }
@@ -820,7 +834,12 @@ async fn one_pod(k: &Kubectl, gw: Option<&KubeProxy>, v: &Validated, pod: String
                 via: "port_forward",
             }
         }
-        Err(e) => failed(pod, started, "port_forward", e.to_string()),
+        Err(e) => {
+            if matches!(e, Error::Internal(_)) {
+                tracing::error!(pod = %pod, error = %e, "k8s pod-http port_forward internal error");
+            }
+            failed(pod, started, "port_forward", e.public_message())
+        }
     }
 }
 
@@ -854,16 +873,20 @@ fn failed(pod: String, started: Instant, via: &'static str, error: String) -> Po
 
 type ForwardResp = (u16, BTreeMap<String, String>, Vec<u8>, bool);
 
-fn forward_http_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_idle_timeout(std::time::Duration::from_secs(60))
-            .build()
-            .expect("k8s pod_http reqwest client")
-    })
+fn forward_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .pool_idle_timeout(std::time::Duration::from_secs(60))
+                .build()
+                .map_err(|e| format!("k8s pod_http HTTP client: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| Error::Internal(e.clone()))
 }
 
 async fn forward_request(k: &Kubectl, v: &Validated, pod: &str) -> Result<ForwardResp> {
@@ -874,7 +897,7 @@ async fn forward_request(k: &Kubectl, v: &Validated, pod: &str) -> Result<Forwar
     };
     let (mut child, local) = spawn_forward(k, &target).await?;
     let res = async {
-        let client = forward_http_client();
+        let client = forward_http_client()?;
         let method = reqwest::Method::from_bytes(v.method.as_str().as_bytes())
             .map_err(|e| Error::Invalid(format!("method: {e}")))?;
         let mut rb = client

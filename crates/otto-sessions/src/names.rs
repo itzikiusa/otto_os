@@ -307,8 +307,9 @@ pub fn allocate_custom(names: &[String], used: &HashSet<String>) -> Allocated {
     if clean.is_empty() {
         return numeric_fallback("Agent", used);
     }
-    for n in &clean {
-        if !used.contains(&n.to_lowercase()) {
+    let clean_lower: Vec<String> = clean.iter().map(|n| n.to_lowercase()).collect();
+    for (n, nl) in clean.iter().zip(&clean_lower) {
+        if !used.contains(nl) {
             return Allocated {
                 title: (*n).to_string(),
                 handle: (*n).to_string(),
@@ -317,11 +318,12 @@ pub fn allocate_custom(names: &[String], used: &HashSet<String>) -> Allocated {
         }
     }
     // Every base name taken — suffix in list order, smallest N first.
-    let mut suffix = 2;
+    let mut suffix = 2usize;
     loop {
-        for n in &clean {
-            let title = format!("{n} #{suffix}");
-            if !used.contains(&title.to_lowercase()) {
+        for (n, nl) in clean.iter().zip(&clean_lower) {
+            let key = format!("{nl} #{suffix}");
+            if !used.contains(&key) {
+                let title = format!("{n} #{suffix}");
                 return Allocated {
                     handle: (*n).to_string(),
                     full: title.clone(),
@@ -426,21 +428,21 @@ fn clean_token(tok: &str) -> &str {
 /// its normal handling (e.g. AI orchestration).
 pub fn resolve_address(text: &str, sessions: &[Addressable]) -> Addressed {
     let trimmed = text.trim_start();
-    let words: Vec<&str> = trimmed.split_whitespace().collect();
-    if words.is_empty() {
+    let Some(first_word) = trimmed.split_whitespace().next() else {
         return Addressed {
             targets: vec![],
             text: text.to_string(),
             broadcast: false,
         };
-    }
+    };
 
     // Explicit broadcast keyword (only as the very first token).
-    let first = clean_token(words[0]).to_lowercase();
-    if matches!(
-        first.as_str(),
-        "all" | "everyone" | "broadcast" | "everybody"
-    ) {
+    let first = clean_token(first_word);
+    if first.eq_ignore_ascii_case("all")
+        || first.eq_ignore_ascii_case("everyone")
+        || first.eq_ignore_ascii_case("broadcast")
+        || first.eq_ignore_ascii_case("everybody")
+    {
         let rest = strip_leading_words(trimmed, 1);
         return Addressed {
             targets: sessions.iter().map(|s| s.id.clone()).collect(),
@@ -448,6 +450,7 @@ pub fn resolve_address(text: &str, sessions: &[Addressable]) -> Addressed {
             broadcast: true,
         };
     }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
 
     // Pre-compute each session's answer tokens once.
     let token_sets: Vec<(String, HashSet<String>)> = sessions

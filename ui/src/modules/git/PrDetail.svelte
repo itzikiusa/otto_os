@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { rightPanel } from '../../lib/stores/rightPanel.svelte';
+  import { rightPanel } from '../../lib/stores/rightPanel.svelte'; import { formatNumber } from '../../lib/intlCache';
   import { intended, reportAction } from '../../lib/receipts/send';
   import { onDestroy, untrack, type Snippet } from 'svelte';
   import { onTabKey } from '../../lib/tabKeys';
@@ -737,8 +737,8 @@
           <span class="grow"></span>
           <span class="prd-stats prd-stats-compact" title="{pr.source_branch} → {pr.target_branch}">
             PR total · {plural(stats.files, 'file')}
-            <span class="add">+{stats.add.toLocaleString()}</span>
-            <span class="del">−{stats.del.toLocaleString()}</span>
+            <span class="add">+{formatNumber(stats.add)}</span>
+            <span class="del">−{formatNumber(stats.del)}</span>
           </span>
         {/if}
       </div>

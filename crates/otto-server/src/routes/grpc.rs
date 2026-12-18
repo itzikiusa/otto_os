@@ -177,7 +177,8 @@ async fn resolve_request(
     let probe: otto_core::api::ExecuteApiReq = serde_json::from_value(json!({
         "method":"POST", "url":url, "headers":metadata, "body":body.as_deref().map(String::as_str).unwrap_or(""),
         "body_mode":"json", "auth":{"type":"none"}
-    })).expect("valid execution probe");
+    }))
+    .map_err(|e| crate::error::ApiError(otto_core::Error::Internal(format!("execution probe: {e}"))))?;
     let keys = env
         .as_ref()
         .map(|e| e.secret_keys.as_slice())

@@ -188,6 +188,7 @@ test('#42 PrWorkspace stores/restores drafts per PR and guards closing dirty tab
       prwEl: null,
       prKey: (r: string, n: number) => `${r}:${n}`,
       nextTabAfterClose: () => 20,
+      afterFrame: () => {},
       requestAnimationFrame: () => 0,
       confirmer: {
         ask: async () => {

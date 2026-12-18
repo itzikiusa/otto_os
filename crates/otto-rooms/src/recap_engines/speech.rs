@@ -7,7 +7,7 @@ pub fn validate_wav(bytes: &[u8]) -> Result<u64> {
         return Err(invalid());
     }
     let u16_at = |n| u16::from_le_bytes([bytes[n], bytes[n + 1]]);
-    let u32_at = |n| u32::from_le_bytes(bytes[n..n + 4].try_into().unwrap());
+    let u32_at = |n| u32::from_le_bytes([bytes[n], bytes[n + 1], bytes[n + 2], bytes[n + 3]]);
     if &bytes[..4] != b"RIFF"
         || &bytes[8..16] != b"WAVEfmt "
         || &bytes[36..40] != b"data"

@@ -73,7 +73,7 @@
   const SshPaneLazy = lazyComponent(() => import('./SshPane.svelte'));
   const SftpLazy = lazyComponent(() => import('../connections/SftpBrowser.svelte'));
   const SavedHistoryLazy = lazyComponent(() => import('./DbSavedHistorySidebar.svelte'));
-  let sftpConn = $state<Connection | null>(null);
+  let sftpConn = $state.raw<Connection | null>(null);
   // The assistant embeds a Terminal (xterm) — only loaded when it's opened.
   const AssistantLazy = lazyComponent(() => import('./DbAssistantPanel.svelte'));
   // Dialogs only ever shown as modals: off the first paint.
@@ -95,10 +95,10 @@
   const ConnectionFormLazy = lazyComponent(() => import('../connections/ConnectionForm.svelte'));
   const ALL_KINDS: ConnectionPrefill['kind'][] = ['ssh', 'mysql', 'postgres', 'redis', 'mongodb', 'clickhouse', 'custom'];
   let connFormOpen = $state(false);
-  let editingConn = $state<Connection | null>(null);
+  let editingConn = $state.raw<Connection | null>(null);
   // Kafka cluster form (New Cluster / edit a cluster row).
   let clusterFormOpen = $state(false);
-  let editingCluster = $state<BrokerCluster | null>(null);
+  let editingCluster = $state.raw<BrokerCluster | null>(null);
   // Spinner guard while a terminal session is being spawned for a row.
   let opening = $state<Record<string, boolean>>({});
   // Dock this connection as a pane in the Agents split (beside an agent), with

@@ -152,7 +152,17 @@ fn clonefile_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
         let _ = std::fs::remove_file(dst);
     }
-    std::fs::copy(src, dst).map(|_| ())
+    let mut src_f = std::fs::File::open(src)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut dst_f = opts.open(dst)?;
+    std::io::copy(&mut src_f, &mut dst_f)?;
+    Ok(())
 }
 
 fn copy_template_atomic(tpl: &Path, dest: &Path) -> bool {

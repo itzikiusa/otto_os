@@ -208,7 +208,7 @@
     }
   });
 
-  let lightboxImg = $state<{ src: string; alt: string; path: string | null } | null>(null);
+  let lightboxImg = $state.raw<{ src: string; alt: string; path: string | null } | null>(null);
 
   // Hydrate inline `file://` / local workspace `<img data-asset="...">` thumbnails via `/fs/raw`:
   // one fetch and one Blob URL per path for the block's lifetime (assetUrls.ts).

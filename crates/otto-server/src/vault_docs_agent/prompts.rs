@@ -343,10 +343,13 @@ pub(super) fn build_writer_prompt(
     okf_inline: Option<&str>,
     results_path: Option<&str>,
 ) -> String {
-    let mut p = String::from("OTTO_TASK: vault_docs_write\n");
+    use std::fmt::Write as _;
+    let mut p = String::with_capacity(2048 + user_prompt.len());
+    p.push_str("OTTO_TASK: vault_docs_write\n");
     if m > 1 {
         let dir = draft_dir(run8, n);
-        p.push_str(&format!(
+        let _ = write!(
+            p,
             "You are WRITER AGENT {n} of {m} documenting the request below into Otto vault \
              {vault_id}. Peers cover the same request independently; a summarizer consolidates \
              all drafts afterwards.\n\n\
@@ -359,9 +362,11 @@ pub(super) fn build_writer_prompt(
              helps, cross-linked with standard markdown links.\n\
              - Read existing notes first (`otto_vault_list` / `otto_vault_read`) when the \
              request builds on them.\n"
-        ));
+        );
     } else {
-        p.push_str(&format!(
+        let dd = dir_display(target_dir);
+        let _ = write!(
+            p,
             "You are the WRITER AGENT producing FINAL documentation for the request below \
              into Otto vault {vault_id}.\n\n\
              RULES — follow exactly:\n\
@@ -370,14 +375,13 @@ pub(super) fn build_writer_prompt(
              - Cover the request thoroughly; split into multiple focused notes where that \
              helps, cross-linked with standard markdown links.\n\
              - Read existing notes first (`otto_vault_list` / `otto_vault_read`) when the \
-             request builds on them.\n",
-            dd = dir_display(target_dir),
-        ));
+             request builds on them.\n"
+        );
         if okf {
-            p.push_str(&format!(
-                "- Update (or create) {dd}'s `index.md` to reference the notes you wrote.\n",
-                dd = dir_display(target_dir),
-            ));
+            let _ = writeln!(
+                p,
+                "- Update (or create) {dd}'s `index.md` to reference the notes you wrote."
+            );
         }
     }
     // Quality floor baked into the PROMPT (not only the staged skill): weaker
@@ -396,14 +400,15 @@ pub(super) fn build_writer_prompt(
     p.push_str(DOCS_STEP_RULES);
     p.push_str(&okf_block(okf, okf_inline));
     if let Some(rp) = results_path {
-        p.push_str(&format!(
+        let _ = write!(
+            p,
             "\nFINALLY, write a results file to this exact filesystem path: `{rp}` \
              containing ONLY this JSON (every vault-relative note path you wrote): \
              {{\"written\": [\"path/to/note.md\", ...]}}\n"
-        ));
+        );
     }
     p.push_str("\nWhen done, reply with a ONE-LINE summary of what you wrote.\n");
-    p.push_str(&format!("\nRequest:\n{user_prompt}\n"));
+    let _ = write!(p, "\nRequest:\n{user_prompt}\n");
     p
 }
 
@@ -446,35 +451,36 @@ pub(super) fn build_summarizer_prompt(
          real example, lift one from the repository code; omit the example section \
          entirely rather than writing a stub.\n"
     );
+    use std::fmt::Write as _;
     if okf {
-        p.push_str(&format!(
+        let _ = writeln!(
+            p,
             "- OKF vault: give every final note conformant frontmatter, refresh {dd}'s \
              `index.md`, then run `otto_vault_okf_validate` (vault_id {vault_id}) and fix \
-             EVERY error it reports.\n",
-        ));
+             EVERY error it reports.",
+        );
     }
     p.push_str(DOCS_STEP_RULES);
     p.push_str(&okf_block(okf, okf_inline));
-    p.push_str(&format!(
+    let _ = writeln!(
+        p,
         "\nFINALLY, write a results file to this exact filesystem path: `{results_path}` \
          containing ONLY this JSON (every vault-relative note path you wrote): \
          {{\"written\": [\"path/to/note.md\", ...]}}\n\
-         Then reply with a ONE-LINE summary.\n"
-    ));
-    p.push_str(&format!(
-        "\nRequest the writers documented:\n{user_prompt}\n"
-    ));
+         Then reply with a ONE-LINE summary."
+    );
+    let _ = writeln!(p, "\nRequest the writers documented:\n{user_prompt}");
 
     p.push_str("\nDRAFTS:\n");
     let mut budget = DRAFT_INLINE_CAP;
     for (path, content) in drafts {
-        p.push_str(&format!("\n### {path}\n"));
+        let _ = writeln!(p, "\n### {path}");
         if budget == 0 {
             p.push_str("[not inlined — read via otto_vault_read]\n");
             continue;
         }
         let (chunk, truncated) = cap_chars(content, budget);
-        budget -= chunk.chars().count();
+        budget = budget.saturating_sub(chunk.chars().count());
         p.push_str(&chunk);
         if truncated {
             p.push_str("\n[truncated]\n");
@@ -528,10 +534,12 @@ pub(super) fn build_refine_prompt(
     }
     p.push_str(DOCS_STEP_RULES);
     p.push_str(&okf_block(okf, okf_inline));
-    p.push_str(&format!(
+    use std::fmt::Write as _;
+    let _ = write!(
+        p,
         "\nCURRENT CONTENT:\n{inlined}\n\nInstruction:\n{user_prompt}\n\n\
          Reply with ONE line describing the change.\n"
-    ));
+    );
     p
 }
 

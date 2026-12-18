@@ -65,17 +65,22 @@
   const lines = $derived(outwardLines(final, targets));
   const formProblem = $derived(targetForm ? targetProblem(targetForm) : profileForm ? profileProblem(profileForm.draft) : null);
 
+  let loadReqId = 0;
   async function load(): Promise<void> {
+    const reqId = ++loadReqId;
     loading = true;
     error = '';
     try {
-      targets = await listSecurityTargets(workspaceId);
+      const next = await listSecurityTargets(workspaceId);
+      if (reqId !== loadReqId) return;
+      targets = next;
       // A target deleted elsewhere leaves the set-up.
-      cfg.targets = cfg.targets.filter((rt) => targets.some((t) => t.id === rt.target_id));
+      const targetIdSet = new Set(next.map((t) => t.id));
+      cfg.targets = cfg.targets.filter((rt) => targetIdSet.has(rt.target_id));
     } catch (e) {
-      error = loadErrorText(e);
+      if (reqId === loadReqId) error = loadErrorText(e);
     } finally {
-      loading = false;
+      if (reqId === loadReqId) loading = false;
     }
   }
   onMount(() => void load());

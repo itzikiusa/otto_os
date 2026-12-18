@@ -185,11 +185,11 @@ pub(crate) fn rewrite(path: &Path, common: &Path, requested: &str) -> Result<Rew
         )
         .map_err(|e| failure("pin recovery object (original stash unchanged)", e))?;
     }
-    let new_target = log
+    let first = log
         .get(0)
-        .expect("nonempty after removing one of multiple entries")
-        .id_new();
-    let who = log.get(0).expect("nonempty reflog").committer().to_owned();
+        .ok_or_else(|| failure("read updated stash reflog", "empty reflog"))?;
+    let new_target = first.id_new();
+    let who = first.committer().to_owned();
     tx.set_target(STASH, new_target, Some(&who), "Otto stash drop")
         .map_err(|e| failure("set target", e))?;
     tx.set_reflog(STASH, log)
@@ -222,7 +222,10 @@ pub(crate) fn recover(
         || journal.after.is_empty()
         || journal.before.is_empty()
         || journal.pins.iter().any(|(name, _)| {
-            !name.starts_with(&format!("refs/otto/stash-drop/{}/", journal.operation))
+            !name
+                .strip_prefix("refs/otto/stash-drop/")
+                .and_then(|rest| rest.strip_prefix(journal.operation.as_str()))
+                .is_some_and(|rest| rest.starts_with('/'))
         })
     {
         return Err(failure(
@@ -266,7 +269,10 @@ pub(crate) fn recover(
     if current != journal.after {
         return Err(Error::Conflict(format!("stash history changed outside Otto during recovery; no history overwritten; recovery refs retained ({}). Inspect with git reflog before retrying", journal_path.display())));
     }
-    let desired = &journal.after[0].new;
+    let Some(first_after) = journal.after.first() else {
+        return Ok(journal.pins);
+    };
+    let desired = &first_after.new;
     if current_target == *desired {
         return Ok(journal.pins);
     }
@@ -275,7 +281,7 @@ pub(crate) fn recover(
     }
     let who = log
         .get(0)
-        .expect("validated nonempty recovery history")
+        .ok_or_else(|| failure("read recovery reflog", "empty reflog"))?
         .committer()
         .to_owned();
     tx.set_target(
@@ -323,13 +329,17 @@ async fn cleanup(
     let deletes = blocking(move || {
         let pins = recover(&p, &c, &r)?;
         let repo = open(&p, &c)?;
-        let mut commands = String::from("start\n");
+        let mut commands = String::with_capacity(32 + pins.len() * 64);
+        commands.push_str("start\n");
         for (name, expected) in pins {
             match repo.find_reference(&name) {
                 Ok(reference)
-                    if reference.target().map(|id| id.to_string()) == Some(expected.clone()) =>
+                    if reference
+                        .target()
+                        .is_some_and(|id| id.to_string() == expected) =>
                 {
-                    commands.push_str(&format!("delete {name} {expected}\n"));
+                    use std::fmt::Write as _;
+                    let _ = writeln!(commands, "delete {name} {expected}");
                 }
                 Err(e) if e.code() == git2::ErrorCode::NotFound => {}
                 _ => {
@@ -360,7 +370,10 @@ async fn cleanup(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(failure("remove completed recovery record", e)),
         }
-        std::fs::File::open(record.parent().expect("journal has parent"))
+        let parent = record
+            .parent()
+            .ok_or_else(|| failure("sync completed recovery", "journal has no parent dir"))?;
+        std::fs::File::open(parent)
             .and_then(|f| f.sync_all())
             .map_err(|e| failure("sync completed recovery", e))
     })
@@ -416,8 +429,15 @@ async fn delete_singleton(
         .spawn()
         .map_err(|e| failure("prepare final deletion", e))?;
     let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        let mut input = child.stdin.take().expect("piped stdin");
-        let mut output = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| failure("prepare final deletion", "piped stdin unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| failure("prepare final deletion", "piped stdout unavailable"))?;
+        let mut output = BufReader::new(stdout).lines();
         input
             .write_all(
                 format!("start\noption no-deref\ndelete {STASH} {expected}\nprepare\n").as_bytes(),

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // The Threads list pane (a ListPane, design.md §3): "Threads N" with New
   // thread and ⋯ (Hide · Add project · Pull requests · Settings · Refresh),
   // one search row (search · project filter), then Working and Pinned,
@@ -492,7 +493,7 @@
   function onSearchKey(e: KeyboardEvent): void {
     if (e.key === 'Escape') { e.preventDefault(); if (selection.sel.active) selection.stop(); else if (search) clearSearch(); else searchInputEl?.blur(); }
     else if (e.key === 'ArrowDown') { e.preventDefault(); sidebarBodyEl?.querySelector<HTMLElement>('.tr-main')?.focus(); }
-    else if (e.key === 'Enter') { const first = sidebarBodyEl?.querySelector<HTMLElement>('.tr-main'); if (first) { e.preventDefault(); first.click(); } }
+    else if (e.key === 'Enter' && !isImeComposing(e)) { const first = sidebarBodyEl?.querySelector<HTMLElement>('.tr-main'); if (first) { e.preventDefault(); first.click(); } }
   }
 </script>
 

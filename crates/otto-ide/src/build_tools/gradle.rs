@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -51,12 +51,14 @@ pub(super) fn scan_gradle_tree(
         .unwrap_or("gradle-app")
         .to_string();
 
-    static RE_GROUP: OnceLock<Regex> = OnceLock::new();
-    static RE_VER: OnceLock<Regex> = OnceLock::new();
-    let group_re =
-        RE_GROUP.get_or_init(|| Regex::new(r#"(?m)^\s*group\s*=?\s*['"]([^'"]+)['"]"#).unwrap());
-    let ver_re =
-        RE_VER.get_or_init(|| Regex::new(r#"(?m)^\s*version\s*=?\s*['"]([^'"]+)['"]"#).unwrap());
+    static RE_GROUP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)^\s*group\s*=?\s*['"]([^'"]+)['"]"#).expect("valid static regex")
+    });
+    static RE_VER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)^\s*version\s*=?\s*['"]([^'"]+)['"]"#).expect("valid static regex")
+    });
+    let group_re = &*RE_GROUP;
+    let ver_re = &*RE_VER;
     let group_id = group_re
         .captures(&raw)
         .map(|c| c[1].trim().to_string())
@@ -74,9 +76,10 @@ pub(super) fn scan_gradle_tree(
         st.seen_profiles,
     );
 
-    static RE_PROP_PROF: OnceLock<Regex> = OnceLock::new();
-    let prop_prof_re =
-        RE_PROP_PROF.get_or_init(|| Regex::new(r#"profile-([A-Za-z0-9_-]+)\.gradle"#).unwrap());
+    static RE_PROP_PROF: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"profile-([A-Za-z0-9_-]+)\.gradle"#).expect("valid static regex")
+    });
+    let prop_prof_re = &*RE_PROP_PROF;
     for cap in prop_prof_re.captures_iter(&raw) {
         let pid = cap[1].to_string();
         if st.seen_profiles.insert(("gradle".into(), pid.clone())) {
@@ -90,27 +93,32 @@ pub(super) fn scan_gradle_tree(
     }
 
     let mut plugins = Vec::new();
-    static RE_G_PLUG: OnceLock<Regex> = OnceLock::new();
-    let plug_re = RE_G_PLUG.get_or_init(|| Regex::new(r#"id\s*\(?\s*['"]([^'"]+)['"]"#).unwrap());
+    let mut seen_plugins = std::collections::HashSet::new();
+    static RE_G_PLUG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"id\s*\(?\s*['"]([^'"]+)['"]"#).expect("valid static regex"));
+    let plug_re = &*RE_G_PLUG;
     for cap in plug_re.captures_iter(&raw) {
-        let p = cap[1].to_string();
-        if !plugins.contains(&p) {
-            plugins.push(p);
+        if let Some(m) = cap.get(1) {
+            if seen_plugins.insert(m.as_str()) {
+                plugins.push(m.as_str().to_string());
+            }
         }
     }
 
     let mut dependencies = Vec::new();
-    static RE_DEP: OnceLock<Regex> = OnceLock::new();
-    let dep_re = RE_DEP.get_or_init(|| {
+    let mut seen_deps = std::collections::HashSet::new();
+    static RE_DEP: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"(?:implementation|api|compileOnly|runtimeOnly|testImplementation)\s*\(?\s*['"]([^'"]+)['"]"#,
         )
-        .unwrap()
+        .expect("valid static regex")
     });
+    let dep_re = &*RE_DEP;
     for cap in dep_re.captures_iter(&raw) {
-        let d = cap[1].to_string();
-        if !dependencies.contains(&d) {
-            dependencies.push(d);
+        if let Some(m) = cap.get(1) {
+            if seen_deps.insert(m.as_str()) {
+                dependencies.push(m.as_str().to_string());
+            }
         }
     }
 
@@ -127,10 +135,12 @@ pub(super) fn scan_gradle_tree(
     }
 
     let mut child_modules = Vec::new();
-    static RE_INC: OnceLock<Regex> = OnceLock::new();
-    static RE_Q: OnceLock<Regex> = OnceLock::new();
-    let inc_re = RE_INC.get_or_init(|| Regex::new(r#"include\s*\(?([^)\n]+)\)?"#).unwrap());
-    let q_re = RE_Q.get_or_init(|| Regex::new(r#"['"]([^'"]+)['"]"#).unwrap());
+    static RE_INC: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"include\s*\(?([^)\n]+)\)?"#).expect("valid static regex"));
+    static RE_Q: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"['"]([^'"]+)['"]"#).expect("valid static regex"));
+    let inc_re = &*RE_INC;
+    let q_re = &*RE_Q;
     for settings_name in ["settings.gradle", "settings.gradle.kts"] {
         let settings_path = dir.join(settings_name);
         if fs::symlink_metadata(&settings_path)

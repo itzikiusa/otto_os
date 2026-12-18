@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getNumberFormat } from '../../lib/intlCache';
   import { untrack } from 'svelte';
   import { plural } from '../../lib/plural';
   import { api } from '../../lib/api/client';
@@ -65,7 +66,7 @@
   let cleanupFilter = $state('');
   let page = $state(1);
   let selected = $state<string | null>(null);
-  let activeJump = $state<TopicJumpTarget | null>(null);
+  let activeJump = $state.raw<TopicJumpTarget | null>(null);
   let lastJumpSeq = 0;
 
   let sortCol = $state<SortCol>('name');
@@ -311,7 +312,7 @@
     page = 1;
   });
 
-  const TOPIC_INT_FMT = new Intl.NumberFormat();
+  const TOPIC_INT_FMT = getNumberFormat();
 
   function countText(name: string): string {
     const s = stats[name];

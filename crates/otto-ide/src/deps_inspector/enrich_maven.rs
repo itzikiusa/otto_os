@@ -1,7 +1,7 @@
 //! PyPI and Maven Central / `~/.m2` version-update enrichment for [`super`].
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
@@ -95,9 +95,10 @@ pub(in crate::deps_inspector) async fn enrich_maven_updates(
         return;
     }
     let m2 = resolve_m2_repo(env_map);
-    static RE_MAVEN_VER: OnceLock<Regex> = OnceLock::new();
-    let ver_re =
-        RE_MAVEN_VER.get_or_init(|| Regex::new(r"<version>\s*([^<\s]+)\s*</version>").unwrap());
+    static RE_MAVEN_VER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"<version>\s*([^<\s]+)\s*</version>").expect("valid static regex")
+    });
+    let ver_re = &*RE_MAVEN_VER;
     let now = Instant::now();
     let mut remote_needed: Vec<String> = Vec::new();
     let mut seen_remote = HashSet::new();

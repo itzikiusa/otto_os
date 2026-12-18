@@ -1,4 +1,5 @@
 <script lang="ts" module>
+  import { getDateTimeFormat } from '../../../../lib/intlCache';
   import type { TimeMode } from './logViewState.svelte';
 
   export interface RowCtx {
@@ -17,7 +18,7 @@
     loop: 'LOOP', setup: 'SETUP', echo: 'ECHO', sleep: 'SLEEP', step: 'STEPS', marker: 'STEP', group: 'GROUP', table: 'TABLE', plain: 'LOG',
   };
 
-  const LOG_TIME_FMT = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  const LOG_TIME_FMT = getDateTimeFormat([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 </script>
 
 <script lang="ts">

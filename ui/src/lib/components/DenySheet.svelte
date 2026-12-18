@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../safeNum';
   // Deny with an optional reason (patterns §5). The reason goes back to the
   // agent so it can adjust; leaving it empty is fine. A skipped question uses
   // the same sheet with its own title / verb / hint.
@@ -33,7 +34,7 @@
       bind:value={reason}
       placeholder="Not now — ask me again after lunch"
       onkeydown={(e) => {
-        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+        if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) {
           e.preventDefault();
           submit();
         }

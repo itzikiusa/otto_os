@@ -13,6 +13,7 @@ mod bar;
 mod browser;
 mod browser_file;
 mod clipboard;
+mod fs_atomic;
 mod host_rooms;
 mod keep_awake;
 mod lifecycle;
@@ -278,7 +279,9 @@ fn main() {
             updater::update_result_seen,
         ])
         .setup(|app| {
-            let window = app.get_webview_window("main").expect("main window");
+            let window = app.get_webview_window("main").ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "main window missing")
+            })?;
 
             // Sidebar vibrancy behind the whole window; the SPA keeps content
             // opaque and lets it show through the sidebar/titlebar chrome only

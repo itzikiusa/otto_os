@@ -1,3 +1,4 @@
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 // Follow one run in the Run panel: its event stream (deltas), with a poll while the
 // stream is down, until it ends; then it joins the run history.
 
@@ -38,7 +39,7 @@ export function followIdeRun(
   void streamIdeSse(`/ide/runs/${encodeURIComponent(run.id)}/events?deltas=true`, {}, sseCtl.signal, (raw) => {
     if (stale()) { stopBoth(); return; }
     try {
-      const nextSnap = mergeRunStreamEvent(host.activeRun, run.id, JSON.parse(raw));
+      const parsed = safeJsonParseResult<Parameters<typeof mergeRunStreamEvent>[2]>(raw); if (!parsed.ok) return; const nextSnap = mergeRunStreamEvent(host.activeRun, run.id, parsed.value);
       if (nextSnap) { sseActive = true; applyRunState(nextSnap); }
     } catch { /* heartbeat */ }
   }, () => { if (stale()) { stopBoth(); return; } sseActive = true; }).catch(() => {}).finally(() => { sseActive = false; });

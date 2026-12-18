@@ -193,10 +193,11 @@
       action: () => setDetails(!detailsShown),
     } as const] : []),
   ] as const);
+  const pinnedSet = $derived(new Set(pinned));
   function moreItems(): MenuItem[] {
     if (!vault.current) return [];
     return [
-      ...tools.filter(({ id }) => (onPhoneList && id !== 'new-note') || !pinned.includes(id)),
+      ...tools.filter(({ id }) => (onPhoneList && id !== 'new-note') || !pinnedSet.has(id)),
       ...(onPhoneList ? [
         { label: 'Graph view', icon: 'share', checked: vault.centerMode === 'graph', action: toggleGraph },
         { label: 'Docs agent', icon: 'zap', checked: vault.centerMode === 'docs-agents', action: toggleDocsAgents },
@@ -441,7 +442,7 @@
         <button class="icon-btn vh-tool" title="Quick switcher (⌘O / ⌘P)" aria-label="Quick switcher" data-icon="search" onclick={() => (vault.switcherOpen = true)}>
           <Icon name="search" size={14} />
         </button>
-        {#each tools.filter(({ id }) => pinned.includes(id)) as tool (tool.id)}
+        {#each tools.filter(({ id }) => pinnedSet.has(id)) as tool (tool.id)}
           <button class="icon-btn vh-tool" aria-pressed={'checked' in tool ? tool.checked : undefined}
             data-testid={tool.id === 'right-panel' ? 'vault-details-toggle' : undefined}
             title={tool.label} aria-label={tool.label} data-icon={tool.icon} onclick={tool.action}><Icon name={tool.icon} size={14} /></button>

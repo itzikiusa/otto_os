@@ -842,10 +842,21 @@ impl SlackApi {
                 let list = self
                     .conversations(as_user, Some("public_channel,private_channel"), Some(n), 50)
                     .await?;
-                let n = n.to_lowercase();
+                let ascii = n.is_ascii();
+                let n_lower = if ascii {
+                    String::new()
+                } else {
+                    n.to_lowercase()
+                };
                 list.conversations
                     .into_iter()
-                    .find(|c| c.name.to_lowercase() == n)
+                    .find(|c| {
+                        if ascii {
+                            c.name.eq_ignore_ascii_case(n)
+                        } else {
+                            c.name.to_lowercase() == n_lower
+                        }
+                    })
                     .map(|c| c.id)
                     .ok_or_else(|| SlackError::new("conversations.list", "channel_not_found"))
             }
@@ -959,7 +970,14 @@ pub(crate) fn split_ts(ts: &str) -> Option<(i64, u64)> {
     let micros: u64 = if frac.is_empty() {
         0
     } else {
-        format!("{frac:0<6}").parse().ok()?
+        let mut acc = 0u64;
+        for &b in frac.as_bytes() {
+            acc = acc * 10 + u64::from(b - b'0');
+        }
+        for _ in frac.len()..6 {
+            acc *= 10;
+        }
+        acc
     };
     Some((secs, micros))
 }
@@ -1039,13 +1057,15 @@ pub fn search_after(since_ts: &str) -> String {
     format!("after:{}", day.format("%Y-%m-%d"))
 }
 
-fn cap_text(s: String) -> String {
-    if s.chars().count() <= MAX_TEXT_CHARS {
+fn cap_text(mut s: String) -> String {
+    if s.len() <= MAX_TEXT_CHARS {
         return s;
     }
-    let mut cut: String = s.chars().take(MAX_TEXT_CHARS).collect();
-    cut.push('…');
-    cut
+    if let Some((cut, _)) = s.char_indices().nth(MAX_TEXT_CHARS) {
+        s.truncate(cut);
+        s.push('…');
+    }
+    s
 }
 
 /// Slack wire text → plain text: `<@U…>` mentions resolved to names first,
@@ -1059,10 +1079,13 @@ pub fn render_text(text: &str, names: &Names) -> String {
         match after.find('>') {
             Some(end) if !after[..end].contains('|') => {
                 let id = &after[..end];
-                match names.get(id) {
-                    Some(n) => out.push_str(&format!("<@{id}|{n}>")),
-                    None => out.push_str(&format!("<@{id}>")),
+                out.push_str("<@");
+                out.push_str(id);
+                if let Some(n) = names.get(id) {
+                    out.push('|');
+                    out.push_str(n);
                 }
+                out.push('>');
                 rest = &after[end + 1..];
             }
             _ => {

@@ -236,7 +236,7 @@
     },
   });
 
-  let sel: { from: number; to: number; startLine: number; endLine: number } | null = $state(null);
+  let sel: { from: number; to: number; startLine: number; endLine: number } | null = $state.raw(null);
 
   function emitSelection(state: EditorState): void {
     const { from, to, head } = state.selection.main;
@@ -539,16 +539,13 @@
     parkHistory(livePath, view.state, top, liveSavedContent, true);
   }
 
+  let pendingScrollRaf = 0;
+  $effect(() => () => { if (pendingScrollRaf) { cancelAnimationFrame(pendingScrollRaf); pendingScrollRaf = 0; } });
   function applyPendingScroll(): void {
-    const top = pendingScrollTop;
-    pendingScrollTop = null;
-    if (top != null && top > 0) {
-      requestAnimationFrame(() => {
-        if (!view) return;
-        const maxScroll = Math.max(0, view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight);
-        view.scrollDOM.scrollTop = maxScroll > 0 ? Math.min(top, maxScroll) : top;
-      });
-    }
+    const top = pendingScrollTop; pendingScrollTop = null;
+    if (top == null || top <= 0) return;
+    if (pendingScrollRaf) cancelAnimationFrame(pendingScrollRaf);
+    pendingScrollRaf = requestAnimationFrame(() => { pendingScrollRaf = 0; if (!view) return; const maxScroll = Math.max(0, view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight); view.scrollDOM.scrollTop = maxScroll > 0 ? Math.min(top, maxScroll) : top; });
   }
 
   let prevScrolledExecKey = '';

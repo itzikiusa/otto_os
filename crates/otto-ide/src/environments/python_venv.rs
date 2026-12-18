@@ -255,6 +255,7 @@ impl EnvironmentManager {
             }
             cmd.arg("--")
                 .arg(&venv_path)
+                .stdin(std::process::Stdio::null())
                 .kill_on_drop(true)
                 .output()
                 .await
@@ -279,6 +280,7 @@ impl EnvironmentManager {
                 .envs(&safe_env)
                 .args(["-m", "venv", "--"])
                 .arg(&venv_path)
+                .stdin(std::process::Stdio::null())
                 .kill_on_drop(true)
                 .output()
                 .await

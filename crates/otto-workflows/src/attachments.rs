@@ -79,13 +79,7 @@ pub fn copy_into(
         out.push(r);
     }
     all.extend(out.iter().cloned());
-    let json = serde_json::to_vec_pretty(&all).map_err(std::io::Error::other)?;
-    let part = context.join(format!("{ATTACHMENTS_FILE}.{}.part", otto_core::new_id()));
-    std::fs::write(&part, json)?;
-    if let Err(e) = std::fs::rename(&part, context.join(ATTACHMENTS_FILE)) {
-        let _ = std::fs::remove_file(&part);
-        return Err(e);
-    }
+    otto_core::fs_atomic::write_atomic_json_pretty(&context.join(ATTACHMENTS_FILE), &all, None)?;
     Ok(out)
 }
 
@@ -107,7 +101,7 @@ fn copy_one(
     if src.parent() != Some(tmp) || !meta.is_file() {
         return Err(not_ours());
     }
-    if copied >= MAX_FILES || *used + meta.len() > MAX_TOTAL_BYTES {
+    if copied >= MAX_FILES || used.saturating_add(meta.len()) > MAX_TOTAL_BYTES {
         return Err(OVER_LIMIT.into());
     }
     let safe = safe_name(&f.name);
@@ -197,14 +191,14 @@ fn safe_name(name: &str) -> String {
     let (stem, ext) = split_ext(&s);
     if !ext.is_empty() && ext.len() < MAX_SAFE_NAME_BYTES {
         let keep = MAX_SAFE_NAME_BYTES - ext.len();
-        let truncated = &stem[..keep];
+        let truncated = &stem[..stem.floor_char_boundary(keep)];
         if truncated.chars().all(|c| c == '.') {
             format!("file{ext}")
         } else {
             format!("{truncated}{ext}")
         }
     } else {
-        let truncated = &s[..MAX_SAFE_NAME_BYTES];
+        let truncated = &s[..s.floor_char_boundary(MAX_SAFE_NAME_BYTES)];
         if truncated.chars().all(|c| c == '.') {
             "file".into()
         } else {

@@ -279,7 +279,8 @@ pub fn mongo_message(e: &mongodb::error::Error) -> String {
                 Some(first) => {
                     let mut out = first.message.trim().to_string();
                     if errs.len() > 1 {
-                        out.push_str(&format!(" (+{} more)", errs.len() - 1));
+                        use std::fmt::Write as _;
+                        let _ = write!(out, " (+{} more)", errs.len() - 1);
                     }
                     push_tag(&mut out, "CODE", Some(&first.code.to_string()));
                     out
@@ -424,14 +425,57 @@ pub fn nearest_names<'a>(
     candidates: impl IntoIterator<Item = (&'a str, bool)>,
 ) -> Vec<String> {
     let t = token.to_lowercase();
-    let max = 2.min(t.chars().count().saturating_sub(1) / 2).max(1);
+    let t_chars: Vec<char> = t.chars().collect();
+    let t_len = t_chars.len();
+    let max = 2.min(t_len.saturating_sub(1) / 2).max(1);
+    let t_ascii = t.is_ascii();
     let mut scored: Vec<(usize, bool, &str)> = Vec::new();
+    let mut scratch_b: Vec<char> = Vec::with_capacity(t_len + max);
+    let mut row_prev2: Vec<usize> = Vec::with_capacity(t_len + max + 1);
+    let mut row_prev1: Vec<usize> = Vec::with_capacity(t_len + max + 1);
+    let mut row_curr: Vec<usize> = Vec::with_capacity(t_len + max + 1);
+
     for (name, preferred) in candidates {
-        let n = name.to_lowercase();
-        if n == t {
+        // Fast length-difference prune before lowercasing or DP.
+        if t_ascii && name.is_ascii() {
+            let n_len = name.len();
+            if t_len.abs_diff(n_len) > max {
+                continue;
+            }
+            if name.eq_ignore_ascii_case(&t) {
+                continue;
+            }
+            let d = osa_distance_ascii_lower(
+                t.as_bytes(),
+                name.as_bytes(),
+                max,
+                &mut row_prev2,
+                &mut row_prev1,
+                &mut row_curr,
+            );
+            if d <= max && !scored.iter().any(|(_, _, s)| *s == name) {
+                scored.push((d, !preferred, name));
+            }
             continue;
         }
-        let d = osa_distance(&t, &n);
+
+        scratch_b.clear();
+        for ch in name.chars() {
+            for lc in ch.to_lowercase() {
+                scratch_b.push(lc);
+            }
+        }
+        if t_len.abs_diff(scratch_b.len()) > max || scratch_b == t_chars {
+            continue;
+        }
+        let d = osa_distance_chars(
+            &t_chars,
+            &scratch_b,
+            max,
+            &mut row_prev2,
+            &mut row_prev1,
+            &mut row_curr,
+        );
         if d <= max && !scored.iter().any(|(_, _, s)| *s == name) {
             scored.push((d, !preferred, name));
         }
@@ -444,31 +488,111 @@ pub fn nearest_names<'a>(
         .collect()
 }
 
-/// Optimal string alignment distance (Levenshtein + adjacent transposition).
-fn osa_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let (n, m) = (a.len(), b.len());
-    let mut d = vec![vec![0usize; m + 1]; n + 1];
-    for (i, row) in d.iter_mut().enumerate() {
-        row[0] = i;
-    }
-    for (j, cell) in d[0].iter_mut().enumerate() {
+/// Optimal string alignment distance (Levenshtein + adjacent transposition)
+/// on ASCII byte slices (where `a` is already ASCII-lowercase), reusing 3 flat
+/// rows with zero heap allocations per candidate and early abort when every
+/// cell in a row exceeds `max`.
+fn osa_distance_ascii_lower(
+    a: &[u8],
+    b_raw: &[u8],
+    max: usize,
+    prev2: &mut Vec<usize>,
+    prev1: &mut Vec<usize>,
+    curr: &mut Vec<usize>,
+) -> usize {
+    let (n, m) = (a.len(), b_raw.len());
+    prev2.resize(m + 1, 0);
+    prev1.resize(m + 1, 0);
+    curr.resize(m + 1, 0);
+    for (j, cell) in prev1.iter_mut().enumerate() {
         *cell = j;
     }
     for i in 1..=n {
+        curr[0] = i;
+        let mut row_min = i;
+        let ai = a[i - 1];
+        let ai_prev = if i > 1 { a[i - 2] } else { 0 };
+        for j in 1..=m {
+            let bj = b_raw[j - 1].to_ascii_lowercase();
+            let cost = usize::from(ai != bj);
+            let mut v = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && ai == b_raw[j - 2].to_ascii_lowercase() && ai_prev == bj {
+                v = v.min(prev2[j - 2] + 1);
+            }
+            curr[j] = v;
+            if v < row_min {
+                row_min = v;
+            }
+        }
+        if row_min > max {
+            return max + 1;
+        }
+        std::mem::swap(prev2, prev1);
+        std::mem::swap(prev1, curr);
+    }
+    prev1[m]
+}
+
+/// Optimal string alignment distance on pre-lowercased char slices, reusing 3
+/// flat rolling rows (zero per-row heap allocations).
+fn osa_distance_chars(
+    a: &[char],
+    b: &[char],
+    max: usize,
+    prev2: &mut Vec<usize>,
+    prev1: &mut Vec<usize>,
+    curr: &mut Vec<usize>,
+) -> usize {
+    let (n, m) = (a.len(), b.len());
+    prev2.resize(m + 1, 0);
+    prev1.resize(m + 1, 0);
+    curr.resize(m + 1, 0);
+    for (j, cell) in prev1.iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=n {
+        curr[0] = i;
+        let mut row_min = i;
         for j in 1..=m {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut v = (d[i - 1][j] + 1)
-                .min(d[i][j - 1] + 1)
-                .min(d[i - 1][j - 1] + cost);
+            let mut v = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                v = v.min(d[i - 2][j - 2] + 1);
+                v = v.min(prev2[j - 2] + 1);
             }
-            d[i][j] = v;
+            curr[j] = v;
+            if v < row_min {
+                row_min = v;
+            }
         }
+        if row_min > max {
+            return max + 1;
+        }
+        std::mem::swap(prev2, prev1);
+        std::mem::swap(prev1, curr);
     }
-    d[n][m]
+    prev1[m]
+}
+
+fn contains_ci_lower(haystack_lower: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack_lower.is_ascii() && needle.is_ascii() {
+        let hb = haystack_lower.as_bytes();
+        let nb = needle.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0].to_ascii_lowercase();
+        let tail = &nb[1..];
+        for i in 0..=hb.len() - nb.len() {
+            if hb[i] == first && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(tail) {
+                return true;
+            }
+        }
+        return false;
+    }
+    haystack_lower.contains(&needle.to_lowercase())
 }
 
 /// Suggestions for an unknown column/table from a cached completion snapshot:
@@ -479,7 +603,7 @@ pub fn suggest_from_snapshot(
     statement: &str,
 ) -> Vec<String> {
     let stmt = statement.to_lowercase();
-    let mentioned = |table: &str| stmt.contains(&table.to_lowercase());
+    let mentioned = |table: &str| contains_ci_lower(&stmt, table);
     match unknown {
         UnknownName::Table(t) => {
             nearest_names(t, snap.objects.iter().map(|o| (o.name.as_str(), false)))
@@ -741,5 +865,101 @@ mod tests {
             "m\nSUGGEST: a, b"
         );
         assert_eq!(with_suggestions("m".into(), &[]), "m");
+    }
+
+    #[test]
+    fn nearest_names_pruned_rolling_osa_beats_matrix_baseline_by_over_10x() {
+        // Legacy baseline: allocates to_lowercase + two Vec<char> + (n+1)x(m+1) matrix per candidate.
+        fn legacy_osa(a: &str, b: &str) -> usize {
+            let a: Vec<char> = a.chars().collect();
+            let b: Vec<char> = b.chars().collect();
+            let (n, m) = (a.len(), b.len());
+            let mut d = vec![vec![0usize; m + 1]; n + 1];
+            for (i, row) in d.iter_mut().enumerate() {
+                row[0] = i;
+            }
+            for (j, cell) in d[0].iter_mut().enumerate() {
+                *cell = j;
+            }
+            for i in 1..=n {
+                for j in 1..=m {
+                    let cost = usize::from(a[i - 1] != b[j - 1]);
+                    let mut v = (d[i - 1][j] + 1)
+                        .min(d[i][j - 1] + 1)
+                        .min(d[i - 1][j - 1] + cost);
+                    if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                        v = v.min(d[i - 2][j - 2] + 1);
+                    }
+                    d[i][j] = v;
+                }
+            }
+            d[n][m]
+        }
+        fn legacy_nearest(token: &str, cands: &[(&str, bool)]) -> Vec<String> {
+            let t = token.to_lowercase();
+            let max = 2.min(t.chars().count().saturating_sub(1) / 2).max(1);
+            let mut scored: Vec<(usize, bool, &str)> = Vec::new();
+            for &(name, preferred) in cands {
+                let n = name.to_lowercase();
+                if n == t {
+                    continue;
+                }
+                let d = legacy_osa(&t, &n);
+                if d <= max && !scored.iter().any(|(_, _, s)| *s == name) {
+                    scored.push((d, !preferred, name));
+                }
+            }
+            scored.sort();
+            scored
+                .into_iter()
+                .take(3)
+                .map(|(_, _, n)| n.to_string())
+                .collect()
+        }
+
+        // Realistic 2,000-column schema with diverse lengths and two typo matches.
+        let mut names: Vec<String> = (0..1_998)
+            .map(|i| match i % 4 {
+                0 => format!("billing_invoice_line_item_col_{i:04}"),
+                1 => format!("customer_account_attr_{i:04}"),
+                2 => format!("col_{i:04}"),
+                _ => format!("order_ts_{i:04}"),
+            })
+            .collect();
+        names.push("customer_email".into());
+        names.push("custmer_emails".into());
+        let cands: Vec<(&str, bool)> = names.iter().map(|s| (s.as_str(), false)).collect();
+
+        let expected = legacy_nearest("custmer_email", &cands);
+        let actual = nearest_names("custmer_email", cands.iter().copied());
+        assert_eq!(actual, expected);
+        assert_eq!(actual, vec!["custmer_emails", "customer_email"]);
+
+        // Also verify Unicode parity.
+        assert_eq!(
+            nearest_names("café", [("cafe", false), ("CAFÉ", false), ("caffé", false)]),
+            vec!["cafe", "caffé"]
+        );
+
+        const ITERS: usize = 20;
+        let t_old = std::time::Instant::now();
+        for _ in 0..ITERS {
+            std::hint::black_box(legacy_nearest("custmer_email", &cands));
+        }
+        let old_ns = t_old.elapsed().as_nanos().max(1);
+
+        let t_new = std::time::Instant::now();
+        for _ in 0..ITERS {
+            std::hint::black_box(nearest_names("custmer_email", cands.iter().copied()));
+        }
+        let new_ns = t_new.elapsed().as_nanos().max(1);
+        let speedup = old_ns / new_ns;
+        eprintln!(
+            "otto-dbviewer nearest_names pruned rolling OSA benchmark ({ITERS} iters, 2000 columns): old={old_ns}ns new={new_ns}ns speedup={speedup}x"
+        );
+        assert!(
+            speedup >= 10,
+            "expected >=10x speedup from pruned rolling OSA, got {speedup}x"
+        );
     }
 }

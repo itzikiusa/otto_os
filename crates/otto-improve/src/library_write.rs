@@ -34,23 +34,23 @@ pub(crate) fn skill_target(library_root: &Path, target: &Path) -> Option<Library
 
 fn split(library_root: &Path, target: &Path) -> Option<LibrarySkillFile> {
     let rest = target.strip_prefix(library_root.join("skills")).ok()?;
-    let mut parts = Vec::new();
+    let mut parts: Vec<&str> = Vec::new();
     for c in rest.components() {
         match c {
-            Component::Normal(s) => parts.push(s.to_str()?.to_string()),
+            Component::Normal(s) => parts.push(s.to_str()?),
             _ => return None,
         }
     }
-    if parts.len() < 2 {
+    let (&name, tail) = parts.split_first()?;
+    if tail.is_empty() {
         return None;
     }
-    let name = parts.remove(0);
     let library = Library::new(library_root);
-    library.skill_dir(&name)?; // unsafe names never take this path
+    library.skill_dir(name)?; // unsafe names never take this path
     Some(LibrarySkillFile {
         library,
-        name,
-        rel: parts.join("/"),
+        name: name.to_string(),
+        rel: tail.join("/"),
     })
 }
 
@@ -155,7 +155,7 @@ fn backup(t: &LibrarySkillFile, prev: &str) -> io::Result<()> {
         ".{file}.bak-{}",
         Utc::now().format("%Y%m%dT%H%M%S%.6f")
     ));
-    std::fs::write(bak, prev)?;
+    otto_core::fs_atomic::write_atomic(&bak, prev.as_bytes())?;
     prune_baks(parent, &file, BAKS_KEPT);
     Ok(())
 }

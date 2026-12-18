@@ -123,7 +123,7 @@ impl AgentRuntime {
                 mime: d.mime,
                 name: d.name,
             };
-            tokio::fs::write(dir.join(&a.id), d.bytes)
+            otto_core::fs_atomic::write_atomic_async(&dir.join(&a.id), &d.bytes)
                 .await
                 .map_err(|e| Error::Internal(format!("could not store an attachment: {e}")))?;
             out.push(a);

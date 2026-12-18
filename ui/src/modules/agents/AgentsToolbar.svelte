@@ -14,7 +14,8 @@
 
   let { view, controls, showComputer }: { showComputer: boolean; view: ViewCustomization; controls: AgentToolbarAction[] } = $props();
   const pinned = $derived(pagePrefs.pinnedActions(view.pageId, view.defaultActions ?? []));
-  const other = $derived(controls.filter(({ id }) => !pinned.includes(id)));
+  const pinnedSet = $derived(new Set(pinned));
+  const other = $derived(controls.filter(({ id }) => !pinnedSet.has(id)));
 
   function mountInSessionBar(node: HTMLElement): () => void {
     // The shell's desktop TabBar owns Agents' top row. Host the module's
@@ -33,7 +34,7 @@
 <div class="agents-toolbar" {@attach mountInSessionBar}>
   {#if showComputer}<ComputerSelector mode="sessions" />{/if}
   {#each controls as control (control.id)}
-    {#if pinned.includes(control.id)}
+    {#if pinnedSet.has(control.id)}
       <button type="button" class="icon-btn" aria-label={control.label} title={control.label}
         aria-pressed={control.checked} disabled={control.disabled} onclick={control.action}>
         <Icon name={control.icon} size={16} />

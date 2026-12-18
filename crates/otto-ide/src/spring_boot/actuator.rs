@@ -484,9 +484,9 @@ pub async fn trigger_devtools_restart(
         )
     })?;
 
-    let canon_dir = tokio::fs::canonicalize(&target_dir)
-        .await
-        .map_err(|e| Error::Internal(format!("canonicalize DevTools trigger dir: {e}")))?;
+    let canon_dir = tokio::fs::canonicalize(&target_dir).await.map_err(|e| {
+        crate::target::map_io_err("canonicalize DevTools trigger dir", &target_dir, e)
+    })?;
     if !canon_dir.starts_with(&matched_root) {
         return Err(Error::Forbidden(
             "DevTools trigger directory escaped workspace root".into(),
@@ -509,22 +509,61 @@ pub async fn trigger_devtools_restart(
                     ));
                 }
                 // Touch mtime in-place without truncating or modifying existing resource bytes.
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&trigger_path_c)
-                    .map_err(|e| Error::Internal(format!("open DevTools trigger file: {e}")))?;
+                // Use O_NOFOLLOW on Unix to close any symlink-swap TOCTOU window.
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true);
+                #[cfg(target_os = "macos")]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    // `O_NOFOLLOW` on macOS/Darwin (`<sys/fcntl.h>`).
+                    opts.custom_flags(0x0100);
+                }
+                #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    // `O_NOFOLLOW` on x86/x86_64 Linux (`<asm-generic/fcntl.h>`).
+                    opts.custom_flags(0x20000);
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    // `O_NOFOLLOW` on aarch64 Linux (`<arch/arm64/include/uapi/asm/fcntl.h>`).
+                    opts.custom_flags(0x10000);
+                }
+                let file = opts.open(&trigger_path_c).map_err(|e| {
+                    if e.raw_os_error() == Some(62) /* ELOOP on macOS */
+                        || e.raw_os_error() == Some(40)
+                    /* ELOOP on Linux */
+                    {
+                        Error::Forbidden("DevTools trigger file must not be a symlink".into())
+                    } else {
+                        crate::target::map_io_err("open DevTools trigger file", &trigger_path_c, e)
+                    }
+                })?;
                 file.set_modified(std::time::SystemTime::now())
-                    .map_err(|e| Error::Internal(format!("touch DevTools trigger file: {e}")))?;
+                    .map_err(|e| {
+                        crate::target::map_io_err("touch DevTools trigger file", &trigger_path_c, e)
+                    })?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::OpenOptions::new()
                     .create_new(true)
                     .write(true)
                     .open(&trigger_path_c)
-                    .map_err(|e| Error::Internal(format!("create DevTools trigger file: {e}")))?;
+                    .map_err(|e| {
+                        crate::target::map_io_err(
+                            "create DevTools trigger file",
+                            &trigger_path_c,
+                            e,
+                        )
+                    })?;
             }
             Err(e) => {
-                return Err(Error::Internal(format!("stat DevTools trigger file: {e}")));
+                return Err(crate::target::map_io_err(
+                    "stat DevTools trigger file",
+                    &trigger_path_c,
+                    e,
+                ));
             }
         }
         Ok(())

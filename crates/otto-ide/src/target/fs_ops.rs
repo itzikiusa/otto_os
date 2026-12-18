@@ -790,10 +790,22 @@ pub(super) async fn verify_remote_expected_sha(
     let tmp_str = tmp.path().to_string_lossy().into_owned();
     match sftp.download(remote_path, &tmp_str).await {
         Ok(()) => {
-            let existing = tokio::fs::read(tmp.path())
+            let mut file = tokio::fs::File::open(tmp.path())
                 .await
-                .map_err(|e| Error::Internal(format!("read conflict file: {e}")))?;
-            let actual = sha256_hex(&existing);
+                .map_err(|e| Error::Internal(format!("open conflict file: {e}")))?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| Error::Internal(format!("read conflict file: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let actual = hex::encode(hasher.finalize());
             if !actual.eq_ignore_ascii_case(expected) {
                 return Err(Error::Conflict(format!(
                     "remote file '{remote_path}' changed (expected sha256 {expected}, actual {actual})"

@@ -304,23 +304,23 @@ fn recent_codex_rollouts(
                                     next_year = Some(y);
                                 }
                             }
-                            1 if s.len() == 2 && year.is_some() => {
-                                if let Ok(m) = s.parse::<u32>() {
-                                    if (1..=12).contains(&m) {
-                                        let y = year.unwrap();
-                                        if (y, m) < (cd.year(), cd.month()) && stale_dir() {
-                                            continue;
+                            1 if s.len() == 2 => {
+                                if let Some(y) = year {
+                                    if let Ok(m) = s.parse::<u32>() {
+                                        if (1..=12).contains(&m) {
+                                            if (y, m) < (cd.year(), cd.month()) && stale_dir() {
+                                                continue;
+                                            }
+                                            next_month = Some(m);
                                         }
-                                        next_month = Some(m);
                                     }
                                 }
                             }
-                            2 if s.len() == 2 && year.is_some() && month.is_some() => {
-                                if let Ok(d) = s.parse::<u32>() {
-                                    if (1..=31).contains(&d) {
-                                        let y = year.unwrap();
-                                        let m = month.unwrap();
-                                        if (y, m, d) < (cd.year(), cd.month(), cd.day())
+                            2 if s.len() == 2 => {
+                                if let (Some(y), Some(m)) = (year, month) {
+                                    if let Ok(d) = s.parse::<u32>() {
+                                        if (1..=31).contains(&d)
+                                            && (y, m, d) < (cd.year(), cd.month(), cd.day())
                                             && stale_dir()
                                         {
                                             continue;
@@ -1540,13 +1540,15 @@ impl SessionManager {
         targets: Option<&[Id]>,
     ) -> Result<Vec<Id>> {
         let sessions = self.live_agent_sessions(ws).await?;
-        let mut hit = Vec::new();
+        let target_set: Option<std::collections::HashSet<&Id>> =
+            targets.map(|ids| ids.iter().collect());
+        let mut hit = Vec::with_capacity(sessions.len());
         for s in sessions {
             let live = matches!(
                 s.status,
                 SessionStatus::Running | SessionStatus::Working | SessionStatus::Idle
             );
-            let targeted = targets.is_none_or(|ids| ids.iter().any(|t| t == &s.id));
+            let targeted = target_set.as_ref().is_none_or(|ids| ids.contains(&s.id));
             if s.kind == SessionKind::Agent && live && targeted {
                 if let Err(e) = self.submit_text(&s.id, text).await {
                     tracing::warn!(session = %s.id, "broadcast failed: {e}");
@@ -2035,12 +2037,13 @@ impl SessionManager {
                 "an agent may only open sessions at an absolute folder".into(),
             ));
         }
-        let want = std::fs::canonicalize(want)
+        let want = tokio::fs::canonicalize(want)
+            .await
             .map_err(|_| Error::Forbidden(format!("an agent may not open a session in {cwd}")))?;
-        let mut bases: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from(&ws.root_path)];
+        let mut raw_bases: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from(&ws.root_path)];
         if let Ok(own) = self.get(caller).await {
             if !own.cwd.trim().is_empty() {
-                bases.push(std::path::PathBuf::from(own.cwd));
+                raw_bases.push(std::path::PathBuf::from(own.cwd));
             }
         }
         // A registered repo may live outside the workspace root (sweep
@@ -2049,13 +2052,17 @@ impl SessionManager {
             .list_repos(&ws.id)
             .await
         {
-            Ok(repos) => bases.extend(repos.into_iter().map(|r| std::path::PathBuf::from(r.path))),
+            Ok(repos) => {
+                raw_bases.extend(repos.into_iter().map(|r| std::path::PathBuf::from(r.path)))
+            }
             Err(e) => tracing::warn!(workspace = %ws.id, "agent cwd check: list repos: {e}"),
         }
-        let bases: Vec<std::path::PathBuf> = bases
-            .iter()
-            .filter_map(|b| std::fs::canonicalize(b).ok())
-            .collect();
+        let mut bases: Vec<std::path::PathBuf> = Vec::with_capacity(raw_bases.len());
+        for b in &raw_bases {
+            if let Ok(canon) = tokio::fs::canonicalize(b).await {
+                bases.push(canon);
+            }
+        }
         if bases.iter().any(|b| want.starts_with(b)) {
             return Ok(());
         }
@@ -2267,7 +2274,7 @@ impl SessionManager {
 
         // The cwd must exist (a missing dir makes the child fall back to
         // $HOME) and agent CLIs should already trust the workspace folder.
-        let _ = std::fs::create_dir_all(&session.cwd);
+        let _ = tokio::fs::create_dir_all(&session.cwd).await;
         let ide_env = if session.kind == SessionKind::Agent {
             let trust_fut = async {
                 if account.is_none() {
@@ -5239,7 +5246,7 @@ impl SessionManager {
         if let Some(rx) = retired {
             await_retired_exit(id, rx).await;
         }
-        let _ = std::fs::create_dir_all(&session.cwd);
+        let _ = tokio::fs::create_dir_all(&session.cwd).await;
         let ide_env = if session.kind == SessionKind::Agent {
             let trust_fut = async {
                 if account.is_none() {
@@ -5870,9 +5877,9 @@ async fn revoke_session_credentials(
     owner: &Id,
     session_id: &Id,
 ) -> Result<()> {
-    let _ = std::fs::remove_file(codex_creds_path(session_id));
-    let _ = std::fs::remove_file(pi_mcp_extension_path(session_id));
-    let _ = std::fs::remove_file(runtime_spawn::claude_mcp_config_path(session_id));
+    let _ = tokio::fs::remove_file(codex_creds_path(session_id)).await;
+    let _ = tokio::fs::remove_file(pi_mcp_extension_path(session_id)).await;
+    let _ = tokio::fs::remove_file(runtime_spawn::claude_mcp_config_path(session_id)).await;
     remove_codex_server_env_files(session_id).await;
     if let Some(auth) = auth {
         auth.revoke_session_tokens(owner, session_id).await?;

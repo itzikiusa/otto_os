@@ -137,10 +137,14 @@
     return null;
   });
 
+  let jumpRaf = 0;
+  $effect(() => () => { if (jumpRaf) { cancelAnimationFrame(jumpRaf); jumpRaf = 0; } });
   function jumpToStep(id: string): void {
     foldOpen = true;
     onselect(id, null);
-    requestAnimationFrame(() => {
+    if (jumpRaf) cancelAnimationFrame(jumpRaf);
+    jumpRaf = requestAnimationFrame(() => {
+      jumpRaf = 0;
       listEl?.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest', behavior: scrollBehavior() });
     });
   }
@@ -154,9 +158,10 @@
       listEl.querySelector<HTMLElement>('[aria-current="true"]');
     if (!target) return;
     scrolledFor = id;
-    requestAnimationFrame(() => {
-      target.scrollIntoView({ block: 'nearest', behavior: scrollBehavior() });
+    const raf = requestAnimationFrame(() => {
+      if (target.isConnected) target.scrollIntoView({ block: 'nearest', behavior: scrollBehavior() });
     });
+    return () => cancelAnimationFrame(raf);
   });
 
   function roundGlyph(status: LoopRoundStep['status']): StepGlyph {

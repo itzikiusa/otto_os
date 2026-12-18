@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 import { canonicalRoot, disambiguateRepoNames, uniqueCanonicalRoots } from './scopeReconcile.ts';
 import type {
   SecurityCheck,
@@ -436,7 +437,7 @@ export function countActiveSecondaryFilters(filters: SecurityFilterState): numbe
   return count;
 }
 
-const secCollator = new Intl.Collator();
+const secCollator = getCollator();
 
 export function buildScannedScopeSummary(
   detail: SecurityScanDetail | null,

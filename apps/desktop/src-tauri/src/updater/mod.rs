@@ -472,10 +472,7 @@ fn load_prefs(path: &Path) -> Prefs {
 }
 
 fn save_prefs(path: &Path, prefs: &Prefs) {
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, serde_json::to_vec_pretty(prefs).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let _ = crate::fs_atomic::write_atomic_json_pretty(path, prefs, None);
 }
 
 /// `plugins.updater` of tauri.conf.json: the plugin reads `pubkey` from it;

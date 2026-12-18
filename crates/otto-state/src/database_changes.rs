@@ -169,7 +169,12 @@ impl DatabaseChangesRepo {
     }
     pub async fn get(&self, id: &str) -> Result<DatabaseChange> {
         from_row(
-            sqlx::query("SELECT * FROM database_changes WHERE id=?")
+            sqlx::query(
+            "SELECT id, author_id, real_author_id, title, description, script, targets_json, \
+                    revision, status, content_hash, executor_id, validation_json, approved_by, \
+                    approved_real_by, approval_hash, cancellation_requested, created_at, updated_at \
+             FROM database_changes WHERE id=?",
+        )
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await
@@ -178,7 +183,12 @@ impl DatabaseChangesRepo {
         )
     }
     pub async fn list(&self, before: Option<&str>) -> Result<Vec<DatabaseChange>> {
-        let rows=sqlx::query("SELECT * FROM database_changes WHERE (? IS NULL OR created_at<?) ORDER BY created_at DESC,id DESC LIMIT 100")
+        let rows = sqlx::query(
+            "SELECT id, author_id, real_author_id, title, description, script, targets_json, \
+                    revision, status, content_hash, executor_id, validation_json, approved_by, \
+                    approved_real_by, approval_hash, cancellation_requested, created_at, updated_at \
+             FROM database_changes WHERE (? IS NULL OR created_at<?) ORDER BY created_at DESC,id DESC LIMIT 100",
+        )
             .bind(before).bind(before).fetch_all(&self.pool).await.map_err(db)?;
         rows.into_iter().map(from_row).collect()
     }
@@ -526,7 +536,7 @@ impl DatabaseChangesRepo {
         Ok(n)
     }
     pub async fn history(&self, id: &str) -> Result<Vec<ChangeEvent>> {
-        sqlx::query("SELECT * FROM database_change_events WHERE change_id=? ORDER BY created_at,id LIMIT 500").bind(id).fetch_all(&self.pool).await.map_err(db)?.into_iter().map(|r|Ok(ChangeEvent{id:r.get("id"),revision:r.get("revision"),action:r.get("action"),actor_id:r.get("actor_id"),real_actor_id:r.get("real_actor_id"),data:decode(r.get("data_json"))?,created_at:r.get("created_at")})).collect()
+        sqlx::query("SELECT id, revision, action, actor_id, real_actor_id, data_json, created_at FROM database_change_events WHERE change_id=? ORDER BY created_at,id LIMIT 500").bind(id).fetch_all(&self.pool).await.map_err(db)?.into_iter().map(|r|Ok(ChangeEvent{id:r.get("id"),revision:r.get("revision"),action:r.get("action"),actor_id:r.get("actor_id"),real_actor_id:r.get("real_actor_id"),data:decode(r.get("data_json"))?,created_at:r.get("created_at")})).collect()
     }
 }
 #[cfg(test)]

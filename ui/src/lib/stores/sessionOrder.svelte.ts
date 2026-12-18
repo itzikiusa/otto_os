@@ -3,6 +3,7 @@
 // unchanged; the first drag implies "Manual" and seeds the order from the list
 // AS RENDERED so nothing jumps. Persisted per workspace (winKey-namespaced).
 export * from './sessionOrder';
+import { safeJsonParse } from '../safeJson';
 import { winKey } from '../win';
 import type { Id } from '../api/types';
 import { LS_SESSION_ORDER, reorder, type OrderMode } from './sessionOrder';
@@ -19,7 +20,7 @@ class SessionOrderStore {
     let order: Id[] = [];
     try {
       const raw = localStorage.getItem(winKey(LS_SESSION_ORDER + wsKey));
-      const o = raw ? (JSON.parse(raw) as { mode?: unknown; order?: unknown } | null) : null;
+      const o = safeJsonParse<{ mode?: unknown; order?: unknown } | null>(raw, null);
       if (o && (o.mode === 'recent' || o.mode === 'manual' || o.mode === 'tokens') && Array.isArray(o.order)) {
         mode = o.mode;
         order = o.order.filter((x): x is Id => typeof x === 'string');

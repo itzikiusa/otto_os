@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { announce, focusAppContent } from '../../../lib/announce.svelte';
+  import { announce, focusAppContent } from '../../../lib/announce.svelte'; import { formatNumber } from '../../../lib/intlCache';
   // Remote live browser: daemon-owned Chromium streamed over WS /ws/browser/{tab_id}/live.
   // Pure logic lives in geometry.ts, keys.ts, throttle.ts, connection.ts, protocol.ts, approvalFlow.ts, approvalFacts.ts.
   // Keyboard model: a visually-hidden <textarea> is the focus sink so IME
@@ -75,7 +75,7 @@
   /** Per-frame meter updates land here (plain — not reactive); the 1 s clock
    *  publishes them to `meter`, so a frame writes no reactive state. */
   let meterLive = EMPTY_METER;
-  let session = $state<BrowserLiveSession | null>(null);
+  let session = $state.raw<BrowserLiveSession | null>(null);
   let cursor = $state('default');
   let kbdFocused = $state(false);
   /** Watch-only: this viewer lacks Edit (the daemon said `forbidden`). */
@@ -84,7 +84,7 @@
   let tookOverFromAgent = $state(false);
   let banner = $state<{ tone: 'warn' | 'info'; text: string; action?: { label: string; run: () => void } } | null>(null);
   let pageDialog = $state<Extract<ServerMsg, { type: 'dialog' }> | null>(null);
-  let approval = $state<{ id: string; title: string; detail: McpApproval | null; resourceType: string | null; bodyPreview: string | null } | null>(null);
+  let approval = $state.raw<{ id: string; title: string; detail: McpApproval | null; resourceType: string | null; bodyPreview: string | null } | null>(null);
   let deciding = $state(false);
   let decideError = $state('');
   let lastEmulationKey = '';
@@ -819,7 +819,7 @@
     if (!text) return;
     if (text.length > PASTE_CAP) {
       text = text.slice(0, PASTE_CAP);
-      toasts.warn('Paste shortened', `Only the first ${PASTE_CAP.toLocaleString()} characters were sent to the page.`);
+      toasts.warn('Paste shortened', `Only the first ${formatNumber(PASTE_CAP)} characters were sent to the page.`);
     }
     act({ type: 'paste', text });
   }

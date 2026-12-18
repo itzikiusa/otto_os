@@ -1,6 +1,7 @@
 // PrList's per-repo preferences (sort, state chip, filters, folded groups)
 // and the Sort / Filters menu items built from them. Kept out of the
 // component so PrList stays a layout file.
+import { safeJsonParseObject } from '../../lib/safeJson.ts';
 import type { PrState } from '../../lib/api/types';
 import type { MenuItem } from '../../lib/contextmenu.svelte';
 import { SORT_LABEL, type CiFilter, type PrSort } from './pr-query';
@@ -39,7 +40,7 @@ const prefsKey = (id: string) => `otto_prlist_prefs_${id}`;
 export function readPrefs(id: string): PrListPrefs {
   try {
     const raw = localStorage.getItem(prefsKey(id));
-    return raw ? { ...DEFAULT_PREFS, ...(JSON.parse(raw) as Partial<PrListPrefs>) } : { ...DEFAULT_PREFS };
+    return raw ? { ...DEFAULT_PREFS, ...safeJsonParseObject<Partial<PrListPrefs>>(raw, {}) } : { ...DEFAULT_PREFS };
   } catch {
     return { ...DEFAULT_PREFS };
   }

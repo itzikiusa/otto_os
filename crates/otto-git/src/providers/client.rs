@@ -329,14 +329,15 @@ fn insert_into(map: &mut HashMap<String, CachedGet>, key: String, entry: CachedG
     }
     let mut total: usize = map.values().map(|e| e.body.len()).sum();
     while !map.is_empty()
-        && (map.len() >= CACHE_MAX_ENTRIES || total + entry.body.len() > CACHE_MAX_BYTES)
+        && (map.len() >= CACHE_MAX_ENTRIES
+            || total.saturating_add(entry.body.len()) > CACHE_MAX_BYTES)
     {
         let oldest = map
             .iter()
             .min_by_key(|(_, e)| e.fetched_at)
             .map(|(k, _)| k.clone());
         match oldest.and_then(|k| map.remove(&k)) {
-            Some(e) => total -= e.body.len(),
+            Some(e) => total = total.saturating_sub(e.body.len()),
             None => break,
         }
     }

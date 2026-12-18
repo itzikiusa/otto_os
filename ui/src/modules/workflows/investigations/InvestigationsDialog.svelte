@@ -1,5 +1,6 @@
 <script module lang="ts">
-  const INV_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  import { getDateTimeFormat } from '../../../lib/intlCache';
+  const INV_FULL_FMT = getDateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
   const fmtInvTime = (t: string | number): string => {
     if (typeof t === 'number' && !Number.isFinite(t)) return '';
     const d = new Date(t);

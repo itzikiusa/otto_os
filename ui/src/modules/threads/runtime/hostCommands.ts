@@ -66,11 +66,12 @@ function prepare(otto: readonly ComposerSlashCommand[], agent: readonly Provider
   const hit = prepared.get(agent);
   if (hit && hit.otto === otto && hit.agentName === agentName && hit.host === host) return hit.p;
   const seen = new Set<string>();
+  const ottoNames = new Set(otto.map((local) => local.name));
   const theirs: ComposerSlashCommand[] = [];
   for (const c of agent) {
     if (!c.name || seen.has(c.name)) continue;
     seen.add(c.name);
-    if (ottoConsumes(c.name, host) || otto.some((local) => local.name === c.name)) continue;
+    if (ottoConsumes(c.name, host) || ottoNames.has(c.name)) continue;
     theirs.push({ name: c.name, description: c.description ?? '', source: 'agent', ...(c.hint ? { hint: c.hint } : {}) });
   }
   const grouped = theirs.length > 0;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParse } from '../../lib/safeJson';
   // Stage-by-stage aggregate pipeline builder (Mongo): pick stages from a
   // menu, fill their bodies (each pre-seeded with a template), reorder /
   // remove them, and watch the `db.<coll>.aggregate([...])` statement take
@@ -99,7 +100,7 @@
     loadedFor = LS_KEY;
     let draft: { collection?: string; stages?: Stage[] } = {};
     try {
-      draft = JSON.parse(localStorage.getItem(LS_KEY) ?? '{}') as typeof draft;
+      draft = safeJsonParse<typeof draft>(localStorage.getItem(LS_KEY), {});
     } catch {
       /* corrupt draft → start empty */
     }

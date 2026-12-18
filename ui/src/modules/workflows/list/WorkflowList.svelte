@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   import { onMount, tick, untrack } from 'svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -100,7 +101,7 @@
       const button = rowFor(rows[idx].id);
       button?.focus({ preventScroll: true });
       button?.scrollIntoView({ block: 'nearest' });
-    } else if (target === searchEl && e.key === 'Enter' && rows.length) {
+    } else if (target === searchEl && e.key === 'Enter' && !isImeComposing(e) && rows.length) {
       e.preventDefault();
       focusId = rows[0].id;
       onopen(rows[0]);

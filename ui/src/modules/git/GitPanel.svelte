@@ -47,12 +47,15 @@
     }
   }
 
+  let branchMenuReqId = 0;
   async function openBranchMenu(e: MouseEvent): Promise<void> {
     const repo = git.primary;
     if (!repo || switching) return;
+    const reqId = ++branchMenuReqId;
     const anchor = e.currentTarget as HTMLElement;
     const currentBranch = status?.branch ?? '';
     const refs = await git.refs(repo.id);
+    if (reqId !== branchMenuReqId || git.primary?.id !== repo.id || !anchor.isConnected) return;
     const local = refs.refs?.local ?? [];
     if (!local.length) {
       ctxMenu.showAt(anchor, [

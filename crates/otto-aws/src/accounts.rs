@@ -1351,7 +1351,9 @@ impl AwsService {
         };
         let identity = sts.2.as_ref().and_then(parse_identity);
         if let Some(i) = &identity {
-            let _ = self.repo.set_identity(id, &serde_json::to_value(i)?).await;
+            if let Err(e) = self.repo.set_identity(id, &serde_json::to_value(i)?).await {
+                tracing::warn!(account_id = %id, error = %e, "failed to persist AWS caller identity");
+            }
         }
         let perms = AwsPermissions {
             checked_at: Utc::now(),

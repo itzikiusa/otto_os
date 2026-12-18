@@ -195,15 +195,18 @@ fn probe_fs_posture(
                 .count()
         })
         .unwrap_or(0);
+    #[derive(serde::Deserialize)]
+    struct PluginManifestCaps {
+        capabilities: Option<Vec<String>>,
+    }
     let mut unrestricted_plugins = Vec::new();
     let mut jira_cred_plugins = Vec::new();
     for (slug, src) in plugin_sources {
         let manifest_path = std::path::Path::new(src).join("otto-plugin.json");
         let caps = std::fs::read_to_string(&manifest_path)
             .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.get("capabilities").cloned())
-            .and_then(|c| serde_json::from_value::<Vec<String>>(c).ok());
+            .and_then(|raw| serde_json::from_str::<PluginManifestCaps>(&raw).ok())
+            .and_then(|m| m.capabilities);
         match caps {
             None => unrestricted_plugins.push(slug.clone()),
             Some(list) => {

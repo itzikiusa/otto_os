@@ -32,14 +32,13 @@ restart. To try preview builds, turn on **Settings → Updates → Include relea
 candidates**. See the [update guide](docs/features/updates.md) for what happens
 to running sessions.
 
-### What's new in 0.8.3
+### What's new in 0.8.4
 
-- **Accurate "Only Otto" usage tracking.** Antigravity subagent/swarm sessions and nested Codex runs launched from Otto sessions (such as Claude-initiated Codex reviews or shell runs) are now durably linked to their parent Otto session and counted under **Only Otto** usage.
-- **MCP Code Mode & task-based tool search.** Sessions can discover tools on demand with everyday wording, abbreviations, or `|` alternatives and run bounded multi-call programs under per-operation permissions and window-control consent.
-- **IDE Security across 1,288 frameworks.** Local zero-AI static verification now covers 10 language ecosystems with 110+ framework definitions per language in `GET /ide/projects/{id}/security` and the IDE Security panel.
-- **Broad performance & reliability hardening.** Hundreds of verified optimizations and fixes across the Rust daemon, SQLite indexes, macOS desktop shell, and Svelte 5 UI — faster capability and cluster loads, non-blocking window persistence, tighter RBAC/path/webhook/TLS confinement, and cleaner async UI state handling.
+- **Next-generation local Security Scanner.** Adds native GitHub Actions CI/CD scanning, native Dockerfile/Kubernetes/Terraform IaC scanning (100% F1 in 4.2 ms), a 19-rule zero-leak secret detector, expanded polyglot AST SAST rules (including Rust & TS Prototype Pollution/ReDoS/JWT/Python SSTI), 6-ecosystem lockfile dependency chains with direct-parent upgrade guidance, polyglot call-graph reachability, `osv-scanner`/`cargo-audit`/`grype` adapters, transitive multi-engine consensus, `.ottoignore`/`.snyk` expiry policies, and SARIF v2.1.0 round-trip parity.
+- **Full-application performance overhaul (5 iterations, 2,655 verified improvements).** Major algorithmic and I/O speedups across all 57 Rust crates, SQLite schema/queries (`0307`–`0310` with 50 redundant B-trees dropped), Tauri desktop, and all 38 Svelte 5 UI modules — including pooled HTTP clients, hoisted `LazyLock<Regex>`, streaming parsers, cached `Intl`/`RegExp` helpers, and 315 audited `$state.raw` collections.
+- **Broad reliability, security, and UI correctness hardening (5 iterations, 2,044 verified fixes).** Unified symlink-safe atomic persistence (`0o600` preserved from creation), bounded HTTP body caps, CLI `--` & process-group guards, UTF-8/overflow/mutex hardening, zoom-safe viewport clamping, IME composition guards, and zero raw `JSON.parse()` calls left in `ui/src/`.
 
-Read the [0.8.3 release notes](CHANGELOG.md#whats-new-in-083) or browse the [full changelog](CHANGELOG.md).
+Read the [0.8.4 release notes](CHANGELOG.md#whats-new-in-084) or browse the [full changelog](CHANGELOG.md).
 
 ## Your first workspace
 

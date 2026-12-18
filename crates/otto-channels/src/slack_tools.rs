@@ -270,16 +270,17 @@ pub async fn bind_write(
                     "Slack returned an invalid member ID.".into(),
                 ));
             }
-            bound.display.push_str(&format!(
+            use std::fmt::Write as _;
+            let _ = write!(
+                bound.display,
                 "Direct message to {} (@{}, {}). ",
                 user.name, user.handle, user.id
-            ));
+            );
             bound.arguments["channel"] = json!(user.id);
         }
         (Target::Member(id), _) => {
-            bound
-                .display
-                .push_str(&format!("Direct message to Slack member {id}. "));
+            use std::fmt::Write as _;
+            let _ = write!(bound.display, "Direct message to Slack member {id}. ");
             bound.arguments["channel"] = json!(id);
         }
         (Target::Name(_), Some(api)) if resolve_channel => {
@@ -292,9 +293,8 @@ pub async fn bind_write(
                     "Slack returned an invalid channel ID.".into(),
                 ));
             }
-            bound
-                .display
-                .push_str(&format!("Slack channel {channel} ({id}). "));
+            use std::fmt::Write as _;
+            let _ = write!(bound.display, "Slack channel {channel} ({id}). ");
             bound.arguments["channel"] = json!(id);
             bound.bot_channel_id = (!personal).then_some(id);
         }
@@ -458,7 +458,12 @@ async fn me_test(
         match store::retest(s.secrets(), &base, &user.0.id, &team_id).await {
             Ok(me) => json!({"ok": true, "team": SlackMeView::from(me)}),
             Err(Error::NotFound(m)) => return Err(Error::NotFound(m).into()),
-            Err(e) => json!({"ok": false, "error": e.to_string()}),
+            Err(e) => {
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(team_id = %team_id, error = %e, "slack me_test internal error");
+                }
+                json!({"ok": false, "error": e.public_message()})
+            }
         },
     ))
 }

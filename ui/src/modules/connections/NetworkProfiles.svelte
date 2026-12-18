@@ -13,7 +13,7 @@
   let connectionsError = $state<string | null>(null);
   let attempt = $state(0);
   let busy = $state(false);
-  let editing = $state<NetworkProfile | null>(null);
+  let editing = $state.raw<NetworkProfile | null>(null);
   let name = $state('');
   let sshId = $state('');
   let nextEpId = 1;

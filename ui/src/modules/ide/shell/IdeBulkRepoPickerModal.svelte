@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
   // Multi-repo folder picker for creating Named Multi-Repo IDE Projects (e.g. 30+ Go or
   // Java microservices under `~`) or bulk-attaching sibling repositories in one step.
   import { onDestroy, untrack } from 'svelte';
@@ -316,7 +317,7 @@
           bind:value={draft.parentInput}
           oninput={onDirectoryInput}
           onblur={() => { if (resolvedParent) draft.parentInput = resolvedParent; }}
-          onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void loadDirectory(draft.parentInput); } }}
+          onkeydown={(e) => { if (e.key === 'Enter' && !isImeComposing(e)) { e.preventDefault(); void loadDirectory(draft.parentInput); } }}
           data-testid="ide-bulk-parent-input"
         />
         {#if parentOfParent}

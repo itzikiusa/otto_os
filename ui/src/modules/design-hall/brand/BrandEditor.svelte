@@ -2,7 +2,7 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { plural } from '../../../lib/plural';
-  import { loadErrorText } from '../../../lib/loadError';
+  import { loadErrorText } from '../../../lib/loadError'; import { safeJsonParseObject } from '../../../lib/safeJson';
   // Brand Kit editor (`#/design/brand/<id>`): one `otto-brand/1` kit.
   //
   //   left  — Colors (live contrast) · Typography · Spacing & radius · Logos ·
@@ -75,9 +75,9 @@
   // ── Load ──────────────────────────────────────────────────────────────────
   let phase = $state<'loading' | 'ready' | 'error' | 'gone' | 'invalid'>('loading');
   let loadError = $state<string | null>(null);
-  let artifact = $state<DesignArtifact | null>(null);
-  let head = $state<DesignVersion | null>(null);
-  let approved = $state<DesignVersion | null>(null);
+  let artifact = $state.raw<DesignArtifact | null>(null);
+  let head = $state.raw<DesignVersion | null>(null);
+  let approved = $state.raw<DesignVersion | null>(null);
   /** The saved kit, normalized + serialized (what "dirty" compares with). */
   let baseText = $state('');
   let baseVersionId = $state<string | null>(null);
@@ -172,7 +172,7 @@
   const needsApproval = $derived(!!head && !!artifact && head.id !== artifact.approved_version_id);
 
   // ── Used in (a plain impact listing) ──────────────────────────────────────
-  let usage = $state<BrandImpactResp | null>(null);
+  let usage = $state.raw<BrandImpactResp | null>(null);
   let usageLoading = $state(false);
   let usageError = $state<string | null>(null);
   let usageTimer: ReturnType<typeof setTimeout> | null = null;
@@ -215,7 +215,7 @@
   const kitRules = $derived(rulesForKit(rules, doc));
 
   // ── Live impact of the unsaved changes (debounced) ────────────────────────
-  let draftImpact = $state<BrandImpactResp | null>(null);
+  let draftImpact = $state.raw<BrandImpactResp | null>(null);
   let impactFor = $state('');
   let impactLoading = $state(false);
   let impactError = $state<string | null>(null);
@@ -228,7 +228,8 @@
     impactLoading = true;
     impactError = null;
     try {
-      const r = await brandImpact(id, JSON.parse(text) as BrandDoc, c.signal);
+      const parsed = safeJsonParseObject<BrandDoc | null>(text, null); if (!parsed) return;
+      const r = await brandImpact(id, parsed, c.signal);
       if (c.signal.aborted) return;
       draftImpact = r;
       impactFor = text;

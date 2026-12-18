@@ -34,7 +34,7 @@
   const VAR_CAP = 100;
   let loadingRefs = $state<Record<number, boolean>>({});
   let showAll = $state<Record<string, boolean>>({});
-  let viewing = $state<{ name: string; value: string } | null>(null);
+  let viewing = $state.raw<{ name: string; value: string } | null>(null);
   let editingPath = $state<string | null>(null);
   let editingDraft = $state('');
   let editingBusy = $state(false);

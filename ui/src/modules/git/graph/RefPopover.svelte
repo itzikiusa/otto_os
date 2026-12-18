@@ -8,6 +8,7 @@
   import { untrack } from 'svelte';
   import { rowMenu } from '../../../lib/rowMenu';
   import { dialogFocus } from '../../../lib/dialogFocus';
+  import { effectiveCssZoom } from '../../../lib/anchorPlace';
   import { ui } from '../../../lib/stores/ui.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { clampPopover, popoverMaxHeight, type RefMenu, type RefPopover } from './refPopoverState.svelte';
@@ -27,15 +28,23 @@
   let maxH = $state(320);
   $effect(() => {
     const m = menu;
-    x = m.x;
-    y = m.y;
-    maxH = popoverMaxHeight(window.innerHeight, m.y);
-    requestAnimationFrame(() => {
+    const z0 = effectiveCssZoom(el ?? document.documentElement);
+    x = m.x / z0;
+    y = m.y / z0;
+    maxH = popoverMaxHeight(window.innerHeight / z0, m.y / z0);
+    const raf = requestAnimationFrame(() => {
       if (!el || pop.menu !== m) return;
-      const at = clampPopover(m, { w: el.offsetWidth, h: el.offsetHeight }, { w: window.innerWidth, h: window.innerHeight });
+      const z = effectiveCssZoom(el);
+      maxH = popoverMaxHeight(window.innerHeight / z, m.y / z);
+      const at = clampPopover(
+        { x: m.x / z, y: m.y / z },
+        { w: el.offsetWidth, h: el.offsetHeight },
+        { w: window.innerWidth / z, h: window.innerHeight / z },
+      );
       x = at.x;
       y = at.y;
     });
+    return () => cancelAnimationFrame(raf);
   });
 
   // A modal surface: the shell's global shortcuts stand down while it's open.

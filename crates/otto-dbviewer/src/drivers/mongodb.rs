@@ -144,12 +144,15 @@ impl Driver for MongoDriver {
         let client = match self.connect(cfg).await {
             Ok(c) => c,
             Err(e) => {
+                if matches!(e, otto_core::Error::Internal(_)) {
+                    tracing::error!(error = %e, "mongodb connection test internal error");
+                }
                 return Ok(TestResult {
                     ok: false,
                     latency_ms: None,
-                    message: e.to_string(),
+                    message: e.public_message(),
                     server_version: None,
-                })
+                });
             }
         };
 
@@ -181,7 +184,7 @@ impl Driver for MongoDriver {
             Err(e) => Ok(TestResult {
                 ok: false,
                 latency_ms: None,
-                message: e.to_string(),
+                message: crate::errors::mongo_message(&e),
                 server_version: None,
             }),
         }
@@ -996,7 +999,10 @@ impl MongoDriver {
                     results.push(r);
                 }
                 Err(e) => {
-                    results.push(types::errored_batch_entry(preview, e.to_string()));
+                    if matches!(e, otto_core::Error::Internal(_)) {
+                        tracing::error!(error = %e, "mongodb batch query internal error");
+                    }
+                    results.push(types::errored_batch_entry(preview, e.public_message()));
                     if !req.continue_on_error {
                         break;
                     }
@@ -1076,7 +1082,7 @@ impl MongoDriver {
                 let field = parsed
                     .distinct_field
                     .as_deref()
-                    .expect("validated distinct field");
+                    .ok_or_else(|| Error::Invalid("distinct field is required".into()))?;
                 let mut opts = mongodb::options::DistinctOptions::default();
                 opts.max_time = max_time_ms.map(|ms| std::time::Duration::from_millis(ms as u64));
                 opts.comment = comment_bson;
@@ -1273,8 +1279,11 @@ impl MongoDriver {
                     return Err(types::invalid("insert requires at least one document"));
                 }
                 let n = if matches!(parsed.op, MongoOp::InsertOne) {
+                    let Some(first) = docs.into_iter().next() else {
+                        return Err(types::invalid("insert requires at least one document"));
+                    };
                     write_with_timeout(max_time_ms, async {
-                        coll.insert_one(docs.into_iter().next().unwrap())
+                        coll.insert_one(first)
                             .optional(comment_bson.clone(), |a, c| a.comment(c))
                             .await
                     })
@@ -2176,13 +2185,18 @@ async fn drain_script_pipe(
 
 /// Percent-encode a URI userinfo component (RFC 3986: unreserved bytes kept).
 fn pct(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
                 out.push(b as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
         }
     }
     out
@@ -2275,10 +2289,12 @@ fn mongosh_script_prelude(uri: &str, database: Option<&str>) -> String {
     // Switching after the connect keeps the URI's own auth database: rewriting the URI path would
     // change the default authSource of a conn_string that does not name one.
     if let Some(database) = database.map(str::trim).filter(|d| !d.is_empty()) {
-        prelude.push_str(&format!(
-            "db = db.getSiblingDB({});\n",
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            prelude,
+            "db = db.getSiblingDB({});",
             Value::String(database.to_string())
-        ));
+        );
     }
     prelude
 }
@@ -3801,8 +3817,9 @@ fn grid_json_len(value: &impl serde::Serialize) -> usize {
         }
     }
     let mut counter = Counter(0);
-    serde_json::to_writer(&mut counter, value)
-        .expect("JSON grid values serialize to a counting writer");
+    if serde_json::to_writer(&mut counter, value).is_err() {
+        return 0;
+    }
     counter.0
 }
 /// The overflow column for keys beyond [`MAX_DOC_COLUMNS`]. `$`-prefixed so it

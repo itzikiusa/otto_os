@@ -3,6 +3,7 @@
 // regressions stand out immediately without noisy key-order churn.
 
 import { formatResponseTextSize } from './responseKind.ts';
+import { safeJsonParseResult } from '../../lib/safeJson.ts';
 
 export interface ResponseSnapshot {
   status: number;
@@ -65,11 +66,8 @@ function parseJsonLossless(src: string): JsonNode | null {
           i++;
         }
       } else if (c === '"') {
-        try {
-          return JSON.parse(src.slice(start, i)) as string;
-        } catch {
-          return null;
-        }
+        const parsed = safeJsonParseResult<string>(src.slice(start, i));
+        return parsed.ok ? parsed.value : null;
       } else if (c.charCodeAt(0) < 0x20) {
         return null;
       }

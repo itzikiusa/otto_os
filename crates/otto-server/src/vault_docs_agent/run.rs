@@ -49,14 +49,16 @@ pub(super) async fn run_docs(
     // this pre-created temp file; parsed tolerantly, with a before/after diff
     // of note paths under target_dir as the fallback.
     let results_path = std::env::temp_dir().join(format!("otto-vaultdocs-{run_id}.json"));
-    let _ = std::fs::write(&results_path, "");
+    if let Err(e) = tokio::fs::write(&results_path, "").await {
+        tracing::warn!(run_id = %run_id, path = %results_path.display(), error = %e, "vault_docs: seed results file failed");
+    }
     let results_str = results_path.to_string_lossy().to_string();
 
-    // Pre-trust every distinct provider on the vault root (mirrors product_run)
-    // so no session stalls on the interactive "trust this folder?" prompt.
+    // Pre-trust every distinct provider on the vault root off the async worker
+    // (mirrors product_run) so no session stalls on "trust this folder?".
     {
         let mut trusted = HashSet::<String>::new();
-        for p in writers
+        let providers: Vec<String> = writers
             .iter()
             .map(|w| w.provider.clone())
             .chain(std::iter::once(summarizer.provider.clone()))
@@ -66,11 +68,15 @@ pub(super) async fn run_docs(
                     .iter()
                     .map(|reviewer| reviewer.provider.clone()),
             )
-        {
-            if trusted.insert(p.clone()) {
-                otto_sessions::trust::ensure_trusted(&p, &vault.root_path);
+            .filter(|p| trusted.insert(p.clone()))
+            .collect();
+        let root = vault.root_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for p in providers {
+                otto_sessions::trust::ensure_trusted(&p, &root);
             }
-        }
+        })
+        .await;
     }
 
     // Baseline note-path snapshot under target_dir (the `written` fallback).
@@ -163,7 +169,7 @@ pub(super) async fn run_docs(
     if cancel.load(Ordering::Relaxed) {
         finish_run(&reg, &run_id, "cancelled", None);
         finalize_run(&reg, &repo, &run_id).await;
-        let _ = std::fs::remove_file(&results_path);
+        let _ = tokio::fs::remove_file(&results_path).await;
         return;
     }
 
@@ -174,31 +180,36 @@ pub(super) async fn run_docs(
         let written = resolve_written(&results_path, &before, &after, &target_dir);
         with_run(&reg, &run_id, |r| r.written = written);
         if any_ok {
-            let author_sid = super::lock_ok(&reg)
-                .get(&run_id)
-                .and_then(|entry| entry.run.agents.first()?.session_id.clone());
-            complete_review_or_finish(
-                &ctx,
-                &ws,
-                &user,
-                &vault,
-                &reg,
-                &repo,
-                &run_id,
-                &prompt,
-                &target_dir,
-                &writers[0],
-                author_sid,
-                skill_bundle.clone(),
-                Arc::clone(&cancel),
-                Arc::clone(&retries),
-            )
-            .await;
+            if let Some(primary_writer) = writers.first() {
+                let author_sid = super::lock_ok(&reg)
+                    .get(&run_id)
+                    .and_then(|entry| entry.run.agents.first()?.session_id.clone());
+                complete_review_or_finish(
+                    &ctx,
+                    &ws,
+                    &user,
+                    &vault,
+                    &reg,
+                    &repo,
+                    &run_id,
+                    &prompt,
+                    &target_dir,
+                    primary_writer,
+                    author_sid,
+                    skill_bundle.clone(),
+                    Arc::clone(&cancel),
+                    Arc::clone(&retries),
+                )
+                .await;
+            } else {
+                finish_run(&reg, &run_id, "error", Some("no writer configured".into()));
+                finalize_run(&reg, &repo, &run_id).await;
+            }
         } else {
             finish_run(&reg, &run_id, "error", Some("writer agent failed".into()));
             finalize_run(&reg, &repo, &run_id).await;
         }
-        let _ = std::fs::remove_file(&results_path);
+        let _ = tokio::fs::remove_file(&results_path).await;
         return;
     }
 
@@ -238,13 +249,13 @@ pub(super) async fn run_docs(
             Some("all writer agents failed".into()),
         );
         finalize_run(&reg, &repo, &run_id).await;
-        let _ = std::fs::remove_file(&results_path);
+        let _ = tokio::fs::remove_file(&results_path).await;
         return;
     }
     if cancel.load(Ordering::Relaxed) {
         finish_run(&reg, &run_id, "cancelled", None);
         finalize_run(&reg, &repo, &run_id).await;
-        let _ = std::fs::remove_file(&results_path);
+        let _ = tokio::fs::remove_file(&results_path).await;
         return;
     }
 
@@ -307,8 +318,8 @@ pub(super) async fn run_docs(
             .join("_drafts")
             .join(format!("docs-run-{run8}"));
         let trash = std::path::Path::new(&vault.root_path).join(".trash");
-        let _ = std::fs::create_dir_all(&trash);
-        let _ = std::fs::rename(&src, trash.join(format!("docs-run-{run8}")));
+        let _ = tokio::fs::create_dir_all(&trash).await;
+        let _ = tokio::fs::rename(&src, trash.join(format!("docs-run-{run8}"))).await;
     }
     let _ = ctx.vault.scan(vault.id).await;
 
@@ -348,5 +359,5 @@ pub(super) async fn run_docs(
     if sum_err.is_some() {
         finalize_run(&reg, &repo, &run_id).await;
     }
-    let _ = std::fs::remove_file(&results_path);
+    let _ = tokio::fs::remove_file(&results_path).await;
 }

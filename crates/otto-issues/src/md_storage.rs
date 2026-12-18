@@ -271,10 +271,12 @@ impl Emit {
                 } else {
                     "incomplete"
                 };
-                out.push_str(&format!(
+                use std::fmt::Write as _;
+                let _ = write!(
+                    out,
                     "<ac:task><ac:task-id>{}</ac:task-id><ac:task-status>{status}</ac:task-status><ac:task-body>",
                     self.tasks
-                ));
+                );
                 self.item_body(&it.blocks, None, out);
                 out.push_str("</ac:task-body></ac:task>");
             }
@@ -285,7 +287,8 @@ impl Emit {
             if list.start == 1 {
                 out.push_str("<ol>");
             } else {
-                out.push_str(&format!("<ol start=\"{}\">", list.start));
+                use std::fmt::Write as _;
+                let _ = write!(out, "<ol start=\"{}\">", list.start);
             }
         } else {
             out.push_str("<ul>");

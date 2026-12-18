@@ -46,7 +46,16 @@ fn remember_bucket_region(t: &Target, bucket: &str, region: &str) {
     if guard.len() >= BUCKET_REGION_MAX && !guard.contains_key(&key) {
         guard.retain(|_, (at, _)| at.elapsed() < BUCKET_REGION_TTL);
         if guard.len() >= BUCKET_REGION_MAX {
-            guard.clear();
+            let evict_n = (BUCKET_REGION_MAX / 8).max(1).min(guard.len());
+            let mut by_age: Vec<((String, String), Instant)> =
+                guard.iter().map(|(k, (at, _))| (k.clone(), *at)).collect();
+            if by_age.len() > evict_n {
+                by_age.select_nth_unstable_by_key(evict_n, |(_, at)| *at);
+                by_age.truncate(evict_n);
+            }
+            for (k, _) in by_age {
+                guard.remove(&k);
+            }
         }
     }
     guard.insert(key, (Instant::now(), region.to_string()));
@@ -78,19 +87,20 @@ fn normalize_epoch_field(obj: &mut serde_json::Map<String, Value>, key: &str) {
 
 /// Encode each `/`-delimited segment of an S3 key without encoding the slashes.
 fn encode_s3_key(prefix: &str, key: &str) -> String {
-    if key.is_empty() {
-        return if prefix.is_empty() {
-            "/".to_string()
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(prefix.len() + 1 + key.len());
+    out.push_str(prefix);
+    out.push('/');
+    for b in key.bytes() {
+        if b == b'/' || b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
         } else {
-            format!("{prefix}/")
-        };
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
     }
-    let encoded: String = key.split('/').map(form_enc).collect::<Vec<_>>().join("/");
-    if prefix.is_empty() {
-        format!("/{encoded}")
-    } else {
-        format!("{prefix}/{encoded}")
-    }
+    out
 }
 
 /// Build `(host, path_prefix)` for an S3 bucket (virtual-hosted for non-dotted

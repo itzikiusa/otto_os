@@ -1036,6 +1036,7 @@ mod tests {
             relevance: None,
             mitigation_reason: None,
             reachability: None,
+            suppressions: Vec::new(),
         }
     }
 
@@ -1255,6 +1256,7 @@ mod tests {
             relevance: None,
             mitigation_reason: None,
             reachability: None,
+            suppressions: Vec::new(),
         };
         backfill_legacy_metadata(&mut finding);
         assert_eq!(finding.cve_ids, vec!["CVE-2025-66630"]);

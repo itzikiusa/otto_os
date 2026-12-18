@@ -46,7 +46,6 @@ static OPEN: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 static STORE_LOCK: Mutex<Option<(PathBuf, Store)>> = Mutex::new(None);
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
-static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn with_open<R>(f: impl FnOnce(&mut HashMap<String, String>) -> R) -> R {
     let mut g = OPEN.lock().unwrap_or_else(|p| p.into_inner());
@@ -122,20 +121,9 @@ fn load_store_at(path: &std::path::Path) -> Store {
         .unwrap_or_default()
 }
 
-fn unique_store_tmp(path: &std::path::Path) -> PathBuf {
-    let seq = STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()))
-}
-
 fn save_store_at(path: &std::path::Path, s: &Store) {
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let tmp = unique_store_tmp(path);
-    if fs::write(&tmp, serde_json::to_vec_pretty(s).unwrap_or_default()).is_ok()
-        && fs::rename(&tmp, path).is_err()
-    {
-        let _ = fs::remove_file(&tmp);
+    if let Err(e) = crate::fs_atomic::write_atomic_json_pretty(path, s, None) {
+        eprintln!("popout: save failed: {e}");
     }
 }
 
@@ -144,7 +132,7 @@ fn remember_at(path: &std::path::Path, route: &str, frame: WinFrame) {
     if guard.as_ref().is_none_or(|(p, _)| p != path) {
         *guard = Some((path.to_path_buf(), load_store_at(path)));
     }
-    let (_, s) = guard.as_mut().expect("cached popout store initialized");
+    let (_, s) = guard.get_or_insert_with(|| (path.to_path_buf(), load_store_at(path)));
     s.frames.insert(route.to_string(), frame);
     s.order.retain(|r| r != route);
     s.order.push(route.to_string());
@@ -682,7 +670,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("popouts.json");
 
-        assert_ne!(unique_store_tmp(&path), unique_store_tmp(&path));
+        assert_ne!(
+            crate::fs_atomic::sibling_tmp_path(&path).unwrap(),
+            crate::fs_atomic::sibling_tmp_path(&path).unwrap()
+        );
 
         std::thread::scope(|s| {
             for i in 0..8_u32 {

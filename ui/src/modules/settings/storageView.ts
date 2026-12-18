@@ -1,3 +1,5 @@
+import { safeJsonParseObject } from '../../lib/safeJson.ts';
+import { getNumberFormat } from '../../lib/intlCache.ts';
 // Settings → Storage: the view state that must survive leaving the page, a
 // reload and a restart (which category is open, the window chosen per
 // category, the scroll position), plus the last measurement for this app
@@ -6,7 +8,7 @@ import type { StorageCategory, StorageGone, StorageReport } from '../../lib/api/
 import { formatBytes } from '../../lib/metric-format.ts';
 import { pluralNoun } from '../../lib/plural.ts';
 
-const STORAGE_INT_FMT = new Intl.NumberFormat();
+const STORAGE_INT_FMT = getNumberFormat();
 
 export const STORAGE_VIEW_KEY = 'otto.settings.storage.view';
 /** "Older than" choices, in days. */
@@ -27,9 +29,7 @@ export interface StorageView {
 export function parseStorageView(raw: string | null | undefined): StorageView {
   const view: StorageView = { open: null, days: {}, scroll: 0 };
   try {
-    const v: unknown = JSON.parse(raw ?? '{}');
-    if (!v || typeof v !== 'object' || Array.isArray(v)) return view;
-    const o = v as Record<string, unknown>;
+    const o = safeJsonParseObject<Record<string, unknown>>(raw, {});
     if (typeof o.open === 'string') view.open = o.open;
     if (typeof o.scroll === 'number' && Number.isFinite(o.scroll) && o.scroll > 0) view.scroll = o.scroll;
     if (o.days && typeof o.days === 'object') {

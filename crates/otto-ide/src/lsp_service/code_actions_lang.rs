@@ -216,7 +216,7 @@ pub(super) fn add_language_specific_actions(
             .map(|(n, _, _, _)| n)
     };
     if let Some(name) =
-        fn_name.filter(|n| !n.to_ascii_lowercase().starts_with("test") && n != "main")
+        fn_name.filter(|n| !crate::scratches::starts_with_ascii_ci(n, "test") && n != "main")
     {
         let mut chars = name.chars();
         let cap_name = chars
@@ -327,12 +327,14 @@ pub(super) fn build_doc_comment_action(
     idx: usize,
     content: &str,
 ) -> Option<(String, String)> {
-    let line = lines[idx];
+    let line = *lines.get(idx)?;
     let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
     if idx > 0
-        && ["///", "//", "*/", "#"]
-            .iter()
-            .any(|p| lines[idx - 1].trim().starts_with(p))
+        && lines.get(idx - 1).is_some_and(|prev| {
+            ["///", "//", "*/", "#"]
+                .iter()
+                .any(|p| prev.trim().starts_with(p))
+        })
     {
         return None;
     }

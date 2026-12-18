@@ -296,11 +296,16 @@ pub(crate) fn candidate_go_import_identifiers(import_path: &str) -> Vec<String> 
         return out;
     }
 
-    let last = segs[segs.len() - 1];
-    let is_major_ver =
-        last.len() >= 2 && last.starts_with('v') && last[1..].chars().all(|c| c.is_ascii_digit());
-    let base_seg = if is_major_ver && segs.len() >= 2 {
-        segs[segs.len() - 2]
+    let Some(&last) = segs.last() else {
+        return out;
+    };
+    let is_major_ver = last
+        .strip_prefix('v')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+    let base_seg = if is_major_ver {
+        segs.get(segs.len().saturating_sub(2))
+            .copied()
+            .unwrap_or(last)
     } else {
         last
     };
@@ -309,9 +314,9 @@ pub(crate) fn candidate_go_import_identifiers(import_path: &str) -> Vec<String> 
     let without_dot_ver = match base_seg.rsplit_once('.') {
         Some((stem, ver))
             if !stem.is_empty()
-                && ver.len() >= 2
-                && ver.starts_with('v')
-                && ver[1..].chars().all(|c| c.is_ascii_digit()) =>
+                && ver.strip_prefix('v').is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                }) =>
         {
             stem
         }

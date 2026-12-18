@@ -955,10 +955,9 @@ fn build_attachment_response_with_etag(mime: &str, bytes: Vec<u8>, etag: Option<
     }
 
     builder.body(Body::from(bytes)).unwrap_or_else(|_| {
-        Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(Body::empty())
-            .unwrap()
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        resp
     })
 }
 
@@ -1024,10 +1023,9 @@ async fn get_attachment(
             resp = resp.header(header::ETAG, hv);
         }
         return Ok(resp.body(Body::empty()).unwrap_or_else(|_| {
-            Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .body(Body::empty())
-                .unwrap()
+            let mut r = Response::new(Body::empty());
+            *r.status_mut() = StatusCode::NOT_MODIFIED;
+            r
         }));
     }
     let (mime, bytes) = client.attachment_bytes(&attachment_id).await?;

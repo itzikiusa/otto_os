@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::SystemTime;
 
 use regex::Regex;
@@ -413,8 +413,10 @@ fn xml_attr(attrs: &str, key: &str) -> Option<String> {
 /// `<sourcefile name="C.java">` > `<line nr mi ci mb cb/>`. Sources are found under the
 /// build module's `src/main/<lang>`.
 fn parse_jacoco(xml: &str, report: &Path, raw: &mut Raw) {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"<(package|sourcefile|line)\s([^>]*)>").unwrap());
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"<(package|sourcefile|line)\s([^>]*)>").expect("valid static regex")
+    });
+    let re = &*RE;
     let module = report.ancestors().skip(1).find(|d| {
         ["pom.xml", "build.gradle", "build.gradle.kts"]
             .iter()
@@ -473,10 +475,12 @@ fn parse_jacoco(xml: &str, report: &Path, raw: &mut Raw) {
 /// Cobertura XML (coverage.py `xml`, coverlet): `<source>` roots, `<class filename>` >
 /// `<line number hits branch condition-coverage="50% (1/2)">`.
 fn parse_cobertura(xml: &str, report: &Path, cwd: &Path, raw: &mut Raw) {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    static RE_SRC: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"<(class|line)\s([^>]*)>").unwrap());
-    let re_src = RE_SRC.get_or_init(|| Regex::new(r"<source>([^<]*)</source>").unwrap());
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"<(class|line)\s([^>]*)>").expect("valid static regex"));
+    static RE_SRC: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"<source>([^<]*)</source>").expect("valid static regex"));
+    let re = &*RE;
+    let re_src = &*RE_SRC;
     let sources: Vec<PathBuf> = re_src
         .captures_iter(xml)
         .map(|c| resolve(c[1].trim(), cwd, report))

@@ -12,6 +12,7 @@
   // Mermaid. Mermaid's own renderer draws the full rich spectrum (subgraphs, classDef
   // colours, every shape). Pan/zoom the preview.
   import { PAN_LABEL } from '../../lib/canvas/panKeys';
+  import { downloadBlob } from '../../lib/downloadBlob';
   import { CANVAS_PAN_HELP, PanZoom, type Transform } from '../../lib/canvas/pointerZoom';
   import { toastAgentEdit } from './agentUndo';
   import { toastError } from '../../lib/toastError';
@@ -183,13 +184,7 @@
   async function downloadSvg(): Promise<void> {
     const svg = await exportSvg();
     if (!svg) return;
-    const blob = new Blob([new XMLSerializer().serializeToString(svg)], { type: 'image/svg+xml' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${fileBase()}.svg`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadBlob(new Blob([new XMLSerializer().serializeToString(svg)], { type: 'image/svg+xml' }), `${fileBase()}.svg`);
   }
   async function downloadPng(): Promise<void> {
     if (exportingPng) return;

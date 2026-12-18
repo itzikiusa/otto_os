@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   // Reader-mode page render. The fetched page's markdown is rendered through
   // the SAME sanitizing renderer Vault's reading view uses (`renderNote` from
   // `lib/render/markdown.ts`) — never `{@html}` on raw page content. No
@@ -98,7 +99,7 @@
   let markMode = $state(false);
   let articleEl: HTMLElement | null = $state(null);
   let composerEl: HTMLTextAreaElement | null = $state(null);
-  let pending: { selector: string; excerpt: string; text: string } | null = $state(null);
+  let pending: { selector: string; excerpt: string; text: string } | null = $state.raw(null);
   let noteText = $state('');
   let saving = $state(false);
   let pendingTarget: HTMLElement | null = null;
@@ -337,7 +338,7 @@
           rows="2"
           onkeydown={(e) => {
             if (e.key === 'Escape') { e.preventDefault(); cancelMark(); }
-            else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void saveMark(); }
+            else if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void saveMark(); }
           }}
         ></textarea>
         <div class="composer-actions">

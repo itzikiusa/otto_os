@@ -263,9 +263,14 @@ pub fn harvest_session_ids(output: &Value, into: &mut Vec<String>) {
         }
     }
     if let Some(arr) = output.get("sessions").and_then(Value::as_array) {
+        if arr.is_empty() {
+            return;
+        }
+        let mut seen: std::collections::HashSet<String> = into.iter().cloned().collect();
+        into.reserve(arr.len());
         for v in arr {
             if let Some(s) = v.as_str() {
-                if !s.is_empty() && !into.iter().any(|x| x == s) {
+                if !s.is_empty() && seen.insert(s.to_string()) {
                     into.push(s.to_string());
                 }
             }
@@ -629,54 +634,62 @@ pub fn build_run_summary(
     );
 
     // Full markdown: per-step detail.
-    let mut md = String::new();
-    md.push_str(&format!("# Workflow run — {}\n\n", workflow.name));
-    md.push_str(&format!("- **Status:** {} {}\n", emoji, status.as_str()));
-    md.push_str(&format!("- **Steps:** {counts}\n"));
-    if let Some(sc) = score {
-        md.push_str(&format!("- **Review score:** {sc}/100\n"));
-    }
-    md.push_str("\n## Steps\n\n");
-    for (i, s) in states.iter().enumerate() {
-        let kind = workflow
+    use std::fmt::Write as _;
+    let nodes_by_id: std::collections::HashMap<&str, &otto_core::workflows::WorkflowNode> =
+        workflow
             .graph
             .nodes
             .iter()
-            .find(|n| n.id == s.node_id)
-            .map(|n| {
-                if n.name.is_empty() {
-                    n.kind.clone()
-                } else {
-                    format!("{} ({})", n.name, n.kind)
-                }
-            })
-            .unwrap_or_else(|| s.node_id.clone());
-        let dur = s
-            .duration_ms
-            .map(|d| format!(" · {d}ms"))
-            .unwrap_or_default();
-        let attempts = match s.attempts {
-            Some(a) if a > 1 => format!(" · {a} attempts"),
-            _ => String::new(),
-        };
-        md.push_str(&format!(
-            "{}. **{kind}** — {}{dur}{attempts}\n",
-            i + 1,
-            s.status.as_str()
-        ));
+            .map(|n| (n.id.as_str(), n))
+            .collect();
+    let mut md = String::with_capacity(256 + states.len() * 128);
+    let _ = writeln!(md, "# Workflow run — {}\n", workflow.name);
+    let _ = writeln!(md, "- **Status:** {} {}", emoji, status.as_str());
+    let _ = writeln!(md, "- **Steps:** {counts}");
+    if let Some(sc) = score {
+        let _ = writeln!(md, "- **Review score:** {sc}/100");
+    }
+    md.push_str("\n## Steps\n\n");
+    for (i, s) in states.iter().enumerate() {
+        let _ = write!(md, "{}. **", i + 1);
+        match nodes_by_id.get(s.node_id.as_str()) {
+            Some(n) if n.name.is_empty() => md.push_str(&n.kind),
+            Some(n) => {
+                let _ = write!(md, "{} ({})", n.name, n.kind);
+            }
+            None => md.push_str(&s.node_id),
+        }
+        let _ = write!(md, "** — {}", s.status.as_str());
+        if let Some(d) = s.duration_ms {
+            let _ = write!(md, " · {d}ms");
+        }
+        if let Some(a) = s.attempts.filter(|&a| a > 1) {
+            let _ = write!(md, " · {a} attempts");
+        }
+        md.push('\n');
         if let Some(err) = &s.error {
-            md.push_str(&format!("   - error: {}\n", truncate(err, 300)));
+            let _ = writeln!(md, "   - error: {}", truncate(err, 300));
         }
         // A short peek at the work product (agent reply or compact JSON).
         if let Some(out) = &s.output {
-            let peek = out
-                .get("reply")
-                .and_then(Value::as_str)
-                .map(|r| r.to_string())
-                .unwrap_or_else(|| out.to_string());
-            let peek = truncate(peek.trim(), 240);
+            let owned;
+            let raw = match out.get("reply").and_then(Value::as_str) {
+                Some(r) => r,
+                None => {
+                    owned = out.to_string();
+                    &owned
+                }
+            };
+            let peek = truncate(raw.trim(), 240);
             if !peek.is_empty() && peek != "null" {
-                md.push_str(&format!("   - {}\n", peek.replace('\n', " ")));
+                md.push_str("   - ");
+                for (j, part) in peek.split('\n').enumerate() {
+                    if j > 0 {
+                        md.push(' ');
+                    }
+                    md.push_str(part);
+                }
+                md.push('\n');
             }
         }
     }

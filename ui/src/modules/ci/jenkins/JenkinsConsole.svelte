@@ -83,12 +83,12 @@
   let note = $state('');
   let findQuery = $state<string | null>(null); // initial query when Find builds is open
   let selected = $state<string | null>(null);
-  let jobView = $state<JenkinsJobViewExt | null>(null);
+  let jobView = $state.raw<JenkinsJobViewExt | null>(null);
   let jobError = $state('');
   const freshJob = (id: string, full: string) => (p: Promise<JenkinsJobViewExt>) => treeStore.follow(p, (v) => { if (mounted && ctrl.id === id && selected === full) { jobView = v; keepJob(mem, full, v); } }); // a saved copy's Jenkins answer, in place
   let canBuildRetrying = $state(false);
   let buildTab = $state<JenkinsBuildTab>('log');
-  let queued = $state<ScopedQueue | null>(null);
+  let queued = $state.raw<ScopedQueue | null>(null);
   let queuePoller: Poller | null = null;
   let correlatePoller: Poller | null = null;
 
@@ -99,7 +99,7 @@
   let popAnchor = $state<HTMLElement | null>(null);
   let replayOpen = $state(false);
   let linkOpen = $state(false);
-  let diagnoseFor = $state<{ job: string; number: number } | null>(null);
+  let diagnoseFor = $state.raw<{ job: string; number: number } | null>(null);
   let handedOff = false, requestSeq = 0;
 
   $effect(() => jenkinsOpen.registerBuild(() => ({ ctrl, job: selected, number: jobView && buildStore.view?.detail.number })));
@@ -278,13 +278,12 @@
     await loadJob(undefined, opts?.restoring, false);
   }
 
-  async function loadJob(pick?: number, restoring = false, buildPrestarted = false): Promise<void> {
-    const id = ctrl.id;
-    const full = selected;
+  let jobSeq = 0; async function loadJob(pick?: number, restoring = false, buildPrestarted = false): Promise<void> {
+    const id = ctrl.id, full = selected, seq = ++jobSeq;
     if (!full || (buildPrestarted && Date.now() - (mem.jobs.get(full)?.at ?? 0) < FRESH_MS)) return; // seen moments ago
     try {
       const v = await jenkinsExtApi.job(id, full, freshJob(id, full));
-      if (!mounted || ctrl.id !== id || selected !== full) return;
+      if (!mounted || seq !== jobSeq || ctrl.id !== id || selected !== full) return;
       jobView = v;
       keepJob(mem, full, v);
       mem.readAt = Date.now();
@@ -332,12 +331,11 @@
   }
 
   async function loadJobBuilds(): Promise<void> {
-    const id = ctrl.id;
-    const full = selected;
+    const id = ctrl.id, full = selected, seq = ++jobSeq;
     if (!full) return;
     try {
       const v = await jenkinsExtApi.job(id, full, freshJob(id, full));
-      if (mounted && ctrl.id === id && selected === full) {
+      if (mounted && seq === jobSeq && ctrl.id === id && selected === full) {
         jobView = v;
         keepJob(mem, full, v);
         void historyStore.open(id, full, () => isCtrl(id)() && selected === full, false);

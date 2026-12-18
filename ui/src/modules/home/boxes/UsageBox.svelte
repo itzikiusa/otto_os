@@ -135,16 +135,30 @@
   const spark = $derived.by(() => {
     const d = summary?.daily ?? [];
     if (d.length < 2) return '';
-    const sorted = [...d].sort((a, b) => a.day.localeCompare(b.day));
-    const max = Math.max(...sorted.map((x) => x.cost_usd), 0.0001);
+    const sorted = [...d].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
+    let max = 0.0001;
+    for (let i = 0; i < sorted.length; i++) {
+      const c = sorted[i].cost_usd;
+      if (Number.isFinite(c) && c > max) max = c;
+    }
     const W = 100;
     const H = 28;
     return sorted
-      .map((x, i) => `${i === 0 ? 'M' : 'L'}${((i / (sorted.length - 1)) * W).toFixed(1)},${(H - (x.cost_usd / max) * (H - 2) - 1).toFixed(1)}`)
+      .map((x, i) => {
+        const c = Number.isFinite(x.cost_usd) ? Math.max(0, x.cost_usd) : 0;
+        return `${i === 0 ? 'M' : 'L'}${((i / (sorted.length - 1)) * W).toFixed(1)},${(H - (c / max) * (H - 2) - 1).toFixed(1)}`;
+      })
       .join(' ');
   });
   const providers = $derived([...(summary?.providers ?? [])].sort((a, b) => b.cost_usd - a.cost_usd));
-  const maxProv = $derived(Math.max(...providers.map((p) => p.cost_usd), 0.0001));
+  const maxProv = $derived.by(() => {
+    let m = 0.0001;
+    for (let i = 0; i < providers.length; i++) {
+      const c = providers[i].cost_usd;
+      if (Number.isFinite(c) && c > m) m = c;
+    }
+    return m;
+  });
   const shownDays = $derived(summary && settledDays !== null ? settledDays : days);
 </script>
 

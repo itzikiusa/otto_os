@@ -2030,15 +2030,14 @@ fn close_locked(inner: &Arc<Inner>, live: &Arc<Live>, st: &mut State) -> Runtime
 /// group is killed. `false` when no turn was running.
 fn interrupt_turn(inner: &Arc<Inner>, live: &Arc<Live>) -> bool {
     let mut st = live.lock();
-    if st.turn.is_none() {
+    let Some(turn) = st.turn.as_mut() else {
         // A prompt is still starting: its turn stops as soon as it runs.
         if st.starting > 0 {
             st.stop_requested = true;
             return true;
         }
         return false;
-    }
-    let turn = st.turn.as_mut().expect("checked above");
+    };
     if turn.interrupting {
         return true;
     }
@@ -3664,12 +3663,12 @@ pub(super) fn dispatch_child_stdout(
     sync_checkpoint: bool,
 ) {
     let step = match line_or_overlong {
-        Ok(line) => st
-            .proc
-            .as_mut()
-            .expect("checked by caller")
-            .driver
-            .on_line_streaming(line),
+        Ok(line) => {
+            let Some(proc) = st.proc.as_mut() else {
+                return;
+            };
+            proc.driver.on_line_streaming(line)
+        }
         Err(n) => DriverStep {
             events: vec![DriverEvent::Error(ProviderFailure {
                 class: "protocol_error".into(),
@@ -3874,8 +3873,9 @@ async fn pump_inner(
                 dispatch_child_stdout(inner, live, &mut st, Err(n), true);
             }
             ChildMsg::Exited { code, stderr_tail } => {
-                let proc = st.proc.take().expect("checked above");
-                held_proc::finalize_child_exit(inner, live, &mut st, proc, code, stderr_tail);
+                if let Some(proc) = st.proc.take() {
+                    held_proc::finalize_child_exit(inner, live, &mut st, proc, code, stderr_tail);
+                }
                 return;
             }
         }
@@ -3892,9 +3892,8 @@ fn retire(inner: &Arc<Inner>, session: &RuntimeSession) {
 fn scope_request_id(st: &State, native: &str) -> String {
     st.proc
         .as_ref()
-        .expect("driver event has a live process")
-        .request_ids
-        .scoped(native)
+        .map(|p| p.request_ids.scoped(native))
+        .unwrap_or_else(|| native.to_string())
 }
 
 #[cfg(test)]

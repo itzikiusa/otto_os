@@ -441,6 +441,30 @@ pub struct NewRoomMessage {
 
 // --- Row mapping ---------------------------------------------------------
 
+const AGENT_COLS: &str = "id, workspace_id, name, avatar, soul_md, provider, model, cwd, browser, \
+    delivery_json, enabled, chat_session_id, created_by, created_by_agent, created_at, \
+    updated_at, admission_generation";
+
+const AGENT_A_COLS: &str = "a.id, a.workspace_id, a.name, a.avatar, a.soul_md, a.provider, \
+    a.model, a.cwd, a.browser, a.delivery_json, a.enabled, a.chat_session_id, a.created_by, \
+    a.created_by_agent, a.created_at, a.updated_at, a.admission_generation";
+
+const SCHEDULE_COLS: &str = "id, agent_id, schedule_json, timezone, directive, enabled, \
+    last_run_at, next_run_at, armed_at, permission, delivery_json, created_at, updated_at, \
+    schedule_generation, admission_generation";
+
+const SCHEDULE_S_COLS: &str = "s.id, s.agent_id, s.schedule_json, s.timezone, s.directive, \
+    s.enabled, s.last_run_at, s.next_run_at, s.armed_at, s.permission, s.delivery_json, \
+    s.created_at, s.updated_at, s.schedule_generation, s.admission_generation";
+
+const RUN_COLS: &str = "id, agent_id, schedule_id, workspace_id, status, trigger, started_at, \
+    finished_at, summary, report_path, report_rel, delivered, delivery_error, error, session_id, \
+    report_hash, attempts, skipped_delivery, mode, goal_id, read_only, created_at";
+
+const ROOM_COLS: &str = "id, workspace_id, name, created_by, created_at, updated_at";
+const ROOM_R_COLS: &str = "r.id, r.workspace_id, r.name, r.created_by, r.created_at, r.updated_at";
+const ROOM_MSG_COLS: &str = "id, room_id, author_kind, author_id, text, created_at";
+
 fn row_to_agent(r: &sqlx::sqlite::SqliteRow) -> Result<PersonalAgent> {
     let delivery_raw: String = r.get("delivery_json");
     Ok(PersonalAgent {
@@ -614,7 +638,8 @@ impl PersonalAgentsRepo {
     }
 
     pub async fn get(&self, id: &str) -> Result<PersonalAgent> {
-        let row = sqlx::query("SELECT * FROM personal_agents WHERE id = ?")
+        let sql = format!("SELECT {AGENT_COLS} FROM personal_agents WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -623,13 +648,14 @@ impl PersonalAgentsRepo {
     }
 
     pub async fn list_by_workspace(&self, ws: &str) -> Result<Vec<PersonalAgent>> {
-        let rows = sqlx::query(
-            "SELECT * FROM personal_agents WHERE workspace_id = ? ORDER BY created_at ASC",
-        )
-        .bind(ws)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list personal agents"))?;
+        let sql = format!(
+            "SELECT {AGENT_COLS} FROM personal_agents WHERE workspace_id = ? ORDER BY created_at ASC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(ws)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list personal agents"))?;
         rows.iter().map(row_to_agent).collect()
     }
 
@@ -643,32 +669,36 @@ impl PersonalAgentsRepo {
             .begin_read()
             .await
             .map_err(dberr("begin agent details read"))?;
-        let agents = sqlx::query(
-            "SELECT a.*, x.config_json FROM personal_agents a
+        let agents_sql = format!(
+            "SELECT {AGENT_A_COLS}, x.config_json FROM personal_agents a
              LEFT JOIN personal_agent_autonomy x ON x.agent_id = a.id
-             WHERE a.workspace_id = ? ORDER BY a.created_at ASC, a.id ASC",
-        )
-        .bind(ws)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(dberr("list agents and autonomy"))?;
-        let schedules = sqlx::query(
-            "SELECT s.* FROM personal_agent_schedules s
+             WHERE a.workspace_id = ? ORDER BY a.created_at ASC, a.id ASC"
+        );
+        let agents = sqlx::query(sqlx::AssertSqlSafe(agents_sql.as_str()))
+            .bind(ws)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(dberr("list agents and autonomy"))?;
+        let sched_sql = format!(
+            "SELECT {SCHEDULE_S_COLS} FROM personal_agent_schedules s
              JOIN personal_agents a ON a.id = s.agent_id WHERE a.workspace_id = ?
-             ORDER BY s.created_at ASC, s.id ASC",
-        )
-        .bind(ws)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(dberr("list workspace routines"))?;
+             ORDER BY s.created_at ASC, s.id ASC"
+        );
+        let schedules = sqlx::query(sqlx::AssertSqlSafe(sched_sql.as_str()))
+            .bind(ws)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(dberr("list workspace routines"))?;
         tx.commit().await.map_err(dberr("end agent details read"))?;
-        let mut by_agent: HashMap<String, Vec<PersonalAgentSchedule>> = HashMap::new();
+        let mut by_agent: HashMap<String, Vec<PersonalAgentSchedule>> =
+            HashMap::with_capacity(agents.len());
         for row in schedules {
             let schedule = row_to_schedule(&row)?;
-            by_agent
-                .entry(schedule.agent_id.clone())
-                .or_default()
-                .push(schedule);
+            if let Some(list) = by_agent.get_mut(&schedule.agent_id) {
+                list.push(schedule);
+            } else {
+                by_agent.insert(schedule.agent_id.clone(), vec![schedule]);
+            }
         }
         agents
             .iter()
@@ -991,14 +1021,15 @@ impl PersonalAgentsRepo {
         let saved = if let Some(row) = row {
             row_to_schedule(&row)?
         } else {
-            let row = sqlx::query(
-                "SELECT * FROM personal_agent_schedules WHERE agent_id = ? AND request_key = ?",
-            )
-            .bind(&s.agent_id)
-            .bind(request_key)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(dberr("schedule retry"))?;
+            let sql = format!(
+                "SELECT {SCHEDULE_COLS} FROM personal_agent_schedules WHERE agent_id = ? AND request_key = ?"
+            );
+            let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(&s.agent_id)
+                .bind(request_key)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(dberr("schedule retry"))?;
             row_to_schedule(&row)?
         };
         if saved.schedule != s.schedule
@@ -1015,7 +1046,8 @@ impl PersonalAgentsRepo {
     }
 
     pub async fn get_schedule(&self, id: &str) -> Result<PersonalAgentSchedule> {
-        let row = sqlx::query("SELECT * FROM personal_agent_schedules WHERE id = ?")
+        let sql = format!("SELECT {SCHEDULE_COLS} FROM personal_agent_schedules WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -1024,13 +1056,14 @@ impl PersonalAgentsRepo {
     }
 
     pub async fn list_schedules(&self, agent_id: &str) -> Result<Vec<PersonalAgentSchedule>> {
-        let rows = sqlx::query(
-            "SELECT * FROM personal_agent_schedules WHERE agent_id = ? ORDER BY created_at ASC",
-        )
-        .bind(agent_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list personal agent schedules"))?;
+        let sql = format!(
+            "SELECT {SCHEDULE_COLS} FROM personal_agent_schedules WHERE agent_id = ? ORDER BY created_at ASC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(agent_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list personal agent schedules"))?;
         rows.iter().map(row_to_schedule).collect()
     }
 
@@ -1043,19 +1076,20 @@ impl PersonalAgentsRepo {
         // Perf W3: TWO set queries whatever N is (it was 1 + 2N per minute),
         // reusing the row parsers. A row that fails to parse — or an agent
         // deleted between the reads — is skipped, never failing the tick.
-        let sched_rows = sqlx::query(
-            "SELECT s.* FROM personal_agent_schedules s
+        let sched_sql = format!(
+            "SELECT {SCHEDULE_S_COLS} FROM personal_agent_schedules s
              JOIN personal_agents a ON a.id = s.agent_id
              WHERE s.enabled = 1 AND a.enabled = 1 AND s.next_run_at <= ?
              UNION ALL
-             SELECT s.* FROM personal_agent_schedules s
+             SELECT {SCHEDULE_S_COLS} FROM personal_agent_schedules s
              JOIN personal_agents a ON a.id = s.agent_id
-             WHERE s.enabled = 1 AND a.enabled = 1 AND s.next_run_at IS NULL",
-        )
-        .bind(cutoff.unwrap_or("9999"))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list enabled personal agent schedules"))?;
+             WHERE s.enabled = 1 AND a.enabled = 1 AND s.next_run_at IS NULL"
+        );
+        let sched_rows = sqlx::query(sqlx::AssertSqlSafe(sched_sql.as_str()))
+            .bind(cutoff.unwrap_or("9999"))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list enabled personal agent schedules"))?;
         if sched_rows.is_empty() {
             return Ok(vec![]);
         }
@@ -1063,14 +1097,15 @@ impl PersonalAgentsRepo {
             .iter()
             .map(|r| r.get::<&str, _>("agent_id"))
             .collect::<std::collections::HashSet<_>>());
-        let agent_rows = sqlx::query(
-            "SELECT * FROM personal_agents WHERE enabled = 1
-             AND id IN (SELECT value FROM json_each(?))",
-        )
-        .bind(ids.to_string())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list due personal agents"))?;
+        let agents_sql = format!(
+            "SELECT {AGENT_COLS} FROM personal_agents WHERE enabled = 1
+             AND id IN (SELECT value FROM json_each(?))"
+        );
+        let agent_rows = sqlx::query(sqlx::AssertSqlSafe(agents_sql.as_str()))
+            .bind(ids.to_string())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list due personal agents"))?;
         let agents: HashMap<_, _> = agent_rows
             .iter()
             .filter_map(|r| row_to_agent(r).ok())
@@ -1520,7 +1555,8 @@ impl PersonalAgentsRepo {
         .execute(&mut **tx)
         .await
         .map_err(dberr("create personal agent run"))?;
-        let row = sqlx::query("SELECT * FROM personal_agent_runs WHERE id = ?")
+        let run_sql = format!("SELECT {RUN_COLS} FROM personal_agent_runs WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(run_sql.as_str()))
             .bind(id)
             .fetch_one(&mut **tx)
             .await
@@ -1659,15 +1695,16 @@ impl PersonalAgentsRepo {
     /// Enabled agents whose autonomy config turns proactive mode on, with that
     /// config — the proactive scheduler's scan.
     pub async fn list_proactive(&self) -> Result<Vec<(PersonalAgent, AgentAutonomy)>> {
-        let rows = sqlx::query(
-            "SELECT a.*, x.config_json AS autonomy_json FROM personal_agents a \
+        let sql = format!(
+            "SELECT {AGENT_A_COLS}, x.config_json AS autonomy_json FROM personal_agents a \
              JOIN personal_agent_autonomy x ON x.agent_id = a.id \
              WHERE a.enabled = 1 AND json_valid(x.config_json) \
-               AND json_extract(x.config_json, '$.proactive.enabled') = 1",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list proactive personal agents"))?;
+               AND json_extract(x.config_json, '$.proactive.enabled') = 1"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list proactive personal agents"))?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             let cfg: AgentAutonomy =
@@ -1684,33 +1721,35 @@ impl PersonalAgentsRepo {
         ws: &str,
         owner: Option<&str>,
     ) -> Result<Option<PersonalAgent>> {
-        let row = sqlx::query(
-            "SELECT a.* FROM personal_agents a
+        let sql = format!(
+            "SELECT {AGENT_A_COLS} FROM personal_agents a
              JOIN personal_agent_autonomy x ON x.agent_id = a.id
              WHERE a.workspace_id = ? AND NULLIF(a.created_by, '') IS ?
                AND json_valid(x.config_json) AND json_extract(x.config_json, '$.primary') = 1
-             ORDER BY a.created_at ASC, a.id ASC LIMIT 1",
-        )
-        .bind(ws)
-        .bind(owner.filter(|o| !o.is_empty()))
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(dberr("get owner's primary agent"))?;
+             ORDER BY a.created_at ASC, a.id ASC LIMIT 1"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(ws)
+            .bind(owner.filter(|o| !o.is_empty()))
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(dberr("get owner's primary agent"))?;
         row.as_ref().map(row_to_agent).transpose()
     }
 
     pub async fn primary_agent(&self, ws: &str) -> Result<Option<PersonalAgent>> {
-        let row = sqlx::query(
-            "SELECT a.* FROM personal_agents a \
+        let sql = format!(
+            "SELECT {AGENT_A_COLS} FROM personal_agents a \
              JOIN personal_agent_autonomy x ON x.agent_id = a.id \
              WHERE a.workspace_id = ? AND json_valid(x.config_json) \
                AND json_extract(x.config_json, '$.primary') = 1 \
-             ORDER BY a.created_at ASC LIMIT 1",
-        )
-        .bind(ws)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(dberr("get primary personal agent"))?;
+             ORDER BY a.created_at ASC LIMIT 1"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(ws)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(dberr("get primary personal agent"))?;
         row.as_ref().map(row_to_agent).transpose()
     }
 
@@ -1969,7 +2008,8 @@ impl PersonalAgentsRepo {
     }
 
     pub async fn get_run(&self, run_id: &str) -> Result<PersonalAgentRun> {
-        let row = sqlx::query("SELECT * FROM personal_agent_runs WHERE id = ?")
+        let sql = format!("SELECT {RUN_COLS} FROM personal_agent_runs WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(run_id)
             .fetch_one(&self.pool)
             .await
@@ -2014,14 +2054,15 @@ impl PersonalAgentsRepo {
     }
 
     pub async fn list_runs(&self, agent_id: &str, limit: i64) -> Result<Vec<PersonalAgentRun>> {
-        let rows = sqlx::query(
-            "SELECT * FROM personal_agent_runs WHERE agent_id = ? ORDER BY started_at DESC LIMIT ?",
-        )
-        .bind(agent_id)
-        .bind(limit.max(1))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list personal agent runs"))?;
+        let sql = format!(
+            "SELECT {RUN_COLS} FROM personal_agent_runs WHERE agent_id = ? ORDER BY started_at DESC LIMIT ?"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(agent_id)
+            .bind(limit.max(1))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list personal agent runs"))?;
         rows.iter().map(row_to_run).collect()
     }
 
@@ -2162,7 +2203,8 @@ impl AgentRoomsRepo {
     }
 
     pub async fn get(&self, id: &str) -> Result<AgentRoom> {
-        let row = sqlx::query("SELECT * FROM agent_rooms WHERE id = ?")
+        let sql = format!("SELECT {ROOM_COLS} FROM agent_rooms WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&self.pool)
             .await
@@ -2171,27 +2213,30 @@ impl AgentRoomsRepo {
     }
 
     pub async fn list_by_workspace(&self, ws: &str) -> Result<Vec<AgentRoom>> {
-        let rows =
-            sqlx::query("SELECT * FROM agent_rooms WHERE workspace_id = ? ORDER BY created_at ASC")
-                .bind(ws)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(dberr("list agent rooms"))?;
+        let sql = format!(
+            "SELECT {ROOM_COLS} FROM agent_rooms WHERE workspace_id = ? ORDER BY created_at ASC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(ws)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list agent rooms"))?;
         rows.iter().map(row_to_room).collect()
     }
 
     /// The rooms `agent_id` is a member of (oldest room first) — what the
     /// agent is told about in its instructions.
     pub async fn list_for_agent(&self, agent_id: &str) -> Result<Vec<AgentRoom>> {
-        let rows = sqlx::query(
-            "SELECT r.* FROM agent_rooms r \
+        let sql = format!(
+            "SELECT {ROOM_R_COLS} FROM agent_rooms r \
                JOIN agent_room_members m ON m.room_id = r.id \
-             WHERE m.agent_id = ? ORDER BY r.created_at ASC",
-        )
-        .bind(agent_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list agent rooms for agent"))?;
+             WHERE m.agent_id = ? ORDER BY r.created_at ASC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(agent_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list agent rooms for agent"))?;
         rows.iter().map(row_to_room).collect()
     }
 
@@ -2432,17 +2477,18 @@ impl AgentRoomsRepo {
             Some(a) => self.cursor_seq(room_id, a).await?.unwrap_or(0),
             None => 0,
         };
-        let rows = sqlx::query(
-            "SELECT * FROM agent_room_messages \
+        let sql = format!(
+            "SELECT {ROOM_MSG_COLS} FROM agent_room_messages \
              WHERE room_id = ? AND rowid > ? \
-             ORDER BY rowid ASC LIMIT ?",
-        )
-        .bind(room_id)
-        .bind(from)
-        .bind(limit.clamp(1, 500))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list agent room messages"))?;
+             ORDER BY rowid ASC LIMIT ?"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(room_id)
+            .bind(from)
+            .bind(limit.clamp(1, 500))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list agent room messages"))?;
         rows.iter().map(row_to_message).collect()
     }
 
@@ -2467,17 +2513,18 @@ impl AgentRoomsRepo {
             },
             None => i64::MAX,
         };
-        let mut rows = sqlx::query(
-            "SELECT * FROM agent_room_messages \
+        let sql = format!(
+            "SELECT {ROOM_MSG_COLS} FROM agent_room_messages \
               WHERE room_id = ? AND rowid < ? \
-              ORDER BY rowid DESC LIMIT ?",
-        )
-        .bind(room_id)
-        .bind(upto)
-        .bind(limit.clamp(1, 500))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dberr("list agent room messages before"))?;
+              ORDER BY rowid DESC LIMIT ?"
+        );
+        let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(room_id)
+            .bind(upto)
+            .bind(limit.clamp(1, 500))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list agent room messages before"))?;
         rows.reverse();
         rows.iter().map(row_to_message).collect()
     }

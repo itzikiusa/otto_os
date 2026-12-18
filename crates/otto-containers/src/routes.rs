@@ -635,7 +635,12 @@ async fn pull_image_stream(
     });
     let ndjson_stream = stream::unfold(rx, |mut rx| async move {
         let ev = rx.recv().await?;
-        let mut line = serde_json::to_vec(&ev).unwrap_or_default();
+        let mut line = Vec::with_capacity(256);
+        if let Err(e) = serde_json::to_writer(&mut line, &ev) {
+            tracing::warn!(error = %e, "failed to serialize container pull event");
+            line.clear();
+            line.extend_from_slice(br#"{"status":"error","error":"serialization failed"}"#);
+        }
         line.push(b'\n');
         Some((Ok::<Bytes, std::convert::Infallible>(Bytes::from(line)), rx))
     });

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../lib/intlCache';
   import { onDestroy } from 'svelte';
   import { announce } from '../../lib/announce.svelte';
   import { plural, pluralNoun } from '../../lib/plural';
@@ -44,7 +45,7 @@
   /** The file comes from the person's computer (uploaded — any editor), or
    *  from a path on the Otto host (root only — it reads the daemon's disk). */
   let source = $state<'upload' | 'host'>('upload');
-  let file = $state<File | null>(null);
+  let file = $state.raw<File | null>(null);
 
   // Persist the last format / starting folder, like the export dialog does.
   const LS_FORMAT = 'otto_db_import_format';
@@ -63,14 +64,14 @@
   let batchSize = $state('500');
   let onConflict = $state<ImportOnConflict>('fail');
   // The file's first rows as the import reads them, and the table's columns.
-  let preview = $state<ImportPreview | null>(null);
+  let preview = $state.raw<ImportPreview | null>(null);
   let previewError = $state<string | null>(null);
   /** Table column per file column (`null` = skip), aligned with preview.columns. */
   let mapping = $state<(string | null)[]>([]);
   let pickingFile = $state(false);
   let importing = $state(false);
   // Streamed result: the final {done…}/{error} line, surfaced in the live region.
-  let progress = $state<ImportResult | null>(null);
+  let progress = $state.raw<ImportResult | null>(null);
   // In-flight stream controller — the footer Cancel aborts it while importing.
   let importAbort: AbortController | null = null;
   function cleanupImport(): void {
@@ -296,7 +297,7 @@
         const skipped = res.skipped_columns?.length ? `; left out generated ${res.skipped_columns.join(', ')}` : '';
         toasts.success(
           'Imported',
-          `${rows.toLocaleString()} ${pluralNoun(rows, 'row')} in ${plural(batches, 'batch', 'batches')} → ${tbl}${skipped}`,
+          `${formatNumber(rows)} ${pluralNoun(rows, 'row')} in ${plural(batches, 'batch', 'batches')} → ${tbl}${skipped}`,
         );
         if (current()) database.importDialogOpen = false;
         // Import never authorizes executing the editor's unsubmitted draft.
@@ -495,13 +496,13 @@
         {#if importing && !progress?.error && !progress?.done}
           <div class="indeterminate" role="progressbar" aria-label="Importing"></div>
           <div class="imp-prog-text mono">
-            {progress?.rows != null ? `${progress.rows.toLocaleString()} ${pluralNoun(progress.rows, 'row')} written…` : 'Importing…'}
+            {progress?.rows != null ? `${formatNumber(progress.rows)} ${pluralNoun(progress.rows, 'row')} written…` : 'Importing…'}
           </div>
         {:else if progress?.error}
           <div class="imp-prog-text err mono">{progress.error}</div>
         {:else if progress?.done}
           <div class="imp-prog-text ok mono">
-            Imported {(progress.rows ?? 0).toLocaleString()} {pluralNoun(progress.rows ?? 0, 'row')} in {plural(progress.batches ?? 0, 'batch', 'batches')}
+            Imported {formatNumber(progress.rows ?? 0)} {pluralNoun(progress.rows ?? 0, 'row')} in {plural(progress.batches ?? 0, 'batch', 'batches')}
           </div>
         {/if}
       </div>

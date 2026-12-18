@@ -1,3 +1,4 @@
+import { getDateTimeFormat } from './intlCache.ts';
 // One humane label for a stored schedule (`{cadence:'interval'|'daily'|'weekly'|
 // 'cron'|'once', …}`) — the shape scheduled tasks, personal agents and workflow
 // triggers share. content.md §6: cadences read as people say them ("Every day",
@@ -18,7 +19,7 @@ export function runAtLocal(raw: string, tz: string): string {
   try {
     let fmt = RUN_AT_FMT_CACHE.get(zone);
     if (!fmt) {
-      fmt = new Intl.DateTimeFormat('en-CA', {
+      fmt = getDateTimeFormat('en-CA', {
         timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
         hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
       });

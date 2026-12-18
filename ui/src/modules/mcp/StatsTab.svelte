@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   // Per-tool aggregates derived from the audit ledger: call count, error count +
   // rate, average / max latency, total bytes (the cost proxy — true USD is not
   // metered), and the last-called time. Read-only.
@@ -12,7 +13,7 @@
   import { mcpCpApi } from '../../lib/api/mcp';
   import type { McpToolStats } from '../../lib/api/types';
 
-  const STATS_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  const STATS_TIME_FMT = getDateTimeFormat(undefined, {
     year: 'numeric',
     month: 'numeric',
     day: 'numeric',

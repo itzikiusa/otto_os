@@ -22,6 +22,8 @@
 
   const uid = $props.id();
   const others = $derived(ws.workspaces.filter((w) => w.id !== home && w.id !== SCRATCH_WORKSPACE_ID && !w.archived));
+  const sharedSet = $derived(new Set(scope.shared));
+  const otherIdSet = $derived(new Set(others.map((o) => o.id)));
   // Opened from a workspace the server was shared into: name its home.
   const homeName = $derived(home === ws.currentId ? null : (ws.workspaceById.get(home)?.name ?? 'its home workspace'));
 
@@ -50,12 +52,12 @@
     <div class="picks" role="group" aria-label="Workspaces to share with">
       {#each others as w (w.id)}
         <label class="pick">
-          <input type="checkbox" {disabled} checked={scope.shared.includes(w.id)} onchange={(e) => toggle(w.id, e.currentTarget.checked)} />
+          <input type="checkbox" {disabled} checked={sharedSet.has(w.id)} onchange={(e) => toggle(w.id, e.currentTarget.checked)} />
           <span dir="auto">{w.name}</span>
         </label>
       {/each}
     </div>
-    <span class="note">{scope.shared.some((w) => others.some((o) => o.id === w)) ? `Plus ${homeName ?? 'this workspace'}, its home.` : 'Pick at least one workspace.'}</span>
+    <span class="note">{scope.shared.some((w) => otherIdSet.has(w)) ? `Plus ${homeName ?? 'this workspace'}, its home.` : 'Pick at least one workspace.'}</span>
   {/if}
 </div>
 

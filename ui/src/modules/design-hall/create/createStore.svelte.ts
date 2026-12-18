@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // Create's shared state. Module-level on purpose: the work a person started
 // keeps being watched while they browse elsewhere in the app, and every
 // Create screen picks it up again (the jobs themselves run in the daemon).
@@ -41,7 +42,7 @@ const READY_FOR_MS = 86_400_000;
 
 function readLooked(): Record<string, true> {
   try {
-    const ids = JSON.parse(localStorage.getItem(LOOKED_KEY) ?? '[]') as string[];
+    const ids = safeJsonParse<string[]>(localStorage.getItem(LOOKED_KEY), []);
     return Object.fromEntries(ids.map((id) => [id, true as const]));
   } catch {
     return {};
@@ -50,7 +51,7 @@ function readLooked(): Record<string, true> {
 
 function readPending(): Record<string, CreationMeta> {
   try {
-    return JSON.parse(localStorage.getItem(PENDING_KEY) ?? '{}') as Record<string, CreationMeta>;
+    return safeJsonParse<Record<string, CreationMeta>>(localStorage.getItem(PENDING_KEY), {});
   } catch {
     return {};
   }
@@ -159,11 +160,17 @@ class CreateStore {
   private jobFails = new Map<string, number>();
   private jobNextPollAt = new Map<string, number>();
 
+  private soundReqId = 0;
+  private jobReqIds = new Map<string, number>();
+  private prodReqIds = new Map<string, number>();
+
   async loadSoundEngine(): Promise<void> {
+    const reqId = ++this.soundReqId;
     try {
-      this.soundReady = (await mapi.getAudioEngine()).state === 'ready';
+      const ready = (await mapi.getAudioEngine()).state === 'ready';
+      if (reqId === this.soundReqId) this.soundReady = ready;
     } catch {
-      this.soundReady = false;
+      if (reqId === this.soundReqId) this.soundReady = false;
     }
   }
 
@@ -238,7 +245,10 @@ class CreateStore {
   }
 
   async refreshJob(jobId: string): Promise<Media3dJob> {
+    const reqId = (this.jobReqIds.get(jobId) ?? 0) + 1;
+    this.jobReqIds.set(jobId, reqId);
     const j = await mapi.get3dJob(jobId);
+    if (this.jobReqIds.get(jobId) !== reqId) return this.jobs[jobId] ?? j;
     this.jobs = { ...this.jobs, [jobId]: j };
     this.jobFails.delete(jobId);
     this.jobNextPollAt.delete(jobId);
@@ -297,7 +307,10 @@ class CreateStore {
   }
 
   async refreshProduction(id: string): Promise<Production> {
+    const reqId = (this.prodReqIds.get(id) ?? 0) + 1;
+    this.prodReqIds.set(id, reqId);
     const p = await papi.getProduction(id);
+    if (this.prodReqIds.get(id) !== reqId) return this.productions[id] ?? p;
     this.keep(p);
     if (PROD_ACTIVE.has(p.status)) this.watchProduction(p);
     return p;

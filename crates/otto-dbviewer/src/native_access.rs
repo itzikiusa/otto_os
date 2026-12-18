@@ -20,7 +20,7 @@ pub fn mysql_grants(rows: &[String]) -> Result<Vec<NativeGrant>> {
             "native privilege inspection returned no grants",
         ));
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let (privileges, target) = row
             .strip_prefix("GRANT ")

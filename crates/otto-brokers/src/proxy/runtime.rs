@@ -139,16 +139,24 @@ impl BrokerTunnel {
     /// Real broker `(host, port)` for a local proxy listener port — used to show
     /// the actual broker address instead of the rewritten `127.0.0.1:<local>`.
     pub fn real_endpoint(&self, local_port: u16) -> Option<(String, u16)> {
-        self.shared.reverse.lock().ok()?.get(&local_port).cloned()
+        self.shared
+            .reverse
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&local_port)
+            .cloned()
     }
 }
 
 impl Drop for BrokerTunnel {
     fn drop(&mut self) {
-        if let Ok(mut handles) = self.shared.handles.lock() {
-            for h in handles.drain(..) {
-                h.abort();
-            }
+        let mut handles = self
+            .shared
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for h in handles.drain(..) {
+            h.abort();
         }
     }
 }
@@ -176,9 +184,10 @@ impl ProxyShared {
             }
             map.insert(key, lp);
         }
-        if let Ok(mut rev) = self.reverse.lock() {
-            rev.insert(lp, (host.to_string(), port));
-        }
+        self.reverse
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(lp, (host.to_string(), port));
 
         let shared = self.clone();
         let host = host.to_string();
@@ -225,9 +234,10 @@ impl ProxyShared {
                 }
             }
         });
-        if let Ok(mut handles) = self.handles.lock() {
-            handles.push(handle);
-        }
+        self.handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(handle);
         Ok(lp)
     }
 }
@@ -423,13 +433,13 @@ async fn rewrite_metadata_frame(
     version: i16,
 ) -> Result<Vec<u8>> {
     let eps = protocol::metadata_broker_endpoints(frame, version)?;
-    let mut map: HashMap<(String, u16), u16> = HashMap::new();
-    for (host, port) in eps {
-        let lp = shared.ensure_listener(&host, port).await?;
-        map.insert((host, port), lp);
+    let mut map: HashMap<(&str, u16), u16> = HashMap::with_capacity(eps.len());
+    for (host, port) in &eps {
+        let lp = shared.ensure_listener(host, *port).await?;
+        map.insert((host.as_str(), *port), lp);
     }
     protocol::rewrite_metadata(frame, version, |host, port| {
-        let lp = map.get(&(host.to_string(), port)).copied().unwrap_or(port);
+        let lp = map.get(&(host, port)).copied().unwrap_or(port);
         ("127.0.0.1".to_string(), lp)
     })
 }

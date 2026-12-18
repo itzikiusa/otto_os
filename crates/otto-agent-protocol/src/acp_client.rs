@@ -63,39 +63,34 @@ fn preview(text: &str) -> String {
     if text.len() <= MAX {
         return text.to_string();
     }
-    let mut end = MAX;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(MAX);
     format!("{}\n… {} more bytes", &text[..end], text.len() - end)
 }
 
 /// Keep the last [`TERMINAL_KEEP`] bytes of `s` (on a char boundary).
 fn tail_cap(s: &mut String) {
     if s.len() > TERMINAL_KEEP {
-        let mut cut = s.len() - TERMINAL_KEEP;
-        while !s.is_char_boundary(cut) {
-            cut += 1;
-        }
+        let cut = s.ceil_char_boundary(s.len() - TERMINAL_KEEP);
         s.drain(..cut);
     }
 }
 
 /// An env key whose name says it holds a secret: the prompt shows "(hidden)".
 fn secret_named(key: &str) -> bool {
-    let k = key.to_ascii_uppercase();
-    [
-        "TOKEN",
-        "KEY",
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
-        "AUTH",
-        "CREDENTIAL",
-        "COOKIE",
-    ]
-    .iter()
-    .any(|w| k.contains(w))
+    let kb = key.as_bytes();
+    const WORDS: [&[u8]; 8] = [
+        b"TOKEN",
+        b"KEY",
+        b"SECRET",
+        b"PASSWORD",
+        b"PASSWD",
+        b"AUTH",
+        b"CREDENTIAL",
+        b"COOKIE",
+    ];
+    WORDS
+        .iter()
+        .any(|w| kb.len() >= w.len() && kb.windows(w.len()).any(|win| win.eq_ignore_ascii_case(w)))
 }
 
 fn error_line(id: &Value, code: i64, message: &str) -> String {
@@ -288,19 +283,29 @@ impl AcpDriver {
                 if self.state.access != RuntimeAccessMode::FullAccess {
                     let detail = match &op {
                         ClientOpRepr::Create { cwd, .. } => {
+                            use std::fmt::Write as _;
                             let mut d = format!("{}\nin {cwd}", preview(&line));
                             if !extra.is_empty() {
-                                let shown: Vec<String> = extra
-                                    .iter()
-                                    .map(|(k, v)| match secret_named(k) {
-                                        true => format!("{k}=(hidden)"),
-                                        false => format!("{k}={v}"),
-                                    })
-                                    .collect();
-                                d.push_str(&format!("\nenv: {}", shown.join(", ")));
+                                d.push_str("\nenv: ");
+                                for (idx, (k, v)) in extra.iter().enumerate() {
+                                    if idx > 0 {
+                                        d.push_str(", ");
+                                    }
+                                    if secret_named(k) {
+                                        let _ = write!(d, "{k}=(hidden)");
+                                    } else {
+                                        let _ = write!(d, "{k}={v}");
+                                    }
+                                }
                             }
                             if !ignored.is_empty() {
-                                d.push_str(&format!("\nenv ignored: {}", ignored.join(", ")));
+                                d.push_str("\nenv ignored: ");
+                                for (idx, name) in ignored.iter().enumerate() {
+                                    if idx > 0 {
+                                        d.push_str(", ");
+                                    }
+                                    d.push_str(name);
+                                }
                             }
                             d
                         }
@@ -380,7 +385,7 @@ impl AcpDriver {
         {
             return Some(format!("{key} (set by Otto)"));
         }
-        if value.chars().count() > 512 || value.chars().any(char::is_control) {
+        if value.chars().nth(512).is_some() || value.chars().any(char::is_control) {
             return Some(format!("{key} (value multi-line or over 512 chars)"));
         }
         None

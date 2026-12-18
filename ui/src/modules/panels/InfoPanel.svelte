@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   import { NO_WORKSPACE } from '../../lib/labels';
   // Info tab: rich macOS Inspector for the active agent session AND a true
   // Workspace Inspector when no session is focused.
@@ -147,7 +148,7 @@
     }
   }
 
-  const INFO_DT_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const INFO_DT_FMT = getDateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   function fmt(iso: string): string {
     const d = new Date(iso);
     return Number.isNaN(d.getTime()) ? iso : INFO_DT_FMT.format(d);

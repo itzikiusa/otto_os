@@ -171,11 +171,11 @@ fn row_to_cluster(r: &sqlx::sqlite::SqliteRow) -> Result<K8sCluster> {
 }
 
 /// Fold `color` into the stored `params_json` (it is a UI extra, not a column).
-fn params_with_color(mut params: Value, color: Option<&str>) -> Value {
-    if !params.is_object() {
-        params = Value::Object(Default::default());
-    }
-    let obj = params.as_object_mut().expect("object");
+fn params_with_color(params: Value, color: Option<&str>) -> Value {
+    let mut obj = match params {
+        Value::Object(map) => map,
+        _ => Default::default(),
+    };
     match color.map(str::trim).filter(|c| !c.is_empty()) {
         Some(c) => {
             obj.insert("color".into(), Value::String(c.to_string()));
@@ -184,7 +184,7 @@ fn params_with_color(mut params: Value, color: Option<&str>) -> Value {
             obj.remove("color");
         }
     }
-    params
+    Value::Object(obj)
 }
 
 #[derive(Clone)]
@@ -226,11 +226,16 @@ impl K8sClustersRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<K8sCluster> {
-        let r = sqlx::query("SELECT * FROM k8s_clusters WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("k8s cluster"))?;
+        let r = sqlx::query(
+            "SELECT id, name, source, kubeconfig_path, context_name, default_namespace, \
+                    aws_account_id, environment, params_json, capabilities_json, created_by, \
+                    created_at, updated_at, last_used_at \
+             FROM k8s_clusters WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("k8s cluster"))?;
         row_to_cluster(&r)
     }
 
@@ -240,7 +245,10 @@ impl K8sClustersRepo {
     ) -> Result<Vec<(K8sCluster, Option<otto_core::access::AccessPolicy>)>> {
         use otto_core::access::{AccessMode, AccessPolicy, ResourceKind};
         let rows = sqlx::query(
-            "SELECT c.*, v.policy_json AS live_policy
+            "SELECT c.id, c.name, c.source, c.kubeconfig_path, c.context_name, \
+                    c.default_namespace, c.aws_account_id, c.environment, c.params_json, \
+                    c.capabilities_json, c.created_by, c.created_at, c.updated_at, \
+                    c.last_used_at, v.policy_json AS live_policy
                FROM k8s_clusters c
                LEFT JOIN resource_access_policies p
                  ON p.resource_kind = ? AND p.resource_id = c.id
@@ -270,10 +278,15 @@ impl K8sClustersRepo {
 
     /// Every cluster (the registry is a global library), name-sorted.
     pub async fn list(&self) -> Result<Vec<K8sCluster>> {
-        let rows = sqlx::query("SELECT * FROM k8s_clusters ORDER BY name COLLATE NOCASE, id")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("list k8s clusters"))?;
+        let rows = sqlx::query(
+            "SELECT id, name, source, kubeconfig_path, context_name, default_namespace, \
+                    aws_account_id, environment, params_json, capabilities_json, created_by, \
+                    created_at, updated_at, last_used_at \
+             FROM k8s_clusters ORDER BY name COLLATE NOCASE, id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("list k8s clusters"))?;
         rows.iter()
             .filter_map(|r| match row_to_cluster(r) {
                 Ok(c) => Some(Ok(c)),

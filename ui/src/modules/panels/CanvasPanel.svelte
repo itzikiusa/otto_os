@@ -1,9 +1,11 @@
 <script lang="ts" module>
-  const CANVAS_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const CANVAS_FULL_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtSceneTime = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : CANVAS_FULL_FMT.format(d); };
 </script>
 
 <script lang="ts">
+  import { safeJsonParseObject } from '../../lib/safeJson';
   import { untrack } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
   // Per-session Canvas references: the scenes attached to the focused agent
@@ -136,12 +138,8 @@
     try {
       const scene = await api.get<CanvasScene>(`/canvas/scenes/${encodeURIComponent(ref.id)}`);
       if (isStale()) return;
-      let doc: CanvasDoc | null = null;
-      try {
-        doc = JSON.parse(scene.doc_json) as CanvasDoc;
-      } catch {
-        doc = null;
-      }
+      const parsedDoc = safeJsonParseObject<Record<string, unknown>>(scene.doc_json, {});
+      const doc = Object.keys(parsedDoc).length ? (parsedDoc as unknown as CanvasDoc) : null;
       if (!doc || typeof doc.source !== 'string') {
         previews = { ...previews, [ref.id]: { key, error: 'No renderable source' } };
         return;
@@ -179,15 +177,20 @@
     }
   }
 
+  const detachingIds = new Set<string>();
   async function detach(sceneId: string): Promise<void> {
     const sid = sessionId;
-    if (!sid) return;
+    const active = typeof detachingIds !== 'undefined' ? detachingIds : null;
+    if (!sid || active?.has(sceneId)) return;
+    active?.add(sceneId);
     try {
       await api.del(`/sessions/${encodeURIComponent(sid)}/canvas-refs/${encodeURIComponent(sceneId)}`);
       if (sessionId !== sid) return;
       refs = refs.filter((r) => r.id !== sceneId);
     } catch (e) {
       toastError('Couldn’t detach the canvas', e);
+    } finally {
+      active?.delete(sceneId);
     }
   }
 

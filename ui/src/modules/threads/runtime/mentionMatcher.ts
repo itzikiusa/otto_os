@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // Pure `@` mention token parser, replacement splicer, file/folder ranker,
 // unified file + agent list builder, and user-bubble context parser.
 // Zero Svelte/DOM runtime imports so `node --test` runs directly against it.
@@ -34,7 +35,7 @@ export interface ParsedContextBadge {
   label: string; path?: string; line?: number;
 }
 
-const MENTION_COLLATOR = new Intl.Collator();
+const MENTION_COLLATOR = getCollator();
 const trimSlash = (p: string): string => (p === '/' ? '/' : p.replace(/\/+$/, ''));
 
 function baseName(p: string): string {

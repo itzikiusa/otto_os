@@ -23,15 +23,19 @@
   let loadError: string | null = $state(null);
   let pillEl: HTMLDivElement | undefined = $state();
 
+  let loadReqId = 0;
   async function load(): Promise<void> {
+    const reqId = ++loadReqId;
     loading = true;
     try {
-      Bar = (await import('../../lib/components/FloatingBar.svelte')).default as Component;
+      const mod = (await import('../../lib/components/FloatingBar.svelte')).default as Component;
+      if (reqId !== loadReqId) return;
+      Bar = mod;
       loadError = null;
     } catch {
-      loadError = 'Otto may have updated while this window was open.';
+      if (reqId === loadReqId) loadError = 'Otto may have updated while this window was open.';
     } finally {
-      loading = false;
+      if (reqId === loadReqId) loading = false;
     }
   }
 

@@ -77,7 +77,8 @@ impl GmailSender {
     /// [`SMTP_TIMEOUT`].
     fn transport(&self) -> Result<AsyncSmtpTransport<Tokio1Executor>> {
         let key = transport_key(&self.from_address, &self.app_password);
-        if let Ok(mut cache) = transport_cache().lock() {
+        {
+            let mut cache = transport_cache().lock().unwrap_or_else(|e| e.into_inner());
             if let Some((at, mailer)) = cache.get_mut(&key) {
                 if at.elapsed() < TRANSPORT_CACHE_TTL {
                     *at = Instant::now();
@@ -96,7 +97,8 @@ impl GmailSender {
                     .idle_timeout(Duration::from_secs(60)),
             )
             .build();
-        if let Ok(mut cache) = transport_cache().lock() {
+        {
+            let mut cache = transport_cache().lock().unwrap_or_else(|e| e.into_inner());
             cache.retain(|_, (at, _)| at.elapsed() < TRANSPORT_CACHE_TTL);
             if cache.len() >= TRANSPORT_CACHE_CAP {
                 if let Some(oldest) = cache

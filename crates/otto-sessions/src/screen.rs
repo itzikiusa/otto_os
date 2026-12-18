@@ -178,7 +178,9 @@ fn hash_row_pair(row: &str) -> (u64, u64) {
     let mut seen_visible = false;
     let mut prev_alnum = false;
     while i < bytes.len() {
-        let c = row[i..].chars().next().unwrap();
+        let Some(c) = row[i..].chars().next() else {
+            break;
+        };
         let next_i = i + c.len_utf8();
         let is_first_visible = if !seen_visible && !c.is_whitespace() {
             seen_visible = true;
@@ -259,7 +261,9 @@ pub fn mask_volatile(row: &str) -> String {
     let mut seen_visible = false;
     let mut prev_alnum = false;
     while i < bytes.len() {
-        let c = row[i..].chars().next().unwrap();
+        let Some(c) = row[i..].chars().next() else {
+            break;
+        };
         let next_i = i + c.len_utf8();
         let is_first_visible = if !seen_visible && !c.is_whitespace() {
             seen_visible = true;

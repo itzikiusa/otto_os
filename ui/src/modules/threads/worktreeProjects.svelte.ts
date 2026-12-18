@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../lib/safeJson.ts';
 // A worktree belongs to its main repository. Each linked worktree folder maps
 // to its main checkout (and branch), read with `GET /repos/{id}/worktrees`
 // once per repo a thread works in — never per row — and remembered across
@@ -16,7 +17,7 @@ type Linked = { main: string; branch: string | null };
 
 function load(): Record<string, Linked> {
   try {
-    return JSON.parse(lsGet(KEY) ?? '{}') as Record<string, Linked>;
+    return safeJsonParse<Record<string, Linked>>(lsGet(KEY), {});
   } catch {
     return {};
   }

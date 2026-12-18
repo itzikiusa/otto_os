@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use otto_core::{Error, Result};
@@ -309,7 +309,7 @@ pub async fn run_deps_action_scoped(
             )
             .await;
             let mut text = fs::read_to_string(manifest_path)
-                .map_err(|e| Error::Internal(format!("read {}: {e}", manifest_path.display())))?;
+                .map_err(|e| crate::target::map_io_err("read manifest", manifest_path, e))?;
             let mut count = 0usize;
             for item in &inspect.items {
                 if direct_only && item.indirect {
@@ -336,9 +336,8 @@ pub async fn run_deps_action_scoped(
                 }
             }
             if count > 0 {
-                fs::write(manifest_path, &text).map_err(|e| {
-                    Error::Internal(format!("write {}: {e}", manifest_path.display()))
-                })?;
+                crate::atomic_fs::atomic_write_bytes(manifest_path, text.as_bytes())
+                    .map_err(|e| crate::target::map_io_err("write manifest", manifest_path, e))?;
             }
             (true, format!("Updated {count} dependencies"))
         }
@@ -346,7 +345,7 @@ pub async fn run_deps_action_scoped(
             let m = validate_dep_spec("module", req.module.as_deref().unwrap_or(""))?;
             let v = validate_dep_spec("version", req.version.as_deref().unwrap_or(""))?;
             let raw = fs::read_to_string(manifest_path)
-                .map_err(|e| Error::Internal(format!("read {}: {e}", manifest_path.display())))?;
+                .map_err(|e| crate::target::map_io_err("read manifest", manifest_path, e))?;
             let updated = bump_manifest_version_in_place_scoped(
                 manifest_path,
                 fname,
@@ -365,8 +364,8 @@ pub async fn run_deps_action_scoped(
                     Error::Invalid(format!("dependency '{m}' not found in {fname}"))
                 }
             })?;
-            fs::write(manifest_path, &updated)
-                .map_err(|e| Error::Internal(format!("write {}: {e}", manifest_path.display())))?;
+            crate::atomic_fs::atomic_write_bytes(manifest_path, updated.as_bytes())
+                .map_err(|e| crate::target::map_io_err("write manifest", manifest_path, e))?;
             (true, format!("Updated {m} to {v}"))
         }
         _ => {
@@ -422,10 +421,10 @@ async fn run_go_mod_deps_action(
         }
         "merge_directives" => {
             let raw = fs::read_to_string(manifest_path)
-                .map_err(|e| Error::Internal(format!("read go.mod: {e}")))?;
+                .map_err(|e| crate::target::map_io_err("read go.mod", manifest_path, e))?;
             let merged = merge_go_mod_requires(&raw);
-            fs::write(manifest_path, &merged)
-                .map_err(|e| Error::Internal(format!("write go.mod: {e}")))?;
+            crate::atomic_fs::atomic_write_bytes(manifest_path, merged.as_bytes())
+                .map_err(|e| crate::target::map_io_err("write go.mod", manifest_path, e))?;
             Ok((true, "Merged require directives".into()))
         }
         "update_one" => {
@@ -436,10 +435,10 @@ async fn run_go_mod_deps_action(
             };
             if v != "latest" && v != "patch" {
                 let raw = fs::read_to_string(manifest_path)
-                    .map_err(|e| Error::Internal(format!("read go.mod: {e}")))?;
+                    .map_err(|e| crate::target::map_io_err("read go.mod", manifest_path, e))?;
                 if let Some(updated) = bump_go_mod_in_place(&raw, m, v) {
-                    fs::write(manifest_path, updated)
-                        .map_err(|e| Error::Internal(format!("write go.mod: {e}")))?;
+                    crate::atomic_fs::atomic_write_bytes(manifest_path, updated.as_bytes())
+                        .map_err(|e| crate::target::map_io_err("write go.mod", manifest_path, e))?;
                 }
             }
             if !otto_core::e2e::isolated() {
@@ -557,13 +556,11 @@ fn is_go_tidy_diff(stdout: &str) -> bool {
     lines.next() == Some(headers.0)
         && lines.next() == Some(headers.1)
         && lines.next().is_some_and(|hunk| {
-            static RE_HUNK: OnceLock<Regex> = OnceLock::new();
-            RE_HUNK
-                .get_or_init(|| {
-                    Regex::new(r"^@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@$")
-                        .expect("valid unified diff hunk pattern")
-                })
-                .is_match(hunk)
+            static RE_HUNK: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"^@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@$")
+                    .expect("valid unified diff hunk pattern")
+            });
+            RE_HUNK.is_match(hunk)
         })
         && lines.any(|line| line.starts_with(['+', '-']))
 }
@@ -761,11 +758,13 @@ pub fn bump_manifest_version_in_place_scoped(
         "package.json" => {
             let items = parse_package_json(content);
             let hit = items.iter().find(|i| i.name == module)?;
-            let line = content.lines().nth((hit.version_line - 1) as usize)?;
+            let line = content
+                .lines()
+                .nth(hit.version_line.saturating_sub(1) as usize)?;
             let cur_slice: String = line
                 .chars()
-                .skip((hit.version_col - 1) as usize)
-                .take((hit.version_end_col - hit.version_col) as usize)
+                .skip(hit.version_col.saturating_sub(1) as usize)
+                .take(hit.version_end_col.saturating_sub(hit.version_col) as usize)
                 .collect();
             let prefix = if cur_slice.starts_with('^') {
                 "^"
@@ -930,14 +929,21 @@ fn replace_xml_property_tag(content: &str, prop: &str, new_ver: &str) -> Option<
             && bytes.get(close_prop_end) == Some(&b'>')
         {
             let inner = &content[after_open..close_start];
-            let lead_ws = inner.len() - inner.trim_start().len();
-            let trail_ws = inner[lead_ws..].len() - inner[lead_ws..].trim_end().len();
+            let lead_ws = inner.len().saturating_sub(inner.trim_start().len());
+            let trimmed_start = &inner[lead_ws..];
+            let trail_ws = trimmed_start
+                .len()
+                .saturating_sub(trimmed_start.trim_end().len());
+            let inner_trimmed_len = inner.len().saturating_sub(lead_ws).saturating_sub(trail_ws);
             let mut out = String::with_capacity(
-                content.len() - (inner.len() - lead_ws - trail_ws) + new_ver.len(),
+                content
+                    .len()
+                    .saturating_sub(inner_trimmed_len)
+                    .saturating_add(new_ver.len()),
             );
             out.push_str(&content[..after_open + lead_ws]);
             out.push_str(new_ver);
-            out.push_str(&content[close_start - trail_ws..]);
+            out.push_str(&content[close_start.saturating_sub(trail_ws)..]);
             return Some(out);
         }
     }

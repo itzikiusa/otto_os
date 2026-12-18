@@ -25,7 +25,6 @@ pub mod html;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -388,9 +387,16 @@ fn parse(bytes: &[u8]) -> Option<Catalog> {
     Some(cat)
 }
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+fn parse_reader<R: std::io::Read>(reader: R) -> Option<Catalog> {
+    let mut cat: Catalog = serde_json::from_reader(reader).ok()?;
+    if !cat.steps.windows(2).all(|w| w[0].name <= w[1].name) {
+        cat.steps.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    Some(cat)
+}
 
-/// Written through a unique temporary file, in a folder only the daemon user can read.
+/// Written through a unique `create_new` temporary file with `0o600` initial mode,
+/// in a `0o700` folder only the daemon user can read.
 async fn write_private(path: &Path, cat: &Catalog) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(path);
     tokio::fs::create_dir_all(dir).await?;
@@ -399,32 +405,13 @@ async fn write_private(path: &Path, cat: &Catalog) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await?;
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("catalog.json");
-    let tmp = dir.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
-    let bytes = serde_json::to_vec(cat)?;
-    if let Err(e) = tokio::fs::write(&tmp, &bytes).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) =
-            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await
-        {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
-        }
-    }
-    if let Err(e) = tokio::fs::rename(&tmp, path).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e);
-    }
-    Ok(())
+    let path_owned = path.to_path_buf();
+    let cat_owned = cat.clone();
+    tokio::task::spawn_blocking(move || {
+        otto_core::fs_atomic::write_atomic_json(&path_owned, &cat_owned, Some(0o600))
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// What the IDE shows about the catalogue a project's Jenkinsfiles complete from.
@@ -543,8 +530,9 @@ fn read_cached_sync(path: &Path) -> Option<Arc<Catalog>> {
     if let Some(hit) = cache_get_by_rev(path, rev) {
         return Some(hit);
     }
-    let bytes = std::fs::read(path).ok()?;
-    let cat = Arc::new(parse(&bytes)?);
+    let file = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::new(file);
+    let cat = Arc::new(parse_reader(reader)?);
     let final_rev = std::fs::metadata(path)
         .ok()
         .map(|m| FileRev::from_meta(&m))

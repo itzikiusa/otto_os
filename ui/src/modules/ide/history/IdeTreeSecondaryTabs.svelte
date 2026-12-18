@@ -1,5 +1,7 @@
 <script module lang="ts">
-  const OUTLINE_COLLATOR = new Intl.Collator();
+  import { isImeComposing } from '../../../lib/safeNum';
+  import { getCollator } from '../../../lib/intlCache';
+  const OUTLINE_COLLATOR = getCollator();
 </script>
 
 <script lang="ts">
@@ -106,7 +108,7 @@
     } else if (e.key === 'End') {
       e.preventDefault();
       void focusOutlineIdx(displayedSymbols.length - 1);
-    } else if (e.key === 'Enter') {
+    } else if (e.key === 'Enter' && !isImeComposing(e)) {
       e.preventDefault();
       const item = displayedSymbols[idx];
       if (item) jumpOutline(item);
@@ -171,7 +173,7 @@
             if (e.key === 'Escape' && outlineFilter) {
               e.preventDefault();
               outlineFilter = '';
-            } else if ((e.key === 'ArrowDown' || e.key === 'Enter') && displayedSymbols.length > 0) {
+            } else if ((e.key === 'ArrowDown' || (e.key === 'Enter' && !isImeComposing(e))) && displayedSymbols.length > 0) {
               e.preventDefault();
               if (e.key === 'Enter' && displayedSymbols.length === 1) jumpOutline(displayedSymbols[0]);
               else void focusOutlineIdx(0);

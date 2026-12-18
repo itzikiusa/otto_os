@@ -51,10 +51,10 @@ use self::sdk_paths::{
 pub(crate) use self::search::{
     invalidate_file_index_cache, invalidate_file_index_cache_batch, is_generated_build_dir,
 };
-pub(crate) use self::ssh_exec::canonicalize_local_root_dir;
+pub(crate) use self::ssh_exec::{canonicalize_local_root_dir, map_io_err};
 use self::ssh_exec::{
-    join_remote, map_io_err, remote_parent, resolve_local_prospective_in_roots,
-    resolve_remote_in_roots, resolve_remote_in_roots_or_sdk, SshControlSocket,
+    join_remote, remote_parent, resolve_local_prospective_in_roots, resolve_remote_in_roots,
+    resolve_remote_in_roots_or_sdk, SshControlSocket,
 };
 
 /// Maximum bytes read into the text editor buffer (`4 MiB`).

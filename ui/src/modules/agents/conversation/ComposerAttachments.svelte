@@ -23,7 +23,7 @@
     attachments = [],
     onremoveattachment,
   }: Props = $props();
-  let preview = $state<ComposerAttachment | null>(null);
+  let preview = $state.raw<ComposerAttachment | null>(null);
 </script>
 
 {#if mentionedFiles.length > 0}

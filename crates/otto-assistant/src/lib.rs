@@ -17,5 +17,6 @@ pub mod personal_agent_team;
 pub mod personal_agent_threads;
 pub mod personal_agents_engine;
 pub mod personal_agents_scheduler;
+pub mod policy;
 
 pub use ctx::{AgentSessionOutcome, AgentSessionRun, AssistantCtx, BoxFut, RunFailureNotice};

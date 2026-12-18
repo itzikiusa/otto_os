@@ -373,6 +373,7 @@ pub async fn run_with_routes(
                 relevance: None,
                 mitigation_reason: None,
                 reachability: None,
+                suppressions: Vec::new(),
             });
         }
     }
@@ -578,6 +579,7 @@ pub(crate) fn inspect_headers(root: &Path, url: &Url, headers: &HeaderMap) -> Ve
                 relevance: None,
                 mitigation_reason: None,
                 reachability: None,
+                suppressions: Vec::new(),
             }
         })
         .collect()

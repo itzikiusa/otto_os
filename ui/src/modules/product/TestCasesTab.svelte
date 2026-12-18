@@ -166,16 +166,12 @@
 
   /** A failed load — inline with Retry, never as "No test cases yet". */
   let loadError = $state<string | null>(null);
-  async function loadRuns(): Promise<void> {
-    loadError = null;
+  let runsSeq = 0; async function loadRuns(): Promise<void> {
+    const seq = ++runsSeq, owns = product.captureSelection(); loadError = null;
     try {
       await product.loadTestcases();
-      if (product.testcaseRuns.length > 0 && !activeRunId) {
-        activeRunId = product.testcaseRuns[0].run.id;
-      }
-    } catch (e) {
-      loadError = loadErrorText(e);
-    }
+      if (seq === runsSeq && owns() && product.testcaseRuns.length > 0 && !activeRunId) activeRunId = product.testcaseRuns[0].run.id;
+    } catch (e) { if (seq === runsSeq && owns()) loadError = loadErrorText(e); }
   }
 
   // Reset on story change — depends on the story id only (storyReset.svelte.ts).

@@ -403,7 +403,19 @@ function body(r: R, s: SiteSection): string {
     case 'pricing/compare': {
       const tiers = items(s, 'item/tier');
       const rows: string[] = [];
-      for (const t of tiers) for (const x of lines(t.props, 'features')) if (!rows.includes(x)) rows.push(x);
+      const rowSet = new Set<string>();
+      const tierFeatures = tiers.map((t) => {
+        const feats = lines(t.props, 'features');
+        const set = new Set<string>();
+        for (const x of feats) {
+          set.add(x);
+          if (!rowSet.has(x)) {
+            rowSet.add(x);
+            rows.push(x);
+          }
+        }
+        return set;
+      });
       const th = tiers
         .map(
           (b) =>
@@ -415,9 +427,9 @@ function body(r: R, s: SiteSection): string {
         .map(
           (row) =>
             `<tr><th scope="row">${esc(row)}</th>` +
-            tiers
-              .map((b) =>
-                lines(b.props, 'features').includes(row)
+            tierFeatures
+              .map((feats) =>
+                feats.has(row)
                   ? `<td>${svg(SITE_ICONS.check, 'os-ico os-ico--yes')}<span class="os-sr">Included</span></td>`
                   : `<td><span class="os-dash" aria-hidden="true">—</span><span class="os-sr">Not included</span></td>`,
               )

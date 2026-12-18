@@ -646,12 +646,17 @@ impl BrokersService {
         .map_err(join)?;
         match res {
             Ok(r) => Ok(r),
-            Err(e) => Ok(TestClusterResp {
-                ok: false,
-                latency_ms: 0,
-                message: e.to_string(),
-                broker_count: 0,
-            }),
+            Err(e) => {
+                if matches!(e, Error::Internal(_)) {
+                    tracing::error!(cluster_id = %id, error = %e, "broker cluster test internal error");
+                }
+                Ok(TestClusterResp {
+                    ok: false,
+                    latency_ms: 0,
+                    message: e.public_message(),
+                    broker_count: 0,
+                })
+            }
         }
     }
 

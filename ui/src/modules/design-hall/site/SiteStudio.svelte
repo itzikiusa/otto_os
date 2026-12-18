@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParseObject } from '../../../lib/safeJson';
   // Site Studio — the artifact view mounts it for `otto-site` documents and it
   // owns the layout (ArtifactStage mounts the compact page for Compare):
   //   toolbar: breakpoint · zoom · motion · undo/redo · notices   Preview · Publish ▾
@@ -239,9 +240,9 @@
   let leftTab = $state<'pages' | 'layers' | 'blocks'>('layers');
   let scale = $state(1);
   try {
-    const p = JSON.parse(localStorage.getItem(PREFS) ?? '{}');
+    const p = safeJsonParseObject<Record<string, unknown>>(localStorage.getItem(PREFS), {});
     if (p.device === 'desktop' || p.device === 'tablet' || p.device === 'mobile') device = p.device;
-    if (p.zoom === 'fit' || [50, 75, 100].includes(p.zoom)) zoom = p.zoom;
+    if (p.zoom === 'fit' || p.zoom === 50 || p.zoom === 75 || p.zoom === 100) zoom = p.zoom;
     if (p.leftTab === 'pages' || p.leftTab === 'layers' || p.leftTab === 'blocks') leftTab = p.leftTab;
   } catch {
     /* private mode / blocked storage: defaults */

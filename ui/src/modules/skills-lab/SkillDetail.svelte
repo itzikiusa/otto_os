@@ -65,6 +65,7 @@
     onopenreview?: (id: string) => void;
   }
   let { group, source, tab, wsId, libraryBody, bodyOf, onsource, ontab, onchanged, ondeleted, onbody, onreview, onevaluate, ondirty, onopenrun, onopenreview }: Props = $props();
+  const driftedSet = $derived(new Set(group.driftedSources));
 
   // Unsaved edits in the Edit tab: leaving the tab (or the copy) unmounts the
   // editor, so ask first instead of silently dropping the draft.
@@ -345,7 +346,7 @@
           <button class="variant" class:active={v.source === variant.source} aria-pressed={v.source === variant.source} onclick={() => goSource(v.source)} data-testid="variant-{v.source}">
             {#if v.source === 'library'}<Icon name="book" size={12} />{:else if v.source === 'bundled'}<Icon name="box" size={12} />{:else}<ProviderIcon provider={v.source} size={12} />{/if}
             {sourceLabel(v.source)}
-            {#if group.driftedSources.includes(v.source)}<span class="vdot" title="Differs from {sourceLabel(group.reference)}"></span>{/if}
+            {#if driftedSet.has(v.source)}<span class="vdot" title="Differs from {sourceLabel(group.reference)}"></span>{/if}
           </button>
         {/each}
       </div>

@@ -10,13 +10,12 @@ pub(crate) fn id(kind: &str, component: &str, name: &str) -> String {
     h.update(name.as_bytes());
     let digest = h.finalize();
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut buf = [0u8; 24];
-    for (i, &b) in digest[..12].iter().enumerate() {
-        buf[i * 2] = HEX[(b >> 4) as usize];
-        buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    let mut out = String::with_capacity(24);
+    for &b in &digest[..12] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
-    // SAFETY: `buf` contains only ASCII hex digits from `HEX`.
-    String::from_utf8(buf.to_vec()).expect("ascii hex")
+    out
 }
 /// Rank slow operations by EXCLUSIVE (self) time so one root cause is not
 /// suggested once per ancestor: an HTTP handler that only waits on a git
@@ -30,10 +29,10 @@ pub(crate) fn rank(
     c: &TelemetryConfig,
     now: i64,
 ) -> Vec<Suggestion> {
-    let self_ref: HashMap<(&str, &str), f64> = self_ms
-        .iter()
-        .map(|((comp, name), &v)| ((comp.as_str(), name.as_str()), v))
-        .collect();
+    let mut self_ref: HashMap<(&str, &str), f64> = HashMap::with_capacity(self_ms.len());
+    for ((comp, name), &v) in self_ms {
+        self_ref.insert((comp.as_str(), name.as_str()), v);
+    }
     let own = |op: &OperationSummary| {
         self_ref
             .get(&(op.component.as_str(), op.name.as_str()))
@@ -51,7 +50,7 @@ pub(crate) fn rank(
             .then_with(|| b.p95_ms.total_cmp(&a.p95_ms))
             .then_with(|| a.name.cmp(&b.name))
     });
-    let mut claimed: HashSet<&str> = HashSet::new();
+    let mut claimed: HashSet<&str> = HashSet::with_capacity(candidates.len());
     candidates
         .into_iter()
         .filter(|(op, _)| op.trace_id.is_empty() || claimed.insert(op.trace_id.as_str()))

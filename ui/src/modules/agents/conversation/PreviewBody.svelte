@@ -169,7 +169,7 @@
     (kind === 'csv' || kind === 'tsv') && content != null ? parseDelimited(content, kind === 'csv' ? ',' : '\t') : null,
   );
   let wrapCells = $state(false);
-  let selectedCell = $state<{ label: string; value: string } | null>(null);
+  let selectedCell = $state.raw<{ label: string; value: string } | null>(null);
   $effect(() => {
     void req;
     selectedCell = null;

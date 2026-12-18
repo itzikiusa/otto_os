@@ -70,15 +70,18 @@ pub fn render_diff(diff: &otto_core::api::DiffResp, cap: usize) -> (String, bool
         out.push_str(&buf);
     }
     let partial = !omitted.is_empty() || diff.truncated == Some(true);
+    use std::fmt::Write as _;
     for (path, why) in &omitted {
-        out.push_str(&format!(
-            "--- a/{path}\n+++ b/{path}\n{DIFF_OMITTED_MARKER}{why} — read the file on disk)\n"
-        ));
+        let _ = writeln!(
+            out,
+            "--- a/{path}\n+++ b/{path}\n{DIFF_OMITTED_MARKER}{why} — read the file on disk)"
+        );
     }
     if diff.truncated == Some(true) && omitted.is_empty() {
-        out.push_str(&format!(
-            "{DIFF_OMITTED_MARKER}the provider truncated this diff — some files may be missing)\n"
-        ));
+        let _ = writeln!(
+            out,
+            "{DIFF_OMITTED_MARKER}the provider truncated this diff — some files may be missing)"
+        );
     }
     (out, partial)
 }
@@ -1718,10 +1721,14 @@ pub fn workflow_review_config(
     } else {
         providers.to_vec()
     };
-    base.summarizer.provider = provs[0].clone();
+    let lead_provider = provs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| default_provider.to_string());
+    base.summarizer.provider = lead_provider.clone();
     if lenses.is_empty() {
         for a in base.agents.iter_mut() {
-            a.provider = provs[0].clone();
+            a.provider = lead_provider.clone();
             a.providers = provs.clone();
         }
     } else {
@@ -1729,7 +1736,7 @@ pub fn workflow_review_config(
             .iter()
             .map(|lens| ReviewAgentCfg {
                 name: title_case_lens(lens),
-                provider: provs[0].clone(),
+                provider: lead_provider.clone(),
                 providers: provs.clone(),
                 model: String::new(),
                 prompt: workflow_review_lens_prompt(),
@@ -1976,9 +1983,13 @@ pub fn workflow_review_config_from_json(
             if lens.is_empty() && instr.is_empty() {
                 return None;
             }
+            let lead_provider = provs
+                .first()
+                .cloned()
+                .unwrap_or_else(|| default_provider.to_string());
             Some(ReviewAgentCfg {
                 name,
-                provider: provs[0].clone(),
+                provider: lead_provider,
                 providers: provs,
                 model,
                 prompt,
@@ -1992,8 +2003,8 @@ pub fn workflow_review_config_from_json(
             })
         })
         .collect();
-    if !agents.is_empty() {
-        base.summarizer.provider = agents[0].provider.clone();
+    if let Some(first) = agents.first() {
+        base.summarizer.provider = first.provider.clone();
         base.agents = agents;
     }
     if let Some(s) = summarizer {

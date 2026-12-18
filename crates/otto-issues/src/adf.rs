@@ -282,8 +282,9 @@ fn render_list_item_child(node: &Value, out: &mut String) {
 }
 
 fn render_ordered_item(node: &Value, out: &mut String, index: usize) {
+    use std::fmt::Write as _;
     let children = node.get("content").and_then(|v| v.as_array());
-    out.push_str(&format!("{index}. "));
+    let _ = write!(out, "{index}. ");
     if let Some(children) = children {
         for child in children {
             render_list_item_child(child, out);

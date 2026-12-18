@@ -1,3 +1,4 @@
+import { getCollator } from '../intlCache.ts';
 // Agent UI control — Message Brokers (Kafka) handlers (`otto.ui_brokers_*`).
 // The Brokers page (`#/brokers`, part of the Connections pane) keeps its view
 // state in components — the cluster sub-tab in BrokersPage, the open topic in
@@ -27,7 +28,7 @@ import type {
 } from '../api/types';
 import { agentLabel, asUiError, capList, dismissOnAbort, createPagePort, highlightWhenReady, resolveByIdOrName, waitFor } from './pagePort';
 
-const BROKER_CMD_COLLATOR = new Intl.Collator();
+const BROKER_CMD_COLLATOR = getCollator();
 
 /** BrokersPage: the cluster sub-tab strip. */
 export const brokersPagePort = createPagePort<{ setTab(view: ClusterView): void }>('the Message Brokers page');

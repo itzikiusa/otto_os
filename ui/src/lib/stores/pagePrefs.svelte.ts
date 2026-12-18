@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../safeJson';
 type PagePreference = { actions?: string[]; view?: string };
 
 export interface ViewActionDef {
@@ -23,7 +24,7 @@ const STORAGE_KEY = 'otto.pagePrefs';
 function readPreferences(): Map<string, PagePreference> {
   const pages = new Map<string, PagePreference>();
   try {
-    const saved: unknown = JSON.parse(globalThis.localStorage?.getItem(STORAGE_KEY) ?? '{}');
+    const saved: unknown = safeJsonParse<unknown>(globalThis.localStorage?.getItem(STORAGE_KEY), null);
     if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return pages;
 
     for (const [id, value] of Object.entries(saved)) {

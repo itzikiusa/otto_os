@@ -330,10 +330,17 @@ fn merge_queue(queue: &mut Vec<QueuedRecord>) -> bool {
 /// opening prompt or a `thread_message` from that thread ([`AgentRuntime::peer_header`]).
 pub(super) fn asked_by(prompt: &str, parent: &Id) -> bool {
     let first = prompt.lines().next().unwrap_or("");
-    (first.starts_with("[Subagent task from thread ")
+    let framed = first.starts_with("[Subagent task from thread ")
         || first.starts_with("[Opened by thread ")
-        || first.starts_with("[Message from thread "))
-        && first.contains(&format!(", id {parent}). "))
+        || first.starts_with("[Message from thread ");
+    if !framed {
+        return false;
+    }
+    first.match_indices(", id ").any(|(idx, _)| {
+        first[idx + 5..]
+            .strip_prefix(parent.as_str())
+            .is_some_and(|rest| rest.starts_with("). "))
+    })
 }
 
 /// Called with the lock held when a turn ends: a child's end goes to the
@@ -376,7 +383,9 @@ fn turn_reply<'a>(
             TurnItemKind::AssistantMessage { text, .. } if !text.trim().is_empty() => {
                 said.push((i.ordinal, text.as_str()));
             }
-            TurnItemKind::UserMessage { text, .. } if i.id == format!("{turn_id}:user") => {
+            TurnItemKind::UserMessage { text, .. }
+                if i.id.strip_prefix(turn_id.as_str()) == Some(":user") =>
+            {
                 asked = asked_by(text, parent);
             }
             // Why it failed, so the asker can say so instead of retrying blind.
@@ -394,7 +403,8 @@ fn turn_reply<'a>(
         if !answer.is_empty() {
             answer.push_str("\n\n");
         }
-        answer.push_str(&format!("Error: {e}"));
+        use std::fmt::Write as _;
+        let _ = write!(answer, "Error: {e}");
     }
     (answer, asked)
 }

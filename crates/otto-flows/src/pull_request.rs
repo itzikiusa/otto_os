@@ -58,9 +58,15 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
     }
     let rel = req.repo.clone().unwrap_or_default();
     let Some(state) = repo.repos.get(&rel) else {
+        let mut names = String::new();
+        for (idx, key) in repo.repos.keys().enumerate() {
+            if idx > 0 {
+                names.push_str(", ");
+            }
+            names.push_str(key);
+        }
         return Err(Error::Invalid(format!(
-            "name the repository of this pull request, one of: {}",
-            repo.repos.keys().cloned().collect::<Vec<_>>().join(", ")
+            "name the repository of this pull request, one of: {names}"
         )));
     };
     let (root, base, clean_head) = (
@@ -333,7 +339,7 @@ fn branch_name(run: &ThreadFlowRun) -> String {
             break;
         }
     }
-    let tail = &run.id[run.id.len().saturating_sub(6)..];
+    let tail = &run.id[run.id.ceil_char_boundary(run.id.len().saturating_sub(6))..];
     let slug = slug.trim_end_matches('-');
     let slug = if slug.is_empty() { "run" } else { slug };
     format!("flow/{slug}-{}", tail.to_lowercase())

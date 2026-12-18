@@ -404,11 +404,19 @@ impl ThreadStepRunner {
                 unseen.extend(t.files.iter().map(|f| f.name.clone()));
             }
             if !unseen.is_empty() {
-                req.text.push_str(&format!(
-                    "\n\nThe person attached {} file(s) you cannot view: {}.",
-                    unseen.len(),
-                    unseen.join(", ")
-                ));
+                use std::fmt::Write as _;
+                let _ = write!(
+                    req.text,
+                    "\n\nThe person attached {} file(s) you cannot view: ",
+                    unseen.len()
+                );
+                for (i, name) in unseen.iter().enumerate() {
+                    if i > 0 {
+                        req.text.push_str(", ");
+                    }
+                    req.text.push_str(name);
+                }
+                req.text.push('.');
             }
         }
         let mut opts = step_turn_opts(t, cancel);

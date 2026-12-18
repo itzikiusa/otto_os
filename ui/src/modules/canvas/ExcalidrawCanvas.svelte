@@ -23,6 +23,7 @@
   import { toastAgentEdit } from './agentUndo';
   import { toastError } from '../../lib/toastError';
   import { canvas } from '../../lib/stores/canvas.svelte';
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { canvasDocBus } from '../../lib/events.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -235,24 +236,24 @@
     const trimmed = (source ?? '').trim();
     let raw: ExcalidrawSceneRaw | null = null;
     if (trimmed) {
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (
-          !parsed ||
-          typeof parsed !== 'object' ||
-          Array.isArray(parsed) ||
-          ('elements' in parsed && !Array.isArray((parsed as { elements?: unknown }).elements))
-        ) {
-          parseError = 'Malformed Excalidraw scene: expected a JSON object with an elements array.';
-          lastApplied = source;
-          return;
-        }
-        raw = parsed as ExcalidrawSceneRaw;
-      } catch (e) {
-        parseError = `Malformed Excalidraw JSON: ${loadErrorText(e)}`;
+      const res = safeJsonParseResult<unknown>(trimmed);
+      if (!res.ok) {
+        parseError = `Malformed Excalidraw JSON: ${loadErrorText(res.error)}`;
         lastApplied = source;
         return;
       }
+      const parsed = res.value;
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        ('elements' in parsed && !Array.isArray((parsed as { elements?: unknown }).elements))
+      ) {
+        parseError = 'Malformed Excalidraw scene: expected a JSON object with an elements array.';
+        lastApplied = source;
+        return;
+      }
+      raw = parsed as ExcalidrawSceneRaw;
     }
     parseError = null;
     const elements = normalizeScene(raw);
@@ -521,26 +522,26 @@
     const trimmed = (canvas.source ?? '').trim();
     let raw: ExcalidrawSceneRaw | null = null;
     if (trimmed) {
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (
-          !parsed ||
-          typeof parsed !== 'object' ||
-          Array.isArray(parsed) ||
-          ('elements' in parsed && !Array.isArray((parsed as { elements?: unknown }).elements))
-        ) {
-          parseError = 'Malformed Excalidraw scene: expected a JSON object with an elements array.';
-          lastApplied = canvas.source ?? '';
-          pendingInitialFiles = null;
-          return { elements: [], appState: persistedAppState(null), scrollToContent: false };
-        }
-        raw = parsed as ExcalidrawSceneRaw;
-      } catch (e) {
-        parseError = `Malformed Excalidraw JSON: ${loadErrorText(e)}`;
+      const res = safeJsonParseResult<unknown>(trimmed);
+      if (!res.ok) {
+        parseError = `Malformed Excalidraw JSON: ${loadErrorText(res.error)}`;
         lastApplied = canvas.source ?? '';
         pendingInitialFiles = null;
         return { elements: [], appState: persistedAppState(null), scrollToContent: false };
       }
+      const parsed = res.value;
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        ('elements' in parsed && !Array.isArray((parsed as { elements?: unknown }).elements))
+      ) {
+        parseError = 'Malformed Excalidraw scene: expected a JSON object with an elements array.';
+        lastApplied = canvas.source ?? '';
+        pendingInitialFiles = null;
+        return { elements: [], appState: persistedAppState(null), scrollToContent: false };
+      }
+      raw = parsed as ExcalidrawSceneRaw;
     }
     parseError = null;
     const elements = normalizeScene(raw);

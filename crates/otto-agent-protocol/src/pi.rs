@@ -59,16 +59,22 @@ use crate::driver::{
 
 /// A multi-edit `edit` call as one patch: a hunk per `(oldText, newText)`.
 fn edit_hunks(path: &str, edits: &[(String, String)]) -> String {
+    use std::fmt::Write as _;
     let p = path.trim_start_matches('/');
-    let mut out = format!("--- a/{p}\n+++ b/{p}\n");
+    let mut out = String::with_capacity(p.len() * 2 + 64 + edits.len() * 128);
+    let _ = writeln!(out, "--- a/{p}\n+++ b/{p}");
     for (old, new) in edits {
         let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
-        out.push_str(&format!("@@ -1,{} +1,{} @@\n", o.len(), n.len()));
+        let _ = writeln!(out, "@@ -1,{} +1,{} @@", o.len(), n.len());
         for l in o {
-            out.push_str(&format!("-{l}\n"));
+            out.push('-');
+            out.push_str(l);
+            out.push('\n');
         }
         for l in n {
-            out.push_str(&format!("+{l}\n"));
+            out.push('+');
+            out.push_str(l);
+            out.push('\n');
         }
     }
     out
@@ -376,7 +382,9 @@ impl PiDriver {
                 chrono::Utc::now(),
             ));
         }
-        let (id, text, started_at) = self.thought.as_mut().expect("set above");
+        let Some((id, text, started_at)) = self.thought.as_mut() else {
+            return;
+        };
         text.push_str(delta);
         let mut it = item(
             id.clone(),
@@ -409,7 +417,9 @@ impl PiDriver {
                 chrono::Utc::now(),
             ));
         }
-        let (id, text, started_at) = self.message.as_mut().expect("set above");
+        let Some((id, text, started_at)) = self.message.as_mut() else {
+            return;
+        };
         text.push_str(delta);
         let mut it = item(
             id.clone(),
@@ -1716,8 +1726,7 @@ impl StructuredDriver for PiDriver {
     }
 
     fn snapshot_state_raw(&self) -> Box<serde_json::value::RawValue> {
-        serde_json::value::to_raw_value(self)
-            .unwrap_or_else(|_| serde_json::value::RawValue::from_string("null".into()).unwrap())
+        serde_json::value::to_raw_value(self).unwrap_or_default()
     }
 
     fn restore_state(&mut self, state: &Value) -> Result<(), DriverError> {

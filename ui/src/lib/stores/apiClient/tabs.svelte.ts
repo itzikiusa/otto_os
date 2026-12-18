@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from '../../safeJson.ts';
 // The API client's open request tabs: the drafts, the active index, their
 // per-workspace persistence and each tab's response slot. Split out of
 // apiClient.svelte.ts (arch-6-03); the store keeps `tabs`, `draft`,
@@ -318,7 +319,7 @@ export class ApiTabs {
     try {
       const raw = localStorage.getItem(tabsKey(wid));
       if (raw) {
-        const p = JSON.parse(raw) as Partial<PersistedTabs>;
+        const p = safeJsonParseObject<Partial<PersistedTabs>>(raw, {});
         const seen = new Set<string>();
         next = (Array.isArray(p.tabs) ? p.tabs : [])
           .map(sanitizeDraft)
@@ -357,7 +358,7 @@ export class ApiTabs {
     } else {
       try {
         const raw = localStorage.getItem(tabsKey(wid));
-        if (raw) {const saved = JSON.parse(raw) as PersistedTabs; if (Array.isArray(saved.tabs)) {
+        if (raw) {const saved = safeJsonParseObject<Partial<PersistedTabs>>(raw, {}); if (Array.isArray(saved.tabs)) {
           saved.tabs = saved.tabs.map(update);localStorage.setItem(tabsKey(wid),JSON.stringify(saved));
         }}
       } catch { /* The server retains the saved request if browser storage is unavailable. */ }

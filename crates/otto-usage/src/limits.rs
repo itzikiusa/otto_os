@@ -480,14 +480,23 @@ impl ActiveLimitProviders {
 
     /// Whether the exact provider slug (`"claude"`, `"claudework"`, …) is enabled.
     pub fn is_builtin_slug_enabled(&self, slug: &str) -> bool {
-        self.enabled_slugs
-            .contains(&slug.trim().to_ascii_lowercase())
+        let t = slug.trim();
+        if !t.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.enabled_slugs.contains(t)
+        } else {
+            self.enabled_slugs.contains(&t.to_ascii_lowercase())
+        }
     }
 
     /// Whether any provider in `family` (`"claude"`, `"codex"`, `"agy"`, `"grok"`) is enabled.
     pub fn is_family_enabled(&self, family: &str) -> bool {
-        let lc = family.trim().to_ascii_lowercase();
-        self.enabled_slugs.contains(&lc) || self.enabled_families.contains(&lc)
+        let t = family.trim();
+        if !t.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.enabled_slugs.contains(t) || self.enabled_families.contains(t)
+        } else {
+            let lc = t.to_ascii_lowercase();
+            self.enabled_slugs.contains(&lc) || self.enabled_families.contains(&lc)
+        }
     }
 
     /// Whether `provider` (`claude`, `codex`, `agy`, `grok`, …) is enabled at the family level.
@@ -497,10 +506,15 @@ impl ActiveLimitProviders {
 
     /// Whether `family`'s CLI is installed/resolvable (defaults to `true` when unset).
     pub fn is_installed(&self, family: &str) -> bool {
-        let lc = family.trim().to_ascii_lowercase();
-        self.installed_families
-            .as_ref()
-            .is_none_or(|set| set.contains(&lc))
+        let Some(set) = self.installed_families.as_ref() else {
+            return true;
+        };
+        let t = family.trim();
+        if !t.bytes().any(|b| b.is_ascii_uppercase()) {
+            set.contains(t)
+        } else {
+            set.contains(&t.to_ascii_lowercase())
+        }
     }
 
     /// Whether the default `~/.claude` login should be shown: when built-in

@@ -51,10 +51,15 @@ impl PullMode {
 /// A `pull.rebase` / `branch.<name>.rebase` value that means "rebase": git's
 /// boolean-true spellings plus `merges`/`interactive` (and their `m`/`i`).
 fn is_rebase_value(v: &str) -> bool {
-    matches!(
-        v.trim().to_ascii_lowercase().as_str(),
-        "true" | "yes" | "on" | "1" | "merges" | "m" | "interactive" | "i"
-    )
+    let t = v.trim();
+    t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("yes")
+        || t.eq_ignore_ascii_case("on")
+        || t == "1"
+        || t.eq_ignore_ascii_case("merges")
+        || t.eq_ignore_ascii_case("m")
+        || t.eq_ignore_ascii_case("interactive")
+        || t.eq_ignore_ascii_case("i")
 }
 
 /// What a rebase onto `onto` would replay, for the confirm dialog.
@@ -371,7 +376,11 @@ impl LocalGit {
     /// conflicts, so merge/commit or merge/abort brings it back (G-257).
     pub(crate) async fn park_autostash(&self, sha: &str, origin: &str) {
         if let Some(gd) = self.git_dir().await {
-            let _ = tokio::fs::write(gd.join(PARKED_AUTOSTASH), format!("{sha}\n{origin}")).await;
+            let path = gd.join(PARKED_AUTOSTASH);
+            let body = format!("{sha}\n{origin}");
+            if let Err(e) = otto_core::fs_atomic::write_atomic_async(&path, body.as_bytes()).await {
+                tracing::warn!(path = %path.display(), error = %e, "git: failed to persist parked autostash");
+            }
         }
     }
 
@@ -388,7 +397,7 @@ impl LocalGit {
                 return Some(format!(
                     "couldn't switch back to {origin} ({e}) — your uncommitted changes stay in \
                      `git stash list` (stash {})",
-                    &sha[..sha.len().min(12)]
+                    &sha[..sha.floor_char_boundary(12)]
                 ));
             }
         }

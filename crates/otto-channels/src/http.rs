@@ -469,10 +469,21 @@ async fn test_integration(
                 ok: true,
                 error: None,
             })),
-            Err(e) => Ok(Json(TestMessageResp {
-                ok: false,
-                error: Some(e.to_string()),
-            })),
+            Err(e) => {
+                let msg = if let Some(core_err) = e.downcast_ref::<Error>() {
+                    if matches!(core_err, Error::Internal(_)) {
+                        tracing::error!(workspace_id = %ws_id, error = %core_err, "webhook test message internal error");
+                    }
+                    core_err.public_message()
+                } else {
+                    tracing::warn!(workspace_id = %ws_id, error = %e, "webhook test message failed");
+                    e.to_string()
+                };
+                Ok(Json(TestMessageResp {
+                    ok: false,
+                    error: Some(msg),
+                }))
+            }
         };
     }
 
@@ -529,10 +540,21 @@ async fn test_integration(
             ok: true,
             error: None,
         })),
-        Err(e) => Ok(Json(TestMessageResp {
-            ok: false,
-            error: Some(e.to_string()),
-        })),
+        Err(e) => {
+            let msg = if let Some(core_err) = e.downcast_ref::<Error>() {
+                if matches!(core_err, Error::Internal(_)) {
+                    tracing::error!(workspace_id = %ws_id, channel = ?channel, error = %core_err, "channel test message internal error");
+                }
+                core_err.public_message()
+            } else {
+                tracing::warn!(workspace_id = %ws_id, channel = ?channel, error = %e, "channel test message failed");
+                e.to_string()
+            };
+            Ok(Json(TestMessageResp {
+                ok: false,
+                error: Some(msg),
+            }))
+        }
     }
 }
 

@@ -538,13 +538,20 @@ fn go_qualifier_patterns(qualifier: &str) -> Option<(regex::Regex, regex::Regex)
         }
     }
     let esc = regex::escape(qualifier);
-    let decl = regex::Regex::new(&format!(
+    let decl = regex::RegexBuilder::new(&format!(
         r"\b{esc}\s+\*?([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b"
     ))
+    .size_limit(1 << 20)
+    .dfa_size_limit(1 << 20)
+    .build()
     .ok()?;
-    let assign = regex::Regex::new(&format!(
+    let assign = regex::RegexBuilder::new(&format!(
         r"\b{esc}(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)?\s*:?=\s*&?([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b"
-    )).ok()?;
+    ))
+    .size_limit(1 << 20)
+    .dfa_size_limit(1 << 20)
+    .build()
+    .ok()?;
     let pair = (decl, assign);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if !guard.iter().any(|(k, _)| k == qualifier) {

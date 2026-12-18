@@ -63,15 +63,13 @@ pub fn prompt_diff(diff: &str, max: usize) -> (String, bool, Vec<String>) {
     let mut left = max;
     for (n, &i) in order.iter().enumerate() {
         allot[i] = chunks[i].len().min(left / (chunks.len() - n));
-        left -= allot[i];
+        left = left.saturating_sub(allot[i]);
     }
     let mut cut = false;
-    let mut out = String::new();
-    for (chunk, mut end) in chunks.iter().zip(allot) {
+    let mut out = String::with_capacity(max);
+    for (chunk, end) in chunks.iter().zip(allot) {
         cut |= end < chunk.len();
-        while !chunk.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = chunk.floor_char_boundary(end);
         out.push_str(&chunk[..end]);
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');

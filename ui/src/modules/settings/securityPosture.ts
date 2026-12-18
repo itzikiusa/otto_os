@@ -1,3 +1,4 @@
+import { getCollator } from '../../lib/intlCache.ts';
 // Pure view-model helpers for the Settings -> Trust & safety Security Posture
 // card (`GET /api/v1/security-posture`). Kept free of Svelte/DOM imports so
 // `node --test` covers sorting, grouping, status mapping, and summary copy
@@ -125,7 +126,7 @@ export function categoryLabel(category: string): string {
   return spaced ? spaced[0].toUpperCase() + spaced.slice(1) : 'General';
 }
 
-const POSTURE_COLLATOR = new Intl.Collator();
+const POSTURE_COLLATOR = getCollator();
 const CATEGORY_ORDER_MAP = new Map<string, number>(CATEGORY_ORDER.map((c, i) => [c, i]));
 
 function categoryOrderRank(category: string): number {

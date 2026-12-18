@@ -245,7 +245,11 @@ pub async fn resolve_walkthrough(
                 "only github.com walkthrough assets can be resolved".into(),
             ))
         })?;
-    let mut safe = reqwest::Url::parse(WALKTHROUGH_ORIGIN).expect("static origin parses");
+    let mut safe = reqwest::Url::parse(WALKTHROUGH_ORIGIN).map_err(|e| {
+        ApiError(otto_core::Error::Internal(format!(
+            "walkthrough origin: {e}"
+        )))
+    })?;
     safe.set_path(parsed.path());
     safe.set_query(parsed.query());
     let url = resolve_one_hop(safe.as_str())

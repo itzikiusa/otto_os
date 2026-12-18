@@ -268,10 +268,7 @@ fn remove_if_generation(
 
 fn push_plugin_log(logs: &LogBuffers, slug: &str, stream: &'static str, raw: &str) {
     let line = if raw.len() > MAX_LOG_LINE_BYTES {
-        let mut end = MAX_LOG_LINE_BYTES;
-        while end > 0 && !raw.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = raw.floor_char_boundary(MAX_LOG_LINE_BYTES);
         format!("{}…", &raw[..end])
     } else {
         raw.to_string()
@@ -295,9 +292,17 @@ where
 {
     otto_core::supervise::spawn_boxed(async move {
         use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut lines = BufReader::new(pipe).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            push_plugin_log(&logs, &slug, stream, &line);
+        let mut reader = BufReader::new(pipe);
+        let mut line = String::with_capacity(256);
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                    push_plugin_log(&logs, &slug, stream, trimmed);
+                }
+            }
         }
     });
 }
@@ -392,7 +397,9 @@ impl PluginManager {
         let port = free_port().ok_or("no free loopback port")?;
         otto_netguard::register_daemon_port(port); // allow-local API calls can't reach it
         let data_dir = self.data_dir.join("plugins").join(&p.slug);
-        let _ = std::fs::create_dir_all(&data_dir);
+        if let Err(e) = tokio::fs::create_dir_all(&data_dir).await {
+            tracing::warn!(plugin = %p.slug, path = %data_dir.display(), error = %e, "plugins: create data_dir failed");
+        }
 
         let runtime_token = mint_plugin_token();
         let mut cmd = Command::new(prog);
@@ -1124,7 +1131,7 @@ async fn install<const PREVIEW: bool>(
     crate::auth::require_human(&auth.0)?;
     let _guard = ctx.plugins.lifecycle.lock().await;
     let home = ctx.plugins.plugins_home().to_path_buf();
-    std::fs::create_dir_all(&home).ok();
+    tokio::fs::create_dir_all(&home).await.ok();
 
     // Resolve the source into home/<slug>.
     let src = req.source.trim();

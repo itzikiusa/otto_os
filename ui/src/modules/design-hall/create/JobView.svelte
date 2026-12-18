@@ -25,11 +25,15 @@
   let stopping = $state(false);
   let now = $state(Date.now());
   const job = $derived(createStore.jobs[id]);
-  let meta = $state<ReturnType<typeof createStore.meta>>(null);
+  let meta = $state.raw<ReturnType<typeof createStore.meta>>(null);
   const steps = $derived(job ? jobSteps(job) : []);
   const step = $derived(job ? currentStep(job, steps) : null);
   const at = $derived(step ? steps.indexOf(step) : 0);
-  const elapsed = $derived(job ? Math.max(0, (now - Date.parse(job.created_at)) / 1000) : 0);
+  const elapsed = $derived.by(() => {
+    if (!job) return 0;
+    const start = Date.parse(job.created_at);
+    return Number.isFinite(start) ? Math.max(0, (now - start) / 1000) : 0;
+  });
   const left = $derived(step ? secondsLeft(steps, step, elapsed) : 0);
   const total = $derived(steps.length ? secondsLeft(steps, steps[0], 0) : 0);
   const slow = $derived(elapsed > total * 1.5);

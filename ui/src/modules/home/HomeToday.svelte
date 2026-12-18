@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDate } from '../../lib/intlCache';
   // The top of Home: one centred reading column (app.css .read-col) — the
   // greeting and today's line, then "Needs you" and "Working" as inbox rows
   // (lib/components/InboxRow, status words from lib/statusWords.ts), then
@@ -102,7 +103,7 @@
   });
   const dateLine = $derived.by(() => {
     void now();
-    return new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
+    return formatDate(Date.now(), { weekday: 'long', day: 'numeric', month: 'long' });
   });
   const summary = $derived.by(() => {
     const parts: string[] = [];

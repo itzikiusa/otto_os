@@ -12,6 +12,7 @@
 </script>
 
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
   import { tick } from 'svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -193,7 +194,7 @@
   }
 
   function onRenameKey(e: KeyboardEvent): void {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !isImeComposing(e)) {
       e.preventDefault();
       void commitRename();
     } else if (e.key === 'Escape') {

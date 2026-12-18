@@ -109,8 +109,12 @@ impl PolicyCache {
                 .await?,
         );
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= POLICY_CACHE_MAX {
-            map.clear();
+        if map.len() >= POLICY_CACHE_MAX && !map.contains_key(&key) {
+            let evict_n = (POLICY_CACHE_MAX / 8).max(1);
+            let doomed: Vec<_> = map.keys().take(evict_n).cloned().collect();
+            for k in doomed {
+                map.remove(&k);
+            }
         }
         map.insert(key, Arc::clone(&policy));
         Ok(policy)

@@ -123,9 +123,7 @@ impl Lexer<'_> {
                         self.i += 1;
                     }
                     // Never split a UTF-8 sequence.
-                    while !self.text.is_char_boundary(self.i) {
-                        self.i += 1;
-                    }
+                    self.i = self.text.ceil_char_boundary(self.i);
                     self.push(TokenKind::Ident, start);
                 }
                 b => {
@@ -335,9 +333,7 @@ impl Lexer<'_> {
             }
             break;
         }
-        while !self.text.is_char_boundary(j) {
-            j += 1;
-        }
+        j = self.text.ceil_char_boundary(j);
         self.i = j;
         Some(Span::new(start, j))
     }

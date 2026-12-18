@@ -178,10 +178,11 @@ async fn supervise(watcher: WatcherManager, cancel: CancelSignal) {
             // A story is "due" if it has never been polled, or if cadence_min
             // minutes have elapsed since the last poll.
             // Floor at 5 minutes so a misconfigured story can't hammer the Atlassian APIs.
-            let cadence = Duration::from_secs(story.watch_cadence_min.max(5) as u64 * 60);
+            let cadence =
+                Duration::from_secs((story.watch_cadence_min.max(5) as u64).saturating_mul(60));
             let is_due = match last_poll.get(&story.id) {
                 None => true,
-                Some(&last) => now.duration_since(last) >= cadence,
+                Some(&last) => now.saturating_duration_since(last) >= cadence,
             };
 
             if !is_due {
@@ -282,9 +283,11 @@ async fn poll_story(
     }
 
     // Keep the prior cursor until parsing and all question/event writes succeed.
-    let next_cursor =
+    let Some(next_cursor) =
         crate::service::advance_watch_cursor(story.watch_cursor.as_deref(), &comments)
-            .expect("nonempty comment batch has a cursor");
+    else {
+        return Ok(());
+    };
 
     // Step 5: reconcile — build prompt from open questions + new comments.
     let open_questions: Vec<ProductQuestion> = product_repo

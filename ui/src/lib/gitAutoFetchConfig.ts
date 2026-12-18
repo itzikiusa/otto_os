@@ -1,6 +1,8 @@
 // The Git page's auto-fetch policy (split out of stores/git.svelte.ts): the
 // cadences, the focus gate and the per-device toggle. Pure — no Svelte state.
 
+import { safeJsonParse } from './safeJson.ts';
+
 /** localStorage key for the auto-fetch toggle/interval (per-device). */
 export const AUTO_FETCH_KEY = 'otto_git_auto_fetch';
 export const DEFAULT_AUTO_FETCH_SEC = 120;
@@ -34,8 +36,8 @@ export function readAutoFetchConfig(): { enabled: boolean; intervalSec: number }
   if (typeof localStorage === 'undefined') return def;
   try {
     const raw = localStorage.getItem(AUTO_FETCH_KEY);
-    if (!raw) return def;
-    const p = JSON.parse(raw) as Partial<{ enabled: boolean; intervalSec: number }>;
+    const p = safeJsonParse<Partial<{ enabled: boolean; intervalSec: number }> | null>(raw, null);
+    if (!p || typeof p !== 'object') return def;
     return {
       enabled: typeof p.enabled === 'boolean' ? p.enabled : def.enabled,
       intervalSec:

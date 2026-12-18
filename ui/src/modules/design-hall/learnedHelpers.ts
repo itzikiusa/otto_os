@@ -1,3 +1,4 @@
+import { getDateTimeFormat } from '../../lib/intlCache.ts';
 // Pure constants, selection lookup, filtering, and formatting helpers for LearnedPage.
 import type { DesignLearnedResp, DesignSignal, Memory } from '../../lib/api/types';
 import type { LearnedTab } from './model';
@@ -65,9 +66,9 @@ export function resolveLearnedSelection(
 }
 
 const memoryHayCache = new WeakMap<Memory, string>();
-const SIGNAL_TODAY_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
-const SIGNAL_OTHER_DATE_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
-const LEARNED_FULL_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+const SIGNAL_TODAY_TIME_FMT = getDateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+const SIGNAL_OTHER_DATE_FMT = getDateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+const LEARNED_FULL_TIME_FMT = getDateTimeFormat(undefined, {
   year: 'numeric',
   month: 'numeric',
   day: 'numeric',

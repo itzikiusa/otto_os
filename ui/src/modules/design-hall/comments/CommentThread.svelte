@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { isImeComposing } from '../../../lib/safeNum';
+  import { formatDateTime } from '../../../lib/intlCache';
   // One review thread in the Comments tab: the pin number, author, time and
   // the version it was made on ("made on v3" jumps there), the body and its
   // replies; Reply / Resolve · Reopen for editors, Edit / Delete (⋯) for the
@@ -42,7 +44,7 @@
   });
 
   const own = (c: DesignComment) => c.author_kind === 'user' && c.author_id === meId;
-  const when = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const when = (iso: string) => formatDateTime(iso, { dateStyle: 'medium', timeStyle: 'short' });
 
   async function run(what: string, f: () => Promise<unknown>): Promise<boolean> {
     if (busy) return false;
@@ -93,7 +95,7 @@
   }
 
   function onKey(e: KeyboardEvent, submit: () => void, cancel: () => void): void {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+    if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       submit();
     } else if (e.key === 'Escape') {

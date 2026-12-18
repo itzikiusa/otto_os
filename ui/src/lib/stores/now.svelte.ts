@@ -1,3 +1,4 @@
+import { getDateTimeFormat } from '../intlCache.ts';
 // Shared 1-second clock for relative-time labels ("3m ago") that must tick
 // without each component spinning its own interval. One interval drives a single
 // reactive `ms`; reading `now()` or calling `rel(ts)` inside a template/$derived
@@ -100,7 +101,7 @@ export interface RelOptions {
  * ONE relative-time formatter (content.md §7): pass `{ compact: true }` instead
  * of writing a local "3m" ladder.
  */
-const SHORT_DATE_FMT = new Intl.DateTimeFormat();
+const SHORT_DATE_FMT = getDateTimeFormat();
 
 export function rel(ts: number | string | Date, opts: RelOptions = {}): string {
   const t = toMs(ts);

@@ -199,7 +199,7 @@ fn join(path: &str, key: &str) -> String {
 fn check_string(o: &Map<String, Value>, key: &str, max: usize, path: &str, acc: &mut Acc) {
     match o.get(key) {
         None => {}
-        Some(Value::String(s)) if s.chars().count() <= max => {}
+        Some(Value::String(s)) if s.len() <= max || s.chars().nth(max).is_none() => {}
         Some(_) => acc.add(
             &join(path, key),
             &format!("must be a string of at most {max} characters"),
@@ -246,7 +246,7 @@ fn check_props(props: Option<&Value>, path: &str, media: bool, acc: &mut Acc) {
         let p = format!("{path}.{k}");
         match v {
             Value::String(s) => {
-                if s.chars().count() > MAX_TEXT {
+                if s.len() > MAX_TEXT && s.chars().nth(MAX_TEXT).is_some() {
                     acc.add(&p, &format!("at most {MAX_TEXT} characters"));
                 }
                 let kind = if k == "src" {
@@ -268,7 +268,7 @@ fn check_props(props: Option<&Value>, path: &str, media: bool, acc: &mut Acc) {
                 for (i, x) in items.iter().enumerate() {
                     match x {
                         Value::String(s) => {
-                            if s.chars().count() > 2_000 {
+                            if s.len() > 2_000 && s.chars().nth(2_000).is_some() {
                                 acc.add(&format!("{p}[{i}]"), "at most 2000 characters");
                             }
                         }

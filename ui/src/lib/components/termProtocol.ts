@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../safeJson.ts';
 // The `/ws/term` frame decoder and the snapshot rebuild rule, shared by the
 // live Terminal and its parked engine (architecture-2-01). Both used to decode
 // the protocol by hand — the parked copy with an inline anonymous frame type,
@@ -56,12 +57,11 @@ export function decodeTermFrame(ev: { data: unknown }, sock: object): TermFrame 
     return { type: 'output', bytes };
   }
   if (typeof ev.data !== 'string') return null;
-  let msg: Record<string, unknown> & { type?: unknown };
-  try {
-    msg = JSON.parse(ev.data);
-  } catch {
-    return null; // malformed control frame
-  }
+  const msg = safeJsonParse<(Record<string, unknown> & { type?: unknown }) | null>(
+    typeof ev.data === 'string' ? ev.data : null,
+    null,
+  );
+  if (!msg || typeof msg !== 'object') return null; // malformed control frame
   if (!msg || typeof msg !== 'object') return null;
   switch (msg.type) {
     case 'credit':

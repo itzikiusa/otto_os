@@ -15,7 +15,13 @@ export interface PrTabs {
  */
 export function prTabsAfterOpen(t: PrTabs, ns: number[], background: boolean, max: number, dirty?: (n: number) => boolean): PrTabs {
   const open = [...t.open];
-  for (const n of ns) if (!open.includes(n)) open.push(n);
+  const seen = new Set(open);
+  for (const n of ns) {
+    if (!seen.has(n)) {
+      seen.add(n);
+      open.push(n);
+    }
+  }
   const active = background && t.active !== null ? t.active : (ns[0] ?? t.active);
   const keep = new Set<number>([...(active !== null ? [active] : []), ...ns]);
   while (open.length > max) {

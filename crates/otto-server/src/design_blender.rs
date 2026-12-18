@@ -404,7 +404,7 @@ pub async fn blender_render(
         .await
         .map_err(|e| ApiError(Error::Internal(format!("create render dir: {e}"))))?;
     let script = out_dir.join("scene.py");
-    tokio::fs::write(&script, py.as_bytes())
+    otto_core::fs_atomic::write_atomic_async(&script, py.as_bytes())
         .await
         .map_err(|e| ApiError(Error::Internal(format!("write render script: {e}"))))?;
 
@@ -562,7 +562,7 @@ async fn attach_outputs(
                 .await
                 .map_err(|e| Error::Internal(format!("attachment dir: {e}")))?;
         }
-        tokio::fs::write(&full, &bytes)
+        otto_core::fs_atomic::write_atomic_async(&full, &bytes)
             .await
             .map_err(|e| Error::Internal(format!("write attachment: {e}")))?;
         let att = ctx

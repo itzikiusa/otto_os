@@ -1,6 +1,7 @@
 //! Preserve existing analyzer evidence, never matched source, variable values
 //! or messages. Only sanitized locations in the project's selected roots are navigable.
 pub(crate) mod go;
+pub(crate) mod polyglot;
 use crate::{report::relative_path, ReachState, ReachStep, Reachability};
 use percent_encoding::percent_decode_str;
 use serde_json::Value;

@@ -1,3 +1,4 @@
+import { safeJsonParse } from './safeJson.ts';
 // Phone pairing — the pure parts (plain-Node importable for unit tests).
 //
 // A "Pair phone" QR encodes `<served url>/#/pair/<code>[/<next…>]`. The router
@@ -98,8 +99,8 @@ export function loadPairState(s?: PairStorage | null): PairState | null {
   try {
     const raw = store(s)?.getItem(KEY);
     if (!raw) return null;
-    const v = JSON.parse(raw) as Partial<PairState>;
-    if (!v || typeof v !== 'object') return null;
+    const v = safeJsonParse<Partial<PairState> | null>(raw, null);
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
     return {
       code: typeof v.code === 'string' && validPairCode(v.code) ? v.code : null,
       next: validNext(typeof v.next === 'string' ? v.next : null),

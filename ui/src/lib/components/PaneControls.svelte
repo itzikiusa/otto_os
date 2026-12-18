@@ -12,7 +12,7 @@
   import { paneWindowMenuItems } from '../nativePaneMenu';
 
   let { pane = 'side' }: { pane?: 'side' | 'primary' } = $props();
-  let nativeState: PaneState | null = $state(null);
+  let nativeState: PaneState | null = $state.raw(null);
   $effect(() => isTauri ? observeNativePane((state) => { nativeState = state; }) : undefined);
   function showWindowMenu(event: MouseEvent): void {
     const items = paneWindowMenuItems();

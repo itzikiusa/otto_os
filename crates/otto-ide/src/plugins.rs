@@ -225,7 +225,9 @@ impl IdePluginRegistry {
                     // until root explicitly enables or installs them, and never shadow
                     // pre-existing `~/otto-plugins` sidecars.
                     info.enabled = *state.enabled.get(&info.slug).unwrap_or(&false);
-                    by_slug.entry(info.slug.clone()).or_insert(info);
+                    if !by_slug.contains_key(&info.slug) {
+                        by_slug.insert(info.slug.clone(), info);
+                    }
                 }
             }
         }
@@ -331,7 +333,7 @@ impl IdePluginRegistry {
             return Err(Error::NotFound(format!("IDE plugin '{slug}' not found")));
         }
         std::fs::remove_dir_all(&target_dir)
-            .map_err(|e| Error::Internal(format!("failed to remove plugin '{slug}': {e}")))?;
+            .map_err(|e| crate::target::map_io_err("remove plugin", &target_dir, e))?;
         let mut state = self.load_state();
         state.enabled.remove(slug);
         self.save_state(&state)?;
@@ -390,14 +392,19 @@ impl IdePluginRegistry {
             ));
         }
 
-        std::fs::create_dir_all(&self.plugins_dir)
+        tokio::fs::create_dir_all(&self.plugins_dir)
+            .await
             .map_err(|e| Error::Internal(format!("create ide-plugins dir: {e}")))?;
 
         let slug = if let Some(cat_slug) = source.strip_prefix("catalog:") {
             self.install_from_catalog(cat_slug.trim())?
         } else if source.contains("://") {
             self.install_from_git_url(source).await?
-        } else if builtin_catalog_manifest(source).is_some() && !Path::new(source).exists() {
+        } else if builtin_catalog_manifest(source).is_some()
+            && !tokio::fs::try_exists(Path::new(source))
+                .await
+                .unwrap_or(false)
+        {
             self.install_from_catalog(source)?
         } else {
             self.install_from_local_path(source)?
@@ -428,8 +435,7 @@ impl IdePluginRegistry {
         }
         std::fs::create_dir_all(&dest)
             .map_err(|e| Error::Internal(format!("create plugin dir: {e}")))?;
-        let json = serde_json::to_string_pretty(&manifest)?;
-        std::fs::write(dest.join(MANIFEST_FILE), json)
+        crate::atomic_fs::atomic_write_json(&dest.join(MANIFEST_FILE), &manifest, true)
             .map_err(|e| Error::Internal(format!("write manifest: {e}")))?;
         Ok(manifest.slug)
     }
@@ -566,26 +572,17 @@ impl IdePluginRegistry {
 
     fn load_state(&self) -> PersistedPluginState {
         let state_path = self.plugins_dir.join(STATE_FILE);
-        std::fs::read_to_string(state_path)
+        std::fs::File::open(state_path)
             .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .and_then(|f| serde_json::from_reader(std::io::BufReader::new(f)).ok())
             .unwrap_or_default()
     }
 
     #[allow(clippy::disallowed_methods)]
     fn save_state(&self, state: &PersistedPluginState) -> Result<()> {
-        use std::io::Write;
-        std::fs::create_dir_all(&self.plugins_dir)
-            .map_err(|e| Error::Internal(format!("create ide-plugins dir: {e}")))?;
         let state_path = self.plugins_dir.join(STATE_FILE);
-        let raw = serde_json::to_string_pretty(state)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.plugins_dir)
-            .map_err(|e| Error::Internal(format!("create plugin state tmp: {e}")))?;
-        tmp.write_all(raw.as_bytes())
-            .map_err(|e| Error::Internal(format!("write plugin state tmp: {e}")))?;
-        let _ = tmp.as_file().sync_all();
-        tmp.persist(&state_path)
-            .map_err(|e| Error::Internal(format!("save plugin state: {}", e.error)))?;
+        crate::atomic_fs::atomic_write_json(&state_path, state, true)
+            .map_err(|e| Error::Internal(format!("save plugin state: {e}")))?;
         Ok(())
     }
 }

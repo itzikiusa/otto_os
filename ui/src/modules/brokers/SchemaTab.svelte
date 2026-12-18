@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { api } from '../../lib/api/client';
   import { copyWithToast } from '../../lib/clipboard';
   import { downloadBlob } from '../../lib/downloadBlob';
@@ -117,11 +118,8 @@
   );
 
   function prettySchema(s: { schema: string }): string {
-    try {
-      return JSON.stringify(JSON.parse(s.schema), null, 2);
-    } catch {
-      return s.schema;
-    }
+    const parsed = safeJsonParseResult(s.schema);
+    return parsed.ok ? JSON.stringify(parsed.value, null, 2) : s.schema;
   }
 
   function downloadSchema(s: SchemaVersionDetail): void {

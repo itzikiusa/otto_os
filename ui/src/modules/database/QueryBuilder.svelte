@@ -3,7 +3,7 @@
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { announce } from '../../lib/announce.svelte';
   import { historyKeyAction, isTextEntry } from '../../lib/undoredo';
-  import { DocHistory } from './builder/history';
+  import { DocHistory } from './builder/history'; import { safeJsonParse } from '../../lib/safeJson';
   // Visual query builder for the SQL engines (MySQL · PostgreSQL · ClickHouse).
   //
   //  ┌ tables ┐┌──────────── canvas: table cards + drawn JOINs ─────────────┐
@@ -252,13 +252,13 @@
   // derived downstream of it (the SQL chain, issues, suggestions, each clause
   // row's column <option> list, the builder cache) re-ran per pointermove when
   // the drag rewrote `tables`. Only geometry reads this (`cardX`/`cardY`).
-  let dragPos = $state<{ x: number; y: number } | null>(null);
+  let dragPos = $state.raw<{ x: number; y: number } | null>(null);
   let dragFrame = 0;
   let dragNext: { x: number; y: number } | null = null;
   const cardX = (t: CardTable): number => (dragPos && dragUid === t.uid ? dragPos.x : t.x);
   const cardY = (t: CardTable): number => (dragPos && dragUid === t.uid ? dragPos.y : t.y);
   let pending = $state<{ fromUid: string; fromCol: string; side: 'l' | 'r' } | null>(null);
-  let pendingPt = $state<{ x: number; y: number } | null>(null);
+  let pendingPt = $state.raw<{ x: number; y: number } | null>(null);
   let editEdge = $state<string | null>(null);
 
   // ── The tab: open its canvas, write every change back ───────────────────
@@ -305,8 +305,8 @@
   function stepHistory(action: 'undo' | 'redo'): void {
     if (rewrite || textOnly) return;
     const json = history.step(action);
-    if (!json) return;
-    ({ tables, edges, clauses, db: selectedDb } = JSON.parse(json) as BuilderDoc);
+    const doc = safeJsonParse<BuilderDoc | null>(json, null);
+    if (doc) ({ tables, edges, clauses, db: selectedDb } = doc);
   }
   let rootEl = $state<HTMLDivElement | null>(null);
   /** ⌘= ⌘− ⌘0 anywhere in the builder outside text; F on the canvas fits. */
@@ -683,10 +683,9 @@
   async function fit(): Promise<void> {
     const el = canvasEl;
     if (!el || !tables.length) return;
-    const minX = Math.min(...tables.map(cardX));
-    const minY = Math.min(...tables.map(cardY));
-    const w = Math.max(...tables.map((t) => cardX(t) + CARD_W)) - minX + 48;
-    const h = Math.max(...tables.map((t) => cardY(t) + cardH(t))) - minY + 48;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const t of tables) { const tx = cardX(t), ty = cardY(t); if (tx < minX) minX = tx; if (ty < minY) minY = ty; if (tx + CARD_W > maxX) maxX = tx + CARD_W; if (ty + cardH(t) > maxY) maxY = ty + cardH(t); }
+    const w = maxX - minX + 48, h = maxY - minY + 48;
     zoom = Math.round(Math.max(ZOOM_MIN, Math.min(1, fitTransform(el.clientWidth, el.clientHeight, w, h).scale)) * 100) / 100;
     await tick();
     el.scrollLeft = (minX - 24) * zoom;
@@ -746,7 +745,7 @@
   // arrows reached, exposed through aria-activedescendant.
   let kb = $state<{ uid: string; col: string | null } | null>(null);
   /** A keyboard join in progress: its first column. */
-  let kbJoin = $state<{ uid: string; col: string } | null>(null);
+  let kbJoin = $state.raw<{ uid: string; col: string } | null>(null);
   const kbId = $derived.by(() => {
     const t = kb && tables.find((x) => x.uid === kb!.uid);
     if (!t || !kb) return undefined;
@@ -876,9 +875,9 @@
   // is read-only until "Edit visually (rewrites the SQL)", and one the builder
   // cannot draw stays text-only.
   /** The opened statement and what the canvas would write instead (read-only while set). */
-  let rewrite = $state<{ before: string; after: string } | null>(null);
+  let rewrite = $state.raw<{ before: string; after: string } | null>(null);
   /** A statement the builder does not draw, with the reason. */
-  let textOnly = $state<{ sql: string; why: string } | null>(null);
+  let textOnly = $state.raw<{ sql: string; why: string } | null>(null);
   async function importSql(text: string): Promise<void> {
     if (!dialect) return;
     rewrite = null;

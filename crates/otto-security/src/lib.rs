@@ -2,14 +2,18 @@
 
 pub mod active_grant;
 pub mod cloudflare;
+pub mod consensus;
 mod dast;
 mod download;
 pub mod edge;
 mod engine;
 mod extra_scanners;
+pub mod gha_scanner;
 mod governor;
+pub mod iac_scanner;
 mod incremental;
 pub mod passive;
+pub mod policy_ignore;
 pub mod preferences;
 mod reachability;
 pub mod relevance;
@@ -19,7 +23,9 @@ pub mod review;
 pub mod routes_discovery;
 pub mod sarif;
 mod sast;
+pub mod sca_graph;
 pub mod schedule;
+pub mod secrets_scanner;
 mod service;
 mod store;
 pub mod triage;

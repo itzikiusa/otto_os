@@ -112,19 +112,22 @@ impl LocalGit {
             return Ok(());
         }
         let now = chrono::Utc::now().timestamp();
-        let mut stdin = String::new();
+        let mut stdin = String::with_capacity(tips.len() * 96);
         for (name, oid) in tips {
-            let short = &oid[..oid.len().min(12)];
-            stdin.push_str(&format!(
-                "update {KEPT_PREFIX}{kind}/{now}.{short}-{name} {oid}\n"
-            ));
+            use std::fmt::Write as _;
+            let short = &oid[..oid.floor_char_boundary(12)];
+            let _ = writeln!(
+                stdin,
+                "update {KEPT_PREFIX}{kind}/{now}.{short}-{name} {oid}"
+            );
         }
         let old = self
             .run_read(&["for-each-ref", "--format=%(refname)", KEPT_PREFIX])
             .await?;
         for r in old.lines() {
             if kept_parts(r).is_some_and(|(_, t, _)| now - t > KEPT_SECS) {
-                stdin.push_str(&format!("delete {r}\n"));
+                use std::fmt::Write as _;
+                let _ = writeln!(stdin, "delete {r}");
             }
         }
         let (ok, out, err, code) = self
@@ -245,10 +248,13 @@ impl LocalGit {
         )
         .await;
         let (head_sha, onto_sha) = match resolved {
-            Ok(mut v) if v.len() == 2 => match (v.remove(0), v.remove(0)) {
-                (Some(h), Some(o)) => (h, o),
-                _ => (self.commit_sha("HEAD").await?, self.commit_sha(onto).await?),
-            },
+            Ok(v) if v.len() == 2 => {
+                let mut it = v.into_iter();
+                match (it.next().flatten(), it.next().flatten()) {
+                    (Some(h), Some(o)) => (h, o),
+                    _ => (self.commit_sha("HEAD").await?, self.commit_sha(onto).await?),
+                }
+            }
             _ => (self.commit_sha("HEAD").await?, self.commit_sha(onto).await?),
         };
         let base_sha = self
@@ -539,9 +545,12 @@ impl LocalGit {
                 }
             };
         if let Some(gd) = self.git_dir().await {
-            tokio::fs::write(gd.join("otto-bisect-output"), &output)
-                .await
-                .map_err(|e| Error::Internal(e.to_string()))?;
+            otto_core::fs_atomic::write_atomic_async(
+                &gd.join("otto-bisect-output"),
+                output.as_bytes(),
+            )
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
         }
         self.bisect_state().await
     }

@@ -11,6 +11,7 @@
   import { auth } from '../stores/auth.svelte';
   import { resourceAccess } from '../stores/resource-access.svelte';
   import { accessOperations, operationLabel, scopeHint } from '../access-options';
+  import { safeJsonClone, safeJsonParse } from '../safeJson';
   import type {
     ResourceKind,
     AccessPolicy,
@@ -29,7 +30,7 @@
   const rolesForKind = $derived(subjects.roles.filter((r) => r.kind === kind));
   const otherCredentials = $derived(credentials.filter((c) => c.id !== resourceId));
   const credentialIdSet = $derived(new Set(credentials.map((c) => c.id)));
-  let preview = $state<AccessPreview | null>(null);
+  let preview = $state.raw<AccessPreview | null>(null);
   let previewSnapshot = $state('');
   let error = $state('');
   let notice = $state('');
@@ -38,7 +39,7 @@
   let tab = $state<'rules' | 'effective'>('rules');
   let userId = $state('');
   let child = $state('');
-  let effective = $state<EffectiveAccess | null>(null);
+  let effective = $state.raw<EffectiveAccess | null>(null);
   let generation = 0;
   let effectiveGeneration = 0;
   const dirty = $derived(policy !== null && JSON.stringify(policy) !== original);
@@ -143,7 +144,7 @@
     preview = null;
     const snapshot = JSON.stringify(policy);
     try {
-      const result = await accessApi.preview(JSON.parse(snapshot));
+      const result = await accessApi.preview(safeJsonParse<AccessPolicy>(snapshot, safeJsonClone(policy)));
       if (g !== generation) return;
       if (snapshot === JSON.stringify(policy)) {
         preview = result;
@@ -161,7 +162,7 @@
     busy = true;
     error = '';
     try {
-      const saved = await accessApi.save(JSON.parse(JSON.stringify(policy)), preview?.token);
+      const saved = await accessApi.save(safeJsonClone(policy), preview?.token);
       if (g !== generation) return;
       policy = saved;
       original = JSON.stringify(saved);

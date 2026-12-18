@@ -271,7 +271,7 @@ fn search_tree(
                 let hit = if needle_lower.is_ascii() {
                     otto_sessions::host_util::contains_ascii_icase(line.as_bytes(), nb)
                 } else {
-                    line.to_lowercase().contains(needle_lower)
+                    !line.is_ascii() && line.to_lowercase().contains(needle_lower)
                 };
                 if hit {
                     let snippet: String = line.trim().chars().take(240).collect();

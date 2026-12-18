@@ -450,8 +450,15 @@ impl ForwardPool {
 
     /// A pool holding at most `cap` (≥ 1) forwards.
     pub fn with_cap(cap: usize) -> Self {
+        let client = match scrape_http_client() {
+            Ok(c) => c.clone(),
+            Err(e) => {
+                tracing::error!(error = %e, "k8s scrape client init failed; using default client");
+                reqwest::Client::new()
+            }
+        };
         Self {
-            client: scrape_http_client().clone(),
+            client,
             cap: cap.max(1),
             state: Default::default(),
             spawned: Default::default(),
@@ -860,16 +867,20 @@ async fn drain_stderr(child: &mut tokio::process::Child) -> String {
     out
 }
 
-fn scrape_http_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_idle_timeout(std::time::Duration::from_secs(60))
-            .build()
-            .expect("k8s scrape reqwest client")
-    })
+fn scrape_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .pool_idle_timeout(std::time::Duration::from_secs(60))
+                .build()
+                .map_err(|e| format!("k8s scrape HTTP client: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| Error::Internal(e.clone()))
 }
 
 async fn fetch_forward(
@@ -877,7 +888,7 @@ async fn fetch_forward(
     target: &ScrapeTarget,
     probes: &[Probe],
 ) -> Result<Vec<Result<ProbeResult>>> {
-    fetch_forward_with(scrape_http_client(), k, target, probes).await
+    fetch_forward_with(scrape_http_client()?, k, target, probes).await
 }
 
 /// One-shot forward: spawn, GET every probe, kill.

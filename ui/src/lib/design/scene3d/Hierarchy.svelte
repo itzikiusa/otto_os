@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeComposing } from '../../safeNum';
   import { rowMenu as rowMenuKeys } from '../../rowMenu';
   // Scene hierarchy — the game-studio left panel while a scene3d artifact is open
   // (the arena toggles it in place of the asset list). Groups collapse, rows
@@ -45,7 +46,7 @@
     collapsed: boolean;
   }
 
-  let collapsed = $state<Record<string, boolean>>({});
+  let collapsed = $state.raw<Record<string, boolean>>({});
   let renaming = $state<string | null>(null);
   let draft = $state('');
   let filter = $state('');
@@ -117,7 +118,7 @@
     renaming = null;
   }
   function onRenameKey(e: KeyboardEvent): void {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !isImeComposing(e)) {
       e.preventDefault();
       commitRename();
     } else if (e.key === 'Escape') {

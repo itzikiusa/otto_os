@@ -202,7 +202,7 @@ impl Adaptive {
             && since >= STEP_UP_GAP
             && self.level > 0
         {
-            self.level -= 1;
+            self.level = self.level.saturating_sub(1);
             self.last_change = now;
             return Some(self.params());
         }

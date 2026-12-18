@@ -1,5 +1,6 @@
 <script module lang="ts">
-  const RET_INT_FMT = new Intl.NumberFormat();
+  import { getNumberFormat } from '../../lib/intlCache';
+  const RET_INT_FMT = getNumberFormat();
 </script>
 
 <script lang="ts">

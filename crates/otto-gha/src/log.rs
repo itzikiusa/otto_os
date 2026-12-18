@@ -277,11 +277,13 @@ impl GhParser {
         let (ts, body) = split_ts(&text);
         let plain = strip_ansi(body);
         let t = plain.trim_start();
-        if ts.is_some() && self.out.stages[0].start_ms.is_none() {
-            self.out.stages[0].start_ms = ts;
-        }
-        if ts.is_some() {
-            self.out.stages[0].end_ms = ts;
+        if let Some(root) = self.out.stages.first_mut() {
+            if ts.is_some() {
+                if root.start_ms.is_none() {
+                    root.start_ms = ts;
+                }
+                root.end_ms = ts;
+            }
         }
         self.advance(ts, t);
         let stage = self.stage(n, start);
@@ -368,13 +370,18 @@ impl GhParser {
     pub fn finish(mut self, conclusion: Option<&str>) -> Outline {
         let o = &mut self.out;
         o.result = result_of(conclusion);
-        let root = &mut o.stages[0];
-        root.lines = [0, o.lines];
-        root.bytes = [0, o.bytes];
-        root.status = status_of(conclusion);
+        if let Some(root) = o.stages.first_mut() {
+            root.lines = [0, o.lines];
+            root.bytes = [0, o.bytes];
+            root.status = status_of(conclusion);
+        }
         // In a failed step, a block with error lines failed.
         for b in &mut o.blocks {
-            if b.errors > 0 && o.stages[b.stage as usize].status == StageStatus::Failed {
+            if b.errors > 0
+                && o.stages
+                    .get(b.stage as usize)
+                    .is_some_and(|st| st.status == StageStatus::Failed)
+            {
                 b.status = BlockStatus::Failed;
             }
         }
@@ -423,10 +430,11 @@ fn take_lines(buf: &mut Vec<u8>, first: &mut bool, mut each: impl FnMut(&[u8], b
     }
     let mut used = 0;
     while let Some(i) = buf[used..].iter().position(|&b| b == b'\n') {
-        let mut line = &buf[used..used + i];
-        if line.last() == Some(&b'\r') {
-            line = &line[..line.len() - 1];
-        }
+        let line = &buf[used..used + i];
+        let line = match line.split_last() {
+            Some((&b'\r', rest)) => rest,
+            _ => line,
+        };
         each(line, true);
         used += i + 1;
     }
@@ -584,12 +592,8 @@ async fn fetch(
     let (stem_c, root_c) = (stem.to_path_buf(), root.to_path_buf());
     let outline = tokio::task::spawn_blocking(move || {
         let path = with_ext(&stem_c, ".outline.json");
-        if let Ok(bytes) = serde_json::to_vec(&saved) {
-            let tmp = with_ext(&stem_c, ".tmp");
-            #[allow(clippy::disallowed_methods)]
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+        if let Err(e) = otto_core::fs_atomic::write_atomic_json(&path, &saved, Some(0o600)) {
+            tracing::warn!(path = %path.display(), error = %e, "failed to persist GitHub Actions log outline");
         }
         cache::evict(&root_c, cache::CAP_BYTES, &with_ext(&stem_c, ".log"));
         saved.outline

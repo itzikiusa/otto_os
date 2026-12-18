@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDateTimeFormat } from '../../lib/intlCache';
   // The Jira Details sidebar of a Jira story's Overview (architecture-5-04):
   // status + transition, assignee, the editmeta-driven fields (each with its
   // inline `IssueEditor`), links and development info. It renders the
@@ -32,7 +33,7 @@
   const devStatus = $derived(issue.dev);
   const devLoading = $derived(issue.devLoading);
   const devError = $derived(issue.devError);
-  const JIRA_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const JIRA_FULL_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtFull = (v: string | number | null | undefined): string => {
     if (v == null || v === '') return '';
     if (typeof v === 'number' && !Number.isFinite(v)) return '';

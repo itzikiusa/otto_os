@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeJsonParseObject } from '../../lib/safeJson';
   // One older goal loop, read-only (goal.md §5.2): its progress, criteria and
   // evidence per iteration, the graph of a graph loop, the kept work and its
   // diff. The only actions: Continue as a goal (an unfinished loop) and
@@ -81,12 +82,8 @@
   function humanVerification(c: AcceptanceCriterion, ledger?: GoalLoopLedger) {
     return ledger?.verifications.find((v) => {
       if (v.criterion_id !== c.id || !v.evidence.trim()) return false;
-      try {
-        const prior = JSON.parse(v.criterion_revision) as AcceptanceCriterion;
-        return prior.text === c.text && prior.verify === c.verify && prior.verify_kind === c.verify_kind && (prior.verify_cmd ?? null) === (c.verify_cmd ?? null);
-      } catch {
-        return false;
-      }
+      const prior = safeJsonParseObject<Partial<AcceptanceCriterion>>(v.criterion_revision, {});
+      return prior.text === c.text && prior.verify === c.verify && prior.verify_kind === c.verify_kind && (prior.verify_cmd ?? null) === (c.verify_cmd ?? null);
     });
   }
 

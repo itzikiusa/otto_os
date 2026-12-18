@@ -239,10 +239,25 @@ export function doneFold(entries: readonly StepEntry[]): { entries: number; done
   let n = 0;
   while (n < entries.length && entrySteps(entries[n]).every(settled)) n++;
   if (n < 2 || n === entries.length) return null;
-  const steps = entries.slice(0, n).flatMap(entrySteps);
-  const ran = steps.filter((s) => s.start !== null);
-  const ms = ran.length ? Math.max(...ran.map((s) => s.end!)) - Math.min(...ran.map((s) => s.start!)) : 0;
-  return { entries: n, done: steps.filter((s) => s.node.status === 'success').length, skipped: steps.filter((s) => s.node.status === 'skipped').length, ms };
+  let done = 0;
+  let skipped = 0;
+  let minStart = Infinity;
+  let maxEnd = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const entry = entrySteps(entries[i]);
+    for (let j = 0; j < entry.length; j++) {
+      const s = entry[j];
+      if (s.node.status === 'success') done++;
+      else if (s.node.status === 'skipped') skipped++;
+      if (s.start !== null) {
+        if (s.start < minStart) minStart = s.start;
+        const end = s.end!;
+        if (end > maxEnd) maxEnd = end;
+      }
+    }
+  }
+  const ms = minStart !== Infinity ? maxEnd - minStart : 0;
+  return { entries: n, done, skipped, ms };
 }
 
 /** What the pane opens on when the person has not picked anything (§4.4). */
@@ -368,7 +383,7 @@ export function mergeStepChildren(
     return false;
   };
 
-  const family = sessions.filter(belongsToStep).sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const family = sessions.filter(belongsToStep).sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0));
   const out: StepChild[] = [];
   const recordedIds = new Set<string>();
   const recordedThreadIds = new Set<string>();

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { safeJsonParseResult } from '../../lib/safeJson';
+  import { getDateTimeFormat } from '../../lib/intlCache';
   import { toastError } from '../../lib/toastError';
   // The approval queue — dangerous tool calls and `otto.ask_human_approval`
   // requests waiting on a human. Shows the redacted args (never the full/secret
@@ -70,7 +72,7 @@
     refreshKey?: number;
   } = $props();
 
-  const APPR_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  const APPR_TIME_FMT = getDateTimeFormat(undefined, {
     year: 'numeric',
     month: 'numeric',
     day: 'numeric',
@@ -358,11 +360,8 @@
     ({ mcp_server: 'MCP server', gateway: 'Gateway', agent: 'Agent', user: 'Person' })[kind] ?? sentenceCase(kind);
 
   function prettyArgs(json: string): string {
-    try {
-      return JSON.stringify(JSON.parse(json), null, 2);
-    } catch {
-      return json;
-    }
+    const parsed = safeJsonParseResult(json);
+    return parsed.ok ? JSON.stringify(parsed.value, null, 2) : json;
   }
 
   let queueEl = $state<HTMLDivElement | null>(null);

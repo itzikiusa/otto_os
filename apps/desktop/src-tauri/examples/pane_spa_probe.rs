@@ -8,6 +8,8 @@ mod throttle;
 use throttle::NO_THROTTLE;
 #[path = "probe_support/accessibility.rs"]
 mod accessibility;
+#[path = "../src/fs_atomic.rs"]
+mod fs_atomic;
 #[path = "../src/panes.rs"]
 mod panes;
 #[path = "../src/panes_policy.rs"]

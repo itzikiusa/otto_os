@@ -65,13 +65,13 @@ impl LocalGit {
                 cut |= untracked_cut;
             }
         }
-        let mut text = String::from_utf8_lossy(&out).into_owned();
+        let mut text = match String::from_utf8(out) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        };
         // Lossy decoding may expand a partial UTF-8 sequence at the boundary.
         if text.len() > max {
-            let mut end = max;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = text.floor_char_boundary(max);
             text.truncate(end);
             cut = true;
         }

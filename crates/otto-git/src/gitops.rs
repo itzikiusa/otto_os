@@ -210,14 +210,14 @@ impl LocalGit {
         let path_str = path.to_string_lossy().into_owned();
         let base_sha = self.rev_parse(&format!("{base}^{{commit}}")).await?;
         if let Err(e) = self
-            .run(&["worktree", "add", "-b", branch, &path_str, base])
+            .run(&["worktree", "add", "-b", branch, "--", &path_str, base])
             .await
         {
             // A failed or killed add leaves the new branch (and, when killed,
             // the folder) behind, and the retry hits "already exists" (G-293).
             // Both were new; the branch goes only while it still points at base.
             let _ = self
-                .run(&["worktree", "remove", "--force", &path_str])
+                .run(&["worktree", "remove", "--force", "--", &path_str])
                 .await;
             let _ = self
                 .run(&[
@@ -724,10 +724,7 @@ impl LocalGit {
         }
         if patch.len() > STASH_PATCH_CAP {
             truncated = true;
-            let mut cut = STASH_PATCH_CAP;
-            while !patch.is_char_boundary(cut) {
-                cut -= 1;
-            }
+            let cut = patch.floor_char_boundary(STASH_PATCH_CAP);
             patch.truncate(cut);
         }
         Ok(StashDetail {

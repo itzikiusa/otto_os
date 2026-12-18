@@ -101,7 +101,7 @@
     void ide.target.root;
     selectedDirPath = null;
   });
-  let liveGit = $state<typeof IdeGitSingleton | null>(null);
+  let liveGit = $state.raw<typeof IdeGitSingleton | null>(null);
   // One Tab stop for the whole tree (roving tabindex): the row last moved to with the arrow
   // keys, else the open file's row, else the first row.
   let focusKey = $state<string | null>(null);
@@ -654,7 +654,7 @@
                 <div class="tree-row side-row tree-rename-row" role="none" style:--tree-depth={node.depth}>
                   <span class="tree-chevron" aria-hidden="true"></span>
                   <span class="tree-kind" class:is-dir={node.entry.kind === 'dir'}><Icon name={node.entry.kind === 'dir' ? 'folder' : 'file'} size={13} /></span>
-                  <input bind:this={renameInputEl} class="input tree-rename-input" class:is-invalid={Boolean(renameError)} type="text" dir="ltr" aria-label="Rename {node.entry.name}" aria-invalid={renameError ? 'true' : undefined} title={renameError ?? undefined} bind:value={renameDraft} disabled={renameBusy} use:selectRenameStem oninput={() => { if (renameError) renameError = validateInlineRename(renameDraft); }} onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void commitInlineRename(node.entry); } else if (e.key === 'Escape') { e.preventDefault(); cancelInlineRename(rowKey(node)); } }} onblur={() => void commitInlineRename(node.entry, true)} data-testid="ide-tree-inline-rename" />
+                  <input bind:this={renameInputEl} class="input tree-rename-input" class:is-invalid={Boolean(renameError)} type="text" dir="ltr" aria-label="Rename {node.entry.name}" aria-invalid={renameError ? 'true' : undefined} title={renameError ?? undefined} bind:value={renameDraft} disabled={renameBusy} use:selectRenameStem oninput={() => { if (renameError) renameError = validateInlineRename(renameDraft); }} onkeydown={(e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') { e.preventDefault(); void commitInlineRename(node.entry); } else if (e.key === 'Escape') { e.preventDefault(); cancelInlineRename(rowKey(node)); } }} onblur={() => void commitInlineRename(node.entry, true)} data-testid="ide-tree-inline-rename" />
                   {#if renameError}<div class="tree-rename-error" use:announceShown={{ text: renameError, assertive: true }} data-testid="ide-tree-inline-rename-error">{renameError}</div>{/if}
                 </div>
               {:else}

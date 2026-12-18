@@ -39,52 +39,74 @@ pub fn measure(dir: &Path, claimed: &[&str]) -> FsSizes {
         }
     }
 
-    let mut top: Vec<(String, u64)> = Vec::new();
+    let mut top: Vec<(String, u64)> = Vec::with_capacity(claimed.len());
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let entry_path = entry.path();
         let bytes = if let Some(nested) = nested_by_top.remove(name.as_str()) {
+            let max_depth = nested
+                .iter()
+                .map(|(p, _)| p.components().count())
+                .max()
+                .unwrap_or(0);
             let targets: HashMap<PathBuf, usize> = nested.into_iter().collect();
-            walk_claiming(&entry_path, &targets, &mut totals)
+            walk_claiming(&entry_path, &targets, max_depth, &mut totals)
         } else {
             walk(&entry_path).bytes
         };
         if let Some(&idx) = direct_by_top.get(name.as_str()) {
-            totals[idx] = bytes;
+            if let Some(slot) = totals.get_mut(idx) {
+                *slot = bytes;
+            }
         }
         top.push((name, bytes));
     }
 
-    let paths = claimed
-        .iter()
-        .enumerate()
-        .map(|(idx, p)| ((*p).to_string(), totals[idx]))
-        .collect();
+    let mut paths = HashMap::with_capacity(claimed.len());
+    for (idx, p) in claimed.iter().enumerate() {
+        paths.insert((*p).to_string(), totals[idx]);
+    }
     FsSizes { top, paths }
 }
 
 /// Walk `root` once, accumulating both its total allocated bytes and the exact
 /// bytes of any disjoint claimed descendant paths in `targets`.
-fn walk_claiming(root: &Path, targets: &HashMap<PathBuf, usize>, totals: &mut [u64]) -> u64 {
+fn walk_claiming(
+    root: &Path,
+    targets: &HashMap<PathBuf, usize>,
+    max_target_depth: usize,
+    totals: &mut [u64],
+) -> u64 {
     let mut total = 0u64;
-    let mut stack: Vec<(PathBuf, Option<usize>)> = vec![(root.to_path_buf(), None)];
-    while let Some((p, active)) = stack.pop() {
+    let root_depth = root.components().count();
+    let mut stack: Vec<(PathBuf, usize, Option<usize>)> = Vec::with_capacity(64);
+    stack.push((root.to_path_buf(), root_depth, None));
+    while let Some((p, depth, active)) = stack.pop() {
         let Ok(m) = std::fs::symlink_metadata(&p) else {
             continue;
         };
-        let bytes = m.blocks() * 512;
-        total += bytes;
-        let bucket = active.or_else(|| targets.get(&p).copied());
+        let bytes = m.blocks().saturating_mul(512);
+        total = total.saturating_add(bytes);
+        let bucket = active.or_else(|| {
+            if depth <= max_target_depth {
+                targets.get(&p).copied()
+            } else {
+                None
+            }
+        });
         if let Some(idx) = bucket {
-            totals[idx] += bytes;
+            if let Some(slot) = totals.get_mut(idx) {
+                *slot = slot.saturating_add(bytes);
+            }
         }
         if m.is_dir() {
+            let next_depth = depth.saturating_add(1);
             stack.extend(
                 std::fs::read_dir(&p)
                     .into_iter()
                     .flatten()
                     .flatten()
-                    .map(|e| (e.path(), bucket)),
+                    .map(|e| (e.path(), next_depth, bucket)),
             );
         }
     }
@@ -107,24 +129,51 @@ pub struct Tree {
 /// missing path is empty).
 pub fn walk(p: &Path) -> Tree {
     let mut t = Tree::default();
-    let root = p;
-    let mut stack = vec![p.to_path_buf()];
-    while let Some(p) = stack.pop() {
-        let Ok(m) = std::fs::symlink_metadata(&p) else {
+    let Ok(root_meta) = std::fs::symlink_metadata(p) else {
+        t.incomplete = true;
+        return t;
+    };
+    t.is_dir = root_meta.is_dir();
+    t.bytes = t
+        .bytes
+        .saturating_add(root_meta.blocks().saturating_mul(512));
+    if let Ok(mt) = root_meta.modified() {
+        t.newest = Some(mt);
+    } else {
+        t.incomplete = true;
+    }
+    if !t.is_dir {
+        t.files = 1;
+        return t;
+    }
+    let mut stack = Vec::with_capacity(64);
+    match std::fs::read_dir(p) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(e) => stack.push(e.path()),
+                    Err(_) => t.incomplete = true,
+                }
+            }
+        }
+        Err(_) => {
+            t.incomplete = true;
+            return t;
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        let Ok(m) = std::fs::symlink_metadata(&cur) else {
             t.incomplete = true;
             continue;
         };
-        if p == root {
-            t.is_dir = m.is_dir();
-        }
-        t.bytes += m.blocks() * 512;
+        t.bytes = t.bytes.saturating_add(m.blocks().saturating_mul(512));
         if let Ok(mt) = m.modified() {
             t.newest = Some(t.newest.map_or(mt, |n| n.max(mt)));
         } else {
             t.incomplete = true;
         }
         if m.is_dir() {
-            let Ok(entries) = std::fs::read_dir(&p) else {
+            let Ok(entries) = std::fs::read_dir(&cur) else {
                 t.incomplete = true;
                 continue;
             };
@@ -165,16 +214,53 @@ fn entry_metadata(dir: &Path, path: &Path) -> std::io::Result<std::fs::Metadata>
     Err(std::io::ErrorKind::InvalidInput.into())
 }
 
+/// Walk `p` only while every visited entry is readable AND strictly older than
+/// `cutoff`, short-circuiting immediately on the first fresh or unreadable
+/// entry instead of stating thousands of descendants in an active folder.
 fn old_tree(p: &Path, cutoff: SystemTime) -> Option<Tree> {
-    let t = walk(p);
-    (!t.incomplete && t.newest? < cutoff).then_some(t)
+    let root_meta = std::fs::symlink_metadata(p).ok()?;
+    let root_mt = root_meta.modified().ok()?;
+    if root_mt >= cutoff {
+        return None;
+    }
+    let mut t = Tree {
+        bytes: root_meta.blocks().saturating_mul(512),
+        files: u64::from(!root_meta.is_dir()),
+        newest: Some(root_mt),
+        incomplete: false,
+        is_dir: root_meta.is_dir(),
+    };
+    if !t.is_dir {
+        return Some(t);
+    }
+    let mut stack = Vec::with_capacity(64);
+    for entry in std::fs::read_dir(p).ok()? {
+        stack.push(entry.ok()?.path());
+    }
+    while let Some(cur) = stack.pop() {
+        let m = std::fs::symlink_metadata(&cur).ok()?;
+        let mt = m.modified().ok()?;
+        if mt >= cutoff {
+            return None;
+        }
+        t.bytes = t.bytes.saturating_add(m.blocks().saturating_mul(512));
+        t.newest = Some(t.newest.map_or(mt, |n| n.max(mt)));
+        if m.is_dir() {
+            for entry in std::fs::read_dir(&cur).ok()? {
+                stack.push(entry.ok()?.path());
+            }
+        } else {
+            t.files += 1;
+        }
+    }
+    Some(t)
 }
 
 /// Entries under `rel_paths` (a folder's children, or the file itself)
 /// whose newest mtime — anywhere inside — is before `cutoff`. An entry with
 /// anything modified since stays whole.
 pub fn old_entries(dir: &Path, rel_paths: &[&str], cutoff: SystemTime) -> Vec<Gone> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(rel_paths.len());
     for rel in rel_paths {
         let base = dir.join(rel);
         let Ok(m) = entry_metadata(dir, &base) else {
@@ -239,6 +325,9 @@ pub fn flow_folders(dir: &Path, ids: Vec<String>) -> (Vec<String>, Vec<Gone>) {
 /// `dir`). A failure is logged and the rest still goes.
 pub fn remove(dir: &Path, mut gone: Vec<Gone>, cutoff: Option<SystemTime>) -> Vec<Gone> {
     gone.retain_mut(|g| {
+        if Path::new(&g.what).is_absolute() {
+            return false;
+        }
         let p = dir.join(&g.what);
         let Ok(meta) = entry_metadata(dir, &p) else {
             return false;

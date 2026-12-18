@@ -38,8 +38,8 @@
 
   const ThreadView = lazyComponent(loadRuntimeThreadView);
   let prompt = $state<string | null>(null);
-  let repo = $state<Repo | null>(null);
-  let file = $state<DiagnoseFile | null>(null);
+  let repo = $state.raw<Repo | null>(null);
+  let file = $state.raw<DiagnoseFile | null>(null);
   let redacted = $state(0);
   let error = $state('');
   let sessionId = $state<string | null>(null);

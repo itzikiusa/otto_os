@@ -176,7 +176,7 @@ pub(super) async fn run(
     let resume = take_resume(run_id, &node.id);
     // A resumed thread may have written its handoff while the daemon was down.
     if let Some(df) = done_file.as_ref().filter(|_| resume.is_none()) {
-        let _ = std::fs::remove_file(df);
+        let _ = tokio::fs::remove_file(df).await;
     }
     let workflow_id = WorkflowsRepo::new(ctx.pool.clone())
         .run_head(run_id, false)

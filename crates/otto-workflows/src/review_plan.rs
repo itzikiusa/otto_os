@@ -60,16 +60,32 @@ pub fn label_tail(
             })
             .collect()
     };
-    let mut tail = String::new();
+    use std::fmt::Write as _;
+    let mut tail = String::with_capacity(128);
     if !lens_list.is_empty() {
-        tail.push_str(&format!(" · lenses: {}", lens_list.join(", ")));
+        tail.push_str(" · lenses: ");
+        for (i, l) in lens_list.iter().enumerate() {
+            if i > 0 {
+                tail.push_str(", ");
+            }
+            tail.push_str(l);
+        }
     }
     if !providers.is_empty() {
-        tail.push_str(&format!(" · providers: {}", providers.join(", ")));
+        tail.push_str(" · providers: ");
+        for (i, p) in providers.iter().enumerate() {
+            if i > 0 {
+                tail.push_str(", ");
+            }
+            tail.push_str(p);
+        }
     }
     if !check_specs.is_empty() {
-        let n = check_specs.len();
-        tail.push_str(&format!(" · {n} check(s) delegated to the reviewer"));
+        let _ = write!(
+            tail,
+            " · {} check(s) delegated to the reviewer",
+            check_specs.len()
+        );
     }
     tail
 }
@@ -102,18 +118,19 @@ pub fn prior_run_context(
     let jira = files.read_jira_md();
     // A preceding node can drop the trigger. Reserve the front for its
     // checklist and exclusions, then prefer the most recent handoffs.
-    let mut brief = String::new();
+    use std::fmt::Write as _;
+    let mut brief = String::with_capacity(256);
     if let Some(goals) = trigger["goals"].as_array().filter(|a| !a.is_empty()) {
         brief.push_str("Goals (guidance only):\n");
         for item in goals.iter().filter_map(Value::as_str) {
-            brief.push_str(&format!("- {item}\n"));
+            let _ = writeln!(brief, "- {item}");
         }
     }
     if let Some(msg) = trigger["msg"].as_str().filter(|s| !s.is_empty()) {
-        brief.push_str(&format!("Message: {msg}\n"));
+        let _ = writeln!(brief, "Message: {msg}");
     }
     if let Some(raw) = trigger["raw"].as_str().filter(|s| !s.is_empty()) {
-        brief.push_str(&format!("Original request: {raw}\n"));
+        let _ = writeln!(brief, "Original request: {raw}");
     }
     let mut names = files.list_step_mds();
     names.reverse();

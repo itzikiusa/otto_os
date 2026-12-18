@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 import type { RunState, Workflow } from '../../../lib/api/types';
 import { ago, fallbackState, inboxFold, runWord, stepDuration } from '../runs/runWords.ts';
 
@@ -42,7 +43,7 @@ export function workflowRow(w: Summary, now: number) {
   };
 }
 
-const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+const collator = getCollator(undefined, { numeric: true, sensitivity: 'base' });
 const workflowHaystack = new WeakMap<Workflow, { nodesRef: unknown; name: string; desc: string; text: string }>();
 
 function haystackOf(w: Workflow): string {

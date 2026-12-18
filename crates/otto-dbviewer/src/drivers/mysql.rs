@@ -125,12 +125,15 @@ impl Driver for MysqlDriver {
         let pool = match self.pool(cfg).await {
             Ok(pool) => pool,
             Err(e) => {
+                if matches!(e, otto_core::Error::Internal(_)) {
+                    tracing::error!(error = %e, "mysql connection test internal error");
+                }
                 // Surface connect failures as a non-ok TestResult (not Err), so
                 // the UI shows the message rather than a generic 502.
                 return Ok(TestResult {
                     ok: false,
                     latency_ms: None,
-                    message: e.to_string(),
+                    message: e.public_message(),
                     server_version: None,
                 });
             }
@@ -147,7 +150,7 @@ impl Driver for MysqlDriver {
                 return Ok(TestResult {
                     ok: false,
                     latency_ms: None,
-                    message: e.to_string(),
+                    message: crate::errors::sqlx_message(&e),
                     server_version: None,
                 });
             }
@@ -1424,12 +1427,14 @@ impl MysqlDriver {
                         *entry = r;
                     }
                 }
-                let mut by_table: HashMap<String, Vec<FieldSnap>> = HashMap::new();
+                let mut by_table: HashMap<String, Vec<FieldSnap>> =
+                    HashMap::with_capacity(missing.len());
                 for (t, c, ty) in cols_res.unwrap_or_default() {
-                    let key = (t.to_ascii_lowercase(), c.to_ascii_lowercase());
+                    let t_lc = t.to_ascii_lowercase();
+                    let key = (t_lc, c.to_ascii_lowercase());
                     let r = rank.get(&key).copied().unwrap_or(Rank::Plain);
                     by_table
-                        .entry(t.to_ascii_lowercase())
+                        .entry(key.0)
                         .or_default()
                         .push(FieldSnap::new(c, Some(ty), r));
                 }

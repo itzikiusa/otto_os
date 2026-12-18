@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { isImeComposing } from '../../lib/safeNum';
+  import { getCollator } from '../../lib/intlCache';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { rowMenu } from '../../lib/rowMenu';
   import { ListSelection } from '../../lib/listSelection.svelte';
@@ -41,7 +43,7 @@
     lsSet(SORT_KEY, next);
   }
 
-  const NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const NAME_COLLATOR = getCollator(undefined, { numeric: true, sensitivity: 'base' });
   const recentRank = $derived.by(() => {
     const map = new Map<string, number>();
     const paths = vault.recentPaths;
@@ -527,7 +529,7 @@
             use:focusOnMount={{ select: true }}
             onclick={(e) => e.stopPropagation()}
             onkeydown={(e) => {
-              if (e.key === 'Enter') commitRename(n);
+              if (e.key === 'Enter' && !isImeComposing(e)) commitRename(n);
               if (e.key === 'Escape') renaming = null;
               e.stopPropagation();
             }}
@@ -586,7 +588,7 @@
           bind:value={groupPrompt}
           placeholder="Instruction for the {selected.size} notes… (Enter to send)"
           aria-label="Instruction for the selected notes"
-          onkeydown={(e) => { if (e.key === 'Enter') groupSend(); }}
+          onkeydown={(e) => { if (e.key === 'Enter' && !isImeComposing(e)) groupSend(); }}
         />
         <button type="button" class="btn small" title="Send ALL {selected.size} selected notes to an agent" disabled={!groupPrompt.trim()} onclick={groupSend}>Send</button>
       </div>

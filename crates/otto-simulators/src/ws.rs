@@ -154,14 +154,27 @@ impl LogLevel {
     }
 
     pub fn parse_filter(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "v" | "verbose" => Some(LogLevel::Verbose),
-            "d" | "debug" => Some(LogLevel::Debug),
-            "i" | "info" => Some(LogLevel::Info),
-            "w" | "warn" | "warning" => Some(LogLevel::Warn),
-            "e" | "error" => Some(LogLevel::Error),
-            "f" | "fatal" | "fault" => Some(LogLevel::Fatal),
-            _ => None,
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("v") || t.eq_ignore_ascii_case("verbose") {
+            Some(LogLevel::Verbose)
+        } else if t.eq_ignore_ascii_case("d") || t.eq_ignore_ascii_case("debug") {
+            Some(LogLevel::Debug)
+        } else if t.eq_ignore_ascii_case("i") || t.eq_ignore_ascii_case("info") {
+            Some(LogLevel::Info)
+        } else if t.eq_ignore_ascii_case("w")
+            || t.eq_ignore_ascii_case("warn")
+            || t.eq_ignore_ascii_case("warning")
+        {
+            Some(LogLevel::Warn)
+        } else if t.eq_ignore_ascii_case("e") || t.eq_ignore_ascii_case("error") {
+            Some(LogLevel::Error)
+        } else if t.eq_ignore_ascii_case("f")
+            || t.eq_ignore_ascii_case("fatal")
+            || t.eq_ignore_ascii_case("fault")
+        {
+            Some(LogLevel::Fatal)
+        } else {
+            None
         }
     }
 }
@@ -200,7 +213,7 @@ impl LogsQuery {
             })?),
         };
         if let Some(ref f) = self.filter {
-            if f.chars().count() > MAX_LOG_FILTER_CHARS {
+            if f.len() > MAX_LOG_FILTER_CHARS && f.chars().nth(MAX_LOG_FILTER_CHARS).is_some() {
                 return Err(otto_core::Error::Invalid(format!(
                     "log filter exceeds {MAX_LOG_FILTER_CHARS} characters"
                 )));
@@ -337,10 +350,7 @@ fn contains_ignore_ascii_case(haystack: &str, needle_lc: &str) -> bool {
     let mut i = 0;
     while i <= limit {
         if hb[i].to_ascii_lowercase() == first
-            && hb[i + 1..i + nb.len()]
-                .iter()
-                .zip(&nb[1..])
-                .all(|(h, n)| h.to_ascii_lowercase() == *n)
+            && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(&nb[1..])
         {
             return true;
         }
@@ -744,8 +754,11 @@ fn spawn_shared_producer(
                 }
                 Err(e) => {
                     unchanged_streak = unchanged_streak.saturating_add(1);
+                    if matches!(e, otto_core::Error::Internal(_)) {
+                        tracing::error!(error = %e, "simulator screencast capture internal error");
+                    }
                     if let Some(prod) = weak_prod.upgrade() {
-                        let _ = prod.error_tx.send(e.to_string());
+                        let _ = prod.error_tx.send(e.public_message());
                     }
                 }
             }
@@ -1186,10 +1199,12 @@ pub async fn serve_stream_socket(
     }
 
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(8);
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
+        const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
         while let Some(msg) = out_rx.recv().await {
-            if sink.send(msg).await.is_err() {
-                break;
+            match tokio::time::timeout(WS_WRITE_TIMEOUT, sink.send(msg)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => break,
             }
         }
     });
@@ -1239,17 +1254,18 @@ pub async fn serve_stream_socket(
     loop {
         tokio::select! {
             _ = ping_tick.tick() => {
-                if out_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
-                    break;
+                match out_tx.try_send(Message::Ping(Vec::new().into())) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                 }
             }
             verdict = recheck_rx.recv() => {
                 match verdict {
                     None | Some(None) => {
                         can_drive_flag.store(false, Ordering::Release);
-                        let _ = out_tx.send(Message::Text(
+                        let _ = out_tx.try_send(Message::Text(
                             ServerStreamMsg::Closed { reason: "revoked".into() }.to_json().into()
-                        )).await;
+                        ));
                         break;
                     }
                     Some(Some(still_drive)) => {
@@ -1289,7 +1305,12 @@ pub async fn serve_stream_socket(
     drop(in_tx);
     input_abort.abort();
     drop(out_tx);
-    let _ = writer.await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1324,13 +1345,11 @@ async fn handle_client_text(
         }
         Ok(drive_msg) if drive_msg.is_drive() => {
             if !can_drive {
-                let _ = out_tx
-                    .send(Message::Text(
-                        ServerStreamMsg::error("forbidden", "drive requires Browser:Edit")
-                            .to_json()
-                            .into(),
-                    ))
-                    .await;
+                let _ = out_tx.try_send(Message::Text(
+                    ServerStreamMsg::error("forbidden", "drive requires Browser:Edit")
+                        .to_json()
+                        .into(),
+                ));
             } else if let Err(mpsc::error::TrySendError::Full(_)) = in_tx.try_send(drive_msg) {
                 let _ = out_tx.try_send(Message::Text(
                     ServerStreamMsg::Warning {
@@ -1344,11 +1363,9 @@ async fn handle_client_text(
         }
         Ok(_) => {}
         Err(e) => {
-            let _ = out_tx
-                .send(Message::Text(
-                    ServerStreamMsg::error("invalid", e).to_json().into(),
-                ))
-                .await;
+            let _ = out_tx.try_send(Message::Text(
+                ServerStreamMsg::error("invalid", e).to_json().into(),
+            ));
         }
     }
 }
@@ -1370,11 +1387,14 @@ pub async fn serve_logs_socket(
     let mut handle = match service.spawn_logs(&device_id).await {
         Ok(h) => h,
         Err(e) => {
+            if matches!(e, otto_core::Error::Internal(_)) {
+                tracing::error!(device_id = %device_id, error = %e, "simulator logs spawn internal error");
+            }
             let _ = sink
                 .send(Message::Text(
                     LogServerMsg::Error {
                         code: "unavailable".into(),
-                        message: e.to_string(),
+                        message: e.public_message(),
                     }
                     .to_json()
                     .into(),
@@ -1406,30 +1426,48 @@ pub async fn serve_logs_socket(
         tokio::time::interval_at(now + Duration::from_secs(30), Duration::from_secs(30));
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    const WS_LOG_SEND_TIMEOUT: Duration = Duration::from_secs(10);
     loop {
         tokio::select! {
             line = handle.rx.recv() => {
                 let Some(raw) = line else {
-                    let _ = sink.send(Message::Text(
-                        LogServerMsg::Status {
-                            state: "ended".into(),
-                            detail: None,
-                        }
-                        .to_json()
-                        .into(),
-                    )).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        sink.send(Message::Text(
+                            LogServerMsg::Status {
+                                state: "ended".into(),
+                                detail: None,
+                            }
+                            .to_json()
+                            .into(),
+                        )),
+                    ).await;
                     break;
                 };
                 let entry = parse_log_line(&raw);
                 if !keep_log(&entry, min_level, filter_lc.as_deref()) {
                     continue;
                 }
-                if sink.send(Message::Text(entry.to_json().into())).await.is_err() {
+                if !matches!(
+                    tokio::time::timeout(
+                        WS_LOG_SEND_TIMEOUT,
+                        sink.send(Message::Text(entry.to_json().into())),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     break;
                 }
             }
             _ = ping_tick.tick() => {
-                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if !matches!(
+                    tokio::time::timeout(
+                        WS_LOG_SEND_TIMEOUT,
+                        sink.send(Message::Ping(Vec::new().into())),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     break;
                 }
             }
@@ -1447,7 +1485,7 @@ pub async fn serve_logs_socket(
         }
     }
     recheck_abort.abort();
-    let _ = sink.send(Message::Close(None)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), sink.send(Message::Close(None))).await;
 }
 
 /// Parse an Android `logcat -v time` or iOS `log stream --style compact` line

@@ -108,7 +108,7 @@
   // Full node detail (output, logs, digest): byte-bounded cache per run pinning active step; 0 ms on step switch, 1 s throttle on same-step ticks.
   const detailCache = new StepDetailCache();
   onDestroy(() => detailCache.pin(null, null));
-  let detail = $state<NodeRunState | null>(null);
+  let detail = $state.raw<NodeRunState | null>(null);
   let detailError = $state<string | null>(null);
   let retry = $state(0);
   let lastRetry = 0;

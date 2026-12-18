@@ -396,7 +396,8 @@ pub async fn materialize_review_diff(
     diff_text: &str,
 ) -> Result<std::path::PathBuf> {
     let diff_path = std::env::temp_dir().join(format!("otto-review-{review_id}.diff"));
-    if let Err(e) = tokio::fs::write(&diff_path, diff_text).await {
+    if let Err(e) = otto_core::fs_atomic::write_atomic_async(&diff_path, diff_text.as_bytes()).await
+    {
         tracing::warn!(review = %review_id, "could not write review diff file: {e}");
         return Err(Error::Internal(diff_write_failure(&e)));
     }
@@ -434,9 +435,11 @@ pub async fn ensure_review_diff(
     }
     match reviews.get_diff(review_id).await {
         Ok(Some(diff)) if !diff.is_empty() => {
-            tokio::fs::write(&diff_file, &diff).await.map_err(|e| {
-                Error::Internal(format!("Couldn't write the diff for the reviewers: {e}"))
-            })?;
+            otto_core::fs_atomic::write_atomic_async(&diff_file, diff.as_bytes())
+                .await
+                .map_err(|e| {
+                    Error::Internal(format!("Couldn't write the diff for the reviewers: {e}"))
+                })?;
             Ok(diff)
         }
         Ok(_) => Err(Error::Conflict(

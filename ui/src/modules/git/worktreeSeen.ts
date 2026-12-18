@@ -2,6 +2,7 @@
 // worktree_seen.rs): each worktree is remembered on this device as HEAD plus
 // its change counts. First sight marks nothing, the checkout you are in is
 // never marked, and a row whose status is unknown changes nothing.
+import { safeJsonParseObject } from '../../lib/safeJson.ts';
 import type { WorktreeInfo } from '../../lib/api/types';
 import { lsGet, lsSet } from '../../lib/storage.ts';
 
@@ -33,10 +34,6 @@ export function markSeen(seen: SeenMap, w: WorktreeInfo): SeenMap {
 
 const key = (repoId: string) => `otto_wt_seen_${repoId}`;
 export const loadSeen = (repoId: string): SeenMap => {
-  try {
-    return JSON.parse(lsGet(key(repoId)) ?? '{}') as SeenMap;
-  } catch {
-    return {};
-  }
+  return safeJsonParseObject<SeenMap>(lsGet(key(repoId)), {});
 };
 export const saveSeen = (repoId: string, seen: SeenMap): void => lsSet(key(repoId), JSON.stringify(seen));

@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // What a thread's agent can use over MCP, as rows a person reads: every
 // server — Otto's own tools, the workspace's control-plane servers (handed to
 // the CLI, or reached through Otto's tools), the CLI's own config — with a
@@ -7,7 +8,7 @@
 // exported for the thread details card.
 import type { McpServerStatus } from '../../../lib/api/types.ts';
 
-const MCP_SERVER_COLLATOR = new Intl.Collator();
+const MCP_SERVER_COLLATOR = getCollator();
 
 export type McpTone = 'success' | 'warning' | 'danger' | 'dim';
 
@@ -61,8 +62,9 @@ export function mcpServerRows(
   // Governed servers reach the agent as tools of Otto's own server.
   const otto = servers.find((s) => s.source === 'otto' && s.name === 'otto');
   const ottoUp = !!otto && (otto.state === 'connected' || otto.state === 'added' || otto.state === 'starting');
+  const serverNames = new Set(servers.map((s) => s.name));
   for (const g of governed) {
-    if (servers.some((s) => s.name === g.name)) continue;
+    if (serverNames.has(g.name)) continue;
     const via = `Through Otto · ${g.tools} ${g.tools === 1 ? 'tool' : 'tools'}`;
     const row = (status: string, tone: McpTone, reason: string | null) => rows.push({ name: g.name, from: via, status, tone, reason, rank: 2 });
     if (!ottoUp) row('Not available', 'warning', 'It reaches the agent through Otto’s tools, which this thread doesn’t have');

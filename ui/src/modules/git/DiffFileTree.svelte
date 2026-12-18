@@ -35,7 +35,7 @@
   }
   let { tree, matchSet, viewed, commentCounts, current = null, showStatus = false, onjump, ontoggleviewed, picked = null, onpick, onfilemenu }: Props = $props();
 
-  let collapsed: Record<string, boolean> = $state({});
+  let collapsed: Record<string, boolean> = $state.raw({});
   function toggleDir(path: string): void {
     collapsed = { ...collapsed, [path]: !collapsed[path] };
   }

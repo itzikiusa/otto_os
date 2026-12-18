@@ -162,7 +162,9 @@ pub async fn create(
     .await;
     if let Err(e) = inserted {
         // Don't leave an orphan Keychain item behind a failed insert.
-        let _ = otto_core::secrets::delete_async(ctx.secrets(), &sref).await;
+        if let Err(del_err) = otto_core::secrets::delete_async(ctx.secrets(), &sref).await {
+            tracing::warn!(secret_ref = %sref, error = %del_err, "failed to clean up orphaned argocd secret after DB insert failure");
+        }
         return Err(dberr("insert argocd connection")(e));
     }
     get(&ctx.pool(), &id).await

@@ -1,3 +1,4 @@
+import { getCollator } from '../../../lib/intlCache.ts';
 // Reactive state store for IDE Mobile Simulators & Emulators (`Devices` tool window + Run Target).
 // Consumes `simulatorsApi` (`ui/src/lib/api/simulators.ts`) and shares the selected run target
 // device with `IdeRunToolbar`, `IdeRunPanel`, and `ideDebugAndEnvController`.
@@ -37,7 +38,7 @@ function writeSelectedDevice(id: string | null): void {
   }
 }
 
-const DEV_COLLATOR = new Intl.Collator();
+const DEV_COLLATOR = getCollator();
 
 function sortDevices(list: readonly SimDevice[]): SimDevice[] {
   const rank = (d: SimDevice): number => {

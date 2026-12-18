@@ -8,7 +8,7 @@
 //! `[Pipeline] {` / `}` that do not balance close at their parent's end
 //! ([`Parser::finish`]); nothing here can drop a line.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use serde_json::Value;
@@ -347,7 +347,7 @@ impl Parser {
     }
 
     fn top(&self) -> usize {
-        self.open.len() - 1
+        self.open.len().saturating_sub(1)
     }
 
     fn open_stage(&mut self, out: &mut Outline, ln: &Ln, name: &str) {
@@ -366,7 +366,7 @@ impl Parser {
         self.close_cur(out, idx);
         self.flush_pending(out, idx, ln.n, ln.start);
         let id = out.stages.len() as u32;
-        let depth = out.stages[parent as usize].depth + 1;
+        let depth = out.stages[parent as usize].depth.saturating_add(1);
         out.stages.push(Stage {
             id,
             parent: Some(parent),
@@ -1063,25 +1063,23 @@ pub fn level(line: &str) -> Level {
     if is_warn_start {
         return Level::Warning;
     }
-    static ERR_IN_RE: OnceLock<Regex> = OnceLock::new();
-    let err_in = ERR_IN_RE.get_or_init(|| {
+    static ERR_IN_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"\[ERROR\]| ERROR |level=error|"level":"error"| error TS|script returned exit code |Exception: |Exception in thread|BUILD FAILURE|<<< FAILURE!"#,
         )
         .expect("ERR_IN_RE must compile")
     });
-    if err_in.is_match(t) {
+    if ERR_IN_RE.is_match(t) {
         if exit_code(t) == Some(0) {
             return Level::None;
         }
         return Level::Error;
     }
-    static WARN_IN_RE: OnceLock<Regex> = OnceLock::new();
-    let warn_in = WARN_IN_RE.get_or_init(|| {
+    static WARN_IN_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"\[WARNING\]|\[WARN\]| WARN |level=warn|"level":"warn|DEPRECATED"#)
             .expect("WARN_IN_RE must compile")
     });
-    if warn_in.is_match(t) {
+    if WARN_IN_RE.is_match(t) {
         return Level::Warning;
     }
     Level::None
@@ -1124,7 +1122,17 @@ pub fn split_ts(line: &str) -> (Option<i64>, &str) {
     if b.first().is_some_and(u8::is_ascii_digit) {
         return split_gh_ts(line);
     }
-    if b.len() < 26 || b[0] != b'[' || b[11] != b'T' || b[24] != b'Z' || b[25] != b']' {
+    if b.len() < 26
+        || b[0] != b'['
+        || b[5] != b'-'
+        || b[8] != b'-'
+        || b[11] != b'T'
+        || b[14] != b':'
+        || b[17] != b':'
+        || b[20] != b'.'
+        || b[24] != b'Z'
+        || b[25] != b']'
+    {
         return (None, line);
     }
     let num = |r: std::ops::Range<usize>| -> Option<i64> {
@@ -1145,7 +1153,10 @@ pub fn split_ts(line: &str) -> (Option<i64>, &str) {
     let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(s), Some(ms)) = parts else {
         return (None, line);
     };
-    let rest = &line[26..];
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return (None, line);
+    }
+    let rest = line.get(26..).unwrap_or("");
     let rest = rest.strip_prefix(' ').unwrap_or(rest);
     let days = days_from_civil(y, mo, d);
     let t = ((days * 24 + h) * 60 + mi) * 60 + s;
@@ -1153,6 +1164,7 @@ pub fn split_ts(line: &str) -> (Option<i64>, &str) {
 }
 
 /// GitHub's `2026-01-02T03:04:05.1234567Z ` prefix (1–9 fraction digits).
+/// Parses ASCII digits directly without heap allocation.
 fn split_gh_ts(line: &str) -> (Option<i64>, &str) {
     let b = line.as_bytes();
     let frac = b.iter().skip(20).take_while(|c| c.is_ascii_digit()).count();
@@ -1169,19 +1181,39 @@ fn split_gh_ts(line: &str) -> (Option<i64>, &str) {
     {
         return (None, line);
     }
-    let mut ms_digits = *b"000";
-    ms_digits[..frac.min(3)].copy_from_slice(&b[20..20 + frac.min(3)]);
-    let bracketed = format!(
-        "[{}.{}Z]",
-        &line[..19],
-        std::str::from_utf8(&ms_digits).unwrap_or("000")
-    );
-    let (ts, _) = split_ts(&bracketed);
-    if ts.is_none() {
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let mut n = 0i64;
+        for &c in b.get(r)? {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            n = n * 10 + i64::from(c - b'0');
+        }
+        Some(n)
+    };
+    let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(s)) = (
+        num(0..4),
+        num(5..7),
+        num(8..10),
+        num(11..13),
+        num(14..16),
+        num(17..19),
+    ) else {
+        return (None, line);
+    };
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
         return (None, line);
     }
-    let rest = &line[z + 1..];
-    (ts, rest.strip_prefix(' ').unwrap_or(rest))
+    let mut ms = 0i64;
+    let mut weight = 100i64;
+    for &c in &b[20..20 + frac.min(3)] {
+        ms += i64::from(c - b'0') * weight;
+        weight /= 10;
+    }
+    let days = days_from_civil(y, mo, d);
+    let t = ((days * 24 + h) * 60 + mi) * 60 + s;
+    let rest = line.get(z + 1..).unwrap_or("");
+    (Some(t * 1000 + ms), rest.strip_prefix(' ').unwrap_or(rest))
 }
 
 /// Days since 1970-01-01 (Howard Hinnant's `days_from_civil`).
@@ -1200,10 +1232,7 @@ pub fn clip(s: &str) -> String {
     if s.len() <= TITLE_MAX {
         return s.to_string();
     }
-    let mut cut = TITLE_MAX;
-    while !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
+    let cut = s.floor_char_boundary(TITLE_MAX);
     format!("{}…", &s[..cut])
 }
 
@@ -1263,27 +1292,38 @@ fn fold_loops(out: &mut Outline, stage: u32, first: u32) {
 }
 
 fn fold_run(out: &mut Outline, stage: u32, members: &[u32], period: usize, checks: usize) {
+    let (Some(&first_id), Some(&last_id)) = (members.first(), members.last()) else {
+        return;
+    };
+    let (Some(first), Some(last)) = (
+        out.blocks.get(first_id as usize),
+        out.blocks.get(last_id as usize),
+    ) else {
+        return;
+    };
     let id = out.blocks.len() as u32;
-    let first = &out.blocks[members[0] as usize];
-    let last = &out.blocks[members[members.len() - 1] as usize];
     let lines = [first.lines[0], last.lines[1]];
     let bytes = [first.bytes[0], last.bytes[1]];
     let start = first.start_ms;
-    let end = last.start_ms.map(|s| s + last.duration_ms.unwrap_or(0));
-    let what = members[..period]
+    let end = last
+        .start_ms
+        .map(|s| s.saturating_add(last.duration_ms.unwrap_or(0)));
+    let what = members[..period.min(members.len())]
         .iter()
-        .map(|&m| &out.blocks[m as usize])
+        .filter_map(|&m| out.blocks.get(m as usize))
         .find(|b| matches!(b.kind, Kind::Http | Kind::Shell))
         .unwrap_or(first)
         .title
         .clone();
-    let failed = members[members.len() - period..]
+    let failed = members[members.len().saturating_sub(period)..]
         .iter()
-        .any(|&m| out.blocks[m as usize].status == BlockStatus::Failed);
+        .filter_map(|&m| out.blocks.get(m as usize))
+        .any(|b| b.status == BlockStatus::Failed);
     let last_state = members
         .iter()
         .rev()
-        .find_map(|&m| out.blocks[m as usize].fields.get("last").cloned());
+        .filter_map(|&m| out.blocks.get(m as usize))
+        .find_map(|b| b.fields.get("last").cloned());
     let (errors, warnings) = members.iter().fold((0, 0), |(e, w), &m| {
         let b = &out.blocks[m as usize];
         (e + b.errors, w + b.warnings)
@@ -1376,5 +1416,38 @@ mod perf_tests {
             "classifying 20k log lines took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn utf8_multibyte_clip_and_zero_alloc_split_gh_ts() {
+        // Emoji (4 bytes) and CJK (3 bytes) straddling TITLE_MAX boundary must never panic.
+        let s = format!("{}🚀{}", "漢".repeat(70), "🔥".repeat(20));
+        let clipped = clip(&s);
+        assert!(clipped.ends_with('…'));
+        assert!(clipped.len() <= TITLE_MAX + '…'.len_utf8());
+
+        // Valid GitHub Actions timestamp with 7 fractional digits.
+        let (ts, rest) = split_gh_ts("2026-01-02T03:04:05.1234567Z 🚀 build started");
+        assert!(ts.is_some());
+        assert_eq!(rest, "🚀 build started");
+        // Verify exact ms parity with bracketed split_ts.
+        let (ts_ref, _) = split_ts("[2026-01-02T03:04:05.123Z] x");
+        assert_eq!(ts, ts_ref);
+
+        // Single-digit fraction pads trailing zeros (.5 -> 500ms).
+        let (ts_half, rest_half) = split_gh_ts("2026-01-02T03:04:05.5Z ok");
+        let (ts_half_ref, _) = split_ts("[2026-01-02T03:04:05.500Z] x");
+        assert_eq!(ts_half, ts_half_ref);
+        assert_eq!(rest_half, "ok");
+
+        // Malformed multibyte UTF-8 in timestamp positions must return (None, line) without panic.
+        let bad = "🎉-01-02T03:04:05.123Z payload";
+        assert_eq!(split_gh_ts(bad), (None, bad));
+
+        // Bracketed split_ts must reject invalid separators and out-of-range dates/times.
+        let bad_sep = "[2026X01X02T03X04X05X123Z] line";
+        assert_eq!(split_ts(bad_sep), (None, bad_sep));
+        let bad_month = "[2026-99-02T03:04:05.123Z] line";
+        assert_eq!(split_ts(bad_month), (None, bad_month));
     }
 }

@@ -76,7 +76,7 @@
   let askedTab = $state<string | null>(null);
   // Threads runtime store (through the port): keeps agent-opened sub-threads
   // live in the step list the moment they are created (before the step settles).
-  let rtPort = $state<RuntimeSessionPort | null>(null);
+  let rtPort = $state.raw<RuntimeSessionPort | null>(null);
   onMount(() => {
     if (inbox) return;
     let active = true;
@@ -367,6 +367,7 @@
 
   function exportMarkdownReport(r: WorkflowRun): void {
     const durMs = (r.finished_at ? Date.parse(r.finished_at) : Date.now()) - Date.parse(r.started_at);
+    const safeDurMs = Number.isFinite(durMs) ? Math.max(0, durMs) : 0;
     const lines: string[] = [
       `# ${title}`,
       '',
@@ -375,7 +376,7 @@
       `- **Status**: ${word.word || r.status}`,
       `- **Started**: ${r.started_at}`,
       ...(r.finished_at ? [`- **Finished**: ${r.finished_at}`] : []),
-      `- **Duration**: ${elapsed(Math.max(0, durMs))}`,
+      `- **Duration**: ${elapsed(safeDurMs)}`,
       ...(r.error ? ['', '## Error', '', '```', r.error, '```'] : []),
       '',
       '## Steps',

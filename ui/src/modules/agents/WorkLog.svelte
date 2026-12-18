@@ -1,8 +1,10 @@
 <script module lang="ts">
-  const WORKLOG_FULL_FMT = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
+  import { getDateTimeFormat } from '../../lib/intlCache';
+  const WORKLOG_FULL_FMT = getDateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'medium' });
 </script>
 
 <script lang="ts">
+  import { getNumberFormat } from '../../lib/intlCache';
   import { onDestroy, onMount, tick } from 'svelte';
   import type { RuntimeSession, Session } from '../../lib/api/types';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -110,7 +112,7 @@
       ? workEvidence({ turns: c.turns }, picked.state) : null;
   });
   const totals = $derived(usageAt && picked?.s.workspace_id === usageWs ? sessionUsage.byWorkspace[usageWs]?.[picked.s.id] : null);
-  const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 3 });
+  const money = getNumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 3 });
   function view(id: string) {
     const previous = selected;
     selected = id;

@@ -2,7 +2,7 @@
   // The floating "Type or speak… ⌘K" bar (layout.md §7) — Otto's front door.
   // Two hosts share the same spaces and replies. In-app (⌘K) visibility
   // follows barPresence. BarHost (⌥Space) resizes its native panel upward.
-  import { onMount, tick, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte'; import { formatTime } from '../intlCache';
   import Icon, { type IconName } from './Icon.svelte';
   import ProviderIcon from './ProviderIcon.svelte';
   import ModelPicker from './ModelPicker.svelte';
@@ -573,7 +573,7 @@
 
   // ── rendering helpers ───────────────────────────────────────────────────
   function timeOf(ms: number): string {
-    return ms ? new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+    return ms ? formatTime(ms, { hour: '2-digit', minute: '2-digit' }) : '';
   }
 
   function providerName(p: string): string {

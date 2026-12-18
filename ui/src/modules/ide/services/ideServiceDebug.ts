@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // The Services list's ONE window onto debug sessions: the window's session list
 // (`ide.debugHub`) as { id, config id, state, stopping }; `select` / `stop` /
 // `restart` act on one session by id (Stop or Restart twice kills: IdeDebugHub).
@@ -19,12 +20,12 @@ export interface ServiceDebugSession {
  *  Kept (session id → config id, the newest 50) so a reload still shows it as Debugging. */
 const ROWS_KEY = 'otto.ide.servicesDebugRows';
 const byRow = new Map<string, string>(((): [string, string][] => {
-  try { return Object.entries(JSON.parse(lsGet(ROWS_KEY) ?? '{}') as Record<string, string>); } catch { return []; }
+  const parsed = safeJsonParse<Record<string, string> | null>(lsGet(ROWS_KEY), null); return parsed && typeof parsed === 'object' ? Object.entries(parsed) : [];
 })());
 let pending: { configId: string; before: Set<string> } | null = null;
 
 export function serviceDebugSessions(): ServiceDebugSession[] {
-  const stopping = ide.debugState.stopping;
+  const stoppingSet = new Set(ide.debugState.stopping);
   const out: ServiceDebugSession[] = [];
   for (const s of ide.debugHub.items) {
     if (s.state === 'exited') continue;
@@ -33,7 +34,7 @@ export function serviceDebugSessions(): ServiceDebugSession[] {
       pending = null;
       lsSet(ROWS_KEY, JSON.stringify(Object.fromEntries([...byRow].slice(-50))));
     }
-    out.push({ id: s.id, configId: s.config_id ?? byRow.get(s.id) ?? null, state: s.state, stopping: stopping.includes(s.id) });
+    out.push({ id: s.id, configId: s.config_id ?? byRow.get(s.id) ?? null, state: s.state, stopping: stoppingSet.has(s.id) });
   }
   return out;
 }

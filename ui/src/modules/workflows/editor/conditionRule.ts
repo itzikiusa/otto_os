@@ -3,6 +3,7 @@
 // (otto_core::expr) — and read back from one, so a rule written here opens as
 // a rule. Anything else stays a free expression ("Write an expression instead").
 
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 export type ConditionOp = 'is' | 'is_not' | 'gt' | 'lt' | 'contains' | 'empty';
 
 export interface ConditionRule {
@@ -57,7 +58,9 @@ export function parseRule(expr: string): ConditionRule | null {
   if (!op) return null;
   let value = m[3];
   if (value.startsWith('"')) {
-    try { value = JSON.parse(value) as string; } catch { return null; }
+    const parsed = safeJsonParseResult<string>(value);
+    if (!parsed.ok || typeof parsed.value !== 'string') return null;
+    value = parsed.value;
   }
   return { field: m[1], op, value };
 }

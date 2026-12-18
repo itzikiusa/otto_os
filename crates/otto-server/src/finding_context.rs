@@ -18,23 +18,41 @@ use crate::state::ServerCtx;
 /// Render the enabled repo rules into a compact markdown block injected into
 /// agent instruction files. Empty when there are no enabled rules.
 pub fn render_repo_rules_block(rules: &[RepoRule]) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(rules.len() * 128);
     for r in rules.iter().filter(|r| r.enabled) {
-        let mut head = format!("- **{}**", r.title.trim());
-        let mut tags: Vec<String> = Vec::new();
-        if let Some(c) = r.category.as_deref().filter(|s| !s.trim().is_empty()) {
-            tags.push(c.trim().to_string());
+        out.push_str("- **");
+        out.push_str(r.title.trim());
+        out.push_str("**");
+        let cat = r
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let sev = r
+            .severity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let glob = r.glob.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if cat.is_some() || sev.is_some() || glob.is_some() {
+            out.push_str(" _(");
+            let mut first = true;
+            for tag in [cat, sev].into_iter().flatten() {
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                out.push_str(tag);
+            }
+            if let Some(g) = glob {
+                if !first {
+                    out.push_str(", ");
+                }
+                out.push_str("scope: ");
+                out.push_str(g);
+            }
+            out.push_str(")_");
         }
-        if let Some(s) = r.severity.as_deref().filter(|s| !s.trim().is_empty()) {
-            tags.push(s.trim().to_string());
-        }
-        if let Some(g) = r.glob.as_deref().filter(|s| !s.trim().is_empty()) {
-            tags.push(format!("scope: {}", g.trim()));
-        }
-        if !tags.is_empty() {
-            head.push_str(&format!(" _({})_", tags.join(", ")));
-        }
-        out.push_str(&head);
         out.push('\n');
         for line in r.body.trim().lines() {
             out.push_str("  ");
@@ -42,7 +60,9 @@ pub fn render_repo_rules_block(rules: &[RepoRule]) -> String {
             out.push('\n');
         }
     }
-    out.trim_end().to_string()
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    out
 }
 
 /// Re-render the workspace's enabled repo rules into its `repo_rules_md` context

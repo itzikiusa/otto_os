@@ -160,18 +160,28 @@ impl BrokerClustersRepo {
     }
 
     pub async fn get(&self, id: &Id) -> Result<BrokerClusterRow> {
-        let r = sqlx::query("SELECT * FROM broker_clusters WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(dberr("broker cluster"))?;
+        let r = sqlx::query(
+            "SELECT id, workspace_id, name, bootstrap_servers, security_protocol, \
+                    sasl_mechanism, sasl_username, secret_ref, tls_skip_verify, \
+                    schema_registry_url, schema_registry_username, sr_secret_ref, metrics_url, \
+                    color, ssh_config, section_id, environment, read_only, created_by, created_at \
+             FROM broker_clusters WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("broker cluster"))?;
         row_to_cluster(&r)
     }
 
     /// Clusters visible to a workspace: its own plus global (NULL workspace).
     pub async fn list_visible(&self, ws: &Id) -> Result<Vec<BrokerClusterRow>> {
         let rows = sqlx::query(
-            "SELECT * FROM broker_clusters WHERE workspace_id = ? OR workspace_id IS NULL
+            "SELECT id, workspace_id, name, bootstrap_servers, security_protocol, \
+                    sasl_mechanism, sasl_username, secret_ref, tls_skip_verify, \
+                    schema_registry_url, schema_registry_username, sr_secret_ref, metrics_url, \
+                    color, ssh_config, section_id, environment, read_only, created_by, created_at \
+             FROM broker_clusters WHERE workspace_id = ? OR workspace_id IS NULL
              ORDER BY name",
         )
         .bind(ws)

@@ -54,7 +54,7 @@ impl EventRing {
             && (self.events.len() > self.limits.max_events || self.bytes > self.limits.max_bytes)
         {
             if let Some((_, s)) = self.events.pop_front() {
-                self.bytes -= s;
+                self.bytes = self.bytes.saturating_sub(s);
             }
         }
         if self.events.capacity() > 512 && self.events.len() < self.events.capacity() / 4 {

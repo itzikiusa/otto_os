@@ -461,37 +461,47 @@ impl EnvironmentManager {
             .into_iter()
             .map(|d| d.to_string_lossy().into_owned())
             .collect();
+        let sys_dir_set: std::collections::HashSet<&str> =
+            sys_dirs.iter().map(String::as_str).collect();
         let mut head_dirs: Vec<String> = Vec::new();
+        let mut head_set: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut tail_sys_dirs: Vec<String> = Vec::new();
+        let mut tail_set: std::collections::HashSet<String> = std::collections::HashSet::new();
         if let Some(existing) = map.get("PATH") {
             for seg in existing.split(':').filter(|s| !s.is_empty()) {
-                if sys_dirs.iter().any(|sd| sd == seg) {
-                    push_unique(&mut tail_sys_dirs, seg.to_string());
-                } else {
-                    push_unique(&mut head_dirs, seg.to_string());
+                if sys_dir_set.contains(seg) {
+                    if tail_set.insert(seg.to_string()) {
+                        tail_sys_dirs.push(seg.to_string());
+                    }
+                } else if head_set.insert(seg.to_string()) {
+                    head_dirs.push(seg.to_string());
                 }
             }
         }
         if let Some(gopath) = map.get("GOPATH").filter(|s| !s.trim().is_empty()) {
             for seg in std::env::split_paths(gopath) {
-                push_unique(
-                    &mut head_dirs,
-                    seg.join("bin").to_string_lossy().into_owned(),
-                );
+                let s = seg.join("bin").to_string_lossy().into_owned();
+                if head_set.insert(s.clone()) {
+                    head_dirs.push(s);
+                }
             }
         }
         if let Some(sp) = shell_path {
             for seg in sp.split(':').filter(|s| !s.is_empty()) {
-                if !tail_sys_dirs.iter().any(|sd| sd == seg) {
-                    push_unique(&mut head_dirs, seg.to_string());
+                if !tail_set.contains(seg) && head_set.insert(seg.to_string()) {
+                    head_dirs.push(seg.to_string());
                 }
             }
         }
         for sd in tail_sys_dirs {
-            push_unique(&mut head_dirs, sd);
+            if head_set.insert(sd.clone()) {
+                head_dirs.push(sd);
+            }
         }
         for sd in sys_dirs {
-            push_unique(&mut head_dirs, sd);
+            if head_set.insert(sd.clone()) {
+                head_dirs.push(sd);
+            }
         }
         if !head_dirs.is_empty() {
             map.insert("PATH".into(), head_dirs.join(":"));

@@ -679,7 +679,7 @@ pub async fn import_kubeconfig(
     let path = generate_config(svc, a, name, &region_str, &alias, &id).await?;
     let path_s = path.to_string_lossy().into_owned();
     let params = serde_json::json!({ "eks_region": region_str, "eks_cluster": name });
-    let row = otto_state::K8sClustersRepo::new(pool.clone())
+    let row = match otto_state::K8sClustersRepo::new(pool.clone())
         .create(otto_state::NewK8sCluster {
             id: id.clone(),
             name: alias.clone(),
@@ -694,9 +694,13 @@ pub async fn import_kubeconfig(
             created_by: Some(creator.clone()),
         })
         .await
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&path);
-        })?;
+    {
+        Ok(row) => row,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(e);
+        }
+    };
 
     let capability = otto_state::GrantsRepo::new(pool.clone())
         .capability_of(&user, otto_core::domain::Feature::Kubernetes)

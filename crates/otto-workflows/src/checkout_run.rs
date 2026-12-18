@@ -103,7 +103,10 @@ pub async fn run(
     }
     let result = CheckoutOutput::new(repos, rows, unresolved);
     if let Some(path) = step_md {
-        let _ = tokio::fs::write(path, result.step_file()).await;
+        let step = result.step_file();
+        if let Err(e) = otto_core::fs_atomic::write_atomic_async(&path, step.as_bytes()).await {
+            tracing::warn!(path = %path.display(), error = %e, "checkout_run: write step file failed");
+        }
     }
     let logs = result.verdict()?;
     let mut out = serde_json::to_value(&result)

@@ -32,7 +32,7 @@
   }
   let { onopen, onadd, embedded = false, focus = false, ontogglefocus }: Props = $props();
   /** Open repos whose tabs don't fit the header: listed under the "+N" menu. */
-  let hiddenIds = $state<string[]>([]);
+  let hiddenIds = $state.raw<string[]>([]);
   /** So tight that even the active tab needs Focus's word: Focus is its icon. */
   let focusIcon = $state(false);
   let stripEl = $state<HTMLDivElement | null>(null);
@@ -41,11 +41,13 @@
   const selectedId = $derived(focus ? null : git.activeRepoId);
 
   const byId = $derived(new Map(git.allRepos.map((r) => [r.id, r])));
+  const openRepoIdSet = $derived(new Set(git.openRepoIds));
+  const hiddenIdSet = $derived(new Set(hiddenIds));
   const openRepos = $derived(
     git.openRepoIds.map((id) => byId.get(id)).filter((r): r is Repo => r != null),
   );
-  const closedRepos = $derived(git.allRepos.filter((r) => !git.openRepoIds.includes(r.id)));
-  const hiddenRepos = $derived(openRepos.filter((r) => hiddenIds.includes(r.id)));
+  const closedRepos = $derived(git.allRepos.filter((r) => !openRepoIdSet.has(r.id)));
+  const hiddenRepos = $derived(openRepos.filter((r) => hiddenIdSet.has(r.id)));
 
   // ── Per-repo status (branch + dirty dot) ─────────────────────────────────
   // Status is owned by the git store (shared with RepoView + the auto-fetch
@@ -326,7 +328,7 @@
     <div
       class="git-tab"
       class:active={selectedId === r.id}
-      class:off={hiddenIds.includes(r.id)}
+      class:off={hiddenIdSet.has(r.id)}
       class:drag-over={dragOverId === r.id}
       role="presentation"
       draggable="true"

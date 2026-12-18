@@ -1,3 +1,4 @@
+import { safeJsonParseResult } from '../safeJson.ts';
 // Shared file preview (FilePreview.svelte): which renderer a file gets, how its
 // relative links/images resolve against the file's folder, and the rules the
 // IDE's Editor | Split | Preview control follows. Pure and import-free, so
@@ -143,7 +144,7 @@ export function parsePreviewModes(raw: string | null | undefined): Partial<Recor
   const out: Partial<Record<FilePreviewKind, FilePreviewMode>> = {};
   if (!raw) return out;
   try {
-    const v = JSON.parse(raw) as unknown;
+    const parsed = safeJsonParseResult(raw); if (!parsed.ok) return out; const v = parsed.value;
     if (!v || typeof v !== 'object') return out;
     for (const [k, m] of Object.entries(v as Record<string, unknown>)) {
       if (KINDS.includes(k as FilePreviewKind) && MODES.includes(m as FilePreviewMode)) out[k as FilePreviewKind] = m as FilePreviewMode;

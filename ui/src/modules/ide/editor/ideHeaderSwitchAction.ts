@@ -56,10 +56,14 @@ export async function runSwitchHeaderSource(host: IdeHeaderSwitchHost, explicitP
   // 3. Probe the unique candidate directories on disk via `/ide/fs/tree`.
   const candidates = headerSourceCandidates(active);
   const candidateDirs: string[] = [];
+  const seenDirs = new Set<string>();
   for (const c of candidates) {
     const slash = c.lastIndexOf('/');
     const d = slash > 0 ? c.slice(0, slash) : '/';
-    if (!candidateDirs.includes(d)) candidateDirs.push(d);
+    if (!seenDirs.has(d)) {
+      seenDirs.add(d);
+      candidateDirs.push(d);
+    }
     if (candidateDirs.length >= 6) break;
   }
   const discovered: string[] = [];

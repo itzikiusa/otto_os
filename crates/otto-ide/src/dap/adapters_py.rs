@@ -50,7 +50,7 @@ pub(super) async fn resolve_python_adapter(
     }
     let raw_program = normalize_target_path(&req.target, &req.launch.program);
     let (program, launch_user_args) = if req.target.kind == IdeTargetKind::Local
-        && raw_program.to_ascii_lowercase().ends_with(".ipynb")
+        && crate::scratches::ends_with_ascii_ci(&raw_program, ".ipynb")
     {
         let mut cell_idx: Option<usize> = None;
         let mut rest_args: Vec<String> = Vec::with_capacity(req.launch.args.len());
@@ -88,9 +88,11 @@ pub(super) async fn resolve_python_adapter(
             .map(|c| format!("cell{c}"))
             .unwrap_or_else(|| "all".into());
         let py_path = nb_dir.join(format!("nb_{cell_suffix}_{h:016x}.py"));
-        tokio::fs::write(&py_path, &extracted).await.map_err(|e| {
-            Error::Internal(format!("could not write extracted notebook script: {e}"))
-        })?;
+        crate::atomic_fs::atomic_write_bytes_async(py_path.clone(), extracted.into_bytes())
+            .await
+            .map_err(|e| {
+                Error::Internal(format!("could not write extracted notebook script: {e}"))
+            })?;
         (py_path.to_string_lossy().into_owned(), rest_args)
     } else {
         (raw_program, req.launch.args.clone())
@@ -273,7 +275,8 @@ async fn probe_debugpy_cached(
     env: &BTreeMap<String, String>,
 ) -> bool {
     let cache_key = if target.kind == IdeTargetKind::Local {
-        std::fs::metadata(cand_py)
+        tokio::fs::metadata(cand_py)
+            .await
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())

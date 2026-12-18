@@ -100,10 +100,11 @@ pub async fn remove_all_lens_findings_files_async(review_id: String) {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             return;
         };
+        let prefix_bytes = prefix.as_bytes();
         for entry in rd.flatten() {
             let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(&prefix) && name.ends_with(".json") {
+            let nb = name.as_encoded_bytes();
+            if nb.starts_with(prefix_bytes) && nb.ends_with(b".json") {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -138,10 +139,11 @@ pub fn remove_lens_findings_files_in(dir: &Path, review_id: &str, agent_index: u
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
+    let prefix_bytes = prefix.as_bytes();
     for entry in rd.flatten() {
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(&prefix) && name.ends_with(".json") {
+        let nb = name.as_encoded_bytes();
+        if nb.starts_with(prefix_bytes) && nb.ends_with(b".json") {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -269,11 +271,30 @@ fn default_severity() -> String {
 /// Map agent severity vocabularies onto the engine's `info|warn|bug` scale.
 /// Unknown labels pass through unchanged (the UI renders them as text).
 fn normalize_severity(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "blocker" | "critical" | "bug" | "error" | "high" => "bug".to_string(),
-        "major" | "warn" | "warning" | "medium" => "warn".to_string(),
-        "minor" | "nit" | "suggestion" | "low" | "info" | "note" => "info".to_string(),
-        _ => raw.to_string(),
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("blocker")
+        || t.eq_ignore_ascii_case("critical")
+        || t.eq_ignore_ascii_case("bug")
+        || t.eq_ignore_ascii_case("error")
+        || t.eq_ignore_ascii_case("high")
+    {
+        "bug".to_string()
+    } else if t.eq_ignore_ascii_case("major")
+        || t.eq_ignore_ascii_case("warn")
+        || t.eq_ignore_ascii_case("warning")
+        || t.eq_ignore_ascii_case("medium")
+    {
+        "warn".to_string()
+    } else if t.eq_ignore_ascii_case("minor")
+        || t.eq_ignore_ascii_case("nit")
+        || t.eq_ignore_ascii_case("suggestion")
+        || t.eq_ignore_ascii_case("low")
+        || t.eq_ignore_ascii_case("info")
+        || t.eq_ignore_ascii_case("note")
+    {
+        "info".to_string()
+    } else {
+        raw.to_string()
     }
 }
 

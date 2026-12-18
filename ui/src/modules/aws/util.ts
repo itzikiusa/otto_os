@@ -1,3 +1,5 @@
+import { getCollator, getNumberFormat } from '../../lib/intlCache.ts';
+import { safeJsonParseResult } from '../../lib/safeJson.ts';
 // Small formatting helpers shared by the AWS console views.
 
 import type { AwsIdentity, S3ListObjectsResp, S3Object } from '../../lib/api/types';
@@ -5,8 +7,8 @@ import { formatBytes } from '../../lib/metric-format';
 import { rel } from '../../lib/stores/now.svelte';
 
 /** Cached locale collator & integer formatter shared across AWS views (avoids per-render Intl allocations). */
-export const AWS_COLLATOR = new Intl.Collator();
-export const AWS_INT_FMT = new Intl.NumberFormat();
+export const AWS_COLLATOR = getCollator();
+export const AWS_INT_FMT = getNumberFormat();
 
 /** 1234567 → "1.2 MB" — the shared formatter (lib/metric-format). */
 export const fmtBytes = (n: number | null | undefined): string => formatBytes(n);
@@ -38,11 +40,9 @@ export function fmtLogTimestamp(ms: number): string {
 export function formatLogMessage(msg: string): { json: boolean; text: string } {
   const t = msg.trim();
   if (t.startsWith('{') || t.startsWith('[')) {
-    try {
-      return { json: true, text: JSON.stringify(JSON.parse(t), null, 2) };
-    } catch {
-      // not JSON — show as-is
-    }
+    const parsed = safeJsonParseResult(t);
+    if (parsed.ok) return { json: true, text: JSON.stringify(parsed.value, null, 2) };
+    // not JSON — show as-is
   }
   return { json: false, text: msg };
 }
@@ -75,11 +75,8 @@ export function roleFromArn(identity: AwsIdentity | null | undefined): string {
 
 /** Pretty-print JSON text when it parses; otherwise return it unchanged. */
 export function prettyJson(text: string): string {
-  try {
-    return JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    return text;
-  }
+  const parsed = safeJsonParseResult(text);
+  return parsed.ok ? JSON.stringify(parsed.value, null, 2) : text;
 }
 
 /** Build the S3 object-browser route, placing the prefix in its own encoded

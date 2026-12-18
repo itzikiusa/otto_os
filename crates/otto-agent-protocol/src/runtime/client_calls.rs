@@ -44,10 +44,7 @@ impl OutputRing {
         }
         if chunk.len() >= limit {
             self.chunks.clear();
-            let mut start = chunk.len() - limit;
-            while !chunk.is_char_boundary(start) {
-                start += 1;
-            }
+            let start = chunk.ceil_char_boundary(chunk.len() - limit);
             let tail = &chunk[start..];
             self.bytes = tail.len();
             self.chunks.push_back(tail.to_string());
@@ -57,20 +54,20 @@ impl OutputRing {
         self.bytes += chunk.len();
         self.chunks.push_back(chunk.to_string());
         while self.bytes > limit {
-            let front_len = self.chunks.front().map_or(0, String::len);
-            if self.bytes - front_len >= limit {
+            let Some(front_len) = self.chunks.front().map(String::len) else {
+                self.bytes = 0;
+                break;
+            };
+            if self.bytes.saturating_sub(front_len) >= limit {
                 self.chunks.pop_front();
-                self.bytes -= front_len;
+                self.bytes = self.bytes.saturating_sub(front_len);
                 self.truncated = true;
             } else {
                 let excess = self.bytes - limit;
                 if let Some(front) = self.chunks.front_mut() {
-                    let mut cut = excess;
-                    while !front.is_char_boundary(cut) {
-                        cut += 1;
-                    }
+                    let cut = front.ceil_char_boundary(excess.min(front.len()));
                     front.drain(..cut);
-                    self.bytes -= cut;
+                    self.bytes = self.bytes.saturating_sub(cut);
                     self.truncated = true;
                 }
                 break;
@@ -434,7 +431,7 @@ fn output_limit(asked: Option<u64>) -> usize {
 /// signal, or `EPERM` (the id was reused by another user's group).
 fn group_gone(pgid: Option<i32>) -> bool {
     // SAFETY: signal 0 only checks that the group exists.
-    pgid.is_some_and(|g| {
+    pgid.filter(|&g| g > 1).is_some_and(|g| {
         (unsafe { libc::killpg(g, 0) }) == -1
             && matches!(
                 std::io::Error::last_os_error().raw_os_error(),
@@ -447,7 +444,7 @@ fn kill(t: &Terminal) {
     if t.gone.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    if let Some(pgid) = t.pgid {
+    if let Some(pgid) = t.pgid.filter(|&g| g > 1) {
         // SAFETY: a plain signal to the process group this terminal created.
         unsafe {
             libc::killpg(pgid, libc::SIGKILL);

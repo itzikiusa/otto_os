@@ -204,8 +204,10 @@ impl BusyTimeoutGuard {
         Self { conn: Some(conn) }
     }
 
-    fn conn_mut(&mut self) -> &mut sqlx::SqliteConnection {
-        self.conn.as_mut().expect("BusyTimeoutGuard active")
+    fn conn_mut(&mut self) -> Result<&mut sqlx::SqliteConnection> {
+        self.conn
+            .as_deref_mut()
+            .ok_or_else(|| otto_core::Error::Internal("BusyTimeoutGuard already disarmed".into()))
     }
 
     fn disarm(mut self) {
@@ -239,9 +241,12 @@ pub async fn hourly_for_idle(pool: &DbPool, idle: bool) -> Result<MaintenanceRep
         .await
         .map_err(dberr("pragma optimize"))?;
     if !idle {
-        let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+        if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
             .execute(pool.writer())
-            .await;
+            .await
+        {
+            tracing::debug!(error = %e, "maintenance: passive wal_checkpoint failed");
+        }
     } else {
         // TRUNCATE resets the WAL to zero bytes when idle; it returns busy=1 if
         // a reader still pins the log — then a PASSIVE checkpoint copies what it
@@ -251,11 +256,11 @@ pub async fn hourly_for_idle(pool: &DbPool, idle: bool) -> Result<MaintenanceRep
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA busy_timeout = {CHECKPOINT_BUSY_MS}"
         )))
-        .execute(guard.conn_mut())
+        .execute(guard.conn_mut()?)
         .await
         .map_err(dberr("checkpoint: busy_timeout"))?;
         let res = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .fetch_one(guard.conn_mut())
+            .fetch_one(guard.conn_mut()?)
             .await;
         let busy: i64 = match &res {
             Ok(row) => row.try_get(0).unwrap_or(0),
@@ -263,15 +268,18 @@ pub async fn hourly_for_idle(pool: &DbPool, idle: bool) -> Result<MaintenanceRep
         };
         if busy != 0 {
             report.checkpoint_fell_back = true;
-            let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
-                .execute(guard.conn_mut())
-                .await;
+            if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+                .execute(guard.conn_mut()?)
+                .await
+            {
+                tracing::debug!(error = %e, "maintenance: fallback passive wal_checkpoint failed");
+            }
         }
         // Always restore before the connection returns to the pool.
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA busy_timeout = {NORMAL_BUSY_MS}"
         )))
-        .execute(guard.conn_mut())
+        .execute(guard.conn_mut()?)
         .await
         .map_err(dberr("checkpoint: busy_timeout restore"))?;
         guard.disarm();
@@ -292,9 +300,12 @@ pub async fn hourly_for_idle(pool: &DbPool, idle: bool) -> Result<MaintenanceRep
         }
     }
     // Release unused SQLite page-cache memory back to the allocator.
-    let _ = sqlx::query("PRAGMA shrink_memory")
+    if let Err(e) = sqlx::query("PRAGMA shrink_memory")
         .execute(pool.writer())
-        .await;
+        .await
+    {
+        tracing::debug!(error = %e, "maintenance: shrink_memory pragma failed");
+    }
     Ok(report)
 }
 
@@ -319,15 +330,21 @@ pub async fn compact(pool: &DbPool) -> Result<CompactReport> {
         .map_err(dberr("compact: vacuum"))?;
     // The rewrite went through the WAL; fold it back so the file on disk
     // (and the WAL) actually shrink now.
-    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+    if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
         .execute(&mut *conn)
-        .await;
+        .await
+    {
+        tracing::debug!(error = %e, "compact: post-vacuum wal_checkpoint failed");
+    }
     drop(conn);
     let after = stats(pool).await?;
     Ok(CompactReport {
         before_bytes: before.size_bytes(),
         after_bytes: after.size_bytes(),
-        freed_bytes: (before.size_bytes() - after.size_bytes()).max(0),
+        freed_bytes: before
+            .size_bytes()
+            .saturating_sub(after.size_bytes())
+            .max(0),
         duration_ms: started.elapsed().as_millis() as u64,
         auto_vacuum: after.auto_vacuum,
     })
@@ -409,23 +426,37 @@ fn sibling(db: &Path, suffix: &str) -> PathBuf {
 
 /// Rough wall time of an offline compaction of `s` (ms).
 pub fn estimate_offline_compact_ms(s: &DbStats) -> u64 {
-    let live = (s.size_bytes() - s.free_bytes()).max(0);
-    ((live * 1000) / OFFLINE_COMPACT_BYTES_PER_SEC).max(500) as u64
+    let live = s.size_bytes().saturating_sub(s.free_bytes()).max(0);
+    (live.saturating_mul(1000) / OFFLINE_COMPACT_BYTES_PER_SEC).max(500) as u64
+}
+
+/// Atomically write a small state marker file via `otto_core::fs_atomic`
+/// (`create_new` sibling temp file + `sync_all` + rename) plus directory fsync
+/// so crashes never leave half-written markers.
+fn atomic_write_marker(path: &Path, content: &str) -> std::io::Result<()> {
+    otto_core::fs_atomic::write_atomic(path, content.as_bytes())?;
+    fsync_dir(path);
+    Ok(())
 }
 
 /// Ask for an offline compaction at the next start (idempotent). Also clears
 /// a previous automatic failure — an explicit request always runs.
 pub fn request_compaction(db: &Path) -> Result<()> {
-    let _ = std::fs::remove_file(sibling(db, FAILED_SUFFIX));
-    std::fs::write(sibling(db, REQUEST_SUFFIX), chrono::Utc::now().to_rfc3339())
-        .map_err(|e| otto_core::Error::Internal(format!("compaction request: {e}")))
+    rm_if_exists(&sibling(db, FAILED_SUFFIX));
+    atomic_write_marker(
+        &sibling(db, REQUEST_SUFFIX),
+        &chrono::Utc::now().to_rfc3339(),
+    )
+    .map_err(|e| otto_core::Error::Internal(format!("compaction request: {e}")))
 }
 
 /// Withdraw a [`request_compaction`] AND opt out of the automatic one (the
 /// user said "not at the next start"); a later request re-enables it.
 /// `true` when an explicit request was pending.
 pub fn cancel_compaction_request(db: &Path) -> bool {
-    let _ = std::fs::write(sibling(db, FAILED_SUFFIX), "cancelled");
+    if let Err(e) = atomic_write_marker(&sibling(db, FAILED_SUFFIX), "cancelled") {
+        tracing::warn!(error = %e, "compaction cancel: failed to write marker");
+    }
     std::fs::remove_file(sibling(db, REQUEST_SUFFIX)).is_ok()
 }
 
@@ -607,7 +638,9 @@ async fn fingerprint(c: &mut sqlx::SqliteConnection) -> Result<(String, Vec<(Str
         Ok((text, counts))
     }
     .await;
-    let _ = sqlx::query("COMMIT").execute(&mut *c).await;
+    if let Err(e) = sqlx::query("COMMIT").execute(&mut *c).await {
+        tracing::warn!(error = %e, "offline compact: read transaction commit failed");
+    }
     res
 }
 
@@ -624,7 +657,9 @@ async fn offline_compact_with(db: &Path, min_free_bytes: i64) -> OfflineOutcome 
         // it crashed first): put the old file back, no automatic retry.
         return match roll_back(db) {
             Ok(()) => {
-                let _ = std::fs::write(sibling(db, FAILED_SUFFIX), "rolled back");
+                if let Err(e) = atomic_write_marker(&sibling(db, FAILED_SUFFIX), "rolled back") {
+                    tracing::warn!(error = %e, "offline compact: failed to write rollback marker");
+                }
                 rm_if_exists(&sibling(db, REQUEST_SUFFIX));
                 OfflineOutcome::RolledBack
             }
@@ -688,7 +723,9 @@ async fn offline_compact_with(db: &Path, min_free_bytes: i64) -> OfflineOutcome 
         Err(e) => {
             rm_if_exists(&sibling(db, TMP_SUFFIX));
             rm_if_exists(&sibling(db, REQUEST_SUFFIX));
-            let _ = std::fs::write(sibling(db, FAILED_SUFFIX), e.to_string());
+            if let Err(we) = atomic_write_marker(&sibling(db, FAILED_SUFFIX), &e.to_string()) {
+                tracing::warn!(error = %we, "offline compact: failed to write failure marker");
+            }
             OfflineOutcome::Skipped(e.to_string())
         }
     }
@@ -787,8 +824,11 @@ async fn offline_compact_inner(
     let io = |what: &str, e: std::io::Error| {
         otto_core::Error::Internal(format!("offline compact: {what}: {e}"))
     };
-    std::fs::write(sibling(db, SWAPPED_SUFFIX), chrono::Utc::now().to_rfc3339())
-        .map_err(|e| io("marker", e))?;
+    atomic_write_marker(
+        &sibling(db, SWAPPED_SUFFIX),
+        &chrono::Utc::now().to_rfc3339(),
+    )
+    .map_err(|e| io("marker", e))?;
     for sfx in ["-wal", "-shm"] {
         mv_if_exists(
             &sibling(db, sfx),
@@ -797,11 +837,15 @@ async fn offline_compact_inner(
         .map_err(|e| io("move wal", e))?;
     }
     if let Err(e) = std::fs::rename(db, sibling(db, PRECOMPACT_SUFFIX)) {
-        let _ = roll_back(db);
+        if let Err(re) = roll_back(db) {
+            tracing::error!(error = %re, "offline compact: rollback failed after rename original");
+        }
         return Err(io("rename original", e));
     }
     if let Err(e) = std::fs::rename(&tmp, db) {
-        let _ = roll_back(db);
+        if let Err(re) = roll_back(db) {
+            tracing::error!(error = %re, "offline compact: rollback failed after rename copy");
+        }
         return Err(io("rename copy", e));
     }
     fsync_dir(db);
@@ -1139,7 +1183,7 @@ mod tests {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "PRAGMA busy_timeout = {CHECKPOINT_BUSY_MS}"
             )))
-            .execute(guard.conn_mut())
+            .execute(guard.conn_mut().unwrap())
             .await
             .unwrap();
             // Simulate cancellation by dropping guard without disarming.
@@ -1151,5 +1195,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(timeout, NORMAL_BUSY_MS);
+    }
+
+    #[test]
+    fn atomic_write_marker_replaces_content_without_leftover_tmps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("otto.db");
+        request_compaction(&db).unwrap();
+        assert!(sibling(&db, REQUEST_SUFFIX).is_file());
+        assert!(cancel_compaction_request(&db));
+        assert!(!sibling(&db, REQUEST_SUFFIX).exists());
+        assert_eq!(
+            std::fs::read_to_string(sibling(&db, FAILED_SUFFIX)).unwrap(),
+            "cancelled"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
 }

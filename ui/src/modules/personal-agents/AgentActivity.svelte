@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { safeJsonParseResult } from '../../lib/safeJson';
+  import { getDateTimeFormat } from '../../lib/intlCache';
   // Activity tab: what the agent is doing NOW (running run, its session's
   // state, approvals it waits on) and a merged timeline of its tool calls and
   // runs. Event-fed (personal_agent_activity / run updates / approval
@@ -159,11 +161,8 @@
   });
 
   function prettyArgs(json: string): string {
-    try {
-      return JSON.stringify(JSON.parse(json), null, 2);
-    } catch {
-      return json;
-    }
+    const parsed = safeJsonParseResult(json);
+    return parsed.ok ? JSON.stringify(parsed.value, null, 2) : json;
   }
 
   const ITEM_ICON: Record<PersonalAgentActivityItem['kind'], IconName> = {
@@ -204,7 +203,7 @@
     return a.title?.trim() || toolName(a.tool);
   }
 
-  const RUN_FULL_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const RUN_FULL_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   async function stopRun(run: PersonalAgentRun): Promise<void> {
     const started = new Date(run.started_at);
     const when = Number.isNaN(started.getTime()) ? run.started_at : RUN_FULL_FMT.format(started);

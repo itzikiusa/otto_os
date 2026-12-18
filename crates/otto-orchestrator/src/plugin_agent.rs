@@ -133,6 +133,10 @@ impl KillGroup {
         Self(pid)
     }
 
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
     fn kill_now(&mut self) {
         if let Some(pid) = self.0.take() {
             if let Ok(pgid) = i32::try_from(pid) {
@@ -162,6 +166,8 @@ impl KillGroup {
     fn new(_pid: Option<u32>) -> Self {
         Self
     }
+
+    fn disarm(&mut self) {}
 
     fn kill_now(&mut self) {}
 }
@@ -216,7 +222,7 @@ async fn run_codex_exec(prompt: &str, cwd: &str, model: Option<&str>) -> otto_co
     let mut pg = KillGroup::new(child.id());
     let out = match tokio::time::timeout(Duration::from_secs(600), child.wait_with_output()).await {
         Ok(r) => {
-            pg.kill_now();
+            pg.disarm();
             r.map_err(|e| otto_core::Error::Upstream(format!("codex exec: {e}")))?
         }
         Err(_) => {

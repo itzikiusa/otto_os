@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatNumber } from '../../../lib/intlCache';
   // The full console has its own stage numbers and can have many stages
   // named "Build". Ask Graph View for the exact node recorded by JUnit.
   import { jenkinsApi } from '../../../lib/api/jenkins';
@@ -29,7 +30,7 @@
 </script>
 
 {#if result}
-  {#if result.dropped_lines}<span>{result.dropped_lines.toLocaleString()} earlier lines omitted</span>{/if}
+  {#if result.dropped_lines}<span>{formatNumber(result.dropped_lines)} earlier lines omitted</span>{/if}
   <pre dir="ltr">{result.text || 'This stage has no output.'}</pre>
 {:else}
   <LoadState variant="compact" what="the stage log" loading={!error} {error} empty onretry={() => retry++} />

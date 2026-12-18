@@ -139,32 +139,51 @@ pub fn reorder_edit(src: &str, s: &ProbeStruct, order: &[usize]) -> Option<GoReo
         return None;
     }
     let lines: Vec<&str> = src.split('\n').collect();
-    let line = |n: u32| lines.get(n as usize - 1).copied();
-    let body = (s.open_line + 1..s.close_line)
+    let line = |n: u32| {
+        n.checked_sub(1)
+            .and_then(|idx| lines.get(idx as usize).copied())
+    };
+    let body = (s.open_line.saturating_add(1)..s.close_line)
         .map(line)
         .collect::<Option<Vec<_>>>()?;
     let block = |i: usize| -> Vec<&str> {
-        let from = if i == 0 {
-            s.open_line + 1
-        } else {
-            f[i - 1].end_line + 1
+        let Some(cur_field) = f.get(i) else {
+            return Vec::new();
         };
-        let mut b: Vec<&str> = (from..=f[i].end_line).filter_map(line).collect();
-        while b.first().is_some_and(|l| l.trim().is_empty()) {
-            b.remove(0);
+        let from = if i == 0 {
+            s.open_line.saturating_add(1)
+        } else {
+            f.get(i - 1).map_or(s.open_line.saturating_add(1), |prev| {
+                prev.end_line.saturating_add(1)
+            })
+        };
+        let mut b: Vec<&str> = (from..=cur_field.end_line).filter_map(line).collect();
+        let leading_empty = b.iter().take_while(|l| l.trim().is_empty()).count();
+        if leading_empty > 0 {
+            b.drain(..leading_empty);
         }
         b
     };
     let mut out: Vec<&str> = order.iter().flat_map(|&i| block(i)).collect();
-    out.extend(
-        (f[f.len() - 1].end_line + 1..s.close_line)
-            .filter_map(line)
-            .filter(|l| !l.trim().is_empty()),
-    );
-    let join = |v: &[&str]| v.iter().map(|l| format!("{l}\n")).collect::<String>();
+    if let Some(last_field) = f.last() {
+        out.extend(
+            (last_field.end_line.saturating_add(1)..s.close_line)
+                .filter_map(line)
+                .filter(|l| !l.trim().is_empty()),
+        );
+    }
+    let join = |v: &[&str]| {
+        let total: usize = v.iter().map(|l| l.len() + 1).sum();
+        let mut s = String::with_capacity(total);
+        for l in v {
+            s.push_str(l);
+            s.push('\n');
+        }
+        s
+    };
     Some(GoReorderEdit {
-        start_line: s.open_line + 1,
-        end_line: s.close_line - 1,
+        start_line: s.open_line.saturating_add(1),
+        end_line: s.close_line.saturating_sub(1),
         old_text: join(&body),
         new_text: join(&out),
     })
@@ -250,11 +269,11 @@ pub async fn run_structs(
     }
     let scanned = structs.len();
     let mut items = tokio::task::spawn_blocking(move || {
-        let mut sources: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut sources: BTreeMap<&str, Option<String>> = BTreeMap::new();
         (structs.iter())
             .filter_map(|s| {
                 let src = sources
-                    .entry(s.file.clone())
+                    .entry(s.file.as_str())
                     .or_insert_with(|| std::fs::read_to_string(&s.file).ok());
                 analyse(s, src.as_deref())
             })
@@ -263,8 +282,9 @@ pub async fn run_structs(
     .await
     .map_err(|e| Error::Internal(format!("struct layout worker: {e}")))?;
     items.sort_by(|a, b| {
-        (b.size - b.optimal_size)
-            .cmp(&(a.size - a.optimal_size))
+        b.size
+            .saturating_sub(b.optimal_size)
+            .cmp(&a.size.saturating_sub(a.optimal_size))
             .then(a.path.cmp(&b.path))
     });
     Ok(GoStructsResp {

@@ -314,6 +314,13 @@ async fn read_inline_mockup_capped(path: &std::path::Path, max_chars: usize) -> 
     if !opened_meta.is_file() {
         return None;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return None;
+        }
+    }
     let byte_cap = max_chars.saturating_mul(4).saturating_add(4).min(64 * 1024) as u64;
     let mut buf = Vec::with_capacity((byte_cap as usize).min(16 * 1024));
     file.take(byte_cap).read_to_end(&mut buf).await.ok()?;
@@ -327,13 +334,13 @@ async fn read_inline_mockup_capped(path: &std::path::Path, max_chars: usize) -> 
 }
 
 fn is_text_mockup(mime: &str, filename: &str) -> bool {
-    let m = mime.to_lowercase();
-    m == "text/vnd.mermaid"
-        || m == "text/html"
-        || m == "text/markdown"
-        || m == "text/plain"
-        || filename.to_lowercase().ends_with(".mmd")
-        || filename.to_lowercase().ends_with(".md")
+    let fb = filename.as_bytes();
+    mime.eq_ignore_ascii_case("text/vnd.mermaid")
+        || mime.eq_ignore_ascii_case("text/html")
+        || mime.eq_ignore_ascii_case("text/markdown")
+        || mime.eq_ignore_ascii_case("text/plain")
+        || (fb.len() >= 4 && fb[fb.len() - 4..].eq_ignore_ascii_case(b".mmd"))
+        || (fb.len() >= 3 && fb[fb.len() - 3..].eq_ignore_ascii_case(b".md"))
 }
 
 /// Assemble the bounded context string. Text mockups are inlined; the whole
@@ -346,13 +353,14 @@ fn format_context(
     questions: &[String],
     notes: &[String],
 ) -> String {
-    let mut s = String::new();
-    s.push_str(&format!("## Latest version\n# {title}\n\n{body}\n\n"));
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(256 + title.len() + body.len());
+    let _ = writeln!(s, "## Latest version\n# {title}\n\n{body}\n");
 
     if !attachments.is_empty() {
         s.push_str("## Mockups & attachments\n");
         for (filename, mime, path, inlined) in attachments {
-            s.push_str(&format!("- {filename} ({mime}) at {path}\n"));
+            let _ = writeln!(s, "- {filename} ({mime}) at {path}");
             if let Some(text) = inlined {
                 s.push_str("```\n");
                 s.push_str(text);
@@ -371,7 +379,7 @@ fn format_context(
     if !questions.is_empty() {
         s.push_str("## Open questions\n");
         for q in questions {
-            s.push_str(&format!("- {q}\n"));
+            let _ = writeln!(s, "- {q}");
         }
         s.push('\n');
     }
@@ -379,7 +387,7 @@ fn format_context(
     if !notes.is_empty() {
         s.push_str("## Notes\n");
         for n in notes {
-            s.push_str(&format!("- {n}\n"));
+            let _ = writeln!(s, "- {n}");
         }
         s.push('\n');
     }

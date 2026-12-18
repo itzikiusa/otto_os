@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatTime } from '../intlCache';
   // Agent UI control: "Claude · ‹session› is driving Connections" — the one
   // strip that says an agent is operating THIS document (the side pane beside
   // its session, usually). Like a browser's "controlled by automated software"
@@ -52,7 +53,7 @@
       label: r.note && r.ok === null ? `${r.label} — ${r.note}` : r.label,
       icon: r.ok === null ? 'clock' : r.ok ? 'check' : 'x',
       hint: many ? `${providerName(r.agent.provider)} · ${rel(r.at)}` : rel(r.at),
-      title: r.error ? `${r.label} failed: ${r.error}` : `${agentName(r.agent)} · ${new Date(r.at).toLocaleTimeString()}`,
+      title: r.error ? `${r.label} failed: ${r.error}` : `${agentName(r.agent)} · ${formatTime(r.at)}`,
     }));
     if (items.length === 0) items.push({ label: 'No actions yet', disabled: true });
     ctxMenu.show(e, items);

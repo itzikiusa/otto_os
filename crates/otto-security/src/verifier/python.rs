@@ -34,6 +34,7 @@ const MAX_UNKNOWN_BRANCH_DEPTH: u8 = 4;
 const MAX_PY_EVAL_DEPTH: u16 = 160;
 const MAX_PY_GUARD_DEPTH: u8 = 64;
 const MAX_PY_STEPS: u32 = 1_500;
+const MAX_PY_STANDALONE_SCAN_NODES: usize = 60_000;
 
 std::thread_local! {
     static PY_PARSER: std::cell::RefCell<Parser> = {
@@ -66,8 +67,14 @@ pub(crate) fn might_contain_py_sink(src: &str) -> bool {
         || src.contains("render_template_string")
         || src.contains("make_response")
         || src.contains("search_s(")
-        || src.contains("hashlib.")
+        || src.contains("hashlib")
         || src.contains("set_cookie(")
+        || src.contains("verify=")
+        || src.contains("_create_unverified_context")
+        || src.contains("CERT_NONE")
+        || src.contains("ssl=False")
+        || src.contains("cPickle")
+        || src.contains("dill.")
         || src.contains("XMLParser(")
         || src.contains("etree.parse")
         || src.contains("etree.fromstring")
@@ -257,14 +264,17 @@ pub(crate) fn analyze_python_source(
         }
     }
 
-    // Also handle top-level script code (scripts without functions, e.g. CLI tools).
-    if !found_fn {
+    // Also handle top-level script code (scripts without functions, e.g. CLI tools),
+    // and top-level TLS-verification bypasses in modules that also define functions.
+    if !found_fn || source.contains("_create_unverified_context") || source.contains("CERT_NONE") {
         let root_node = tree.root_node();
         let start = root_node.start_position().row as u64 + 1;
         let end = root_node.end_position().row as u64 + 1;
         let ev = PyEvaluator::new(source, &module_info);
         let analysis = ev.analyze_block_node(root_node);
-        results.push(((start, end), analysis));
+        if !found_fn || !analysis.detected_sinks.is_empty() {
+            results.push(((start, end), analysis));
+        }
     }
 
     Some(results)
@@ -285,6 +295,7 @@ struct PyEvaluator<'a> {
     is_route_handler: bool,
     is_fastapi_json_route: bool,
     steps: u32,
+    budget_exhausted: bool,
     analysis: MethodAnalysis,
     /// Module-level + function-local import statements.
     imports: HashSet<String>,
@@ -308,6 +319,7 @@ impl<'a> PyEvaluator<'a> {
             is_route_handler: false,
             is_fastapi_json_route: false,
             steps: 0,
+            budget_exhausted: false,
             analysis: MethodAnalysis::default(),
             imports: module_info.imports.clone(),
             import_bindings: module_info.import_bindings.clone(),
@@ -379,6 +391,9 @@ impl<'a> PyEvaluator<'a> {
         }
         if let Some(body) = fn_node.child_by_field_name("body") {
             let _ = self.exec_stmt(body, &mut env);
+            if self.budget_exhausted {
+                self.scan_standalone_sinks_fallback(body, true);
+            }
         }
         self.analysis
     }
@@ -386,6 +401,9 @@ impl<'a> PyEvaluator<'a> {
     fn analyze_block_node(mut self, root: Node<'a>) -> MethodAnalysis {
         let mut env = Env::default();
         let _ = self.exec_stmt(root, &mut env);
+        if self.budget_exhausted {
+            self.scan_standalone_sinks_fallback(root, false);
+        }
         self.analysis
     }
 
@@ -401,6 +419,7 @@ impl<'a> PyEvaluator<'a> {
         self.steps = self.steps.saturating_add(1);
         if self.steps > MAX_PY_STEPS {
             self.analysis.incomplete = true;
+            self.budget_exhausted = true;
             true
         } else {
             false
@@ -439,6 +458,7 @@ impl<'a> PyEvaluator<'a> {
     fn exec_stmt(&mut self, node: Node<'a>, env: &mut Env) -> FlowAction {
         if self.eval_depth >= MAX_PY_EVAL_DEPTH || self.expired() {
             self.analysis.incomplete = true;
+            self.budget_exhausted = true;
             return FlowAction::Continue;
         }
         self.eval_depth += 1;
@@ -960,6 +980,7 @@ impl<'a> PyEvaluator<'a> {
     fn eval_expr(&mut self, node: Node<'a>, env: &mut Env) -> AbstractValue {
         if self.eval_depth >= MAX_PY_EVAL_DEPTH || self.expired() {
             self.analysis.incomplete = true;
+            self.budget_exhausted = true;
             return AbstractValue::Unknown;
         }
         self.eval_depth += 1;
@@ -1770,6 +1791,26 @@ impl<'a> PyEvaluator<'a> {
             env.lists.remove(&name);
             env.maps.remove(&name);
         } else if left.kind() == "attribute" {
+            // Detect Python TLS verification bypass attribute assignments:
+            // `ssl._create_default_https_context = ssl._create_unverified_context`
+            // `ctx.verify_mode = ssl.CERT_NONE`
+            let lhs_txt = self.text(left).trim();
+            let rhs_txt = self.text(right).trim();
+            let is_unverified_ctx = rhs_txt.ends_with("._create_unverified_context")
+                || rhs_txt == "_create_unverified_context";
+            let is_cert_none = lhs_txt.ends_with(".verify_mode")
+                && (rhs_txt == "CERT_NONE"
+                    || rhs_txt.ends_with(".CERT_NONE")
+                    || rhs_txt == "'CERT_NONE'"
+                    || rhs_txt == "\"CERT_NONE\"");
+            if is_unverified_ctx || is_cert_none {
+                self.analysis.detected_sinks.push(SinkObservation {
+                    line: self.line_of(node),
+                    cwe: "CWE-295",
+                    rule_id: "otto.verifier.python.insecure-tls",
+                    message: "TLS certificate verification disabled via unverified SSL context or CERT_NONE.",
+                });
+            }
             // Attribute store (`self.cmd = cmd`, `obj.x = v`): widen the receiver root AND any
             // tracked/Clean container aliasing out on the RHS, and mark incomplete.
             let mut aliased = Vec::new();
@@ -2014,6 +2055,20 @@ impl<'a> PyEvaluator<'a> {
                 .fold(AbstractValue::Clean, |a, b| a.join(b));
             return folded.with_sanitized(CWE_MASK_XSS);
         }
+        // Flask `render_template_string("static {{ x }}", x=tainted)`: Flask auto-escapes
+        // template context variables when the template source (arg 0) is a constant literal.
+        if !self.file_defined_fns.contains(mname)
+            && (func_txt == "render_template_string"
+                || func_txt.ends_with(".render_template_string"))
+            && pos_args.first().is_some_and(AbstractValue::is_always_safe)
+        {
+            let folded = pos_args
+                .iter()
+                .skip(1)
+                .chain(kw_args.values())
+                .fold(AbstractValue::Clean, |a, b| a.join(b));
+            return folded.with_sanitized(CWE_MASK_XSS);
+        }
 
         // 3b. Auto-escaping template & JSON/redirect response builders:
         //     - Never apply when `check_py_sink` matched an XSS sink on this call, or when a
@@ -2238,6 +2293,11 @@ impl<'a> PyEvaluator<'a> {
         kw_args: &HashMap<String, AbstractValue>,
         kw_raw: &HashMap<String, String>,
     ) -> bool {
+        // 0. TLS verification bypass (CWE-295): checked independently so a call like
+        //    `requests.get(tainted_url, verify=False)` can report both SSRF and TLS bypass,
+        //    and `requests.get("https://api.example.com", verify=False)` still reports CWE-295.
+        self.check_py_tls_bypass(line, func_txt, obj_txt, mname, kw_args, kw_raw);
+
         if self.check_py_builtin_sink(
             line, func_txt, obj_txt, mname, recv_val, pos_args, kw_args, kw_raw,
         ) {
@@ -2292,6 +2352,93 @@ impl<'a> PyEvaluator<'a> {
                 cwe: hit.cwe,
                 rule_id: hit.rule_id,
                 message: hit.message,
+            });
+        }
+    }
+
+    /// Detects Python TLS certificate verification bypasses (CWE-295):
+    /// - `requests.*(..., verify=False)` / `httpx.*(..., verify=False)` / `session.*(..., verify=False)`
+    /// - `ssl._create_unverified_context(...)`
+    /// - `urllib3` `PoolManager(..., cert_reqs='CERT_NONE')` / `HTTPSConnectionPool(..., cert_reqs='CERT_NONE')`
+    /// - `aiohttp` `ssl=False`
+    fn check_py_tls_bypass(
+        &mut self,
+        line: u64,
+        func_txt: &str,
+        obj_txt: &str,
+        mname: &str,
+        kw_args: &HashMap<String, AbstractValue>,
+        kw_raw: &HashMap<String, String>,
+    ) {
+        let verify_false = matches!(kw_args.get("verify"), Some(AbstractValue::ConstBool(false)))
+            || kw_raw.get("verify").is_some_and(|r| r.trim() == "False");
+        if verify_false {
+            let resolved_obj = self.resolve_imported_prefix(obj_txt);
+            let obj_lower = obj_txt.to_ascii_lowercase();
+            let http_ctx = matches!(
+                resolved_obj.as_str(),
+                "requests" | "requests.api" | "httpx" | "aiohttp"
+            ) || obj_lower.contains("requests")
+                || obj_lower.contains("httpx")
+                || obj_lower.contains("session")
+                || obj_lower.contains("client")
+                || self
+                    .imports
+                    .iter()
+                    .any(|i| i.contains("requests") || i.contains("httpx"));
+            if http_ctx {
+                self.analysis.detected_sinks.push(SinkObservation {
+                    line,
+                    cwe: "CWE-295",
+                    rule_id: "otto.verifier.python.insecure-tls",
+                    message: "TLS certificate verification disabled via verify=False.",
+                });
+                return;
+            }
+        }
+
+        let resolved_func = if obj_txt.is_empty() {
+            self.import_bindings
+                .get(func_txt)
+                .cloned()
+                .unwrap_or_else(|| func_txt.to_owned())
+        } else {
+            format!("{}.{mname}", self.resolve_imported_prefix(obj_txt))
+        };
+        if resolved_func == "ssl._create_unverified_context"
+            || mname == "_create_unverified_context"
+        {
+            self.analysis.detected_sinks.push(SinkObservation {
+                line,
+                cwe: "CWE-295",
+                rule_id: "otto.verifier.python.insecure-tls",
+                message:
+                    "TLS certificate verification disabled via ssl._create_unverified_context.",
+            });
+            return;
+        }
+
+        if let Some(cert_reqs) = kw_raw.get("cert_reqs") {
+            let cleaned = cert_reqs.trim().trim_matches(['\'', '"']);
+            if cleaned == "CERT_NONE" || cleaned.ends_with(".CERT_NONE") {
+                self.analysis.detected_sinks.push(SinkObservation {
+                    line,
+                    cwe: "CWE-295",
+                    rule_id: "otto.verifier.python.insecure-tls",
+                    message: "TLS certificate verification disabled via cert_reqs='CERT_NONE'.",
+                });
+                return;
+            }
+        }
+
+        let ssl_false = matches!(kw_args.get("ssl"), Some(AbstractValue::ConstBool(false)))
+            || kw_raw.get("ssl").is_some_and(|r| r.trim() == "False");
+        if ssl_false && self.imports.iter().any(|i| i.contains("aiohttp")) {
+            self.analysis.detected_sinks.push(SinkObservation {
+                line,
+                cwe: "CWE-295",
+                rule_id: "otto.verifier.python.insecure-tls",
+                message: "TLS certificate verification disabled via aiohttp ssl=False.",
             });
         }
     }
@@ -2398,12 +2545,26 @@ impl<'a> PyEvaluator<'a> {
         }
 
         // 4. Deserialization (CWE-502): pickle.loads / yaml.load / marshal.loads
-        let safe_yaml_loader = kw_raw.get("Loader").is_some_and(|raw| {
-            raw.contains("SafeLoader") || raw.contains("CSafeLoader") || raw.contains("BaseLoader")
-        });
+        let is_safe_loader_raw = |raw: &str| {
+            raw.contains("SafeLoader")
+                || raw.contains("CSafeLoader")
+                || raw.contains("BaseLoader")
+                || raw.contains("CBaseLoader")
+        };
+        let safe_yaml_loader = kw_raw.get("Loader").is_some_and(|r| is_safe_loader_raw(r))
+            || kw_raw.get("#1").is_some_and(|r| is_safe_loader_raw(r));
         if matches!(
             func_txt,
-            "pickle.loads" | "pickle.load" | "_pickle.loads" | "cPickle.loads" | "marshal.loads"
+            "pickle.loads"
+                | "pickle.load"
+                | "_pickle.loads"
+                | "_pickle.load"
+                | "cPickle.loads"
+                | "cPickle.load"
+                | "dill.loads"
+                | "dill.load"
+                | "marshal.loads"
+                | "marshal.load"
         ) || (func_txt == "yaml.load" && !safe_yaml_loader)
         {
             if let Some(data) = pos_args.first() {
@@ -2439,13 +2600,26 @@ impl<'a> PyEvaluator<'a> {
         }
 
         // 6. Weak cryptographic hash (CWE-328): hashlib.md5 / hashlib.sha1 / hashlib.new("md5")
-        //    Honor `usedforsecurity=False`. (SQL/LDAP/redirect/XSS/SSTI sinks are handled with
-        //    full framework & kwarg precision in `frameworks::python::match_py_framework_sink`.)
+        //    (including `from hashlib import md5` and aliased `import hashlib as h`).
+        //    Honor `usedforsecurity=False`.
         let non_security_hash = matches!(
             kw_args.get("usedforsecurity"),
             Some(AbstractValue::ConstBool(false))
-        );
-        if obj_txt == "hashlib" && matches!(mname, "md5" | "sha1") && !non_security_hash {
+        ) || kw_raw
+            .get("usedforsecurity")
+            .is_some_and(|raw| raw.trim() == "False");
+        let resolved_hash_func = if obj_txt.is_empty() {
+            self.import_bindings
+                .get(func_txt)
+                .cloned()
+                .unwrap_or_else(|| func_txt.to_owned())
+        } else {
+            let resolved_obj = self.resolve_imported_prefix(obj_txt);
+            format!("{resolved_obj}.{mname}")
+        };
+        if matches!(resolved_hash_func.as_str(), "hashlib.md5" | "hashlib.sha1")
+            && !non_security_hash
+        {
             self.analysis.detected_sinks.push(SinkObservation {
                 line,
                 cwe: "CWE-328",
@@ -2454,7 +2628,7 @@ impl<'a> PyEvaluator<'a> {
             });
             return true;
         }
-        if func_txt == "hashlib.new" && !non_security_hash {
+        if resolved_hash_func == "hashlib.new" && !non_security_hash {
             if let Some(AbstractValue::ConstStr(alg)) = pos_args.first() {
                 if is_weak_hash_algorithm(alg) {
                     self.analysis.detected_sinks.push(SinkObservation {
@@ -2513,6 +2687,212 @@ impl<'a> PyEvaluator<'a> {
             return true;
         }
         false
+    }
+
+    fn eval_py_literal_only(&self, node: Node<'a>, depth: u8) -> AbstractValue {
+        if depth > 4 {
+            return AbstractValue::Unknown;
+        }
+        match node.kind() {
+            "parenthesized_expression" => node
+                .named_child(0)
+                .map(|c| self.eval_py_literal_only(c, depth + 1))
+                .unwrap_or(AbstractValue::Unknown),
+            "integer" => self
+                .text(node)
+                .replace('_', "")
+                .parse::<i64>()
+                .map(AbstractValue::ConstInt)
+                .unwrap_or(AbstractValue::Clean),
+            "float" | "none" => AbstractValue::Clean,
+            "true" => AbstractValue::ConstBool(true),
+            "false" => AbstractValue::ConstBool(false),
+            "string" => {
+                let raw = self.text(node).trim();
+                let unprefixed = raw.trim_start_matches(['r', 'R', 'b', 'B', 'u', 'U']);
+                if (unprefixed.starts_with("\"\"\"")
+                    && unprefixed.ends_with("\"\"\"")
+                    && unprefixed.len() >= 6)
+                    || (unprefixed.starts_with("'''")
+                        && unprefixed.ends_with("'''")
+                        && unprefixed.len() >= 6)
+                {
+                    AbstractValue::ConstStr(unprefixed[3..unprefixed.len() - 3].to_owned())
+                } else if unprefixed.len() >= 2
+                    && ((unprefixed.starts_with('"') && unprefixed.ends_with('"'))
+                        || (unprefixed.starts_with('\'') && unprefixed.ends_with('\'')))
+                {
+                    AbstractValue::ConstStr(unprefixed[1..unprefixed.len() - 1].to_owned())
+                } else {
+                    AbstractValue::Clean
+                }
+            }
+            _ => AbstractValue::Unknown,
+        }
+    }
+
+    /// Linear O(N) fallback scan over `root` executed ONLY when abstract interpretation
+    /// hits `MAX_PY_STEPS` or `MAX_PY_EVAL_DEPTH`.
+    ///
+    /// Guarantees standalone Python AST detectors (`verify=False`, weak hashes,
+    /// `set_cookie(secure=False)`, unconditional framework rules) still fire in giant functions.
+    fn scan_standalone_sinks_fallback(&mut self, root: Node<'a>, skip_nested_defs: bool) {
+        let mut seen: HashSet<(u64, &'static str)> = self
+            .analysis
+            .detected_sinks
+            .iter()
+            .map(|s| (s.line, s.rule_id))
+            .collect();
+
+        let mut stack: Vec<Node<'a>> = vec![root];
+        let mut visited = 0usize;
+
+        while let Some(node) = stack.pop() {
+            visited += 1;
+            if visited > MAX_PY_STANDALONE_SCAN_NODES {
+                break;
+            }
+            if skip_nested_defs
+                && node.id() != root.id()
+                && matches!(node.kind(), "function_definition" | "class_definition")
+            {
+                continue;
+            }
+            if node.kind() == "call" {
+                if let Some(func_n) = node.child_by_field_name("function") {
+                    let func_txt = self.text(func_n);
+                    let line = self.line_of(node);
+                    let mut pos_args: Vec<AbstractValue> = Vec::new();
+                    let mut kw_args: HashMap<String, AbstractValue> = HashMap::new();
+                    let mut kw_raw: HashMap<String, String> = HashMap::new();
+                    if let Some(arg_list) = node.child_by_field_name("arguments") {
+                        let mut c = arg_list.walk();
+                        for ch in arg_list.named_children(&mut c) {
+                            if ch.kind() == "keyword_argument" {
+                                if let (Some(kn), Some(vn)) = (
+                                    ch.child_by_field_name("name"),
+                                    ch.child_by_field_name("value"),
+                                ) {
+                                    let k = self.text(kn).to_owned();
+                                    kw_raw.insert(k.clone(), self.text(vn).to_owned());
+                                    kw_args.insert(k, self.eval_py_literal_only(vn, 0));
+                                }
+                            } else {
+                                let idx = pos_args.len();
+                                if idx == 0 {
+                                    kw_raw.insert("#0".to_owned(), self.text(ch).to_owned());
+                                } else if idx == 1 {
+                                    kw_raw.insert("#1".to_owned(), self.text(ch).to_owned());
+                                }
+                                pos_args.push(self.eval_py_literal_only(ch, 0));
+                            }
+                        }
+                    }
+                    let (obj_txt, mname) = if func_n.kind() == "attribute" {
+                        (
+                            func_n
+                                .child_by_field_name("object")
+                                .map(|n| self.text(n))
+                                .unwrap_or(""),
+                            func_n
+                                .child_by_field_name("attribute")
+                                .map(|n| self.text(n))
+                                .unwrap_or(""),
+                        )
+                    } else {
+                        ("", func_txt)
+                    };
+
+                    let before = self.analysis.detected_sinks.len();
+                    self.check_py_tls_bypass(line, func_txt, obj_txt, mname, &kw_args, &kw_raw);
+
+                    // Weak cryptographic hash (CWE-328), honoring `usedforsecurity=False`.
+                    let non_security_hash = matches!(
+                        kw_args.get("usedforsecurity"),
+                        Some(AbstractValue::ConstBool(false))
+                    ) || kw_raw
+                        .get("usedforsecurity")
+                        .is_some_and(|raw| raw.trim() == "False");
+                    let resolved_hash_func = if obj_txt.is_empty() {
+                        self.import_bindings
+                            .get(func_txt)
+                            .cloned()
+                            .unwrap_or_else(|| func_txt.to_owned())
+                    } else {
+                        format!("{}.{mname}", self.resolve_imported_prefix(obj_txt))
+                    };
+                    if matches!(resolved_hash_func.as_str(), "hashlib.md5" | "hashlib.sha1")
+                        && !non_security_hash
+                    {
+                        self.analysis.detected_sinks.push(SinkObservation {
+                            line,
+                            cwe: "CWE-328",
+                            rule_id: "otto.verifier.python.weak-hash",
+                            message: "Weak cryptographic hash algorithm (MD5/SHA-1) used.",
+                        });
+                    } else if resolved_hash_func == "hashlib.new" && !non_security_hash {
+                        if let Some(AbstractValue::ConstStr(alg)) = pos_args.first() {
+                            if is_weak_hash_algorithm(alg) {
+                                self.analysis.detected_sinks.push(SinkObservation {
+                                    line,
+                                    cwe: "CWE-328",
+                                    rule_id: "otto.verifier.python.weak-hash",
+                                    message:
+                                        "Weak cryptographic hash algorithm passed to hashlib.new().",
+                                });
+                            }
+                        }
+                    }
+
+                    // Insecure Cookie (CWE-614): `set_cookie(..., secure=False)`
+                    if mname == "set_cookie"
+                        && matches!(kw_args.get("secure"), Some(AbstractValue::ConstBool(false)))
+                    {
+                        self.analysis.detected_sinks.push(SinkObservation {
+                            line,
+                            cwe: "CWE-614",
+                            rule_id: "otto.verifier.python.insecure-cookie",
+                            message: "Cookie is explicitly configured with secure=False.",
+                        });
+                    }
+
+                    // Unconditional framework rules (JWT alg=none, ReDoS, etc.).
+                    if let Some(hit) = super::frameworks::python::match_py_framework_sink(
+                        func_txt,
+                        obj_txt,
+                        mname,
+                        &pos_args,
+                        &kw_args,
+                        &kw_raw,
+                        &self.imports,
+                    ) {
+                        if hit.scope == super::frameworks::SinkArgScope::Unconditional {
+                            self.analysis.detected_sinks.push(SinkObservation {
+                                line,
+                                cwe: hit.cwe,
+                                rule_id: hit.rule_id,
+                                message: hit.message,
+                            });
+                        }
+                    }
+
+                    // Deduplicate any newly added sinks against already-seen (line, rule_id).
+                    if self.analysis.detected_sinks.len() > before {
+                        let tail = self.analysis.detected_sinks.split_off(before);
+                        for obs in tail {
+                            if seen.insert((obs.line, obs.rule_id)) {
+                                self.analysis.detected_sinks.push(obs);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                stack.push(ch);
+            }
+        }
     }
 
     fn widen_aliased_containers(&mut self, names: &[String], env: &mut Env) {
@@ -3232,5 +3612,40 @@ def fetch_user(request):
             .detected_sinks
             .iter()
             .any(|s| s.line == 5 && s.cwe == "CWE-918"));
+    }
+
+    #[test]
+    fn step_budget_exhaustion_never_suppresses_python_standalone_detectors() {
+        let mut src =
+            String::from("import hashlib\nimport requests\n\ndef giant_py():\n    x = 0\n");
+        for i in 0..600 {
+            src.push_str(&format!("    x = x + {i} + 1\n"));
+        }
+        src.push_str(
+            r#"    requests.get("https://api.example.com", verify=False)
+    hashlib.md5(b"payload")
+    return x
+"#,
+        );
+        let analyses = analyze(&src);
+        let a = &analyses[0].1;
+        assert!(
+            a.incomplete,
+            "giant Python function should exhaust MAX_PY_STEPS"
+        );
+        assert!(
+            a.detected_sinks
+                .iter()
+                .any(|s| s.rule_id == "otto.verifier.python.insecure-tls"),
+            "verify=False must still fire after step budget exhaustion: {:?}",
+            a.detected_sinks
+        );
+        assert!(
+            a.detected_sinks
+                .iter()
+                .any(|s| s.rule_id == "otto.verifier.python.weak-hash"),
+            "hashlib.md5 must still fire after step budget exhaustion: {:?}",
+            a.detected_sinks
+        );
     }
 }

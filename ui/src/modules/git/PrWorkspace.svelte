@@ -56,7 +56,7 @@
       path: repo.path, label: repo.name + ' · PR #' + n }, repo.workspace_id);
   });
   /** Freshest copy of each PR the detail pane has read (list row patches). */
-  let patch = $state<PrSummary | null>(null);
+  let patch = $state.raw<PrSummary | null>(null);
   /** Titles for the tab strip (from the list rows or the detail cache). */
   let titles = $state<Record<number, string>>({});
   type PrTabDraft = { editMode: boolean; editTitle: string; editDesc: string; newComment: string; showRequestChanges: boolean; requestChangesBody: string };
@@ -236,12 +236,19 @@
     );
   }
 
+  let focusRaf = 0;
+  function afterFrame(fn: () => void): void {
+    if (focusRaf) cancelAnimationFrame(focusRaf);
+    focusRaf = requestAnimationFrame(() => { focusRaf = 0; fn(); });
+  }
+  $effect(() => () => { if (focusRaf) { cancelAnimationFrame(focusRaf); focusRaf = 0; } });
+
   async function closeTab(n: number): Promise<void> {
     if (!(await confirmDiscardDrafts([n]))) return;
     dropDrafts([n]);
     const nextFocus = nextTabAfterClose(tabs.open, n);
     prWorkspace.close(repoId, n);
-    requestAnimationFrame(() => {
+    afterFrame(() => {
       if (nextFocus !== null) {
         tablistEl?.querySelector<HTMLElement>(`[data-pr-tab="${nextFocus}"]`)?.focus();
       } else if (findPrBtnEl?.isConnected) {
@@ -264,7 +271,7 @@
     if (!(await confirmDiscardDrafts(victims))) return;
     dropDrafts(victims);
     prWorkspace.closeAll(repoId);
-    requestAnimationFrame(() => findPrBtnEl?.focus());
+    afterFrame(() => findPrBtnEl?.focus());
   }
 
   function tabMenu(e: MouseEvent, n: number): void {
@@ -281,7 +288,7 @@
       const d = (e.key === 'ArrowRight') !== (getComputedStyle(e.currentTarget as Element).direction === 'rtl') ? 1 : -1;
       const next = tabs.open[(i + d + tabs.open.length) % tabs.open.length];
       prWorkspace.activate(repoId, next);
-      requestAnimationFrame(() => tablistEl?.querySelector<HTMLElement>(`[data-pr-tab="${next}"]`)?.focus());
+      afterFrame(() => tablistEl?.querySelector<HTMLElement>(`[data-pr-tab="${next}"]`)?.focus());
     } else if (e.key === 'Delete' || e.key === 'Backspace') {
       e.preventDefault();
       closeTab(n);
@@ -291,7 +298,7 @@
   function focusSearch(): void {
     if (viewport.navDrawer) phoneOpen = false;
     else { pageNav.show?.onclick(); queueShown = true; }
-    requestAnimationFrame(() => prwEl?.querySelector<HTMLInputElement>('.pr-search')?.focus());
+    afterFrame(() => prwEl?.querySelector<HTMLInputElement>('.pr-search')?.focus());
   }
 </script>
 

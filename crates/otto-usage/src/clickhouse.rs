@@ -251,7 +251,8 @@ impl ClickHouse {
     /// return a client once it answers `/ping`. Adopts an existing
     /// `clickhouse local` dir in place. Retries on a transient port race.
     pub async fn start(bin: PathBuf, data_dir: PathBuf) -> Result<Self> {
-        std::fs::create_dir_all(&data_dir)
+        tokio::fs::create_dir_all(&data_dir)
+            .await
             .map_err(|e| Error::Internal(format!("create clickhouse dir: {e}")))?;
         // Reclaim the dir from any orphaned server (crash / unclean shutdown).
         reclaim_dir(&data_dir).await;

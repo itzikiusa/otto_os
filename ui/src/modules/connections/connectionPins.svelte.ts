@@ -1,3 +1,4 @@
+import { safeJsonParseArray } from '../../lib/safeJson';
 import { api } from '../../lib/api/client';
 import type { Connection } from '../../lib/api/types';
 import { auth } from '../../lib/stores/auth.svelte';
@@ -10,11 +11,8 @@ import type { ListItem } from './connectionRows';
 // Connection pins belong to the profile. The separate Kafka API has no
 // equivalent, so remember only those IDs for this workspace and person.
 function clusterPins(key: string): Set<string> {
-  try {
-    const ids: unknown = JSON.parse(lsGet(key) ?? '[]');
-    if (Array.isArray(ids)) return new Set(ids.filter((id) => typeof id === 'string'));
-  } catch { /* Ignore corrupt local preferences. */ }
-  return new Set();
+  const ids = safeJsonParseArray<unknown>(lsGet(key), []);
+  return new Set(ids.filter((id): id is string => typeof id === 'string'));
 }
 
 export function createConnectionPins() {

@@ -1,3 +1,4 @@
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 // Stream, watch-evaluation, and snapshot/breakpoint normalization helpers for IDE DAP sessions.
 
 import { api } from '../../../lib/api/client';
@@ -30,7 +31,7 @@ export function attachDebugSessionStream(
   void streamIdeSse(`/ide/debug/sessions/${encodeURIComponent(sessionId)}/events?deltas=true`, {}, ctl.signal, (raw) => {
     if (stale()) { ctl.abort(); return; }
     try {
-      const parsed = JSON.parse(raw) as IdeDebugSessionSnapshot & { session?: IdeDebugSessionSnapshot };
+      const parsed = safeJsonParseObject<Record<string, unknown>>(raw, {}) as unknown as IdeDebugSessionSnapshot & { session?: IdeDebugSessionSnapshot };
       const snap = mergeDebugStreamFrame(host.debugSessions.find((s) => s.id === sessionId), parsed.session ?? parsed);
       if (snap) onSnapshot(snap);
     } catch { /* heartbeat */ }
@@ -201,9 +202,13 @@ export function syncSnapshotBreakpointsToStore(
   for (const [path, incoming] of incomingByPath.entries()) {
     const existing = nextMap[path];
     if (!existing || existing.length === 0) continue;
+    const incomingByLine = new Map<number, (typeof incoming)[number]>();
+    for (let i = 0; i < incoming.length; i++) {
+      if (!incomingByLine.has(incoming[i].line)) incomingByLine.set(incoming[i].line, incoming[i]);
+    }
     const updated = existing.map((ubp, idx) => {
       const match =
-        incoming.find((abp) => abp.line === ubp.line) ??
+        incomingByLine.get(ubp.line) ??
         (incoming.length === existing.length ? incoming[idx] : undefined);
       if (!match) return ubp;
       const nextVerified = typeof match.verified === 'boolean' ? match.verified : ubp.verified;

@@ -524,7 +524,11 @@ fn parse_wm_size(stdout: &str) -> Option<(u32, u32)> {
             let rhs = rhs.trim();
             if let Some((w, h)) = rhs.split_once('x') {
                 if let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
-                    if line.to_ascii_lowercase().contains("override") {
+                    if line
+                        .as_bytes()
+                        .windows(8)
+                        .any(|w| w.eq_ignore_ascii_case(b"override"))
+                    {
                         override_sz = Some((w, h));
                     } else {
                         physical = Some((w, h));
@@ -542,7 +546,11 @@ fn parse_wm_density(stdout: &str) -> Option<u32> {
     for line in stdout.lines() {
         if let Some((_, rhs)) = line.split_once(':') {
             if let Ok(d) = rhs.trim().parse::<u32>() {
-                if line.to_ascii_lowercase().contains("override") {
+                if line
+                    .as_bytes()
+                    .windows(8)
+                    .any(|w| w.eq_ignore_ascii_case(b"override"))
+                {
                     override_d = Some(d);
                 } else {
                     physical = Some(d);

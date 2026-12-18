@@ -1,3 +1,5 @@
+import { safeJsonParseObject } from '../../../lib/safeJson.ts';
+import { getCollator, getNumberFormat } from '../../../lib/intlCache.ts';
 // Pure grouping, status formatting, preferences, and menu builders for DesignArena.
 import type { MenuItem } from '../../../lib/contextmenu.svelte';
 import { plural } from '../../../lib/plural';
@@ -38,8 +40,8 @@ export interface ArenaRow {
 }
 
 const GROUP_RANK = new Map<string, number>(GROUP_ORDER.map((g, i) => [g, i]));
-const ARENA_COLLATOR = new Intl.Collator();
-const ARENA_NUM_FMT = new Intl.NumberFormat();
+const ARENA_COLLATOR = getCollator();
+const ARENA_NUM_FMT = getNumberFormat();
 
 export function groupArenaRows(visibleRows: ArenaRow[]): { name: string; rows: ArenaRow[] }[] {
   const byName = new Map<string, ArenaRow[]>();
@@ -111,12 +113,9 @@ export function formatArenaCountLabel(
   if (!att) return '';
   if (kind === 'scene3d' && sceneDoc) return `${sceneDoc.objects.length} objects · ${sceneDoc.lights.length} lights`;
   if (kind === 'excalidraw') {
-    try {
-      const n = (JSON.parse(source) as { elements?: unknown[] }).elements?.length ?? 0;
-      return `${n} elements`;
-    } catch {
-      return 'board';
-    }
+    const parsed = safeJsonParseObject<{ elements?: unknown[] }>(source, {});
+    if (!Array.isArray(parsed.elements)) return 'board';
+    return `${parsed.elements.length} elements`;
   }
   if (isText) return `${ARENA_NUM_FMT.format(source.length)} chars`;
   return `${(att.size_bytes / 1024).toFixed(1)} KB`;

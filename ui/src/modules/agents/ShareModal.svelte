@@ -6,7 +6,6 @@
   // shows a hint when the owner has no verified email sender.
   import { onDestroy, onMount } from 'svelte';
   import { toastError } from '../../lib/toastError';
-  import QRCode from 'qrcode';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -35,7 +34,7 @@
   let durationSecs = $state(3600);
 
   // ── email sender state (needed to warn when no verified sender exists) ────────
-  let emailSender = $state<EmailSenderResp | null>(null);
+  let emailSender = $state.raw<EmailSenderResp | null>(null);
   let emailSenderLoading = $state(true);
 
   // ── minted-link state (shown after POST) ────────────────────────────────────
@@ -60,7 +59,7 @@
 
   // ── busy flags ────────────────────────────────────────────────────────────────
   let generating = $state(false);
-  let revoking = $state<Record<string, boolean>>({});
+  let revoking = $state.raw<Record<string, boolean>>({});
   let revokingAll = $state(false);
   let destroyed = false;
   let sharesAbort: AbortController | null = null;
@@ -138,12 +137,16 @@
 
   // ── render QR code into the canvas whenever mintedUrl changes ───────────────
   $effect(() => {
-    if (!mintedUrl || !qrCanvas) return;
-    void QRCode.toCanvas(qrCanvas, mintedUrl, {
-      width: 200,
-      margin: 1,
-      color: { dark: '#000000', light: '#ffffff' },
+    const url = mintedUrl;
+    const canvas = qrCanvas;
+    if (!url || !canvas) return;
+    let aborted = false;
+    void import('qrcode').then((mod) => {
+      if (aborted || mintedUrl !== url || qrCanvas !== canvas) return;
+      const qr = mod.default ?? mod;
+      void qr.toCanvas(canvas, url, { width: 200, margin: 1, color: { dark: '#000000', light: '#ffffff' } });
     });
+    return () => { aborted = true; };
   });
 
   // ── generate a new share link ────────────────────────────────────────────────

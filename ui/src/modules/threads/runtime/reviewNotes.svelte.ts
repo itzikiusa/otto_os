@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../../lib/safeJson.ts';
 // Each thread's review notes on its diff (reviewNotes.ts), kept per device in
 // localStorage: a note carries its state (draft / sent / resolved / outdated),
 // which the daemon-saved runtime draft has no field for (its context items
@@ -13,7 +14,7 @@ const NONE: readonly ReviewNote[] = [];
 
 function load(): Record<string, ReviewNote[]> {
   try {
-    const v = JSON.parse(localStorage.getItem(KEY) ?? '{}') as unknown;
+    const v: unknown = safeJsonParse<unknown>(localStorage.getItem(KEY), {});
     return v && typeof v === 'object' ? (v as Record<string, ReviewNote[]>) : {};
   } catch {
     return {};

@@ -60,7 +60,7 @@ const ISSUE_FULL: &str = "id identifier title url description priority priorityL
 
 /// The shared client (one pool for every Linear account: the API is one host
 /// and the key rides per request) from the bounded transport cache.
-fn http_client_for(endpoint: &str) -> reqwest::Client {
+fn http_client_for(endpoint: &str) -> std::result::Result<reqwest::Client, String> {
     if endpoint == LINEAR_GRAPHQL {
         return crate::atlassian::cached_client_for(
             "linear\x00https://api.linear.app",
@@ -97,6 +97,7 @@ pub struct LinearClient {
     endpoint: String,
     auth: String,
     http: reqwest::Client,
+    transport_err: Option<String>,
 }
 
 /// Cursor walks: (credential, query) → offset → the `after` cursor that
@@ -109,12 +110,55 @@ struct Walk {
 
 static WALKS: OnceLock<Mutex<HashMap<u64, Walk>>> = OnceLock::new();
 
+fn hash_json_value<H: std::hash::Hasher>(v: &Value, h: &mut H) {
+    use std::hash::Hash;
+    match v {
+        Value::Null => 0u8.hash(h),
+        Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        Value::Number(n) => {
+            2u8.hash(h);
+            if let Some(i) = n.as_i64() {
+                0u8.hash(h);
+                i.hash(h);
+            } else if let Some(u) = n.as_u64() {
+                1u8.hash(h);
+                u.hash(h);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(h);
+                f.to_bits().hash(h);
+            }
+        }
+        Value::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        Value::Array(arr) => {
+            4u8.hash(h);
+            arr.len().hash(h);
+            for item in arr {
+                hash_json_value(item, h);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(h);
+            map.len().hash(h);
+            for (k, val) in map {
+                k.hash(h);
+                hash_json_value(val, h);
+            }
+        }
+    }
+}
+
 fn walk_key(auth: &str, query: &str, vars: &Value) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     auth.hash(&mut h);
     query.hash(&mut h);
-    vars.to_string().hash(&mut h);
+    hash_json_value(vars, &mut h);
     h.finish()
 }
 
@@ -145,10 +189,15 @@ impl LinearClient {
 
     /// A client against another endpoint (tests point this at a stub server).
     pub fn with_endpoint(endpoint: &str, token: &str) -> Self {
+        let (http, transport_err) = match http_client_for(endpoint) {
+            Ok(client) => (client, None),
+            Err(e) => (reqwest::Client::new(), Some(e)),
+        };
         Self {
             endpoint: endpoint.to_string(),
             auth: auth_value(token),
-            http: http_client_for(endpoint),
+            http,
+            transport_err,
         }
     }
 
@@ -157,6 +206,9 @@ impl LinearClient {
     /// A read query refused with 429 or 503+`Retry-After` (≤ 10 s) is retried
     /// once after that wait; mutations are never retried.
     async fn gql(&self, what: &str, query: &str, variables: Value) -> Result<Value> {
+        if let Some(err) = &self.transport_err {
+            return Err(Error::Internal(err.clone()));
+        }
         const LINEAR_BODY_CAP: usize = 16 * 1024 * 1024;
         let is_read = !query.trim_start().starts_with("mutation");
         let payload = json!({ "query": query, "variables": variables });
@@ -1075,10 +1127,10 @@ pub(crate) fn parse_issue_full(i: &Value) -> IssueFull {
 }
 
 fn trim_num(n: f64) -> String {
-    if n.fract() == 0.0 {
-        format!("{}", n as i64)
+    if n.is_finite() && n.fract() == 0.0 && n >= (i64::MIN as f64) && n < (i64::MAX as f64) {
+        (n as i64).to_string()
     } else {
-        format!("{n}")
+        n.to_string()
     }
 }
 

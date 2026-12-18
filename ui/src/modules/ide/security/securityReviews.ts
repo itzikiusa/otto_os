@@ -17,5 +17,5 @@ export function reviewsForRoots(runs: ThreadFlowRun[], targets: SecurityTarget[]
       const paths = [...s.targets.map((t) => repoOf.get(t.target_id) ?? ''), ...s.repos].filter(Boolean);
       return paths.some((p) => roots.some((root) => under(p, root)));
     })
-    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
 }

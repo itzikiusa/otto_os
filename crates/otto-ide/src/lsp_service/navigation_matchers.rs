@@ -2,9 +2,17 @@
 //! extraction for [`super::navigation`].
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
+
+fn compile_bounded_regex(pat: &str) -> Option<Regex> {
+    RegexBuilder::new(pat)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .build()
+        .ok()
+}
 
 const NAV_MATCHER_CACHE_CAP: usize = 128;
 
@@ -64,10 +72,9 @@ impl CompiledDefMatcher {
     fn compile(lang: &str, sym: &str) -> Option<Self> {
         let escaped = regex::escape(sym);
         let go_group_re = if lang == "go" {
-            Regex::new(&format!(
+            compile_bounded_regex(&format!(
                 r"^{escaped}(?:\s+[A-Za-z0-9_*.\[\]]+)?\s*(?:=.*)?$"
             ))
-            .ok()
         } else {
             None
         };
@@ -103,7 +110,7 @@ impl CompiledDefMatcher {
                 r"^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\s*\*?|class|interface|type|enum|namespace|const|let|var)\s+{escaped}\b|^(?:(?:public|private|protected|static|readonly|async|get|set)\s+)*{escaped}\s*(?:<[^>]*>)?\s*\("
             ),
         };
-        let def_re = Regex::new(&pat).ok()?;
+        let def_re = compile_bounded_regex(&pat)?;
         Some(Self {
             inner: Arc::new(CompiledDefMatcherInner {
                 lang: lang.to_string(),
@@ -257,7 +264,10 @@ impl CompiledGoPkgDefMatcher {
             r"{fn_pat}|^type\s+{escaped}\b|^(?:const|var)\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*,\s*)*{escaped}\b"
         );
         let group_pat = format!(r"^(?:[A-Za-z_][A-Za-z0-9_]*\s*,\s*)*{escaped}(?:\s+|\s*=|$)");
-        let (Ok(top_re), Ok(group_re)) = (Regex::new(&top_pat), Regex::new(&group_pat)) else {
+        let (Some(top_re), Some(group_re)) = (
+            compile_bounded_regex(&top_pat),
+            compile_bounded_regex(&group_pat),
+        ) else {
             return None;
         };
         Some(Self {
@@ -470,7 +480,7 @@ impl CompiledImplMatcher {
                 vec![symbol.to_string()],
             ),
         };
-        let re = Regex::new(&pat).ok()?;
+        let re = compile_bounded_regex(&pat)?;
         Some(Self {
             inner: Arc::new(CompiledImplMatcherInner {
                 lang: lang.to_string(),
@@ -566,8 +576,10 @@ pub(super) fn extract_go_interface_methods(content: &str, iface_name: &str) -> V
     }
     let mut in_iface = false;
     let mut methods = Vec::new();
-    static RE_M: OnceLock<Regex> = OnceLock::new();
-    let m_re = RE_M.get_or_init(|| Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap());
+    static RE_M: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(").expect("valid static regex")
+    });
+    let m_re = &*RE_M;
     for line in content.lines() {
         let t = line.split("//").next().unwrap_or("").trim();
         if !in_iface {

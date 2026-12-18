@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../safeJson.ts';
 // Pure Web Storage draft & undo-journal map helpers for IDE buffers (no CodeMirror imports).
 
 // Accessing the storage property itself can fail in a restricted webview.
@@ -260,7 +261,7 @@ export function readJournalMap(storage?: Pick<Storage, 'getItem'> | null): UndoJ
   try {
     const raw = store.getItem(IDE_UNDO_JOURNAL_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
+    const parsed = safeJsonParse<unknown>(raw, null);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as UndoJournalMap) : {};
   } catch {
     return {};
@@ -329,7 +330,7 @@ function readDraftIndex(storage?: Pick<Storage, 'getItem'> | null): UndoDraftInd
   if (!store) return {};
   try {
     const raw = store.getItem(IDE_UNDO_DRAFT_INDEX_KEY);
-    const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+    const parsed = safeJsonParse<unknown>(raw, null);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as UndoDraftIndexMap) : {};
   } catch {
     return {};
@@ -384,7 +385,7 @@ export function readIdeUndoDraft(
   try {
     const raw = store.getItem(`${IDE_UNDO_DRAFT_PREFIX}${filePath}`);
     if (raw) {
-      const parsed = JSON.parse(raw) as unknown;
+      const parsed = safeJsonParse<unknown>(raw, null);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const rec = parsed as Partial<IdeUndoDraftRecord>;
         if (typeof rec.savedContent === 'string' && typeof rec.draftContent === 'string') {

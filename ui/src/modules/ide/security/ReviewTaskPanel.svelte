@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatDateTime } from '../../../lib/intlCache';
   import { onMount, tick } from 'svelte';
   import { api, ApiError } from '../../../lib/api/client';
   import type { ReviewTaskUpdate, ReviewTaskView } from '../../../lib/api/types';
@@ -37,7 +38,7 @@
   const snoozed = $derived(task?.snoozed_until && activeSnooze(task, now()));
   const overdue = $derived(task?.due_at && Date.parse(task.due_at) <= now());
   const update = $derived(taskUpdate(draft, task, Date.now()));
-  const display = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const display = (iso: string) => formatDateTime(iso, { dateStyle: 'medium', timeStyle: 'short' });
   $effect(() => { dirty = edit && (draft.assignee !== start.assignee || draft.due !== start.due ||
     draft.snooze !== start.snooze || draft.reason !== start.reason); });
 

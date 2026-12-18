@@ -14,6 +14,7 @@
   let format = $state('json');
   let scope: 'all' | 'workspaces' = $state('all');
   let selectedIds: string[] = $state.raw([]);
+  const selectedIdSet = $derived(new Set(selectedIds));
   let includePasswords = $state(false);
   let loading = $state(true);
   let busy = $state(false);
@@ -73,7 +74,7 @@
     </div>
     {#if scope === 'workspaces'}
       <p class="dim">Global connections are included with the selected workspaces.</p>
-      <div class="workspaces" role="group" aria-label="Export workspaces">{#each workspaces as workspace}<label><input type="checkbox" checked={selectedIds.includes(workspace.id)} disabled={busy} onchange={() => toggleWorkspace(workspace.id)} />{workspace.name}</label>{:else}<p>No workspaces available.</p>{/each}</div>
+      <div class="workspaces" role="group" aria-label="Export workspaces">{#each workspaces as workspace}<label><input type="checkbox" checked={selectedIdSet.has(workspace.id)} disabled={busy} onchange={() => toggleWorkspace(workspace.id)} />{workspace.name}</label>{:else}<p>No workspaces available.</p>{/each}</div>
     {/if}
     {#if selectedFormat}<p class="dim">{selectedFormat.description}</p>{/if}
     <SettingToggle

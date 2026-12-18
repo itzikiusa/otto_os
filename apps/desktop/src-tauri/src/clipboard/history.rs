@@ -137,7 +137,7 @@ fn contains_ci(hay: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    if hay.is_ascii() && needle.is_ascii() {
+    if needle.is_ascii() {
         let n = needle.as_bytes();
         return hay
             .as_bytes()

@@ -199,7 +199,7 @@ pub fn event_content(mime: &str, bytes: &[u8]) -> Option<String> {
             "text/plain" | "text/markdown" | "image/svg+xml" | "model/gltf+json"
         );
     if text {
-        String::from_utf8(bytes.to_vec()).ok()
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
     } else {
         None
     }
@@ -296,14 +296,11 @@ pub async fn upload_attachment(
     let rel = format!("{ATTACH_ROOT}/{sid}/{id}{ext}");
     // `sid` is a route param — confine both joins under the attachments root so
     // a hostile id can't steer the writes (rust/path-injection).
-    let dir = otto_core::paths::confine_join(&ctx.data_dir().join(ATTACH_ROOT), &sid)
+    let _dir = otto_core::paths::confine_join(&ctx.data_dir().join(ATTACH_ROOT), &sid)
         .ok_or_else(|| ApiError(Error::Invalid(format!("unsafe story id {sid}"))))?;
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|e| ApiError(Error::Internal(format!("create attachment dir: {e}"))))?;
     let full = otto_core::paths::confine_join(ctx.data_dir(), &rel)
         .ok_or_else(|| ApiError(Error::Invalid(format!("unsafe story id {sid}"))))?;
-    tokio::fs::write(&full, &bytes)
+    otto_core::fs_atomic::write_atomic_async(&full, &bytes)
         .await
         .map_err(|e| ApiError(Error::Internal(format!("write attachment: {e}"))))?;
 
@@ -420,23 +417,47 @@ pub async fn serve_attachment(
             "attachment path escapes the attachments root".into(),
         )));
     }
+    let sym = tokio::fs::symlink_metadata(&full)
+        .await
+        .map_err(|_| ApiError(Error::NotFound(format!("attachment file {aid}"))))?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return Err(ApiError(Error::Forbidden(
+            "attachment file must be a regular file".into(),
+        )));
+    }
     let file = tokio::fs::File::open(&full)
         .await
         .map_err(|_| ApiError(Error::NotFound(format!("attachment file {aid}"))))?;
-    let len = file
+    let opened_meta = file
         .metadata()
         .await
-        .map_err(|_| ApiError(Error::NotFound(format!("attachment file {aid}"))))?
-        .len();
-    let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+        .map_err(|_| ApiError(Error::NotFound(format!("attachment file {aid}"))))?;
+    if !opened_meta.is_file() {
+        return Err(ApiError(Error::Forbidden(
+            "attachment file must be a regular file".into(),
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (sym.dev(), sym.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return Err(ApiError(Error::Forbidden(
+                "attachment file changed during open".into(),
+            )));
+        }
+    }
+    let len = opened_meta.len();
+    let chunk_cap = usize::try_from(len)
+        .unwrap_or(64 * 1024)
+        .clamp(4096, 64 * 1024);
+    let stream = futures_util::stream::try_unfold(file, move |mut f| async move {
         use tokio::io::AsyncReadExt;
-        let mut buf = vec![0u8; 64 * 1024];
-        let n = f.read(&mut buf).await?;
+        let mut buf = bytes::BytesMut::with_capacity(chunk_cap);
+        let n = f.read_buf(&mut buf).await?;
         if n == 0 {
             Ok::<Option<(bytes::Bytes, tokio::fs::File)>, std::io::Error>(None)
         } else {
-            buf.truncate(n);
-            Ok(Some((bytes::Bytes::from(buf), f)))
+            Ok(Some((buf.freeze(), f)))
         }
     });
 
@@ -465,13 +486,17 @@ pub async fn serve_attachment(
 /// `attachment`) so non-ASCII filenames (including macOS screenshots with
 /// U+202F) never fail `HeaderValue::try_from`.
 pub fn content_disposition(kind: &str, filename: &str) -> String {
-    let cleaned: String = filename.chars().filter(|ch| !ch.is_control()).collect();
+    let cleaned: String = filename
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .map(|ch| if matches!(ch, '/' | '\\') { '_' } else { ch })
+        .collect();
     let ascii: String = cleaned
         .chars()
         .map(|ch| {
             if ch.is_ascii()
                 && (0x20..=0x7e).contains(&(ch as u8))
-                && !matches!(ch, '"' | '\\' | ';')
+                && !matches!(ch, '"' | '\\' | ';' | '/')
             {
                 ch
             } else {
@@ -1302,5 +1327,19 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK);
             assert!(hdr.contains("filename*=UTF-8''"), "{hdr}");
         }
+    }
+
+    #[test]
+    fn content_disposition_strips_path_separators_and_handles_nfd_unicode() {
+        let hdr = inline_content_disposition("../../dir\\cafe\u{0301}.png");
+        assert!(!hdr.contains('/'), "{hdr}");
+        assert!(!hdr.contains('\\'), "{hdr}");
+        assert!(hdr.contains("filename*=UTF-8''"), "{hdr}");
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_DISPOSITION, &hdr)
+            .body(Body::empty())
+            .expect("sanitized NFD filename must produce valid HTTP header");
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

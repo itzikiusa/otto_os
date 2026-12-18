@@ -10,6 +10,7 @@
 
 import { maskQueryPlaceholders, unmaskQueryPlaceholders } from '../../../../lib/database/sql-util.ts';
 import { loadErrorText } from '../../../../lib/loadError.ts';
+import { safeJsonParseResult } from '../../../../lib/safeJson.ts';
 import { parseCsv, stringifyCsv } from './csv.ts';
 import { formatMarkup, MarkupError, validateMarkup } from './xml.ts';
 
@@ -179,17 +180,17 @@ export function jsonErrorOffset(text: string): number {
   }
 }
 
+function jsonIssueFromError(text: string, error: unknown): ValidationIssue {
+  const msg = loadErrorText(error);
+  const pos = jsonErrorPosition(msg, text);
+  if (pos.line !== undefined) return { error: msg, ...pos };
+  const off = jsonErrorOffset(text);
+  return { error: msg, ...(off >= 0 ? lineColAt(text, off) : {}) };
+}
+
 function jsonIssue(text: string): ValidationIssue | null {
-  try {
-    JSON.parse(text);
-    return null;
-  } catch (e) {
-    const msg = loadErrorText(e);
-    const pos = jsonErrorPosition(msg, text);
-    if (pos.line !== undefined) return { error: msg, ...pos };
-    const off = jsonErrorOffset(text);
-    return { error: msg, ...(off >= 0 ? lineColAt(text, off) : {}) };
-  }
+  const res = safeJsonParseResult<unknown>(text);
+  return res.ok ? null : jsonIssueFromError(text, res.error);
 }
 
 async function yamlIssue(text: string): Promise<ValidationIssue | null> {
@@ -330,9 +331,9 @@ export async function formatContent(
   try {
     switch (lang) {
       case 'json': {
-        const issue = jsonIssue(text);
-        if (issue) return { ok: false, ...issue };
-        return done(text, withEol(JSON.stringify(JSON.parse(text), null, indent), text));
+        const res = safeJsonParseResult<unknown>(text);
+        if (!res.ok) return { ok: false, ...jsonIssueFromError(text, res.error) };
+        return done(text, withEol(JSON.stringify(res.value, null, indent), text));
       }
       case 'yaml': {
         const issue = await yamlIssue(text);

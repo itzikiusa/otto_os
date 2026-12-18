@@ -537,7 +537,7 @@ impl<'a> Clusters<'a> {
         let view = match view {
             Ok(v) => v,
             Err(e) => {
-                let _ = std::fs::remove_file(&path);
+                let _ = tokio::fs::remove_file(&path).await;
                 return Err(match e {
                     Error::Invalid(m) if m.contains("not installed") => Error::Invalid(m),
                     other => Error::Invalid(format!("kubeconfig did not validate: {other}")),
@@ -546,13 +546,13 @@ impl<'a> Clusters<'a> {
         };
         let contexts = parse_config_view(&view, &path_str);
         if contexts.is_empty() {
-            let _ = std::fs::remove_file(&path);
+            let _ = tokio::fs::remove_file(&path).await;
             return Err(Error::Invalid("kubeconfig has no contexts".into()));
         }
         let context_name = match clean(req.context_name) {
             Some(c) => {
                 if !contexts.iter().any(|x| x.name == c) {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = tokio::fs::remove_file(&path).await;
                     return Err(Error::Invalid(format!(
                         "context '{c}' not found in the pasted kubeconfig (has: {})",
                         contexts
@@ -564,12 +564,18 @@ impl<'a> Clusters<'a> {
                 }
                 c
             }
-            None => contexts
+            None => match contexts
                 .iter()
                 .find(|x| x.current)
                 .or(contexts.first())
                 .map(|x| x.name.clone())
-                .expect("non-empty"),
+            {
+                Some(name) => name,
+                None => {
+                    let _ = tokio::fs::remove_file(&path).await;
+                    return Err(Error::Invalid("kubeconfig has no contexts".into()));
+                }
+            },
         };
         let default_namespace = clean_ns(req.default_namespace).or_else(|| {
             contexts
@@ -600,7 +606,7 @@ impl<'a> Clusters<'a> {
                 Ok(c)
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&path);
+                let _ = tokio::fs::remove_file(&path).await;
                 Err(e)
             }
         }
@@ -790,7 +796,7 @@ impl<'a> Clusters<'a> {
                 let path = PathBuf::from(p);
                 // Belt and braces: only delete inside our own kube dir.
                 if path.starts_with(self.kube_dir()) {
-                    if let Err(e) = std::fs::remove_file(&path) {
+                    if let Err(e) = tokio::fs::remove_file(&path).await {
                         if e.kind() != std::io::ErrorKind::NotFound {
                             tracing::warn!("k8s: could not remove {}: {e}", path.display());
                         }

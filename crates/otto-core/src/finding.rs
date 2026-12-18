@@ -136,12 +136,24 @@ impl FindingSeverity {
     /// inputs fold to `info` (never panics, never fails to parse — fixes the
     /// legacy `'bug'/'warn'` rows that aren't enum members).
     pub fn normalize(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "critical" | "blocker" => Self::Critical,
-            "bug" | "high" | "error" | "major" => Self::High,
-            "warn" | "warning" | "medium" => Self::Medium,
-            "minor" | "low" => Self::Low,
-            _ => Self::Info, // "nit" | "info" | unknown
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("critical") || s.eq_ignore_ascii_case("blocker") {
+            Self::Critical
+        } else if s.eq_ignore_ascii_case("bug")
+            || s.eq_ignore_ascii_case("high")
+            || s.eq_ignore_ascii_case("error")
+            || s.eq_ignore_ascii_case("major")
+        {
+            Self::High
+        } else if s.eq_ignore_ascii_case("warn")
+            || s.eq_ignore_ascii_case("warning")
+            || s.eq_ignore_ascii_case("medium")
+        {
+            Self::Medium
+        } else if s.eq_ignore_ascii_case("minor") || s.eq_ignore_ascii_case("low") {
+            Self::Low
+        } else {
+            Self::Info // "nit" | "info" | unknown
         }
     }
 }

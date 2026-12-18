@@ -1,7 +1,7 @@
 <script lang="ts">
-  const ARENA_TIME_FMT = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const ARENA_TIME_FMT = getDateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const fmtArenaTime = (v: string | number): string => { const d = new Date(v); return Number.isNaN(d.getTime()) ? String(v) : ARENA_TIME_FMT.format(d); };
-  import { formatBytes } from '../../../lib/metric-format';
+  import { formatBytes } from '../../../lib/metric-format'; import { getDateTimeFormat } from '../../../lib/intlCache';
   import { rowMenu as rowMenuKeys } from '../../../lib/rowMenu';
   import { plural } from '../../../lib/plural';
   // DesignArena — the Product → **Design** tab (design/product-design-arena.md §4).

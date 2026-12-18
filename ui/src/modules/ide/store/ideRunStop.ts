@@ -1,3 +1,4 @@
+import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 // Stop and Restart with a quick kill (the Services list, the Run panel and the toolbar).
 // Stop asks the program to end: the daemon sends SIGTERM and gives it 30 s; the run
 // reports `stopping` meanwhile, and Stop again (`force`) kills its whole process group
@@ -97,7 +98,7 @@ export async function waitForRunEnd(runId: string, timeoutMs = 45_000): Promise<
   try {
     await streamIdeSse(`${url}/events`, {}, ctl.signal, (raw) => {
       try {
-        if (ended(JSON.parse(raw))) { confirmed = true; ctl.abort(); }
+        const parsed = safeJsonParseResult<Parameters<typeof ended>[0]>(raw); if (parsed.ok && ended(parsed.value)) { confirmed = true; ctl.abort(); }
       } catch { /* keepalive */ }
     });
   } catch { /* aborted or disconnected */ } finally {

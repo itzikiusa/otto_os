@@ -101,7 +101,7 @@
   let pollPaused = $state(false);
   let pollStale = $state(false);
   // Merge-readiness data from the dedicated endpoint (fetched after a run completes).
-  let mergeReadiness: MergeReadiness | null = $state(null);
+  let mergeReadiness: MergeReadiness | null = $state.raw(null);
   let mergeReadinessLoading = $state(false);
   let readinessError = $state<string | null>(null);
   let readinessRequest = 0;
@@ -117,7 +117,7 @@
     if (count < 15) return 5000;
     return 10000;
   }
-  let historyExpanded: Record<number, boolean> = $state({});
+  let historyExpanded: Record<number, boolean> = $state.raw({});
   // A child <ReviewAgents> retried one agent: adopt the refreshed review and
   // resume polling so we keep tracking the re-run.
   function onAgentRetried(r: Review): void {
@@ -136,7 +136,7 @@
 
   let showJiraPicker = $state(false);
   // The currently attached issue (persists across re-runs within this component)
-  let attachedIssue: { account_id: string; key: string; summary: string } | null = $state(null);
+  let attachedIssue: { account_id: string; key: string; summary: string } | null = $state.raw(null);
   let attachStoryBtnEl = $state<HTMLButtonElement | null>(null);
 
   // Free-text guidance for the review agents (e.g. "what to focus on"). Optional;
@@ -146,7 +146,7 @@
   let rerunOptionsOpen = $state(false);
 
   let showConfig = $state(false);
-  let repoCfg: RepoReviewConfigResp | null = $state(null);
+  let repoCfg: RepoReviewConfigResp | null = $state.raw(null);
 
   // Diff state for per-comment snippets: ONLY the files that carry a comment,
   // fetched per file through the PR diff cache shared with the Files tab

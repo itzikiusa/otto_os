@@ -350,33 +350,48 @@ pub fn summarize(p: &RawProfile, index: usize) -> (i64, Vec<GoProfileTopRow>, Go
                     .unwrap_or_else(unknown)
             })
             .collect();
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::with_capacity(stack.len());
         for (i, f) in stack.iter().enumerate() {
-            let row = rows
-                .entry(f.func.clone())
-                .or_insert_with(|| GoProfileTopRow {
-                    name: f.func.clone(),
-                    file: f.file.clone(),
-                    line: f.line,
-                    flat: 0,
-                    cum: 0,
-                });
+            let row = if let Some(existing) = rows.get_mut(f.func.as_str()) {
+                existing
+            } else {
+                rows.entry(f.func.clone())
+                    .or_insert_with(|| GoProfileTopRow {
+                        name: f.func.clone(),
+                        file: f.file.clone(),
+                        line: f.line,
+                        flat: 0,
+                        cum: 0,
+                    })
+            };
             if i == 0 {
-                row.flat += v;
+                row.flat = row.flat.saturating_add(v);
             }
-            if seen.insert(&f.func) {
-                row.cum += v;
+            if seen.insert(f.func.as_str()) {
+                row.cum = row.cum.saturating_add(v);
             }
         }
+        fn child_mut<'a>(node: &'a mut Node, f: &Frame) -> Option<&'a mut Node> {
+            if !node.children.contains_key(f.func.as_str()) {
+                node.children.insert(
+                    f.func.clone(),
+                    Node {
+                        file: f.file.clone(),
+                        line: f.line,
+                        ..Node::default()
+                    },
+                );
+            }
+            node.children.get_mut(f.func.as_str())
+        }
         let mut node = &mut root;
-        node.value += v;
+        node.value = node.value.saturating_add(v);
         for f in stack.iter().rev() {
-            node = node.children.entry(f.func.clone()).or_insert_with(|| Node {
-                file: f.file.clone(),
-                line: f.line,
-                ..Node::default()
-            });
-            node.value += v;
+            let Some(child) = child_mut(node, f) else {
+                break;
+            };
+            node = child;
+            node.value = node.value.saturating_add(v);
         }
     }
     let mut top: Vec<GoProfileTopRow> = rows.into_values().collect();
@@ -387,7 +402,12 @@ pub fn summarize(p: &RawProfile, index: usize) -> (i64, Vec<GoProfileTopRow>, Go
             .then_with(|| a.name.cmp(&b.name))
     });
     top.truncate(TOP_ROWS);
-    let min = ((total.unsigned_abs() as f64) * FLAME_MIN_SHARE) as i64;
+    let raw_min = (total.unsigned_abs() as f64) * FLAME_MIN_SHARE;
+    let min = if raw_min.is_finite() && raw_min > 0.0 {
+        raw_min.min(i64::MAX as f64) as i64
+    } else {
+        0
+    };
     (total, top, finish("root".into(), root, min, 0))
 }
 
@@ -414,7 +434,10 @@ pub fn list_profiles(dir: &Path) -> Vec<GoProfileMeta> {
     let mut out: Vec<GoProfileMeta> = rd
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .filter_map(|e| {
+            let f = std::fs::File::open(e.path()).ok()?;
+            serde_json::from_reader(std::io::BufReader::new(f)).ok()
+        })
         .collect();
     out.sort_by(|a, b| {
         b.created_at
@@ -464,28 +487,35 @@ fn pprof_url(raw: &str, kind: GoProfileKind) -> Result<String> {
 /// `.tmp-<id>` directory on drop/finish so concurrent captures never clobber
 /// each other.
 struct CaptureTmpGuard {
-    dir: Option<PathBuf>,
+    dir: PathBuf,
+    cleaned: bool,
 }
 
 impl CaptureTmpGuard {
     fn new(dir: PathBuf) -> Self {
-        Self { dir: Some(dir) }
+        Self {
+            dir,
+            cleaned: false,
+        }
     }
 
     fn path(&self) -> &Path {
-        self.dir.as_deref().expect("CaptureTmpGuard active")
+        &self.dir
     }
 
     async fn cleanup(mut self) {
-        if let Some(p) = self.dir.take() {
-            let _ = tokio::fs::remove_dir_all(p).await;
+        if !self.cleaned {
+            self.cleaned = true;
+            let _ = tokio::fs::remove_dir_all(&self.dir).await;
         }
     }
 }
 
 impl Drop for CaptureTmpGuard {
     fn drop(&mut self) {
-        if let Some(p) = self.dir.take() {
+        if !self.cleaned {
+            self.cleaned = true;
+            let p = std::mem::take(&mut self.dir);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     let _ = tokio::fs::remove_dir_all(p).await;
@@ -652,8 +682,8 @@ pub async fn capture(
         created_at: now_ms,
         bytes,
     };
-    let json = serde_json::to_vec_pretty(&meta).map_err(|e| Error::Internal(e.to_string()))?;
-    (tokio::fs::write(dir.join(format!("{id}.json")), json).await)
+    crate::atomic_fs::atomic_write_json_async(dir.join(format!("{id}.json")), meta.clone(), true)
+        .await
         .map_err(|e| Error::Internal(format!("write profile record: {e}")))?;
     let d = dir.to_path_buf();
     let _ = tokio::task::spawn_blocking(move || prune(&d)).await;
@@ -690,8 +720,8 @@ pub async fn view(
     }
     let index = sample_index
         .and_then(|want| raw.sample_types.iter().position(|(n, _)| n == want))
-        .or(raw.default_index)
-        .unwrap_or(raw.sample_types.len() - 1);
+        .or_else(|| raw.default_index.filter(|&i| i < raw.sample_types.len()))
+        .unwrap_or_else(|| raw.sample_types.len().saturating_sub(1));
     let (total, top, flame) = summarize(&raw, index);
     let (name, unit) = raw.sample_types[index].clone();
     Ok(GoProfileView {

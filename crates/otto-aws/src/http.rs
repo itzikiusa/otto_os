@@ -265,7 +265,10 @@ async fn audit_outcome<T>(
 ) {
     detail["ok"] = serde_json::json!(result.is_ok());
     if let Err(e) = result {
-        detail["error"] = serde_json::json!(e.to_string());
+        if matches!(e, Error::Internal(_)) {
+            tracing::error!(action = %action, target = %target, error = %e, "aws action internal error");
+        }
+        detail["error"] = serde_json::json!(e.public_message());
     }
     audit(ctx, user, action, target, detail).await;
 }

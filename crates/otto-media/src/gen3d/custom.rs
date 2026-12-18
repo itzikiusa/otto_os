@@ -221,8 +221,13 @@ impl Gen3dDriver for CustomCliDriver {
                     .unwrap_or_default();
                 let name = inputs.file_name().unwrap_or_default().to_string_lossy();
                 manifest["finish"]["inputs"] = json!(name);
-                let sidecar = format!("{}.manifest.json", mesh.display());
-                let _ = tokio::fs::write(sidecar, manifest.to_string()).await;
+                let sidecar = std::path::PathBuf::from(format!("{}.manifest.json", mesh.display()));
+                if let Ok(bytes) = serde_json::to_vec(&manifest) {
+                    if let Err(e) = otto_core::fs_atomic::write_atomic_async(&sidecar, &bytes).await
+                    {
+                        tracing::warn!(path = %sidecar.display(), error = %e, "failed to persist custom 3d sidecar manifest");
+                    }
+                }
             }
         }
         let workdir = provider
@@ -255,8 +260,10 @@ impl Gen3dDriver for CustomCliDriver {
                 copy_dir(&inputs, &keep.join("finish")).await.map_err(|e| {
                     Error::Internal(format!("keep the draft's finishing inputs: {e}"))
                 })?;
-                let kept = manifest.clone().unwrap_or_default().to_string();
-                tokio::fs::write(keep.join("manifest.json"), kept)
+                let kept = serde_json::to_vec(&manifest.clone().unwrap_or_default())
+                    .map_err(|e| Error::Internal(format!("serialize draft manifest: {e}")))?;
+                let manifest_path = keep.join("manifest.json");
+                otto_core::fs_atomic::write_atomic_async(&manifest_path, &kept)
                     .await
                     .map_err(|e| Error::Internal(format!("keep the draft's manifest: {e}")))?;
             }

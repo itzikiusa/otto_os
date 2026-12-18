@@ -69,10 +69,14 @@ fn council_meta(
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", s.chars().take(max).collect::<String>())
+    match s.char_indices().nth(max) {
+        None => s.to_string(),
+        Some((end, _)) => {
+            let mut out = String::with_capacity(end + '…'.len_utf8());
+            out.push_str(&s[..end]);
+            out.push('…');
+            out
+        }
     }
 }
 
@@ -226,10 +230,11 @@ fn synthesis_prompt(answers: &[SeatAnswer]) -> String {
          4. List the open questions none of them settled.\n\n",
         answers.len(),
     );
+    use std::fmt::Write as _;
     let first = answers.first().map_or("", |a| a.question.trim());
     let same = answers.iter().all(|a| a.question.trim() == first);
     if same {
-        p.push_str(&format!("## The question\n\n{first}\n"));
+        let _ = writeln!(p, "## The question\n\n{first}");
     } else {
         p.push_str(
             "Each seat was last asked something of its own; its question is shown \
@@ -241,33 +246,43 @@ fn synthesis_prompt(answers: &[SeatAnswer]) -> String {
         .filter_map(SeatAnswer::missing_label)
         .collect();
     if !missing.is_empty() {
-        p.push_str(&format!(
-            "\nNo answer from: {}. Name them as missing; do not guess what they \
+        p.push_str("\nNo answer from: ");
+        for (i, label) in missing.iter().enumerate() {
+            if i > 0 {
+                p.push_str(", ");
+            }
+            p.push_str(label);
+        }
+        p.push_str(
+            ". Name them as missing; do not guess what they \
              would have said.\n",
-            missing.join(", ")
-        ));
+        );
     }
     for a in answers {
-        let who = match &a.model {
-            Some(m) => format!("{} ({m})", a.provider),
-            None => a.provider.to_string(),
-        };
-        p.push_str(&format!("\n## Answer {} — {who}\n\n", a.seat));
+        match &a.model {
+            Some(m) => {
+                let _ = write!(p, "\n## Answer {} — {} ({m})\n\n", a.seat, a.provider);
+            }
+            None => {
+                let _ = write!(p, "\n## Answer {} — {}\n\n", a.seat, a.provider);
+            }
+        }
         if !same {
-            p.push_str(&format!("Asked: {}\n\n", a.question.trim()));
+            let _ = write!(p, "Asked: {}\n\n", a.question.trim());
         }
         if a.text.trim().is_empty() {
             let how = a.turn_status.as_deref().unwrap_or("without a reply");
-            p.push_str(&format!("(no answer: its turn ended {how})\n"));
+            let _ = writeln!(p, "(no answer: its turn ended {how})");
         } else {
             p.push_str(&truncate(a.text.trim(), ANSWER_MAX_CHARS));
             p.push('\n');
             // A seat a Stop or a daemon restart cut off: say so, so the
             // judge does not read a half answer as the seat's last word.
             if let Some(how) = a.turn_status.as_deref().filter(|s| *s != "completed") {
-                p.push_str(&format!(
-                    "(its last turn ended {how}: this answer may be incomplete)\n"
-                ));
+                let _ = writeln!(
+                    p,
+                    "(its last turn ended {how}: this answer may be incomplete)"
+                );
             }
         }
     }

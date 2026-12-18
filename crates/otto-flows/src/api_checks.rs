@@ -121,7 +121,7 @@ impl FlowsService {
         // collection is named per run, so two runs never share request rows.
         let earlier = self.store.checkpoint(&run_id, &api_run_key(cid)).await?;
         let earlier = earlier.and_then(|v| serde_json::from_value::<ApiCheckRun>(v).ok());
-        let short = &run_id[run_id.len().saturating_sub(6)..];
+        let short = &run_id[run_id.ceil_char_boundary(run_id.len().saturating_sub(6))..];
         let run = ctx
             .run_api_check(
                 user,

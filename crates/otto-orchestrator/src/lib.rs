@@ -212,7 +212,11 @@ impl Orchestrator {
 /// Build the constrained planning prompt: workspace context + the exact
 /// serde-tagged JSON schema of `otto_core::api::Action`.
 fn build_plan_prompt(text: &str, ctx: &OrchestratorContext) -> String {
-    let mut prompt = String::from(
+    use std::fmt::Write as _;
+    let mut prompt = String::with_capacity(
+        1024 + ctx.sessions.len().saturating_mul(96) + ctx.connections.len().saturating_mul(64),
+    );
+    prompt.push_str(
         "You are the orchestrator of a development environment. Convert the user's \
          instruction into a JSON action plan.\n\nWorkspace context:\nSessions:\n",
     );
@@ -220,36 +224,43 @@ fn build_plan_prompt(text: &str, ctx: &OrchestratorContext) -> String {
         prompt.push_str("  (none)\n");
     }
     for s in &ctx.sessions {
-        prompt.push_str(&format!(
-            "  - id={} provider={} title={:?} status={}\n",
+        let _ = writeln!(
+            prompt,
+            "  - id={} provider={} title={:?} status={}",
             s.id,
             s.provider,
             s.title,
             s.status.as_str()
-        ));
+        );
     }
     prompt.push_str("Connections:\n");
     if ctx.connections.is_empty() {
         prompt.push_str("  (none)\n");
     }
     for c in &ctx.connections {
-        prompt.push_str(&format!(
-            "  - id={} name={:?} kind={}\n",
+        let _ = writeln!(
+            prompt,
+            "  - id={} name={:?} kind={}",
             c.id,
             c.name,
             c.kind.as_str()
-        ));
+        );
     }
     // The provider enum is the LIVE registry (builtins + the user's custom
     // providers like `grok`), pipe-joined and quoted, so the planner can spawn
     // any configured provider — not a hardcoded subset.
-    let provider_enum = ctx
-        .allowed_providers()
-        .iter()
-        .map(|p| format!("\"{p}\""))
-        .collect::<Vec<_>>()
-        .join("|");
-    prompt.push_str(&format!(
+    let providers = ctx.allowed_providers();
+    let mut provider_enum = String::with_capacity(providers.len().saturating_mul(12));
+    for (i, p) in providers.iter().enumerate() {
+        if i > 0 {
+            provider_enum.push('|');
+        }
+        provider_enum.push('"');
+        provider_enum.push_str(p);
+        provider_enum.push('"');
+    }
+    let _ = writeln!(
+        prompt,
         "\nRespond with ONLY a JSON array of 1 to 10 action objects, no prose, no \
          markdown fences. Each object is tagged by a string field \"action\" with \
          snake_case variant names. The exact schema (serde tag = \"action\"):\n\
@@ -258,15 +269,16 @@ fn build_plan_prompt(text: &str, ctx: &OrchestratorContext) -> String {
          - {{\"action\":\"open_connection\",\"connection_id\":\"<a connection id from the context>\"}}\n\
          - {{\"action\":\"run_command\",\"session_id\":\"<a session id from the context>\",\"text\":\"<sent to that session>\"}}\n\
          Only reference session/connection ids listed in the context. Use the EXACT provider \
-         name the user names (e.g. spawn a \"grok\" session when they say grok).\n"
-    ));
+         name the user names (e.g. spawn a \"grok\" session when they say grok)."
+    );
     // When the user doesn't name an agent CLI, steer spawn_sessions to the
     // configured default agent (per-workspace, else global, else claude).
-    if !ctx.default_provider.trim().is_empty() {
-        prompt.push_str(&format!(
-            "When the user does not name a specific agent CLI, use \"{}\" as the provider for spawn_sessions.\n",
-            ctx.default_provider.trim()
-        ));
+    let def_prov = ctx.default_provider.trim();
+    if !def_prov.is_empty() {
+        let _ = writeln!(
+            prompt,
+            "When the user does not name a specific agent CLI, use \"{def_prov}\" as the provider for spawn_sessions."
+        );
     }
     prompt.push_str("\nInstruction: ");
     prompt.push_str(text);
@@ -326,31 +338,82 @@ pub async fn run_cli_exec_with(
     cwd: &str,
     timeout: Duration,
 ) -> otto_core::Result<String> {
+    use tokio::io::AsyncReadExt as _;
     use tokio::process::Command;
+
+    const MAX_STDOUT_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_STDERR_BYTES: u64 = 256 * 1024;
+
+    struct KillGroupOnDrop(Option<u32>);
+    impl Drop for KillGroupOnDrop {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            if let Some(pid) = self.0.take() {
+                if let Ok(pgid) = i32::try_from(pid) {
+                    if pgid > 1 {
+                        // SAFETY: dedicated process group created by `.process_group(0)`.
+                        unsafe {
+                            libc::killpg(pgid, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let tail: Vec<String> = match prompt_arg {
         PromptArg::Positional => vec!["--".into(), prompt.into()],
         PromptArg::Flag(flag) => vec![format!("{flag}={prompt}")],
     };
     let child_fut = async {
-        let output = Command::new(program)
-            .args(exec_args)
+        let mut cmd = Command::new(program);
+        cmd.args(exec_args)
             .args(&tail)
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
+            .spawn()
             .map_err(|e| otto_core::Error::Upstream(format!("failed to spawn '{program}': {e}")))?;
+        let mut guard = KillGroupOnDrop(child.id());
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let read_bounded = |pipe: Option<tokio::process::ChildStdout>, cap: u64| async move {
+            let mut buf = Vec::new();
+            if let Some(p) = pipe {
+                let _ = p.take(cap).read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let read_bounded_err = |pipe: Option<tokio::process::ChildStderr>, cap: u64| async move {
+            let mut buf = Vec::new();
+            if let Some(p) = pipe {
+                let _ = p.take(cap).read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let (stdout_bytes, stderr_bytes, status_res) = tokio::join!(
+            read_bounded(stdout_pipe, MAX_STDOUT_BYTES),
+            read_bounded_err(stderr_pipe, MAX_STDERR_BYTES),
+            child.wait(),
+        );
+        let status =
+            status_res.map_err(|e| otto_core::Error::Upstream(format!("wait '{program}': {e}")))?;
+        // Disarm after reap so Drop never signals a recycled pgid.
+        guard.0 = None;
 
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        if status.success() {
+            let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
             Ok(stdout)
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             Err(otto_core::Error::Upstream(format!(
                 "'{program}' exited with {}: {}",
-                output.status,
+                status,
                 stderr.chars().take(200).collect::<String>()
             )))
         }
@@ -703,6 +766,29 @@ mod untrusted_tests {
         assert_ne!(
             &f[open..open + 30],
             &g[g.find("<UNTRUSTED-").unwrap()..][..30]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cli_exec_timeout_kills_entire_process_group() {
+        let dir = UntrustedScratch::create().unwrap();
+        let marker = dir.path().join("leaked-child");
+        let cmd = format!("sleep 0.4; touch '{}'", marker.display());
+        let res = run_cli_exec_with(
+            "sh",
+            &["-c", &cmd],
+            PromptArg::Positional,
+            "ignored",
+            dir.path().to_str().unwrap(),
+            Duration::from_millis(120),
+        )
+        .await;
+        assert!(res.is_err(), "expected timeout error");
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(
+            !marker.exists(),
+            "timed-out CLI must kill its whole process group"
         );
     }
 }
