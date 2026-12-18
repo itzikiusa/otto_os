@@ -61,8 +61,7 @@ impl Target {
                 .query_pairs_mut()
                 .append_pair("profile", profile);
         }
-        #[allow(deprecated)] // Workspace pins rustls's `ring` provider.
-        let provider = Arc::new(crypto::ring::default_provider());
+        let provider = Arc::new(crypto::aws_lc_rs::default_provider());
         let tls = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?
@@ -332,8 +331,7 @@ mod tests {
 
     impl Fixture {
         async fn serve(san: &str) -> Self {
-            #[allow(deprecated)] // Workspace pins rustls's `ring` provider.
-            let _ = crypto::ring::default_provider().install_default();
+            let _ = crypto::aws_lc_rs::default_provider().install_default();
             let key = rcgen::generate_simple_self_signed(vec![san.to_owned()]).unwrap();
             let pin = fingerprint(key.cert.der());
             let config = axum_server::tls_rustls::RustlsConfig::from_der(

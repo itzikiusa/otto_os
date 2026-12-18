@@ -29,8 +29,7 @@ pub(super) fn connector(tls: &TlsConfig) -> otto_core::Result<tokio_rustls::TlsC
             return Err(types::upstream("redis: no system TLS roots available"));
         }
     }
-    #[allow(deprecated)] // Workspace pins rustls's `ring` provider.
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     let builder = ClientConfig::builder_with_provider(Arc::new(provider.clone()))
         .with_safe_default_protocol_versions()
         .map_err(|e| types::invalid(e.to_string()))?;

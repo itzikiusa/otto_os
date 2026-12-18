@@ -1747,8 +1747,7 @@ fn build_native_tls(cfg: &ResolvedConfig) -> Result<tokio_rustls::TlsConnector> 
         }
     }
 
-    #[allow(deprecated)] // Workspace pins rustls's `ring` provider (no aws-lc-rs feature).
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| types::invalid(format!("clickhouse: tls config: {e}")))?;
@@ -1776,8 +1775,7 @@ struct NoVerifier {
 
 impl NoVerifier {
     fn new() -> Self {
-        #[allow(deprecated)] // Workspace pins rustls's `ring` provider.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         Self { provider }
     }
 }

@@ -52,8 +52,8 @@ mongodb = { version = "3.11.0", features = [
 sqlparser = { version = "0.64.0", features = ["visitor"] }
 clickhouse = { version = "0.15.3", features = ["rustls-tls"] }
 klickhouse = { version = "0.16.0", features = ["tls"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
-rustls = { version = "0.23.49", default-features = false, features = ["ring", "tls12", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "tls12", "std"] }
 rustls-pki-types = "1.16.0"
 rustls-native-certs = "0.8.5"
 webpki-roots = "1.0.12"

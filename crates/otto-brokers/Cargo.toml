@@ -26,8 +26,8 @@ rdkafka = { workspace = true }
 apache-avro = { workspace = true }
 # SSH-tunnel Kafka proxy: SOCKS5 dial to brokers + broker-side TLS termination.
 tokio-socks = "0.5.3"
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
-rustls = { version = "0.23.49", default-features = false, features = ["ring", "tls12", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "tls12", "std"] }
 rustls-pki-types = "1.16.0"
 webpki-roots = "1.0.12"
 futures-util = { workspace = true }

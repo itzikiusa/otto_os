@@ -57,7 +57,7 @@ rustix = { workspace = true, features = ["process"] }
 # so the default is ambiguous and would panic). `rcgen` mints a persisted
 # self-signed cert on first use so the listener works out of the box.
 axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
-rustls = { version = "0.23.49", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs"] }
 rustls-pemfile = "2.2.0"
 rcgen = "0.14.12"
 libc = "0.2.191"

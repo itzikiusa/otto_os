@@ -312,8 +312,7 @@ async fn tls_custom_ca_client_auth_tunnel_sni_and_selected_database_are_preserve
     let client = rcgen::generate_simple_self_signed(vec!["client.fixture".into()]).unwrap();
     let mut trust = rustls::RootCertStore::empty();
     trust.add(client.cert.der().clone()).unwrap();
-    #[allow(deprecated)] // Workspace pins rustls's `ring` provider.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verify_client = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(trust),
         provider.clone(),
@@ -507,8 +506,7 @@ async fn metadata_list_and_detail_report_budget_failures_then_reconnect() {
 async fn tls_verification_rejects_wrong_ca_and_hostname() {
     let server = rcgen::generate_simple_self_signed(vec!["redis.fixture".into()]).unwrap();
     let other = rcgen::generate_simple_self_signed(vec!["unrelated.fixture".into()]).unwrap();
-    #[allow(deprecated)] // Workspace pins rustls's `ring` provider.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
