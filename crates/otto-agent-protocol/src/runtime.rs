@@ -308,7 +308,7 @@ pub(super) struct State {
     /// Provider progress and the start of a new work interval after input.
     last_activity: Instant,
     /// Timeline activity, including daemon notices, for idle eviction.
-    last_runtime_activity: Instant,
+    pub(super) last_runtime_activity: Instant,
     swarm_resume_key: Option<(u64, String)>,
     /// Prompts between admission and their turn's start (spawn, resume,
     /// attachments), and a Stop that landed meanwhile: it stops the turn

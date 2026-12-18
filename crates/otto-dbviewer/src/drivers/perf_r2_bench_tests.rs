@@ -39,6 +39,7 @@ struct MysqlWireMetrics {
     com_stmt_prepare: AtomicUsize,
     com_stmt_execute: AtomicUsize,
     com_ping: AtomicUsize,
+    com_ping_done: AtomicUsize,
 }
 
 impl MysqlWireMetrics {
@@ -49,6 +50,19 @@ impl MysqlWireMetrics {
         self.com_ping.store(0, Ordering::SeqCst);
         let active = self.active_connections.load(Ordering::SeqCst);
         self.peak_connections.store(active, Ordering::SeqCst);
+    }
+
+    /// Wait until sqlx 0.9's async on-release `COM_PING` finishes replying on
+    /// the wire (and yield briefly so the pool re-enqueues the idle connection)
+    /// instead of relying on a fixed sleep that races on loaded CI VMs.
+    async fn wait_for_release_ping(&self, prev_done: usize, rtt: Duration) {
+        let deadline = Instant::now() + rtt * 10 + Duration::from_millis(500);
+        while self.com_ping_done.load(Ordering::SeqCst) <= prev_done && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Give sqlx's background pool task time to read the OK packet and return
+        // the connection to the idle queue before the next acquire().
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     fn record_open(&self) {
@@ -514,6 +528,7 @@ async fn handle_mysql_conn(
                 metrics.com_ping.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(rtt).await;
                 write_packet(&mut stream, out_seq, &ok_packet(false)).await?;
+                metrics.com_ping_done.fetch_add(1, Ordering::SeqCst);
             }
             0x03 => {
                 // COM_QUERY (supports multi-statement separated by ';')
@@ -689,6 +704,7 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
     let mysql = MysqlDriver::default();
 
     // Warm 1 MySQL connection via schema_root (exact real-world open path).
+    let p0 = server.metrics.com_ping_done.load(Ordering::SeqCst);
     let roots = mysql.schema_root(&cfg).await.expect("schema_root");
     assert_eq!(roots.len(), 1);
     assert_eq!(server.metrics.total_connections.load(Ordering::SeqCst), 1);
@@ -697,12 +713,12 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
         Some(true),
         "schema_root piggybacks NO_BACKSLASH_ESCAPES"
     );
+    server.metrics.wait_for_release_ping(p0, rtt).await;
 
     // -------------------------------------------------------------------------
     // 1. R2-2a: MySQL & Postgres `db:<name>` expand (0 RTTs vs prepared UNION)
     // -------------------------------------------------------------------------
     // BEFORE: prepared statement `routines UNION ALL triggers` (2 RTTs on cold stmt cache)
-    let settle = rtt + Duration::from_millis(15);
     let before_srv = MockMysqlServer::start(rtt).await;
     let before_pool = sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(1)
@@ -717,12 +733,14 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
         )
         .await
         .unwrap();
+    let p = before_srv.metrics.com_ping_done.load(Ordering::SeqCst);
     let _ = sqlx::raw_sql("SELECT VERSION()")
         .fetch_one(&before_pool)
         .await
         .unwrap();
-    tokio::time::sleep(settle).await;
+    before_srv.metrics.wait_for_release_ping(p, rtt).await;
     before_srv.metrics.reset_ops();
+    let p = before_srv.metrics.com_ping_done.load(Ordering::SeqCst);
     let t0 = Instant::now();
     let _before_counts: Vec<(String, i64)> = sqlx::query_as(
         "SELECT CAST(routine_type AS CHAR) AS kind, COUNT(*) AS cnt \
@@ -738,6 +756,7 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
     .await
     .unwrap();
     let before_expand_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    before_srv.metrics.wait_for_release_ping(p, rtt).await;
     let before_expand_rtts = before_srv.metrics.com_stmt_prepare.load(Ordering::SeqCst)
         + before_srv.metrics.com_stmt_execute.load(Ordering::SeqCst);
 
@@ -783,9 +802,9 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
     // 2. R2-2b (Part 1): Hot MySQL Catalog Queries (2 RTTs -> 1 RTT COM_QUERY)
     // -------------------------------------------------------------------------
     // BEFORE: 5 cold prepared catalog queries (10 wire RTTs: 5 PREPARE + 5 EXECUTE)
-    tokio::time::sleep(settle).await;
     before_srv.metrics.reset_ops();
     let mut before_catalog_dur = Duration::ZERO;
+    let p = before_srv.metrics.com_ping_done.load(Ordering::SeqCst);
     let t0 = Instant::now();
     let _: Vec<(String,)> = sqlx::query_as(
         "SELECT CAST(table_name AS CHAR) FROM information_schema.tables \
@@ -797,8 +816,9 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
     .await
     .unwrap();
     before_catalog_dur += t0.elapsed();
+    before_srv.metrics.wait_for_release_ping(p, rtt).await;
 
-    tokio::time::sleep(settle).await;
+    let p = before_srv.metrics.com_ping_done.load(Ordering::SeqCst);
     let t0 = Instant::now();
     let _: Vec<(String, String)> = sqlx::query_as(
         "SELECT CAST(column_name AS CHAR), CAST(column_type AS CHAR) \
@@ -810,8 +830,9 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
     .await
     .unwrap();
     before_catalog_dur += t0.elapsed();
+    before_srv.metrics.wait_for_release_ping(p, rtt).await;
 
-    tokio::time::sleep(settle).await;
+    let p = before_srv.metrics.com_ping_done.load(Ordering::SeqCst);
     let t0 = Instant::now();
     let _: Vec<(String,)> = sqlx::query_as(
         "SELECT CAST(routine_name AS CHAR) FROM information_schema.routines \
@@ -823,8 +844,9 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
     .await
     .unwrap();
     before_catalog_dur += t0.elapsed();
+    before_srv.metrics.wait_for_release_ping(p, rtt).await;
 
-    tokio::time::sleep(settle).await;
+    let p = before_srv.metrics.com_ping_done.load(Ordering::SeqCst);
     let t0 = Instant::now();
     let _: Vec<(String,)> = sqlx::query_as(
         "SELECT CAST(trigger_name AS CHAR) FROM information_schema.triggers \
@@ -835,8 +857,9 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
     .await
     .unwrap();
     before_catalog_dur += t0.elapsed();
+    before_srv.metrics.wait_for_release_ping(p, rtt).await;
 
-    tokio::time::sleep(settle).await;
+    let p = before_srv.metrics.com_ping_done.load(Ordering::SeqCst);
     let t0 = Instant::now();
     let _: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR), CAST(table_type AS CHAR) \
@@ -847,6 +870,7 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
     .await
     .unwrap();
     before_catalog_dur += t0.elapsed();
+    before_srv.metrics.wait_for_release_ping(p, rtt).await;
     let before_catalog_ms = before_catalog_dur.as_secs_f64() * 1000.0;
     let before_catalog_prepares = before_srv.metrics.com_stmt_prepare.load(Ordering::SeqCst);
     let before_catalog_rtts = before_catalog_prepares
@@ -857,9 +881,9 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
     // Wait for sqlx 0.9's async on-release COM_PING (1 RTT) to settle between
     // simulated user clicks (normal interactive clicks are >50 ms apart); time
     // ONLY the 5 driver calls themselves.
-    tokio::time::sleep(settle).await;
     server.metrics.reset_ops();
     let mut after_catalog_dur = Duration::ZERO;
+    let p = server.metrics.com_ping_done.load(Ordering::SeqCst);
     let t0 = Instant::now();
     let tables = mysql
         .schema_children(&cfg, &NodePath::parse("db:shopdb/folder:tables"), None)
@@ -867,8 +891,9 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
         .unwrap();
     after_catalog_dur += t0.elapsed();
     assert_eq!(tables.len(), 2);
+    server.metrics.wait_for_release_ping(p, rtt).await;
 
-    tokio::time::sleep(settle).await;
+    let p = server.metrics.com_ping_done.load(Ordering::SeqCst);
     let t0 = Instant::now();
     let cols = mysql
         .schema_children(&cfg, &NodePath::parse("db:shopdb/table:orders"), None)
@@ -876,8 +901,9 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
         .unwrap();
     after_catalog_dur += t0.elapsed();
     assert_eq!(cols.len(), 2);
+    server.metrics.wait_for_release_ping(p, rtt).await;
 
-    tokio::time::sleep(settle).await;
+    let p = server.metrics.com_ping_done.load(Ordering::SeqCst);
     let t0 = Instant::now();
     let procs = mysql
         .schema_children(&cfg, &NodePath::parse("db:shopdb/folder:procedures"), None)
@@ -885,8 +911,9 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
         .unwrap();
     after_catalog_dur += t0.elapsed();
     assert_eq!(procs.len(), 1);
+    server.metrics.wait_for_release_ping(p, rtt).await;
 
-    tokio::time::sleep(settle).await;
+    let p = server.metrics.com_ping_done.load(Ordering::SeqCst);
     let t0 = Instant::now();
     let trigs = mysql
         .schema_children(&cfg, &NodePath::parse("db:shopdb/folder:triggers"), None)
@@ -894,8 +921,9 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
         .unwrap();
     after_catalog_dur += t0.elapsed();
     assert_eq!(trigs.len(), 1);
+    server.metrics.wait_for_release_ping(p, rtt).await;
 
-    tokio::time::sleep(settle).await;
+    let p = server.metrics.com_ping_done.load(Ordering::SeqCst);
     let t0 = Instant::now();
     let search = mysql
         .search_objects(
@@ -912,6 +940,7 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
         .unwrap();
     after_catalog_dur += t0.elapsed();
     assert_eq!(search.hits.len(), 1);
+    server.metrics.wait_for_release_ping(p, rtt).await;
     let after_catalog_ms = after_catalog_dur.as_secs_f64() * 1000.0;
     let after_catalog_prepares = server.metrics.com_stmt_prepare.load(Ordering::SeqCst);
     let after_catalog_rtts = server.metrics.com_query.load(Ordering::SeqCst)
@@ -948,11 +977,15 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
         )
         .await
         .unwrap();
+    let p = fresh_before_srv
+        .metrics
+        .com_ping_done
+        .load(Ordering::SeqCst);
     let _ = sqlx::raw_sql("SELECT VERSION()")
         .fetch_one(&fb_pool)
         .await
         .unwrap();
-    tokio::time::sleep(settle).await;
+    fresh_before_srv.metrics.wait_for_release_ping(p, rtt).await;
     let fb_conns_before = fresh_before_srv
         .metrics
         .total_connections
@@ -991,8 +1024,9 @@ async fn bench_r2_connections_and_dbviewer_40ms_rtt() {
     let fresh_after_srv = MockMysqlServer::start(rtt).await;
     let fa_cfg = fresh_after_srv.cfg();
     let fa_driver = MysqlDriver::default();
+    let p = fresh_after_srv.metrics.com_ping_done.load(Ordering::SeqCst);
     let _ = fa_driver.schema_root(&fa_cfg).await.unwrap();
-    tokio::time::sleep(settle).await;
+    fresh_after_srv.metrics.wait_for_release_ping(p, rtt).await;
     let fa_conns_before = fresh_after_srv
         .metrics
         .total_connections

@@ -208,20 +208,30 @@ async fn read_table() -> Vec<Row> {
 /// [`read_table`] for a poll, shared by every busy session behind a
 /// singleflight async mutex: concurrent busy threads that miss together wait
 /// on one refresh instead of racing N parallel reads. A table younger than
-/// [`POLL`] is reused; the read before a kill is always fresh.
-async fn polled_table() -> Arc<Vec<Row>> {
+/// [`POLL`] (and captured no earlier than `min_started_at`, if supplied) is
+/// reused; the read before a kill is always fresh.
+async fn polled_table_since(min_started_at: Option<Instant>) -> Arc<Vec<Row>> {
     type Last = tokio::sync::Mutex<Option<(Instant, Arc<Vec<Row>>)>>;
     static LAST: OnceLock<Last> = OnceLock::new();
     let mut guard = LAST
         .get_or_init(|| tokio::sync::Mutex::new(None))
         .lock()
         .await;
-    if let Some((_, rows)) = guard.as_ref().filter(|(at, _)| at.elapsed() < POLL) {
+    if let Some((_, rows)) = guard
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < POLL && min_started_at.is_none_or(|min| *at >= min))
+    {
         return Arc::clone(rows);
     }
+    let started_at = Instant::now();
     let rows = Arc::new(read_table().await);
-    *guard = Some((Instant::now(), Arc::clone(&rows)));
+    *guard = Some((started_at, Arc::clone(&rows)));
     rows
+}
+
+#[cfg(test)]
+async fn polled_table() -> Arc<Vec<Row>> {
+    polled_table_since(None).await
 }
 
 /// The CLI's recorded tree.
@@ -305,19 +315,22 @@ pub(super) fn watch(
                     _ = tokio::time::sleep(POLL) => {}
                     _ = &mut ended => {}
                 }
-                let (alive, busy, seq) = {
+                let (alive, busy, seq, activity_at) = {
                     let st = live.lock();
                     let alive = st.proc.as_ref().is_some_and(|p| p.epoch == epoch);
                     let busy = st.turn.is_some() || !st.session.background_tasks.is_empty();
-                    (alive, busy, st.next_seq)
+                    (alive, busy, st.next_seq, st.last_runtime_activity)
                 };
                 if !alive {
                     break;
                 }
                 // Busy, or anything happened since the last tick (a turn that
                 // started and ended between two ticks may have left a job).
+                // Require a snapshot taken at or after the latest activity so
+                // another session's earlier cached `ps` cannot hide a newly
+                // spawned background job.
                 if busy || last_seq != Some(seq) {
-                    tracker.refresh(&polled_table().await, pid);
+                    tracker.refresh(&polled_table_since(Some(activity_at)).await, pid);
                 }
                 last_seq = Some(seq);
             }

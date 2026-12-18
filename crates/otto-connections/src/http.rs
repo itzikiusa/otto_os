@@ -1023,6 +1023,21 @@ async fn sftp_rename(
 /// Max bytes returned by the SFTP text viewer (1 MiB).
 const SFTP_READ_CAP: u64 = 1024 * 1024;
 
+/// Create an owner-only (`0o700` on Unix) RAII temp directory for SFTP reads.
+///
+/// `tempfile >= 3.27` uses `0o777 & !umask` (`0o755` on typical Linux runners)
+/// unless permissions are explicitly set on the builder.
+fn create_sftp_read_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("otto-sftp-read-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 /// GET /connections/{id}/sftp/read?path= — Connections:View. Downloads (at
 /// most a cap-sized prefix) to a temp file, reads up to the cap, returns text +
 /// a truncated flag.
@@ -1041,12 +1056,10 @@ async fn sftp_read(
 
     // Download to a private (0700) RAII temp directory so request cancellation
     // or timeout always cleans up the downloaded file on Drop.
-    let tmp_dir = tokio::task::spawn_blocking(|| {
-        tempfile::Builder::new().prefix("otto-sftp-read-").tempdir()
-    })
-    .await
-    .map_err(|e| ApiErr(Error::Internal(format!("create temp dir: {e}"))))?
-    .map_err(|e| ApiErr(Error::Internal(format!("create temp dir: {e}"))))?;
+    let tmp_dir = tokio::task::spawn_blocking(create_sftp_read_tempdir)
+        .await
+        .map_err(|e| ApiErr(Error::Internal(format!("create temp dir: {e}"))))?
+        .map_err(|e| ApiErr(Error::Internal(format!("create temp dir: {e}"))))?;
     let tmp_file = tmp_dir.path().join("file");
     let tmp_str = tmp_file.to_string_lossy().into_owned();
 
@@ -1477,10 +1490,7 @@ mod tests {
     async fn sftp_read_tempdir_is_0700_and_cleaned_up_on_drop() {
         use std::os::unix::fs::PermissionsExt;
 
-        let tmp = tempfile::Builder::new()
-            .prefix("otto-sftp-read-")
-            .tempdir()
-            .unwrap();
+        let tmp = create_sftp_read_tempdir().unwrap();
         let path = tmp.path().to_path_buf();
         let file = path.join("file");
         tokio::fs::write(&file, b"secret remote file")

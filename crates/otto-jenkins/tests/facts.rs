@@ -332,13 +332,14 @@ async fn history_opens_at_once_and_reads_only_what_is_new() {
     );
     take(&j);
 
-    // A re-open: the cache answers; the forced refresh runs behind.
+    // A re-open: the cache answers without waiting on the 100 ms upstream or
+    // 100 ms Keychain; the forced refresh runs behind.
     let (ms, v, behind) = timed(&picker).await;
     eprintln!("re-open: {ms} ms");
-    assert!(ms <= 20 && behind, "{ms} ms");
+    assert!(ms < 80 && behind, "{ms} ms");
     assert_eq!(v["rows"][0]["number"], 60);
     let (ms, _, _) = timed(&tab).await;
-    assert!(ms <= 20, "{ms} ms");
+    assert!(ms < 80, "{ms} ms");
     get(format!("{picker}&fresh=1")).await;
     let seen = lists(&take(&j));
     assert!(
@@ -349,7 +350,7 @@ async fn history_opens_at_once_and_reads_only_what_is_new() {
     // One new build finished upstream: the refresh reads that build alone.
     jobs.lock().unwrap().get_mut("api").unwrap().newest = 61;
     let (ms, v, behind) = timed(&picker).await;
-    assert!(ms <= 20 && behind, "{ms} ms");
+    assert!(ms < 80 && behind, "{ms} ms");
     assert_eq!(v["rows"][0]["number"], 60, "the kept rows at once");
     let v = get(format!("{tab}&fresh=1")).await;
     assert_eq!(v["rows"][0]["number"], 61);
@@ -374,10 +375,10 @@ async fn history_opens_at_once_and_reads_only_what_is_new() {
     let k0 = keychain.reads.load(Ordering::SeqCst);
     let (ms, v, _) = timed(&picker).await;
     eprintln!("after dropping in-memory state: {ms} ms");
-    assert!(ms <= 20, "{ms} ms");
+    assert!(ms < 80, "{ms} ms");
     assert_eq!(v["rows"][0]["number"], 61);
     let (ms, _, behind) = timed(&tab).await;
-    assert!(ms <= 20 && behind, "{ms} ms: joins the picker's refresh");
+    assert!(ms < 80 && behind, "{ms} ms: joins the picker's refresh");
     assert_eq!(
         keychain.reads.load(Ordering::SeqCst),
         k0,

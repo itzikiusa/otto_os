@@ -2904,11 +2904,28 @@ async fn closing_a_claude_session_stops_jobs_it_moved_out_of_its_group() {
         .trim()
         .parse()
         .unwrap();
-    // SAFETY: signal 0 only checks that the pid exists.
-    let alive = || unsafe { libc::kill(pid, 0) } == 0;
+    // SAFETY: signal 0 only checks that the pid exists; on Linux a killed but
+    // not-yet-reaped child lingers as zombie (`State: Z`) where kill(pid, 0)
+    // still returns 0, so treat zombies as dead.
+    let alive = || {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            if status
+                .lines()
+                .any(|l| l.starts_with("State:") && l.contains("\tZ"))
+            {
+                return false;
+            }
+        }
+        true
+    };
     assert!(alive(), "the job runs");
-    // Let a poll record the tree, then close.
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // Give `descendants::watch` (`POLL = 2500ms`) plus a Linux `ps` subprocess
+    // comfortable headroom to record the escaped job before closing.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
     rt.close(&s.id).await.unwrap();
     let deadline = std::time::Instant::now() + WAIT;
     while alive() {
