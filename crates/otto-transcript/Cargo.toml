@@ -24,10 +24,10 @@ tracing.workspace = true
 sha1 = "0.11.0"
 # Usage dedup set: one 16-byte xxh3-128 hash per response key in an ordered
 # set (FIFO eviction) — both already in the lockfile.
-indexmap = "2.14.2"
-xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
+indexmap = "2.15.0"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 # SIMD newline/substring scanning for JSONL line slicing, LineIndex and Codex prescan.
-memchr = "2.8.3"
+memchr = "2.8.4"
 
 [dev-dependencies]
 tempfile.workspace = true

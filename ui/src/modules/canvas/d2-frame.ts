@@ -4,7 +4,7 @@
 // Only trusted, pinned package code is evaluated; diagram source is data.
 import type { D2Api } from './d2';
 
-export async function createD2Frame(source: string, wasm: ArrayBuffer): Promise<D2Api> {
+export async function createD2Frame(source: string, wasm: ArrayBuffer | string): Promise<D2Api> {
   const frame = document.createElement('iframe');
   frame.hidden = true;
   frame.tabIndex = -1;
@@ -48,7 +48,9 @@ export async function createD2Frame(source: string, wasm: ArrayBuffer): Promise<
     // unsafe-eval policy; no inline/blob scripts or broader frame permissions.
     const scoped = source.replace('export let BrotliDecode', 'let BrotliDecode')
       .replace('export function setupMessageHandler', 'function setupMessageHandler')
-      .replace('setupMessageHandler(false, self, initWasmBrowser);', 'setupMessageHandler(false, port, initWasmBrowser);');
+      .replace('export{bw as setupMessageHandler};', '')
+      .replace('setupMessageHandler(false, self, initWasmBrowser);', 'setupMessageHandler(false, port, initWasmBrowser);')
+      .replace('bw(!1,self,', 'bw(!1,port,');
     realm.Function('port', scoped)(ports.port2);
     await request('init', { wasm, wasmExecContent: null, wasmExecUrl: null });
   } catch (error) {

@@ -85,7 +85,9 @@ function cssCtor(name: string): CssCtor | null {
   return typeof c === 'function' ? (c as CssCtor) : null;
 }
 
-function declsOf(style: CSSStyleDeclaration): CssDecl[] {
+function declsOf(
+  style: Pick<CSSStyleDeclaration, 'length' | 'item' | 'getPropertyValue' | 'getPropertyPriority'>,
+): CssDecl[] {
   const out: CssDecl[] = [];
   for (let i = 0; i < style.length; i++) {
     const name = style.item(i);

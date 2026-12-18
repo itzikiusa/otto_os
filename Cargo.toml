@@ -129,34 +129,34 @@ otto-storage = { path = "crates/otto-storage" }
 
 # Tree-sitter repo map (otto-context). A coherent grammar set pinned to one
 # tree-sitter ABI; `ignore` walks the repo honoring .gitignore.
-tree-sitter = "0.27.1"
+tree-sitter = "0.27.3"
 tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23.2"
 tree-sitter-javascript = "0.25.0"
 tree-sitter-python = "0.25.0"
 tree-sitter-go = "0.25.0"
 tree-sitter-java = "0.23.5"
-tree-sitter-c-sharp = "0.23.5"
+tree-sitter-c-sharp = "0.25.0"
 tree-sitter-c = "0.24.2"
 tree-sitter-cpp = "0.23.4"
-ignore = "0.4.34"
+ignore = "0.4.35"
 
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.2", features = ["full"] }
 axum = { version = "0.8.9", features = ["ws", "macros"] }
 tower-http = { version = "0.7.1", features = ["cors", "trace"] }
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "chrono", "json"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-chrono = { version = "0.4.45", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+chrono = { version = "0.4.46", features = ["serde"] }
 thiserror = "2.0.21"
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 ulid = "3.0.0"
-uuid = { version = "1.29.0", features = ["v4"] }
+uuid = { version = "1.29.3", features = ["v4"] }
 argon2 = "0.6.0"
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 # YAML frontmatter (Vault v3 / OKF). Already in the lockfile via otto-swarm.
 serde_yaml = "0.9.34"
-rand = "0.10.3"
+rand = "0.10.5"
 hex = "0.4.3"
 base64 = "0.23.1"
 keyring = "4.2.0"
@@ -164,38 +164,38 @@ keyring = "4.2.0"
 # lockfile via rustls; reused instead of adding a second AEAD crate.
 ring = "0.17.14"
 portable-pty = "0.9.0"
-bytes = "1.12.1"
-flate2 = "1.1.10"
-encoding_rs = "0.8.35"
+bytes = "1.12.2"
+flate2 = "1.1.11"
+encoding_rs = "0.8.44"
 dashmap = "6.2.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "multipart", "stream", "cookies", "socks", "query", "form", "gzip", "brotli", "deflate"] }
 async-trait = "0.1.92"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-tracing-appender = "0.2.5"
-rust-embed = { version = "8.13.0", features = ["interpolate-folder-path"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+tracing-appender = "0.2.6"
+rust-embed = { version = "8.14.0", features = ["interpolate-folder-path"] }
 mime_guess = "2.0.5"
 rustix = { version = "1.1.6", features = ["fs"] }
 futures-util = "0.3.34"
-tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 tempfile = "3.27.0"
 shell-words = "1.1.1"
 vt100 = "0.18.1"
-dirs = "6.0.0"
+dirs = "7.0.0"
 protox = "0.10.0"
-prost = "0.14.4"
+prost = "0.14.6"
 prost-reflect = { version = "0.16.5", features = ["serde"] }
-prost-types = "0.14.4"
+prost-types = "0.14.6"
 # `tls-native-roots`: gRPC trusts the OS store (corporate / internal CAs) like
 # reqwest's platform verifier does for REST, with the bundled Mozilla roots on top.
-tonic = { version = "0.14.9", features = ["tls-ring", "tls-native-roots", "tls-webpki-roots"] }
+tonic = { version = "0.14.11", features = ["tls-ring", "tls-native-roots", "tls-webpki-roots"] }
 reqwest_cookie_store = "0.10.0"
 # Message Brokers (Kafka) — librdkafka statically built (cmake); macOS enables
 # `ssl-vendored` in crates/otto-brokers/Cargo.toml so the standalone .dmg needs
 # no system OpenSSL, while Linux links the runner's libssl-dev instead of
 # compiling OpenSSL 3.x from source.
-rdkafka = { version = "0.39.0", default-features = false, features = ["cmake-build", "ssl", "libz", "zstd", "tokio"] }
-apache-avro = "0.22.0"
+rdkafka = { version = "0.40.0", default-features = false, features = ["cmake-build", "ssl", "libz", "zstd", "tokio"] }
+apache-avro = "0.23.0"
 
 # No debug info anywhere in dev/test builds: nobody here runs a debugger, and
 # on macOS debuginfo is kept in each crate's object files next to the binary
@@ -387,8 +387,3 @@ sqlx-sqlite = { path = "vendor/sqlx-sqlite" }
 
 # Permit native ClickHouse startup under server-enforced readonly=1 profiles.
 klickhouse = { path = "vendor/klickhouse" }
-
-# zstd 0.14: the zstd/zstd-safe 0.13/7.x RUSTSEC-2026-0391/0398/0403 fixes
-# (and the unsound-API notices) exist only in zstd 0.14 / zstd-safe 8.2, and
-# mongodb 3.9.1 (latest) still pins zstd 0.13. See vendor/mongodb/README-OTTO.md.
-mongodb = { path = "vendor/mongodb" }

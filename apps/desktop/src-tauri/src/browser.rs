@@ -74,7 +74,7 @@ fn with_browser_store<R: tauri::Runtime>(
     builder: tauri::webview::WebviewBuilder<R>,
 ) -> tauri::webview::WebviewBuilder<R> {
     if own_data_store() {
-        builder.data_store_identifier(BROWSER_DATA_STORE)
+        builder.profile_identifier(BROWSER_DATA_STORE)
     } else {
         builder
     }

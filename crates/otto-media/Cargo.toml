@@ -31,9 +31,9 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-http-body-util = "0.1"
+http-body-util = "0.1.5"
 # The MCP media tools' self-calls are checked against this router.
 otto-mcp.workspace = true
 # The planner's scratch dir is checked against the real session-cwd guard.
 otto-sandbox.workspace = true
-tower = { version = "0.5", features = ["util"] }
+tower = { version = "0.5.3", features = ["util"] }

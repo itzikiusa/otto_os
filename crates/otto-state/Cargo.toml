@@ -14,7 +14,7 @@ otto-core.workspace = true
 sqlx.workspace = true
 # Same version sqlx-sqlite already pins: used only by `db::template` to restore
 # a pre-migrated schema image into empty in-memory test DBs via sqlite3_backup.
-libsqlite3-sys = { version = "0.39.1", default-features = false }
+libsqlite3-sys = { version = "0.41.0", default-features = false }
 serde.workspace = true
 # raw_value: node detail finds its node without building every node's Value.
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -30,9 +30,9 @@ futures-util.workspace = true
 # Writer waits (`DbPool::begin` / `acquire`) are `sqlite.writer` spans.
 otto-telemetry.workspace = true
 base64.workspace = true
-regex = "1.13"
+regex = "1.13.2"
 serde_yaml.workspace = true
-url = "2.5"
+url = "2.5.9"
 
 [dev-dependencies]
 tempfile = { workspace = true }

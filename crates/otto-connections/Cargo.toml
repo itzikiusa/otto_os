@@ -24,9 +24,9 @@ shell-words = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
 # Read-only XML parser for importing MySQL Workbench / DataGrip configs.
-roxmltree = "0.21.2"
+roxmltree = "0.21.3"
 # Navicat .ncx passwords are AES-128-CBC with a fixed public key (already in the lockfile via keyring).
-aes = "0.9.3"
+aes = "0.9.4"
 cbc = "0.2.1"
 hex = { workspace = true }
 tempfile = { workspace = true }

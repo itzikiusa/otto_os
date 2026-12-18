@@ -72,7 +72,7 @@ async function load(): Promise<D2Api> {
       } catch (error) {
         api.worker?.terminate();
         if (!(error instanceof Error) || !/maximum call stack size exceeded|out of stack space/i.test(error.message)) throw error;
-        const assets = (m as unknown as { ottoD2Assets: () => Promise<{ source: string; wasm: ArrayBuffer }> }).ottoD2Assets;
+        const assets = (m as unknown as { ottoD2Assets: () => Promise<{ source: string; wasm: ArrayBuffer | string }> }).ottoD2Assets;
         const [{ createD2Frame }, runtime] = await Promise.all([import('./d2-frame'), assets()]);
         api = await createD2Frame(runtime.source, runtime.wasm);
       }

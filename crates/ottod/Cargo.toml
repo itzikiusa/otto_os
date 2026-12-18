@@ -56,10 +56,10 @@ rustix = { workspace = true, features = ["process"] }
 # the crypto provider explicitly (both ring + aws-lc are compiled in this tree,
 # so the default is ambiguous and would panic). `rcgen` mints a persisted
 # self-signed cert on first use so the listener works out of the box.
-axum-server = { version = "0.8.0", default-features = false, features = ["tls-rustls-no-provider"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
+axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring"] }
 rustls-pemfile = "2.2.0"
-rcgen = "0.14.10"
-libc = "0.2"
+rcgen = "0.14.12"
+libc = "0.2.191"
 x509-parser = { version = "0.18.1", features = ["verify"] }
-sha2 = "0.11.1"
+sha2 = "0.11.3"

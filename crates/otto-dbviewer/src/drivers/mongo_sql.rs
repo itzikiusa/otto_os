@@ -333,10 +333,11 @@ fn expr_to_filter(expr: &Expr, ctx: &Ctx) -> Result<J> {
         },
         Expr::IsNull(inner) => Ok(json!({ field_path(inner, ctx)?: J::Null })),
         Expr::IsNotNull(inner) => Ok(json!({ field_path(inner, ctx)?: { "$ne": J::Null } })),
-        Expr::InList {
+        Expr::In {
             expr,
-            list,
+            target: sqlparser::ast::InTarget::List(list),
             negated,
+            ..
         } => {
             let vals: Result<Vec<J>> = list.iter().map(expr_to_json).collect();
             let key = if *negated { "$nin" } else { "$in" };

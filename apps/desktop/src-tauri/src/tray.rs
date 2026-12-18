@@ -239,8 +239,7 @@ pub fn show_keep_awake(app: &AppHandle, rebuild_menu: bool) {
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon(Glyph::Idle))
-        .icon_as_template(true)
+        .icon_templated(icon(Glyph::Idle))
         .tooltip("Otto")
         .menu(&menu(app)?)
         // Left click = popover; the menu is the right-click affordance.
@@ -277,12 +276,15 @@ fn set_glyph(app: &AppHandle, glyph: Glyph, tooltip: &str) {
     if tooltip_changed && tray.set_tooltip(Some(tooltip)).is_ok() {
         cur.tooltip = Some(tooltip.to_string());
     }
-    if glyph_changed
-        && tray
-            .set_icon_with_as_template(Some(icon(glyph)), glyph != Glyph::NeedsYou)
-            .is_ok()
-    {
-        cur.glyph = Some(glyph);
+    if glyph_changed {
+        let icon_res = if glyph != Glyph::NeedsYou {
+            tray.set_icon_templated(Some(icon(glyph)))
+        } else {
+            tray.set_icon(Some(icon(glyph)))
+        };
+        if icon_res.is_ok() {
+            cur.glyph = Some(glyph);
+        }
     }
 }
 

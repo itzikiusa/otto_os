@@ -19,17 +19,18 @@
     "verify:frames": "python3 studio-v2/scripts/verify-frames.py"
   },
   "dependencies": {
-    "@remotion/cli": "4.0.540",
+    "@remotion/cli": "4.0.550",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "remotion": "4.0.540"
+    "remotion": "4.0.550"
   },
   "devDependencies": {
-    "@types/react": "19.3.0",
-    "typescript": "7.0.2"
+    "@types/react": "19.3.4",
+    "typescript": "7.1.2"
   },
   "overrides": {
-    "ws": "8.23.0"
+    "ws": "8.23.3",
+    "semver": "7.8.6"
   },
   "engines": {
     "node": ">=26.10.0"

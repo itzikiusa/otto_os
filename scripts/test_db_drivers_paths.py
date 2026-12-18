@@ -70,14 +70,14 @@ def check(text: str, dirs: set[str]) -> list[str]:
 class DbDriversPathsTest(unittest.TestCase):
     def test_repo_workflow_covers_the_driver_closure(self):
         dirs = driver_dirs()
-        # The three dbx-pass2 #205 found missing: two vendored drivers and the SSH tunnel.
-        self.assertTrue({"vendor/sqlx-mysql", "vendor/mongodb", "crates/otto-ssh"} <= dirs, dirs)
+        # The dbx-pass2 #205 regression guard: vendored drivers and the SSH tunnel.
+        self.assertTrue({"vendor/sqlx-mysql", "vendor/klickhouse", "crates/otto-ssh"} <= dirs, dirs)
         self.assertEqual(check(WORKFLOW.read_text(), dirs), [])
 
     def test_a_missing_path_fails(self):
         text = WORKFLOW.read_text()
-        errs = check(text.replace("      - 'vendor/mongodb/**'\n", "", 1), driver_dirs())
-        self.assertTrue(any("pull_request paths miss: vendor/mongodb/**" in e for e in errs), errs)
+        errs = check(text.replace("      - 'vendor/klickhouse/**'\n", "", 1), driver_dirs())
+        self.assertTrue(any("pull_request paths miss: vendor/klickhouse/**" in e for e in errs), errs)
         self.assertFalse(any("push paths" in e for e in errs), errs)
 
     def test_a_cache_key_without_a_crate_fails(self):

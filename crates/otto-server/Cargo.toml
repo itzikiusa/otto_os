@@ -29,7 +29,7 @@ test-util = ["otto-channels/test-util", "otto-agent-protocol/test-util"]
 
 [dependencies]
 hex = { workspace = true }
-regex = "1.13"
+regex = "1.13.2"
 tokio-util = { version = "0.7.20", features = ["io"] }
 tempfile.workspace = true
 rustix = { workspace = true, features = ["process"] }

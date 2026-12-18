@@ -16,7 +16,7 @@ reqwest.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
-memchr = "2"
+memchr = "2.8.4"
 chrono.workspace = true
 tracing.workspace = true
 tempfile.workspace = true
@@ -27,7 +27,7 @@ hex.workspace = true
 libc = "0.2.191"
 ignore.workspace = true
 git2 = { version = "=0.21.0", default-features = false, features = ["vendored-libgit2"] }
-notify = { version = "8.2.1", default-features = false, features = ["macos_fsevent"] }
+notify = { version = "9.0.0", default-features = false, features = ["macos_fsevent"] }
 
 [dev-dependencies]
 sqlx.workspace = true

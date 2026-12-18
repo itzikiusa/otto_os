@@ -537,6 +537,7 @@ fn parse_bootstrap(bootstrap: &str) -> Vec<(String, u16)> {
 /// webpki roots (Amazon's CA, so MSK certs validate); when `skip_verify` is set,
 /// installs the no-op verifier (chain/hostname unchecked, signatures still are).
 fn build_tls(skip_verify: bool) -> Result<TlsConnector> {
+    #[allow(deprecated)] // Workspace pins rustls's `ring` provider.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -564,9 +565,9 @@ struct NoVerifier {
 
 impl NoVerifier {
     fn new() -> Self {
-        Self {
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
-        }
+        #[allow(deprecated)] // Workspace pins rustls's `ring` provider.
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        Self { provider }
     }
 }
 

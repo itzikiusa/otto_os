@@ -105,7 +105,7 @@ pub async fn forget_remote_profile(
     validate_caller(&webview)?;
     let (url, pin) = pairing(&origin, &fingerprint)?;
     let id = profile_id(&url, &pin, Some(&profile))?.ok_or(PREPARE)?;
-    app.remove_data_store(id)
+    app.remove_profile(id)
         .await
         .map_err(|_| "Close the computer’s open views and try forgetting sign-in again.".to_owned())
 }
@@ -239,7 +239,7 @@ async fn open_window(
             }
         });
     let window = match store {
-        Some(id) => builder.data_store_identifier(id),
+        Some(id) => builder.profile_identifier(id),
         None => builder.incognito(true),
     }
     .build()

@@ -248,6 +248,7 @@ async fn configure(
     mut addresses: Vec<Ipv4Addr>,
 ) -> Result<NetworkTls, String> {
     // Both ring and aws-lc-rs are linked, so install a default explicitly.
+    #[allow(deprecated)] // Workspace pins rustls's `ring` provider.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let leaf = rustls_pemfile::certs(&mut cert.as_slice())
         .next()
@@ -299,12 +300,11 @@ mod tests {
         // would, including exact IP SAN matching. No network connection.
         let mut roots = RootCertStore::empty();
         roots.add(der.clone()).unwrap();
-        let verifier = WebPkiServerVerifier::builder_with_provider(
-            roots.into(),
-            rustls::crypto::ring::default_provider().into(),
-        )
-        .build()
-        .unwrap();
+        #[allow(deprecated)] // Workspace pins rustls's `ring` provider.
+        let provider = rustls::crypto::ring::default_provider().into();
+        let verifier = WebPkiServerVerifier::builder_with_provider(roots.into(), provider)
+            .build()
+            .unwrap();
         let check = |name: &str| {
             verifier.verify_server_cert(
                 &der,

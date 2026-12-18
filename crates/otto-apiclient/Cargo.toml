@@ -27,7 +27,7 @@ sha2.workspace = true
 hex.workspace = true
 tempfile.workspace = true
 # `Uri` / `PathAndQuery` — the same `http` 1.x that tonic and axum resolve.
-http = "1.5.0"
+http = "1.6.0"
 protox.workspace = true
 prost.workspace = true
 prost-reflect.workspace = true
@@ -35,7 +35,7 @@ prost-types.workspace = true
 tonic.workspace = true
 boa_engine = "0.22.0"
 # `matches` assertions in `rest` (same version otto-server pins).
-regex = "1.13"
+regex = "1.13.2"
 # Basic-auth decoding in `rest`'s curl parser.
 base64.workspace = true
 libc = "0.2.191"
@@ -55,9 +55,9 @@ tracing.workspace = true
 sqlx.workspace = true
 # The gRPC endpoint test builds a TLS config, which needs the process-level
 # rustls provider `ottod` installs at startup. Same version/feature ottod pins.
-rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring"] }
 # The gRPC channel-reuse test (perf N5) dials a minimal h2c server. Same
 # version tonic/hyper already resolve.
-h2 = "0.4.20"
+h2 = "0.4.21"
 # The compressed-response test gzips its reply body.
 flate2.workspace = true
