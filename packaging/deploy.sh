@@ -519,18 +519,17 @@ echo "done."
 }
 
 # ---- single-deploy lock ---------------------------------------------------
-# mkdir is atomic. `$LOCK_DIR/pid` holds "<pid> <process start time>": a lock
-# whose pid is dead — or alive but started at another time (a reused pid) — is
-# stale. A stale lock is renamed aside (atomic) and the rename re-checked, so
-# two deploys that both saw it stale can't both take it. The build foreground
-# hands the lock to the detached finish job by passing its own pid as
-# OTTO_DEPLOY_LOCK_HANDOFF; that job then takes the lock over.
+# The durable owner stamp (pid and process start time) survives handoff to
+# launchd. A dead or reused pid is stale. OTTO_DEPLOY_LOCK_HANDOFF lets the
+# detached finish job take over from the foreground build.
 LOCK_HELD=0
 proc_start() { ps -p "$1" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 lock_holder_alive() {
+    local actual
     [[ -n "$1" ]] && kill -0 "$1" 2>/dev/null || return 1
     [[ -z "$2" ]] && return 0          # a lock written before start times were recorded
-    [[ "$(proc_start "$1")" == "$2" ]]
+    actual="$(proc_start "$1")" || return 0   # a failed lookup cannot prove PID reuse
+    [[ -z "$actual" || "$actual" == "$2" ]]
 }
 lock_dir_age() {
     local target="${1:-$LOCK_DIR}" m
@@ -542,97 +541,64 @@ lock_dir_age() {
     [[ "$m" =~ ^[0-9]+$ ]] || { echo 0; return; }
     echo $(( $(date +%s) - m ))
 }
-lock_acquire() {
-    local holder start moved stale sweep_holder sweep_start sweep_stale sweep_lock="$LOCK_DIR.sweep" sweep_held=0 tries=0
-    local my_stamp="$$ $(proc_start $$)"
-    mkdir -p "$(dirname "$LOCK_DIR")"
-    while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-        holder=""; start=""
-        read -r holder start 2>/dev/null < "$LOCK_DIR/pid" || true
-        if [[ -n "$holder" && "$holder" == "${OTTO_DEPLOY_LOCK_HANDOFF:-}" ]]; then
-            break   # handed to us by the build foreground
+# Serialize the short read/check/publish transaction on a stable inode. The
+# script already uses system Python on macOS, where there is no flock CLI.
+# The shell holds fd 9 until the function returns, including after Python exits.
+# Never unlink the guard. Renaming a stale guard lets two contenders lock
+# different inodes. The kernel drops this lock even on a crash.
+with_deploy_guard() {
+    /usr/bin/python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' || return 1
+    "$@"
+} 9>>"$LOCK_DIR.guard"
+
+claim_deploy_lock() {
+    local holder="" start="" mine sweep="$LOCK_DIR.sweep"
+    mine="$(proc_start "$$")" && [[ -n "$mine" ]] || return 1
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        [[ -d "$LOCK_DIR" && ! -L "$LOCK_DIR" ]] || { fail_verify "cannot create $LOCK_DIR"; return 1; }
+        if [[ -e "$LOCK_DIR/pid" ]]; then
+            [[ -f "$LOCK_DIR/pid" && ! -L "$LOCK_DIR/pid" ]] || return 1
+            read -r holder start < "$LOCK_DIR/pid" || true
         fi
-        if [[ -z "$holder" && "$(lock_dir_age "$LOCK_DIR")" -lt 10 ]]; then
-            [[ "$sweep_held" == 1 ]] && command rm -rf "$sweep_lock"
-            fail_verify "another deploy is taking the lock right now — see packaging/deploy.sh --status"
-            return 1
-        fi
-        if lock_holder_alive "$holder" "$start"; then
-            [[ "$sweep_held" == 1 ]] && command rm -rf "$sweep_lock"
-            fail_verify "another deploy is running (pid $holder) — see packaging/deploy.sh --status"
-            return 1
-        fi
-        tries=$((tries + 1))
-        if [[ $tries -gt 3 ]]; then
-            [[ "$sweep_held" == 1 ]] && command rm -rf "$sweep_lock"
-            fail_verify "could not take over the stale deploy lock $LOCK_DIR"; return 1
-        fi
-        if [[ "$sweep_held" == 0 ]]; then
-            if ! mkdir "$sweep_lock" 2>/dev/null; then
-                sweep_holder=""; sweep_start=""
-                read -r sweep_holder sweep_start 2>/dev/null < "$sweep_lock/pid" || true
-                if lock_holder_alive "$sweep_holder" "$sweep_start" || [[ "$(lock_dir_age "$sweep_lock")" -lt 10 ]]; then
-                    fail_verify "another deploy is taking the lock right now — see packaging/deploy.sh --status"
-                    return 1
-                fi
-                sweep_stale="$sweep_lock.stale.$$"
-                command rm -rf "$sweep_stale"
-                if ! mv "$sweep_lock" "$sweep_stale" 2>/dev/null; then
-                    fail_verify "another deploy is taking the lock right now — see packaging/deploy.sh --status"
-                    return 1
-                fi
-                command rm -rf "$sweep_stale"
-                mkdir "$sweep_lock" 2>/dev/null || {
-                    fail_verify "another deploy is taking the lock right now — see packaging/deploy.sh --status"
-                    return 1
-                }
-            fi
-            printf '%s\n' "$my_stamp" > "$sweep_lock/.pid.$$" && mv -f "$sweep_lock/.pid.$$" "$sweep_lock/pid"
-            sweep_held=1
-            # Re-check under the sweep mutex in case another deploy just replaced it.
-            holder=""; start=""
-            read -r holder start 2>/dev/null < "$LOCK_DIR/pid" || true
-            if [[ -z "$holder" && -d "$LOCK_DIR" && "$(lock_dir_age "$LOCK_DIR")" -lt 10 ]]; then
-                command rm -rf "$sweep_lock"
+        if [[ -z "$holder" || "$holder" != "${OTTO_DEPLOY_LOCK_HANDOFF:-}" ]]; then
+            if [[ -z "$holder" && "$(lock_dir_age)" -lt 10 ]]; then
                 fail_verify "another deploy is taking the lock right now — see packaging/deploy.sh --status"
                 return 1
             fi
             if lock_holder_alive "$holder" "$start"; then
-                command rm -rf "$sweep_lock"
                 fail_verify "another deploy is running (pid $holder) — see packaging/deploy.sh --status"
                 return 1
             fi
-        fi
-        if [[ -d "$LOCK_DIR" ]]; then
-            echo "    sweeping stale deploy lock (pid ${holder:-?} is gone)"
-            stale="$LOCK_DIR.stale.$$"
-            command rm -rf "$stale"
-            if mv "$LOCK_DIR" "$stale" 2>/dev/null; then
-                moved=""
-                read -r moved _ 2>/dev/null < "$stale/pid" || true
-                if [[ "$moved" != "$holder" ]]; then
-                    mv "$stale" "$LOCK_DIR" 2>/dev/null || true
-                    command rm -rf "$sweep_lock"
-                    fail_verify "another deploy took the lock (pid ${moved:-?}) — see packaging/deploy.sh --status"
+            # An older deploy.sh may still be recovering the previous lock.
+            if [[ -d "$sweep" ]]; then
+                local owner="" since=""
+                read -r owner since 2>/dev/null < "$sweep/pid" || true
+                if lock_holder_alive "$owner" "$since" || [[ "$(lock_dir_age "$sweep")" -lt 10 ]]; then
+                    fail_verify "another deploy is taking the lock right now — see packaging/deploy.sh --status"
                     return 1
                 fi
-                command rm -rf "$stale"
-            else
-                command rm -rf "$sweep_lock"
-                fail_verify "another deploy took the lock right now — see packaging/deploy.sh --status"
-                return 1
             fi
+            echo "    sweeping stale deploy lock (pid ${holder:-?} is gone)"
         fi
-    done
-    printf '%s\n' "$my_stamp" > "$LOCK_DIR/.pid.$$" && mv -f "$LOCK_DIR/.pid.$$" "$LOCK_DIR/pid"
-    [[ "$sweep_held" == 1 ]] && command rm -rf "$sweep_lock"
+    fi
+    # Replace just the owner stamp. Keep the directory in place throughout
+    # recovery and handoff, with no gap for a competing mkdir.
+    printf '%s %s\n' "$$" "$mine" > "$LOCK_DIR/.pid.$$" &&
+        mv -f "$LOCK_DIR/.pid.$$" "$LOCK_DIR/pid"
+}
+lock_acquire() {
+    mkdir -p "$(dirname "$LOCK_DIR")" || return 1
+    with_deploy_guard claim_deploy_lock || return 1
     LOCK_HELD=1
 }
-lock_release() {
+release_deploy_lock() {
     local holder=""
-    [[ "$LOCK_HELD" == 1 ]] || return 0
     read -r holder _ 2>/dev/null < "$LOCK_DIR/pid" || true
-    [[ "$holder" == "$$" ]] && rm -rf "$LOCK_DIR"
+    if [[ "$holder" == "$$" ]]; then rm -rf "$LOCK_DIR"; fi
+}
+lock_release() {
+    [[ "$LOCK_HELD" == 1 ]] || return 0
+    with_deploy_guard release_deploy_lock || return 1
     LOCK_HELD=0
 }
 

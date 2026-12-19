@@ -435,6 +435,38 @@ class DeployLock(unittest.TestCase):
         result = self.acquire()
         self.assertNotIn("ACQUIRED", result.stdout)
 
+    def test_owner_is_published_under_the_same_guard_as_stale_recovery(self):
+        # A second open must contend even after the helper that took flock
+        # exited. Check at the actual rename and again after acquisition.
+        self.write_lock(f"{os.getpid()} Thu Jan  1 00:00:00 2026\n")
+        result = self.acquire(body=r"""
+guard_state() {
+    /usr/bin/python3 -I - "$LOCK_DIR.guard" 9>&- <<'PY'
+import fcntl, sys
+with open(sys.argv[1], "a") as guard:
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("HELD")
+    else:
+        print("FREE")
+PY
+}
+mv() { guard_state; command mv "$@"; }
+lock_acquire && guard_state
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-2:], ["HELD", "FREE"])
+
+    def test_a_failed_owner_write_cannot_claim_the_lock(self):
+        result = self.acquire(body='mv() { return 1; }\nif lock_acquire; then echo ACQUIRED; fi\necho "$LOCK_HELD"')
+        self.assertEqual(result.stdout.strip(), "0", result.stderr)
+
+    def test_release_does_not_remove_a_handed_off_lock(self):
+        result = self.acquire(body='lock_acquire && echo "$PPID" > "$LOCK_DIR/pid" && lock_release')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.lock / "pid").read_text().strip(), str(os.getpid()))
+
     def test_two_deploys_racing_a_stale_lock_never_both_win(self):
         for _ in range(5):
             dead = subprocess.Popen(["/usr/bin/true"])
