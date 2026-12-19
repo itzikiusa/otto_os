@@ -98,6 +98,9 @@ export function loadSource(
       if (!(name in imports) && name === './queuedDrafts') {
         return loadSource(new URL('../src/modules/threads/runtime/queuedDrafts.ts', import.meta.url), {}, globals);
       }
+      if (path.pathname.endsWith('/runtime/runtimeThreads.svelte.ts') && !(name in imports) && name === './threadPrefs.svelte') {
+        return loadSource(new URL('./threadPrefs.svelte.ts', path), imports, globals, { relative: true }, cache);
+      }
       // The shared stale-response guard (lib/latest.ts) is pure TS: stores
       // that adopt it run the REAL helper unless a test overrides it.
       if (!(name in imports) && (name === '../latest' || name === './latest' || name === '../../lib/latest')) {

@@ -1,4 +1,4 @@
-import { test, expect, type Page, type TestInfo } from '@playwright/test';
+import { test, expect, type Page, type TestInfo } from './productTest';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx, seedWorkspace } from './seed';

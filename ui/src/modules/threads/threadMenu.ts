@@ -92,7 +92,7 @@ export function buildThreadMenu(s: Session): MenuItem[] {
     { label: 'Rename thread…', icon: 'edit', action: () => void promptRenameThread(s) },
     { label: threads.isPinned(id) ? 'Unpin thread' : 'Pin thread', icon: 'star', action: () => threads.togglePin(id) },
     ...(!shell ? [{ label: 'Copy recent messages', icon: 'copy' as const, action: () => void copyLegacyThreadTranscript(s) }] : []),
-    ...(!shell
+    ...(!shell && !s.meta?.terminal_thread
       ? [
           { label: 'Search conversation…', icon: 'search', hint: '⌘F', action: () => threads.requestSearch(id) },
           {

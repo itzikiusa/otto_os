@@ -63,34 +63,11 @@ pub const OPEN_PLACEMENTS: &[&str] = &["side", "window"];
 /// Daemon-side fallbacks a `read` command may run when no Otto window can.
 pub const HEADLESS: &[&str] = &["presence", "db_list_connections", "db_mcp_query"];
 
-/// The paneKeys a catalog entry may target: every sidebar module id
-/// (`ui/src/lib/sidebar.ts` `SIDEBAR_MODULES`, which `paneKey` mirrors), plus
-/// `shell` (any Otto document — navigation / state commands).
-pub const KNOWN_MODULES: &[&str] = &[
-    "shell",
-    "home",
-    "agents",
-    "threads",
-    "rooms",
-    "loops",
-    "workflows",
-    "scheduled-tasks",
-    "git",
-    "product",
-    "vault",
-    "ide",
-    "workbench",
-    "skills-eval",
-    "connections",
-    "aws",
-    "kubernetes",
-    "api",
-    "browser",
-    "mcp",
-    "insights",
-    "usage",
-    "settings",
-];
+// This projection validates routes only. The command catalog and the
+// authenticated host remain responsible for tools, risk and permissions.
+#[path = "ui_pages.rs"]
+mod ui_pages;
+pub use ui_pages::KNOWN_MODULES;
 
 /// One catalog entry (see the file's `$comment` for field semantics).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,7 +181,7 @@ fn risk_label(r: Risk) -> &'static str {
 
 /// Port of `paneKey` (`ui/src/lib/sidePane.ts`): the sidebar entry a hash
 /// route belongs to. `''` → agents, `plugin/<slug>` per plugin, the Database /
-/// Message Brokers views → connections, Design / Canvas → product, Personal
+/// Message Brokers views → connections, Canvas → design, Personal
 /// Agents → scheduled-tasks.
 pub fn pane_key(route: &str) -> String {
     let r = route.trim_start_matches('#').trim_start_matches('/');
@@ -213,11 +190,14 @@ pub fn pane_key(route: &str) -> String {
     match m {
         "" => "agents".into(),
         "plugin" => format!("plugin/{}", parts.next().unwrap_or("")),
-        "database" | "brokers" => "connections".into(),
-        "design" | "canvas" => "product".into(),
-        "personal-agents" => "scheduled-tasks".into(),
-        "workbench" => "ide".into(),
-        other => other.into(),
+        other => ui_pages::PANE_ALIASES
+            .iter()
+            .find_map(|&(from, to)| {
+                let tail = r.strip_prefix(from)?;
+                (tail.is_empty() || tail.starts_with(['/', '?'])).then_some(to)
+            })
+            .unwrap_or(other)
+            .into(),
     }
 }
 
@@ -885,14 +865,40 @@ mod tests {
     }
 
     #[test]
+    fn registered_pages_reference_known_features_and_command_panes() {
+        use otto_core::domain::Feature;
+        for &key in ui_pages::UI_FEATURES {
+            assert_eq!(Feature::parse(key).map(|f| f.as_str()), Some(key));
+        }
+        for &(from, to) in ui_pages::PANE_ALIASES {
+            assert_eq!(pane_key(&format!("#/{from}/doc?tab=1")), to);
+            assert_eq!(pane_key(&format!("{from}?tab=1")), to);
+        }
+        for private in [
+            "route-gate",
+            "plugin",
+            "plugin/example",
+            "snip",
+            "walkthroughs",
+        ] {
+            assert!(!KNOWN_MODULES.contains(&private));
+        }
+    }
+
+    #[test]
     fn pane_key_matches_the_ui() {
         assert_eq!(pane_key(""), "agents");
         assert_eq!(pane_key("#/"), "agents");
         assert_eq!(pane_key("database"), "connections");
         assert_eq!(pane_key("/database/x"), "connections");
         assert_eq!(pane_key("brokers"), "connections");
-        assert_eq!(pane_key("canvas/abc"), "product");
-        assert_eq!(pane_key("design/abc"), "product");
+        assert_eq!(pane_key("canvas/abc"), "design");
+        assert_eq!(pane_key("design/abc"), "design");
+        assert_eq!(pane_key("product/abc"), "product");
+        assert_eq!(pane_key("product/design/a/abc"), "design");
+        assert_eq!(pane_key("product/design-plan"), "product");
+        assert_eq!(pane_key("jenkins/job"), "ci");
+        assert_eq!(pane_key("jenkins2/job"), "jenkins2");
         assert_eq!(pane_key("personal-agents"), "scheduled-tasks");
         assert_eq!(pane_key("plugin/foo/bar"), "plugin/foo");
         assert_eq!(pane_key("git/repo?x=1"), "git");

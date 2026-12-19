@@ -60,7 +60,7 @@
       if (result.truncated) throw new Error('This file exceeds the 400 KiB remote preview limit. Choose a smaller file or open a copy on this device.');
       return result.content;
     }
-    const { invoke } = await import('@tauri-apps/api/core');
+    const { invoke } = await import('#desktop/core');
     return invoke<string>('browser_read_local_file', { address });
   }
 

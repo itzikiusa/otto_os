@@ -78,7 +78,7 @@ test('Updates is root-only and only in the desktop app (never the phone or the r
   const updates = findSection('updates')!;
   assert.equal(canOpenSection(updates, root), false, 'not in a plain browser');
   const g = globalThis as { window?: unknown };
-  g.window = { __TAURI_INTERNALS__: {} };
+  g.window = { __OTTO_DESKTOP__: {} };
   try {
     assert.equal(canOpenSection(updates, root), true);
     assert.equal(canOpenSection(updates, usersAdmin), false);

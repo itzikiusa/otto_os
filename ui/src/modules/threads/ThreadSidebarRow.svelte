@@ -71,9 +71,18 @@
       if (!rect) return;
       // Animating a distant result mounts and discards every intervening
       // screen of rows. Move directly there, keep short reveals smooth.
-      const area = threadScrollRoot(node)?.getBoundingClientRect();
-      const far = area && Math.max(rect.top - area.bottom, area.top - rect.bottom) > 2 * area.height;
-      node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: far ? 'auto' : scrollBehavior() });
+      // A row can remount as a reply arrives. scrollIntoView also pans
+      // the browser away from a zoomed composer while someone is typing.
+      const root = threadScrollRoot(node);
+      if (!root) return;
+      // A pending reveal can run one frame after Home/End has already
+      // moved the keyboard cursor. Keep the focused row on screen until
+      // the person opens it, even though the previous thread is still active.
+      const cursor = document.activeElement?.closest('[data-thread-row-id]');
+      if (cursor && cursor !== node && root.contains(cursor)) return;
+      const area = root.getBoundingClientRect();
+      const top = rect.top < area.top ? rect.top - area.top : Math.max(0, rect.bottom - area.bottom);
+      if (Math.abs(top) > 0.5) root.scrollBy({ top, behavior: Math.abs(top) > 2 * area.height ? 'auto' : scrollBehavior() });
     });
     return () => cancelAnimationFrame(frame);
   });
@@ -153,7 +162,7 @@
   // A worktree (worktreeProjects) says its branch with the worktree icon.
   const linked = $derived(worktreeProjects.of(s.cwd));
   const worktreeBranch = $derived(typeof meta?.worktree_branch === 'string' && meta.worktree_branch.trim() ? meta.worktree_branch.trim() : (linked?.branch ?? null));
-  const repo = $derived(history || worktreeBranch ? null : threadRepos.repoFor(s.cwd, s.workspace_id));
+  const repo = $derived(history || worktreeBranch ? null : threadRepos.forInbox(s.cwd, s.workspace_id));
   $effect(() => {
     if (repo) git.ensureStatus(repo.id);
   });

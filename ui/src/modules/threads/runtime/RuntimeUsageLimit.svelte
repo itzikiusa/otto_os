@@ -29,9 +29,10 @@
     onfocus: () => void;
     /** The prompt the limited turn carried: "Continue with" brings it back. */
     retryText?: string;
+    retryPlan?: boolean;
     retryAttachments?: readonly MessageAttachment[];
   }
-  let { sessionId, provider, detail, completedAt, draft, onfocus, retryText = '', retryAttachments }: Props = $props();
+  let { sessionId, provider, detail, completedAt, draft, onfocus, retryText = '', retryPlan, retryAttachments }: Props = $props();
 
   // A relative wait belongs to the failed turn, even after a restart.
   const fromText = $derived(resetFromText(detail, Date.now(), completedAt));
@@ -70,7 +71,7 @@
     busy = true;
     try {
       await restoreFailedTurnToDraft({
-        sessionId, draft, text: retryText, attachments: retryAttachments, focusComposer: onfocus,
+        sessionId, draft, text: retryText, plan: retryPlan, attachments: retryAttachments, focusComposer: onfocus,
         canRestore: () => empty() && !draft.sending && draft.provider === to,
       });
     } finally {

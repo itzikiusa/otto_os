@@ -10,7 +10,7 @@ import { apiCtx, seedWorkspace, seedDockerConnection } from './seed';
 // The editor binds Mod-a → selectAll at highest precedence so nothing can shadow
 // it. NOTE: in headless Chromium the keystroke routes through CodeMirror's keymap
 // (where select-all already works), so this guards against a future regression
-// that shadows Mod-a — it does NOT reproduce the macOS Tauri-webview path where a
+// that shadows Mod-a — it does NOT reproduce the macOS Rune-webview path where a
 // native "Select All" menu action can act on the virtualized contenteditable.
 //
 // Method (no query run): type a LONG (400-line) document so most of it is outside

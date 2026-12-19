@@ -10,6 +10,7 @@ import {
   parseNamedIdeProjects,
   parseSavedAdditionalRoots,
 } from '../src/modules/threads/ideProjectModel.ts';
+import { labelProjectFolders } from '../src/shell/remoteWorkspaceLabels.ts';
 import type { AskOption } from '../src/modules/threads/runtime/askAgents.ts';
 import {
   addComposerContext,
@@ -241,6 +242,31 @@ test('fileMentionContext + assembleComposerMessage + parseUserMessageWithBadges 
   assert.equal(parsed.badges[2].path, '/ws/promotions/internal');
   assert.equal(parsed.badges[3].label, '@internal/my-service.go');
   assert.equal(parsed.badges[3].path, '/ws/promotions/internal/my-service.go');
+});
+
+test('identically named project folders keep independent threads', () => {
+  const projects = discoverIdeProjects({
+    namedProjects: [],
+    additionalRootsByPrimary: { '/tmp/client/api': [], '/tmp/server/api': [] },
+  });
+  const sessions = [
+    makeSession({ id: 'client', cwd: '/tmp/client/api/src' }),
+    makeSession({ id: 'server', cwd: '/tmp/server/api' }),
+  ];
+  const { groups } = groupThreadsByIdeProject(projects, sessions);
+  assert.equal(groups.length, 2);
+  for (const group of groups) {
+    assert.equal(group.items.length, 1);
+    assert.equal(group.project.name, group.items[0].id + '/api');
+    assert.equal(group.project.primaryRoot, '/tmp/' + group.items[0].id + '/api');
+  }
+  assert.deepEqual(projects.map(p => p.name), ['api', 'api'], 'the registered names stay unchanged');
+  const rows = [
+    { label: 'Server', cwd: '/repo/customer/lib/api' },
+    { label: 'Server', cwd: '/repo/internal/lib/api' },
+    { label: 'Notes', cwd: '/repo/notes' },
+  ];
+  assert.deepEqual(labelProjectFolders(rows).map(row => row.label), ['Server · customer/lib/api', 'Server · internal/lib/api', 'Notes']);
 });
 
 test('discoverIdeProjects & groupThreadsByIdeProject unify single-repo and multi-repo IDE projects in Threads sidebar', () => {

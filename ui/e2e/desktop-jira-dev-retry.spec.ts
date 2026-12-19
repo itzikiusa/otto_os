@@ -3,7 +3,7 @@
 // or leaves an expanded Development card stuck on stale devError when the user
 // clicks Retry; covers missing access (403/404), collapsed Development refresh,
 // and unrelated Overview controls staying interactive without corrupting retry state.
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './productTest';
 import { apiCtx, seedWorkspace } from './seed';
 import { taskEvidence, taskTheme } from './task-evidence';
 

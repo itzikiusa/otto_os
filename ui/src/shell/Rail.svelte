@@ -44,9 +44,7 @@
   const EXPAND_DRAG_PX = 48;
 
   const pluginEntries = $derived(
-    plugins.list
-      .filter((p) => auth.canPlugin(p.slug, 'view'))
-      .map((p) => ({ id: `plugin/${p.slug}`, icon: p.icon, label: p.name })),
+    plugins.navigation((slug) => auth.canPlugin(slug, 'view')),
   );
   const sections = $derived(
     sidebarSections(

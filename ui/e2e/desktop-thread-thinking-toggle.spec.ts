@@ -12,7 +12,7 @@ import { apiCtx } from './seed';
 // "Worked for …" when the turn ends. The fakes stream no reasoning, so the
 // thread's /events answer is a scripted snapshot that grows one delta per
 // step (new item objects each time, as live upserts are), and a window
-// "focus" (the runtime view's wake) replays it. Run on Threads and on an
+// "online" (the runtime view's reconnect) replays it. Run on Threads and on an
 // Agents chat pane (the same RuntimeThread timeline).
 
 let ctx: APIRequestContext;
@@ -125,7 +125,9 @@ async function scripted(page: Page, title: string) {
   const to = async (k: number, _thread: Locator) => {
     for (step = step + 1; step <= k; step++) {
       const read = page.waitForResponse((res) => res.url().includes(`/runtime-sessions/${id}/events`));
-      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      // A soft focus wake correctly skips replay while the socket is fresh.
+      // Reconnect forces a replay even for two adjacent deltas.
+      await page.evaluate(() => window.dispatchEvent(new Event('online')));
       await read;
       // One delta painted before the next (the read lands, Svelte flushes, two frames).
       await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));

@@ -417,7 +417,7 @@
       const r = await brandExport(id, fmt);
       const label = EXPORTS.find((x) => x.fmt === fmt)?.label ?? fmt;
       if (how === 'copy') await copyWithToast(r.text, label);
-      else downloadText(r.text, r.fileName, r.mime);
+      else if (!(await downloadText(r.text, r.fileName, r.mime))) return;
       if (dirty && head) toasts.info(`Exported the saved v${head.seq}`, 'Save to include your unsaved changes.');
     } catch (e) {
       toasts.error('Couldn’t export the kit', errText(e));

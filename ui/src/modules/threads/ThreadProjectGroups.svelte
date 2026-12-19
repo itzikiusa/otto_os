@@ -17,6 +17,7 @@
   import { inboxOrder, type FamilyRow } from './threadFamilies';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { canonicalIdePath, groupThreadsByIdeProject } from './ideProjectModel';
+  import { labelProjectFolders } from '../../shell/remoteWorkspaceLabels';
   import { ideProjects } from './ideProjects.svelte';
   import { threadParentId } from './threadOrigins';
   import { worktreeProjects } from './worktreeProjects.svelte';
@@ -125,7 +126,7 @@
       const i = threads.pinnedProjects.indexOf(k);
       return i < 0 ? Number.MAX_SAFE_INTEGER : i;
     };
-    return [...groups.values()]
+    return labelProjectFolders([...groups.values()])
       .sort((a, b) => pinRank(a.key) - pinRank(b.key) || GROUP_COLLATOR.compare(a.label, b.label) || GROUP_COLLATOR.compare(a.key, b.key))
       .map((g) => ({ ...g, ordered: inboxOrder(g.items, score, threadParentId, isFolded, cameBack) }));
   });

@@ -320,11 +320,15 @@ test('installNavPrefetch waits NAV_HOVER_INTENT_MS (20 ms) on hover-intent, fire
       '../lib/stores/auth.svelte': { auth },
       '../lib/stores/ui.svelte': { ui: { rightOpenNow: false } },
       '../lib/toast.svelte': { toasts: { push() {} } },
-      '../lib/sidebar': { routeAllowed: () => permitted },
+      '../lib/sidebar': {
+        ...loadSource(new URL('../src/lib/sidebar.ts', import.meta.url), {
+          '../modules/git/GitPage.svelte': { __esModule: true, default: gitComp },
+          '../modules/api/ApiPage.svelte': { __esModule: true, default: apiComp },
+        }, {}, { relative: true }),
+        routeAllowed: () => permitted,
+      },
       '../lib/routeKeys': { knownRoute: () => true },
       '../lib/lightMode.svelte': { LIGHT_HOME: 'threads', lightMode: { active: false }, lightRouteAllowed: () => true },
-      '../modules/git/GitPage.svelte': { __esModule: true, default: gitComp },
-      '../modules/api/ApiPage.svelte': { __esModule: true, default: apiComp },
     },
     browser,
   );

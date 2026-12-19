@@ -34,5 +34,18 @@ export async function holdResponse(page: Page, {
     pending,
     release: (json?: unknown) => finish(json === undefined ? null : { status: 200, json }),
     fail: (status: number, message: string) => finish({ status, json: { code: 'unavailable', message } }),
+    // During daemon warmup transient GET failures retry automatically. Keep the
+    // same read unavailable until the requested UI state is actually visible.
+    async failUntil(status: number, message: string, visible: () => Promise<void>) {
+      if (!applied) throw new Error('Wait for the held request before releasing ' + scope);
+      const url = await pending;
+      const plan = { status, json: { code: 'unavailable', message } };
+      const fail = (route: Route) => route.request().method() === method ? route.fulfill(plan) : route.fallback();
+      await page.route(url, fail);
+      try {
+        await finish(plan);
+        await visible();
+      } finally { await page.unroute(url, fail); }
+    },
   };
 }

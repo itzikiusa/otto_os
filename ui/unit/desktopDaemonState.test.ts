@@ -45,7 +45,7 @@ test('a failed restart reads as one line', () => {
   assert.equal(supervisorErrorText(''), 'the daemon did not respond');
 });
 
-test('outside the Tauri shell every supervisor call is a no-op', async () => {
+test('outside the Rune shell every supervisor call is a no-op', async () => {
   assert.equal(await daemonSupervisor.status(), null);
   assert.equal(await daemonSupervisor.start(), null);
   assert.equal(await daemonSupervisor.restart(), null);

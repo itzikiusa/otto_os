@@ -4,7 +4,7 @@ Guidance for AI coding agents (and humans) working in this repository. Read this
 before making changes. It is the single source of truth for build/test commands,
 the crate/module map, and the rules for not damaging user work.
 
-> Otto is a macOS desktop app (Tauri 2 + Rust daemon + Svelte 5 UI) that runs
+> Otto is a macOS desktop app (Rune + Rust daemon + Svelte 5 UI) that runs
 > coding-agent CLIs (Claude Code, Codex, …) as first-class sessions and wires
 > them into git/PRs, code review, Jira/Confluence, SSH/DB connections, an HTTP
 > API client, usage tracking, and Slack/Telegram bridges. See `README.md` for the
@@ -13,14 +13,14 @@ the crate/module map, and the rules for not damaging user work.
 ## Architecture
 
 ```
-Otto.app (Tauri / otto-desktop)
+Otto.app (Rune / otto-desktop)
   ├─ Svelte UI (ui/, webview) ──HTTP+WS──▶ ottod (sidecar, 127.0.0.1:7700)
   └─ ottod spawns claude / codex / shell (PTY), git, providers
 ```
 
 - **`ottod`** — the daemon: an Axum HTTP+WebSocket server on `127.0.0.1:7700`
   (loopback only by default). Owns sessions, PTYs, git, reviews, channels, and
-  state (SQLite). Under `launchd` when installed; bundled as a Tauri sidecar.
+  state (SQLite). Under `launchd` when installed; bundled beside the Rune executable.
 - **`ui/`** — Svelte 5 + Vite + TypeScript frontend, embedded into the app at
   build time.
 - **`docs/contracts/` is authoritative.** The Rust API (`api.md`, `ws.md`) is the
@@ -90,23 +90,26 @@ Otto.app (Tauri / otto-desktop)
 | `otto-server` | Axum routes wiring the crates together; also hosts the code-review routes + orchestration, the session-rooms routes and sockets (domain in `otto-rooms`), workflow engine & plugin supervisor. `boot/` is the daemon composition root (`open_state` → `build_ctx` → recovery → `spawn_background`; `ServerCtx::from_parts` is the one context literal, shared with `ServerCtx::for_tests`) |
 | `ottod` | The daemon binary: process setup, single-instance lock, listeners, shutdown; drives `otto_server::boot` |
 
-> The Tauri desktop shell lives in `apps/desktop/src-tauri` and is a **separate,
+> The Rune desktop shell lives in `apps/desktop/src-tauri` and is a **separate,
 > standalone Cargo workspace** (note the `[workspace]` in its `Cargo.toml`). It is
 > macOS-only and is **not** part of the root workspace — `cargo build --workspace`
-> from the repo root does not build it.
+> from the repo root does not build it. The historical folder name keeps
+> checkout and cache paths stable. Build the shared UI first for native runs.
+> Use `cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml`
+> for the host suite. See [native checks](docs/testing/rune-migration.md) for
+> probes that never start the installed supervisor.
 
 ### UI module areas (`ui/src/modules/`)
 
 `agents`, `api` (REST client), `aws` (AWS console), `brokers` (Kafka viewer),
 `browser`, `canvas`, `connections`, `containers` (local containers console), `database` (Database Explorer),
 `design-hall` (Design Hall: lobby, artifact view, brand kit, learning log,
-3D Studio, Voice Studio —
-embedded under unified `Product`), `desktop` (menu-bar tray & floating bar
+3D Studio, Voice Studio), `desktop` (menu-bar tray & floating bar
 pages), `git`, `help`, `home` (personal dashboard of live boxes), `ide`
 (multi-language IDE), `insights`, `jenkins` (Jenkins console),
 `kubernetes` (Kubernetes console), `loops` (goal loops), `mcp` (MCP control
 plane), `panels`, `personal-agents` (embedded under unified `Scheduled Tasks`),
-`phone` (Phone access QR pairing page), `plugins`, `product` (unified Stories · Designs · Learnings hub), `rooms`
+`phone` (Phone access QR pairing page), `plugins`, `product` (optional Stories and Learnings page, disabled by default), `rooms`
 (session rooms), `scheduled-tasks` (unified Tasks · Agents · Agent channels
 hub), `settings`, `share` (remote/mobile), `skills-eval`, `skills-lab`, `snip`
 (snipping tool), `threads` (experimental inbox-style conversational workspace:
@@ -212,7 +215,7 @@ available without installing another tool. See
 
 CI runs the Rust and UI gates above on every push/PR
 (`.github/workflows/ci.yml`). The full desktop-app packaging flow (sidecar copy,
-Tauri build, codesigning, DMG) is documented in `docs/RELEASE.md` and is
+Rune build, codesigning, DMG) is documented in `docs/RELEASE.md` and is
 macOS-only.
 
 ## Conventions
@@ -254,8 +257,11 @@ must not break:
   - Every module page renders the shared `PageHeader` (a single unified
     toolbar row with one title and at most one `.primary` action; the rest
     overflow into ⋯) and `PageBody`.
-  - A new module is one `SIDEBAR_MODULES` entry (`ui/src/lib/sidebar.ts`) with
+  - A new module is one `SIDEBAR_MODULES` entry (`ui/src/plugins/builtins.ts`) with
     a unique icon and a group. ⌘K "Go to" commands are generated from it.
+    Review agent navigation and telemetry opt-ins, then run
+    `node ui/scripts/sync-builtin-pages.mjs --write` to refresh the daemon's
+    allowlists. See [built-in page plugins](docs/plugins/BUILTINS.md).
   - No in-app windows or docks.
 - **Less is more.** One toolbar row, one primary action; rarely used controls
   go into ⋯ / a popover; merge near-duplicate actions; calm empty/start states.
@@ -270,7 +276,7 @@ must not break:
 - **Use the shared components.**
   - `Modal` for dialogs.
   - `confirmer.ask()` / `promptText()` / `choose()`. Never native
-    `confirm()` / `prompt()` / `alert()`: they are no-ops in the Tauri webview,
+    `confirm()` / `prompt()` / `alert()`: they are no-ops in the desktop webview,
     and `npm run check` fails on them.
   - `ctxMenu` for menus, `toasts` for action results, `EmptyState` for empty
     pages, and `Icon` with a typed `IconName`.

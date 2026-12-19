@@ -44,9 +44,9 @@ export async function exportPeek(
     headers: m.headers.length ? JSON.stringify(m.headers) : null,
   }));
   if (fmt === 'json') {
-    downloadJson(rows, `${topic}-peek.json`);
+    await downloadJson(rows, `${topic}-peek.json`);
   } else {
-    exportCsv(rows, `${topic}-peek.csv`);
+    await exportCsv(rows, `${topic}-peek.csv`);
   }
 }
 

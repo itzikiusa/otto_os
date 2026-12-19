@@ -13,6 +13,7 @@
   import { ctxMenu, type MenuItem } from '../contextmenu.svelte';
   import { backCloses } from '../backCloses';
   import { focusMenuTarget, menuPointer, titleIfClipped, whenMenuPositioned } from '../menuLayoutReady';
+  import { placeSubmenu } from '../submenuPlacement';
 
   // A phone's Back closes the open menu (lib/backCloses.ts).
   $effect(() => {
@@ -41,6 +42,7 @@
   let subAnchorRect: DOMRect | null = null;
   let subX = $state(0);
   let subY = $state(0);
+  let subMaxH = $state<number | null>(null);
   let subReady = $state(false);
   let subRaf = 0;
   let subCloseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -112,23 +114,14 @@
   }
 
   function placeSub(): void {
-    const { left, top, right, bottom } = viewportBounds();
     if (!subEl || !subAnchorRect) return;
-    const w = subEl.offsetWidth;
-    const h = Math.min(subEl.offsetHeight, maxH);
-    const rtl = isRtl();
-    const rightX = subAnchorRect.right + 2;
-    const leftX = subAnchorRect.left - 2 - w;
-    let x: number;
-    if (!rtl) {
-      x = rightX + w <= right || leftX < left ? rightX : leftX;
-    } else {
-      x = leftX >= left || rightX + w > right ? leftX : rightX;
-    }
-    const y = subAnchorRect.top - 4;
+    // Measure the whole list even when a previous placement made it scroll.
+    const height = subEl.scrollHeight + subEl.offsetHeight - subEl.clientHeight;
+    const box = placeSubmenu(viewportBounds(), subAnchorRect, subEl.offsetWidth, height, isRtl());
     const origin = fixedOrigin(subEl);
-    subX = Math.max(left, Math.min(x, right - w)) - origin.x;
-    subY = Math.max(top, Math.min(y, bottom - h)) - origin.y;
+    subMaxH = box.maxHeight;
+    subX = box.x - origin.x;
+    subY = box.y - origin.y;
   }
 
   function openSubmenuAt(index: number, rowEl: HTMLElement | null, focusFirst = false): void {
@@ -143,6 +136,7 @@
     subAnchorRect = rowEl.getBoundingClientRect();
     if (openSubIndex !== index) {
       subReady = false;
+      subMaxH = null;
       openSubIndex = index;
     }
     subRaf = requestAnimationFrame(async () => {
@@ -177,7 +171,7 @@
       closeSubmenu(hadSubFocus);
       return;
     }
-    const mr = menuEl.getBoundingClientRect();
+    const mr = (row.closest('.ctx-options') ?? menuEl).getBoundingClientRect();
     const rr = row.getBoundingClientRect();
     if (rr.bottom > mr.top + 4 && rr.top < mr.bottom - 4) {
       subAnchorRect = rr;
@@ -638,7 +632,7 @@
     {/each}
     {/snippet}
     {#if ctxMenu.filter && view.items.length}
-      <div class="ctx-options" role="menu" aria-label="Context menu">{@render rows()}</div>
+      <div class="ctx-options" role="menu" aria-label="Context menu" onscroll={onMenuScroll}>{@render rows()}</div>
     {:else}{@render rows()}{/if}
     {#if noFilterMatches}
       <div class="ctx-empty" use:announceShown={'No matching items'}>No matching items</div>
@@ -650,7 +644,7 @@
       bind:this={subEl}
       class="ctx-menu ctx-submenu glass-raised"
       class:ctx-ready={subReady}
-      style="left:{subX}px;top:{subY}px;max-height:{maxH}px;--ctx-max-width:{maxW}px"
+      style="left:{subX}px;top:{subY}px;max-height:{subMaxH ?? maxH}px;--ctx-max-width:{maxW}px"
       role="menu"
       aria-label={view.items[openSubIndex]?.label ?? 'Submenu'}
       tabindex="-1"
@@ -780,7 +774,9 @@
   .ctx-hint { flex: 0 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; margin-inline-start: 12px; font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
   .ctx-item.disabled .ctx-hint { opacity: 1; }
   .ctx-sep { height: 1px; background: var(--border); margin: 4px; flex-shrink: 0; }
-  .ctx-options { display: flex; flex-direction: column; flex: none; }
+  /* Keep the search field in place while the options list itself scrolls.
+     This also keeps the accessible menu rectangle inside the viewport. */
+  .ctx-options { display: flex; flex-direction: column; min-block-size: 0; overflow-y: auto; overscroll-behavior: contain; }
   .ctx-search { position: sticky; top: -4px; z-index: 1; display: flex; align-items: center; gap: 6px; margin: -4px -4px 4px; padding: 8px 12px; background: var(--surface); border-bottom: 1px solid var(--border); color: var(--text-dim); flex-shrink: 0; }
   .ctx-search-input { flex: 1; min-width: 0; border: none; background: transparent; color: var(--text); font-size: var(--fs-m); outline: none; }
   .ctx-search-clear { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; flex-shrink: 0; }
@@ -791,5 +787,5 @@
   .ctx-empty { padding: 10px 8px; text-align: center; font-size: var(--fs-s); color: var(--text-dim); }
   .ctx-search:focus-within { box-shadow: inset 0 -2px 0 var(--accent-text); }
   .ctx-item.ctx-more { color: var(--text-dim); }
-  .ctx-menu.ctx-filterable { scroll-padding-block-start: 40px; }
+  .ctx-menu.ctx-filterable { overflow-y: hidden; }
 </style>

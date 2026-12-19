@@ -4,9 +4,9 @@ import { join } from 'node:path';
 
 // Live-tab element-picker overlay (Task 10): unit-level coverage of
 // overlay.js's selector algorithm and pick/queue/highlight protocol, run
-// against a bare fixture page — no Otto app, no daemon, no Tauri needed.
+// against a bare fixture page — no Otto app, no daemon, no Rune needed.
 // `overlay.js` is injected into a live tab's own JS context via
-// `browser_eval` (it can't be `eval`'d through Tauri IPC here, since a native
+// `browser_eval` (it can't be `eval`'d through Rune IPC here, since a native
 // webview is unavailable outside the packaged desktop app — see Task 9's
 // report), but the SAME injection mechanism the real app uses —
 // `page.addScriptTag({ content: <raw source> })`, then driving it purely

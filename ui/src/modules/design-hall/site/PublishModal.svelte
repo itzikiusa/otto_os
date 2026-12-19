@@ -91,7 +91,7 @@
     error = null;
     try {
       const r = await exportZip(targetId);
-      downloadBlob(r.blob, r.filename);
+      if (!(await downloadBlob(r.blob, r.filename))) return;
       toasts.success(`Saved ${r.filename}`, `v${r.seq ?? seq} · every linked artifact pinned in the publish record.`);
       if (!destroyed && artifact.id === targetId) onclose();
     } catch (e) {

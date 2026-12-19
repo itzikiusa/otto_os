@@ -1,8 +1,8 @@
 // Menu-bar (tray) glyph status driven from the primary app window so the
 // hidden tray popover WebView does not need to be spawned at boot. The desktop
-// shell's `tray_set_status` Tauri command (apps/desktop/src-tauri/src/tray.rs)
+// shell's `tray_set_status` Rune command (apps/desktop/src-tauri/src/tray.rs)
 // honours only the primary app window (single writer, like `set_badge_count`),
-// so secondary windows may call this freely; outside Tauri it is a no-op.
+// so secondary windows may call this freely; outside Rune it is a no-op.
 // Kept free of Svelte imports so node:test can cover count derivation and
 // debouncing directly (unit/trayStatus.test.ts).
 
@@ -34,11 +34,11 @@ export function trayNotices<T extends TrayNotice>(input: readonly T[]): T[] {
   return [...rows.values()];
 }
 
-/** Tauri sink: lazily imports the invoke bridge; failures are swallowed (an
+/** Rune sink: lazily imports the invoke bridge; failures are swallowed (an
  *  older shell or plain browser must never break the page). */
-export const tauriTrayStatusSink: TrayStatusSink = async (running, needsYou) => {
+export const desktopTrayStatusSink: TrayStatusSink = async (running, needsYou) => {
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
+    const { invoke } = await import('#desktop/core');
     await invoke('tray_set_status', { running, needsYou });
   } catch {
     /* not the desktop shell, or an older one */

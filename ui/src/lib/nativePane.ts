@@ -1,6 +1,6 @@
 // The local native side-pane transport. Native commands derive the owner from
 // the invoking webview; no caller can choose a target window or child label.
-import { isTauri, isNativePane } from './desktop';
+import { isDesktopApp, isNativePane } from './desktop';
 import type { GuestMsg, HostMsg } from './sidePane';
 import { mayRestorePaneFocus } from './nativePanePolicy';
 import type { PaneBounds } from './nativePanePolicy';
@@ -16,7 +16,7 @@ export interface PaneState {
 }
 export interface PaneMonitor { id: number; name: string; current: boolean }
 export type PaneWindowAction = 'toggle-top' | 'toggle-fullscreen' | 'maximize' | 'move-display';
-export const nativePaneAvailable = isTauri;
+export const nativePaneAvailable = isDesktopApp;
 
 let snapshot: PaneState | null = null;
 const observers = new Set<(state: PaneState | null) => void>();
@@ -30,7 +30,7 @@ function publish(state: PaneState | null): void {
   if (isNativePane && visibilityChanged) document.dispatchEvent(new Event('visibilitychange'));
 }
 async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  const api = await import('@tauri-apps/api/core');
+  const api = await import('#desktop/core');
   return api.invoke<T>(command, args);
 }
 // Serialise destructive/lifecycle work, including component teardown followed
@@ -51,7 +51,7 @@ function stateCommand(command: string, args?: Record<string, unknown>): Promise<
 }
 let listening: Promise<void> | null = null;
 export function startNativePaneState(): Promise<void> {
-  if (!isTauri) return Promise.resolve();
+  if (!isDesktopApp) return Promise.resolve();
   if (!listening) listening = (async () => {
     await listenNative<PaneState | null>('otto://pane-state', publish);
     publish(await invoke<PaneState | null>('pane_state'));
@@ -64,7 +64,7 @@ export function observeNativePane(observer: (state: PaneState | null) => void): 
   return () => { observers.delete(observer); };
 }
 async function listenNative<T>(event: string, receive: (message: T) => void): Promise<() => void> {
-  const { getCurrentWebview } = await import('@tauri-apps/api/webview');
+  const { getCurrentWebview } = await import('#desktop/webview');
   return getCurrentWebview().listen<T>(event, (e) => receive(e.payload));
 }
 export const nativePane = {

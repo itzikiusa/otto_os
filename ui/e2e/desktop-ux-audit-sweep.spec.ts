@@ -20,6 +20,7 @@ for (const variant of variants) {
     await page.setViewportSize({ width: variant.width, height: variant.height });
     await page.addInitScript(({ theme, scheme, direction }) => {
       if (window !== window.top || location.href === 'about:blank') return;
+      localStorage.setItem('otto.builtin.product', '1');
       localStorage.setItem('otto_theme', theme);
       localStorage.setItem('otto_scheme', scheme);
       localStorage.setItem('otto_direction', direction);

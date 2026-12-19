@@ -193,3 +193,29 @@ describe('per-model Codex reasoning', () => {
     }
   });
 });
+
+describe('runtime effort confirmations', () => {
+  it('distinguishes Off and Minimal from the default, including a provider with no model catalog', async () => {
+    const { formatEffortShort, normalizeEffort, pickerEfforts } = await import('../src/lib/providerModels.ts');
+    const { parseInteractiveSlashInput } = await import('../src/lib/slashActions.ts');
+    const offered = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+    assert.deepEqual(pickerEfforts('pi', null, null, offered), offered);
+    assert.deepEqual(pickerEfforts('opencode', 'new', null, ['minimal']), ['minimal']);
+    assert.equal(normalizeEffort('none'), 'none');
+    assert.equal(formatEffortLabel('none'), 'Off');
+    assert.equal(formatEffortShort('minimal'), 'Min');
+    assert.deepEqual(parseInteractiveSlashInput('/effort minimal'), { kind: 'set-effort', effort: 'minimal' });
+    assert.deepEqual(parseInteractiveSlashInput('/effort none'), { kind: 'set-effort', effort: 'none' });
+    assert.deepEqual(parseInteractiveSlashInput('/effort'), { kind: 'open-effort-picker' });
+  });
+
+  it('does not re-add unsupported effort when moving to a plain model with an explicit empty list', async () => {
+    const { pickerEfforts } = await import('../src/lib/providerModels.ts');
+    const model = { id: 'plain', label: 'Plain', description: '', default_effort: null, supported_efforts: [] };
+    const meta = { provider_models: { agy: [model, { ...model, id: 'other', supported_efforts: ['medium'] }] } };
+    assert.deepEqual(pickerEfforts('agy', 'plain', meta, ['low', 'medium']), []);
+    assert.deepEqual(pickerEfforts('agy', 'other', meta, ['low', 'medium']), ['medium']);
+    assert.deepEqual(pickerEfforts('agy', 'other', meta, []), []);
+    assert.deepEqual(pickerEfforts('agy', 'plain', { provider_models: { agy: [model] } }, ['low', 'medium']), ['low', 'medium']);
+  });
+});

@@ -1,5 +1,5 @@
 // "Restart daemon now" for Settings ▸ Daemon (and its save toast). It reuses
-// the desktop supervisor's restart — the same Tauri `daemon_restart` command
+// the desktop supervisor's restart — the same Rune `daemon_restart` command
 // the offline screen (App.svelte) and the menu-bar popover (TrayPage) run via
 // modules/desktop/daemonState (`launchctl kickstart -k`; invoked directly
 // here, since one module may not reach into another's files) — so a
@@ -7,12 +7,12 @@
 // app can do it: in a browser (phone, the network listener) there is no
 // supervisor, and the page says to restart Otto on the Mac instead.
 import { confirmer } from '../../lib/confirm.svelte';
-import { isTauri } from '../../lib/desktop';
+import { isDesktopApp } from '../../lib/desktop';
 import { auth } from '../../lib/stores/auth.svelte';
 import { toasts } from '../../lib/toast.svelte';
 
 /** This window can restart the daemon (desktop app only). */
-export const canRestartDaemon = isTauri;
+export const canRestartDaemon = isDesktopApp;
 
 /** The confirm text: what a restart interrupts, and that it is recoverable. */
 export const RESTART_CONFIRM_TEXT =
@@ -35,7 +35,7 @@ export async function restartDaemonNow(): Promise<boolean> {
   if (!ok) return false;
   inFlight = true;
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
+    const { invoke } = await import('#desktop/core');
     await invoke<string>('daemon_restart');
     // The boot id changes, so the events socket re-reads /meta and the
     // status bar re-reads what the listener is bound to.

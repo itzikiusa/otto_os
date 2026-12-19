@@ -1,4 +1,4 @@
-import { test, expect, type Page, type BrowserContext } from '@playwright/test';
+import { test, expect, type Page, type BrowserContext } from './productTest';
 import { apiCtx, seedWorkspace } from './seed';
 
 // ── E2E: manual title + description edit on a Jira product story ────────────────

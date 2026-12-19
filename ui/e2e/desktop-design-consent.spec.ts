@@ -2,7 +2,6 @@ import { test, expect } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 import { STARTER_KITS } from '../src/modules/design-hall/brand/starters';
 import { expectNoHorizontalOverflow } from './helpers';
-import { mkdir } from 'node:fs/promises';
 
 for (const brand of [false, true]) {
   test(`${brand ? 'brand kit' : 'design'} approval stays on the version shown before a live update`, async ({ page }) => {
@@ -47,15 +46,13 @@ for (const brand of [false, true]) {
       await expect(page.getByTestId('brand-editor')).toContainText('still use v1');
       await expect(page.locator('.page-header-bar .ph-badge')).toContainText('Draft');
       await expect(page.locator('.page-header-bar .ph-badge')).not.toContainText('Approved');
-      const dir = '../docs/reviews/quality-20261008/evidence/R16';
-      await mkdir(dir, { recursive: true });
       await page.setViewportSize({ width: 1440, height: 900 });
-      await page.screenshot({ path: `${dir}/brand-light.png`, animations: 'disabled' });
+      await page.screenshot({ path: test.info().outputPath('brand-light.png'), animations: 'disabled' });
       await page.evaluate(() => { localStorage.setItem('otto_scheme', 'dark'); document.documentElement.dataset.scheme = 'dark'; });
-      await page.screenshot({ path: `${dir}/brand-dark.png`, animations: 'disabled' });
+      await page.screenshot({ path: test.info().outputPath('brand-dark.png'), animations: 'disabled' });
       await page.setViewportSize({ width: 390, height: 844 });
       await expectNoHorizontalOverflow(page);
-      await page.screenshot({ path: `${dir}/brand-phone.png`, animations: 'disabled' });
+      await page.screenshot({ path: test.info().outputPath('brand-phone.png'), animations: 'disabled' });
     }
     await ctx.dispose();
   });

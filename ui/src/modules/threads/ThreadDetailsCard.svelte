@@ -126,8 +126,9 @@
 
   const homePath = $derived(ws.scratch?.root_path ?? null);
   const project = $derived(cwd.replace(/\/+$/, ''));
-  const repo = $derived(threadRepos.repoFor(project));
-  const repoChecked = $derived(threadRepos.checked(project));
+  const workspaceId = $derived(ws.getAnySession(threadId)?.workspace_id ?? runtimeThreads.get(threadId)?.workspace_id ?? ws.currentId);
+  const repo = $derived(threadRepos.repoFor(project, workspaceId));
+  const repoChecked = $derived(threadRepos.checked(project, workspaceId));
   const status = $derived(repo ? (git.statusById[repo.id] ?? null) : null);
   const revision = $derived(repo ? git.liveRev[repo.id] : undefined);
   const stats = $derived(changeStats(status ? changeCount(status) : undefined, totals, status ? changeNoun(status) : 'file'));
@@ -487,7 +488,7 @@
         {/if}
       </button>
     {:else}
-      <p class="dc-note">{!project ? 'Pick a project folder' : repoChecked ? 'Not a git repository' : 'Looking for a git repository…'}</p>
+      <p class="dc-note">{!project ? 'Pick a project folder' : threadRepos.error(project, workspaceId) ? 'Couldn’t verify the checkout' : repoChecked ? 'Not a git repository' : 'Looking for a git repository…'}</p>
     {/if}
     {#if limitRow !== null}
       <div class="dc-row dc-static" data-testid="details-limit">

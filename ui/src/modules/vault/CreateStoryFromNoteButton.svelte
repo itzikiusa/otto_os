@@ -8,6 +8,7 @@
   import Modal from '../../lib/components/Modal.svelte';
   import { api } from '../../lib/api/client';
   import type { ProductStoryDetail } from '../../lib/api/types/product';
+  import { builtinEnabled } from '../../lib/sidebar';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { router } from '../../lib/router.svelte';
@@ -24,7 +25,7 @@
   }
   let { vaultId, notePath, raw, metaTitle = null }: Props = $props();
 
-  const canCreate = $derived(auth.can('product', 'edit'));
+  const canCreate = $derived(builtinEnabled('product') && auth.can('product', 'edit'));
   const backLink = $derived(vaultRefUri(vaultId, notePath));
 
   let open = $state(false);

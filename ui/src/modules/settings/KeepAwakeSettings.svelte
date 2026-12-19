@@ -4,10 +4,10 @@
   // themselves live in the menu bar and ⌘K.
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
-  import { isTauri } from '../../lib/desktop';
+  import { isDesktopApp } from '../../lib/desktop';
   import { sectionLabel } from './sections';
   const host = location.hostname;
-  const destination = isTauri ? 'this Mac' : host && !['localhost', '127.0.0.1', '[::1]'].includes(host) ? `the Mac running Otto at ${host}` : 'the Mac running Otto';
+  const destination = isDesktopApp ? 'this Mac' : host && !['localhost', '127.0.0.1', '[::1]'].includes(host) ? `the Mac running Otto at ${host}` : 'the Mac running Otto';
   import SectionIntro from './SectionIntro.svelte';
   import ShortcutRow from './ShortcutRow.svelte';
 </script>
@@ -17,7 +17,7 @@
   <PageBody width="readable">
     <SectionIntro>Prevent idle and display sleep for a duration you choose from the menu bar or ⌘K.</SectionIntro>
     <div class="card ka-card">
-      {#if isTauri}
+      {#if isDesktopApp}
         <ShortcutRow id="keep-awake" desc="Turns keep awake on indefinitely, or off, from any app." />
       {:else}
         <span class="row-desc">Open the Otto desktop app on {destination} to choose a duration or check the current timer.</span>

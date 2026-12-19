@@ -408,10 +408,10 @@ class UsageStore {
   }
 
   /** Export the model rollup as CSV. */
-  exportModelsCsv(): void {
+  async exportModelsCsv(): Promise<boolean> {
     const models = this.summary?.models ?? [];
-    if (models.length === 0) return;
-    exportCsv(
+    if (models.length === 0) return false;
+    return exportCsv(
       models.map((m) => ({
         provider: m.provider,
         model: m.model,
@@ -505,9 +505,9 @@ class UsageStore {
   // --- Export helpers -------------------------------------------------------
 
   /** Export the provider rollup as CSV. */
-  exportProvidersCsv(): void {
-    if (!this.summary) return;
-    exportCsv(
+  async exportProvidersCsv(): Promise<boolean> {
+    if (!this.summary) return false;
+    return exportCsv(
       this.summary.providers.map((p) => ({
         provider: p.provider,
         events: p.events,
@@ -523,9 +523,9 @@ class UsageStore {
   }
 
   /** Export the daily rollup as CSV. */
-  exportDailyCsv(): void {
-    if (!this.summary) return;
-    exportCsv(
+  async exportDailyCsv(): Promise<boolean> {
+    if (!this.summary) return false;
+    return exportCsv(
       this.summary.daily.map((d) => ({
         day: d.day,
         events: d.events,
@@ -541,9 +541,9 @@ class UsageStore {
   }
 
   /** Export the top-sessions table as CSV. */
-  exportSessionsCsv(sessions: UsageHistoryRow[] | undefined = this.summary?.sessions, file = this.exportName('usage-sessions')): void {
-    if (!sessions?.length) return;
-    exportCsv(
+  async exportSessionsCsv(sessions: UsageHistoryRow[] | undefined = this.summary?.sessions, file = this.exportName('usage-sessions')): Promise<boolean> {
+    if (!sessions?.length) return false;
+    return exportCsv(
       sessions.map((s) => ({
         session_id: s.session_id,
         title: s.title ?? '',
@@ -571,9 +571,9 @@ class UsageStore {
   }
 
   /** Export the by-kind (feature) rollup as CSV. */
-  exportFeaturesCsv(): void {
-    if (!this.summary) return;
-    exportCsv(
+  async exportFeaturesCsv(): Promise<boolean> {
+    if (!this.summary) return false;
+    return exportCsv(
       this.summary.by_kind.map((f) => ({
         feature: f.feature,
         sessions: f.sessions,
@@ -590,9 +590,9 @@ class UsageStore {
   }
 
   /** Export the full summary payload as JSON (for programmatic consumption). */
-  exportSummaryJson(): void {
-    if (!this.summary) return;
-    downloadJson(this.summary, this.exportName('usage-summary', 'json'));
+  async exportSummaryJson(): Promise<boolean> {
+    if (!this.summary) return false;
+    return downloadJson(this.summary, this.exportName('usage-summary', 'json'));
   }
 
   /** Install/update ClickHouse via the official installer (large download). */

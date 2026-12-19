@@ -7,7 +7,7 @@
   // Create pull request → Open pull request. A clean tree shows just that
   // next step; on Git's History (layout 'step', a pushed HEAD) only the pull
   // request one — the header carries Push.
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import type { Repo, RepoStatusResp } from '../../lib/api/types';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -38,6 +38,10 @@
     onresolve?: () => void;
   }
   let { repo, layout = 'sheet', oncommitted, onopenpr, onresolve }: Props = $props();
+  // A successful commit removes the dirty WipPanel before its promise
+  // resolves. A closing card, in contrast, must leave its successor alone.
+  let alive = true;
+  onDestroy(() => { alive = false; });
 
   const status = $derived(git.statusById[repo.id] ?? null);
   let error = $state<string | null>(null);
@@ -167,7 +171,7 @@
       remote={!!repo.remote_url}
       includeAll
       onstatus={(st) => git.setStatus(repo.id, st)}
-      oncommitted={() => oncommitted?.()}
+      oncommitted={() => { if (alive) oncommitted?.(); }}
       {onresolve}
     />
   {:else if layout === 'step' && status && (next.kind === 'create-pr' || next.kind === 'pr')}

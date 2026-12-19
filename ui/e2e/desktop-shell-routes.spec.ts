@@ -42,7 +42,8 @@ async function boot(page: Page, wsId: string, extra: Record<string, string> = {}
   await page.goto(`/${hash}`);
 }
 
-const switcher = (page: Page) => page.getByTestId('nav-ws-switcher');
+// The compact rail keeps its copy mounted while the Navigator is expanded.
+const switcher = (page: Page) => page.getByTestId('nav-ws-switcher').filter({ visible: true });
 /** Open the Navigator's workspace switcher and narrow it to `name` (the
  *  menu is filterable and capped once the daemon holds many workspaces). */
 async function switcherFor(page: Page, name: string): Promise<void> {
@@ -129,7 +130,7 @@ test('removing a workspace with sessions asks about them; "Removed workspaces" r
     .toBe(true);
 
   // Restore from the switcher's "Removed workspaces…".
-  await page.getByTestId('agents-current-ws').click();
+  await switcher(page).click();
   await page.locator('.ctx-item', { hasText: 'Removed workspaces…' }).click();
   const list = page.getByTestId('removed-workspaces');
   await expect(list).toContainText(`Doomed ${run}`);

@@ -1,11 +1,11 @@
 import { test, expect } from '@playwright/test';
 import { apiCtx, seedWorkspace, seedShellSession } from './seed';
 
-// Desktop BROWSER (≥1025px, non-Tauri) regression guard. The remote-desktop path
+// Desktop BROWSER (≥1025px, non-Rune) regression guard. The remote-desktop path
 // must NOT apply the app's CSS `zoom` to the shell even when an app zoom is set
 // (otto_zoom): CSS zoom stretches the WebGL terminal (oversized + clipped fit)
 // and skews click hit-testing + popover/dropdown coordinates. Browsers zoom
-// natively (crisp). Tauri uses native page-zoom. So under any otto_zoom the shell
+// natively (crisp). Rune uses native page-zoom. So under any otto_zoom the shell
 // has no inline `zoom`, the terminal fits, and the sidebar toggle still hits.
 //
 // Only meaningful on the desktop-browser project (testMatch in the config routes

@@ -21,7 +21,7 @@ function fixture() {
   const permission = { granted: true, request: () => 'denied' };
   const { sendNativeNotice } = loadSource(new URL('../src/lib/stores/nativeNotice.ts', import.meta.url), {
     './notificationPreviews.svelte': { notificationPreviews },
-    '@tauri-apps/api/core': { invoke: async (cmd: string, payload: unknown) => {
+    '#desktop/core': { invoke: async (cmd: string, payload: unknown) => {
       calls.push(cmd);
       if (cmd.endsWith('|is_permission_granted')) return permission.granted;
       if (cmd.endsWith('|request_permission')) return permission.request();

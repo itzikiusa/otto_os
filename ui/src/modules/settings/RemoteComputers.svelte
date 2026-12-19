@@ -11,7 +11,7 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { isTauri } from '../../lib/desktop';
+  import { isDesktopApp } from '../../lib/desktop';
   import { openExternal } from '../../lib/external';
   import { newId } from '../../lib/id';
   import { loadErrorText } from '../../lib/loadError';
@@ -39,7 +39,7 @@
   const addressError = $derived(errorOrigin ? '' : error);
   let field: HTMLInputElement;
   let saved = $state.raw<SavedComputer[]>([]);
-  const canPair = $derived(!!key && isTauri && !phoneDevice.isPairedPhone);
+  const canPair = $derived(!!key && isDesktopApp && !phoneDevice.isPairedPhone);
   const paired = $derived(saved.some(item => item.origin === target.origin && item.fingerprint));
   const serve = $derived(!paired && isTailscaleServe(target.origin));
   let opening = $state('');
@@ -187,7 +187,7 @@
     opening = origin;
     error = '';
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
+      const { invoke } = await import('#desktop/core');
       if (!canPair || !currentEntries(owner, origin, previous)) return;
       const created = remember.checked && !previous?.profile ? newId() : null;
       if (created) {
@@ -262,7 +262,7 @@
     if (value !== 'open' || owner !== key || !canPair || opening) return;
     opening = origin;
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
+      const { invoke } = await import('#desktop/core');
       if (!canPair || !currentEntries(owner, origin, previous)) return;
       await invoke('open_tailscale_otto', { origin });
     } catch (e) {
@@ -331,7 +331,7 @@
     opening = origin;
     try {
       if (profile) {
-        const { invoke } = await import('@tauri-apps/api/core');
+        const { invoke } = await import('#desktop/core');
         if (!canPair || !currentEntries(owner, origin, item)) return;
         await invoke('forget_remote_profile', { origin, fingerprint, profile });
       }
@@ -368,6 +368,7 @@
     <div class="connect">
       <input id="remote-address" class="input" dir="ltr" inputmode="url" autocomplete="off"
         autocapitalize="off" spellcheck="false" placeholder="https://studio.example.com"
+        onfocus={(event) => event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })}
         bind:this={field} bind:value={address} oninput={() => { if (!errorOrigin) error = ''; }}
         aria-invalid={!!addressError} aria-describedby={addressError ? 'remote-error' : 'remote-help'} />
       {#if canPair}

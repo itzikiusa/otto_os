@@ -1,4 +1,4 @@
-import { test, expect, type Page, type TestInfo } from '@playwright/test';
+import { test, expect, type Page, type TestInfo } from './productTest';
 import { apiCtx, seedWorkspace, seedVaultDir } from './seed';
 import { seedProductStory } from './seed-product';
 import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';

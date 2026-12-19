@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Page } from './productTest';
 import { apiCtx, seedWorkspace } from './seed';
 
 // ── E2E: Product epic tree (docs/design/product-design-arena.md §3.2) ──────────

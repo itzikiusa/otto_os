@@ -10,7 +10,7 @@ import { budgetMs, gridScrollCosts, isWebkitProject } from './perf';
 //   • `SELECT * FROM big`  → 100,000 rows × 30 columns (≈ 20 MB of JSON, under
 //     the daemon's 32 MB response budget);
 //   • `SELECT * FROM fat`  → 40 rows whose `doc` column is a ~50 KB document.
-// Metrics and budgets (WebKit ≈ Tauri's WKWebView; mocked, Docker-free):
+// Metrics and budgets (WebKit ≈ Rune's WKWebView; mocked, Docker-free):
 //   • mounted DOM under the grid                 < 4,000 nodes
 //   • scroll step (300 px) work, p95             < 12 ms   (was 13–17 ms: per-cell Icon + closures)
 //   • jump to the middle                         < 35 ms   (was 45–54 ms)

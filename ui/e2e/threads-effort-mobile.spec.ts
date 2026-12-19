@@ -65,13 +65,16 @@ test('named Codex reasoning choices stay tappable above browser bars and keyboar
     location.hash = '#/threads/rt_effort';
   });
   const chip = page.getByTestId('runtime-model');
-  await expect(chip).toHaveAccessibleName(/Persistent.*Work/);
+  const account = page.getByTestId('runtime-account');
+  await expect(chip).toHaveAccessibleName(/Persistent/);
+  await expect(account).toHaveAccessibleName(/Codex account: Work/);
   const composer = page.getByTestId('runtime-composer');
   for (const effort of ['Ultra', 'Persistent']) {
     await composer.fill('/effort ' + effort.toLowerCase());
     await page.getByTestId('runtime-send').tap();
     await expect(composer).toHaveValue('');
-    await expect(chip).toHaveAccessibleName(new RegExp(effort + '.*Work'));
+    await expect(chip).toHaveAccessibleName(new RegExp(effort));
+    await expect(account).toHaveAccessibleName(/Codex account: Work/);
   }
   expect(await page.evaluate(() => (window as unknown as Hooks).__mockRuntime.prompts)).toHaveLength(0);
   await chip.tap();

@@ -3,6 +3,62 @@ import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
 import { placeholderTitle } from '../src/modules/threads/threadTitle.ts';
 
+test('the combined inbox registers no repository in another workspace, even for a shared checkout', async () => {
+  const calls: string[] = [];
+  const local = { id: 'shared-a', workspace_id: 'a', path: '/shared' };
+  const other = { id: 'shared-b', workspace_id: 'b', path: '/shared' };
+  const { threadRepos } = loadSource(new URL('../src/modules/threads/threadRepos.svelte.ts', import.meta.url), {
+    '../../lib/api/client': { api: { post: async (path: string) => { calls.push(path); return other; } } },
+    '../../lib/loadError': { loadErrorText: String },
+    '../../lib/stores/git.svelte': { git: { repos: [local], allRepos: [], ensureStatus() {} } },
+    '../../lib/stores/workspace.svelte': { ws: { currentId: 'a' } },
+    './threadsHelpers': { repoForCwd: (path: string, repos: typeof local[]) => repos.find(r => r.path === path) ?? null },
+  }, { queueMicrotask });
+  assert.equal(threadRepos.forInbox('/shared', 'a'), local);
+  assert.equal(threadRepos.forInbox('/shared', 'b'), null);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, []);
+  // Opening the pane authorizes discovery in its own workspace.
+  assert.equal(threadRepos.repoFor('/shared', 'b'), null);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['/workspaces/b/repos/detect']);
+  assert.equal(threadRepos.forInbox('/shared', 'b'), other);
+  assert.equal(threadRepos.forInbox('/shared', 'a'), local);
+});
+
+test('a registered ancestor cannot override a nested thread checkout, including after failed detection', async () => {
+  const parent = { id: 'outer', workspace_id: 'a', path: '/project' };
+  const nested = { id: 'inner', workspace_id: 'a', path: '/project/child' };
+  const path = '/project/child/src';
+  let calls = 0;
+  const { threadRepos } = loadSource(new URL('../src/modules/threads/threadRepos.svelte.ts', import.meta.url), {
+    '../../lib/api/client': { api: { post: async () => {
+      if (++calls === 1) throw new Error('Offline');
+      return nested;
+    } } },
+    '../../lib/loadError': { loadErrorText: String },
+    '../../lib/stores/git.svelte': { git: { repos: [parent], allRepos: [], ensureStatus() {} } },
+    '../../lib/stores/workspace.svelte': { ws: { currentId: 'a' } },
+    './threadsHelpers': { repoForCwd: () => parent },
+  }, { queueMicrotask });
+  assert.equal(threadRepos.repoFor('/project', 'a'), parent);
+  assert.equal(threadRepos.forInbox(path, 'a'), parent);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 0);
+  assert.equal(threadRepos.repoFor(path, 'a'), null);
+  assert.equal(threadRepos.checked(path, 'a'), false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(threadRepos.repoFor(path, 'a'), null);
+  assert.match(threadRepos.error(path, 'a'), /Offline/);
+  threadRepos.retry(path, 'a');
+  assert.equal(threadRepos.repoFor(path, 'a'), null);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(threadRepos.error(path, 'a'), null);
+  assert.equal(threadRepos.repoFor(path, 'a'), nested);
+  assert.equal(threadRepos.forInbox(path, 'a'), nested);
+  assert.equal(calls, 2);
+});
+
 function fixture(workspace_id = 'a') {
   const history = deferred<unknown>();
   const starts: { target: string; title: string; prompt: string }[] = [];

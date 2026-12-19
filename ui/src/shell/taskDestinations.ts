@@ -3,6 +3,7 @@ import type { ApiRequest, Repo, Session } from '../lib/api/types';
 import type { ProductStory } from '../lib/api/types/product';
 import { fetchNamedIdeProjectsFromServer, normalizeProjectPath } from '../lib/ideProjectsModel';
 import { lightMode, lightRouteAllowed } from '../lib/lightMode.svelte';
+import { builtinEnabled } from '../lib/sidebar';
 import { router } from '../lib/router.svelte';
 import { auth } from '../lib/stores/auth.svelte';
 import { git } from '../lib/stores/git.svelte';
@@ -22,7 +23,7 @@ const features = {
 } as const;
 
 export function allowed(kind: TaskLink['kind']): boolean {
-  return auth.can(features[kind], 'view') && (!lightMode.active || lightRouteAllowed(kind));
+  return builtinEnabled(kind) && auth.can(features[kind], 'view') && (!lightMode.active || lightRouteAllowed(kind));
 }
 export function sameScope(scope: TaskScope): boolean {
   return scope.user === auth.me?.id && scope.workspace === ws.current?.id;

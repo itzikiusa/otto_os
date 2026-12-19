@@ -149,8 +149,11 @@ class AuthStore {
   me: User | null = $state(null);
   /** Real token owner. Equals `me` for a normal session. */
   realUser: User | null = $state(null);
-  /** Effective capabilities map — feature → capability string. Populated after boot. */
-  capabilities: Record<string, string> = $state.raw({});
+  /** Keep both grant sets on the same revision across sign-in, identity
+   *  changes and retries. Older daemons only sent the flat map. */
+  private grants: CapabilitiesResp = $state.raw({ capabilities: {} });
+  get capabilities(): Record<string, string> { return this.grants.capabilities; }
+  get pluginCapabilities(): Record<string, string> | undefined { return this.grants.plugin_capabilities; }
   /** The last `/auth/capabilities` read FAILED: the empty map above is not
    *  the user's real access. The shell shows "Couldn’t load your permissions
    *  — Retry" while it is set; retries run with backoff and on reconnect. */
@@ -226,13 +229,13 @@ class AuthStore {
   /**
    * Custom-plugin variant of {@link can}: returns true when the current user has
    * at least `required` on the plugin `key` (the plugin slug). Root always passes.
-   * Plugin capabilities are returned by `/auth/capabilities` keyed by slug
-   * (string-keyed RBAC axis, parallel to the closed `Feature` enum).
+   * Prefer the whole plugin map whenever present. A missing slug in it
+   * must never pick up a same-named built-in grant.
    */
   canPlugin(key: string, required: Capability): boolean {
     if (!this.me) return false;
     if (this.me.is_root) return true;
-    const granted = this.capabilities[key] ?? 'none';
+    const granted = (this.pluginCapabilities ?? this.capabilities)[key] ?? 'none';
     return capIndex(granted) >= capIndex(required);
   }
 
@@ -265,9 +268,9 @@ class AuthStore {
     this.capabilitiesNoticeDismissed = false;
   }
 
-  private capabilitiesLoaded(caps: Record<string, string>): void {
+  private capabilitiesLoaded(grants: CapabilitiesResp): void {
     this.resetCapabilitiesRetry();
-    this.capabilities = caps;
+    this.grants = grants;
   }
 
   /** A read for `token` failed: flag it (never a silent all-deny) and retry
@@ -297,7 +300,7 @@ class AuthStore {
     try {
       const resp = await api.get<CapabilitiesResp>('/auth/capabilities');
       if (token !== getToken()) return false;
-      this.capabilitiesLoaded(resp.capabilities);
+      this.capabilitiesLoaded(resp);
       if (this.meta?.provider_models_provisional) this.scheduleProvisionalMetaRefresh();
       return true;
     } catch {
@@ -317,10 +320,10 @@ class AuthStore {
     // Never show the previous identity's grants while refreshing or on failure.
     const token = getToken();
     this.resetCapabilitiesRetry();
-    this.capabilities = {};
+    this.grants = { capabilities: {} };
     try {
       const resp = await api.get<CapabilitiesResp>('/auth/capabilities');
-      if (token === getToken()) this.capabilitiesLoaded(resp.capabilities);
+      if (token === getToken()) this.capabilitiesLoaded(resp);
     } catch {
       // Non-fatal for boot, but flagged and retried (capabilitiesError).
       this.capabilitiesFailed(token);
@@ -341,7 +344,7 @@ class AuthStore {
     const token = getToken();
     this.me = null;
     this.realUser = null;
-    this.capabilities = {};
+    this.grants = { capabilities: {} };
     this.resetCapabilitiesRetry();
     this.phase = 'loading';
     try {
@@ -463,8 +466,8 @@ class AuthStore {
           if ((bootCtl.signal.aborted && !timedOut) || token !== getToken()) throw new Error('Boot interrupted');
           this.applyMe(identity);
           this.resetCapabilitiesRetry();
-          this.capabilities = {};
-          if (grants) this.capabilitiesLoaded(grants.capabilities);
+          this.grants = { capabilities: {} };
+          if (grants) this.capabilitiesLoaded(grants);
           else this.capabilitiesFailed(token);
         } else {
           await this.loadMe();
@@ -581,7 +584,7 @@ class AuthStore {
       // The admin signed out elsewhere meanwhile — go to login.
       this.me = null;
       this.realUser = null;
-      this.capabilities = {};
+      this.grants = { capabilities: {} };
       this.resetCapabilitiesRetry();
       this.phase = 'login';
       return;
@@ -621,7 +624,7 @@ class AuthStore {
       clearIdeAuthStorage();
       this.me = null;
       this.realUser = null;
-      this.capabilities = {};
+      this.grants = { capabilities: {} };
       this.resetCapabilitiesRetry();
       this.phase = 'login';
     } finally {
@@ -649,7 +652,7 @@ class AuthStore {
     clearIdeAuthStorage();
     this.me = null;
     this.realUser = null;
-    this.capabilities = {};
+    this.grants = { capabilities: {} };
     this.resetCapabilitiesRetry();
     this.phase = 'login';
   }

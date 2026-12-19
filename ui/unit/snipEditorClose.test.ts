@@ -29,7 +29,7 @@ async function editor(secondary = true) {
       request();
     },
   };
-  // Tauri emits another request on win.close(), then destroys only if allowed.
+  // Rune emits another request on win.close(), then destroys only if allowed.
   function request() {
     let blocked = false;
     listener({ preventDefault() { blocked = true; } });
@@ -37,14 +37,14 @@ async function editor(secondary = true) {
     return blocked;
   }
   const state = componentFunctions(file, ['close', 'approveLeave'], {
-    isTauri: true, isSecondaryWindow: secondary, allowClose: false, closing: false,
+    isDesktopApp: true, isSecondaryWindow: secondary, allowClose: false, closing: false,
     leavePending: null, destroyed: false, rejectClose: false,
     async drainPersistence() { return ++calls.saves > 1; },
     confirmer: { choose() { calls.prompts++; return decision.promise; } },
     router: { canGoBack: true, back() { calls.backs++; } },
     toastError() { calls.errors++; },
     onMount(callback: () => () => void) { dispose = callback(); },
-  }, { '@tauri-apps/api/window': { getCurrentWindow: () => win } });
+  }, { '#desktop/window': { getCurrentWindow: () => win } });
   runInNewContext(register, state);
   await settle();
   return {

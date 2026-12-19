@@ -57,9 +57,13 @@ for (const [width, height, direction, scheme] of [
     await more.tap();
     await expect(menu.getByRole('menuitemcheckbox')).toHaveCount(44);
     await focusedWithin(menu);
-    expect(await menu.evaluate(m => m.scrollHeight > m.clientHeight)).toBe(true);
+    // The filter stays above the scrolling options so it remains reachable.
+    const list = menu.locator('.ctx-options');
+    expect(await list.evaluate(m => m.scrollHeight > m.clientHeight)).toBe(true);
     await page.keyboard.press('End');
     await expect(menu.getByRole('menuitem', { name: 'Removed workspaces…' })).toBeFocused();
+    await expect.poll(() => list.evaluate(m => m.scrollTop)).toBeGreaterThan(0);
+    await expectFullyInViewport(page, search);
     await focusedWithin(menu);
     await expect(menu.getByRole('menuitemcheckbox', { name: /^עברית/ }).locator('.ctx-label')).toHaveCSS('direction', 'rtl');
     await audit(page, info, 'expanded');
@@ -85,6 +89,10 @@ for (const [width, height, direction, scheme] of [
     await page.keyboard.press(direction === 'rtl' ? 'ArrowLeft' : 'ArrowRight');
     const child = page.locator('.ctx-submenu');
     await expectFullyInViewport(page, child);
+    expect(await manage.evaluate(row => {
+      const r = row.getBoundingClientRect();
+      return row.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    })).toBe(true);
     const options = child.getByRole('menuitem');
     await expect(options.nth(handoff === 'redirect' ? 1 : 0)).toBeFocused();
     await page.keyboard.press('End');

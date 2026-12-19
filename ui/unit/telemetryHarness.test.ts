@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { loadSource } from './sourceHarness.ts';
 
-function teardownFixture({ staleInitially = false, replaceOnConfigRead = false, telemetry = true, ownership = 'current' } = {}) {
+function teardownFixture({ staleInitially = false, replaceOnConfigRead = false, telemetry = true, ownership = 'current', fixtureHome = '' } = {}) {
   const meta = {
     telemetry, pid: 4242, dataDir: '/fixture/otto-e2e-owned', port: '7843',
     command: '/fixture/ottod', startedAt: 'Mon Oct 5 10:00:00 2026',
@@ -45,13 +45,13 @@ function teardownFixture({ staleInitially = false, replaceOnConfigRead = false, 
     },
     '@playwright/test': { request: { async newContext() { calls.contexts++; return reachableApi; } } },
     // The run's runtime holders (e2e/holders.ts): none in these fixtures.
-    './holders': { killHoldersFor: () => 0 },
+    './holders.ts': { killHoldersFor: () => 0 },
   }, {
     process: { env: { OTTO_E2E_SLOT: 'ownership-regression' }, cwd: () => '/fixture/ui', kill: (...args: unknown[]) => { calls.signals.push(args); } },
     console: { warn: (...args: unknown[]) => { calls.warnings.push(args); }, log() {} },
   });
   if (ownership !== 'failed') {
-    module.ownFixture(ownership === 'different-pid' ? 8888 : meta.pid, ownership === 'different-dir' ? '/fixture/other' : meta.dataDir);
+    module.ownFixture(ownership === 'different-pid' ? 8888 : meta.pid, ownership === 'different-dir' ? '/fixture/other' : meta.dataDir, fixtureHome);
   }
   return { calls, teardown: module.default as () => Promise<void> };
 }
@@ -99,4 +99,13 @@ test('replacement during config retrieval cannot receive the disable mutation or
   assert.deepEqual(fixture.calls.deletes, []);
   assert.deepEqual(fixture.calls.scans, []);
   assert.equal(fixture.calls.warnings.length, 1);
+});
+
+test('teardown removes only the fixture home that belongs to this run', async () => {
+  for (const home of ['/fixture/otto-e2e-owned-home', '/fixture/other']) {
+    const { calls, teardown } = teardownFixture({ telemetry: false, fixtureHome: home });
+    await teardown();
+    const sent = calls.deletes as string[][];
+    assert.equal(sent.some(([file]) => file === home), home.endsWith('-owned-home'));
+  }
 });

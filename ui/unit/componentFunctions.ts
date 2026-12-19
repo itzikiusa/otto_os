@@ -51,6 +51,7 @@ export function componentFunctions(path: URL, names: string[], state: Record<str
       } else {
         (context.setTimeout ?? setTimeout)(() => urlApi.revokeObjectURL?.(blobUrl), 1000);
       }
+      return Promise.resolve(true);
     },
     ...state,
   };

@@ -223,7 +223,7 @@
     exportingPng = true;
     try {
       const res = await svgToPngDownload(svg, `${fileBase()}.png`);
-      if (res.scaledDown) {
+      if (res?.scaledDown) {
         toasts.info('Exported scaled PNG', `Capped to ${res.width}×${res.height} px to stay within raster limits.`);
       }
     } catch (e) {

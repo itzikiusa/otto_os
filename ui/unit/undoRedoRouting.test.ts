@@ -99,7 +99,7 @@ test('only ⌘Z / ⌘⇧Z count as history keys', () => {
 });
 
 test('the desktop Edit menu emits custom undo/redo ids, not the predefined items', () => {
-  const rs = readFileSync(new URL('../../apps/desktop/src-tauri/src/main.rs', import.meta.url), 'utf8');
+  const rs = readFileSync(new URL('../../apps/desktop/src-tauri/src/lib.rs', import.meta.url), 'utf8');
   assert.match(rs, /"undo",\s*"Undo",\s*true,\s*Some\("Cmd\+Z"\)/);
   assert.match(rs, /"redo",\s*"Redo",\s*true,\s*Some\("Cmd\+Shift\+Z"\)/);
   assert.doesNotMatch(rs, /PredefinedMenuItem::(undo|redo)\(/);

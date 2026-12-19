@@ -1,3 +1,4 @@
+import { BUILTIN_PAGES, renamedRoute } from '../plugins/builtins.ts';
 import { safeJsonParse } from './safeJson.ts';
 // Side by side: pure helpers for the split of the main content column into a
 // primary pane and a SIDE pane (stores/sidePane.svelte.ts, shell/SidePane.svelte).
@@ -7,7 +8,7 @@ import { safeJsonParse } from './safeJson.ts';
 // app at `?embed=1#/<route>` — its own router, stores and event socket, the
 // same auth (localStorage). The two documents talk over `postMessage` using
 // the {@link SideMsg} protocol below; everything here is pure (no Svelte, no
-// DOM, no runtime imports) so it runs under `node --test` (unit/sidePane.test.ts).
+// DOM) so it runs under `node --test` (unit/sidePane.test.ts).
 //
 // One rule keeps the panes honest: a module lives in ONE pane. A navigation
 // (in either document) to a route whose {@link paneKey} the OTHER pane shows
@@ -27,24 +28,15 @@ export function routeOf(hashOrRoute: string): string {
   return hashOrRoute.replace(/^#?\/?/, '');
 }
 
-/**
- * The pane-ownership key of a route: the sidebar entry it belongs to. Mirrors
- * `activeNavId` (lib/sidebar.ts — a parity test pins them together) without
- * importing it, so this file stays dependency-free: the default route is
- * Agents, `plugin/<slug>` is per plugin, Database / Message Brokers belong to
- * Connections, Design Hall / Canvas belong to Product, and Personal Agents to
- * Scheduled Tasks.
- */
+/** Built-in plugins declare their panes alongside their routes. Runtime
+ *  plugins all share one route and get a separate pane for each slug. */
 export function paneKey(route: string): string {
-  const parts = routeOf(route).split(/[/?]/);
+  const raw = routeOf(route);
+  const parts = (renamedRoute(raw) ?? raw).split(/[/?]/);
   const mod = parts[0] ?? '';
   if (mod === '') return 'agents';
   if (mod === 'plugin') return `plugin/${parts[1] ?? ''}`;
-  if (mod === 'database' || mod === 'brokers') return 'connections';
-  if (mod === 'design' || mod === 'canvas') return 'product';
-  if (mod === 'personal-agents') return 'scheduled-tasks';
-  if (mod === 'workbench') return 'ide';
-  return mod;
+  return BUILTIN_PAGES.get(mod)?.pane ?? mod;
 }
 
 // ─── Split geometry ─────────────────────────────────────────────────────────
@@ -261,7 +253,7 @@ export interface RemoteCommand {
 /** Side pane → host. */
 export type GuestMsg =
   | { ns: typeof SIDE_NS; type: 'ready'; route: string }
-  | { ns: typeof SIDE_NS; type: 'route'; route: string }
+  | { ns: typeof SIDE_NS; type: 'route'; route: string; overlayOpen?: boolean }
   | { ns: typeof SIDE_NS; type: 'open-in-main'; route: string }
   | { ns: typeof SIDE_NS; type: 'key'; action: string; index?: number }
   | { ns: typeof SIDE_NS; type: 'close' }
@@ -304,9 +296,11 @@ export function readGuestMsg(data: unknown): GuestMsg | null {
   const ns = SIDE_NS;
   switch (o.type) {
     case 'ready':
-    case 'route':
     case 'open-in-main':
       return str(o.route) ? { ns, type: o.type, route: routeOf(o.route) } : null;
+    case 'route':
+      if (!str(o.route)) return null;
+      return { ns, type: 'route', route: routeOf(o.route), ...(o.overlayOpen === true ? { overlayOpen: true } : {}) };
     case 'key':
       if (!str(o.action, 64)) return null;
       return typeof o.index === 'number' && Number.isInteger(o.index)

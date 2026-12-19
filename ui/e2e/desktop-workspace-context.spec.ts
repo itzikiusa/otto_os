@@ -52,6 +52,43 @@ test('workspace context previews all shared fields, sends version and preserves 
   await expect(page.getByText(/Saved revision 4/)).toHaveCount(0);
 });
 
+test('curated Threads context is opt-in per provider and remains reviewable before saving', async ({ page }) => {
+  let stored: Record<string, unknown> = config('Confirm with the team');
+  await page.route('**/api/v1/**', async (route) => {
+    const req = route.request();
+    if (!new URL(req.url()).pathname.endsWith('/context')) return route.fulfill({ json: [] });
+    if (req.method() === 'PUT') {
+      const body = req.postDataJSON();
+      stored = { ...stored, ...body, context_version: body.context_version + 1 };
+    }
+    return route.fulfill({ json: stored });
+  });
+  await page.goto('/e2e/fixtures/workspace-context.html');
+  const gemini = page.getByRole('switch', { name: 'Share with Gemini' });
+  const muse = page.getByRole('switch', { name: 'Share with Muse' });
+  await expect(gemini).not.toBeChecked();
+  await expect(muse).not.toBeChecked();
+  await page.getByLabel('Decisions', { exact: true }).fill('Keep this private until Monday');
+  const group = page.getByTestId('context-thread-sharing');
+  await group.getByText('Review text to share').click();
+  await expect(group).toContainText('Confirm with the team');
+  await expect(group).toContainText('Keep this private until Monday');
+  await gemini.click();
+  await saveButton(page).click();
+  await expect.poll(() => stored.thread_context_providers).toEqual(['gemini']);
+  await page.reload();
+  await expect(gemini).toBeChecked();
+  await expect(muse).not.toBeChecked();
+  await gemini.click();
+  await muse.click();
+  await saveButton(page).click();
+  await expect.poll(() => stored.thread_context_providers).toEqual(['muse']);
+  await expect(saveButton(page)).toBeDisabled();
+  await muse.click();
+  await saveButton(page).click();
+  await expect.poll(() => stored.thread_context_providers).toEqual([]);
+});
+
 test('late load and save responses cannot overwrite a different workspace draft', async ({ page }) => {
   let releaseLoad!: () => void;
   const loadBlocked = new Promise<void>((resolve) => releaseLoad = resolve);

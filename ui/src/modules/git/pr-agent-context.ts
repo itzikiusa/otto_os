@@ -5,7 +5,7 @@
 // unit-tested in unit/prAgentContext.test.ts.
 import type { FileDiff, PrDetail, Repo, RuntimeAccessMode } from '../../lib/api/types';
 import { formatNumber } from '../../lib/intlCache.ts';
-import { prAgentPrompt, prRef } from './pr-agent';
+import { prAgentPrompt, prRef } from './pr-agent.ts';
 
 /** A run of diff rows picked in the Code tab ("Explain these lines"). */
 export interface LinePick {

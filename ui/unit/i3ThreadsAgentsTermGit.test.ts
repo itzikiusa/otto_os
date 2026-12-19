@@ -179,6 +179,7 @@ test('HIGH #7 RuntimeStartComposer clears only submittedDraftKey when workspace 
 
   const s = componentFunctions(threads('RuntimeStartComposer.svelte'), ['run'], {
     busy: false,
+    blocked: null,
     provider: 'claude',
     runtime: true,
     councilReady: false,
@@ -188,13 +189,12 @@ test('HIGH #7 RuntimeStartComposer clears only submittedDraftKey when workspace 
     selectedEffort: null,
     interactionMode: 'full',
     planSupported: false,
-    files: { list: [], picked: [{ id: 'f-b' }] },
+    files: { list: [], picked: [{ id: 'f-b' }], context: [{ id: 'c-a' }] },
     accessMode: 'approval-required',
     ownError: '',
     draftKey: 'threads-stage:ws-A:/a',
     hydratedKey: 'threads-stage:ws-A:/a',
     prompt: 'Draft for A',
-    stageContext: [{ id: 'c-a' }],
     stageExtrasByKey: extras,
     providerReadiness: () => ({ available: true, message: '' }),
     harnessLabel: (p: string) => p,
@@ -209,7 +209,7 @@ test('HIGH #7 RuntimeStartComposer clears only submittedDraftKey when workspace 
   s.draftKey = 'threads-stage:ws-B:/b';
   s.hydratedKey = s.draftKey;
   s.prompt = 'Draft for B';
-  s.stageContext = [{ id: 'c-b' }];
+  s.files.context = [{ id: 'c-b' }];
 
   resolveLaunch(true);
   assert.equal(await p, true);
@@ -217,7 +217,7 @@ test('HIGH #7 RuntimeStartComposer clears only submittedDraftKey when workspace 
   assert.equal(extras.has('threads-stage:ws-A:/a'), false);
   assert.equal(extras.has('threads-stage:ws-B:/b'), true);
   assert.equal(s.prompt, 'Draft for B', 'workspace B draft must stay intact');
-  assert.deepEqual(JSON.parse(JSON.stringify(s.stageContext)), [{ id: 'c-b' }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(s.files.context)), [{ id: 'c-b' }]);
 });
 
 // ── Medium · Splits Enter & Send route to missed targets only ────────────────

@@ -119,7 +119,7 @@ test('the details card floats beside a Claude thread, heads the right panel, and
   await expect(subs).toContainText('Subagents · 1 working');
   const sub = subs.getByTestId('details-subagent');
   await expect(sub).toHaveAttribute('data-word', 'Working');
-  await expect(sub).toContainText(/PR sweep\s*Working\s*\d+s/);
+  await expect(sub).toContainText(/PR sweep\s*Working\s*·\s*\d+s/);
 
   // Nothing in the conversation runs under the card.
   const cardBox = (await card.boundingBox())!;

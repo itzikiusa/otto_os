@@ -50,7 +50,7 @@
   </SideSection>
   <SideSection title="Generated clips" count={clips.length}>
     {#if clips.length === 0}
-      <EmptyState variant="panel" icon="volume" title="No voice clips yet" body="Enter dialogue in the editor and click Generate Speech." />
+      <EmptyState variant="panel" icon="volume" title="No voice clips yet" body={canEdit ? 'Enter dialogue in the editor and click Generate speech.' : 'Saved clips will appear here.'} />
     {:else}
       <div class="tts-clips" data-testid="tts-clip-history">
         {#each clips as clip (clip.id)}

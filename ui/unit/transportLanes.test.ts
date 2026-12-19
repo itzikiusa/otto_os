@@ -69,12 +69,12 @@ function loadLane() {
   return loadSource(new URL('../src/lib/api/lane.ts', import.meta.url), {});
 }
 
-function loadClient(opts: { lane: Record<string, any>; fetch: (url: string, init?: RequestInit) => Promise<Response>; timers?: ReturnType<typeof manualTimers>; locks?: unknown }) {
+function loadClient(opts: { lane: Record<string, any>; fetch: (url: string, init?: RequestInit) => Promise<Response>; timers?: ReturnType<typeof manualTimers>; locks?: unknown; location?: URL }) {
   return loadSource(
     new URL('../src/lib/api/client.ts', import.meta.url),
     { '../stores/serviceHealth.svelte': { serviceHealth: { report() {} } }, './lane': opts.lane },
     {
-      location: { port: '', protocol: 'tauri:', origin: 'tauri://localhost' },
+      location: opts.location ?? { port: '', protocol: 'tauri:', origin: 'tauri://localhost' },
       fetch: opts.fetch,
       ...(opts.timers ? { setTimeout: opts.timers.setTimeout, clearTimeout: opts.timers.clearTimeout } : {}),
       navigator: opts.locks ? { locks: opts.locks } : {},
@@ -85,6 +85,19 @@ function loadClient(opts: { lane: Record<string, any>; fetch: (url: string, init
 const ALT = 'http://localhost:7700';
 const INT = 'http://127.0.0.1:7700';
 const ok = (body = '{}') => new Response(body, { status: 200 });
+
+test('a daemon-served app uses only aliases allowed by its document policy', () => {
+  for (const [origin, alias, expected] of [
+    [INT, ALT, 'active'],
+    ['http://127.0.0.1:7811', 'http://localhost:7811', 'none'],
+    ['https://127.0.0.1:7811', 'https://localhost:7811', 'none'],
+    [INT, 'http://[::1]:7700', 'none'],
+  ]) {
+    const client = loadClient({ lane: loadLane(), location: new URL(origin), fetch: async () => ok() });
+    client.setAltLoopbackBase(alias);
+    assert.equal(client.altLoopbackState(), expected, origin + ' → ' + alias);
+  }
+});
 
 test('alias: a network failure suspends it, retries the GET on 127.0.0.1, and a health probe re-enables it', async () => {
   const timers = manualTimers();

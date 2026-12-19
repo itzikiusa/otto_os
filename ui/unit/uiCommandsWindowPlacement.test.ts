@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { windowOpenPlan } from '../src/lib/uiCommands/windowPlacement.ts';
 
-const base = { tauri: true, embedded: false, detachable: true, sideShows: false, mainShows: false, fallback: false };
+const base = { desktop: true, embedded: false, detachable: true, sideShows: false, mainShows: false, fallback: false };
 
 test('desktop: a module not on screen opens in a NEW window, not over the side pane', () => {
   // The side pane may show the person's own work (or be too narrow): neither matters.
@@ -20,7 +20,7 @@ test('the main pane already showing it stays there', () => {
 });
 
 test('web: an explicit window request is refused honestly; the daemon auto-open falls back to the side pane', () => {
-  const web = { ...base, tauri: false, detachable: false };
+  const web = { ...base, desktop: false, detachable: false };
   assert.equal(windowOpenPlan(web), 'refuse');
   assert.equal(windowOpenPlan({ ...web, fallback: true }), 'side');
   assert.equal(windowOpenPlan({ ...web, embedded: true }), 'refuse');

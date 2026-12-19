@@ -137,6 +137,10 @@ time, assertions ✓/✗ and the start of the response, with **Open in API clien
 to open the automation; and a link to the verifier's thread. The last three rounds are kept on the check. Files are kept
 with the run and removed when the run is deleted.
 
+Selecting another evidence file opens a preview inside Otto. Text logs
+show up to the first 128 KiB as plain text. Use **Download** for the full
+file or to open binary evidence in a compatible app.
+
 ### When a check keeps failing
 
 A failing check goes back to the agents as a fix task with its evidence. Each

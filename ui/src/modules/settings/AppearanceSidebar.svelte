@@ -13,16 +13,13 @@
     resolveGroupOrder,
     resolveOrder,
     sidebarSections,
-    type SidebarPluginEntry,
   } from '../../lib/sidebar';
 
   // The full resolved sidebar list (same logic as the Navigator/Rail): built-ins
   // the user may see + permitted plugins, in the saved order, including hidden
   // ones (so they can be toggled back on here).
   const sidebarPlugins = $derived(
-    plugins.list
-      .filter((p) => auth.canPlugin(p.slug, 'view'))
-      .map((p): SidebarPluginEntry => ({ id: `plugin/${p.slug}`, icon: p.icon, label: p.name })),
+    plugins.navigation((slug) => auth.canPlugin(slug, 'view')),
   );
   const sidebarResolved = $derived(
     resolveOrder(availableModules((f) => auth.can(f, 'view'), sidebarPlugins), ui.sidebarOrder),

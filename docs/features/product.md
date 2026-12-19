@@ -1,5 +1,12 @@
 # Otto Product — Jira / Confluence Product-Owner Workflows
 
+Product is an optional built-in page, off by default. Enable it from
+**Settings → Appearance → Built-in plugins on this device** or a saved
+`#/product/<story>` link. Existing permissions still apply. Disabling the
+page leaves stories, attachments, watchers, workflows and the daemon API
+intact. **Design Hall** has its own sidebar entry for Create, Designs,
+Whiteboard, 3D and Voice.
+
 Otto's **Product** module turns an imported Jira issue or Confluence page into a
 living product-owner workspace: run a fan-out of analysis agents over it, collect
 and post back clarifying questions, suggest a rewrite, generate PO-approved test

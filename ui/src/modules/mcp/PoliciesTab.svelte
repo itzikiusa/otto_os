@@ -96,7 +96,7 @@
     try {
       const doc = await mcpCpApi.cpExportPolicies();
       const filename = `mcp-policies-${new Date().toISOString().slice(0, 10)}.json`;
-      downloadJson(doc, filename);
+      if (!(await downloadJson(doc, filename))) return;
       toasts.success('Exported policies', filename);
     } catch (e) {
       toastError('Couldn’t export', e);

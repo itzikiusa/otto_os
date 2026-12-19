@@ -41,8 +41,7 @@ test('the chooser has four rows that lead with the job and end with the place', 
   for (const r of rows) assert.equal(r.route, r.id === 'goal' ? 'workflows' : r.id, `${r.id} opens its own place`);
   assert.match(g.AUTOMATE_GUIDE_FOOTER, /^Every morning\? One prompt → a Scheduled task\. Several steps → a Workflow with a Schedule trigger\.$/);
   // Every route lands on a real sidebar module (personal-agents is the hub home).
-  const side = src('../src/lib/sidebar.ts');
-  for (const r of rows) assert.match(side, new RegExp(`'${r.route}'`), `${r.route} must route to a known sidebar module`);
+  for (const r of rows) assert.ok(sidebar.BUILTIN_PAGES.get(r.route)?.owner, `${r.route} must route to a known sidebar module`);
 });
 
 test('every row passes the sidebar role check for a person who can open everything', () => {

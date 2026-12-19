@@ -70,6 +70,66 @@ count that was interrupted after the first delta, then `close`.
 
 ## 2. Session lifecycle
 
+### Launch and resume by provider
+
+These are Otto's built-in launch paths. A structured Thread and a terminal
+session can use the same working directory, project, provider account and
+[workspace context](agent-context-injection.md#per-provider-reference).
+They still have separate native conversations. This table records the
+launch templates and structured behavior exercised by local fixtures.
+An installed CLI and its account determine the available models, modes,
+commands and tools. For a comparison of answers and actual work, see the
+[repeatable quality comparison](../testing/threads-reference.md#repeatable-quality-comparison).
+
+| Provider | Terminal resume | Structured launch and resume | What to check in Threads |
+|---|---|---|---|
+| Claude Code | `--resume <id>` | Stream JSON with `--session-id` or `--resume` | Wait for model, effort and permission acknowledgements. The CLI can report its session ID after receiving input. |
+| Codex | `resume <id>` using the captured rollout | `codex app-server`, then `thread/start` or `thread/resume` | Preserve the thread ID while another writer holds it. Confirm the model and effort on turn acceptance. |
+| Pi | `--session-id <id>` | `pi --mode rpc` with `--session <id>` to resume | Check `get_state` for the ID and the actual thinking level. Otto stores Pi's `off` as `none`. |
+| Gemini | `--resume <id>` | `gemini --acp`, then ACP session setup | Use the advertised modes. Workspace text is opt-in. Sign-in and account restrictions still apply. |
+| Grok | `--resume <id>` | `grok … agent … stdio`, then ACP session setup | The CLI selects access at launch. Otto handles client filesystem and terminal calls. A running turn can receive an interjection. |
+| Antigravity | `--conversation <id>` using the captured conversation | `agy acp`, then ACP session setup | Model changes can alter available thought levels. Only this adapter infers tiers from model suffixes. |
+| OpenCode | Starts fresh | `opencode acp`, then ACP session setup | Confirm model, effort and build or plan mode in order. Avoid resuming whichever session last used the folder. |
+| Muse Code | Starts fresh | `muse acp`, then ACP session setup | Use supported permission modes and model options. Workspace text is opt-in. |
+
+For ACP, Otto prefers `session/resume` and can use `session/load` when
+advertised. A missing resume capability or confirmed missing conversation
+can start a new conversation with a [visible context handoff](#per-turn-model-effort-and-images).
+Busy writers and other transient failures preserve the original ID. Both
+**Revive** and sending a message allow one retry of the initial launch.
+Automated engine threads require the original conversation.
+
+Check the whole response at each step of ACP configuration. Changing
+models can change the available effort levels and reset Plan. A model or
+effort response showing Code while Plan is selected triggers a separate
+mode request. A later reply that changes a previously confirmed model or
+the requested effort stops the send with `configuration_changed`. Retry
+starts a new process. On Antigravity, explicit effort options for the
+current model take precedence over levels inferred from model suffixes.
+
+Codex uses the last command-line `developer_instructions` setting. When
+Otto adds workspace instructions to a custom launcher it carries forward
+the effective custom text, followed by the workspace block. Both the
+terminal and structured launch get the combined setting. Codex uses its
+built-in planning instructions during Plan. Leaving Plan restores the
+launch instructions. Otto reads these overrides from the argument list
+without opening custom scripts or user configuration files.
+
+The launch templates live in `crates/otto-sessions/src/providers.rs`.
+Structured adapters, the shared resume policy and the fixture-backed tests
+live in `crates/otto-agent-protocol/{src,tests}`.
+
+`ui/e2e/desktop-threads-provider-input.spec.ts` opens a terminal and a
+structured conversation in the same disposable checkout for every row.
+It checks the text the fixture received after PTY paste and Enter or
+protocol dispatch, the model, reasoning flags, workspace marker, structured
+approval settings and delegation instructions. The checks exercise Codex `minimal`
+and Pi `none` (sent as `off`), including a Pi refusal before the first
+successful message. A pending input leaves recovery history available
+until dispatch. The fixture saves only match results. The adjacent
+`desktop-threads-workspace-text.spec.ts` covers opt-in Gemini and Muse
+sharing across commands, follow-ups, fresh starts and revocation.
+
 ### Claude (SDK control protocol; `claude.rs`)
 
 1. **Spawn and initialize.** Spawn with the argv above. Send
@@ -189,6 +249,9 @@ count that was interrupted after the first delta, then `close`.
    `MCP_CONNECTION_NONBLOCKING=0` unless the daemon's environment sets it:
    Claude Code then connects its MCP servers before the first request
    instead of telling the agent they all disconnected (T3 Code #34822).
+   If Claude reports a different session ID, Otto stops the process and
+   retains the saved ID. Claude can report this after accepting the first
+   message, so check delivery before sending it again.
 11. **Escaped jobs.** Claude Code starts some jobs in a process group of
    their own, which the group kill misses. While the session is busy its
    process tree is recorded once a second (`ps`); when the process is
@@ -207,8 +270,8 @@ The framing is newline-delimited JSON-RPC **without** a `"jsonrpc"` member:
 2. **Thread.** Send `thread/start {cwd, model?, approvalPolicy, sandbox}`.
    With a known thread, send
    `thread/resume {threadId, excludeTurns:true, …}` instead (`:7061-7108`).
-   If the resume fails, Otto starts a fresh thread. T3 Code unarchives an
-   archived thread and retries (`:6725-6741`); Otto does not.
+   A busy writer or unavailable account leaves this thread intact.
+   A confirmed missing rollout follows the recovery rules below.
 3. **Prompt.** `turn/start {threadId, input:[{type:"text", text}],
    approvalPolicy, sandboxPolicy}` (`buildCodexTurnStartParams`, `:744-818`).
 4. **Runtime mode.** T3 Code's approval-required mode is
@@ -264,21 +327,21 @@ The framing is newline-delimited JSON-RPC **without** a `"jsonrpc"` member:
 T3 Code's ACP runtime is `packages/provider-acp/src/server/AcpSessionRuntime.ts`
 plus `adapter.ts`.
 
-1. **Initialize.** Send `initialize` with **no fs and no terminal**
-   capabilities. T3 Code advertises none for Claude-ACP, Gemini or Grok
-   (`AcpSessionRuntime.ts:1789-1803`, `adapter.ts:2297-2306`). Otto answers
-   any `fs/*` / `terminal/*` request with `-32601`. T3 Code prefers the ACP
+1. **Initialize.** Otto advertises client filesystem and terminal
+   capabilities for Grok. Other adapters keep their own tools. T3 Code
+   advertises neither for Claude-ACP, Gemini or Grok
+   (`AcpSessionRuntime.ts:1789-1803`, `adapter.ts:2297-2306`). T3 Code prefers the ACP
    v2 preview and falls back to v1 (`packages/effect-acp/src/client.ts:679-703`).
    Otto speaks **v1**, which both installed agents answer.
-2. **Session.** With a known id, send `session/resume` when the agent
-   advertises `sessionCapabilities.resume` (no history replay; agy, grok,
-   opencode and muse do — live 2026-11-23), retrying as `session/load` if it
-   is refused; else `session/load` if the agent advertised
-   `loadSession`; otherwise send `session/new {cwd, mcpServers:[]}`
-   (`AcpSessionRuntime.ts:2217-2260`). A failed load starts a fresh session
-   (`adapter.ts:6997-7019`). Otto drops the history the agent replays
-   during `session/load` (`AcpSessionRuntime.ts:1736-1765`).
-3. **Auth.** Authentication is **lazy**. Only after `session/new|load` fails
+2. **Session.** ACP [session setup](https://agentclientprotocol.com/protocol/v1/session-setup)
+   exposes two independent capabilities. With a known ID, use `session/resume`
+   if `sessionCapabilities.resume` is present, even without `loadSession`.
+   Use `session/load` only if advertised, including as a fallback when the
+   preferred resume fails for a reason other than authentication. The driver
+   filters replayed history. An unusable
+   or mismatched session ID stops a queued prompt before delivery.
+3. **Auth.** Authentication is **lazy**. Only after `session/new`,
+   `session/resume` or `session/load` fails
    with `-32000` does Otto send `authenticate {methodId}`, with the
    flavour's preferred advertised method or else the first `agent`-type
    method, and then retry once (`:1065-1078`, `:2164-2208`). Terminal and
@@ -413,7 +476,9 @@ protocol from a script.
   {aborted}`.
 - A turn ends at `agent_settled` once the process has sent one. pi 0.x has
   no `agent_settled`, so there the turn ends at a `willRetry: false`
-  `agent_end`.
+  `agent_end`. For a new process the first non-retrying end releases
+  the turn immediately. Its matching settlement cannot close a subsequent
+  prompt, even if the queue drains or the daemon reattaches between events.
 - A provider failure is not a refused prompt. The prompt is `started`, and
   the run ends with the last assistant message's `stopReason: "error"` +
   `errorMessage`. Seen live: an expired openai-codex OAuth refresh and the
@@ -893,16 +958,32 @@ the requested change takes effect. Changing models clears an incompatible
 inherited level. Other drivers can drop unsupported levels with a notice
 when they learn their capabilities during startup.
 
-When a restart cannot reload the conversation (the agent has no
-`loadSession`, or `session/load` fails), the ACP driver starts a new session
-and the thread says so: a session boundary plus the notice "<Provider> could
-not reload this conversation — it starts fresh from here and does not
-remember the messages above". It never continues silently on a blank
-context.
+When a native conversation is confirmed missing or the CLI has no resume
+capability, Otto marks the point in the timeline and prepares a bounded handoff
+for the same provider and account. A regular message carries that handoff once.
+The handoff survives restart. Slash commands remain commands and leave it
+waiting. Starting with fresh context cancels it. The handoff follows the same
+history and attachment limits as a provider switch.
 
-The model sticks: it becomes the session's `model`, so a later respawn
-launches on it. A refused Claude switch arrives as an `error` event; the turn
-still runs.
+An explicit model selection sticks across restarts. A provider-reported
+default remains unpinned. Claude confirms model, effort and permission
+changes before receiving the message. A model refusal fails that message.
+A permission or plan refusal stops the process before it can run under
+the old policy. Codex confirms the model and effort when it accepts
+[`turn/start`](https://developers.openai.com/codex/app-server/).
+Pi reads the selected thinking level back from the CLI when available
+so the chip reflects any limit the model applied.
+
+ACP drivers use the [session configuration](https://agentclientprotocol.com/protocol/v1/session-config-options)
+categories and values the agent actually advertises. This includes grouped
+choices and vendor-specific IDs. They check queued input against the
+negotiated capabilities, then wait for setting replies in order. A rejected
+plan request never runs as a regular edit. A refused effort leaves the
+previous level active and appears on the timeline. Codex, Pi and Grok
+mark a steered message pending until the provider responds. Claude does
+the same while waiting for a switch, then marks the message sent on write.
+If the turn ends first, check the timeline before retrying an uncertain
+delivery. Otto never resends it automatically.
 
 ### Stopping background work
 
@@ -1023,20 +1104,25 @@ and still remembered the image.
   the restart cut off tells its parent: "Codex was interrupted when Otto
   restarted: …" (`stopped` on its card) and, when the parent's agent asked
   it, one queued reply saying so — once, without respawning the parent.
-- **Stall watchdog.** A turn that emits nothing for 15 min (45 min while one
-  of its tools runs) is interrupted with `turn.terminal reason: "stalled"`
-  and a `system_notice`. A pending approval or pending background work is
-  never a stall (`RuntimeConfig::stall_after` / `stall_tool_after`).
+- **Stall watchdog.** Progress resets the inactivity clock. A turn can run
+  for hours while it makes progress. After 15 minutes of silence, or 45
+  minutes while a tool runs, the runtime interrupts it with
+  `turn.terminal reason: "stalled"` and a `system_notice`. An ACP terminal
+  command gets the tool allowance even when the provider omits its tool
+  card. Polling unchanged output cannot extend the deadline. A silent
+  file read cannot suspend it indefinitely. A pending approval or pending
+  background work suspends the check (`RuntimeConfig::stall_after` and
+  `stall_tool_after`).
 - **Revive and delete.** `POST /runtime-sessions/{id}/reopen` clears
   `closed` (in order with the close's own write) and respawns a closed or dormant agent with
   its resume key, without sending a prompt of its own (what waits in its
   queue — a child thread's reply — then goes out). An already-live process is preserved. If the process exits before it is ready, the runtime resumes
   once more unless the exit says the conversation is gone ("No
   conversation found"): a passing failure keeps the provider's conversation
-  (T3 Code #34762). If that fails too (the provider lost
-  the conversation), the runtime starts a fresh provider thread, keeps the
-  timeline, and adds a notice that the agent does not remember it; the old
-  key is kept until the fresh one is up. Concurrent reopens and prompts share
+  (T3 Code #34762). A second temporary failure keeps the old key.
+  Only confirmed conversation loss or an unsupported resume starts a new
+  conversation, with a visible recovery handoff. Engine threads require
+  the original session. The old key remains until recovery succeeds. Concurrent reopens and prompts share
   the per-session spawn lock: one process per thread. `DELETE
   /runtime-sessions/{id}` closes the session, then removes its row (entities
   cascade) and attachments.
@@ -1053,6 +1139,16 @@ and still remembered the image.
 that intent. It does not send a prompt, terminate work or create another Otto
 thread. `/new` retains its separate-thread behavior. Fresh intent is part of
 the saved composer draft.
+
+With an idle conversation, **+ → Start fresh with recent messages…** and
+the recovery action on resume or context-limit errors prepare that same
+flag. `runtime/recentMessages.ts` takes only completed top-level user and
+assistant text from completed, non-agent-origin turns in the loaded window
+since the last `session_boundary`. It limits the editable excerpt to 12
+messages, 8,000 UTF-16 units per message and 32,000 overall. Any omission
+or clipping is disclosed in the dialog. The assembled prompt contains only
+the excerpt that the person explicitly kept. Restoring the failed request
+and its attachments uses the existing edit path for an empty draft.
 
 The runtime serializes admission with ordinary prompts, queue delivery, close
 and reopen. A running turn, background task, queued message or pending request
@@ -1089,8 +1185,16 @@ driver and records only the message. `commit_fresh` persists provider, meta,
 model and effort (`set_provider`; no schema change) and emits the boundary
 with `handoff`; `provider_session.updated` carries `provider` /
 `provider_slug`. A failure restores every moved field and the native identity,
-and adds no boundary. Pi has no fake CLI, so its leg is covered only by the
-shared code path.
+and adds no boundary. The UI uses the destination's baseline capabilities
+until it receives its own live session. Simultaneous fresh-start and
+handoff intents require the person to choose which to keep. Browser tests
+use `ui/e2e/fake-pi.mjs` for Pi's RPC transport.
+
+An explicit provider or login switch with history rejects a raw provider
+slash command before retiring the old agent. Otherwise the history prefix
+would turn the command into prose. Empty handoffs allow commands. The
+recorded input flag refers to actual history text. Multi-component absolute
+paths remain ordinary prompts.
 
 ### Durable composer state
 
@@ -1098,7 +1202,8 @@ shared code path.
 `runtime_composer_drafts`, scoped to user, workspace and runtime session. The
 human-only routes reject managed-agent, MCP and share credentials. Draft
 content includes text, attachments (bytes and names), model, effort,
-`access_mode`, `fresh_context`, `provider` (an armed switch), and attributed review/diff context chips. Action
+`access_mode`, `plan`, `fresh_context`, `provider` (an armed switch), `account_id`,
+and attributed context chips. Action
 flags such as sending, stopping and replay sequence are live UI state only.
 No draft content is put in browser local storage.
 
@@ -1109,8 +1214,16 @@ late load survive, and added context merges by stable ID. A revision mismatch
 returns **409**, suspending automatic writes; explicit Retry reloads the
 revision and saves this window's local version. It does not merge competing
 text. An accepted prompt or queue operation acknowledges only the submitted
-snapshot, retaining later edits and model/effort/access preferences. Failed
-sends retain the draft; recovery never sends it automatically.
+snapshot. It clears unchanged local model, effort and access overrides so a
+live confirmation, reset or refusal can take effect. Edits made while
+sending survive. Failed sends retain the draft. Recovery never sends it
+automatically.
+
+The writer preserves Plan and account choices even without message text.
+The empty account ID explicitly selects the default login. An older
+daemon that omits a requested Plan leaves the local choice in place and
+shows a warning without retrying indefinitely. A new target selected during
+a failed switch keeps its own provider and login together.
 
 Limits: 1 MiB text, 20 attachments at 10 MiB decoded each, 32 context chips at
 128 KiB text each, and 24 MiB total serialized draft/request size. Attachment
@@ -1124,6 +1237,24 @@ tombstones remain until thread deletion, which cascades the row. Quota and
 validation failures are explicit; content is not silently truncated.
 
 ### Selected review and diff context
+
+`runtime/composerContext.ts` also assembles file and folder mentions as
+resolved paths, a terminal selection as text, and a reviewed recovery
+excerpt as prior conversation text. An explicitly picked UTF-8 text file
+uses a `document:` ID and the existing `diff` context kind. Its label and
+contents are readable before send. The picker, drop and paste paths enforce
+128 KiB per text file and 512 KiB of text files in total, checking again
+after concurrent reads. Native images and PDFs stay in the media fields.
+
+**Add workspace context…** is available at the start and during a
+conversation. `WorkspaceContextDialog.svelte` fetches the selected working
+diff, active structured thread or Vault note on demand. Both composers
+recognize trailing `@git:diff`, `@thread:ID` and `@vault` shortcuts. Only
+**Add to draft** accepts an excerpt. The displayed text is editable and
+limited to 128 KiB per chip. A partial result is labeled. An earlier
+thread supplies up to 12 completed top-level messages from its recent
+turns since the last session boundary. The selected text remains a
+snapshot until you replace or remove it.
 
 The inspector's Pull request surface loads complete comment conversations;
 **Add to chat** preserves the comment/replies, author, PR URL, location and
@@ -1153,14 +1284,15 @@ each event into a projection (`packages/client-runtime/src/state/threads.ts:937-
 
 ## 6. Official crates
 
-- **ACP.** `agent-client-protocol` **5.0.0** (schema 1.15.1). Every message
-  Otto sends or parses uses its v1 wire types (`InitializeRequest`,
+- **ACP.** `agent-client-protocol` **5.9.0**. Standard messages use
+  its v1 wire types (`InitializeRequest`,
   `AuthenticateRequest`, `NewSessionRequest`, `LoadSessionRequest`,
   `PromptRequest`, `CancelNotification`, `SessionNotification`,
   `RequestPermissionRequest/Response`, …). Otto does not use the crate's
   connection runtime: Otto's runtime must own the process (for the safety
-  pipeline), and the driver stays sans-IO and unit-testable. Otto's own
-  code is only the JSON-RPC envelope and id correlation.
+  pipeline), and the driver stays sans-IO and unit-testable. The driver
+  also reads session identity, vendor extensions and changing
+  `configOptions` independently of the standard wire types.
 - **Codex.** crates.io `codex-app-server-protocol` is **0.63.0**, published
   from a fork (`namastexlabs/codex`). It lags the installed codex-cli
   **0.166.0** by about a hundred releases (`thread/*`, `turn/*` and `item/*`
@@ -1185,8 +1317,10 @@ private helpers as `SessionManager::create`, in the same order:
 3. `trust::ensure_trusted_async` (claude, codex and grok pre-trust);
 4. the context hook (`--add-dir` / `--append-system-prompt-file` /
    `--settings` for claude, `developer_instructions` + `CODEX_HOME` for
-   codex, `--rules` for grok, the `OTTO_AGY_CONTEXT_DIR` env for agy, which
-   the driver turns into the system-prompt append);
+   codex, `--rules` for grok, `OPENCODE_CONFIG` for opencode,
+   `--append-system-prompt` / `--skill` for Pi, and the
+   `OTTO_AGY_CONTEXT_DIR` env for agy, which the driver turns into the
+   system-prompt append);
 5. a driver's `tail_args` (grok's `agent stdio`);
 6. `apply_sandbox`, **last**, over the fully built argv: the
    `process_sandbox` Seatbelt profile, same `sandbox_decision`.
@@ -1195,6 +1329,12 @@ A named provider account and a workspace network profile apply as for a
 terminal session; an unknown or unusable account or profile fails the spawn.
 A child with a network profile is not held across a daemon restart (its
 tunnels end with the daemon): it resumes by a respawn with fresh tunnels.
+
+The runtime validates linked projects against the workspace and uses a
+thread-specific bundle for curated project text. Gemini and Muse support
+[optional workspace text in a separate ACP prompt block](./agent-context-injection.md#sharing-workspace-text-with-gemini-and-muse).
+Both start off. A failed launch or rejected input restores the previous
+model, effort and access choices before another prompt can enter.
 
 The PTY prompt guard types keystrokes to accept folder-trust or "press
 Enter" dialogs on a terminal screen. A structured child has no terminal:
@@ -1474,7 +1614,7 @@ The count comes from structured events and session links. A Codex launch
 without a receiver remains queued until the provider reports the child or a
 failure. A successful launch leaves the child working until it settles.
 
-- **The agent drives** — every top-level thread's first turn (and the first
+- **The agent drives** — by default a top-level thread's first regular message (and the first
   after a fresh context) reaches its agent with short delegation rules ahead
   of the person's words (`runtime/delegation.rs`; the timeline keeps the
   person's text): delegate with `otto.thread_open` (one subagent per part, a
@@ -1488,7 +1628,14 @@ failure. A successful launch leaves the child working until it settles.
   message reads as a task: `[Subagent task from thread "…" (…, id …). Do the
   work yourself; start no subagents unless this task says to. …]`. It keeps
   its opener's MCP profiles, browser opt-in and network profile, and — on the
-  same CLI — its named account.
+  same provider slug — its named account. **Settings → Threads → Include
+  subagent instructions** controls the optional introduction on this device
+  through `skip_delegation_instructions`. Explicit delegation, supervision,
+  launch context, workspace sharing and history transfers are independent.
+  **Agent setup** uses the recorded `ProviderTurn.input` flags and the
+  opening message's delivery status. Those flags describe preparation,
+  including on a turn that never reached its provider. A slash command
+  or a refused setting leaves the next ordinary message eligible.
 - **A person delegates too** — **Delegate to…** (the people icon, or `@cod`,
   `@opus`) adds provider chips above the text; Send opens one subagent per
   chip (`POST /runtime-sessions/{id}/children`, 1–4, this thread's folder and
@@ -1613,7 +1760,7 @@ thing on screen:
 
 ### Revive and responsive width
 
-A stopped agent shows **Revive** above the composer and **Revive thread** in its menu. This starts the agent again without sending a message, keeps the same Otto thread and history, and resumes the provider conversation when available. A live agent is left alone. Closed threads in History have the same action; sending a message also revives them. If the provider has lost its conversation, Otto keeps the visible history and explicitly says the provider started fresh.
+A stopped agent shows **Revive** above the composer and **Revive thread** in its menu. This starts the agent again without sending a message, keeps the same Otto thread and history, and resumes the provider conversation when available. A live agent is left alone. Closed threads in History have the same action; sending a message also revives them. If the provider has lost its conversation, Otto keeps the visible history and shows the recent context prepared for the next message.
 
 The conversation and composer use the available pane width with matching, responsive gutters. Wide screens can show wider answers and code; split panes and phones size themselves independently.
 

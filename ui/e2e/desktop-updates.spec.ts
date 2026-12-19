@@ -39,14 +39,16 @@ async function shell(page: Page, init: { state: Record<string, unknown>; rail?: 
       calls: [],
       state: init.state,
       emit(event, payload) {
+        // A quick update_check reads the same state the shell just broadcast.
+        if (event === 'otto://update') this.state = payload as Fx['state'];
         for (const h of listeners.get(event) ?? []) callbacks.get(h)?.({ event, id: 0, payload });
       },
     };
     Object.assign(window, {
       __upd: fx,
       __OTTO_WIN__: 'main',
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
-      __TAURI_INTERNALS__: {
+      __OTTO_EVENTS__: { unregisterListener() {} },
+      __OTTO_DESKTOP__: {
         metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
         transformCallback(cb: (value: unknown) => void) { callbacks.set(++id, cb); return id; },
         unregisterCallback(key: number) { callbacks.delete(key); },
@@ -214,9 +216,9 @@ test('⋯ skips the version (row hides), Settings ▸ Updates unskips it and tog
   await expect(card).toContainText('Release build · last checked:');
   await expect(card).toContainText('Otto 0.5.4 isn’t offered in the sidebar.');
   await shot(page, 'settings-light');
-  await card.getByRole('checkbox', { name: 'Install updates automatically' }).check();
+  await card.getByRole('switch', { name: 'Install updates automatically' }).click();
   await expect.poll(async () => (await fx(page).calls('update_set_auto')).map((c) => c.args.on)).toEqual([true]);
-  await card.getByRole('checkbox', { name: 'Include release candidates' }).check();
+  await card.getByRole('switch', { name: 'Include release candidates' }).click();
   await expect.poll(async () => (await fx(page).calls('update_set_prereleases')).map((c) => c.args.on)).toEqual([true]);
   expect((await fx(page).calls('update_skip')).map((c) => c.args.version)).toEqual(['0.5.4']);
   expect(await page.evaluate(() => (window as unknown as { __upd: Fx }).__upd.state.phase), 'the shell parks a skipped version at idle').toBe('idle');
@@ -357,7 +359,7 @@ test('the collapsed Navigator shows the same Restart as one accent icon', async 
   await shell(page, { state: { ...AVAILABLE, auto_install: true, phase: 'staged' }, rail: true, scheme: 'dark' });
   await page.route('**/api/v1/system/restart-impact', (r) => r.fulfill({ json: { keeps: [{ kind: 'sessions', label: 'agent and shell sessions', count: 2 }], ends: [] } }));
   await page.goto('/#/agents');
-  const rail = page.locator('[data-testid="update-restart"][aria-label="Restart to update to 0.5.4"]');
+  const rail = page.locator('.rail [data-testid="update-restart"][aria-label="Restart to update to 0.5.4"]');
   await expect(rail).toBeVisible({ timeout: 30_000 });
   await expect(page.getByTestId('update-row')).toHaveCount(0);
   await shot(page, 'rail-ready-dark');

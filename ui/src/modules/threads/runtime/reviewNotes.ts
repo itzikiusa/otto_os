@@ -17,12 +17,16 @@ export interface ReviewNote {
   /** The lines as the diff shows them (`+` / `-` / space, then the text). */
   quote: string;
   comment: string;
-  state: 'draft' | 'sent' | 'resolved';
+  state: 'draft' | 'attached' | 'sent' | 'resolved';
+  /** An edit is private until the person saves it, even across a reload. */
+  editing?: string;
   /** The noted lines are no longer in the diff (the agent changed them). */
   outdated?: boolean;
-  /** While `sent`: the composer's context chip that carries it (not yet a message). */
+  /** While attached to the composer, the chip that carries this note. */
   chip?: string;
 }
+
+export const readyForReview = (n: ReviewNote): boolean => n.state === 'draft' && n.editing === undefined;
 
 const span = (nums: (number | null)[]): string => {
   let lo = Infinity;

@@ -8,6 +8,8 @@ summary: Turn a Jira issue, a Confluence page or a blank draft into an analysed,
 
 ## What it's for
 
+Product is an optional built-in plugin. Turn it on for this device in **Settings → Appearance → Built-in plugins**. A saved story link also offers **Enable Product** if your role allows access. Turning it off keeps your data and scheduled work.
+
 Product is the product owner's workspace. Import a Jira issue or Confluence page, or start a blank draft. Agents then analyse it, raise questions, suggest a rewrite, write test cases and plan the work. You can post the results back to Jira and Confluence, or open a coding agent with the full context.
 
 ## Getting started

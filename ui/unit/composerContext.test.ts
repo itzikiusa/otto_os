@@ -6,9 +6,11 @@ import type { PrComment, FileDiff } from '../src/lib/api/types';
 const comment: PrComment = { id: '42', author: 'Alice', body: 'Check null input', path: 'src/a.ts', line: 9, created_at: '', resolved: false, replies: [{ id: '43', author: 'Bob', body: 'Agreed', path: null, line: null, created_at: '', resolved: false, replies: [] }] };
 const file: FileDiff = { path: 'src/a.ts', old_path: null, is_binary: false, hunks: [{ header: '@@ -8,1 +8,2 @@', lines: [{ origin: 'context', content: 'before', old_line: 8, new_line: 8 }, { origin: 'add', content: 'after', old_line: null, new_line: 9 }] }] };
 
+const repo = { id: 'r', name: 'Harbor' };
+
 test('multiple context chips stack and repeat selection replaces in place', () => {
   const review = reviewCommentContext('r', 'https://github.com/a/b/pull/1', comment);
-  const diff = diffContext('r', file);
+  const diff = diffContext(repo, file);
   const first = addComposerContext([], review);
   const both = addComposerContext(first, diff);
   const again = addComposerContext(both, { ...review, text: 'updated' });
@@ -28,9 +30,11 @@ test('assembly preserves draft and attributes complete comment conversation with
 });
 
 test('diff context carries selected file, hunk or line with side and line numbers', () => {
-  const all = diffContext('r', file);
-  const hunk = diffContext('r', file, { hunk: 0 });
-  const line = diffContext('r', file, { hunk: 0, line: 1 });
+  const all = diffContext(repo, file);
+  const hunk = diffContext(repo, file, { hunk: 0 });
+  const line = diffContext(repo, file, { hunk: 0, line: 1 });
+  assert.match(all.text, /^Repository: Harbor\n/);
+  assert.match(all.id, /^diff:r:/);
   assert.match(all.text, /before/);
   assert.match(hunk.text, /@@ -8,1 \+8,2 @@/);
   assert.match(line.text, /new 9/);

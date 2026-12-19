@@ -6,7 +6,7 @@ import { midTurnDelivery } from '../src/modules/threads/runtime/composerSend.ts'
 import { loadSource } from './sourceHarness.ts';
 
 // No agents picked as chips: submit sends to the thread's own agent.
-const sendHelpers = { snapshotDraft, acknowledgeComposer, assembleComposerMessage: (text: string) => text, askTargets: { for: () => [] }, askFromComposer: async () => {} };
+const sendHelpers = { snapshotDraft, acknowledgeComposer, blocked: null, canPickAccess: true, agentChat: null, assembleComposerMessage: (text: string) => text, askTargets: { for: () => [] }, askFromComposer: async () => {} };
 const component = new URL('../src/modules/threads/runtime/RuntimeThread.svelte', import.meta.url);
 
 test('unsupported steering falls back quietly on ordinary sends', () => {
@@ -443,7 +443,7 @@ test('editing a queued prompt preserves explicit defaults and clears unrelated d
   const saved: unknown[] = [];
   const draft = {
     text: 'also', images: [], model: 'later model', effort: 'high', pickedMode: 'full-access',
-    provider: 'other', freshContext: true,
+    provider: 'other', freshContext: true, plan: true,
     flushSave() { saved.push([this.model, this.effort, this.pickedMode, this.provider, this.freshContext]); },
   };
   const { restorePoppedQueuedMessageToDraft } = loadSource(
@@ -462,4 +462,5 @@ test('editing a queued prompt preserves explicit defaults and clears unrelated d
   });
   assert.deepEqual(saved, [[null, '', null, null, false]]);
   assert.equal(draft.text, 'also\nhello 👨‍👩‍👧‍👦');
+  assert.equal(draft.plan, true);
 });

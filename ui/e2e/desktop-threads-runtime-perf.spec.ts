@@ -1,4 +1,4 @@
-import { test, expect, devices, type APIRequestContext, type Page, type CDPSession } from '@playwright/test';
+import { test, expect, devices, type APIRequestContext, type Page, type CDPSession, type Request } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -361,16 +361,29 @@ test('f. page load: requests and bytes', async ({ page }) => {
   await page.goto('/#/threads/' + ids.small);
   await expect(page.getByTestId('runtime-thread-' + ids.small)).toBeVisible({ timeout: 60_000 });
   await page.goto('about:blank');
-  const reqs: { url: string; bytes: number }[] = [];
-  page.on('requestfinished', async (rq) => {
-    const s = await rq.sizes().catch(() => null);
-    reqs.push({ url: rq.url(), bytes: s ? s.responseBodySize : 0 });
-  });
+  // Chromium can report negative body sizes for cached responses. Preserve
+  // the request count and distinguish missing sizes from actual zero bytes.
+  const finished: Promise<{ api: boolean; bytes: number | null }>[] = [];
+  function collect(rq: Request) {
+    const api = rq.url().includes('/api/v1/');
+    finished.push(rq.sizes().then(({ responseBodySize: n }) => ({
+      api, bytes: Number.isFinite(n) && n >= 0 ? n : null,
+    })).catch(() => ({ api, bytes: null })));
+  }
+  page.on('requestfinished', collect);
   await page.goto('/#/threads/' + ids.t60);
   await expect(page.getByTestId('runtime-thread-' + ids.t60).getByText('Turn 59: tighten').last()).toBeVisible({ timeout: 60_000 });
   await page.waitForLoadState('networkidle').catch(() => {});
-  const api = reqs.filter((r) => r.url.includes('/api/v1/'));
-  record('pageLoad', { requests: reqs.length, apiRequests: api.length, apiBytes: sumR(api.map((r) => r.bytes)), totalBytes: sumR(reqs.map((r) => r.bytes)) });
+  page.off('requestfinished', collect);
+  const reqs = await Promise.all(finished);
+  const api = reqs.filter(r => r.api);
+  const missing = reqs.filter(r => r.bytes === null);
+  const measuredBytes = sumR(reqs.map(r => r.bytes ?? 0));
+  record('pageLoad', {
+    requests: reqs.length, apiRequests: api.length,
+    apiBytes: missing.some(r => r.api) ? null : sumR(api.map(r => r.bytes ?? 0)),
+    totalBytes: missing.length ? null : measuredBytes, measuredBytes, missingSizes: missing.length,
+  });
 });
 
 test('g. phone, 4× CPU throttle: opening the threads and typing', async ({ browser }) => {

@@ -24,7 +24,7 @@ export async function copyLoadedTranscriptMarkdown(opts: ExportTranscriptOptions
 }
 
 /** Download already-loaded turns as a `.md` file. */
-export function downloadLoadedTranscriptMarkdown(opts: ExportTranscriptOptions): boolean {
+export async function downloadLoadedTranscriptMarkdown(opts: ExportTranscriptOptions): Promise<boolean> {
   const md = formatTranscriptMarkdown(opts);
   if (!md) {
     toasts.info('Nothing to export yet', 'This session has no transcript turns yet.');
@@ -35,7 +35,7 @@ export function downloadLoadedTranscriptMarkdown(opts: ExportTranscriptOptions):
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 60) || 'transcript';
-  downloadBlob(new Blob([md], { type: 'text/markdown;charset=utf-8' }), `${slug}.md`);
+  if (!(await downloadBlob(new Blob([md], { type: 'text/markdown;charset=utf-8' }), `${slug}.md`))) return false;
   toasts.info('Exported', `${slug}.md`);
   return true;
 }

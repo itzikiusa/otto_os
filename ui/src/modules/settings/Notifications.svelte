@@ -7,7 +7,7 @@
   // can turn on Slack/Telegram self-improvement pings from one place (T6).
   import { notifications } from '../../lib/stores/notifications.svelte';
   import { notificationPreviews } from '../../lib/stores/notificationPreviews.svelte';
-  import { isTauri } from '../../lib/desktop';
+  import { isDesktopApp } from '../../lib/desktop';
   import { api } from '../../lib/api/client';
   import { auth } from '../../lib/stores/auth.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -186,7 +186,7 @@
 <div class="settings-section">
   <PageHeader title={sectionLabel('notifications')} subtitle="Alerts and credential-expiry warnings" />
   <PageBody width="readable">
-  {#if isTauri}
+  {#if isDesktopApp}
     <SettingsGroup title="On this Mac">
       <SettingToggle
         label="Hide notification previews"

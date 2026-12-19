@@ -37,48 +37,10 @@ pub fn validate_ui_batch(spans: &[SpanRecord]) -> Result<()> {
     }
     Ok(())
 }
-const UI_COMPONENTS: &[&str] = &[
-    "agents",
-    "threads",
-    "ide",
-    "workbench",
-    "connections",
-    "history",
-    "assistant",
-    "home",
-    "git",
-    "database",
-    "api",
-    "vault",
-    "mission-control",
-    "rooms",
-    "workflows",
-    "scheduled-tasks",
-    "personal-agents",
-    "loops",
-    "swarm",
-    "product",
-    "design",
-    "canvas",
-    "browser",
-    "run-with-otto",
-    "mcp",
-    "brokers",
-    "kubernetes",
-    "containers",
-    "ci",
-    "aws",
-    "insights",
-    "usage",
-    "skills-eval",
-    "proof",
-    "settings",
-    "walkthroughs",
-    "plugin",
-    "snip",
-    "shell",
-    "other",
-];
+
+#[path = "ui_components.rs"]
+mod ui_components;
+use ui_components::UI_COMPONENTS;
 
 #[cfg(test)]
 mod tests {
@@ -121,41 +83,27 @@ mod tests {
         spans.last_mut().unwrap().component = "private-project".into();
         assert!(validate_ui_batch(&spans).is_err());
     }
-    /// Every component the UI can send — each sidebar module and each entry
-    /// of its TELEMETRY_COMPONENTS — is accepted; one missing id failed the
-    /// whole batch with 400 on every visit to that page.
+
+    /// The UI tests also pin this projection to the live plugin registry.
     #[test]
     fn every_ui_module_component_is_accepted() {
-        let between = |src: &'static str, from: &str, to: &str| {
-            let start = src.find(from).expect(from) + from.len();
-            &src[start..start + src[start..].find(to).expect(to)]
-        };
-        let sidebar = between(
-            include_str!("../../../ui/src/lib/sidebar.ts"),
-            "SIDEBAR_MODULES:",
-            "\n];",
-        );
-        let runtime = include_str!("../../../ui/src/lib/telemetryRuntime.ts");
-        let modules: Vec<&str> = sidebar
-            .split("id: '")
-            .skip(1)
-            .filter_map(|s| s.split('\'').next())
-            .collect();
-        let components: Vec<&str> = between(runtime, "TELEMETRY_COMPONENTS = [", "]")
-            .split('\'')
-            .skip(1)
-            .step_by(2)
-            .collect();
-        assert!(modules.len() > 15 && modules.contains(&"containers"));
-        assert!(components.contains(&"usage") && components.contains(&"other"));
-        for c in modules.iter().chain(&components) {
-            let span = SpanRecord::new("ui.navigation", *c, 1.0);
-            assert!(
-                validate_ui_batch(&[span]).is_ok(),
-                "UI component {c} rejected"
-            );
+        assert!(UI_COMPONENTS.contains(&"containers"));
+        assert!(UI_COMPONENTS.contains(&"other"));
+        for &component in UI_COMPONENTS {
+            let span = SpanRecord::new("ui.navigation", component, 1.0);
+            assert!(validate_ui_batch(&[span]).is_ok(), "rejected {component}");
+        }
+        for private in [
+            "route-gate",
+            "plugin/my-org",
+            "product/123",
+            "thread?name=mine",
+        ] {
+            let span = SpanRecord::new("ui.navigation", private, 1.0);
+            assert!(validate_ui_batch(&[span]).is_err());
         }
     }
+
     #[test]
     fn ingestion_rejects_dynamic_names_and_routes_atomically() {
         let mut span = SpanRecord::new("ui.navigation", "agents", 12.0);

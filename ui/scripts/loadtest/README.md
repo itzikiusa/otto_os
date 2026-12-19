@@ -23,7 +23,7 @@ It is the round-3 driver (perf review r3-11) turned into a repo script.
   default. `--headed true` opens an isolated browser window with normal graphics
   initialization; headless Chromium may force SwiftShader software rendering.
   Record the actual GPU process arguments and keep browser modes consistent
-  between comparisons. Neither mode measures native Tauri/WebKit directly.
+  between comparisons. Neither mode measures native Rune/WebKit directly.
 - On exit — normal, error, safety abort or Ctrl-C — it kills only the
   processes it started (by pid, by its temp root, by the emulator path) and
   removes the temp root. `cleanup.sh` does the same for a run that was killed

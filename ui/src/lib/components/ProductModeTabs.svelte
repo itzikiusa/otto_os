@@ -4,7 +4,7 @@
 </script>
 
 <script lang="ts">
-  // Shared unified Product mode switcher (Create · Stories · Designs · Voice · Learnings),
+  // Shared Design Hall switcher, with Stories and Learnings when Product is enabled,
   // rendered in PageHeader `tabs()` (placement "start", so it never moves with
   // the page title) across ProductPage, Design Hall's Lobby and Voice Studio.
   // Avoids importing the `product` store statically so Design Hall's chunk does
@@ -12,6 +12,8 @@
   import { onMount, tick } from 'svelte';
   import { onTabKey as baseOnTabKey } from '../tabKeys';
   import { router } from '../router.svelte';
+  import { routeAllowed } from '../sidebar';
+  import { canViewAudio } from '../design/audioAccess';
   import { auth } from '../stores/auth.svelte';
 
   interface Props {
@@ -24,7 +26,7 @@
   let fromKeyboard = false;
   let seq = 0;
 
-  const canProduct = $derived(auth.can('product', 'view'));
+  const canProduct = $derived(routeAllowed('product', (f) => auth.can(f, 'view')));
   const canDesign = $derived(auth.can('design', 'view'));
 
   const items = $derived.by(() => {
@@ -32,7 +34,7 @@
     if (canDesign) out.push({ id: 'create', label: 'Create' });
     if (canProduct) out.push({ id: 'stories', label: 'Stories' });
     if (canDesign) out.push({ id: 'design', label: 'Designs' });
-    if (canProduct || canDesign) out.push({ id: 'voice', label: 'Voice' });
+    if (canDesign && canViewAudio()) out.push({ id: 'voice', label: 'Voice' });
     if (canProduct) out.push({ id: 'learnings', label: 'Learnings' });
     return out;
   });

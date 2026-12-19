@@ -175,6 +175,9 @@ export default defineConfig({
     },
   },
   server: {
+    // A sibling Playwright slot writes an HTML report when it finishes.
+    // Watching that file reloads every other open UI in the middle of a turn.
+    watch: { ignored: ['**/e2e/.report-*/**', '**/e2e/.auth-*/**', '**/e2e/.results-*.json'] },
     warmup: {
       // Pre-transform the heavy Threads / RuntimeThread ESM waterfall while
       // Vite boots so the first E2E test to open `#/threads/...` never spends
@@ -182,9 +185,6 @@ export default defineConfig({
       clientFiles: [
         './src/modules/threads/ThreadsPage.svelte',
         './src/modules/threads/runtime/RuntimeThread.svelte',
-        './src/modules/product/ProductPage.svelte',
-        './src/modules/product/OverviewTab.svelte',
-        './src/modules/product/DraftEditor.svelte',
       ],
     },
   },

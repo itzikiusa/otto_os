@@ -20,7 +20,7 @@
   import { appLive } from './lib/live';
   import { router } from './lib/router.svelte';
   import { ui } from './lib/stores/ui.svelte';
-  import { isEmbedded, isTauri, ottoPane } from './lib/desktop';
+  import { isEmbedded, isDesktopApp, ottoPane } from './lib/desktop';
   import type * as DaemonStateMod from './modules/desktop/daemonState';
   import { loadPage, preloadRoute } from './shell/pages.svelte';
   import { daemonReads } from './lib/daemonReads';
@@ -96,7 +96,7 @@
   const needsAuth = $derived(!['room', 'pair', 'clipboard'].includes(router.module) && !ideCollabGuest);
   // A responding port can still belong to the daemon being replaced. Let
   // the local supervisor choose when to start the parallel HTTP batch.
-  const supervised = isTauri && !['bar', 'tray', 'clipboard', 's', 'room', 'pair'].includes(router.module) && !initialIdeGuest;
+  const supervised = isDesktopApp && !['bar', 'tray', 'clipboard', 's', 'room', 'pair'].includes(router.module) && !initialIdeGuest;
   let daemonReport = $state.raw<DaemonStateMod.DaemonReport | null>(null);
   let waitingForDaemon = $state(supervised);
   const starting = $derived(auth.phase === 'loading' || auth.phase === 'offline');
@@ -155,6 +155,9 @@
     let disposed = false;
     let stop: (() => void) | undefined;
     const module = untrack(() => router.module);
+    // Auxiliary documents do not render a Navigator and can stay hidden
+    // for hours. Their activity must not count as workspace navigation.
+    if (isEmbedded || ottoPane || initialIdeGuest || ['tray', 'clipboard', 'bar', 'room-host', 'pair', 'room', 's'].includes(module)) return;
     void import('./lib/telemetryBoot').then(({ bootTelemetry }) => {
       if (!disposed) stop = bootTelemetry(module);
     });
@@ -167,7 +170,7 @@
 
   // First launch installs + starts the daemon in the background; retry with
   // smooth adaptive backoff so startup attaches within ~100–400 ms across the
-  // entire 0–5 s boot/migration window even without Tauri supervisor events.
+  // entire 0–5 s boot/migration window even without Rune supervisor events.
   const OFFLINE_RETRY_MS = [100, 150, 200, 300, 400, 500, 750, 1000, 1500, 2000] as const;
   $effect(() => {
     if (!needsAuth || auth.phase !== 'offline') return;
@@ -320,7 +323,7 @@
       <button class="btn primary" onclick={retryNow} disabled={retrying}>{retrying ? 'Retrying…' : 'Retry now'}</button>
       {#if !ottoPane}<button class="btn" onclick={openRemote}>Connect to another Otto…</button>{/if}
     {/snippet}
-    {#if isTauri}
+    {#if isDesktopApp}
       {#await import('./modules/desktop/DaemonRecovery.svelte')}
         <div class="boot-sub" aria-busy="true">Connecting to the Otto daemon…</div>
       {:then recovery}

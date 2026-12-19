@@ -3,8 +3,8 @@
 export interface PaneBounds { x: number; y: number; width: number; height: number }
 export interface NativePaneContext { host: string }
 
-export function readNativePaneContext(tauri: boolean, value: unknown): NativePaneContext | null {
-  if (!tauri || !value || typeof value !== 'object') return null;
+export function readNativePaneContext(desktop: boolean, value: unknown): NativePaneContext | null {
+  if (!desktop || !value || typeof value !== 'object') return null;
   const host = (value as { host?: unknown }).host;
   return typeof host === 'string' && /^(main|w\d+)$/.test(host) ? { host } : null;
 }

@@ -1,3 +1,4 @@
+import { forgeInstalled } from './forge-provider';
 import { test, expect, type Page } from '@playwright/test';
 import { openPage, expectNoHorizontalOverflow, expectFullyInViewport } from './helpers';
 import { apiCtx, seedWorkspace } from './seed';
@@ -124,7 +125,8 @@ async function toggleMode(page: Page): Promise<void> {
   }
   const navToggle = page.getByTestId('nav-light-toggle');
   const railToggle = page.getByTestId('rail-light-toggle');
-  const toggle = navToggle.or(railToggle).first();
+  // Both chrome variants stay mounted while the sidebar collapses.
+  const toggle = navToggle.or(railToggle).filter({ visible: true });
   await expect(toggle).toBeVisible();
   await toggle.click();
 }
@@ -171,14 +173,14 @@ test('Voice / TTS Studio renders cleanly in Light & Dark themes, meets coarse-po
     localStorage.setItem('otto_scheme', 'dark');
   }, seed.wsId);
 
-  // Open via Product mode tabs first, then verify direct `#/design/tts`.
-  await openPage(page, 'product');
+  // Open via Design Hall mode tabs first, then verify direct `#/design/tts`.
+  await openPage(page, 'design');
   const voiceTab = page.getByRole('tab', { name: 'Voice' });
   await expect(voiceTab).toBeVisible({ timeout: 15_000 });
   await voiceTab.click();
   await expect(page.getByTestId('tts-studio-page')).toBeVisible({ timeout: 15_000 });
   await expect.poll(() => page.evaluate(() => window.location.hash)).toBe('#/design/tts');
-  await assertZeroCutOff(page, 'voice studio dark theme via Product tab');
+  await assertZeroCutOff(page, 'voice studio dark theme via Design Hall tab');
 
   // Verify coarse-pointer input font-size (>=16px avoids iOS Safari zoom) and >=40px tap targets.
   const scriptInput = page.getByTestId('tts-script-input');
@@ -495,6 +497,9 @@ test('3D Studio mobile panels, Generate modal (Otto Forge / TRELLIS.2 / Hunyuan3
   await toggleMode(page);
   await expect.poll(() => page.evaluate(() => localStorage.getItem('otto_phone_light'))).toBe('1');
   await expect.poll(() => page.evaluate(() => window.location.hash)).toBe('#/threads');
+  // Hash changes precede lazy mounting. Wait until the shell has switched
+  // to Threads and reset the previous page's drawers before reopening Menu.
+  await expect(page.getByTestId('threads-page')).toBeVisible();
   await assertZeroCutOff(page, 'lite mode after voice/3d cross-hop');
 
   await toggleMode(page);
@@ -589,7 +594,9 @@ test('keyboard open: the Voice script field and Generate speech stay visible; a 
   await page.evaluate(() => (window as unknown as { __kb: (k: number, p: number) => void }).__kb(0, 0));
   await page.locator('body').click({ position: { x: 2, y: 2 } }).catch(() => {});
 
-  // 3D Generate dialog with its prompt focused: the whole sheet sits above the keyboard.
+  // Exercise the installed state without requiring Forge on the test host.
+  // A missing Forge replaces the prompt with an install action after probing.
+  await forgeInstalled(page, true);
   await openPage(page, `design/a/${encodeURIComponent(seed.sceneId)}`);
   await expect(page.getByTestId('s3d-generate')).toBeVisible({ timeout: 20_000 });
   await page.getByTestId('s3d-generate').click();

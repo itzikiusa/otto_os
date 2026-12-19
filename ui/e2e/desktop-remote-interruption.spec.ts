@@ -113,7 +113,7 @@ async function installEventsStub(page: Page, bootPrefix: string) {
 }
 
 /**
- * Install strictly local guards + Tauri desktop IPC bridge with two saved
+ * Install strictly local guards + Rune desktop IPC bridge with two saved
  * paired computers (`Studio Mac` and `Lab Mac`). Never touches a real host,
  * real account, or real network.
  */
@@ -194,8 +194,8 @@ async function setupDesktopHost(page: Page, bootPrefix: string) {
     }));
     let cbId = 0;
     Object.assign(window, {
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
-      __TAURI_INTERNALS__: {
+      __OTTO_EVENTS__: { unregisterListener() {} },
+      __OTTO_DESKTOP__: {
         metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
         transformCallback() { return ++cbId; },
         unregisterCallback() {},

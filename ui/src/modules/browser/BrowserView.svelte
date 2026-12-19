@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { toastError } from '../../lib/toastError';
+  import { openExternal, safeHttpUrl } from '../../lib/external';
   import { pollWhileVisible } from '../../lib/poll';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { router } from '../../lib/router.svelte';
@@ -153,8 +154,7 @@
     catch (e) { if (!browser.pageError) toastError('Couldn’t load page', e); }
   }
 
-  // Live tab renderers: native (desktop Tauri child webview) or remote
-  // (daemon-owned Chromium streamed into RemoteLiveView).
+  // Live tabs use a Rune child webview or stream Chromium from the daemon.
   let liveHostEl = $state<HTMLDivElement | null>(null);
   const fullSimActive = $derived(!!mirroredSim && !simSplit);
   const activeLive = $derived(
@@ -532,12 +532,12 @@
   function newTab(): void { urlInput = ''; files.select(null); requestAnimationFrame(focusUrl); }
 
   const liveUnavailable = $derived(browser.activeTab?.mode === 'live' && !activeLive && !activeRemote);
-  function openInOwnBrowser(): void { const url = browser.activeTab?.url; if (url) window.open(url, '_blank', 'noopener,noreferrer'); }
+  function openInOwnBrowser(): Promise<void> { return openExternal(safeHttpUrl(browser.activeTab?.url)); }
 
   async function toggleMode(mode: 'reader' | 'live'): Promise<void> {
     const tab = browser.activeTab;
     if (!tab) return;
-    if (mode === 'live' && !liveCapable) { openInOwnBrowser(); return; }
+    if (mode === 'live' && !liveCapable) return openInOwnBrowser();
     const wasRemoteId = mode === 'reader' && activeRemote?.id === tab.id ? tab.id : null;
     try { await browser.setMode(tab.id, mode); } catch (e) { toastError('Couldn’t switch mode', e); return; }
     if (wasRemoteId) void liveApi.closeLive(wasRemoteId).catch(() => {});
@@ -631,7 +631,7 @@
       { id: 'browser.simulators', title: 'iOS Simulators & Android Emulators…', group: 'Browser', keywords: 'simulator emulator xcode ios android avd mobile', run: openSimulators },
       { id: 'browser.screenshot', title: 'Capture live page screenshot (PNG)', group: 'Browser', keywords: 'screenshot capture image png', disabled: !(activeRemote && browserLive.ready), run: () => void remoteView?.captureScreenshot('viewport') },
       { id: 'browser.bookmark', title: isBookmarked ? 'Remove page bookmark' : 'Bookmark this page', group: 'Browser', keywords: 'favorite pin url save', disabled: !hasUrl, run: () => { if (tab?.url) { const added = browserBookmarks.toggle(tab.url, tab.title); toasts.info(added ? 'Bookmarked' : 'Removed bookmark', tab.title || tab.url); } } },
-      { id: 'browser.external', title: 'Open this page in your browser', group: 'Browser', keywords: 'safari chrome external system', disabled: !hasUrl, run: openInOwnBrowser },
+      { id: 'browser.external', title: 'Open this page in your browser', group: 'Browser', keywords: 'safari chrome external system', disabled: !safeHttpUrl(tab?.url), run: openInOwnBrowser },
     ]);
   });
 </script>

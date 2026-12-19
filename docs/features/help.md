@@ -78,7 +78,7 @@ started guide includes these four paths.
 
 Drop a file in `ui/src/modules/help/sections/`; the page lists whatever exists
 (no code change). The id is the sidebar module id (`SIDEBAR_MODULES` in
-`ui/src/lib/sidebar.ts`) or a Basics id.
+`ui/src/plugins/builtins.ts`) or a Basics id.
 
 ```markdown
 ---

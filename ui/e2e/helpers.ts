@@ -58,6 +58,10 @@ export async function setDbView(page: Page, view: string): Promise<void> {
 }
 
 export async function openPage(page: Page, id: string): Promise<void> {
+  // Whole-app sweeps include optional pages in their enabled state.
+  if (id === 'product' || id.startsWith('product/')) {
+    await page.addInitScript(() => localStorage.setItem('otto.builtin.product', '1'));
+  }
   await page.goto(`/#/${id}`);
   // The app shell is always present once booted.
   await expect(page.locator('.shell')).toBeVisible({ timeout: 15_000 });

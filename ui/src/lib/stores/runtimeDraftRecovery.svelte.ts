@@ -61,8 +61,12 @@ export function installRuntimeDraftRecovery(): void {
           wire.model_default,
           wire.effort,
           wire.access_mode,
+          wire.plan,
           wire.fresh_context,
           wire.provider,
+          // Two named accounts can share every other setting, including
+          // the provider's default model. Persist the login independently.
+          wire.account_id,
           wire.images,
           wire.images.length,
           wire.context,
@@ -76,7 +80,7 @@ export function installRuntimeDraftRecovery(): void {
           // A conflict requires explicit Retry. An automatic save is a no-op
           // until then, so never hide the button when typing continues.
           if (persistence.needsConflictRetry) return;
-          if (draft.saveStatus !== 'saving') draft.saveStatus = 'saving';
+          if (!persistence.pendingPlan && draft.saveStatus !== 'saving') draft.saveStatus = 'saving';
           clearTimeout(timer);
           timer = setTimeout(flush, draft.recovered ? 450 : 0);
         });

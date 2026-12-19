@@ -10,6 +10,9 @@ import { fitToVisualViewport } from './lib/viewportFit';
 import { composerTraceOn } from './lib/composerTrace';
 import { installAppInactive } from './lib/appInactive';
 
+import { installBuiltinPlugins } from './lib/stores/builtinPlugins.svelte';
+
+installBuiltinPlugins();
 installMacFunctionKeyGuard(document);
 installAppInactive(document, window, isEmbedded);
 // The composer trace, when this device switched it on (lib/composerTrace.ts).

@@ -10,6 +10,7 @@
   import { product } from '../../lib/stores/product.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { toastError } from '../../lib/toastError';
+  import { downloadLink } from '../../lib/downloadLink';
   import { toasts } from '../../lib/toast.svelte';
   import { kindLabel } from '../../lib/labels';
   import { acquireStoryAttachments, observeNearViewport, type AttachmentUrls } from './attachmentUrls.svelte';
@@ -381,6 +382,7 @@
                   class="att-dl-link"
                   href={atts.urls[att.id]}
                   download={att.filename}
+                  onclick={downloadLink}
                 >Download</a>
               {:else if !atts.errors[att.id]}
                 <button

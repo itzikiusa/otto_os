@@ -17,16 +17,16 @@ export async function copyAsJson(value: unknown): Promise<void> {
   await copyTextOrThrow(text);
 }
 
-/** Trigger a browser download of arbitrary text. */
-export function downloadText(text: string, filename: string, mime = 'text/plain'): void {
-  if (typeof document === 'undefined') return;
-  downloadBlob(new Blob([text], { type: mime }), filename);
+/** Confirm success only after the native save or browser handoff completes. */
+export function downloadText(text: string, filename: string, mime = 'text/plain'): Promise<boolean> {
+  if (typeof document === 'undefined') return Promise.resolve(false);
+  return downloadBlob(new Blob([text], { type: mime }), filename);
 }
 
 /** Download a value as a `.json` file. */
-export function downloadJson(value: unknown, filename: string): void {
+export function downloadJson(value: unknown, filename: string): Promise<boolean> {
   const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
-  downloadText(text, filename, 'application/json');
+  return downloadText(text, filename, 'application/json');
 }
 
 /**
@@ -34,7 +34,7 @@ export function downloadJson(value: unknown, filename: string): void {
  * union of all keys (stable first-seen order). Values containing `",\n` are
  * quoted/escaped per RFC 4180.
  */
-export function exportCsv(rows: Record<string, unknown>[], filename: string): void {
+export function exportCsv(rows: Record<string, unknown>[], filename: string): Promise<boolean> {
   const cols: string[] = [];
   const seen = new Set<string>();
   for (const r of rows) {
@@ -55,5 +55,5 @@ export function exportCsv(rows: Record<string, unknown>[], filename: string): vo
   };
   const lines = [cols.map(esc).join(',')];
   for (const r of rows) lines.push(cols.map((c) => esc(r[c])).join(','));
-  downloadText(lines.join('\n'), filename, 'text/csv');
+  return downloadText(lines.join('\n'), filename, 'text/csv');
 }

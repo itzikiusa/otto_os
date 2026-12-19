@@ -264,11 +264,11 @@
         }
         const blob = new Blob(parts, { type: resp.headers.get('content-type') || 'application/octet-stream' });
         totalBytes = blob.size;
-        downloadBlob(blob, name);
+        if (!(await downloadBlob(blob, name, exportAbort.signal))) return;
       } else {
         const blob = await resp.blob();
         totalBytes = blob.size;
-        downloadBlob(blob, name);
+        if (!(await downloadBlob(blob, name, exportAbort.signal))) return;
       }
       lsSet(LS_FORMAT, format);
       onclose();

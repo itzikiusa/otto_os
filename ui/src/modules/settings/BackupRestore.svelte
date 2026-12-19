@@ -63,10 +63,11 @@
 
   async function exportSettings(): Promise<void> {
     exporting = true;
+    lastExport = null;
     try {
       const resp = await api.get<SettingsExportResp>('/settings/export');
+      if (!(await downloadJson(resp, `otto-settings-${dateSlug()}.json`))) return;
       lastExport = resp;
-      downloadJson(resp, `otto-settings-${dateSlug()}.json`);
       const excCount = resp.excluded_keys.length;
       toasts.success(
         'Settings exported',
@@ -98,7 +99,7 @@
     backingUp = true;
     try {
       const resp = await api.get<StateBackupResp>('/state/backup');
-      downloadJson(resp, `otto-state-backup-${dateSlug()}.json`);
+      if (!(await downloadJson(resp, `otto-state-backup-${dateSlug()}.json`))) return;
       toasts.success('Settings backup downloaded', `${plural(resp.manifest.workspace_count, 'workspace')} in manifest.`);
     } catch (e) {
       toastError('Couldn’t download the settings backup', e);

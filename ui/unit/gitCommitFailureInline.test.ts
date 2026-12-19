@@ -62,6 +62,18 @@ test('the next successful commit clears it', async () => {
   assert.equal(h.ctx.commitError, null);
 });
 
+test('clearing the dirty panel still notifies its owner, while a replaced repository is left alone', async () => {
+  for (const field of ['alive', 'composerRepo']) {
+    const { ctx, errors } = harness(false);
+    let closes = 0;
+    ctx.onstatus = () => { ctx[field] = field === 'alive' ? false : 'r2'; };
+    ctx.oncommitted = () => { closes++; };
+    await ctx.commit();
+    assert.equal(closes, field === 'alive' ? 1 : 0);
+    assert.deepEqual(errors, []);
+  }
+});
+
 test('declining a commit prompt is neutral even after an earlier failure', async () => {
   const { ctx, errors } = harness(false);
   ctx.git.commit = async () => { throw new CommitCanceled(); };

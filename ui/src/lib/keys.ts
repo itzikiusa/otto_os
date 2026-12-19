@@ -247,7 +247,7 @@ const DROP_UNDER_MODAL = new Set<string>([
   'jumpSession', 'splitVertical', 'splitHorizontal', 'navBack', 'navForward',
   'toggleSidePane',
   // native menu ids (lib/menu.ts)
-  'new-session', 'new-workspace', 'session-restart', 'session-kill', 'settings',
+  'new-session', 'new-workspace', 'session-restart', 'session-kill', 'walkthroughs',
 ]);
 
 export function modalKeyVerdict(action: string, modalOpen: boolean): ModalKeyVerdict {

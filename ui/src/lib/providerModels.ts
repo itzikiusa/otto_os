@@ -8,7 +8,9 @@ import {
   type ProviderFamilyMeta,
 } from './providerRegistry.ts';
 
-const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
+// Mirrors otto_core::agent_runtime::EFFORT_RANK. An explicit 'none'
+// disables reasoning on supporting agents. A null pick uses their default.
+const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
 export type EffortLevel = typeof EFFORT_ORDER[number];
 export type InteractionMode = 'full' | 'accept-edits' | 'plan';
 
@@ -410,8 +412,17 @@ export function pickerEfforts(
   const levels = effortsForModel(provider, model, meta);
   if (!capabilities) return levels;
   const offered = new Set(capabilities.map(normalizeEffort));
-  if (!levels.length && providerFamily(provider, meta) !== 'codex') {
-    return EFFORT_ORDER.filter((e) => offered.has(e));
+  if (providerFamily(provider, meta) !== 'codex') {
+    // Pi and ACP can report the live set without any per-model catalog.
+    // Do not intersect it with guessed defaults from the first model.
+    const catalog = modelsForProvider(provider, meta);
+    const id = canonicalModelId(provider, model, meta);
+    const known = id && catalog.some(m => m.id === id);
+    if (!known || !catalog.some(m => m.supported_efforts?.length)) {
+      return EFFORT_ORDER.filter((e) => offered.has(e));
+    }
+    // An explicit empty list among models with reasoning is meaningful.
+    // Selecting that model must clear a pin inherited from its predecessor.
   }
   return levels.filter((e) => offered.has(e));
 }
@@ -429,6 +440,10 @@ export function defaultEffortForModel(
 
 export function formatEffortLabel(effort: string | null | undefined): string {
   switch ((effort ?? '').trim().toLowerCase()) {
+    case 'none':
+      return 'Off';
+    case 'minimal':
+      return 'Minimal';
     case 'low':
       return 'Low';
     case 'medium':
@@ -450,6 +465,10 @@ export function formatEffortLabel(effort: string | null | undefined): string {
 
 export function formatEffortShort(effort: string | null | undefined): string {
   switch ((effort ?? '').trim().toLowerCase()) {
+    case 'none':
+      return 'Off';
+    case 'minimal':
+      return 'Min';
     case 'low':
       return 'Low';
     case 'medium':

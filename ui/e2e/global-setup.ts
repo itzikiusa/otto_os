@@ -1,19 +1,15 @@
 import { request, type FullConfig } from '@playwright/test';
 import { execFileSync, execSync, spawn } from 'node:child_process';
-import { orphanHolders } from './holders';
-import { checkFixturePort } from './fixture-port';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';import { tmpdir, homedir } from 'node:os';
+import { orphanHolders } from './holders.ts';
+import { checkFixturePort } from './fixture-port.ts';
+import { fixtureAgentEnv } from './fixture-agent-env.ts';
+import { fileURLToPath } from 'node:url';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { tmpdir, homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { TelemetryConfig, TelemetryStatus } from '../src/lib/api/types';
 import globalTeardown, { ownFixture } from './global-teardown.ts';
-
-/** Every built-in sidebar module id, read from the registry's source
- *  (lib/sidebar.ts imports Svelte types the e2e tsconfig cannot load). */
-function sidebarModuleIds(): string[] {
-  const src = readFileSync(new URL('../src/lib/sidebar.ts', import.meta.url), 'utf8');
-  const block = src.slice(src.indexOf('export const SIDEBAR_MODULES'), src.indexOf('];', src.indexOf('export const SIDEBAR_MODULES')));
-  return [...block.matchAll(/^\s*(?:\{ )?id: '([a-z-]+)'/gm)].map((m) => m[1]);
-}
+import { SIDEBAR_MODULES } from '../src/plugins/builtins.ts';
 
 // Stand up an ISOLATED ottod for the whole E2E run:
 //   - fresh temp data dir  -> fresh SQLite, no real sessions/DBs touched
@@ -75,17 +71,22 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
   // daemon build's fake app-server instead (otto-agent-protocol's
   // `otto-fake-codex`, built next to ottod), so Threads specs can drive a
   // real runtime session: echo, `ask` (an approval) and `hang` (Stop).
-  const fakeCodex = join(dirname(OTTOD), 'otto-fake-codex');
+  // A packaged daemon has no test binaries in its .app. Read them from a
+  // separate build directory without modifying the bundle under test.
+  const fixtures = process.env.OTTO_E2E_FAKE_DIR ?? dirname(OTTOD);
+  const fakeCodex = join(fixtures, 'otto-fake-codex');
   // Likewise a structured-runtime Claude thread (`claude … --input-format
   // stream-json`) gets `otto-fake-claude`: echo, `bg <s>` (background work
   // and the agent's own follow-up turn), `agent <s>` (a background subagent),
   // `slow <s>` and `silent`.
-  const fakeClaude = join(dirname(OTTOD), 'otto-fake-claude');
+  const fakeClaude = join(fixtures, 'otto-fake-claude');
   // The ACP agents with a stand-in here (`gemini --acp`, `agy acp`, `grok …
   // agent stdio`, `opencode acp`, `muse acp`) get `otto-fake-agent`: echo,
   // `ask` (a permission request), `hang` (Stop), `plan`, and two slash
   // commands. It has no steer, like every ACP agent but Grok's interject.
-  const fakeAcp = join(dirname(OTTOD), 'otto-fake-agent');
+  const fakeAcp = join(fixtures, 'otto-fake-agent');
+  const fakePi = fileURLToPath(new URL('./fake-pi.mjs', import.meta.url));
+  const inputFixture = fileURLToPath(new URL('./fake-provider-input.mjs', import.meta.url));
   const ACP = ['agy', 'gemini', 'grok', 'opencode', 'muse'];
   // Workflow steps run on the THREAD runner — the product's runner — with
   // the fakes below acting out each step's `OTTO_FAKE:` script (test-plan §1:
@@ -98,23 +99,29 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
   // process's env, so `OTTO_FAKE_*` reach them. CI sets
   // OTTO_E2E_REQUIRE_FAKES=1: a missing fake fails here instead of every
   // runtime spec hanging on the `exec cat` stand-in.
-  const missing = [fakeCodex, fakeClaude, fakeAcp].filter((f) => !existsSync(f));
+  const missing = [fakeCodex, fakeClaude, fakeAcp, fakePi, inputFixture].filter((f) => !existsSync(f));
   if (process.env.OTTO_E2E_REQUIRE_FAKES === '1' && missing.length) {
     throw new Error(`[e2e] OTTO_E2E_REQUIRE_FAKES=1 but the fake agents are missing: ${missing.join(', ')} (build them with cargo build -p otto-agent-protocol --bins)`);
   }
-  for (const cli of ['claude', 'codex', ...ACP]) {
+  for (const cli of ['claude', 'codex', 'pi', ...ACP]) {
     const shim = join(fakeBin, cli);
+    // Only the paired-input spec creates these throwaway checkouts. Its
+    // receipt contains fixture matches, never the raw arguments or env.
+    const pairRoot = join(realpathSync(dataDir) + '-home', 'provider-input', cli);
+    const pair = `if [ "$PWD" = '${pairRoot}' ]; then exec '${process.execPath}' '${inputFixture}' '${cli}' '${join(dataDir, 'context')}' "$@"; fi\n`;
     const runtime =
       cli === 'codex' && existsSync(fakeCodex)
         ? `for a in "$@"; do [ "$a" = app-server ] && exec '${fakeCodex}' "$@"; done\n`
         : cli === 'claude' && existsSync(fakeClaude)
           ? `for a in "$@"; do [ "$a" = stream-json ] && exec '${fakeClaude}' "$@"; done\n`
+          : cli === 'pi'
+            ? `for a in "$@"; do [ "$a" = rpc ] && exec '${process.execPath}' '${fakePi}' "$@"; done\n`
           : ACP.includes(cli) && existsSync(fakeAcp)
             ? `for a in "$@"; do case "$a" in --acp|acp|stdio) exec '${fakeAcp}' "$@";; esac; done\n`
             : '';
     writeFileSync(
       shim,
-      `#!/bin/sh\n${runtime}echo "otto e2e: the real ${cli} CLI is disabled in tests"\nexec cat\n`,
+      `#!/bin/sh\n${pair}${runtime}echo "otto e2e: the real ${cli} CLI is disabled in tests"\nexec cat\n`,
     );
     chmodSync(shim, 0o755);
   }
@@ -122,12 +129,14 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
   console.log(`[e2e] launching test daemon: ${OTTOD}\n[e2e]   OTTO_DATA_DIR=${dataDir} OTTO_PORT=${PORT}`);
 
   const launchAt = performance.now();
+  // Outside dataDir so the IDE can use @~/ and create scratch sessions.
+  const fixtureHome = dataDir + '-home';
+  mkdirSync(fixtureHome, { mode: 0o700 });
   const child = spawn(OTTOD, [], {
     env: {
-      ...process.env,
+      ...fixtureAgentEnv(fixtureHome, fakeBin),
       OTTO_DATA_DIR: dataDir,
       OTTO_PORT: PORT,
-      PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
       // Keep the throwaway daemon lean / non-networked.
       OTTO_SELF_IMPROVE: '0',
       OTTO_CLI_UPDATE: '0', // isolated tests never update the host's agent CLIs
@@ -167,16 +176,9 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
       OTTO_SCRATCHES_HOME: `${dataDir}-scratches`,
       // Agent context bundles and IDE build output (Go/Java/Rust debug
       // builds, jdtls -data) stay in the temp dir, not the real
-      // ~/.otto/context and ~/Library/Caches/Otto. HOME stays real: rustup,
-      // cargo and sdkman find their toolchains through it.
+      // ~/.otto/context and ~/Library/Caches/Otto.
       OTTO_CONTEXT_ROOT: join(dataDir, 'context'),
       OTTO_IDE_BUILD_CACHE_DIR: join(dataDir, 'ide-builds'),
-      // Never write test secrets into the user's macOS Keychain — file-backed
-      // secrets live in the temp data dir and vanish with it.
-      OTTO_SECRETS: process.env.OTTO_SECRETS ?? 'file',
-      // A release OTTO_E2E_BIN refuses plaintext without the opt-in (and would
-      // otherwise create a master key in the real Keychain).
-      OTTO_SECRETS_ALLOW_PLAINTEXT: '1',
     },
     stdio: ['ignore', 'inherit', 'inherit'],
     detached: false,
@@ -278,7 +280,7 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
               // specs predate that and reach every module by its row, so the
               // throwaway profile has "used" all of them. The More-row spec
               // (desktop-sidebar-more / sidebar-more-mobile) clears this.
-              { name: 'otto_sidebar_used', value: JSON.stringify(sidebarModuleIds()) },
+              { name: 'otto_sidebar_used', value: JSON.stringify(SIDEBAR_MODULES.map(({ id }) => id)) },
             ],
           },
         ],
@@ -293,7 +295,7 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
     startedAt: execFileSync('ps', ['-p', String(child.pid), '-o', 'lstart='], { encoding: 'utf8' }).trim(),
   } : undefined;
   writeFileSync(META_FILE, JSON.stringify({ pid: child.pid, dataDir, port: PORT, ...timing, ...(telemetry ? { telemetry, ...identity } : {}) }));
-  ownFixture(child.pid, dataDir);
+  ownFixture(child.pid, dataDir, fixtureHome);
   if (telemetry) {
     try {
       const headers = { Authorization: `Bearer ${token}` };

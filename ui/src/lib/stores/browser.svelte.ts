@@ -250,7 +250,7 @@ class BrowserStore {
     this.annotationsError = '';
     const tab = this.activeTab;
     // A live tab that's actually rendered natively skips the reader fetch —
-    // off Tauri it still falls back to reader (isNativeLive is false there).
+    // off Rune it still falls back to reader (isNativeLive is false there).
     if (tab && !isNativeLive(tab)) {
       // Switching back to a tab is instant from the per-tab page cache; only
       // an entry older than PAGE_CACHE_FRESH_MS revalidates (in the
@@ -698,7 +698,7 @@ announceModule('browser', browser);
 //
 // `overlay.js` duplicates this in plain JS by hand rather than importing it —
 // it's shipped as raw source text and `eval`'d straight into a live tab's own
-// JS context (a live-tab webview is denied Tauri IPC, so it can't reach back
+// JS context (a live-tab webview is denied Rune IPC, so it can't reach back
 // into this app's bundle to `import` it either). Keep the two in sync if this
 // algorithm changes.
 //

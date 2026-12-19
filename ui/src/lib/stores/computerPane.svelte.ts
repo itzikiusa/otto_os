@@ -1,6 +1,6 @@
 import { newId } from '../id';
 import type { SavedComputer } from '../remoteComputer';
-import { isEmbedded, isPopout, isTauri } from '../desktop';
+import { isEmbedded, isPopout, isDesktopApp } from '../desktop';
 import { auth } from './auth.svelte';
 import { phoneDevice } from './phoneDevice.svelte';
 import { router } from '../router.svelte';
@@ -20,7 +20,7 @@ class ComputerPane {
   active = $state.raw<ComputerSelection | null>(null);
 
   get available() {
-    return isTauri && !isEmbedded && !isPopout && !document.documentElement.dataset.ottoPane &&
+    return isDesktopApp && !isEmbedded && !isPopout && !document.documentElement.dataset.ottoPane &&
       !phoneDevice.isPairedPhone && !!auth.me && !auth.isImpersonating;
   }
 

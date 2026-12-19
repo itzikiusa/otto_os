@@ -10,6 +10,7 @@
 
 <script lang="ts">
   import { announceShown } from '../../lib/announce.svelte';
+  import { downloadLink } from '../../lib/downloadLink';
   // The stage of the artifact view (and each side of Compare): renders one
   // version of a design by format with the EXISTING viewers/editors —
   // DeviceFrame + a sandboxed iframe for HTML, the Canvas Mermaid/D2 renderers,
@@ -327,7 +328,7 @@
       <div class="paper center"><img class="img" src={blobUrl} alt={artifact.title} /></div>
     {:else if kind === 'pdf' && blobUrl}
       <object class="doc" data={blobUrl} type="application/pdf" title={artifact.title}>
-        <p class="msg">PDF preview isn’t available here. <a href={blobUrl} download={`${artifact.title}.pdf`}>Download the PDF</a>.</p>
+        <p class="msg">PDF preview isn’t available here. <a href={blobUrl} download={`${artifact.title}.pdf`} onclick={downloadLink}>Download the PDF</a>.</p>
       </object>
     {:else if kind === 'brand'}
       {#if brandDoc}

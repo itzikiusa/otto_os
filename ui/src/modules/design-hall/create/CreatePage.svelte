@@ -1,6 +1,6 @@
 <script lang="ts">
   // Create (`#/design/create…`): the plain-words front door for making
-  // characters, things, voices and sounds — the first tab of Product. Smart
+  // characters, things, voices and sounds — the first tab of Design Hall. Smart
   // mode is the default: one box, "Make it", and the app plans and makes the
   // whole set. "Choose what to make myself" is the one-thing path. Experts
   // keep the 3D Studio and Voice Studio ("More options", one quiet link on the first screen).
@@ -12,6 +12,7 @@
   import ProductModeTabs from '../../../lib/components/ProductModeTabs.svelte';
   import { router } from '../../../lib/router.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
+  import { canEditAudio } from '../../../lib/design/audioAccess';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { createStore } from './createStore.svelte';
   import { createHref, parseCreateRoute } from './plan';
@@ -43,9 +44,9 @@
 </script>
 
 <div class="create-page">
-  <!-- Create sits in the normal app frame like every Product tab: the shared
+  <!-- Create sits in the normal app frame like every Design Hall tab: the shared
        header with the mode tabs, and the Create screen as the page body. -->
-  <PageHeader title="Product" tabsPlacement="start">
+  <PageHeader title="Design Hall" tabsPlacement="start">
     {#snippet tabs()}
       <ProductModeTabs active="create" />
     {/snippet}
@@ -68,6 +69,10 @@
         <EmptyState variant="page" icon="folder" title="Pick a workspace first" body="Things you make are kept in a workspace. Choose one at the top of the sidebar." />
       {:else if !canMake}
         <EmptyState variant="page" icon="lock" title="You can look, but not make things here" body="Ask a workspace admin to let you edit designs." />
+      {:else if (route.view === 'voice' || route.view === 'sound') && !canEditAudio()}
+        <EmptyState variant="page" icon="lock" title="Creating audio needs Product edit access"
+          body="Ask an admin for Product edit access and the Editor role in this workspace. The Product page can stay turned off."
+          actionLabel="Choose something else" onaction={() => router.go(createHref('kinds'))} />
       {:else if route.view === 'home'}
         {#key JSON.stringify([wsId, route.project])}<SmartHome project={route.project ?? null} />{/key}
       {:else if route.view === 'production'}

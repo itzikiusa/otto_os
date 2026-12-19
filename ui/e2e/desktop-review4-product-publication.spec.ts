@@ -1,4 +1,4 @@
-import {test, expect, type Page} from '@playwright/test';
+import {test, expect, type Page} from './productTest';
 import {createHash} from 'node:crypto';
 import {apiCtx, seedWorkspace} from './seed';
 import {expectFullyInViewport} from './helpers';
@@ -88,13 +88,13 @@ for (const mode of ['story', 'rfc'] as const) {
     const publish = dialog.getByRole('button', {name: mode === 'story' ? 'Publish story' : 'Publish RFC', exact: true});
     await publish.click();
     await expect(dialog).toBeVisible();
-    await expect(preview.locator('.field-error')).toContainText('Select Retry preview and review it again');
+    await expect(preview.getByRole('alert')).toContainText('Retry the preview and review it again');
     await expect(publish).toBeDisabled();
     expect(sent[0].reviewed_content).toEqual({version_id: f.versionId, body_sha256: digest(originalBody), title: oldTitle, source_kind: 'draft', url: f.snapshot().story.url});
     // The failed modal remains editable; source reload does not reset destination.
     if (mode === 'rfc') await pickParentPage(page, dialog, '4242', 'Reviewed parent');
     else await dialog.locator('#pd-issuetype').selectOption('Task');
-    await dialog.getByRole('button', {name: 'Retry preview', exact: true}).click();
+    await preview.getByRole('button', {name: 'Retry', exact: true}).click();
     await expect(preview).toContainText('Revised café.');
     await expect(preview.locator('.pd-preview-title')).toHaveText(f.content.title);
     if (await preview.locator('details').getAttribute('open') === null) await preview.locator('summary').click();
@@ -112,11 +112,12 @@ for (const mode of ['story', 'rfc'] as const) {
 test('Product RFC destination retry preserves title and parent and ignores a departed account response', async ({page}, info) => {
   test.skip(info.project.name !== 'desktop-browser', 'desktop mounted acceptance');
   const f = await fixture(page);
-  let bCalls = 0, release!: () => void, staleCompleted = false;
+  let retrying = false, retrySent = false, release!: () => void, staleCompleted = false;
   const gate = new Promise<void>(resolve => {release = resolve;});
   await page.context().route('**/api/v1/issue/confluence/spaces?*', async route => {
     if (new URL(route.request().url()).searchParams.get('account_id') === 'B') {
-      if (++bCalls === 1) return route.fulfill({status: 503, json: {code: 'unavailable', message: 'Synthetic spaces failure'}});
+      if (!retrying) return route.fulfill({status: 503, json: {code: 'unavailable', message: 'Synthetic spaces failure'}});
+      retrySent = true;
       await gate;
       await route.fulfill({json: [{key: 'OLD', name: 'Departed account space'}]}); staleCompleted = true;
       return;
@@ -133,11 +134,12 @@ test('Product RFC destination retry preserves title and parent and ignores a dep
     await expect(dialog.locator('#pd-space')).toHaveValue('CURRENT');
     await dialog.locator('#pd-title').fill('My exact RFC title');
     await dialog.locator('#pd-account').selectOption('B');
-    // Visible in the dialog and spoken assertively through the shell's announcer.
-    await expect(dialog.getByText('Couldn’t load Confluence spaces', { exact: false })).toBeVisible();
-    await expect(page.getByTestId('announcer-assertive')).toContainText('Couldn’t load Confluence spaces');
-    await dialog.getByRole('button', {name: 'Retry spaces', exact: true}).click();
-    await expect.poll(() => bCalls).toBe(2);
+    // LoadState renders an assertive alert with an in-place retry action.
+    const alert = dialog.getByRole('alert').filter({ hasText: 'Couldn’t load Confluence spaces' });
+    await expect(alert).toBeVisible();
+    retrying = true;
+    await alert.getByRole('button', {name: 'Retry', exact: true}).click();
+    await expect.poll(() => retrySent).toBe(true);
     await dialog.locator('#pd-account').selectOption('A');
     await expect(dialog.locator('#pd-space')).toHaveValue('CURRENT');
     // A parent page belongs to one account's space (switching account clears

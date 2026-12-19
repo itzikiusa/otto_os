@@ -490,8 +490,10 @@ client, records a history entry, and returns the response.
 - **Copy** — the body as shown (pretty, raw or filtered).
 - **⋯** — **Add to Docs as example** (appends the status and body to the
   request's Docs; kept once the request is saved), **Download response…** (the
-  full base64 bytes; filename from `Content-Disposition` when present, else
-  `response.<ext>`), **Send to an agent…** (the context-packet dialog).
+  original bytes when available, with a suggested name from `Content-Disposition`
+  or `response.<ext>`), **Send to an agent…** (the context-packet dialog).
+  On macOS, use the [Save sheet](./multi-window.md#saving-an-export) to
+  choose the destination for a response or an OpenAPI collection export.
 - **Before the first send** the pane says how to send (`⌘↵`) and what you'll see.
 - **When a send fails** the pane shows the failure in place of the old
   response: what happened, the daemon's message, and a next step — a blocked

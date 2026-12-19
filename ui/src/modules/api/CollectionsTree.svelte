@@ -15,6 +15,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { plural } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
+  import { downloadBlobUrl } from '../../lib/downloadBlob';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import VirtualList from '../../lib/components/VirtualList.svelte';
@@ -408,21 +409,14 @@
     const wsId = homeWs;
     if (!wsId || exportingColId === col.id) return;
     exportingColId = col.id;
-    let url = '';
     try {
-      url = await authedBlobUrl(`/workspaces/${wsId}/api-client/collections/${encodeURIComponent(col.id)}/openapi`);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${col.name.replace(/[^\w.-]+/g, '_') || 'collection'}.openapi.json`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      toasts.success('Exported as OpenAPI', a.download);
+      const url = await authedBlobUrl(`/workspaces/${wsId}/api-client/collections/${encodeURIComponent(col.id)}/openapi`);
+      const name = `${col.name.replace(/[^\w.-]+/g, '_') || 'collection'}.openapi.json`;
+      if (await downloadBlobUrl(url, name)) toasts.success('Exported as OpenAPI', name);
     } catch (e) {
       toastError('Couldn’t export the collection', e);
     } finally {
       exportingColId = null;
-      if (url) setTimeout(() => URL.revokeObjectURL(url), 1500);
     }
   }
 

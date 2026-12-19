@@ -18,6 +18,7 @@ import { ApiError } from '../../../lib/api/client';
 import * as mapi from '../../../lib/api/media';
 import * as papi from '../../../lib/api/productions';
 import { updateArtifact } from '../../../lib/api/design';
+import { canViewAudio } from '../../../lib/design/audioAccess';
 import { loadErrorText } from '../../../lib/loadError';
 import { pollWhileVisible, type Poller } from '../../../lib/poll';
 import type { Media3dJob, Media3dProvider, Production, TtsProvider } from '../../../lib/api/types';
@@ -165,6 +166,7 @@ class CreateStore {
   private prodReqIds = new Map<string, number>();
 
   async loadSoundEngine(): Promise<void> {
+    if (!canViewAudio()) return;
     const reqId = ++this.soundReqId;
     try {
       const ready = (await mapi.getAudioEngine()).state === 'ready';

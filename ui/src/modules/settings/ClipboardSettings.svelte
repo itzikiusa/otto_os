@@ -10,7 +10,7 @@
   import { announceShown } from '../../lib/announce.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { isTauri } from '../../lib/desktop';
+  import { isDesktopApp } from '../../lib/desktop';
   import { clip, type ClipStatus } from '../../lib/clipboardHistory';
   import { sectionLabel } from './sections';
   import SectionIntro from './SectionIntro.svelte';
@@ -42,7 +42,7 @@
   }
 
   $effect(() => {
-    if (isTauri) void load();
+    if (isDesktopApp) void load();
   });
 
   async function act(what: () => Promise<ClipStatus | void>): Promise<void> {
@@ -90,14 +90,14 @@
   <PageHeader title={sectionLabel('clipboard')} subtitle="Paste anything you copied again" />
   <PageBody width="readable">
   <SectionIntro>
-    {#if isTauri}
+    {#if isDesktopApp}
       Clipboard history stays on this Mac and excludes copies marked as passwords.
     {:else}
       Clipboard history stays on the Mac where you enable it. This browser can’t view or change that history.
     {/if}
   </SectionIntro>
 
-  {#if !isTauri}
+  {#if !isDesktopApp}
     <div class="card clip-card"><span class="row-desc">On the Mac, open Otto and choose Settings → Clipboard history.</span></div>
   {:else if loadError}
     <LoadState what="clipboard history" error={loadError} empty onretry={() => void load()} />

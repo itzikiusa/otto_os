@@ -205,10 +205,13 @@ test('references search finds designs in the team library', async ({ page }) => 
   await page.getByTestId('design-tab-links').click();
   await page.getByTestId('design-find-references').click();
   await page.getByTestId('design-ref-search').fill('Tier card');
-  await expect(page.getByTestId('design-ref-hit').filter({ hasText: TARGET_TITLE })).toBeVisible();
+  // A linked artifact can mention the same title in its search snippet.
+  // Choose the exact artifact created for this worker.
+  const target = page.getByTestId('design-ref-hit').filter({ has: page.locator(`a[href="#/design/a/${targetId}"]`) });
+  await expect(target).toContainText(TARGET_TITLE);
   // Adding it as a reference marks it as referenced (a pinned `references` link).
-  await page.getByTestId('design-ref-hit').filter({ hasText: TARGET_TITLE }).getByTestId('design-ref-add').click();
-  await expect(page.getByTestId('design-ref-hit').filter({ hasText: TARGET_TITLE })).toContainText('Referenced');
+  await target.getByTestId('design-ref-add').click();
+  await expect(target).toContainText('Referenced');
 });
 
 test('a project page loads its own designs from the server (not the lobby library)', async ({ page }) => {

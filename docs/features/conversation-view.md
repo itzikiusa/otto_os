@@ -224,6 +224,8 @@ Selecting one previews it:
 Bytes are fetched **only** by opaque artifact id
 (`GET /sessions/{id}/artifacts/{artifact_id}`); the panel never sends a path.
 `artifact_added` events append to the list live.
+Downloads from Outputs and conversation Markdown exports use the
+[macOS Save sheet](./multi-window.md#saving-an-export) on desktop.
 
 ---
 

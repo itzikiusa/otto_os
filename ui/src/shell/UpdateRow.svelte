@@ -6,11 +6,11 @@
   // nothing renders otherwise. `rail`: the collapsed rail's one icon with a dot.
   import Icon from '../lib/components/Icon.svelte';
   import { auth } from '../lib/stores/auth.svelte';
-  import { isTauri } from '../lib/desktop';
+  import { isDesktopApp } from '../lib/desktop';
   import { updates } from '../lib/stores/updates.svelte';
 
   let { rail = false }: { rail?: boolean } = $props();
-  const label = $derived(isTauri && auth.isRoot ? updates.row : null);
+  const label = $derived(isDesktopApp && auth.isRoot ? updates.row : null);
   const failed = $derived(!!updates.failed);
 </script>
 

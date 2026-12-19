@@ -14,6 +14,17 @@
   const small = $derived(viewport.navDrawer);
   let openPref = $state<boolean | null>(null);
   const open = $derived(openPref ?? !small);
+  let steps = $state<HTMLOListElement | null>(null);
+  const active = $derived(current?.id);
+  // Keep the current step in the small plan viewport. Re-evaluate only
+  // when it changes, so reading a different step never moves the thread.
+  $effect(() => {
+    if (!steps || !active) return;
+    const step = steps.querySelector<HTMLElement>('[aria-current="step"]');
+    if (!step) return;
+    const y = step.getBoundingClientRect().top - steps.getBoundingClientRect().top;
+    if (y < 0 || y + step.clientHeight > steps.clientHeight) steps.scrollTop += y - steps.clientHeight / 3;
+  });
 </script>
 
 {#if !open}
@@ -28,9 +39,9 @@
       <span class="ellipsis">Plan {done}/{plan.steps.length}</span>
       <Icon name="chevronUp" size={12} />
     </button>
-    <ol class="rt-plan-steps" aria-label="Plan">
+    <ol bind:this={steps} class="rt-plan-steps" aria-label="Plan">
       {#each plan.steps as s (s.id)}
-        <li class="step-{s.status}" dir="auto"><Icon name={s.status === 'completed' ? 'check' : 'dot'} size={12} />{s.text}</li>
+        <li class="step-{s.status}" dir="auto" aria-current={s.id === active ? 'step' : undefined}><Icon name={s.status === 'completed' ? 'check' : 'dot'} size={12} />{s.text}</li>
       {/each}
     </ol>
   </div>
@@ -51,6 +62,7 @@
     list-style: none;
   }
   .rt-plan li {
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -80,6 +92,9 @@
     color: var(--text);
   }
   .rt-plan-steps {
+    max-block-size: min(156px, 18cqb);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 2px;

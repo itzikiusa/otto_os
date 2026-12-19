@@ -103,7 +103,7 @@
       const note = `<p class="dim">Session list is capped at the top ${formatNumber(REPORT_SESSION_CAP, undefined, 'en-US')} measured sessions. Totals above cover the full range.</p>`;
       html = html.includes('</main>') ? html.replace('</main>', `${note}</main>`) : html.replace('</body>', `${note}</body>`);
     }
-    downloadText(html, file, 'text/html');
+    if (!(await downloadText(html, file, 'text/html'))) return;
     toasts.success('Saved the usage report', file);
   }
 

@@ -1,9 +1,9 @@
 // Snip orchestration — the one-gesture screenshot → annotate → clipboard flow.
 //
 // `startSnip()` is the single entry point behind every trigger (global
-// shortcut via the Tauri `otto://snip` event, in-app ⌘⇧S, ⌘K palette, menu
+// shortcut via the Rune `otto://snip` event, in-app ⌘⇧S, ⌘K palette, menu
 // item): it long-polls the daemon's interactive capture, then opens the
-// annotation editor — a dedicated Tauri window when running in the desktop
+// annotation editor — a dedicated Rune window when running in the desktop
 // shell, an in-window `#/snip/{id}` route in a plain browser. The daemon has
 // already put the capture on the clipboard by the time the response lands.
 
@@ -11,7 +11,7 @@ import { api, authedBlobUrl, postBlob } from './api/client';
 import type { CaptureSnipResp, Snip, SnipCopyResp } from './api/types';
 import { router } from './router.svelte';
 import { toasts } from './toast.svelte';
-import { isTauri } from './stores/ui.svelte';
+import { isDesktopApp } from './stores/ui.svelte';
 
 export const snipApi = {
   capture(): Promise<CaptureSnipResp> {
@@ -46,11 +46,11 @@ export const snipApi = {
   },
 };
 
-/** Open the editor for an existing snip (Tauri: its own window; else route). */
+/** Open the editor for an existing snip (Rune: its own window; else route). */
 export async function openSnipEditor(id: string): Promise<void> {
-  if (isTauri) {
+  if (isDesktopApp) {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
+      const { invoke } = await import('#desktop/core');
       await invoke('open_snip_window', { snipId: id });
       return;
     } catch {

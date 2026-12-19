@@ -4,6 +4,7 @@
 // identity transitions (`otto:ide-storage-cleared`).
 
 import { trace } from '../composerTrace.ts';
+import type { InteractionMode } from '../providerModels.ts';
 
 export interface ComposerCursorState {
   selectionStart: number;
@@ -24,7 +25,7 @@ const MAX_COMPOSER_CURSOR_KEYS = 200;
 const MAX_TRANSIENT_DRAFT_KEYS = 100;
 
 const cursorStates = new Map<string, ComposerCursorState>();
-const transientDrafts = new Map<string, string>();
+const transientDrafts = new Map<string, { text: string; mode: InteractionMode }>();
 
 function normalizeKey(raw: string | null | undefined): string {
   return (raw ?? '').trim();
@@ -81,16 +82,16 @@ export function clearComposerCursorStates(): void {
   cursorStates.clear();
 }
 
-export function saveTransientComposerDraft(key: string, text: string, expected?: string): void {
+export function saveTransientComposerDraft(key: string, text: string, expected?: string, mode: InteractionMode = 'full'): void {
   const k = normalizeKey(key);
   // Late launch completion must not erase a newer draft in a remounted stage.
-  if (!k || (expected !== undefined && (transientDrafts.get(k) ?? '') !== expected)) return;
-  if (!text) {
+  if (!k || (expected !== undefined && (transientDrafts.get(k)?.text ?? '') !== expected)) return;
+  if (!text && mode === 'full') {
     transientDrafts.delete(k);
     return;
   }
   if (transientDrafts.has(k)) transientDrafts.delete(k);
-  transientDrafts.set(k, text);
+  transientDrafts.set(k, { text, mode });
   if (transientDrafts.size > MAX_TRANSIENT_DRAFT_KEYS) {
     const oldest = transientDrafts.keys().next().value;
     if (oldest !== undefined) transientDrafts.delete(oldest);
@@ -99,7 +100,11 @@ export function saveTransientComposerDraft(key: string, text: string, expected?:
 
 export function getTransientComposerDraft(key: string): string {
   const k = normalizeKey(key);
-  return k ? (transientDrafts.get(k) ?? '') : '';
+  return transientDrafts.get(k)?.text ?? '';
+}
+
+export function getTransientComposerMode(key: string): InteractionMode | undefined {
+  return transientDrafts.get(normalizeKey(key))?.mode;
 }
 
 export function clearTransientComposerDrafts(): void {

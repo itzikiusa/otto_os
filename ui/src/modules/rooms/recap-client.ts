@@ -1,4 +1,5 @@
 import {getToken, laneFetch} from '../../lib/api/client';
+import { downloadBlob } from '../../lib/downloadBlob';
 /** Owner-only archive transport. Never use room credentials for these endpoints. */
 export async function recapRequest<T>(path: string, body?: unknown, signal?: AbortSignal, method = body === undefined ? 'GET' : 'POST'): Promise<T> {
   const token = getToken();
@@ -50,15 +51,5 @@ export async function recapExportStream(
     }
   }
   const blob = await response.blob();
-  const url = URL.createObjectURL(blob);
-  try {
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = suggestedName;
-    link.click();
-    return { cancelled: false, revokeUrl: url };
-  } catch (e) {
-    URL.revokeObjectURL(url);
-    throw e;
-  }
+  return { cancelled: !(await downloadBlob(blob, suggestedName, signal)) };
 }

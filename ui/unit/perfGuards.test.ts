@@ -177,7 +177,7 @@ test('desktop Terminal resize avoids 2-stage 200+150ms deferral and PaneMountQue
 test('KeepAlivePool retains >= 12 hot modules (incl. home/product/design/containers/scheduled-tasks, excl. rooms/browser) and restores ui.railOverride on blur', () => {
   const { KeepAlivePool, KEEP_ALIVE_CAP, KEEP_ALIVE_PAGES } = loadSource(
     new URL('../src/shell/keepAlive.svelte.ts', import.meta.url),
-    {},
+    {}, {}, { relative: true },
   );
   assert.ok(KEEP_ALIVE_CAP >= 12, `expected KEEP_ALIVE_CAP >= 12, got ${KEEP_ALIVE_CAP}`);
 

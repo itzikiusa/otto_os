@@ -36,22 +36,51 @@ SessionManager.create()                      crates/otto-sessions/src/manager.rs
 - **`SpawnInjection { args, env }`** (`crates/otto-core/src/hooks.rs`) — the launch
   flags + env the CLI needs to load the bundle. The manager appends them to the
   spawn command.
-- **`before_spawn`** runs on a fresh `create()`; **`resume_injection`** runs on
-  `restart()` (resume) — it has no `Workspace`, so it just reads the persisted
-  bundle and reconstructs the same flags. Both append to the spawn `spec`
-  (`manager.rs` `create()` and `restart()`).
+- A normal launch or restart refreshes the bundle from the workspace.
+  `resume_injection` can reopen an existing bundle, including a personal
+  agent's previously prepared persona. Named accounts and sessions with
+  curated project text use `before_spawn_session` and a session-specific
+  directory. Threads checks that a linked project belongs to the current
+  workspace before creating a child. Untrusted reviews exclude project text.
 - The bundle path is **deterministic** (`<ctx_root>/<provider>/<enc(cwd)>`) so
   resume needs no re-materialize. `ctx_root` defaults to `~/.otto/context`
   (`materialize::default_context_root`; `$OTTO_CONTEXT_ROOT` moves it, which the
   e2e harness does) and is injectable for tests.
 
-## Per-provider reference (verified against the live CLIs, 2026-06-26)
+## Per-provider reference
 
 | Provider | Context delivery | Context file in bundle | Skills dir in bundle | Activity hooks | Launch flags Otto adds |
 |---|---|---|---|---|---|
 | **claude** (2.1.x) | `--append-system-prompt-file` (— `--add-dir` does **not** load `CLAUDE.md`) | `CONTEXT.md` | `.claude/skills/<name>/SKILL.md` (first-class, auto-loaded by `--add-dir`) | `settings.json` via `--settings` | `--add-dir=<b>` `--append-system-prompt-file=<b>/CONTEXT.md` `--settings=<b>/settings.json` |
 | **agy** (1.5.8) | **no launch flag** (see the note below): the structured runtime's `agy acp` driver sends `AGENTS.md` + a skills index as `session/new` `_meta.antigravity.systemPrompt.append`; a PTY agy runs without the bundle | `AGENTS.md` | `.agents/skills/<name>/SKILL.md` (read on demand via the index) | none | env `OTTO_AGY_CONTEXT_DIR=<b>` (read by the ACP driver, stripped from the child's env) |
-| **codex** (OpenAI 0.142.x) | `-c developer_instructions=<text>` (**no** flag loads an out-of-tree instructions *file*) | `CONTEXT.md` (carries a skills **index**) | `skills/<name>/SKILL.md` (read **on demand** via the index) | none | `--add-dir=<b>` `-c developer_instructions=<CONTEXT.md text>` |
+| **codex** | `-c developer_instructions=<text>` | `CONTEXT.md` with a skill index | `codex-home/skills` for the default login | none | `--add-dir=<b>`, developer instructions and `CODEX_HOME` |
+| **Grok** | per-launch rules | `CONTEXT.md` | indexed `skills/` | none | `--rules=<b>/CONTEXT.md` |
+| **OpenCode** | `opencode.json` lists the bundle's instructions | `CONTEXT.md` | indexed `skills/` | none | `OPENCODE_CONFIG` |
+| **Pi** | append a system prompt | `CONTEXT.md` | `skills/` | none | `--append-system-prompt <file>`, `--skill <dir>` |
+| **Gemini, Muse** | optional background text in Threads | none | none | none | none |
+
+### Sharing workspace text with Gemini and Muse
+
+In **Settings → Workspace context → Share workspace text in Threads**,
+workspace administrators can review the text, choose Gemini or Muse
+independently, and save. Both start off. The choice applies to everyone
+using the workspace. Only the goal, shared instructions, curated memory,
+decisions, references and artifacts shown in that section are eligible.
+References and artifacts stay plain text. Otto does not read linked files,
+fetch URLs, or include automatic memory, skills, personas or repo maps.
+
+The first regular message of a new conversation carries a separate ACP
+text block labeled as background data. The timeline records the inclusion
+without copying those fields into the person's message. A slash command
+leaves the block for the next regular message. A follow-up or successful
+resume keeps the conversation's existing context. Starting fresh,
+switching providers, or recovering a confirmed missing conversation
+checks the saved settings again.
+
+This rule applies only to trusted interactive Threads on built-in providers.
+Terminal sessions, custom commands, linked agents, reviews and automated
+work remain excluded. Turning sharing off prevents future sends of the
+block. Previously shared text can remain in the provider's own history.
 
 Notes that bit us, so you don't have to rediscover them:
 - agy runs every shell command in its **alphabetically-first workspace root**,
@@ -65,12 +94,9 @@ Notes that bit us, so you don't have to rediscover them:
 - claude's `--help` *claims* `--add-dir` loads "CLAUDE.md dirs" — it does **not**.
   Use `--append-system-prompt-file` (the *append* form, so Claude's own default
   system prompt survives).
-- codex `--add-dir` is **sandbox-writability only**; it grants read access to the
-  skill files the index points at, but carries no instructions. codex reads
-  `AGENTS.md` only from the cwd→git-root tree and global `~/.codex`. A `CODEX_HOME`
-  swap *can* deliver first-class skills + a global `AGENTS.md` but needs an
-  `auth.json` symlink + `config.toml` copy and rewires session-id capture — we
-  deliberately chose the simpler `developer_instructions` channel.
+- Codex uses `--add-dir` for sandbox access. The default login's shadow
+  home gives Codex its skill root. A named account keeps its own home.
+  Both receive the workspace's developer instructions.
 - agy reads `AGENTS.md`/`GEMINI.md` from an added dir but **not** `CLAUDE.md`, and
   scans `.agents/skills` — **not** `.claude/skills`.
 

@@ -1,18 +1,30 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
+import { componentFunctions } from './componentFunctions.ts';
+import { readerLinkAction } from '../src/modules/browser/readerLinks.ts';
 
-function loadExternal(opts: { isEmbedded?: boolean; tauri?: boolean; windowOpen?: (...args: unknown[]) => void; postToHost?: (m: unknown) => void; invoke?: (cmd: string, args: unknown) => Promise<unknown>; toastError?: (title: string, e: unknown) => void } = {}) {
+function loadExternal(opts: {
+  isEmbedded?: boolean;
+  desktop?: boolean;
+  events?: EventTarget;
+  windowOpen?: (...args: unknown[]) => void;
+  postToHost?: (m: unknown) => void;
+  invoke?: (cmd: string, args: unknown) => Promise<unknown>;
+  toastError?: (title: string, e: unknown) => void;
+} = {}) {
   const win: Record<string, unknown> = {
     open: opts.windowOpen ?? (() => {}),
+    addEventListener: opts.events?.addEventListener.bind(opts.events),
+    removeEventListener: opts.events?.removeEventListener.bind(opts.events),
   };
-  if (opts.tauri) win.__TAURI_INTERNALS__ = {};
+  if (opts.desktop) win.__OTTO_DESKTOP__ = {};
   return loadSource(
     new URL('../src/lib/external.ts', import.meta.url),
     {
       './desktop': { isEmbedded: !!opts.isEmbedded },
       './embedGuest': { postToHost: opts.postToHost ?? (() => {}) },
-      '@tauri-apps/api/core': { invoke: opts.invoke ?? (async () => {}) },
+      '#desktop/core': { invoke: opts.invoke ?? (async () => {}) },
       './toastError': { toastError: opts.toastError ?? (() => {}) },
     },
     { window: win },
@@ -67,7 +79,7 @@ test('openExternal blocks unsafe schemes and never invokes plugin:shell|open', a
   const opened: unknown[][] = [];
   const invoked: string[] = [];
   const { openExternal } = loadExternal({
-    tauri: false,
+    desktop: false,
     windowOpen: (...args) => opened.push(args),
     invoke: async (cmd) => { invoked.push(cmd); },
   });
@@ -82,13 +94,13 @@ test('openExternal blocks unsafe schemes and never invokes plugin:shell|open', a
   assert.deepEqual(opened, [['https://example.com/docs', '_blank', 'noopener,noreferrer']]);
 });
 
-test('desktop: opens through the opener plugin and toasts a refusal instead of a dead window.open', async () => {
+test('desktop opens externally once and toasts a refusal without trying a blocked popup', async () => {
   const opened: unknown[][] = [];
   const invoked: [string, unknown][] = [];
   const toasted: [string, unknown][] = [];
   let refuse = false;
   const { openExternal } = loadExternal({
-    tauri: true,
+    desktop: true,
     windowOpen: (...args) => opened.push(args),
     invoke: async (cmd, args) => {
       invoked.push([cmd, args]);
@@ -106,4 +118,76 @@ test('desktop: opens through the opener plugin and toasts a refusal instead of a
   assert.deepEqual(toasted, [['Couldn’t open the link', 'Not allowed to open url https://example.com/docs']]);
   // The WKWebView has no new-window handler: window.open would silently do nothing.
   assert.equal(opened.length, 0);
+});
+
+test('Browser command and unavailable live view use the desktop opener for the active web page', async () => {
+  const calls: string[] = [];
+  const external = loadExternal({
+    desktop: true,
+    invoke: async (command, args) => calls.push(command + ' ' + (args as { url: string }).url),
+    windowOpen: () => assert.fail('WKWebView popups are disabled'),
+  });
+  const browser = { activeTab: { url: 'https://example.test/first' } };
+  const view = componentFunctions(new URL('../src/modules/browser/BrowserView.svelte', import.meta.url),
+    ['openInOwnBrowser', 'toggleMode'], { ...external, browser, liveCapable: false });
+  await view.openInOwnBrowser();
+  browser.activeTab.url = 'https://example.test/next';
+  await view.toggleMode('live');
+  browser.activeTab.url = 'about:blank';
+  await view.openInOwnBrowser();
+  assert.deepEqual(calls, [
+    'plugin:opener|open_url https://example.test/first',
+    'plugin:opener|open_url https://example.test/next',
+  ]);
+});
+
+/** Simulate clicking on an icon nested in an external link, with an optional
+ *  owning view handling the event before it reaches the shell. */
+function clickLink(events: EventTarget, options: { metaKey?: boolean; download?: boolean; href?: string; owner?: (event: Event) => void } = {}) {
+  const href = options.href ?? 'https://example.test/docs';
+  const link = {
+    target: '_blank',
+    getAttribute: (name: string) => name === 'href' ? href : null,
+    hasAttribute: (name: string) => name === 'download' && !!options.download,
+  };
+  const event = Object.assign(new Event('click', { cancelable: true, bubbles: true }), { button: 0, metaKey: options.metaKey });
+  Object.defineProperty(event, 'target', { value: { closest: () => link } });
+  options.owner?.(event);
+  events.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+test('shell delegates a nested link to its host exactly once and leaves Reader navigation in the tab', () => {
+  const events = new EventTarget();
+  const messages: unknown[] = [];
+  const stop = loadExternal({
+    events, desktop: true, isEmbedded: true,
+    postToHost: (m) => messages.push(m),
+    windowOpen: () => assert.fail('a side pane should forward to its host'),
+  }).listenForExternalLinks();
+  const navigated: string[] = [];
+  const reader = componentFunctions(new URL('../src/modules/browser/ReaderView.svelte', import.meta.url),
+    ['onArticleClick', 'followLink'], {
+      markMode: false, page: { url: 'https://example.test/' }, articleEl: { contains: () => true },
+      readerLinkAction, onnavigate: (url: string) => navigated.push(url),
+    });
+  assert.equal(clickLink(events, { owner: reader.onArticleClick }), true);
+  assert.deepEqual(navigated, ['https://example.test/docs']);
+  assert.deepEqual(messages, []);
+  assert.equal(clickLink(events, { metaKey: true }), true);
+  assert.equal(clickLink(events, { href: '#/settings' }), false);
+  assert.equal(clickLink(events, { download: true }), false);
+  stop();
+  assert.equal(clickLink(events), false);
+  assert.deepEqual(JSON.parse(JSON.stringify(messages)), [{ type: 'open-external', url: 'https://example.test/docs' }]);
+});
+
+test('browser build preserves native modified clicks and opens an ordinary external link once', () => {
+  const events = new EventTarget();
+  const opened: unknown[][] = [];
+  const stop = loadExternal({ events, windowOpen: (...args) => opened.push(args) }).listenForExternalLinks();
+  assert.equal(clickLink(events, { metaKey: true }), false);
+  assert.equal(clickLink(events), true);
+  stop();
+  assert.deepEqual(opened, [['https://example.test/docs', '_blank', 'noopener,noreferrer']]);
 });

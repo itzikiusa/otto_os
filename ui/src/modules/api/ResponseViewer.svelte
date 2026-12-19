@@ -51,6 +51,7 @@
   import { untrack } from 'svelte'; import { getDateTimeFormat } from '../../lib/intlCache';
   import { announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
+  import { downloadBlob, downloadBlobUrl } from '../../lib/downloadBlob';
   import { plural } from '../../lib/plural';
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -350,31 +351,23 @@
   async function saveToDisk(): Promise<void> {
     if (!resp) return;
     const r = resp;
-    let url = '';
+    const name = fileName();
     try {
       if (r.body_id && apiClient.wsId()) {
         // Truncated / non-UTF-8 body: the full bytes wait in the daemon's
         // short-lived response cache (never inlined as base64 any more).
-        url = await authedBlobUrl(`/workspaces/${apiClient.wsId()}/api-client/responses/${encodeURIComponent(r.body_id)}/raw`);
+        const url = await authedBlobUrl(`/workspaces/${apiClient.wsId()}/api-client/responses/${encodeURIComponent(r.body_id)}/raw`);
+        if (!(await downloadBlobUrl(url, name))) return;
       } else {
         const blob = r.body_base64
           ? base64ToBlob(r.body_base64, r.content_type ?? '')
           : new Blob([r.body], { type: r.content_type ?? 'text/plain' });
-        url = URL.createObjectURL(blob);
+        if (!(await downloadBlob(blob, name))) return;
       }
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = fileName();
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      toasts.success('Response downloaded', a.download);
+      toasts.success('Response downloaded', name);
     } catch (e) {
       if (r.body_id) toastError('Couldn’t save the response', e);
       else toasts.error('Couldn’t save the response', 'The file couldn’t be written.');
-    } finally {
-      const u = url;
-      if (u) setTimeout(() => URL.revokeObjectURL(u), 1500);
     }
   }
   const canDownload = $derived(!!resp && (!!resp.body_id || !!resp.body_base64 || (!!resp.body && !resp.too_large)));

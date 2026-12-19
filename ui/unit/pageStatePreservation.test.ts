@@ -115,7 +115,7 @@ test('ottoTelemetry analyze completes across unmount, decouples usageUi scope, a
 });
 
 test('route resume points preserve Usage sub-views (#/usage/otto and #/usage/report)', () => {
-  const routeKeys = loadSource(new URL('../src/lib/routeKeys.ts', import.meta.url), {});
+  const routeKeys = loadSource(new URL('../src/lib/routeKeys.ts', import.meta.url), {}, {}, { relative: true });
   assert.equal(routeKeys.knownHash('#/usage'), true);
   assert.equal(routeKeys.knownHash('#/usage/otto'), true);
   assert.equal(routeKeys.knownHash('#/usage/report'), true);

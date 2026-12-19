@@ -5,7 +5,7 @@
 // description — with the site + issue key and the FULL text that is sent.
 // A seeded draft story is presented as a Jira story through route fixtures; no
 // publish ever reaches a daemon or Jira.
-import {test, expect} from '@playwright/test';
+import {test, expect} from './productTest';
 import {apiCtx, seedWorkspace} from './seed';
 import type {ProductStoryDetail, ProductStoryVersion} from '../src/modules/product/types';
 

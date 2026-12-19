@@ -77,7 +77,7 @@
     .line { padding-inline: var(--sp-2); }
     .progress { display: none; }
     .state { flex: 0 1 auto; min-inline-size: 0; max-inline-size: 42%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-    .owner { max-inline-size: 40%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .owner { max-inline-size: 40%; white-space: normal; overflow-wrap: anywhere; }
   }
   @media (pointer: coarse) { .line > button { min-block-size: var(--hit-min); } }
 </style>

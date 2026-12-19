@@ -206,7 +206,7 @@ function run(code: string, pm: unknown): ScriptRun {
   };
   try {
     // Executed in a dedicated Worker by interactive callers via our CSP-safe
-    // AST evaluator (zero `eval` / `new Function`, allowing strict Tauri CSP).
+    // AST evaluator (zero `eval` / `new Function`, allowing strict Rune CSP).
     evalScript(code, { pm, console: consoleProxy });
     return { logs, tests };
   } catch (e) {

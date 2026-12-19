@@ -752,7 +752,7 @@
   }
   async function submitCommit(repoId: string, push: boolean, startPush: () => void): Promise<void> {
     committing = true;
-    const target = preview.target, branch = branchName;
+    const target = preview.target, branch = branchName, committed = oncommitted;
     let pushed: { branch: string; upstream: string | null; sha: string } | null = null;
     const submitted = { subject, body, draftedAt };
     const ownsDraft = () => alive && composerRepo === repoId && branchName === branch;
@@ -783,7 +783,7 @@
       }
       onstatus(r.status);
       if (push && r.status.branch) pushed = { branch, upstream: r.status.upstream, sha: r.sha };
-      if (branchName === branch && (!r.status.branch || r.status.branch === branch)) oncommitted(r.sha);
+      if (composerRepo === repoId && (!alive || branchName === branch) && (!r.status.branch || r.status.branch === branch)) committed(r.sha);
     } catch (e) {
       if (e instanceof CommitCanceled) { if (ownsDraft()) commitError = null; return; }
       const report = loadErrorText(e);

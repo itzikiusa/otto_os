@@ -69,7 +69,7 @@ test('saved profile preferences survive fresh readers, failed removal and change
       newId: () => id, loadErrorText: (e: Error) => e.message,
       confirmer: { ask: async () => true, promptText: async () => pin },
     }, {
-      '@tauri-apps/api/core': {
+      '#desktop/core': {
         async invoke(command: string, item: remote.SavedComputer) {
           calls.push(command);
           assert.equal(item.origin, origin);

@@ -8,7 +8,7 @@ replaces the two-tool loop of ⌘⌃⇧4 → separate editor → re-copy.
 
 The daemon owns the whole pipeline (capture, storage, clipboard), so the flow
 works identically from the desktop app and from a plain browser tab pointed at
-`ottod`; the Tauri shell adds the system-wide shortcut and a dedicated editor
+`ottod`; the Rune shell adds the system-wide shortcut and a dedicated editor
 window.
 
 ## Setup
@@ -21,7 +21,7 @@ window.
   Recording, then capture again. Until granted, `POST /snips/capture` returns a
   500 with this exact instruction and the UI shows it as a toast.
 - The global shortcut requires the desktop app to be **running** (foreground
-  not required); it is registered by the Tauri shell at launch.
+  not required); it is registered by the Rune shell at launch.
 
 ## Walkthrough
 

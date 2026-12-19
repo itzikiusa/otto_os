@@ -1,7 +1,7 @@
 <script lang="ts">
   import { isImeComposing } from '../../lib/safeNum';
   // Browser tab: a real inline browser with TABS. Each tab is its own native
-  // child webview (Tauri), so switching tabs is instant and preserves the page's
+  // child webview (Rune), so switching tabs is instant and preserves the page's
   // scroll/form/login state. A `window.open()` / `target=_blank` inside a tab is
   // intercepted natively (no OS popup) and surfaced as `otto://browser-new-tab`,
   // which opens a real in-app tab here and focuses it.
@@ -79,7 +79,7 @@
   let browserEl = $state<HTMLDivElement | null>(null);
   let takeoverBtnEl = $state<HTMLButtonElement | null>(null);
 
-  // ── Native browser (Tauri child webview, one per tab) ───────────────────────
+  // ── Native browser (Rune child webview, one per tab) ───────────────────────
   let hostEl = $state<HTMLDivElement | null>(null);
   let urlFocused = $state(false);
   const useNative = $derived(nativeBrowserAvailable && !takeover);

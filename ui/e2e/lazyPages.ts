@@ -45,6 +45,7 @@ export async function expectLazyOnFirstUse(page: Page, c: LazyCase): Promise<voi
     await route.continue();
   });
 
+  if (c.overview === '#/product') await page.addInitScript(() => localStorage.setItem('otto.builtin.product', '1'));
   await page.goto('/' + c.overview);
   await expect(c.painted(page)).toBeVisible({ timeout: 20_000 });
   await page.waitForLoadState('networkidle').catch(() => {});

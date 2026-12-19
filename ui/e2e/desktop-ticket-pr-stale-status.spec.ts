@@ -4,7 +4,7 @@
 // reopened PR / Jira ticket states present accurate live status without
 // leaking stale closed state or altering saved local reviews.
 // PR and Jira references are local/synthetic; no forge, Jira or remote is contacted.
-import { expect, test, type Route } from '@playwright/test';
+import { expect, test, type Route } from './productTest';
 import { writeFileSync } from 'node:fs';
 import { apiCtx, seedWorkspace } from './seed';
 import { createProject, report, saveReport } from './securityReviewFixture';

@@ -1581,6 +1581,10 @@ dialog offers **Save to: My computer** (this download — any editor) or **Otto
 host path** (B, root only). The daemon streams the driver output into the response. This
 backs **Full Export** (uncapped re-run); the grid's **CSV / JSON** buttons instead
 download the already displayed rows without re-running the statement.
+The desktop app prepares the downloaded data before opening a
+[macOS Save sheet](./multi-window.md#saving-an-export). Cancel returns
+to the export dialog. For results too large to hold in memory, use the
+host path option below.
 
 **B. Streaming to a local file (`POST …/db/export-to-path`).** For results too
 big to pull into the browser. The **Download…** dialog picks a **format**, a

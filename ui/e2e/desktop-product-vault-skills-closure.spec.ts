@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './productTest';
 import { apiCtx, seedWorkspace, seedVaultDir } from './seed';
 import { expectNoHorizontalOverflow } from './helpers';
 
@@ -141,7 +141,6 @@ for (const scheme of ['light', 'dark'] as const) {
     let failVaults = true;
     await page.context().route(`**/api/v1/workspaces/${ws}/vault/vaults`, (r) => {
       if (failVaults && r.request().method() === 'GET') {
-        failVaults = false;
         return r.fulfill({ status: 503, json: { code: 'upstream', message: 'Vault list temporarily offline' } });
       }
       return r.continue();
@@ -160,6 +159,7 @@ for (const scheme of ['light', 'dark'] as const) {
 
     await page.goto('/#/vault');
     await expect(page.getByText('Vault list temporarily offline')).toBeVisible();
+    failVaults = false;
     await page.getByRole('button', { name: 'Retry', exact: true }).click();
 
     // On phone, switch to Files panel and verify tree row touch target ≥ 36px + New note quick action.

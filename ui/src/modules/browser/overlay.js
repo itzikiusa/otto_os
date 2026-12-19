@@ -10,7 +10,7 @@
 // `?raw` import of this file) and `eval`'d straight into the target page's
 // own JS context, which has no way to `import` an ES module from Otto's own
 // bundle. Duplicates `buildSelector()` (lib/stores/browser.svelte.ts, re-exported by `./selector.ts`) by hand for the
-// same reason — a live-tab webview is denied Tauri IPC (see Task 9's report),
+// same reason — a live-tab webview is denied Rune IPC (see Task 9's report),
 // so it can't call back into the app to reuse shared logic either. Keep the
 // two in sync if the selector algorithm changes.
 //

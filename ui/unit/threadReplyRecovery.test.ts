@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { loadSource } from './sourceHarness.ts';
-import { acknowledgeComposer, snapshotDraft } from '../src/lib/stores/runtimeDraftPersistence.ts';
+import { acknowledgeComposer, canRetryDraft, snapshotDraft } from '../src/lib/stores/runtimeDraftPersistence.ts';
 
 const runtime = new URL('../src/modules/threads/runtime/', import.meta.url);
 const { restoreOptimisticDraft } = loadSource(new URL('runtimeComposer.ts', runtime), {
@@ -14,7 +14,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 function composer() {
   const draft = {
     text: 'hello', images: [{ name: 'sample', mime: 'image/png', data_base64: 'AA==' }],
-    context: [], freshContext: false, pickedMode: null, model: null, effort: null, flushSave() {},
+    context: [], freshContext: false, pickedMode: null, model: null, effort: null, plan: false, flushSave() {},
   };
   const calls: unknown[] = [];
   const runtimeThreads = {
@@ -26,10 +26,10 @@ function composer() {
     './askAgents': {}, './runtimeThreads.svelte': { runtimeThreads },
   });
   let consumed = 0;
-  const state = componentFunctions(new URL('RuntimeThread.svelte', runtime), ['submit', 'send', 'resend', 'reopen', 'resendHistory'], {
-    draft, ownerId: 'a', runtimeThreads, runtimeDrafts: { owns: () => true }, failedSend: null,
-    running: false, closed: false, askTargets, askFromComposer, snapshotDraft, acknowledgeComposer,
-    onExternalContextConsumed: () => consumed++, parseInteractiveSlashInput: () => null,
+  const state = componentFunctions(new URL('RuntimeThread.svelte', runtime), ['submit', 'send', 'canResend', 'resend', 'reopen', 'resendHistory'], {
+    draft, ownerId: 'a', runtimeThreads, runtimeDrafts: { owns: () => true }, failedSend: null, canRetryDraft,
+    running: false, closed: false, blocked: null, agentChat: null, canPickAccess: true, askTargets, askFromComposer, snapshotDraft, acknowledgeComposer,
+    onExternalContextConsumed: () => consumed++, parseInteractiveSlashInput: () => null, transformOutgoingText: undefined, turn: null,
     assembleComposerMessage: (text: string) => text, restoreOptimisticDraft, toastError() {}, ApiError: Error,
   });
   return { state, draft, calls, askTargets, consumed: () => consumed };
@@ -45,6 +45,24 @@ test('retrying a refused prompt twice never multiplies restored attachments or p
   assert.equal(calls.length, 2);
   assert.equal(draft.images.length, 1);
   assert.equal(draft.text, 'hello');
+});
+
+test('Resend cannot send removed content or override a more recent permission, account or model choice', async () => {
+  for (const change of [
+    { text: 'edited' }, { images: [] }, { images: [{ name: 'sample', mime: 'image/png', data_base64: 'AQ==' }] },
+    { context: [] }, { context: [{ id: 'thread:b', kind: 'diff', label: 'Thread', text: 'edited' }] },
+    { pickedMode: 'approval-required' }, { provider: 'claude' }, { accountId: 'personal' }, { model: 'alternate' },
+    { effort: 'high' }, { restoringTurn: true }, { pendingAttachments: 1 }, { freshContext: true }, { plan: true },
+  ]) {
+    const { state, draft, calls } = composer();
+    Object.assign(draft, { context: [{ id: 'thread:b', kind: 'diff', label: 'Thread', text: 'original' }], pickedMode: 'full-access' });
+    state.submit();
+    await flush();
+    Object.assign(draft, change);
+    state.resend();
+    await flush();
+    assert.equal(calls.length, 1, JSON.stringify(change));
+  }
 });
 
 test('successful Resend clears restored content once and keeps identical images pasted during retry', async () => {
@@ -125,19 +143,75 @@ test('Send again uses the original IDE envelope without appending or consuming u
   assert.equal(consumed(), 0);
 });
 
-test('Resend keeps the original IDE envelope across a refusal and an edit to the host context', async () => {
+test('Resend stays available only while an IDE prompt still includes exactly the submitted context', async () => {
   const { state, calls, consumed } = composer();
   state.hasExternalContext = true;
   let context = 'original ';
   state.transformOutgoingText = (text: string) => context + text;
   state.submit();
   await flush();
-  context = 'new ';
+  assert.equal(state.canResend(state.failedSend), true);
+  state.runtimeThreads.prompt = async (_: string, body: unknown) => { calls.push(body); return { sequence: 9 }; };
+  for (const changed of ['new ', '']) {
+    context = changed;
+    state.hasExternalContext = !!changed;
+    assert.equal(state.canResend(state.failedSend), false);
+    state.resend();
+    await flush();
+    assert.equal(calls.length, 1);
+  }
+  state.submit();
+  await flush();
+  assert.equal((calls[1] as { text: string }).text, 'hello');
+  assert.equal(consumed(), 0);
+});
+
+test('a new IDE chip cannot be silently omitted by retrying a failed plain send', async () => {
+  const { state, calls } = composer();
+  state.submit();
+  await flush();
+  state.hasExternalContext = true;
+  state.transformOutgoingText = (text: string) => 'selection ' + text;
+  state.resend();
+  await flush();
+  assert.equal(calls.length, 1);
+  state.submit();
+  await flush();
+  assert.equal((calls[1] as { text: string }).text, 'selection hello');
+});
+
+test('an unchanged IDE envelope can be resent and is consumed only on acceptance', async () => {
+  const { state, calls, consumed } = composer();
+  state.hasExternalContext = true;
+  state.transformOutgoingText = (text: string) => 'selection ' + text;
+  state.submit();
+  await flush();
   state.runtimeThreads.prompt = async (_: string, body: unknown) => { calls.push(body); return { sequence: 9 }; };
   state.resend();
   await flush();
-  assert.equal((calls[1] as { text: string }).text, 'original hello');
-  assert.equal(consumed(), 0);
+  assert.equal((calls[1] as { text: string }).text, 'selection hello');
+  assert.equal(consumed(), 1);
+});
+
+test('Send again keeps a failed Plan turn restricted, including a refusal, independently of other composer content', async () => {
+  for (const [turnPlan, draftPlan] of [[true, false], [false, true], [false, false]]) {
+    const { state, draft, calls } = composer();
+    draft.plan = draftPlan;
+    const { buildFailedTurnResendDraft } = loadSource(new URL('runtimeRetryRestore.ts', runtime), {
+      '../../../lib/api/client': {}, '../../../lib/stores/runtimeDraftPersistence': { snapshotDraft },
+      '../../../lib/stores/runtimeDrafts.svelte': {}, '../../../lib/toastError': {},
+      './runtimeComposer': { hydrateRetryAttachments: async () => [] },
+    });
+    Object.assign(state, { sessionId: 'a', needsRevive: false, turn: { input: { plan: turnPlan } }, buildFailedTurnResendDraft });
+    await state.resendHistory('earlier');
+    assert.equal(state.canResend(state.failedSend), true);
+    state.resend();
+    await flush();
+    assert.deepEqual(calls.map(call => !!(call as { plan?: boolean }).plan), [turnPlan || draftPlan, turnPlan || draftPlan]);
+    assert.equal(draft.text, 'hello');
+    assert.equal(draft.images.length, 1);
+    assert.equal(draft.plan, draftPlan);
+  }
 });
 
 test('switching IDE context during Revive cannot redirect the queued submission to the new context', async () => {
@@ -189,7 +263,7 @@ test('Continue with another provider only restores into a still-empty composer',
   const { draft } = composer();
   draft.text = '';
   const state = componentFunctions(new URL('RuntimeUsageLimit.svelte', runtime), ['continueElsewhere'], {
-    sessionId: 'a', draft, provider: 'claude', retryText: 'earlier request', retryAttachments: [],
+    sessionId: 'a', draft, provider: 'claude', retryText: 'earlier request', retryPlan: true, retryAttachments: [],
     armSwitch() {}, onfocus() {}, busy: false,
     restoreFailedTurnToDraft: async () => { draft.text = 'earlier request'; },
   });
@@ -222,7 +296,7 @@ test('an attachment arriving after Continue with cannot merge an old turn into a
     },
   });
   const state = componentFunctions(new URL('RuntimeUsageLimit.svelte', runtime), ['continueElsewhere'], {
-    sessionId: 'a', draft, provider: 'claude', retryText: 'old', retryAttachments: [],
+    sessionId: 'a', draft, provider: 'claude', retryText: 'old', retryPlan: true, retryAttachments: [],
     armSwitch(d: {provider: string}, _: string, to: string) { d.provider = to; },
     onfocus() {}, busy: false, restoreFailedTurnToDraft,
   });
@@ -254,6 +328,28 @@ test('a refused provider switch cannot replace a newer choice and pair it with t
   assert.equal(state.draft.provider, 'gemini');
   assert.equal(state.draft.model, 'second-model');
   assert.equal(state.draft.text, 'hello');
+});
+
+test('a refused handoff never joins a newer provider to the previous login or vice versa', async () => {
+  for (const choice of [
+    { provider: 'gemini', accountId: null },
+    { provider: null, accountId: 'work' },
+    { provider: null, accountId: '' },
+  ]) {
+    const { state } = composer();
+    Object.assign(state.draft, { provider: 'codex', accountId: 'personal' });
+    state.submit();
+    Object.assign(state.draft, choice);
+    await flush();
+    assert.equal(state.draft.provider, choice.provider);
+    assert.equal(state.draft.accountId, choice.accountId);
+  }
+  const { state } = composer();
+  Object.assign(state.draft, { provider: 'codex', accountId: 'personal' });
+  state.submit();
+  await flush();
+  assert.equal(state.draft.provider, 'codex');
+  assert.equal(state.draft.accountId, 'personal');
 });
 
 test('direct and delegated replies wait for every pending file before submitting the composer', async () => {
@@ -298,9 +394,11 @@ test('Edit on an earlier turn restores one copy while its attachments load and r
       mergeQueuedAttachments: (a: unknown[], b: unknown[]) => [...a, ...b],
     },
   });
-  const edit = () => restoreFailedTurnToDraft({ sessionId: 'a', draft, text: 'earlier', focusComposer() {} });
+  const edit = () => restoreFailedTurnToDraft({ sessionId: 'a', draft, plan: true, text: 'earlier', focusComposer() {} });
   await edit();
+  assert.equal(draft.plan, false);
   await Promise.all([edit(), edit()]);
+  assert.equal(draft.plan, true);
   assert.equal(draft.text, 'hello\nearlier');
   assert.equal(reads, 2);
   assert.equal(draft.images.length, 2);

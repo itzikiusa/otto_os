@@ -1,6 +1,6 @@
 // Companion tray resume budget (X12 V2 + (c) + (g)) on the isolated daemon,
-// outside the Tauri shell: the menu-bar popover page (#/tray) at 360×520 with
-// a recording stand-in for the Tauri bridge. Synthetic fixtures only — the
+// outside the Rune shell: the menu-bar popover page (#/tray) at 360×520 with
+// a recording stand-in for the Rune bridge. Synthetic fixtures only — the
 // approvals, notifications and working-sessions lists are mocked, /ws/events
 // is fully mocked (never connected to the daemon, so other workers' events
 // cannot wake it), and nothing decides an approval or writes a notification.
@@ -55,8 +55,8 @@ async function desktopChrome(page: Page) {
     Object.assign(window, {
       __OTTO_WIN__: panel.label,
       __invokes: calls,
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
-      __TAURI_INTERNALS__: {
+      __OTTO_EVENTS__: { unregisterListener() {} },
+      __OTTO_DESKTOP__: {
         metadata: { currentWindow: panel, currentWebview: panel },
         transformCallback() { return 1; },
         unregisterCallback() {},

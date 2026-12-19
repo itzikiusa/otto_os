@@ -65,6 +65,12 @@ reads, Edit writes, Admin runs the import/prune actions. The migration grants
 has access. The workspace role still applies per artifact (Viewer reads,
 Editor writes, Admin hard-deletes).
 
+Voice Studio (`#/design/tts`) also needs **Product → View** to browse voices
+and play clips. Making or exporting audio needs **Product → Edit** and
+**Editor** access to the target workspace. Managing voice providers requires
+**Product → Admin**. These grants still apply when the optional Product page
+is off. The page can stay off while you work in Design Hall.
+
 ## 2. Storage model
 
 ```
@@ -599,9 +605,10 @@ with people.
 
 ## 8. The UI (`#/design`, `ui/src/modules/design-hall/`)
 
-Design Hall shares the sidebar's **Product** entry and is reached from ⌘K
-"Go to Product" / the Designs switch; `#/canvas` forwards here (§4.1) and has
-no ⌘K entry of its own.
+Open **Design Hall** from the sidebar or ⌘K **Go to Design Hall**. Its
+landing page is **Create**. Choose **Designs** to open the library or **Voice**
+to work with speech. Old `#/product/design` and `#/canvas` links still open
+Design Hall, including when the optional Product plugin is off.
 
 | Route | View |
 |---|---|

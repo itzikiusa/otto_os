@@ -1,5 +1,6 @@
 <script lang="ts">
   import { newId } from '../id';
+  import { announceShown } from '../announce.svelte';
   // Daemon-side folder/file picker. Browses the directory tree on the machine that
   // runs ottod (the path the user picks is used as a session cwd / repo path,
   // so it must exist on the daemon host, not the client). Backed by GET
@@ -45,11 +46,40 @@
   const gridId = `folder-grid-${newId()}`;
   let showHidden = $state(false);
 
+  // A partial listing cannot answer "no matches". Keep the original page
+  // for instant clearing and search that directory on the daemon instead.
+  const search = $derived.by(() => view?.truncated ? filter.trim() : '');
+  let result = $state.raw<{ source: FsBrowse; search: string; listing?: FsBrowse; error?: BrowseErrorMessage } | null>(null);
+  let retrySearch = $state(0);
+  const current = $derived(result?.source === view && result?.search === search ? result : null);
+  const listing = $derived(search ? current?.listing : view);
+  $effect(() => {
+    void retrySearch;
+    const source = view;
+    const query = search;
+    const includeFiles = files;
+    result = null;
+    if (!source || !query || loading || error) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(async () => {
+      const params = new URLSearchParams({ path: source.path, name_filter: query });
+      if (includeFiles) params.set('files', 'true');
+      try {
+        const listing = await api.get<FsBrowse>(`/fs/browse?${params}`, signal);
+        if (!signal.aborted) result = { source, search: query, listing };
+      } catch (e) {
+        if (!signal.aborted) result = { source, search: query, error: formatBrowseError(e, false) };
+      }
+    }, 180);
+    return () => { clearTimeout(timer); controller.abort(); };
+  });
+
   // The entries actually rendered: dotfiles hidden unless `showHidden`, and
   // name-filtered (case-insensitive) by the filter box. The `..` up row is
   // rendered separately and always shown.
   const shown = $derived.by((): FsEntry[] => {
-    const entries: FsEntry[] = view?.entries ?? [];
+    const entries: FsEntry[] = listing?.entries ?? [];
     const q = filter.trim().toLowerCase();
     return entries.filter((e) => {
       if (!showHidden && e.name.startsWith('.')) return false;
@@ -287,6 +317,13 @@
         </div>
       </div>
     {:else if view}
+      {#if listing?.truncated}
+        {@const notice = `Showing the first ${listing.entries.length.toLocaleString()} results. Type a more specific name to search the whole folder.`}
+        <div class="dim pad" use:announceShown={notice}>{notice}</div>
+      {:else if listing && listing.truncated === undefined && listing.entries.length === 5000}
+        {@const notice = 'This folder may be incomplete. The filter only searches the listed items.'}
+        <div class="dim pad" use:announceShown={notice}>{notice}</div>
+      {/if}
       {#if view.parent !== null}
         <button type="button" class="row" onclick={() => load(view!.parent!)}>
           <Icon name="folder" size={14} />
@@ -328,9 +365,16 @@
           </div>
         {/if}
       {/if}
-      {#if shown.length === 0}
+      {#if current?.error}
+        <div class="pad" use:announceShown={{ text: current.error.summary, assertive: true }}>
+          <span class="err">{current.error.summary}</span>
+          <button type="button" class="btn" onclick={() => retrySearch++}>Retry</button>
+        </div>
+      {:else if search && !listing}
+        <div class="dim pad" use:announceShown={'Searching folder…'}>Searching folder…</div>
+      {:else if shown.length === 0}
         <div class="dim pad">
-          {#if view.entries.length === 0}
+          {#if !search && view.entries.length === 0}
             {files ? 'No items here.' : 'No subfolders here.'}
           {:else}
             No matches.

@@ -53,7 +53,7 @@
   import type { AttachedIssue, SessionStatus } from '../../lib/api/types';
   import { uiControl } from '../../lib/stores/uiControl.svelte';
   import { commandLabel, providerName } from '../../lib/uiCommands/frames';
-  import { moduleLabel } from '../../lib/sidebar';
+  import { moduleLabel, routeAllowed } from '../../lib/sidebar';
   import { announceShown } from '../../lib/announce.svelte';
   import ApprovalActions from '../../lib/components/ApprovalActions.svelte';
 
@@ -556,7 +556,7 @@
       items.push({ label: 'Attach', icon: 'link', children: [
         { label: attachedIssue ? 'Change issue…' : 'Attach issue…', icon: 'ticket', action: openAttachIssue },
         ...(attachedIssue ? [{ label: 'Detach issue', icon: 'link', action: detachIssue }] : []),
-        { label: 'Attach product story…', icon: 'file', action: openAttachProductStory },
+        ...(routeAllowed('product', (f) => auth.can(f, 'view')) ? [{ label: 'Attach product story…', icon: 'file' as const, action: openAttachProductStory }] : []),
         { label: 'Canvas…', icon: 'shapes', action: openCanvas },
       ] });
     }

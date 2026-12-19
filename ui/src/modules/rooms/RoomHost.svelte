@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import type { RoomCredential } from '../../lib/api/room-types';
-  import { isTauri } from '../../lib/desktop';
+  import { isDesktopApp } from '../../lib/desktop';
   import { rememberRoom, forgetRoom } from './room-access';
   import RoomPage from './RoomPage.svelte';
   import { requestRoomContext } from './room-window';
@@ -18,8 +18,8 @@
     const reqId = ++loadReqId;
     loading = true; error = '';
     try {
-      const context = isTauri
-        ? await (await import('@tauri-apps/api/core')).invoke<{ origin: string; credential: RoomCredential }>('get_host_room_context')
+      const context = isDesktopApp
+        ? await (await import('#desktop/core')).invoke<{ origin: string; credential: RoomCredential }>('get_host_room_context')
         : await requestRoomContext(roomId);
       if (disposed || reqId !== loadReqId) return;
       if (context.credential.room_id !== roomId) throw new Error('This window belongs to another room. Reopen it from Rooms.');

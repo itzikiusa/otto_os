@@ -15,7 +15,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { confirmer } from '../../lib/confirm.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import { isTauri, ui } from '../../lib/stores/ui.svelte';
+  import { isDesktopApp, ui } from '../../lib/stores/ui.svelte';
   import type { Anno, Tool } from './annotations';
   import { COLOR_NAMES, FONTS, PALETTE, SIZE_NAMES, STROKES, TOOLS, countUndoPoints, isCanvasKeyboardContext, isTypingTarget } from './snipToolbar';
   import LoadState from '../../lib/components/LoadState.svelte'; import Skeleton from '../../lib/components/Skeleton.svelte'; import { announceShown } from '../../lib/announce.svelte';
@@ -436,9 +436,9 @@
 
   $effect(() => router.guard(approveLeave));
   onMount(() => {
-    if (!isTauri) return;
+    if (!isDesktopApp) return;
     let unlisten: (() => void) | undefined;
-    void import('@tauri-apps/api/window').then(async ({ getCurrentWindow }) => {
+    void import('#desktop/window').then(async ({ getCurrentWindow }) => {
       const win = getCurrentWindow();
       const stop = await win.onCloseRequested((event) => {
         if (allowClose) return;
@@ -800,15 +800,15 @@
   }
 
   // Only the first request resumes the close after the shared save decision.
-  async function close(win?: import('@tauri-apps/api/window').Window): Promise<void> {
-    if (win || (isTauri && isSecondaryWindow)) {
+  async function close(win?: import('#desktop/window').Window): Promise<void> {
+    if (win || (isDesktopApp && isSecondaryWindow)) {
       if (closing || destroyed) return;
       closing = true;
       let approved = false;
       try {
         approved = await approveLeave();
         if (!approved || destroyed) return;
-        const target = win ?? (await import('@tauri-apps/api/window')).getCurrentWindow();
+        const target = win ?? (await import('#desktop/window')).getCurrentWindow();
         if (destroyed) return;
         allowClose = true;
         await target.close();
@@ -855,7 +855,7 @@
 <svelte:window onkeydown={onKeydown} />
 
 <div class="snip-editor" data-count={annos.length}>
-  <header class="snip-bar" class:tauri-pad={isTauri && isSecondaryWindow} data-tauri-drag-region>
+  <header class="snip-bar" class:desktop-pad={isDesktopApp && isSecondaryWindow} data-otto-drag-region>
     <div class="group tools" role="toolbar" aria-label="Annotation tools">
       {#each TOOLS as t (t.id)}
         <button
@@ -976,7 +976,7 @@
   .snip-canvas:focus-visible ~ .snip-keyboard-help { display: block; }
   .snip-editor { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); color: var(--text); z-index: var(--z-modal); }
   .snip-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); flex-wrap: wrap; }
-  .snip-bar.tauri-pad { padding-inline-start: 84px; }
+  .snip-bar.desktop-pad { padding-inline-start: 84px; }
   .group { display: flex; align-items: center; gap: 2px; }
   .group + .group { border-inline-start: 1px solid var(--border); padding-inline-start: 8px; }
   .spacer { flex: 1; }

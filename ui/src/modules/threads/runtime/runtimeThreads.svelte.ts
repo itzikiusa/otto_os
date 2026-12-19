@@ -12,19 +12,20 @@ import { router } from '../../../lib/router.svelte';
 import { noteRuntimeWaiting, syncRuntimeWaiting } from '../../../lib/stores/runtimeAttention.svelte';
 import { uiControl } from '../../../lib/stores/uiControl.svelte';
 import type {
-  ApprovalDecision, AskChildReq, AskChildResp, PeerInfo, QuestionAnswer, PromptDelivery, ProviderSessionStatus,
-  RuntimeInterruptResp, RuntimeEvent, RuntimePromptReq, RuntimePromptResp, RuntimeProvider, RuntimeSession,
+  ApprovalDecision, AskChildReq, AskChildResp, PeerInfo, QuestionAnswer, PromptDelivery, ProviderSession, ProviderSessionStatus,
+  RuntimeInterruptResp, RuntimeEvent, RuntimePromptReq, RuntimePromptResp, RuntimeSession,
   RuntimeSessionStatus, Session, UnqueuePromptResp,
 } from '../../../lib/api/types';
 import { isRuntimeProvider, RUNTIME_PROVIDERS, sessionProviderSlug } from '../../../lib/providers';
 import type { RuntimeThreadStart } from './runtimeThreadStart';
 import { threads } from '../threadsStore.svelte';
-import { asThreadSession, keepOutcome, turnOutcomeOf } from './runtimeThreadStatus';
+import { acceptedSelection, asThreadSession, confirmsEffort, keepOutcome, liveSelection, turnOutcomeOf } from './runtimeThreadStatus';
 import { inWatchedFamily, isEngineThread } from './childThreads';
+import { threadPrefs } from './threadPrefs.svelte';
 
 import { rememberQueuedDraft, releaseQueuedDrafts, restoreQueuedDraft, type QueuedDraft } from './queuedDrafts';
 export type { QueuedExecutionSettings } from './queuedDrafts';
-export { isEngineThread, isRuntimeProvider, RUNTIME_PROVIDERS, asThreadSession, keepOutcome, turnOutcomeOf };
+export { isEngineThread, isRuntimeProvider, RUNTIME_PROVIDERS, asThreadSession, confirmsEffort, keepOutcome, turnOutcomeOf };
 
 const THREAD_COLLATOR = getCollator();
 const SESSION_STATUS: Record<ProviderSessionStatus, RuntimeSessionStatus> = {
@@ -32,23 +33,6 @@ const SESSION_STATUS: Record<ProviderSessionStatus, RuntimeSessionStatus> = {
 };
 export function isRuntimeThread(s: Session | null | undefined): boolean {
   return s?.meta?.runtime === 'structured';
-}
-
-/** ACP sends a separate configuration RPC. The prompt HTTP acknowledgement
- * alone cannot establish which reasoning level the provider applied. */
-export function confirmsEffort(provider?: string): boolean {
-  return provider === 'grok' || provider === 'agy' || provider === 'opencode' || provider === 'muse' || provider === 'gemini';
-}
-
-function providerPatch(row: Pick<RuntimeSession, 'provider' | 'meta' | 'model'>, provider: RuntimeProvider, slug: string | undefined, model: string | null, accountId: string | null | undefined): Partial<Pick<RuntimeSession, 'provider' | 'meta' | 'model' | 'effort'>> {
-  const to = slug || provider, provChanged = row.provider !== provider || sessionProviderSlug(row) !== to;
-  const curAcc = typeof row.meta?.account_id === 'string' ? row.meta.account_id : '';
-  const nextAcc = accountId !== undefined ? (accountId ?? '') : (provChanged ? '' : curAcc);
-  if (!provChanged && nextAcc === curAcc) return {};
-  const meta: Record<string, unknown> = { ...(row.meta ?? {}) };
-  if (to !== provider) meta.provider_slug = to; else delete meta.provider_slug;
-  if (nextAcc) meta.account_id = nextAcc; else delete meta.account_id;
-  return { provider, meta, model: model ?? undefined, effort: null };
 }
 
 class RuntimeThreads {
@@ -61,9 +45,6 @@ class RuntimeThreads {
   childrenByParentId = $state.raw<Record<string, RuntimeSession[]>>({});
   get byId(): Readonly<Record<string, RuntimeSession>> { return this.allById; }
   set byId(next: Record<string, RuntimeSession>) { this.commitPartitioned(next); }
-  /** Threads in Plan mode: every prompt asks for a plan until the person
-   *  leaves it (the daemon's `plan` is per prompt). This window only. */
-  planIds = $state<Record<string, boolean>>({});
   /** Workspaces whose list has loaded once. */
   loaded = $state<Record<string, boolean>>({});
   loadErrors = $state<Record<string, string>>({});
@@ -168,7 +149,7 @@ class RuntimeThreads {
   resetIdentity(): void {
     this.identity++;
     this.commitPartitioned({});
-    this.loaded = {}; this.loadErrors = {}; this.unread = {}; this.planIds = {}; this.seen = {};
+    this.loaded = {}; this.loadErrors = {}; this.unread = {}; this.seen = {};
     this.loadedAllAt = 0; this.loadAllInFlight = null; this.loadAllPendingWs.clear();
     this.readAt.clear(); this.linkedAt.clear(); this.reading.clear(); this.linking.clear();
     this.fetching.clear(); this.gone.clear(); this.unreadable.clear(); this.queuedDrafts.clear();
@@ -472,7 +453,12 @@ class RuntimeThreads {
    *  is not here yet: a fast turn can end before the HTTP response that
    *  creates the row lands (a council's judge), and that response must not
    *  bring back a stale "working" (`put`). One small entry per thread. */
-  private seen: Record<string, { status: RuntimeSessionStatus; ts: string; seq: number; outcome?: Pick<RuntimeSession, 'last_turn_status' | 'last_error_class'> }> = {};
+  private seen: Record<string, {
+    status: RuntimeSessionStatus; ts: string; seq: number;
+    outcome?: Pick<RuntimeSession, 'last_turn_status' | 'last_error_class'>;
+    /** Only until the row arrives. A handshake can beat the opening HTTP request. */
+    pending?: { seq: number; session: ProviderSession };
+  }> = {};
 
   /** Both list endpoints and point reads can finish after a live event.
    * Prefer sequence over wall time, including on first adoption of a row. */
@@ -480,6 +466,11 @@ class RuntimeThreads {
     const prev = this.rawGet(r.id);
     if (prev && prev.last_sequence > r.last_sequence) return prev;
     const s = this.seen[r.id];
+    if (s?.pending) {
+      const { seq, session } = s.pending;
+      delete s.pending;
+      if (seq > r.last_sequence) r = { ...r, ...liveSelection(r, session), title: session.title ?? r.title, background_tasks: session.background_tasks ?? [] };
+    }
     if (s && (s.seq > r.last_sequence || (!Number.isFinite(r.last_sequence) && Date.parse(s.ts) > Date.parse(r.last_active_at)))) {
       return { ...r, status: s.status, ...s.outcome, last_sequence: s.seq, last_active_at: s.ts };
     }
@@ -498,7 +489,8 @@ class RuntimeThreads {
     }
     if (this.gone.has(ev.session_id)) return;
     const held = this.rawGet(ev.session_id);
-    if (held && ev.sequence < held.last_sequence) return;
+    const prior = this.seen[ev.session_id];
+    if (ev.sequence < Math.max(held?.last_sequence ?? 0, prior?.seq ?? 0)) return;
     if (ev.type === 'session.closed') {
       this.seen[ev.session_id] = { status: 'closed', ts: ev.ts, seq: ev.sequence, outcome: this.seen[ev.session_id]?.outcome };
       this.markRead(ev.session_id);
@@ -509,14 +501,20 @@ class RuntimeThreads {
       }
       return;
     }
-    if (ev.type === 'provider_session.updated') this.seen[ev.session_id] = { status: SESSION_STATUS[ev.provider_session.status], ts: ev.ts, seq: ev.sequence, outcome: this.seen[ev.session_id]?.outcome };
+    if (ev.type === 'provider_session.updated') {
+      const status = SESSION_STATUS[ev.provider_session.status];
+      this.seen[ev.session_id] = {
+        status, ts: ev.ts, seq: ev.sequence,
+        outcome: status === 'working' || status === 'starting' ? { last_turn_status: null, last_error_class: null } : prior?.outcome,
+        pending: held ? undefined : { seq: ev.sequence, session: ev.provider_session },
+      };
+    }
     else if (ev.type === 'turn.terminal') {
       noteRuntimeWaiting(ev.session_id, false);
       const outcome = turnOutcomeOf(ev.status, ev.failure);
-      const prevSeen = this.seen[ev.session_id];
       const nextStatus: RuntimeSessionStatus =
-        prevSeen?.status === 'closed' || prevSeen?.status === 'dormant' ? prevSeen.status : 'idle';
-      this.seen[ev.session_id] = { status: nextStatus, ts: ev.ts, seq: ev.sequence, outcome };
+        prior?.status === 'closed' || prior?.status === 'dormant' ? prior.status : 'idle';
+      this.seen[ev.session_id] = { status: nextStatus, ts: ev.ts, seq: ev.sequence, outcome, pending: prior?.pending };
     }
     if (!this.rawGet(ev.session_id)) this.adopt(ev.session_id);
     if (ev.type === 'queue.updated') releaseQueuedDrafts(this.queuedDrafts, ev.session_id, ev.queued_prompts ?? []);
@@ -536,9 +534,11 @@ class RuntimeThreads {
         const status = SESSION_STATUS[ps.status];
         // A new turn clears how the last one ended (the daemon's rule for `last_turn_status`).
         const fresh = status === 'working' || status === 'starting' ? { last_turn_status: null, last_error_class: null } : {};
-        // A provider or account switch moves the row (title glyph, account chip, details card).
-        const moved = ps.provider ? providerPatch(row, ps.provider, ps.provider_slug, ps.model, ps.account_id) : {};
-        this.setRow({ ...row, ...fresh, ...moved, ...(ps.effort !== undefined ? { effort: ps.effort } : {}), status, background_tasks: ps.background_tasks ?? [], capabilities: ps.capabilities ?? row.capabilities, title: ps.title ?? row.title, last_active_at: ev.ts, last_sequence: ev.sequence });
+        this.setRow({
+          ...row, ...fresh, ...liveSelection(row, ps),
+          status, background_tasks: ps.background_tasks ?? [], title: ps.title ?? row.title,
+          last_active_at: ev.ts, last_sequence: ev.sequence,
+        });
       } else this.setRow({ ...row, last_active_at: ev.ts, last_sequence: ev.sequence });
     }
     // How the turn ended stays on the row until the next one starts — live,
@@ -599,7 +599,7 @@ class RuntimeThreads {
     }
     this.checkIdentity(identity);
     this.put(created);
-    if (req.plan) this.planIds[created.id] = true;
+    if (req.plan) runtimeDrafts.for(created.id).plan = true;
     this.emitSequence(created.id, created.last_sequence);
     const pics = (req.attachments ?? []).filter((f) => f.mime.startsWith('image/'));
     const docs = (req.attachments ?? []).filter((f) => !f.mime.startsWith('image/'));
@@ -607,6 +607,7 @@ class RuntimeThreads {
       try {
         await this.prompt(created.id, {
           text: req.prompt,
+          ...(req.plan ? { plan: true } : {}),
           ...(req.effort ? { effort: req.effort } : {}),
           ...(pics.length ? { images: pics.map(({ name, mime, data_base64 }) => ({ ...(name ? { name } : {}), mime, data_base64 })) } : {}),
           ...(docs.length ? { files: docs.map((d) => ({ ...d })) } : {}),
@@ -676,39 +677,27 @@ class RuntimeThreads {
   }
 
   async prompt(id: string, req: RuntimePromptReq, localAttachments?: readonly ComposerFile[]): Promise<RuntimePromptResp> {
-    if (this.planIds[id] && req.plan === undefined) req = { ...req, plan: true };
+    if (req.plan === undefined && runtimeDrafts.peek(id)?.plan) req = { ...req, plan: true };
+    if (!threadPrefs.delegationInstructions && req.skip_delegation_instructions === undefined) {
+      req = { ...req, skip_delegation_instructions: true };
+    }
     const epoch = runtimeDrafts.epoch;
     const resp = await api.post<RuntimePromptResp>(`/runtime-sessions/${encodeURIComponent(id)}/prompt`, req).catch((e) => {
       // A failed handoff restores the previous login and reasoning level.
       // Both belong to the HTTP row, outside provider_session events.
-      if (req.provider && epoch === runtimeDrafts.epoch) void this.loadOne(id).catch(() => {});
+      if ((req.provider || req.account_id !== undefined) && epoch === runtimeDrafts.epoch) void this.loadOne(id).catch(() => {});
       throw e;
     });
     if (epoch !== runtimeDrafts.epoch) return resp;
     if (resp.queued_id) rememberQueuedDraft(this.queuedDrafts, id, resp.queued_id, req, localAttachments);
     this.emitSequence(id, resp.sequence);
-    let row = resp.queued_id ? undefined : this.rawGet(id);
+    const row = resp.queued_id ? undefined : this.rawGet(id);
     if (row) {
-      let changed = false;
-      if (req.access_mode && row.access_mode !== req.access_mode) {
-        row = { ...row, access_mode: req.access_mode };
-        changed = true;
+      const next = acceptedSelection(row, req, resp.sequence);
+      if (next !== row) this.setRow(next);
+      if ((req.provider || req.account_id !== undefined) && row.last_sequence < resp.sequence) {
+        void this.loadOne(id).catch(() => {});
       }
-      if (req.model !== undefined) {
-        const nextModel = req.model.trim() || undefined;
-        if (row.model !== nextModel) {
-          row = { ...row, model: nextModel };
-          changed = true;
-        }
-      }
-      if (!confirmsEffort(row.provider) && req.effort !== undefined && (!req.effort || row.capabilities?.efforts?.includes(req.effort))) {
-        const nextEffort = req.effort || null;
-        if (row.effort !== nextEffort) {
-          row = { ...row, effort: nextEffort };
-          changed = true;
-        }
-      }
-      if (changed) this.setRow(row);
     }
     return resp;
   }

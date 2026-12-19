@@ -12,7 +12,7 @@
   import { events } from '../lib/events.svelte';
   import { sessionState, type SessionStateInfo } from '../lib/status';
   import { ws, DB_PANE_ID } from '../lib/stores/workspace.svelte';
-  import { ui, isTauri } from '../lib/stores/ui.svelte';
+  import { ui, isDesktopApp } from '../lib/stores/ui.svelte';
   import { startWindowDrag } from '../lib/windowDrag';
   import { router } from '../lib/router.svelte';
   import { sidePane } from '../lib/stores/sidePane.svelte';
@@ -423,14 +423,14 @@
   // PageHeader does on every other page (lib/stores/embedChrome).
   let barEl: HTMLDivElement | undefined = $state();
   $effect(() => (barEl ? embedChrome.claim(barEl) : undefined));
-  const hostsPrimaryPane = $derived(!isEmbedded && isTauri && sidePane.active && !!barEl && embedChrome.owner === barEl);
+  const hostsPrimaryPane = $derived(!isEmbedded && isDesktopApp && sidePane.active && !!barEl && embedChrome.owner === barEl);
   const hostsPane = $derived(isEmbedded && !!barEl && embedChrome.owner === barEl);
   // A tablet (design.md §7.12): this strip is the page's one header row, as a
   // PageHeader is elsewhere — the shell bar steps aside, the Side panel button
   // ends the row and the agent-driving strip sits under it.
-  const tabletRow = $derived(!viewport.isDesktop && !isTauri && !isEmbedded);
+  const tabletRow = $derived(!viewport.isDesktop && !isDesktopApp && !isEmbedded);
   const showSideToggle = $derived(
-    (!isEmbedded && (viewport.isDesktop || isPopout || !isTauri)) || (isEmbedded && rightPanel.session),
+    (!isEmbedded && (viewport.isDesktop || isPopout || !isDesktopApp)) || (isEmbedded && rightPanel.session),
   );
   $effect(() => (barEl && tabletRow ? uiControl.claimBar(barEl) : undefined));
   const hostsBar = $derived(!!barEl && uiControl.barOwner === barEl);
@@ -448,9 +448,9 @@
   bind:this={barEl}
   role="presentation"
   class="tabbar chrome-material"
-  class:tauri-pad={(isTauri && !isEmbedded && !ui.railExpanded && !(sidePane.showing && sidePane.placement === 'leading')) ||
+  class:desktop-pad={(isDesktopApp && !isEmbedded && !ui.railExpanded && !(sidePane.showing && sidePane.placement === 'leading')) ||
     (hostsPane && embedChrome.padTraffic)}
-  data-tauri-drag-region
+  data-otto-drag-region
   onmousedown={startWindowDrag}
 >
   <!-- The strip is Agents' page header row (design.md §7.3, §7.12): "Show
@@ -625,7 +625,7 @@
 
 <style>
   .tabbar { display: flex; align-items: center; gap: 4px; block-size: var(--chrome-row-h); padding-inline: 8px; border-block-end: 1px solid var(--separator); flex-shrink: 0; font-variant-numeric: tabular-nums; }
-  .tabbar.tauri-pad { padding-inline-start: 84px; }
+  .tabbar.desktop-pad { padding-inline-start: 84px; }
   .tabbar > :global(.icon-btn) { inline-size: var(--chrome-control-h); block-size: var(--chrome-control-h); }
   .tabs { display: flex; align-items: center; gap: 2px; overflow-x: auto; scrollbar-width: none; flex: 1; min-width: 0; height: 100%; padding: 4px 0; }
   .tabs::-webkit-scrollbar { display: none; }

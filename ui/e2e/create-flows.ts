@@ -40,7 +40,7 @@ export async function smartFlow(page: Page, seed: CreateSeed, info: TestInfo): P
   await mock.install(page);
   await openCreate(page, seed, '');
   await expect(page.getByRole('heading', { name: 'What do you want to make?' })).toBeVisible();
-  // Create is a normal Product tab: the app frame and the mode tabs stay.
+  // Create is a normal Design Hall tab: the app frame and the mode tabs stay.
   await expect(page.getByRole('tab', { name: 'Create', selected: true })).toBeVisible();
   await expectPlain(page, 'smart home');
   await shot('01-home');

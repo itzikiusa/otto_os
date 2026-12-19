@@ -13,7 +13,7 @@ function preferences(blocked = false) {
       } },
       '../desktop': { isEmbedded: embedded },
     }, {
-      window: desktop ? { __TAURI_INTERNALS__: {} } : undefined,
+      window: desktop ? { __OTTO_DESKTOP__: {} } : undefined,
       localStorage: {
         getItem: (key: string) => store.get(key) ?? null,
         removeItem: (key: string) => store.delete(key),

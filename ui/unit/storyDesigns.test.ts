@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { loadSource } from './sourceHarness.ts';
+import { BUILTIN_PAGES } from '../src/plugins/builtins.ts';
 import * as pluralMod from '../src/lib/plural.ts';
 
 const { designCountLabel, storyArtifactRoute, storyHallRoute, storyLinkRoute } = loadSource(
@@ -48,8 +49,8 @@ test('the Overview reports an exact 100 until an extra design proves truncation'
 const src = (p: string) => readFileSync(new URL(`../src/${p}`, import.meta.url), 'utf8');
 
 test('#/canvas forwards into Design Hall; the Canvas page is kept, unmounted', () => {
-  const pages = src('shell/pages.svelte.ts');
-  assert.match(pages, /canvas: \(\) => import\('\.\.\/modules\/canvas\/CanvasRedirect\.svelte'\)/);
+  const pages = String(BUILTIN_PAGES.get('canvas')?.load);
+  assert.match(pages, /import\('\.\.\/modules\/canvas\/CanvasRedirect\.svelte'\)/);
   assert.doesNotMatch(pages, /import\('\.\.\/modules\/canvas\/CanvasPage\.svelte'\)/);
   // The one door other modules use: the scene's Hall mirror, never the old page.
   const nav = src('modules/design-hall/nav.ts');

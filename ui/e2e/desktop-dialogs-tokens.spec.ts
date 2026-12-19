@@ -5,7 +5,7 @@ import { openPage } from './helpers';
 
 // Design-token + dialog correctness (UI redesign, tokens layer).
 //
-//  - Native confirm()/prompt() are silent no-ops in the Tauri WKWebView, so a
+//  - Native confirm()/prompt() are silent no-ops in the Rune WKWebView, so a
 //    "Delete?" guarded by one never deleted anything in the desktop app. The
 //    call sites now use the in-app `confirmer` dialog: prove it shows, that
 //    Cancel keeps the item, that the confirm button performs the action, and

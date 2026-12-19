@@ -1,11 +1,17 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Page } from './productTest';
 import { apiCtx, seedWorkspace } from './seed';
 
 let workspace = '';
+let here = '';
+let there = '';
 test.beforeAll(async () => {
   const { ctx, base } = await apiCtx();
-  workspace = await seedWorkspace(ctx, base, 'Product drafts');
-  await seedWorkspace(ctx, base, 'Other drafts');
+  // The switcher includes every workspace seeded by every Playwright worker.
+  const key = `${process.pid}-${Date.now()}`;
+  here = `Product drafts ${key}`;
+  there = `Other drafts ${key}`;
+  workspace = await seedWorkspace(ctx, base, here);
+  await seedWorkspace(ctx, base, there);
   await ctx.dispose();
 });
 
@@ -70,15 +76,15 @@ test('a hidden case draft survives a visit to Stories', async ({ page }) => {
   await switcher.click();
   await expect(page.getByRole('menu', { name: 'Context menu' })).toBeVisible();
   const filter = page.getByRole('textbox', { name: 'Switch workspace…' });
-  if (await filter.isVisible()) await filter.fill('Other drafts');
-  await page.getByRole('menuitemcheckbox', { name: 'Other drafts' }).click();
-  await expect(switcher).toHaveAccessibleName(/^Other drafts\s*,/);
+  if (await filter.isVisible()) await filter.fill(there);
+  await page.getByRole('menuitemcheckbox', { name: there }).click();
+  await expect(switcher).toHaveAccessibleName(new RegExp(`^${there}\\s*,`));
   await expect(page.getByRole('button', { name: 'Add learning' })).toBeVisible();
   await expect(title).toHaveCount(0);
   await switcher.click();
   await expect(page.getByRole('menu', { name: 'Context menu' })).toBeVisible();
-  if (await filter.isVisible()) await filter.fill('Product drafts');
-  await page.getByRole('menuitemcheckbox', { name: 'Product drafts' }).click();
+  if (await filter.isVisible()) await filter.fill(here);
+  await page.getByRole('menuitemcheckbox', { name: here }).click();
   await expect(title).toHaveValue('Keep this case');
 });
 

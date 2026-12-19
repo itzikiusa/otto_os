@@ -1,5 +1,6 @@
 import { safeJsonParseArray } from '../../lib/safeJson.ts';
 import { getCollator } from '../../lib/intlCache.ts';
+import { labelProjectFolders } from '../../shell/remoteWorkspaceLabels.ts';
 // Pure IDE project discovery, canonical path matching, alias table building,
 // and thread-to-IDE-project grouping for the Threads sidebar and `@` completion.
 // Zero Svelte/DOM runtime imports so `node --test` runs directly against it.
@@ -299,9 +300,10 @@ export function groupThreadsByIdeProject(
     matchedSessionIds.add(s.id);
   }
 
+  const labels = labelProjectFolders(projects.map(p => ({ cwd: p.primaryRoot, label: p.name })));
   return {
-    groups: projects.map((project) => ({
-      project,
+    groups: projects.map((project, i) => ({
+      project: labels[i].label === project.name ? project : { ...project, name: labels[i].label },
       items: byProjectId.get(project.id) ?? [],
     })),
     matchedSessionIds,

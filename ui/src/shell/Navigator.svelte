@@ -41,7 +41,6 @@
     agentsLast,
     visibleOrder,
     type SidebarModule,
-    type SidebarPluginEntry,
     type SidebarSection,
   } from '../lib/sidebar';
 
@@ -82,9 +81,7 @@
 
   // ── Module list ─────────────────────────────────────────────────────────
   const pluginEntries = $derived(
-    plugins.list
-      .filter((p) => auth.canPlugin(p.slug, 'view'))
-      .map((p): SidebarPluginEntry => ({ id: `plugin/${p.slug}`, icon: p.icon, label: p.name })),
+    plugins.navigation((slug) => auth.canPlugin(slug, 'view')),
   );
   const resolved = $derived(
     resolveOrder(availableModules((f) => auth.can(f, 'view'), pluginEntries), ui.sidebarOrder),

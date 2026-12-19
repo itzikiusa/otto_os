@@ -17,6 +17,7 @@
   import { codeWrap } from '../../lib/stores/codeWrap.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { fileReading, fileTabLabels } from './fileReading';
+  import { fileMentionContext, type ComposerContext } from './runtime/composerContext';
   import { baseName, previewKindForPath, relToRoot } from './threadsHelpers';
   import { threads, type OpenFileTab } from './threadsStore.svelte';
 
@@ -27,8 +28,9 @@
     rootPath: string;
     wsKey: string;
     visible: boolean;
+    oncontext?: (item: ComposerContext, threadId: string) => boolean;
   }
-  let { rootPath, wsKey, visible }: Props = $props();
+  let { rootPath, wsKey, visible, oncontext }: Props = $props();
 
   let wrapEl = $state<HTMLDivElement>();
   let treeOpen = $state(false);
@@ -130,12 +132,14 @@
     router.go(`ide?${q}`);
   }
   function fileMenu(e: MouseEvent, path: string): void {
+    const ownerId = threads.newDraftMode ? null : threads.focusedSessionId;
+    const cwd = rootPath;
     const items: MenuItem[] = [];
     if (!tabState.tabs.find((t) => t.path === path)?.pinned) {
       items.push({ label: 'Pin preview', icon: 'star', action: () => threads.pinFileTab(wsKey, path) });
     }
     items.push(
-      { label: 'Insert @file into composer', icon: 'send', action: () => insertIntoComposer(path) },
+      { label: 'Insert @file into composer', icon: 'send', action: () => insertIntoComposer(path, ownerId, cwd) },
       { label: 'Copy relative path', icon: 'copy', action: () => void copyWithToast(relToRoot(path, rootPath), 'Copied file path') },
       { label: 'Copy full path', icon: 'copy', action: () => void copyWithToast(resolveFilePath(path), 'Copied file path') },
       { label: 'Open in IDE', icon: 'ide', action: () => openInIde(path) },
@@ -146,18 +150,23 @@
     else ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
   }
 
-  function insertIntoComposer(path: string): void {
+  function insertIntoComposer(path: string, ownerId: string | null, cwd: string): void {
+    const fid = threads.newDraftMode ? null : threads.focusedSessionId;
+    if (!visible || fid !== ownerId || cwd !== rootPath) {
+      toasts.info('The thread changed', 'Reopen the file in the intended thread.');
+      return;
+    }
     const rel = relToRoot(path, rootPath);
     const ref = `@${rel} `;
-    const fid = threads.focusedSessionId;
-    if (fid && typeof document !== 'undefined') {
-      const paneEl = document.querySelector(`[data-testid="thread-pane-${CSS.escape(fid)}"]`);
+    if ((fid || threads.newDraftMode) && typeof document !== 'undefined') {
+      const paneEl = document.querySelector(fid ? `[data-testid="thread-pane-${CSS.escape(fid)}"]` : '[data-testid="new-thread-stage"]');
       // Target the thread composer specifically — never a question/secret input
       // inside an open RuntimeAttentionDock above it.
       const ta = paneEl?.querySelector<HTMLTextAreaElement>(
-        '[data-testid="runtime-composer"]:not([disabled]), .composer textarea:not([disabled])',
+        '[data-testid="runtime-composer"]:not([disabled]), [data-testid="new-thread-input"]:not([disabled]), .composer textarea:not([disabled])',
       );
       if (ta) {
+        if (fid && ta.dataset.testid === 'runtime-composer' && oncontext && !oncontext(fileMentionContext({ path: resolveFilePath(path), label: rel }), fid)) return;
         const start = ta.selectionStart ?? ta.value.length;
         const end = ta.selectionEnd ?? ta.value.length;
         const prefix = start > 0 && !/\s$/.test(ta.value.slice(0, start)) ? ' ' : '';
@@ -263,6 +272,16 @@
     min-block-size: 0;
     min-inline-size: 0;
     overflow: hidden;
+  }
+  /* Preserve the measured scroll range while CodeMirror swaps visible lines.
+     Out of flow so it cannot inflate the next content measurement. */
+  .tf-editor :global(.cm-scroller)::after {
+    content: '';
+    position: absolute;
+    inset-block-start: 0;
+    inline-size: 1px;
+    block-size: var(--tf-source-height, 0px);
+    pointer-events: none;
   }
   .tf-tree { flex: 1; min-block-size: 0; overflow: hidden; }
   .tf-tree.split { flex: 0 1 34%; border-block-end: 1px solid var(--separator); }

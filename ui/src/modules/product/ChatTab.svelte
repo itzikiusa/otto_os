@@ -120,6 +120,8 @@
     try {
       const t = await product.createRefinementThread(title ? { title } : {});
       if (!current()) return;
+      // Earlier chats auto-expand only while they are the sole content.
+      if (!threads.length) showEarlier = false;
       threads = [t, ...threads];
       pick({ kind: 'thread', id: t.id });
     } catch (e) {

@@ -1,6 +1,6 @@
 // Runtime list rows and terminal outcomes shared by first load and live updates.
-import type { RuntimeSession, Session } from '../../../lib/api/types';
-import { sessionProviderSlug } from '../../../lib/providers';
+import type { ProviderSession, RuntimePromptReq, RuntimeSession, Session } from '../../../lib/api/types';
+import { sessionProviderSlug } from '../../../lib/providerRegistry.ts';
 import { childOf } from './childThreads';
 
 const ROW_META_KEYS = [
@@ -8,6 +8,50 @@ const ROW_META_KEYS = [
   'trigger', 'routine', 'agent_mode', 'run_id', 'read_only', 'delegated_by', 'delegated_by_agent', 'delegated_by_name', 'last_turn_started_at', 'parent_session_id', 'root_session_id',
 ] as const;
 const threadSessionRowCache = new WeakMap<RuntimeSession, Session>();
+
+/** ACP confirms reasoning settings separately. Accepting a prompt only
+ *  means the daemon accepted the request. */
+export function confirmsEffort(provider?: string): boolean {
+  return provider === 'grok' || provider === 'agy' || provider === 'opencode' || provider === 'muse' || provider === 'gemini';
+}
+
+/** Follow all confirmed driver selections, including resets and changes
+ *  made by the CLI itself. A handoff drops the previous agent's capabilities
+ *  while waiting for the new one to finish its handshake. */
+export function liveSelection(row: RuntimeSession, ps: ProviderSession): Partial<RuntimeSession> {
+  const provider = ps.provider ?? row.provider;
+  const slug = ps.provider ? ps.provider_slug || provider : sessionProviderSlug(row);
+  const switched = provider !== row.provider || sessionProviderSlug(row) !== slug;
+  const account = row.meta?.account_id ?? '';
+  const next = ps.account_id !== undefined ? (ps.account_id ?? '') : (switched ? '' : account);
+  const moved = switched || next !== account;
+  const selection: Partial<RuntimeSession> = {
+    ...(ps.model !== undefined || moved ? { model: ps.model ?? undefined } : {}),
+    ...(ps.effort !== undefined || moved ? { effort: ps.effort ?? null } : {}),
+    ...(ps.access_mode ? { access_mode: ps.access_mode } : {}),
+    ...(ps.capabilities || moved ? { capabilities: ps.capabilities } : {}),
+  };
+  if (!moved) return selection;
+  const meta = { ...(row.meta ?? {}) };
+  if (slug !== provider) meta.provider_slug = slug;
+  else delete meta.provider_slug;
+  if (next) meta.account_id = next;
+  else delete meta.account_id;
+  return { ...selection, provider, meta };
+}
+
+/** Use the acknowledgement only to bridge a late event. An event that
+ *  already confirmed or rejected this pick wins over a slower HTTP reply.
+ *  Never paint a new provider's model on the previous provider's row. */
+export function acceptedSelection(row: RuntimeSession, req: RuntimePromptReq, sequence: number): RuntimeSession {
+  if (row.last_sequence >= sequence || req.provider || req.account_id !== undefined) return row;
+  const access_mode = req.access_mode ?? row.access_mode;
+  const model = req.model === undefined ? row.model : req.model.trim() || undefined;
+  const effort = !confirmsEffort(row.provider) && req.effort !== undefined &&
+    (!req.effort || row.capabilities?.efforts?.includes(req.effort)) ? req.effort || null : row.effort;
+  if (row.model === model && row.access_mode === access_mode && row.effort === effort) return row;
+  return { ...row, access_mode, model, effort };
+}
 
 export function asThreadSession(r: RuntimeSession): Session {
   const cached = threadSessionRowCache.get(r);

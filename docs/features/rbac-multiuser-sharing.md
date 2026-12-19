@@ -129,10 +129,11 @@ and their snake_case strings (used as the `feature` key in grants & in
 > four capabilities (`none / view / edit / admin`) as a segmented control per row
 > (`ALL_FEATURES` / `FEATURE_LABELS` / `CAP_OPTIONS` in `Users.svelte`).
 
-**Custom plugins** add a parallel, *string-keyed* RBAC axis: a plugin's **slug**
-behaves like a feature key on `/users/{id}/plugin-grants` and is returned by
-`/auth/capabilities` so the UI can gate the plugin's nav entry. See the Custom
-Plugins section of `../contracts/api.md`.
+**Custom plugins** have separate grants keyed by slug on
+`/users/{id}/plugin-grants`. The UI reads `plugin_capabilities` from
+`/auth/capabilities` for navigation and saved links. A grant on a plugin
+called `design` applies only to that plugin. The `design` feature grant
+still controls Design Hall. See the [API contract](../contracts/api.md#custom-plugins-runtime-out-of-process).
 
 ### 3.3 How the gate maps routes → `(feature, capability)`
 
@@ -440,7 +441,7 @@ or root`; `root`. Authoritative source: [`../contracts/api.md`](../contracts/api
 | `POST /onboarding/root` | public (only while 0 users) | first/root account → `LoginResp` |
 | `POST /auth/login` · `POST /auth/logout` | public / member | 401 on bad creds / disabled |
 | `GET /auth/me` | member | `MeResp {user (effective), real_user, impersonating}` |
-| `GET /auth/capabilities` | member (Exempt) | `{capabilities: {feature-or-slug → capability}}`; root ⇒ `admin` for all |
+| `GET /auth/capabilities` | member (Exempt) | `capabilities` for features and `plugin_capabilities` for installed plugins. Root gets `admin` for both. |
 | `GET /users` | Users:Admin or root | the account list (no secrets) |
 | `POST /users` · `PATCH /users/{id}` · `DELETE /users/{id}` | root | CRUD; delete is soft-disable; root can't be disabled |
 

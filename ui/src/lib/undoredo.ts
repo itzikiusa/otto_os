@@ -101,7 +101,7 @@ export function onHistoryKeydown(e: KeyboardEvent, now = Date.now()): void {
   lastKey = { e, action, at: now };
 }
 
-/** Install the keydown guard on `target` (Tauri only). Returns the uninstall fn. */
+/** Install the keydown guard on `target` (Rune only). Returns the uninstall fn. */
 export function installUndoKeyGuard(target: Pick<Window, 'addEventListener' | 'removeEventListener'> = window): () => void {
   const fn = (e: Event) => onHistoryKeydown(e as KeyboardEvent);
   target.addEventListener('keydown', fn, true);

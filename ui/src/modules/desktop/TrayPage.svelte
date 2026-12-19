@@ -31,7 +31,7 @@
   import { hiddenFromAgents, isForeground, SCRATCH_WORKSPACE_ID, visibleOnThisDevice } from '../../lib/stores/workspace.svelte';
   import {
     bar,
-    isTauri,
+    isDesktopApp,
     onDesktopEvent,
     openInOtto,
     shortcuts,
@@ -426,8 +426,8 @@
     };
     document.addEventListener('visibilitychange', onVis);
     void onDesktopEvent('otto://tray-shown', onShown).then((fn) => (disposed ? fn() : (unlistenShown = fn)));
-    if (isTauri) {
-      void import('@tauri-apps/api/webviewWindow')
+    if (isDesktopApp) {
+      void import('#desktop/webviewWindow')
         .then(({ getCurrentWebviewWindow }) => getCurrentWebviewWindow().listen('otto://tray-hidden', onHidden))
         .then((fn) => (disposed ? fn() : (unlistenHidden = fn)))
         .catch(() => {});

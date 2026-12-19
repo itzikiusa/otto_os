@@ -460,7 +460,7 @@
         },
         ctrl.signal,
       );
-      saveBlob(blob, filename ?? leaf(o.key));
+      if (!(await saveBlob(blob, filename ?? leaf(o.key), ctrl.signal))) return;
       toasts.success('Downloaded', leaf(o.key));
     } catch (e) {
       if (!(e instanceof DOMException && e.name === 'AbortError'))

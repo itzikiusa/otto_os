@@ -680,9 +680,9 @@ test('B3-UI-11: UpdatesStore guards restart() across confirmer.ask and sequences
         },
       },
       '../confirm.svelte': { confirmer: { ask: () => askGate.promise } },
-      '../desktop': { isTauri: true },
+      '../desktop': { isDesktopApp: true },
       '../toast.svelte': { toasts: { success() {}, error() {} } },
-      '@tauri-apps/api/core': {
+      '#desktop/core': {
         invoke: async () => { invokeCalls++; },
       },
     },

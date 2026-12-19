@@ -143,7 +143,7 @@ function createPreviewFixture(opts: { initial?: string | null; withWindow?: bool
     new URL('../src/lib/stores/nativeNotice.ts', import.meta.url),
     {
       './notificationPreviews.svelte': { notificationPreviews },
-      '@tauri-apps/api/core': {
+      '#desktop/core': {
         invoke: async (cmd: string, payload: Record<string, unknown>) => {
           calls.push(cmd);
           if (cmd.endsWith('|is_permission_granted')) return permission.granted();
@@ -182,7 +182,7 @@ function createNotificationsStore(opts: {
   del?: (path: string) => Promise<unknown>;
   activeSessionId?: string | null;
   doc?: { hidden: boolean; hasFocus: () => boolean };
-  isTauri?: boolean;
+  isDesktopApp?: boolean;
   isEmbedded?: boolean;
   sendNativeNotice?: (n: Notice) => Promise<void>;
 } = {}) {
@@ -194,7 +194,7 @@ function createNotificationsStore(opts: {
     put: async (_p: string, body: unknown) => body,
   };
   const globals: Record<string, unknown> = {};
-  if (opts.isTauri) globals.window = { __TAURI_INTERNALS__: {} };
+  if (opts.isDesktopApp) globals.window = { __OTTO_DESKTOP__: {} };
   if (opts.doc) globals.document = opts.doc;
 
   const mod = loadSource(
@@ -442,7 +442,7 @@ describe('1. Notification preview privacy', () => {
 
     // Embedded side-by-side iframe never fires duplicate native OS banners.
     const embedded = createNotificationsStore({
-      isTauri: true,
+      isDesktopApp: true,
       isEmbedded: true,
       activeSessionId: 's2',
     });
@@ -450,19 +450,19 @@ describe('1. Notification preview privacy', () => {
     await new Promise((r) => setImmediate(r));
     assert.equal(embedded.sentNative.length, 0, 'embedded pane suppresses native banner');
 
-    // Outside Tauri (browser / paired phone) never invokes native OS banners either.
+    // Outside Rune (browser / paired phone) never invokes native OS banners either.
     const browserOnly = createNotificationsStore({
-      isTauri: false,
+      isDesktopApp: false,
       isEmbedded: false,
       activeSessionId: 's2',
     });
     browserOnly.notifications.ingest(makeNotice({ id: 'warn-b', severity: 'error', title: 'Browser alert' }));
     await new Promise((r) => setImmediate(r));
-    assert.equal(browserOnly.sentNative.length, 0, 'non-Tauri browser never invokes native banner');
+    assert.equal(browserOnly.sentNative.length, 0, 'non-Rune browser never invokes native banner');
 
-    // Main Tauri desktop window DOES route warn/unwatched waiting notices to sendNativeNotice.
+    // Main Rune desktop window DOES route warn/unwatched waiting notices to sendNativeNotice.
     const desktopMain = createNotificationsStore({
-      isTauri: true,
+      isDesktopApp: true,
       isEmbedded: false,
       activeSessionId: 's2',
     });

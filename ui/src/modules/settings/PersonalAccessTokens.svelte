@@ -115,8 +115,15 @@
     return role && ws.current ? `${role} in ${ws.current.name} · All your other workspace roles and feature grants also apply`
       : 'All your workspace roles and feature grants apply';
   });
-  const grants = $derived(Object.entries(auth.capabilities).filter(([, cap]) => cap !== 'none')
-    .map(([name, cap]) => `${FEATURE_LABELS[name as keyof typeof FEATURE_LABELS] ?? name.replaceAll('_', ' ')} · ${cap}`));
+  // Newer daemons also return non-conflicting slugs in the flat map for
+  // old clients. List each plugin once, including a same-named built-in.
+  const grants = $derived([
+    ...Object.entries(auth.capabilities)
+      .filter(([name, cap]) => cap !== 'none' && (Object.hasOwn(FEATURE_LABELS, name) || !Object.hasOwn(auth.pluginCapabilities ?? {}, name)))
+      .map(([name, cap]) => `${FEATURE_LABELS[name as keyof typeof FEATURE_LABELS] ?? name.replaceAll('_', ' ')} · ${cap}`),
+    ...Object.entries(auth.pluginCapabilities ?? {}).filter(([, cap]) => cap !== 'none')
+      .map(([slug, cap]) => `Plugin ${slug} · ${cap}`),
+  ]);
   async function mint(): Promise<void> {
     if (minting || freshSecret || !auth.me) return;
     const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;

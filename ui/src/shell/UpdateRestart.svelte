@@ -8,11 +8,11 @@
   // + root + release build only; nothing renders otherwise.
   import Icon from '../lib/components/Icon.svelte';
   import { auth } from '../lib/stores/auth.svelte';
-  import { isTauri } from '../lib/desktop';
+  import { isDesktopApp } from '../lib/desktop';
   import { updates, readyVersion } from '../lib/stores/updates.svelte';
 
   let { rail = false }: { rail?: boolean } = $props();
-  const v = $derived(isTauri && auth.isRoot ? readyVersion(updates.state) : null);
+  const v = $derived(isDesktopApp && auth.isRoot ? readyVersion(updates.state) : null);
   const newer = $derived(updates.state?.phase === 'staged' ? updates.state.newer ?? null : null);
   const restarting = $derived(updates.restarting || updates.state?.phase === 'restarting');
   const busy = $derived(restarting || updates.checkingBeforeRestart);

@@ -5,7 +5,7 @@
 // Not in lib/desktop.ts on purpose: only the panel and its Settings section
 // load this, so the entry bundle doesn't grow.
 
-import { isTauri } from './desktop';
+import { isDesktopApp } from './desktop';
 
 export type ClipKind = 'text' | 'link' | 'file' | 'image';
 
@@ -37,8 +37,8 @@ export interface ClipStatus {
 }
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (!isTauri) throw new Error('Clipboard history needs the Otto desktop app.');
-  const { invoke } = await import('@tauri-apps/api/core');
+  if (!isDesktopApp) throw new Error('Clipboard history needs the Otto desktop app.');
+  const { invoke } = await import('#desktop/core');
   return invoke<T>(cmd, args);
 }
 

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { announceShown } from '../../lib/announce.svelte';
+  import { threadChangesLive } from './threadChangesLive.svelte';
   import { changeCount } from '../../lib/gitNextStep';
   // Review an uncommitted change, one outgoing commit or the full outgoing range.
   import { focusRow, focusSettled } from './changesFocus';
@@ -19,7 +21,7 @@
   import { git } from '../../lib/stores/git.svelte';
   import { codeWrap } from '../../lib/stores/codeWrap.svelte';
   import type { CommitInfo, DiffLine, DiffResp, RepoStatusResp } from '../../lib/api/types';
-  import { assembleComposerMessage, diffContext, type ComposerContext } from './runtime/composerContext';
+  import { assembleComposerMessage, diffContext, diffHeader, type ComposerContext } from './runtime/composerContext';
   import { runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { toastError } from '../../lib/toastError';
   import Modal from '../../lib/components/Modal.svelte';
@@ -27,8 +29,10 @@
   import { viewport } from '../../lib/stores/viewport.svelte';
   import DiffNoteCard from './DiffNoteCard.svelte';
   import DiffNoteEditor from './DiffNoteEditor.svelte';
+  import DiffReviewDrafts from './DiffReviewDrafts.svelte';
+  import { ReviewDrafts } from './runtime/reviewDrafts.svelte';
   import DiffReviewBar from './DiffReviewBar.svelte';
-  import { isOutdated, noteAnchor, noteWhere, reviewMessage, type ReviewNote } from './runtime/reviewNotes';
+  import { isOutdated, noteAnchor, noteWhere, readyForReview, reviewMessage, type ReviewNote } from './runtime/reviewNotes';
   import { reviewNotes } from './runtime/reviewNotes.svelte';
   import { threadRepos } from './threadRepos.svelte';
   import { threads } from './threadsStore.svelte';
@@ -38,9 +42,10 @@
     sessionCwd: string | null;
     wsKey: string;
     threadId?: string | null;
-    oncontext?: (context: ComposerContext, threadId: string) => void;
+    visible: boolean;
+    oncontext?: (context: ComposerContext, threadId: string) => boolean;
   }
-  let { workspaceId, sessionCwd, wsKey, threadId = null, oncontext }: Props = $props();
+  let { workspaceId, sessionCwd, wsKey, threadId = null, oncontext, visible }: Props = $props();
 
   interface ChangeRow {
     path: string;
@@ -54,11 +59,6 @@
   /** Diff lines rendered (and highlighted) per step of a long file. */
   const LINE_STEP = 1000;
 
-  let status = $state.raw<RepoStatusResp | null>(null);
-  let summaryByPath = $state.raw<Record<string, { added: number; deleted: number }>>({});
-  let statusLoading = $state(false);
-  let statusFor = $state<string | null>(null);
-  let statusError = $state<string | null>(null);
   let statusRetry = $state(0);
 
   let scope = $state<'working' | 'commits'>('working');
@@ -84,12 +84,15 @@
   let hlReady = $state(false);
   $effect(() => { void ensureHljs().then(() => (hlReady = true)); });
 
-  // Ensure workspace repos are loaded.
-  $effect(() => {
-    if (workspaceId) void git.loadRepos(workspaceId);
-  });
-
   const repo = $derived(threadRepos.repoFor(sessionCwd, workspaceId));
+  const lookupError = $derived(threadRepos.error(sessionCwd, workspaceId));
+  let pending = $state<{ hunk: number; from: number; to: number } | null>(null);
+  const live = threadChangesLive({
+    repoId: () => repo?.id, path: () => selectedPath, retry: () => statusRetry,
+    visible: () => visible, reviewing: () => pending !== null,
+  });
+  const status = $derived(live.status);
+  const pauseNotice = 'Files changed on disk. Save or cancel this note to refresh.';
   const ahead = $derived(status?.upstream ? (status.ahead ?? 0) : 0);
   const allRange = $derived(status?.upstream ? `range:${status.upstream}...HEAD` : null);
   const activeScope = $derived(scope === 'commits' && ahead > 0 ? 'commits' : 'working');
@@ -100,8 +103,8 @@
       path: c.path,
       oldPath: c.orig_path,
       kind: c.kind,
-      added: summaryByPath[c.path]?.added ?? null,
-      deleted: summaryByPath[c.path]?.deleted ?? null,
+      added: live.summary[c.path]?.added ?? null,
+      deleted: live.summary[c.path]?.deleted ?? null,
     })),
   );
   const rows = $derived(activeScope === 'commits' ? commitFiles : workingRows);
@@ -165,57 +168,14 @@
       if (!filteredRows.some((r) => r.path === hit.path)) fileQuery = '';
       selectedPath = hit.path;
     }
-    const loadedFor = activeScope === 'commits' ? null : statusFor;
-    if (focusSettled({ hit: !!hit, loading: statusLoading, loadedFor, repoId: repo?.id ?? null })) threads.changesFocus = null;
+    const loadedFor = activeScope === 'commits' ? null : live.loadedFor;
+    if (focusSettled({ hit: !!hit, loading: live.loading, loadedFor, repoId: repo?.id ?? null })) threads.changesFocus = null;
   });
   // Keep a valid selection as the list changes (wait for refresh to finish before clearing).
   $effect(() => {
-    if (statusLoading && rows.length === 0) return;
+    if (live.loading && rows.length === 0) return;
     if (filteredRows.length === 0) selectedPath = null;
     else if (!selectedPath || !filteredRows.some((r) => r.path === selectedPath)) selectedPath = filteredRows[0].path;
-  });
-
-  // Load working-tree status + numstat summary for the active repo.
-  let lastStatusRepoId: string | null = null;
-  $effect(() => {
-    void threadId;
-    const repoId = repo?.id ?? null;
-    void statusRetry;
-    if (!repoId) {
-      lastStatusRepoId = null;
-      status = null;
-      summaryByPath = {};
-      return;
-    }
-    const ctl = new AbortController();
-    // Preserve previous rows while refreshing the same repo so selection and note drafts survive.
-    if (repoId !== lastStatusRepoId) {
-      lastStatusRepoId = repoId;
-      status = null;
-      summaryByPath = {};
-    }
-    statusLoading = true;
-    statusError = null;
-    void Promise.all([
-      api.get<RepoStatusResp>(`/repos/${encodeURIComponent(repoId)}/status`, ctl.signal),
-      api.get<DiffResp>(`/repos/${encodeURIComponent(repoId)}/diff?target=working&summary=true`, ctl.signal).catch(() => ({ files: [] })),
-    ])
-      .then(([st, sum]) => {
-        if (ctl.signal.aborted) return;
-        status = st;
-        statusFor = repoId;
-        const map: Record<string, { added: number; deleted: number }> = {};
-        for (const f of sum.files) map[f.path] = { added: f.added ?? 0, deleted: f.deleted ?? 0 };
-        summaryByPath = map;
-      })
-      .catch((e) => {
-        if (ctl.signal.aborted || isAbortError(e)) return;
-        statusError = loadErrorText(e);
-      })
-      .finally(() => {
-        if (!ctl.signal.aborted) statusLoading = false;
-      });
-    return () => ctl.abort();
   });
 
   // Local commits (HEAD's newest `ahead` — what the upstream doesn't have yet).
@@ -224,6 +184,7 @@
     const repoId = repo?.id ?? null;
     const n = Math.min(ahead, MAX_COMMITS);
     void commitsRetry;
+    void live.refsRevision;
     if (activeScope !== 'commits' || !repoId || n === 0) {
       commits = [];
       return;
@@ -232,7 +193,10 @@
     void api
       .get<CommitInfo[]>(`/repos/${repoId}/log?limit=${n}`, ctl.signal)
       .then((list) => {
-        if (!ctl.signal.aborted) commits = list.slice(0, n);
+        if (ctl.signal.aborted) return;
+        commits = list.slice(0, n);
+        // A rebase can replace every SHA without changing the ahead count.
+        if (commitTarget?.startsWith('commit:') && !commits.some(c => 'commit:' + c.sha === commitTarget)) commitTarget = allRange;
       })
       .catch(() => {
         if (!ctl.signal.aborted) commits = [];
@@ -252,6 +216,7 @@
     const repoId = repo?.id ?? null;
     const target = activeScope === 'commits' ? commitTarget : null;
     void commitsRetry;
+    void live.refsRevision;
     if (!repoId || !target) {
       commitFiles = [];
       return;
@@ -282,7 +247,9 @@
     return () => ctl.abort();
   });
 
-  // Load per-file hunks when the selection, target, or manual retry changes.
+  // Don't hide the previous diff or reset the reader's budget on a live
+  // refresh of the same file. A new selection always starts empty.
+  let loadedDiff: string | null = null;
   $effect(() => {
     void threadId;
     void diffRetry;
@@ -292,8 +259,14 @@
     const target = diffTarget;
     const oldPath = selectedOldPath;
     const full = fullFor === `${target}\0${path}`;
-    hunkCursor = 0;
-    lineBudget = LINE_STEP;
+    void (target === 'working' ? live.fileRevision : live.refsRevision);
+    const identity = JSON.stringify([repoId, target, path, oldPath]);
+    if (loadedDiff !== identity) {
+      loadedDiff = identity;
+      hunkCursor = 0;
+      lineBudget = LINE_STEP;
+      diffResp = null;
+    }
     if (!repoId || !path || !target) {
       diffResp = null;
       diffError = null;
@@ -301,7 +274,6 @@
       return;
     }
     const ctl = new AbortController();
-    diffResp = null;
     diffLoading = true;
     diffError = null;
     const q = `target=${encodeURIComponent(target)}&path=${encodeURIComponent(path)}${
@@ -330,8 +302,7 @@
   const notes = $derived(reviewNotes.for(threadId));
   const fileNotes = $derived(repo && activeFileDiff ? notes.filter((n) => n.repoId === repo.id && n.target === (diffTarget ?? 'working') && n.path === activeFileDiff.path) : []);
   const noteIdx = $derived(indexNotesByLine(fileNotes));
-  let pending = $state<{ hunk: number; from: number; to: number } | null>(null);
-  let noteDrafts = new Map<string, string>();
+  const unfinished = $derived(new ReviewDrafts(threadId));
   let userPickedMode = false;
   $effect(() => {
     if (!userPickedMode && (viewport.isPhone || viewport.isTablet) && diffMode === 'split') diffMode = 'unified';
@@ -346,13 +317,9 @@
       pending = null;
     }
   });
-  const pendingKey = $derived(
-    pending && activeFileDiff
-      ? `${threadId ?? ''}:${repo?.id ?? ''}:${diffTarget ?? 'working'}:${activeFileDiff.path}:${pending.hunk}:${Math.min(pending.from, pending.to)}:${Math.max(pending.from, pending.to)}`
-      : '',
-  );
   const pendingLines = $derived(pending && activeFileDiff && activeFileDiff.hunks[pending.hunk] ? activeFileDiff.hunks[pending.hunk].lines.slice(Math.min(pending.from, pending.to), Math.max(pending.from, pending.to) + 1) : []);
-  const pendingWhere = $derived(activeFileDiff && pendingLines.length ? `${activeFileDiff.path} · ${noteWhere(noteAnchor(pendingLines))}` : '');
+  const anchor = $derived(repo && activeFileDiff && pendingLines.length ? { repoId: repo.id, target: diffTarget ?? 'working', path: activeFileDiff.path, ...noteAnchor(pendingLines) } : null);
+  const pendingWhere = $derived(anchor ? `${anchor.path} · ${noteWhere(anchor)}` : '');
   const picked = (h: number, l: number): boolean => !!pending && pending.hunk === h && l >= Math.min(pending.from, pending.to) && l <= Math.max(pending.from, pending.to);
   const editorAt = (h: number, l: number): boolean => !!pending && !sheet && pending.hunk === h && l === Math.max(pending.from, pending.to);
 
@@ -360,13 +327,12 @@
     pending = e.shiftKey && pending && pending.hunk === hunk ? { ...pending, to: line } : { hunk, from: line, to: line };
   }
   function saveNote(comment: string): void {
-    if (!repo || !activeFileDiff || !threadId || !pendingLines.length) return;
-    if (pendingKey) noteDrafts.delete(pendingKey);
-    reviewNotes.add(threadId, { repoId: repo.id, target: diffTarget ?? 'working', path: activeFileDiff.path, comment, ...noteAnchor(pendingLines) });
-    pending = null;
+    if (!anchor || !threadId) return;
+    reviewNotes.add(threadId, { ...anchor, comment });
+    cancelNote();
   }
   function cancelNote(): void {
-    if (pendingKey) noteDrafts.delete(pendingKey);
+    if (anchor) unfinished.remember(anchor, '');
     pending = null;
   }
   function splitRowNotes(pair: { left: DiffLine | null; right: DiffLine | null }): ReviewNote[] {
@@ -422,7 +388,7 @@
         kind: 'diff',
         label: `${activeFileDiff.path}:${rangeTag}`,
         path: activeFileDiff.path,
-        text: `Repository: ${repo.id}\nDiff: ${target === 'working' ? 'Working tree (uncommitted)' : target}\nFile: ${activeFileDiff.path}${activeFileDiff.old_path ? `\nPrevious path: ${activeFileDiff.old_path}` : ''}\n\n${body}`,
+        text: `${diffHeader(repo, activeFileDiff, target)}\n\n${body}`,
       },
       threadId,
     );
@@ -433,13 +399,13 @@
    *  notes read Sent once the daemon took it. A terminal thread gets them in its draft. */
   async function sendNotes(): Promise<void> {
     const id = threadId;
-    const drafts = notes.filter((n) => n.state === 'draft');
+    const drafts = notes.filter(readyForReview);
     if (!id || !drafts.length || sendingNotes) return;
     if (!runtimeThreads.get(id)) return addNotesToDraft();
     sendingNotes = true;
     try {
       await runtimeThreads.prompt(id, { text: assembleComposerMessage('', [notesContext(drafts)]) });
-      for (const n of drafts) reviewNotes.update(id, n.id, { state: 'sent' });
+      reviewNotes.submitted(id, drafts);
     } catch (e) {
       toastError('Couldn’t send the review', e);
     } finally {
@@ -448,12 +414,11 @@
   }
   /** "Add to message": the notes as one context item in the thread's draft, to add a sentence first. */
   function addNotesToDraft(): void {
-    const drafts = notes.filter((n) => n.state === 'draft');
+    const drafts = notes.filter(readyForReview);
     if (!threadId || !drafts.length || !oncontext) return;
-    const chip = `notes:${newId()}`;
-    oncontext({ ...notesContext(drafts), id: chip }, threadId);
-    // Sent while its chip rides the draft; removing the chip takes them back (reviewNotes.unsend).
-    for (const n of drafts) reviewNotes.update(threadId, n.id, { state: 'sent', chip });
+    const context = notesContext(drafts);
+    if (!oncontext(context, threadId)) return;
+    reviewNotes.submitted(threadId, drafts, context.id);
   }
   // The agent changed the noted lines since: the note says Outdated (kept, never lost).
   $effect(() => {
@@ -464,29 +429,41 @@
 
   function addDiff(selection?: { hunk: number; line?: number }): void {
     if (repo && activeFileDiff && threadId && !diffLoading) {
-      oncontext?.(diffContext(repo.id, activeFileDiff, selection, diffTarget ?? 'working'), threadId);
+      oncontext?.(diffContext(repo, activeFileDiff, selection, diffTarget ?? 'working'), threadId);
     }
   }
 </script>
 
 {#snippet noteCard(n: ReviewNote)}
   <DiffNoteCard
-    note={n}
-    onedit={(comment) => threadId && reviewNotes.update(threadId, n.id, { comment, state: 'draft', chip: undefined })}
+    note={n} threadId={threadId!}
+    onedit={(comment) => threadId && reviewNotes.update(threadId, n.id, { comment, state: 'draft', chip: undefined, editing: undefined })}
     onresolve={(r) => threadId && reviewNotes.update(threadId, n.id, { state: r ? 'resolved' : 'sent' })}
     ondelete={() => threadId && reviewNotes.remove(threadId, n.id)}
   />
 {/snippet}
 
+{#snippet noteEditor()}
+  {#if anchor}
+    {#key anchor}
+      <DiffNoteEditor where={pendingWhere} initial={unfinished.text(anchor)} onchange={v => anchor && unfinished.remember(anchor, v)}
+        onsave={saveNote} oncancel={cancelNote} onplain={oncontext ? plainLines : undefined} />
+    {/key}
+  {/if}
+{/snippet}
+
 {#if pending && sheet && pendingWhere}
   <!-- A phone: the note box is a sheet, above the on-screen keyboard. -->
   <Modal title="Note for the agent" onclose={() => (pending = null)}>
-    <DiffNoteEditor where={pendingWhere} onsave={saveNote} oncancel={() => (pending = null)} onplain={oncontext ? plainLines : undefined} />
+    {@render noteEditor()}
   </Modal>
 {/if}
 
 <div class="tch-wrap" data-testid="inspector-changes-tab">
-  {#if !repo}
+  {#if !repo && (!threadRepos.checked(sessionCwd, workspaceId) || lookupError)}
+    <LoadState variant="panel" what="the thread’s checkout" loading={!lookupError} error={lookupError}
+      empty onretry={() => threadRepos.retry(sessionCwd, workspaceId)} />
+  {:else if !repo}
     <EmptyState
       variant="panel"
       icon="branch"
@@ -556,6 +533,7 @@
           aria-label="Refresh changes"
           title="Refresh changes"
           onclick={() => {
+            pending = null;
             statusRetry++;
             commitsRetry++;
           }}
@@ -565,17 +543,21 @@
       </div>
     </div>
 
+    {#if live.paused}
+      <div class="tch-paused" use:announceShown={pauseNotice} data-testid="changes-paused">{pauseNotice}</div>
+    {/if}
     {#if threadId}
       {#key threadId}
         {@const notesThreadId = threadId}
+        <DiffReviewDrafts drafts={unfinished} threadId={notesThreadId} active={anchor} />
         <DiffReviewBar
-          {notes}
+          {notes} threadId={notesThreadId}
           onsend={() => void sendNotes()}
           ondraft={oncontext ? addNotesToDraft : undefined}
           sending={sendingNotes}
           onclear={() => reviewNotes.clear(notesThreadId)}
           onrestore={(list) => reviewNotes.restore(notesThreadId, list)}
-          onedit={(id, comment) => reviewNotes.update(notesThreadId, id, { comment, state: 'draft', chip: undefined })}
+          onedit={(id, comment) => reviewNotes.update(notesThreadId, id, { comment, state: 'draft', chip: undefined, editing: undefined })}
           onresolve={(id, r) => reviewNotes.update(notesThreadId, id, { state: r ? 'resolved' : 'sent' })}
           ondelete={(id) => reviewNotes.remove(notesThreadId, id)}
         />
@@ -603,8 +585,8 @@
     <LoadState
       what={activeScope === 'commits' ? 'commit changes' : 'working-tree changes'}
       variant="panel"
-      loading={activeScope === 'commits' ? commitsLoading : statusLoading}
-      error={activeScope === 'commits' ? commitsError : statusError}
+      loading={activeScope === 'commits' ? commitsLoading : live.loading}
+      error={activeScope === 'commits' ? commitsError : live.error}
       empty={rows.length === 0}
       onretry={() => (activeScope === 'commits' ? commitsRetry++ : statusRetry++)}
     >
@@ -714,7 +696,7 @@
                         <span class="tch-code">{@html highlightLine(ln.content || ' ', activeLang)}</span>
                       </div>
                       {#each notesForLine(noteIdx, ln) as n (n.id)}{@render noteCard(n)}{/each}
-                      {#if editorAt(hIdx, lIdx)}<DiffNoteEditor where={pendingWhere} initial={pendingKey ? (noteDrafts.get(pendingKey) ?? '') : ''} onchange={(v) => { if (pendingKey) noteDrafts.set(pendingKey, v); }} onsave={saveNote} oncancel={cancelNote} onplain={oncontext ? plainLines : undefined} />{/if}
+                      {#if editorAt(hIdx, lIdx)}{@render noteEditor()}{/if}
                     {/each}
                   {:else}
                     {#each split as pair, pIdx (pIdx)}
@@ -734,7 +716,7 @@
                         </div>
                       </div>
                       {#each splitRowNotes(pair) as n (n.id)}{@render noteCard(n)}{/each}
-                      {#if editorAt(hIdx, endIdx) || (pair.left && pair.right && editorAt(hIdx, pair.leftIdx))}<DiffNoteEditor where={pendingWhere} initial={pendingKey ? (noteDrafts.get(pendingKey) ?? '') : ''} onchange={(v) => { if (pendingKey) noteDrafts.set(pendingKey, v); }} onsave={saveNote} oncancel={cancelNote} onplain={oncontext ? plainLines : undefined} />{/if}
+                      {#if editorAt(hIdx, endIdx) || (pair.left && pair.right && editorAt(hIdx, pair.leftIdx))}{@render noteEditor()}{/if}
                     {/each}
                   {/if}
                 {/each}
@@ -767,6 +749,7 @@
   .tch-head-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .tch-commit-pick { padding: 6px 8px; border-block-end: 1px solid var(--border); flex-shrink: 0; }
   .tch-commit-pick select { inline-size: 100%; font-size: var(--fs-s); }
+  .tch-paused { padding: var(--sp-1) var(--sp-2); color: var(--text-dim); font-size: var(--fs-s); }
   .tch-filter { padding: 4px 6px; border-block-end: 1px solid var(--border); flex-shrink: 0; }
   .tch-filter-in { inline-size: 100%; font-size: var(--fs-xs); }
   .tch-diff-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px 8px; border-block-end: 1px solid var(--border); background: var(--surface); }

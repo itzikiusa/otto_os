@@ -189,27 +189,30 @@
   }
 
   /** The one Export: a CSV of what "Where it went" shows. */
-  function exportShown(): void {
-    const file = overview?.exportShown();
-    if (file) toasts.success(settledScopeLabel ? `Exported ${settledScopeLabel} as CSV` : 'Exported as CSV', file);
-    else toasts.info('Nothing to export in this view yet');
+  async function exportShown(): Promise<void> {
+    const scopeLabel = settledScopeLabel;
+    const result = overview?.exportShown();
+    if (!result) toasts.info('Nothing to export in this view yet');
+    else if (await result.saved) toasts.success(scopeLabel ? `Exported ${scopeLabel} as CSV` : 'Exported as CSV', result.file);
   }
-  function exportSummary(): void {
+  async function exportSummary(): Promise<void> {
     if (!usage.summary) return;
     const scopeLabel = typeof settledScopeLabel !== 'undefined' ? settledScopeLabel : '';
-    usage.exportSummaryJson();
+    const file = usage.exportName('usage-summary', 'json');
+    if (!(await usage.exportSummaryJson())) return;
     toasts.success(
       scopeLabel ? `Exported ${scopeLabel} usage summary as JSON` : 'Exported the usage summary as JSON',
-      usage.exportName('usage-summary', 'json'),
+      file,
     );
   }
-  function exportDaily(): void {
+  async function exportDaily(): Promise<void> {
     if (!usage.summary) return;
     const scopeLabel = typeof settledScopeLabel !== 'undefined' ? settledScopeLabel : '';
-    usage.exportDailyCsv();
+    const file = usage.exportName('usage-daily');
+    if (!(await usage.exportDailyCsv())) return;
     toasts.success(
       scopeLabel ? `Exported ${scopeLabel} daily totals as CSV` : 'Exported daily totals as CSV',
-      usage.exportName('usage-daily'),
+      file,
     );
   }
 

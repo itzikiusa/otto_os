@@ -1,5 +1,5 @@
 // In-app confirmation + prompt dialog. Native window.confirm()/prompt() do not
-// work inside the Tauri WKWebView (they silently return false/null), which made
+// work inside the Rune WKWebView (they silently return false/null), which made
 // every "delete" no-op and every "new/rename" (which used prompt) do nothing.
 // Use `confirmer.ask(...)` for a yes/no and `confirmer.promptText(...)` for a
 // line of text instead; both resolve a promise from a real in-app modal (see

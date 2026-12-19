@@ -1,82 +1,68 @@
 <script lang="ts">
-  // What a route that can't render shows (shell/pages.svelte.ts pageKeyOf):
-  // an unknown module ("Page not found"), one the person's role or a
-  // disabled feature locks — instead of silently showing Agents, or a page
-  // that fails with 403s — or, in the phone's light version, a module it
-  // leaves out (lib/lightMode.svelte.ts), with the way back to the full app.
-  // Mirrors Settings' own unknown / locked sections.
+  // A saved URL stays intact until its plugin is available. The phone's
+  // light mode takes precedence over both device preferences and role checks.
+  import type { ComponentProps } from 'svelte';
   import PageHeader from '../lib/components/PageHeader.svelte';
   import PageBody from '../lib/components/PageBody.svelte';
   import EmptyState from '../lib/components/EmptyState.svelte';
   import { router } from '../lib/router.svelte';
   import { knownRoute } from '../lib/routeKeys';
-  import { moduleLabel } from '../lib/sidebar';
+  import { BUILTIN_PAGES, builtinEnabled, builtinPermitted, moduleLabel } from '../lib/sidebar';
+  import { setBuiltinEnabled } from '../lib/stores/builtinPlugins.svelte';
+  import { plugins } from '../lib/stores/plugins.svelte';
+  import { auth } from '../lib/stores/auth.svelte';
+  import { toasts } from '../lib/toast.svelte';
   import { LIGHT_HOME, lightMode, lightRouteAllowed } from '../lib/lightMode.svelte';
 
-  const mod = $derived(router.parts[0] ?? '');
-  const locked = $derived(knownRoute(mod));
-  const label = $derived(moduleLabel(mod));
-  // Light hides it (whatever the role says: the full app decides that).
-  const lightHidden = $derived(lightMode.active && locked && !lightRouteAllowed(mod));
-  // Where the gate's way out goes: the light version's home, else Agents.
+  const mod = $derived(router.module.split('?')[0]);
+  const known = $derived(knownRoute(mod));
+  const label = $derived.by(() => {
+    const slug = mod === 'plugin' && router.parts[1]?.split('?')[0];
+    return slug ? (plugins.get(slug)?.name ?? slug) + ' plugin' : moduleLabel(mod);
+  });
+  const lightHidden = $derived(lightMode.active && known && !lightRouteAllowed(mod));
   const home = $derived(lightMode.active ? LIGHT_HOME : 'agents');
-  const homeLabel = $derived(`Go to ${moduleLabel(home)}`);
-  // A link to one terminal session (e.g. "Continue on phone…" from Agents):
-  // open it in the full app for this visit rather than dead-end on the gate.
-  const sessionLink = $derived(mod === 'agents' && !!router.parts[1]);
+  const notice = $derived.by((): ComponentProps<typeof EmptyState> => {
+    if (lightHidden) {
+      // A terminal link from "Continue on phone" can switch modes for one visit.
+      if (mod === 'agents' && router.parts[1]) return {
+        icon: 'terminal', title: 'This session runs in a terminal',
+        body: 'Open it once in the full app. The next page uses the light version.',
+        actionLabel: 'Open this session', onaction: () => lightMode.openFullOnce(router.parts.join('/')),
+      };
+      return {
+        icon: 'phone', title: `${label} isn’t in the light version`,
+        body: 'The light version shows Threads, Workflows, Connections, Git, API and Usage.',
+        actionLabel: 'Open the full app', onaction: () => void lightMode.set(false),
+      };
+    }
+    const plugin = BUILTIN_PAGES.get(mod)?.owner;
+    if (plugin?.optional && !builtinEnabled(mod) && builtinPermitted(mod, (f) => auth.can(f, 'view'))) return {
+      icon: plugin.icon, title: `${plugin.label} is turned off`,
+      body: `${plugin.optional.description} Change this in Settings → Appearance.`,
+      actionLabel: `Enable ${plugin.label}`,
+      onaction: () => {
+        if (!setBuiltinEnabled(plugin.id, true)) toasts.info('Enabled for this window only');
+      },
+    };
+    return {
+      icon: known ? 'lock' : 'compass',
+      title: known ? `You don’t have access to ${label}` : 'Page not found',
+      body: known ? 'Ask an admin for access.' : `Check the link “#/${router.parts.join('/')}”.`,
+      actionLabel: `Go to ${moduleLabel(home)}`, onaction: () => router.go(home),
+    };
+  });
 </script>
 
-<PageHeader title={locked ? label : 'Page not found'} />
+<PageHeader title={known ? label : 'Page not found'} />
 <PageBody>
-  {#if lightHidden}
-    <!-- Switching light on from a hidden page navigates to Threads: while
-         that page loads, stay blank rather than flash this notice. -->
-    {#if router.pendingTarget}
-      <!-- blank while the switch navigates -->
-    {:else if sessionLink}
-      <EmptyState
-        variant="page"
-        icon="terminal"
-        title="This session runs in a terminal"
-        body="The light version leaves out Agents, where terminal sessions live. Open this one in the full app just for now; the light version comes back when you move on."
-        actionLabel="Open this session"
-        onaction={() => lightMode.openFullOnce(router.parts.join('/'))}
-      >
+  {#if !lightHidden || !router.pendingTarget}
+    <EmptyState variant="page" {...notice}>
+      {#if lightHidden}
         <button class="btn ghost" onclick={() => router.go(LIGHT_HOME)}>Go to Threads</button>
-      </EmptyState>
-    {:else}
-      <EmptyState
-        variant="page"
-        icon="phone"
-        title={`${label} isn’t in the light version`}
-        body="The light version shows Threads, Workflows, Connections, Git, API and Usage. The full app has everything."
-        actionLabel="Open the full app"
-        onaction={() => void lightMode.set(false)}
-      >
-        <button class="btn ghost" onclick={() => router.go(LIGHT_HOME)}>Go to Threads</button>
-      </EmptyState>
-    {/if}
-  {:else if locked}
-    <EmptyState
-      variant="page"
-      icon="lock"
-      title={`You don’t have access to ${label}`}
-      body="Your role, or a feature switched off for this Otto, hides it. Ask an admin for access."
-      actionLabel={homeLabel}
-      onaction={() => router.go(home)}
-    >
-      {#if router.canBack}<button class="btn ghost" onclick={() => router.back()}>Go back</button>{/if}
-    </EmptyState>
-  {:else}
-    <EmptyState
-      variant="page"
-      icon="compass"
-      title="Page not found"
-      body={`Otto has no page at “#/${router.parts.join('/')}”. The link may be out of date.`}
-      actionLabel={homeLabel}
-      onaction={() => router.go(home)}
-    >
-      {#if router.canBack}<button class="btn ghost" onclick={() => router.back()}>Go back</button>{/if}
+      {:else if router.canBack}
+        <button class="btn ghost" onclick={() => router.back()}>Go back</button>
+      {/if}
     </EmptyState>
   {/if}
 </PageBody>

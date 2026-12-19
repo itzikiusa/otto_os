@@ -100,8 +100,8 @@
     if (!invitation || joining) return;
     joinError = ''; joining = true;
     try {
-      if ('__TAURI_INTERNALS__' in window) {
-        const { invoke } = await import('@tauri-apps/api/core');
+      if ('__OTTO_DESKTOP__' in window) {
+        const { invoke } = await import('#desktop/core');
         const opened = await invoke<string>('open_room_window', {url: invitation.url});
         cancelJoin();
         // A host on this network serves a self-signed certificate the native

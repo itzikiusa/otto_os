@@ -12,13 +12,13 @@ import { untrack } from 'svelte';
 import { slackSend } from '../lib/slackSend.svelte';
 import { registry } from '../lib/commands.svelte';
 import { focusSessionCommands, listedSession, sessionFolder, sessionFolderCommand } from '../lib/paletteSessions';
-import { activeNavId, availableModules, goToEntries, moduleLabel } from '../lib/sidebar';
+import { BUILTIN_PAGES, activeNavId, availableModules, builtinEnabled, goToEntries, moduleLabel } from '../lib/sidebar';
 import { availableSections, movedSections, groupLabel as settingsGroupLabel, SETTING_LINKS, SETTING_LINK_EVENT } from '../modules/settings/sections';
 import { loadConnectionCommands } from '../modules/connections/paletteCommands';
 import { repoCommands } from './paletteSources/repos';
 import { plugins } from '../lib/stores/plugins.svelte';
 import { router } from '../lib/router.svelte';
-import { ui, isTauri } from '../lib/stores/ui.svelte';
+import { ui, isDesktopApp } from '../lib/stores/ui.svelte';
 import { RIGHT_TABS, SIDE_PANEL } from '../lib/rightTabs';
 import { rightPanel } from '../lib/stores/rightPanel.svelte';
 import { isEmbedded, openPopout, currentRoute } from '../lib/desktop';
@@ -65,7 +65,7 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
         { id: 'core.slack-send', title: 'Send a Slack message as me…', group: 'Tools', keywords: 'slack message dm post channel send as me reviewer bot', run: () => slackSend.open() },
         { id: 'core.update-clis', title: 'Update all CLIs', group: 'Tools', shortcut: '⌘U / ⌘⇧U', keywords: 'upgrade claude codex agy cli version', run: () => void deps.updateAllCLIs() },
         // Snip captures the HOST Mac's screen (a phone / remote browser would wait on a crosshair it can't see) and needs Agents:edit.
-        ...(isTauri && auth.can('agents', 'edit') ? [{ id: 'core.snip', title: 'Take a screenshot (snip)', group: 'Tools', shortcut: '⌘⇧S', keywords: 'snip screenshot capture screen region annotate clipboard grab shot', run: () => void startSnip() }] : []),
+        ...(isDesktopApp && auth.can('agents', 'edit') ? [{ id: 'core.snip', title: 'Take a screenshot (snip)', group: 'Tools', shortcut: '⌘⇧S', keywords: 'snip screenshot capture screen region annotate clipboard grab shot', run: () => void startSnip() }] : []),
         { id: 'core.go-settings', title: 'Go to Settings', group: 'Navigate', shortcut: '⌘,', keywords: 'preferences appearance', run: () => router.openModule('settings') },
         { id: 'core.go-back', title: 'Go back', group: 'Navigate', shortcut: '⌘⇧←', keywords: 'previous page history return', run: () => router.back() },
         { id: 'core.go-forward', title: 'Go forward', group: 'Navigate', shortcut: '⌘⇧→', keywords: 'next page history', run: () => router.forward() },
@@ -81,7 +81,7 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
           },
         },
         { id: 'core.toggle-right', title: `Toggle ${SIDE_PANEL}`, group: 'View', shortcut: '⌘J', run: () => ui.toggleRight() },
-        ...(isTauri ? [{ id: 'core.open-in-window', title: 'Open in new window', group: 'View', keywords: 'pop out popout detach separate native window', run: () => void openPopout(currentRoute(), moduleLabel(deps.moduleName())).catch((e: unknown) => toastError('Couldn’t open window', e)) }] : []),
+        ...(isDesktopApp ? [{ id: 'core.open-in-window', title: 'Open in new window', group: 'View', keywords: 'pop out popout detach separate native window', run: () => void openPopout(currentRoute(), moduleLabel(deps.moduleName())).catch((e: unknown) => toastError('Couldn’t open window', e)) }] : []),
         { id: 'core.scheme-auto', title: 'Use automatic color scheme (follow system)', group: 'View', keywords: 'color scheme light dark system automatic mode', run: () => ui.setScheme('auto') },
         { id: 'core.scheme-light', title: 'Use light color scheme', group: 'View', keywords: 'color scheme mode day', run: () => ui.setScheme('light') },
         { id: 'core.scheme-dark', title: 'Use dark color scheme', group: 'View', keywords: 'color scheme mode night', run: () => ui.setScheme('dark') },
@@ -114,7 +114,7 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
 
     // ---- palette commands: keep awake (desktop shell, keep_awake.rs) ----
     $effect(() => {
-      if (!isTauri) return;
+      if (!isDesktopApp) return;
       keepAwake.init();
       const k = 'awake caffeinate sleep display idle prevent';
       const keep = (id: string, title: string, minutes: number | null, more = '') =>
@@ -136,9 +136,7 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
     // one you've hidden. The sidebar section shows as secondary text. The
     // phone's light version narrows it to its five (availableModules' scope).
     $effect(() => {
-      const pluginEntries = plugins.list
-        .filter((p) => auth.canPlugin(p.slug, 'view'))
-        .map((p) => ({ id: `plugin/${p.slug}`, icon: p.icon, label: p.name }));
+      const pluginEntries = plugins.navigation((slug) => auth.canPlugin(slug, 'view'));
       const mods = availableModules((f) => auth.can(f, 'view'), pluginEntries);
       // Modules + the routes without a sidebar row (Brokers, Canvas, Help) — one
       // derivation shared with the floating bar (lib/sidebar.ts goToEntries).
@@ -187,9 +185,7 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
     // sidebar entry the user can see (not Settings / Help).
     $effect(() => {
       const id = activeNavId(router.parts);
-      const pluginEntries = plugins.list
-        .filter((p) => auth.canPlugin(p.slug, 'view'))
-        .map((p) => ({ id: `plugin/${p.slug}`, icon: p.icon, label: p.name }));
+      const pluginEntries = plugins.navigation((slug) => auth.canPlugin(slug, 'view'));
       const m = availableModules((f) => auth.can(f, 'view'), pluginEntries).find((x) => x.id === id);
       if (!m) return;
       const fav = ui.sidebarFavorites.includes(m.id);
@@ -256,11 +252,13 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
     $effect(() => {
       let unreg: (() => void) | null = null;
       let stopped = false;
+      // Read activation synchronously so toggles rebuild the lazy guide list.
+      const disabled = new Set([...BUILTIN_PAGES.keys()].filter((id) => !builtinEnabled(id)));
       void import('../modules/help/sectionsIndex').then(({ GUIDE_INDEX: GUIDES }) => {
         if (stopped) return;
         unreg = registry.register(
           'guides',
-          GUIDES.map((g) => ({
+          GUIDES.filter((g) => !disabled.has(g.id)).map((g) => ({
             id: `help.guide.${g.id}`,
             title: `Open the ${g.title} guide`,
             group: 'Help',

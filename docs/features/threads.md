@@ -38,6 +38,10 @@ page.
 - One search row with **filter by project** (several at once; a "Showing …
   · Clear" line appears while a filter is on), **Add project** (a folder that
   shows in the rail before its first thread) and **New thread**.
+- When projects share a folder name, the filter and grouped inbox show
+  enough of each path to distinguish them, such as `client/api` and
+  `server/api`. Focus a row and press Home or End to jump to the first or
+  last row of the filtered list. Enter opens the focused conversation.
 - If the recent list reaches 500 structured threads, choose **Search all
   threads…** to browse older ones, including closed threads. Type part of
   the title, folder or provider. The results span the workspaces you can
@@ -132,6 +136,29 @@ on a phone when all three are available. On touch screens, available
 destinations appear directly in ⋯. Use **View → Customize view** for toolbar
 choices. Desktop View also holds Single, Split and Grid. Pin and Move to
 History live on the inbox row. Use ⌘⇧← and ⌘⇧→ to go back and forward.
+
+**Check which agent will answer.** In a structured conversation choose
+**⋯ → View → Agent setup…** or search ⌘K for **Agent setup**. Check the
+provider, transport, login, folder, model, reasoning level and access.
+**Latest turn** shows the recorded settings and whether Otto submitted the
+opening message. **Otto added** names any subagent instructions, conversation
+handoff and separate workspace text prepared for that message. Use **Previous
+turn** and **Next turn** to compare earlier requests, including turns before
+a provider switch. The top section continues to show the current session.
+The CLI can also load its own files, launch instructions and tools. Older
+turns may have only a model and reasoning level. **Next message · unsent**
+lists pending changes, including an account handoff.
+Check the available attachments, Plan, steer and queue options, then open
+**MCP servers…** to see the agent's tool connections. Checking setup sends
+no prompt and leaves the draft intact.
+
+**Compare a prompt with the terminal.** In **Settings → Threads** turn off
+**Include subagent instructions**. Start a new conversation on this device
+using the same account, folder, model and reasoning level. This omits Otto's
+short introduction to its delegation tools. You can still delegate explicitly.
+Access and workspace sharing stay in force. Existing conversations keep the
+messages they already received. A provider switch shares a history excerpt,
+so use a new thread for a fresh comparison.
 
 **Copy loaded messages** includes only messages already in the conversation.
 **Copy recent messages** reads a bounded excerpt without starting an agent.
@@ -244,12 +271,22 @@ carry into another conversation.
   or workspace) and a single composer: attach a file (`@path`), one agent
   chip holding the harness, model and reasoning effort (plus "Start without
   a prompt" and "Open beside current thread"), and a round send button.
-- Under it: **Current checkout** (or another git worktree of the repo, or
-  **New worktree** — see below), the branch (switch or create), the interaction mode (Full access ·
-  Auto-accept edits · Plan, `⇧⇥`) and the access chip (below). A
-  structured thread started in **Plan** stays in Plan: every follow-up asks
-  for a plan until you turn **Plan** off in the thread's composer (or press
-  `⇧⇥` there). The mode is kept in this window.
+- Pick **Current checkout**, another worktree, or **New worktree** and check
+  the branch and access chip. Where the agent supports **Plan**, press
+  `⌃⇧P` to toggle it. The draft keeps Plan until you turn it off, including
+  after a refused send or reload. Before a thread exists, the app remembers
+  the choice per project while open. `/plan` and `/code` can each take a task
+  on the same line. Retrying a failed message uses its recorded Plan choice
+  when available. Removing a selection from the IDE context also clears
+  the shortcut that would have sent that selection again.
+  Neither command changes tool permissions. `/mode` or `/permissions`
+  opens the access menu.
+- To run the selected agent's native CLI for one new thread, choose **+ →
+  Start in terminal…**. Review the login, model, effort, permissions and
+  opening message, then choose **Start terminal**. The CLI handles its own
+  input and approval prompts. Turn Plan off and remove native images or
+  PDFs before starting. Text attachments are included in the opening
+  prompt. Existing conversations stay in their original transport.
 - **New worktree** (the checkout chip's menu, or **Use a new worktree** on
   the "another thread is working in this checkout" line) records the
   intent only: the chip reads **New worktree from <base>** and nothing is
@@ -314,11 +351,27 @@ carry into another conversation.
   forward and past the newest back to empty; any edit leaves history. Not in
   your own draft, with the mention or slash menu open, or during IME
   composition. Text only.
-- **Drop files** on the thread (`runtime/composerDrop.ts`): they attach
-  through the same intake as paste (images and PDFs, the same per-file and
-  per-message limits); a type the agent cannot take is refused by name in
-  the composer; only the composer box lights up. The desktop app keeps the
-  webview's own HTML5 drop (`dragDropEnabled: false`).
+- **Mention a path** with `@` and select a file or folder. The chip contains
+  the resolved path. The agent must be able to read it in its environment.
+  Use **+ → Attach text or code…** to include contents directly. You can
+  also paste or drop files. Read each chip before sending. The text becomes
+  part of the message and can later be included in a handoff. Otto rejects
+  empty, binary, non-UTF-8 and oversized files and some common credential
+  filenames. Check for private information yourself before sharing.
+- **+ → Add workspace context…** opens the current checkout's text changes,
+  other top-level structured threads in this workspace, or a Vault note.
+  Choose a file, thread or note, edit the excerpt and choose **Add to
+  draft**. The chip is a snapshot. Select the source again to update it.
+  For a shortcut, end the draft with `@git:diff`, `@thread:ID` or `@vault`
+  and press Send to open review. Cancel keeps the draft. Adding replaces
+  the trailing shortcut with a chip. Review the draft and send when ready.
+  Thread excerpts include up to 12 completed messages since the last
+  session boundary. Attachments and internal tool steps are omitted.
+- **Images and PDFs** use the agent's attachment support. If the destination
+  changes and can no longer take a file or use Plan, the composer keeps the
+  draft and explains the conflict. Remove the file, leave Plan, or cancel
+  the switch. Model, effort and access track the live session. Your own
+  changes to a draft take precedence until the message is accepted.
 - **Terminal selection → Add to chat** (`TerminalAddToChat.svelte`): select
   text in the thread's terminal drawer or the Threads terminal dock and a
   small **Add to chat** button attaches it to the focused structured
@@ -396,7 +449,13 @@ stop. **Retry** explicitly saves this window's version against the latest
 revision; it does not merge competing text. Wait for **Saved** before relying
 on recovery after closing the app. A failed send retains the draft. An accepted
 send or queued message removes only the submitted content, preserving edits or
-attachments added during the request; model/effort/access choices remain.
+attachments added during the request. The session reports the settings
+actually applied. A setting the agent declined is no longer sent on every
+subsequent message.
+
+**Resend** replays a refused message only while the restored draft still
+matches it. After changing the message, context, attachments, account or
+permissions, use **Send** to submit the visible draft.
 
 Draft limits are explicit, without silent truncation:
 
@@ -404,7 +463,8 @@ Draft limits are explicit, without silent truncation:
 |---|---|
 | Text | 1 MiB |
 | Attachments | 20; PNG, JPEG, GIF, WebP or PDF, up to 10 MiB decoded each and 16 MiB decoded in total per message |
-| Review/diff context | 32 chips; up to 128 KiB text per chip |
+| Context | 32 chips, up to 128 KiB text per chip |
+| Text and code files | Up to 128 KiB each and 512 KiB combined, counted as context |
 | Whole draft | 24 MiB serialized, including base64 attachments |
 | Per person, per workspace | 64 MiB and 128 drafts with unsent content |
 | Retention | 30 days since the last save; expiry also removes attachments and preferences |
@@ -424,6 +484,16 @@ new provider conversation in the same visible thread, with a **New session**
 divider. Earlier messages remain readable, but the new agent conversation has
 no memory of them unless you include that context. The thread, folder,
 workspace and files remain the same. `/new` still opens a different thread.
+
+**Recover a conversation.** If resume fails or the agent runs out of
+context, choose **Start fresh…** on the error. You can also use **+ →
+Start fresh with recent messages…** when idle. Review or edit the excerpt,
+then choose **Add to draft**. It includes up to 12 loaded messages from
+completed turns since the last handoff or reset. It omits media, tools,
+reasoning and unfinished messages. To skip the excerpt, choose **Start fresh**.
+An empty composer can also restore the failed request and its attachments.
+Check the resulting draft and send it yourself. **Cancel** beside the
+fresh-start notice disarms the reset. Remove the excerpt chip separately.
 
 Fresh sends require no active turn, background work, queued messages or pending
 requests. Finish or stop that work, answer or skip requests, and send or remove
@@ -448,8 +518,15 @@ previous provider identity is restored for resume, and the draft stays armed.
 - **Continue with another provider.** The model chip lists the thread's own provider and, below a divider, every
   other provider that is enabled and installed (named accounts too). Browsing
   one changes nothing; picking one of its models (or **Default model**) arms the
-  switch: **Next message continues on Codex · Cancel** sits above the composer.
-  Nothing is sent or stopped by arming it.
+  switch. The composer names the destination and says recent history will
+  travel with the message. Nothing is sent or stopped by arming it.
+  Choosing `/clear` at the same time requires a decision. Cancel the switch
+  to stay with the current agent and start fresh, or choose **Keep history**
+  to continue on the new agent.
+
+  If the first message would carry history, use an ordinary message before
+  running the new agent's slash commands. Otto leaves the switch armed if
+  you try a command such as `/compact` first. To run it here, cancel the switch.
   
   Your next accepted message continues the same thread (id, sidebar row,
   folder, worktree, files, draft) on the new provider. The timeline shows a
@@ -660,6 +737,8 @@ When the thread panel has no tabs, press the letter beside a section to open it.
   to leave the panel. Markdown and HTML switch between preview and source.
   HTML previews disable scripts. Source accepts `file:line:column` links,
   keeps code left to right and shares **Wrap lines** with Changes and Git.
+  **File actions → Insert @file into composer** adds the reference at your
+  cursor. A structured thread also gets a removable path context item.
 - **Changes** (key **C**; was "Diff"): Working-tree staged/unstaged status + Unified/Split git diff
   viewer. When the branch is ahead of its upstream, an **Uncommitted ·
   Unpushed N** switch reviews the local commits a push or Create PR would
@@ -667,6 +746,10 @@ When the thread panel has no tabs, press the letter beside a section to open it.
   at a time (`commit:<sha>`), newest 50. **Add file diff to chat**, **Add
   hunk to chat**, or a line-number button attaches exactly that selection
   to the focused runtime thread's draft, with old/new line numbers.
+  A nested checkout is verified from the thread's folder. Switching split
+  panes resets the selected commit and file. Edits on disk update the
+  list and open file automatically. While you write a new line note,
+  Changes holds the quoted lines steady until you save or cancel it.
 - **Pull request:** The branch's open PR and its review conversations,
   including replies and outdated/resolved markers. **Add to chat** attaches
   a conversation with its author, PR URL and file/line location.
@@ -694,12 +777,20 @@ In **Changes** (`ThreadChangesTab.svelte`, `runtime/reviewNotes.ts`,
 
 - In Changes (uncommitted, the unpushed range or one commit), a line number
   starts a note; ⇧-click another line in the same hunk for a range.
+- Unfinished text stays on this device when you switch panes or reload.
+  Choose **Continue note** to recover the original quoted lines, even if
+  the file has changed. Selecting the same lines also restores the text
+  when they still match. **Cancel** discards that unfinished text.
 - Notes show under their last line and in one **Review · N notes** bar,
   with **Send to agent** and **Clear**, and Edit / Resolve / Delete on
   each note.
-- **Send to agent** puts every draft note into the focused thread's
-  message as one context item (file, new / old lines, quoted lines,
-  comment). Add a sentence, or press Enter to send as is.
+- **Send to agent** sends the saved drafts to the focused thread in one
+  message. Each includes the file, new and old line numbers, quoted lines
+  and comment. Unfinished edits stay private until you save them.
+- **Add to message** attaches the review to your composer. The notes read
+  **In message** until the daemon accepts the message. Removing that chip
+  or editing an attached note returns the group to **Draft** so the
+  original comment cannot be sent alongside its correction.
 - After sending, notes read **Sent** and can be resolved. A note whose
   lines are gone from its file's diff (the agent changed them) reads
   **Outdated**; it is not removed.
@@ -801,7 +892,7 @@ keyboard up, upright and on its side.
 | `↵` / `⌘↵` | Send; while the agent works, the default delivery (Queue or Steer) / the other one |
 | `Esc` / `⌘.` | Stop the agent (`Esc` twice when the composer has text) |
 | `⌘↵` / `⌘⌫` | With an approval waiting and the composer empty: Allow once / Deny |
-| `⇧⇥` | Turn Plan mode on or off |
+| `⌃⇧P` | Turn Plan mode on or off |
 | `↑` / `↓` | In an empty composer: earlier / later prompts you sent in this thread |
 | `⌥↑` / `⌥↓` | In a long thread: previous / next message of yours (not while typing) |
 | `⌘F` | Find in the thread, older loaded messages included |

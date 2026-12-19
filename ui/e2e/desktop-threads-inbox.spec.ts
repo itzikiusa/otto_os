@@ -159,8 +159,10 @@ test('the sidebar is an inbox: status words, needs you first, Working and Histor
   await row(page, 'done').locator('.tr-main').click();
   await expect(word(page, 'done')).toHaveText(/^(now|\d+[smhd])$/);
 
-  // ↑/↓ move between the rows (other specs' threads share the daemon: the
-  // row above is whichever the list shows there, not necessarily ours).
+  // Other specs share this daemon and can finish turns between key presses.
+  // Limit the navigation check to these fixture paths so its neighbors hold.
+  await side.getByTestId('threads-search').fill(root.split('/').at(-1)!);
+  await expect(main.locator('[data-testid^="thread-row-"]')).toHaveCount(5);
   const doneMain = row(page, 'done').locator('.tr-main');
   await doneMain.focus();
   const above = await main.evaluate((list, id) => {
@@ -381,7 +383,7 @@ async function openNativeWorker(page: Page, key: string, seconds: number) {
   await expect(pane).toBeVisible();
   await expect(pane).toHaveAttribute('data-item', task.item_id ?? task.id);
   await expect(pane.getByText('Sweep the open PRs')).toBeVisible();
-  await expect(pane.getByText('Activity', { exact: true })).toBeVisible();
+  await expect(pane.getByText(/^Activity \([1-9]\d*\)$/)).toBeVisible();
   await expect(pane.getByText('Looking at PRs')).toBeVisible();
   return { id, native, pane, task };
 }
@@ -429,4 +431,26 @@ test('a naturally completed native subagent reopens with its result from the con
   await expect(pane.getByText('Looking at PRs')).toBeVisible();
   await expect(pane.getByText('Found 2 open PRs')).toBeVisible();
   await expect(native).toHaveCount(1);
+});
+
+test('same-name projects use their shortest distinct paths in the filter and grouped sidebar', async ({ page }) => {
+  const folders = ['client/api', 'server/api'];
+  for (const folder of folders) {
+    mkdirSync(join(root, folder), { recursive: true });
+    const id = await thread(folder, 'codex', folder, `Check ${folder}`, 'hello');
+    await waitStatus(id, (s) => s.status === 'idle' && s.last_turn_status === 'completed');
+  }
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  await open(page, ids.idle);
+  const side = page.getByTestId('threads-sidebar');
+  await side.getByTestId('threads-project-filter').click();
+  const filter = page.getByTestId('threads-project-filter-popover');
+  for (const folder of folders) await expect(filter.getByText(folder, { exact: true })).toBeVisible();
+  await filter.getByTestId('threads-group-by-project').click();
+  await page.keyboard.press('Escape');
+  for (const folder of folders) {
+    const group = side.getByRole('region', { name: `Project ${folder}`, exact: true });
+    await expect(group.getByTestId(`thread-row-${ids[folder]}`)).toBeVisible();
+    await expect(group.getByRole('button', { name: `New thread in ${folder}`, exact: true })).toHaveCount(1);
+  }
 });

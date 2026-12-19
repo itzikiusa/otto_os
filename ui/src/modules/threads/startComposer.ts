@@ -25,6 +25,8 @@ export interface StartLaunch {
   provider: string;
   /** The provider runs a structured runtime thread (else a terminal session). */
   runtime: boolean;
+  /** User explicitly chose a terminal as the main pane for this start. */
+  terminal?: boolean;
   /** Ask several agents (Threads only). */
   council: boolean;
   /** ⌘↵: a council's seats start in the background instead of opening in panes. */

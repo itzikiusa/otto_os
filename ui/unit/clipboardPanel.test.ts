@@ -53,11 +53,11 @@ test('sizes, selection and the default action read well', () => {
   assert.equal(pasteLabel(null), 'Paste');
 });
 
-function bridge(isTauri: boolean) {
+function bridge(isDesktopApp: boolean) {
   const calls: [string, unknown][] = [];
   const mod = loadSource(new URL('../src/lib/clipboardHistory.ts', import.meta.url), {
-    './desktop': { isTauri },
-    '@tauri-apps/api/core': {
+    './desktop': { isDesktopApp },
+    '#desktop/core': {
       invoke: async (cmd: string, args: unknown) => {
         calls.push([cmd, args]);
         return cmd === 'clipboard_paste' ? false : [];

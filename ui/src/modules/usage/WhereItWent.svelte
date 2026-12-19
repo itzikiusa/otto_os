@@ -107,27 +107,25 @@
     if (activeWhere !== 'session') sessionRows = [];
   });
 
-  /** What the one Export saves, or null when the view shows nothing. Returns
-   *  the file name it wrote. */
-  export function exportShown(): string | null {
+  /** Capture the shown period and filename before the person chooses a location.
+   *  A null result means there is nothing to export. */
+  export function exportShown(): { file: string; saved: Promise<boolean> } | null {
     const where = typeof admin === 'boolean' && !admin && usageUi.where === 'work' ? 'provider' : usageUi.where;
     switch (typeof historyOnly !== 'undefined' && historyOnly ? 'session' : where) {
       case 'provider':
         if (!summary.providers.length) return null;
-        usage.exportProvidersCsv();
-        return usage.exportName('usage-providers');
+        return { file: usage.exportName('usage-providers'), saved: usage.exportProvidersCsv() };
       case 'model': {
         const selectedProvider = selectedModelProvider();
         if (!matchingModels.length) return null;
         if (selectedProvider === 'all' && !needle) {
-          usage.exportModelsCsv();
-          return usage.exportName('usage-models');
+          return { file: usage.exportName('usage-models'), saved: usage.exportModelsCsv() };
         }
         const filtered = matchingModels.filter((m) => selectedProvider === 'all' || m.provider === selectedProvider);
         if (!filtered.length) return null;
         const slug = selectedProvider.replace(/[^a-z0-9_-]+/gi, '-').replace(/^-+|-+$/g, '') || 'provider';
         const file = usage.exportName(`usage-models-${slug}${needle ? '-filtered' : ''}`);
-        exportCsv(
+        const saved = exportCsv(
           filtered.map((m) => ({
             provider: m.provider,
             model: m.model,
@@ -141,26 +139,24 @@
           })),
           file,
         );
-        return file;
+        return { file, saved };
       }
       case 'feature':
         if (!summary.by_kind.length) return null;
-        usage.exportFeaturesCsv();
-        return usage.exportName('usage-features');
+        return { file: usage.exportName('usage-features'), saved: usage.exportFeaturesCsv() };
       case 'session': {
         if (!sessionRows.length) return null;
         const parts = [filters.feature === 'all' ? '' : filters.feature, filters.provider,
           filters.coverage === 'all' ? '' : filters.coverage, filters.query || filters.account ? 'filtered' : ''];
         const suffix = parts.filter(Boolean).map(part => '-' + part.replace(/[^a-z0-9_-]+/gi, '-')).join('');
         const file = usage.exportName('usage-sessions' + suffix);
-        usage.exportSessionsCsv(sessionRows, file);
-        return file;
+        return { file, saved: usage.exportSessionsCsv(sessionRows, file) };
       }
       case 'work': {
         if (!attrRows.length) return null;
         const file = usage.exportName(`attribution-${attrDim}`);
-        exportCsv(attrRows.map((r) => ({ [DIM_LABELS[attrDim]]: r.key, cost_usd: r.cost_usd, tokens: r.tokens, sessions: r.sessions })), file);
-        return file;
+        const saved = exportCsv(attrRows.map((r) => ({ [DIM_LABELS[attrDim]]: r.key, cost_usd: r.cost_usd, tokens: r.tokens, sessions: r.sessions })), file);
+        return { file, saved };
       }
     }
   }

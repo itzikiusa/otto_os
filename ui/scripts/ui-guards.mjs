@@ -5,7 +5,7 @@
 // HARD rules — any occurrence fails:
 //
 // 1. No native dialogs. window.confirm()/prompt()/alert() silently return
-//    false/null/undefined inside the Tauri WKWebView, so a "Delete?" guarded
+//    false/null/undefined inside the Rune WKWebView, so a "Delete?" guarded
 //    by confirm() is a no-op in the desktop app. Use `confirmer.ask()` /
 //    `confirmer.promptText()` / `confirmer.choose()` (lib/confirm.svelte.ts)
 //    or a toast instead.
@@ -381,7 +381,7 @@ for (const f of files) {
     if (allowed(f.text, m.index)) continue;
     const use = { confirm: 'confirmer.ask()', prompt: 'confirmer.promptText()', alert: 'toasts.*()' }[m[1]];
     problems.push(
-      `${f.rel}:${lineOf(f.text, m.index)}  native ${m[1]}() — a silent no-op in the Tauri webview; use ${use} (lib/confirm.svelte.ts, lib/toast.svelte.ts)`,
+      `${f.rel}:${lineOf(f.text, m.index)}  native ${m[1]}() — a silent no-op in the Rune webview; use ${use} (lib/confirm.svelte.ts, lib/toast.svelte.ts)`,
     );
   }
 }

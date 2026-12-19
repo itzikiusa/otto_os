@@ -1,14 +1,8 @@
 import { installTelemetryRuntime, type UiSpan, type Measurement, type SpanParent } from './telemetry';
 import { pollWhileVisible, type Poller } from './poll';
+import { TELEMETRY_COMPONENTS } from '../plugins/telemetry';
+export { TELEMETRY_COMPONENTS };
 /** Bounded, opt-in application measurements. No URLs, payloads or user text. */
-
-export const TELEMETRY_COMPONENTS = [
-  'agents', 'threads', 'ide', 'workbench', 'connections', 'history', 'assistant', 'home', 'git', 'database', 'api', 'vault',
-  'mission-control', 'rooms', 'workflows', 'scheduled-tasks', 'personal-agents',
-  'loops', 'swarm', 'product', 'design', 'canvas', 'browser', 'run-with-otto',
-  'mcp', 'brokers', 'kubernetes', 'containers', 'ci', 'aws', 'insights', 'usage', 'skills-eval',
-  'proof', 'settings', 'walkthroughs', 'plugin', 'snip', 'shell', 'other',
-] as const;
 const components = new Set<string>(TELEMETRY_COMPONENTS);
 export function telemetryComponent(value: string): string {
   return components.has(value) ? value : 'other';

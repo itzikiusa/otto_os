@@ -1,7 +1,7 @@
 <script lang="ts">
   // Global confirmation / prompt dialog — mounted once in App. Driven by
   // `confirmer`. In prompt mode it shows a text input (native prompt() is a
-  // no-op in the Tauri webview).
+  // no-op in the Rune webview).
   import { announceShown } from '../announce.svelte';
   import Modal from './Modal.svelte';
   import PathField from './PathField.svelte';

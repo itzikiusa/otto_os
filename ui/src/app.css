@@ -57,15 +57,15 @@
 html[data-kb='open'] .shell.mobile {
   padding-block-end: 0;
 }
-html .shell.mobile .mtopbar:not(.tauri-top) {
+html .shell.mobile .mtopbar:not(.desktop-top) {
   margin-block-start: calc(-1 * var(--safe-top));
   padding-block-start: var(--safe-top);
   height: calc(var(--mobile-topbar-h) + var(--safe-top));
 }
-html .shell.mobile.page-titled .mtopbar:not(.tauri-top) {
+html .shell.mobile.page-titled .mtopbar:not(.desktop-top) {
   height: calc(38px + var(--safe-top));
 }
-html .shell.mobile.short .mtopbar:not(.tauri-top) {
+html .shell.mobile.short .mtopbar:not(.desktop-top) {
   height: calc(36px + var(--safe-top));
 }
 

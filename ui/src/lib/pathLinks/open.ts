@@ -8,7 +8,7 @@ import { api, baseUrl } from '../api/client';
 import type { FsResolveRequest, FsResolveResponse, FsStat, Repo } from '../api/types';
 import { copyWithToast } from '../clipboard';
 import { ctxMenu, type MenuItem } from '../contextmenu.svelte';
-import { isEmbedded, isTauri } from '../desktop';
+import { isEmbedded, isDesktopApp } from '../desktop';
 import { statPath } from '../folderCheck';
 import { isLoopbackHost } from '../prefetchGate';
 import { openFile } from '../stores/openfile.svelte';
@@ -255,7 +255,7 @@ export async function resolvePathLink(link: PathLinkRef, target: PathLinkTarget,
 /** Finder exists only in the desktop app talking to THIS Mac's daemon (paths
  *  are on the daemon host); a browser, a phone or a remote daemon hides it. */
 export function canRevealInFinder(): boolean {
-  if (!isTauri || isEmbedded) return false;
+  if (!isDesktopApp || isEmbedded) return false;
   try {
     return isLoopbackHost(new URL(baseUrl(), location.href).hostname);
   } catch {
@@ -265,7 +265,7 @@ export function canRevealInFinder(): boolean {
 
 export async function revealInFinder(path: string): Promise<void> {
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
+    const { invoke } = await import('#desktop/core');
     await invoke('plugin:opener|reveal_item_in_dir', { paths: [path] });
   } catch (e) {
     toastError('Couldn’t show it in Finder', e);

@@ -112,16 +112,16 @@
 
   async function openInDefaultApp(): Promise<void> {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
+      const { invoke } = await import('#desktop/core');
       await invoke('plugin:opener|open_path', { path: activeTab.path });
     } catch {
       await revealInFinder(activeTab.path);
     }
   }
 
-  function downloadActiveTab(): void {
-    downloadText(activeTab.content, activeTab.name || 'file.txt', 'application/octet-stream');
-    toasts.info(`Downloaded ${activeTab.name}`);
+  async function downloadActiveTab(): Promise<void> {
+    const filename = activeTab.name || 'file.txt';
+    if (await downloadText(activeTab.content, filename, 'application/octet-stream')) toasts.info(`Downloaded ${filename}`);
   }
   // The language-server socket dropped (daemon restart, server evicted): a quiet note while
   // it reattaches, and a Retry once the attempts ran out, instead of features going silent.

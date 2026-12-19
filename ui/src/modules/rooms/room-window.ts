@@ -1,4 +1,4 @@
-import { isTauri } from '../../lib/desktop';
+import { isDesktopApp } from '../../lib/desktop';
 import { router } from '../../lib/router.svelte';
 import { recallRoom } from './room-access';
 import type { RoomCredential } from '../../lib/api/room-types';
@@ -10,8 +10,8 @@ import type { RoomCredential } from '../../lib/api/room-types';
 export async function openHostedRoom(roomId: string): Promise<void> {
   const context = recallRoom(roomId);
   if (!context) throw new Error('Open this room from the window where you started it.');
-  if (!isTauri) { openRoomTab(roomId); return; }
-  const { invoke } = await import('@tauri-apps/api/core');
+  if (!isDesktopApp) { openRoomTab(roomId); return; }
+  const { invoke } = await import('#desktop/core');
   await invoke<string>('open_host_room_window', context);
 }
 
