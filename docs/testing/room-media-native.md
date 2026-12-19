@@ -42,8 +42,8 @@ that the production demand coordinator stops publisher upload.
 ## Recorded native run
 
 Run on 2026-09-27: Apple M5 Pro, 48 GiB RAM, macOS 27.0 (`26A428`). This is a
-plain system WKWebView fixture, not a packaged Otto release. Otto's checked-in
-lockfile uses Tauri 2.11.2 and wry 0.55.1. Successful repeatable-tool output:
+plain system WKWebView fixture, not a packaged Otto release. At the time of that run, Otto's
+lockfile used Tauri 2.11.2 and wry 0.55.1. Successful repeatable-tool output:
 
 ```text
 Artifacts: /var/folders/6p/t4qb4qmd2jj3gvd85w0shhmc0000gn/T/otto-room-media-eaycys3t
@@ -110,18 +110,24 @@ leak: the run did not perform twenty cycles or force collection.
 
 ## Production implementation checks
 
-### Isolated Tauri runtime probe
+### Isolated Rune runtime probe
 
 The standalone desktop example deliberately omits Otto's daemon supervisor,
 window restoration, shortcuts, plugins and product SPA. It uses the production
-`rooms.rs` command, Tauri context and capabilities, a blank bundled-origin page,
+`rooms.rs` command, Rune host and desktop bridge, a blank bundled-origin page,
 and a temporary loopback guest server. Its generated app has a separate bundle
 identifier and ephemeral windows. Build and run it without installing Otto:
 
 ```sh
-TAURI_CONFIG='{"bundle":{"externalBin":[]}}' cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --example room_native_probe
+cargo build --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --example room_native_probe
 python3 scripts/room-media-probe/native.py --binary apps/desktop/src-tauri/target/debug/examples/room_native_probe --cycles 20
 ```
+
+On 19 December 2026, both the local window and the guest completed 20
+cycles with zero reported errors. Each window produced and flushed PCM,
+ended its tracks and closed its audio contexts. The local IPC control ran
+once. The guest stayed on its paired origin without access to the desktop
+bridge. This run used the Rune host and generated audio.
 
 When using `CARGO_TARGET_DIR`, pass the corresponding executable path. The runner
 records its results in a new temporary directory and has a 45-second deadline.

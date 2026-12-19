@@ -44,6 +44,7 @@ FULL_WORKSPACE_PREFIXES = (
 # Non-crate inputs read or mirrored by specific Rust crates' tests.
 GUARD_INPUTS: dict[str, tuple[str, ...]] = {
     "docs/contracts/": ("otto-server", "otto-mcp"),
+    "ui/src/plugins/": ("otto-mcp", "otto-telemetry"),
     "ui/src/lib/sidebar.ts": ("otto-mcp",),
     "ui/src/lib/sidePane.ts": ("otto-mcp",),
     "ui/src/lib/uiCommands": ("otto-mcp",),

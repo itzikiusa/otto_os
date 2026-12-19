@@ -1,17 +1,17 @@
 //! A paired Otto runs as a web client in an isolated WebKit profile. No local
-//! API URL, login, Tauri bridge or privileged shell capability travels with it.
+//! API URL, login, desktop bridge or privileged shell capability travels with it.
 
 mod connection;
 pub mod pane;
+use crate::native::{Url, WebviewUrl, WebviewWindowBuilder};
 use crate::room_trust;
 use connection::{allowed, UNREACHABLE};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::webview::NewWindowResponse;
-use tauri::{Url, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::oneshot;
+use wry::NewWindowResponse;
 
 static NEXT_WINDOW: AtomicU64 = AtomicU64::new(1);
 const PREPARE: &str = "Otto couldn’t prepare an isolated view.";
@@ -37,7 +37,7 @@ fn destination(origin: &str) -> Option<Url> {
     Some(url)
 }
 
-fn validate_caller(webview: &tauri::Webview) -> Result<(), String> {
+fn validate_caller(webview: &crate::native::Webview) -> Result<(), String> {
     let caller = webview.url().map_err(|_| PREPARE)?;
     if !crate::windows::is_app_window(webview.label())
         || !matches!(
@@ -94,10 +94,9 @@ fn profile_id(
     store_id(url, fingerprint, profile).map(Some)
 }
 
-#[tauri::command]
 pub async fn forget_remote_profile(
-    app: tauri::AppHandle,
-    webview: tauri::Webview,
+    app: crate::native::AppHandle,
+    webview: crate::native::Webview,
     origin: String,
     fingerprint: String,
     profile: String,
@@ -110,7 +109,7 @@ pub async fn forget_remote_profile(
         .map_err(|_| "Close the computer’s open views and try forgetting sign-in again.".to_owned())
 }
 
-async fn install_delegate(webview: &tauri::Webview) -> Result<(), String> {
+async fn install_delegate(webview: &crate::native::Webview) -> Result<(), String> {
     // WebKit checks delegates for optional methods at creation time.
     let (ready, installed) = oneshot::channel();
     webview
@@ -123,10 +122,9 @@ async fn install_delegate(webview: &tauri::Webview) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
 pub async fn open_remote_otto(
-    app: tauri::AppHandle,
-    webview: tauri::Webview,
+    app: crate::native::AppHandle,
+    webview: crate::native::Webview,
     origin: String,
     fingerprint: String,
     profile: Option<String>,
@@ -163,17 +161,18 @@ async fn resolves(url: &Url) -> bool {
     }
 }
 
-#[tauri::command]
-pub async fn check_tailscale_dns(webview: tauri::Webview, origin: String) -> Result<bool, String> {
+pub async fn check_tailscale_dns(
+    webview: crate::native::Webview,
+    origin: String,
+) -> Result<bool, String> {
     validate_caller(&webview)?;
     let url = serve_destination(&origin).ok_or("Enter a Tailscale HTTPS address.")?;
     Ok(resolves(&url).await)
 }
 
-#[tauri::command]
 pub async fn open_tailscale_otto(
-    app: tauri::AppHandle,
-    webview: tauri::Webview,
+    app: crate::native::AppHandle,
+    webview: crate::native::Webview,
     origin: String,
 ) -> Result<(), String> {
     validate_caller(&webview)?;
@@ -183,8 +182,8 @@ pub async fn open_tailscale_otto(
 }
 
 async fn open_window(
-    app: tauri::AppHandle,
-    webview: tauri::Webview,
+    app: crate::native::AppHandle,
+    webview: crate::native::Webview,
     url: Url,
     fingerprint: Option<[u8; 32]>,
     store: Option<[u8; 16]>,
@@ -227,12 +226,11 @@ async fn open_window(
         .inner_size(1180.0, 780.0)
         .min_inner_size(480.0, 360.0)
         .visible(false)
-        .disable_drag_drop_handler()
         .on_navigation(move |next| allowed(&navigation, next))
         .on_new_window(|_, _| NewWindowResponse::Deny)
-        .on_download(|_, _| false)
-        .on_page_load(move |_, payload| {
-            if connection::committed(&page, payload.url(), payload.event()) {
+        .deny_downloads()
+        .on_page_load(move |event, url| {
+            if connection::committed(&page, url, event) {
                 if let Some(tx) = finished.lock().unwrap_or_else(|p| p.into_inner()).take() {
                     let _ = tx.send(());
                 }
@@ -248,7 +246,7 @@ async fn open_window(
     let (destroyed, closed) = oneshot::channel();
     let destroyed = Mutex::new(Some(destroyed));
     window.on_window_event(move |event| {
-        if matches!(event, tauri::WindowEvent::Destroyed) {
+        if matches!(event, crate::native::WindowEvent::Destroyed) {
             if let Some(tx) = destroyed.lock().unwrap_or_else(|p| p.into_inner()).take() {
                 let _ = tx.send(());
             }
@@ -285,7 +283,7 @@ async fn open_window(
     .await;
     if result.is_err() && window.destroy().is_ok() {
         // destroy() queues a native close. An immediate retry can otherwise
-        // reuse a window ID while Tauri is still processing the old close.
+        // reuse a window ID while AppKit is still processing the old close.
         let _ = tokio::time::timeout(Duration::from_secs(2), closed).await;
     }
     result.map_err(String::from)

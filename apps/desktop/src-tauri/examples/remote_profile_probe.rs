@@ -1,13 +1,13 @@
 //! Run with `cargo run --example remote_profile_probe` on macOS 14+.
 //! Real hidden Wry views, in-memory HTML, no daemon or network. Only two
 //! probe-specific random stores are opened, then removed by a fresh process.
+use otto_desktop::native::{
+    self, probe, AppHandle, Webview, WebviewBuilder, WebviewUrl, WebviewWindowBuilder,
+};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::process::Command;
 use std::time::Duration;
-use tauri::{
-    webview::WebviewBuilder, AppHandle, Manager, Webview, WebviewUrl, WebviewWindowBuilder,
-};
 
 const SCHEME: &str = "otto-profile-probe";
 const MARKER: &str = "otto-local-fixture";
@@ -77,8 +77,8 @@ fn child(host: &Webview, label: &str, id: Option<[u8; 16]>) -> Webview {
         .window()
         .add_child(
             builder,
-            tauri::LogicalPosition::new(0., 0.),
-            tauri::LogicalSize::new(320., 240.),
+            native::LogicalPosition::new(0., 0.),
+            native::LogicalSize::new(320., 240.),
         )
         .unwrap();
     assert_eq!(view.window().label(), host.label());
@@ -90,7 +90,11 @@ fn phase(app: &AppHandle, seed: &str, step: &str) {
     let b = store(seed, b'b');
     assert_ne!(a, b);
     if step == "cleanup" || step == "forget" {
-        let remove = |id| tauri::async_runtime::block_on(app.remove_profile(id));
+        let remove = |id| {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(app.remove_profile(id))
+        };
         let result = remove(a);
         if step == "cleanup" {
             remove(b).expect("remove alternate fixture");
@@ -108,7 +112,6 @@ fn phase(app: &AppHandle, seed: &str, step: &str) {
         WebviewWindowBuilder::new(app, "primary", url())
             .profile_identifier(a)
             .visible(false)
-            .focused(false)
             .build()
             .unwrap();
         app.get_webview("primary").unwrap()
@@ -142,24 +145,14 @@ fn phase(app: &AppHandle, seed: &str, step: &str) {
 }
 
 fn worker(seed: String, step: String) {
-    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
-    context.config_mut().identifier = format!("com.otto.profile-probe-{seed}");
-    tauri::Builder::<tauri::Wry>::default()
-        .register_uri_scheme_protocol(SCHEME, |_, _| {
-            tauri::http::Response::builder()
-                .header("Content-Type", "text/html")
-                .header("Content-Security-Policy", "default-src 'none'")
-                .body(b"<!doctype html><title>Profile fixture</title>".to_vec())
-                .unwrap()
-        })
-        .setup(move |app| {
-            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    probe::run(
+        probe::Fixture::Scheme(SCHEME, "<!doctype html><title>Profile fixture</title>"),
+        move |app| {
             WebviewWindowBuilder::new(app, "host", url())
                 .incognito(true)
                 .visible(false)
-                .focused(false)
                 .build()?;
-            let app = app.handle().clone();
+            let app = app.clone();
             std::thread::spawn(move || {
                 println!("phase={step} pid={}", std::process::id());
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -168,9 +161,8 @@ fn worker(seed: String, step: String) {
                 app.exit(i32::from(outcome.is_err()));
             });
             Ok(())
-        })
-        .run(context)
-        .unwrap();
+        },
+    );
 }
 
 fn main() {

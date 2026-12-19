@@ -42,7 +42,7 @@ class ReleaseOperations(unittest.TestCase):
             file = self.root / path
             file.parent.mkdir(parents=True)
             file.write_text('[package]\nversion = "1.2.3"\n')
-        (self.root / "apps/desktop/src-tauri/tauri.conf.json").write_text('{"version":"1.2.3"}')
+        (self.root / "apps/desktop/src-tauri/desktop.json").write_text('{"version":"1.2.3"}')
         (self.root / "packaging").mkdir()
         shutil.copy(PACKAGING / "release-manifest.py", self.root / "packaging")
         for job in ("build-app", "build-ottod"):

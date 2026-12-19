@@ -6,7 +6,7 @@
 //! bearer token and no HTTP surface, so the history can't reach the daemon's
 //! API, MCP, agents, sessions, the phone/remote surface or telemetry. Its
 //! content is readable only by the panel window: every command that returns
-//! content checks the caller is `otto-clipboard` (Tauri lets any LOCAL window
+//! content checks the caller is `otto-clipboard` (the other local views can
 //! invoke app commands, so the label check is the gate — the main window,
 //! which agents can drive, gets status and settings only). The panel page
 //! never signs in to the daemon (App.svelte), and nothing here logs content.
@@ -26,11 +26,11 @@ use std::process::Command;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::native::{AppHandle, LogicalPosition, WebviewUrl, WebviewWindowBuilder};
 use history::{Entry, Kind, PastePlan};
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSPasteboard;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager, WebviewUrl, WebviewWindowBuilder};
 
 pub const LABEL: &str = "otto-clipboard";
 pub const DEFAULT_SHORTCUT: &str = "Cmd+Ctrl+Shift+V";
@@ -324,7 +324,7 @@ fn sips_png(src: &Path, dst: &Path, max_px: Option<u32>) -> bool {
 }
 
 pub fn init(app: &AppHandle) {
-    let Ok(dir) = app.path().app_data_dir().map(|d| d.join("clipboard")) else {
+    let Ok(dir) = app.app_data_dir().map(|d| d.join("clipboard")) else {
         eprintln!("clipboard history unavailable: no app data dir");
         return;
     };
@@ -495,7 +495,7 @@ fn capture_snapshot(snap: mac::Snapshot, source: Option<history::Source>) -> Res
 
 // ---- the panel -------------------------------------------------------------
 
-fn build(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+fn build(app: &AppHandle) -> crate::native::Result<crate::native::WebviewWindow> {
     if let Some(w) = app.get_webview_window(LABEL) {
         return Ok(w);
     }
@@ -503,36 +503,20 @@ fn build(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
         WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html#/clipboard".into()))
             .title("Clipboard History")
             .inner_size(PANEL_W, PANEL_H)
-            .decorations(false)
+            .panel()
             .transparent(true)
-            .shadow(true)
-            .resizable(false)
-            .maximizable(false)
-            .minimizable(false)
-            .always_on_top(true)
-            .visible_on_all_workspaces(true)
-            .skip_taskbar(true)
             .visible(false)
-            .focused(false)
             .accept_first_mouse(true)
-            .disable_drag_drop_handler()
             .initialization_script(format!("window.__OTTO_WIN__='{LABEL}';"))
             .build()?;
-    let for_main = win.clone();
-    let _ = app.run_on_main_thread(move || {
-        crate::panel::make_nonactivating_panel(&for_main);
-    });
     Ok(win)
 }
 
 /// Centred on the screen under the cursor, in its upper third.
-fn place(app: &AppHandle, win: &tauri::WebviewWindow) {
-    let monitor = app
-        .cursor_position()
-        .ok()
-        .and_then(|c| app.monitor_from_point(c.x, c.y).ok().flatten())
-        .or_else(|| app.primary_monitor().ok().flatten());
-    let Some(m) = monitor else { return };
+fn place(app: &AppHandle, win: &crate::native::WebviewWindow) {
+    let Some(m) = app.monitor_under_cursor() else {
+        return;
+    };
     let (s, wa) = (m.scale_factor(), m.work_area());
     let (x, y) = (wa.position.x as f64 / s, wa.position.y as f64 / s);
     let (w, h) = (wa.size.width as f64 / s, wa.size.height as f64 / s);
@@ -609,7 +593,6 @@ fn take_entries_for_clear(s: &mut Store) -> (PathBuf, Vec<Entry>) {
     (s.dir.clone(), std::mem::take(&mut s.entries))
 }
 
-#[tauri::command]
 pub fn clipboard_status() -> Result<Status, String> {
     status()
 }
@@ -649,7 +632,6 @@ fn apply_settings_update(
 }
 
 /// Turn capture on/off (off deletes the history) or pause/resume it.
-#[tauri::command]
 pub async fn clipboard_set(
     app: AppHandle,
     enabled: Option<bool>,
@@ -668,7 +650,7 @@ pub async fn clipboard_set(
     let (save_gen, cleared_files) =
         with_store(|s| apply_settings_update(s, enabled, paused, pb_snapshot))?;
     let cleared = cleared_files.is_some();
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         if let Some((dir, gone)) = cleared_files {
             forget_images(&dir, &gone);
         }
@@ -680,14 +662,13 @@ pub async fn clipboard_set(
     status()
 }
 
-#[tauri::command]
 pub async fn clipboard_clear() -> Result<Status, String> {
     let ((dir, gone), save_gen) = with_store(|s| {
         let files = take_entries_for_clear(s);
         let gen = schedule_save(s, true, false, true);
         (files, gen)
     })?;
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         forget_images(&dir, &gone);
         wait_for_save(save_gen, true, false)
     })
@@ -697,7 +678,6 @@ pub async fn clipboard_clear() -> Result<Status, String> {
 }
 
 /// The System Settings pane a permission lives in (fixed URLs only).
-#[tauri::command]
 pub fn clipboard_open_settings(pane: String) -> Result<(), String> {
     let anchor = match pane.as_str() {
         "accessibility" => {
@@ -716,20 +696,19 @@ pub fn clipboard_open_settings(pane: String) -> Result<(), String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let _ = child.wait();
     });
     Ok(())
 }
 
-#[tauri::command]
 pub fn clipboard_hide(app: AppHandle) {
     hide(&app);
 }
 
 // ---- commands: content (the panel window only) -----------------------------
 
-fn panel_only(webview: &tauri::Webview) -> Result<(), String> {
+fn panel_only(webview: &crate::native::Webview) -> Result<(), String> {
     if webview.label() == LABEL {
         Ok(())
     } else {
@@ -749,9 +728,8 @@ fn find(id: &str) -> Result<(Entry, PathBuf), String> {
 }
 
 /// Newest first, filtered; each row's text cut to its first characters.
-#[tauri::command]
 pub fn clipboard_list(
-    webview: tauri::Webview,
+    webview: crate::native::Webview,
     query: String,
     kind: Option<Kind>,
 ) -> Result<Vec<Entry>, String> {
@@ -778,35 +756,32 @@ pub fn clipboard_list(
     })
 }
 
-#[tauri::command]
-pub fn clipboard_text(webview: tauri::Webview, id: String) -> Result<String, String> {
+pub fn clipboard_text(webview: crate::native::Webview, id: String) -> Result<String, String> {
     panel_only(&webview)?;
     Ok(find(&id)?.0.text)
 }
 
-#[tauri::command]
 pub async fn clipboard_image(
-    webview: tauri::Webview,
+    webview: crate::native::Webview,
     id: String,
     thumb: bool,
-) -> Result<tauri::ipc::Response, String> {
+) -> Result<crate::native::Binary, String> {
     panel_only(&webview)?;
     let (e, dir) = find(&id)?;
     let path = image_path(&dir, &e.id, thumb);
-    tauri::async_runtime::spawn_blocking(move || fs::read(path))
+    tokio::task::spawn_blocking(move || fs::read(path))
         .await
         .map_err(|e| e.to_string())?
-        .map(tauri::ipc::Response::new)
+        .map(crate::native::Binary::new)
         .map_err(|e| e.to_string())
 }
 
 /// A source app's icon as a 64 px PNG, cached in `icons/`.
-#[tauri::command]
 pub async fn clipboard_icon(
     app: AppHandle,
-    webview: tauri::Webview,
+    webview: crate::native::Webview,
     bundle_id: String,
-) -> Result<tauri::ipc::Response, String> {
+) -> Result<crate::native::Binary, String> {
     panel_only(&webview)?;
     if bundle_id.is_empty()
         || !bundle_id
@@ -819,7 +794,7 @@ pub async fn clipboard_icon(
     let png = icons.join(format!("{bundle_id}.png"));
     let png_exists = {
         let png_check = png.clone();
-        tauri::async_runtime::spawn_blocking(move || png_check.exists())
+        tokio::task::spawn_blocking(move || png_check.exists())
             .await
             .map_err(|e| e.to_string())?
     };
@@ -830,7 +805,7 @@ pub async fn clipboard_icon(
             .ok_or("no icon")?;
         let tmp = icons.join(format!("{bundle_id}.tiff"));
         let png_out = png.clone();
-        let ok = tauri::async_runtime::spawn_blocking(move || {
+        let ok = tokio::task::spawn_blocking(move || {
             let ok = private_dir(&icons).is_ok()
                 && write_private(&tmp, &tiff).is_ok()
                 && sips_png(&tmp, &png_out, Some(64));
@@ -843,20 +818,19 @@ pub async fn clipboard_icon(
             return Err("no icon".into());
         }
     }
-    tauri::async_runtime::spawn_blocking(move || fs::read(&png))
+    tokio::task::spawn_blocking(move || fs::read(&png))
         .await
         .map_err(|e| e.to_string())?
-        .map(tauri::ipc::Response::new)
+        .map(crate::native::Binary::new)
         .map_err(|e| e.to_string())
 }
 
 /// Put an entry on the clipboard; with `paste`, also hide the panel and send
 /// ⌘V to the app in front. Resolves whether it pasted (false = copied only:
 /// no Accessibility permission, or a plain copy was asked for).
-#[tauri::command]
 pub async fn clipboard_paste(
     app: AppHandle,
-    webview: tauri::Webview,
+    webview: crate::native::Webview,
     id: String,
     paste: bool,
 ) -> Result<bool, String> {
@@ -864,7 +838,7 @@ pub async fn clipboard_paste(
     let (e, dir) = find(&id)?;
     let png = if e.kind == Kind::Image {
         let path = image_path(&dir, &e.id, false);
-        tauri::async_runtime::spawn_blocking(move || fs::read(path).ok())
+        tokio::task::spawn_blocking(move || fs::read(path).ok())
             .await
             .ok()
             .flatten()
@@ -906,8 +880,11 @@ pub async fn clipboard_paste(
     Ok(true)
 }
 
-#[tauri::command]
-pub fn clipboard_pin(webview: tauri::Webview, id: String, pinned: bool) -> Result<(), String> {
+pub fn clipboard_pin(
+    webview: crate::native::Webview,
+    id: String,
+    pinned: bool,
+) -> Result<(), String> {
     panel_only(&webview)?;
     with_store(|s| {
         if let Some(e) = s.entries.iter_mut().find(|e| e.id == id) {
@@ -917,8 +894,7 @@ pub fn clipboard_pin(webview: tauri::Webview, id: String, pinned: bool) -> Resul
     })
 }
 
-#[tauri::command]
-pub fn clipboard_delete(webview: tauri::Webview, id: String) -> Result<(), String> {
+pub fn clipboard_delete(webview: crate::native::Webview, id: String) -> Result<(), String> {
     panel_only(&webview)?;
     let (dir, gone) = with_store(|s| {
         let (gone, keep): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut s.entries)
@@ -971,27 +947,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The panel gets its own capability with only event listening: never
-    /// the main windows' `core:default`, and the main capability never
-    /// covers the panel.
     #[test]
-    fn the_panel_capability_is_listen_only() {
-        let read = |name: &str| -> serde_json::Value {
-            let path = format!("{}/capabilities/{name}", env!("CARGO_MANIFEST_DIR"));
-            serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
-        };
-        let cap = read("clipboard.json");
-        assert_eq!(cap["windows"], serde_json::json!([LABEL]));
-        assert_eq!(
-            cap["permissions"],
-            serde_json::json!(["core:event:allow-listen", "core:event:allow-unlisten"])
-        );
-        assert!(cap.get("remote").is_none());
-        let main = read("default.json");
-        let windows = main["windows"].as_array().unwrap();
-        assert!(!windows
-            .iter()
-            .any(|w| w == LABEL || w == "otto-*" || w == "*"));
+    fn the_panel_has_only_clipboard_commands_and_local_event_listeners() {
+        use crate::native::bridge::permits;
+        assert!(permits(LABEL, "clipboard_list"));
+        for command in [
+            "window_close",
+            "daemon_restart",
+            "view_zoom",
+            "plugin:opener|open_url",
+            "plugin:notification|notify",
+            "open_room_window",
+        ] {
+            assert!(!permits(LABEL, command));
+        }
     }
 
     #[test]

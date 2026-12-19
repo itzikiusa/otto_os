@@ -1,8 +1,8 @@
 //! Unprivileged, ephemeral windows for room invitations from another Otto.
 
+use crate::native::{Url, WebviewUrl, WebviewWindowBuilder};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tauri::webview::NewWindowResponse;
-use tauri::{Url, WebviewUrl, WebviewWindowBuilder};
+use wry::NewWindowResponse;
 
 const PREFIX: &str = "room-";
 /// Returned instead of a window label when the room opened in the browser.
@@ -39,7 +39,7 @@ fn parse_invitation(raw: &str) -> Result<Invitation, String> {
             .trim_matches(['[', ']'])
             .parse::<std::net::IpAddr>()
             .is_ok_and(|address| address.is_loopback());
-    // Tauri treats this HTTPS alias as a privileged local app origin. Never
+    // Older builds use this HTTPS alias for bundled app content. Never
     // permit an invitation to reclassify the remote room as bundled content.
     if url.host_str() == Some("tauri.localhost")
         || url.host().is_none()
@@ -105,7 +105,7 @@ fn allows_navigation(invitation: &Invitation, url: &Url) -> bool {
 }
 
 fn trusted_caller(label: &str, url: &Url) -> bool {
-    // Defense in depth in addition to Tauri's remote-origin ACL. A room window
+    // Defense in depth in addition to the host’s local-view policy. A room window
     // must never create windows even if its page changes to a local app URL.
     !label.starts_with(PREFIX)
         && ((url.scheme() == "tauri" && url.host_str() == Some("localhost"))
@@ -114,10 +114,9 @@ fn trusted_caller(label: &str, url: &Url) -> bool {
 
 /// Called only by the bundled Join room sheet, after it shows the destination.
 /// No room page is granted this command or any other native capability.
-#[tauri::command]
 pub async fn open_room_window(
-    app: tauri::AppHandle,
-    webview: tauri::Webview,
+    app: crate::native::AppHandle,
+    webview: crate::native::Webview,
     url: String,
 ) -> Result<String, String> {
     let caller = webview
@@ -142,9 +141,7 @@ pub async fn open_room_window(
         let port = invitation.url.port_or_known_default().unwrap_or(443);
         crate::room_trust::pin(host, port, fingerprint);
     } else if invitation.url.scheme() == "https" && local_network_host(&invitation.url) {
-        use tauri_plugin_opener::OpenerExt;
-        app.opener()
-            .open_url(invitation.url.as_str(), None::<&str>)
+        open::that(invitation.url.as_str())
             .map_err(|_| "Otto could not open the room in your browser".to_string())?;
         return Ok(BROWSER.into());
     }
@@ -158,10 +155,9 @@ pub async fn open_room_window(
         .inner_size(1100.0, 760.0)
         .min_inner_size(480.0, 360.0)
         .incognito(true)
-        .disable_drag_drop_handler()
         .on_navigation(move |destination| allows_navigation(&invitation, destination))
         .on_new_window(|_, _| NewWindowResponse::Deny)
-        .on_download(|_, _| false)
+        .deny_downloads()
         .build()
         // Framework errors can include the URL; do not echo an invitation.
         .map_err(|_| "Otto could not open the room window".to_string())?;
@@ -314,13 +310,9 @@ mod tests {
             "room-1",
             &"https://rooms.example/".parse().unwrap()
         ));
-        let capability: serde_json::Value =
-            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
-        assert!(capability.get("remote").is_none());
-        assert!(capability.get("webviews").is_none());
-        for pattern in capability["windows"].as_array().unwrap() {
-            let pattern = pattern.as_str().unwrap();
-            assert!(!"room-1".starts_with(pattern.trim_end_matches('*')));
-        }
+        use crate::native::bridge::local_view;
+        assert!(local_view("host-room-1"));
+        assert!(!local_view("room-1"));
+        assert!(!local_view("host-room-guest"));
     }
 }

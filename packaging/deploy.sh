@@ -1,6 +1,6 @@
 #!/bin/bash
 # One-command local deploy of the Otto desktop app (macOS only):
-#   rebuild frontend + daemon  →  bundle Tauri app  →  sign (+ ensure cert trust)
+#   rebuild frontend + daemon  →  bundle Rune app  →  sign (+ ensure cert trust)
 #   →  replace /Applications/Otto.app  →  relaunch  →  verify.
 #
 # There is no Makefile; this just chains the documented steps in docs/RELEASE.md
@@ -324,7 +324,7 @@ swap_app() {
 # silently does nothing — fall back to a plain TERM on the shell process; the
 # daemon is a separate launchd job, so nothing user-facing is lost.
 # Only the app AT $INSTALLED_APP is waited on or signalled (app_pid matches the
-# executable path): a `tauri dev` build or another copy is never touched.
+# executable path): a development build or another copy is never touched.
 quit_app() {
     local pid
     osascript -e 'quit app "Otto"' 2>/dev/null || true
@@ -801,7 +801,6 @@ if [[ "$need_ci" == 1 ]]; then ( cd ui && npm ci ); fi
 # EMBED_UI=0 (smaller binary, local desktop use only).
 # Build order matters: step 1 must have written ui/dist before this compiles.
 echo "==> 2/7  Daemon (release ottod) + sidecar"
-TRIPLE="$(rustc -vV | sed -n 's/host: //p')"
 # Link Homebrew's static openssl@3 archives into librdkafka so the bundled
 # ottod stays 100% self-contained without spending 2+ min building OpenSSL 3.x
 # from C source.
@@ -818,11 +817,8 @@ if [[ "${EMBED_UI:-1}" == "0" ]]; then
 else
     cargo build --release -p ottod --features embed-ui
 fi
-mkdir -p "$APP_SRC/binaries"
-cp "$ROOT/target/release/ottod" "$APP_SRC/binaries/ottod-$TRIPLE"
-
-echo "==> 3/7  Desktop app (Tauri bundle)"
-( cd "$APP_SRC" && npx --yes @tauri-apps/cli@^2 build --bundles app )
+echo "==> 3/7  Desktop app (Rune bundle)"
+python3 "$HERE/build-desktop.py" --profile release
 
 # Optional embedded headless Kiri sidecar (staged via `packaging/stage-kiri.sh`
 # or explicit `OTTO_KIRI_BIN`). Strictly no-op when absent so CI and normal

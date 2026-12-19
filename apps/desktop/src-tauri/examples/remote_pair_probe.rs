@@ -8,12 +8,12 @@ mod room_trust;
 use std::sync::Mutex;
 #[path = "../src/remote_otto/connection.rs"]
 mod connection;
-use tauri::{Url, WebviewUrl, WebviewWindowBuilder};
+use otto_desktop::native::{self, probe, Url, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::oneshot;
 
 async fn check(
-    app: tauri::AppHandle,
-    host_view: tauri::WebviewWindow,
+    app: native::AppHandle,
+    host_view: native::WebviewWindow,
     url: Url,
     pin: [u8; 32],
 ) -> Result<(), String> {
@@ -35,23 +35,17 @@ async fn check(
         WebviewUrl::External(Url::parse("about:blank").unwrap()),
     )
     .visible(false)
-    .focused(false)
     .incognito(true)
-    .disable_drag_drop_handler()
     .on_navigation(move |next| {
         let ok = next == &navigation;
         eprintln!("navigation: scheme={} allowed={ok}", next.scheme());
         ok
     })
-    .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-    .on_download(|_, _| false)
-    .on_page_load(move |_, payload| {
-        eprintln!(
-            "load event {:?}, expected URL={}",
-            payload.event(),
-            payload.url() == &page
-        );
-        if connection::committed(&page, payload.url(), payload.event()) && payload.url() == &page {
+    .on_new_window(|_, _| wry::NewWindowResponse::Deny)
+    .deny_downloads()
+    .on_page_load(move |event, payload| {
+        eprintln!("load event, expected URL={}", payload == &page);
+        if connection::committed(&page, payload, event) && payload == &page {
             if let Some(tx) = done.lock().unwrap().take() {
                 let _ = tx.send(());
             }
@@ -104,32 +98,25 @@ fn main() {
     }
     let pin = room_trust::parse_fingerprint(&std::env::args().nth(2).expect("SHA-256 fingerprint"))
         .unwrap();
-    let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());
-    ctx.config_mut().identifier = "com.otto.pair-probe".into();
-    tauri::Builder::<tauri::Wry>::default()
-        .setup(move |app| {
-            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-            let host = WebviewWindowBuilder::new(
-                app,
-                "host",
-                WebviewUrl::External(Url::parse("about:blank").unwrap()),
-            )
-            .visible(false)
-            .focused(false)
-            .incognito(true)
-            .build()?;
-            let app = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                match check(app.clone(), host, url, pin).await {
-                    Ok(()) => app.exit(0),
-                    Err(e) => {
-                        eprintln!("{e}");
-                        app.exit(1);
-                    }
+    probe::run(probe::Fixture::Document("<!doctype html>"), move |app| {
+        let host = WebviewWindowBuilder::new(
+            app,
+            "host",
+            WebviewUrl::External(Url::parse("about:blank").unwrap()),
+        )
+        .visible(false)
+        .incognito(true)
+        .build()?;
+        let app = app.clone();
+        tokio::spawn(async move {
+            match check(app.clone(), host, url, pin).await {
+                Ok(()) => app.exit(0),
+                Err(e) => {
+                    eprintln!("{e}");
+                    app.exit(1);
                 }
-            });
-            Ok(())
-        })
-        .run(ctx)
-        .unwrap();
+            }
+        });
+        Ok(())
+    });
 }

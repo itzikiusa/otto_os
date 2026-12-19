@@ -22,20 +22,24 @@ commit, and nothing reads or writes a cache.
    `main`, with a green `ci.yml` push run there.
 2. **build** (no secrets in this job: it runs the npm and cargo build).
    - The tag must equal the version in `crates/ottod/Cargo.toml`,
-     `apps/desktop/src-tauri/Cargo.toml` and `tauri.conf.json`.
+     `apps/desktop/src-tauri/Cargo.toml` and `desktop.json`.
    - `CHANGELOG.md` must have a `### What's new in <X.Y.Z>` section. A candidate
      `X.Y.Z-rc.N` also needs its own `#### X.Y.Z-rc.N` part inside it, newest
      first: its release text and the update dialog show only that part (a
      final `X.Y.Z` shows the whole section). A missing part fails the build.
    - Both macOS jobs check the tag and notes before compiling. Each builds the
      UI, then one compiles `ottod` with `embed-ui` while the other builds the
-     Tauri shell with a placeholder sidecar. Assembly checks every UI path and
-     SHA-256 digest before it replaces that placeholder. Neither includes Kiri.
-   - The Tauri CLI comes from `packaging/signer`'s committed lockfile
-     (`npm ci --ignore-scripts`), here and in the sign job.
+     Rune desktop shell with Cargo. The shell job assembles the app with
+     `packaging/build-desktop.py --profile dist --shell-only`. Assembly
+     compares every bundled frontend file and SHA-256 digest against the
+     frontend embedded in the daemon, installs `ottod` into the app, and checks
+     both arm64 executables and the Info.plist. Neither job includes Kiri.
+   - The standalone Rust signer in `packaging/signer` keeps the archive format
+     and signed version comment compatible with existing installations.
+     Its tests use a disposable key and the installed updater verifier.
 3. **sign** runs in the GitHub Environment `release`. It waits for your approval
    and is the only job that sees the secrets. Its token is read-only.
-   - It installs the signer before any secret is on the runner. It imports the
+   - It builds the signer with Cargo’s locked dependencies before loading any keys. It imports the
      Developer ID `.p12` into a throwaway keychain.
    - `release-artifacts.sh bundle`
      ([source](../packaging/release-artifacts.sh)):
@@ -138,17 +142,19 @@ in his password manager. They never go into the repository.
      --key ~/otto-release/AuthKey_<KEY ID>.p8 --key-id <KEY ID> --issuer <ISSUER ID>
    ```
 
-3. **Update key** (minisign; Tauri asks for a password):
+3. **Update key** (the Minisign signer asks for a password)
 
    ```bash
-   npx --yes @tauri-apps/cli@2.12.6 signer generate -w ~/otto-release/otto-update.key
+   cargo run --locked --release --manifest-path packaging/signer/Cargo.toml -- generate ~/otto-release/otto-update.key
    ```
 
-   Without this key and its password no installed copy can ever update again;
-   it would need a manual DMG install.
+   Generate this pair only for a new distribution. An existing deployment must
+   retain the original update key and password. The release job maps the
+   existing GitHub secret names to `OTTO_UPDATE_PRIVATE_KEY` and
+   `OTTO_UPDATE_KEY_PASSWORD`. Losing the key requires a manual DMG install.
 
 4. **The public halves are in the repository**:
-   - `apps/desktop/src-tauri/tauri.conf.json` → `plugins.updater.pubkey` = the
+   - `apps/desktop/src-tauri/desktop.json` → `plugins.updater.pubkey` = the
      content of `~/otto-release/otto-update.key.pub`.
    - `apps/desktop/src-tauri/release-identity.json` → `"test": false`,
      `"signingIdentity"` = the certificate's full name,
@@ -287,8 +293,9 @@ Latest; every installed copy would update to it.
 ## Local build
 
 > The commands below use macOS (Apple Silicon or Intel), Rust stable, Node 26.13.0 or newer, Python 3.13, and a
-> one-time signing identity (`packaging/make-cert.sh`). The Tauri CLI is invoked
-> via `npx --yes @tauri-apps/cli@^2` — no global install needed.
+> one-time signing identity (`packaging/make-cert.sh`). The standalone Rune
+> workspace remains at `apps/desktop/src-tauri` for build path compatibility.
+> Its `desktop.json` specifies the version, app identifier, icon and minimum macOS version.
 
 ## 0. Pre-flight
 
@@ -296,7 +303,7 @@ Latest; every installed copy would update to it.
 - [ ] For a new version, update the three shipping version fields in
       `crates/ottod/Cargo.toml` (`[package].version`),
       `apps/desktop/src-tauri/Cargo.toml`, and
-      `apps/desktop/src-tauri/tauri.conf.json` (`version`).
+      `apps/desktop/src-tauri/desktop.json` (`version`).
       From the repository root, set `TAG` to the intended full tag including the
       leading `v`. Check the version, review the extracted notes and validate
       the signing configuration before packaging.
@@ -335,39 +342,42 @@ cd ui && npm ci && npm run check && cd ..
 # 1. Frontend → ui/dist
 cd ui && npm run build && cd ..
 
-# 2. Daemon (release)
-cargo build --release -p ottod --features embed-ui
+# 2. Use the same static OpenSSL archives as the macOS release job.
+export OPENSSL_DIR="$(brew --prefix openssl@3)"
+export OPENSSL_STATIC=1 OPENSSL_ROOT_DIR="$OPENSSL_DIR"
+cargo build --locked --release -p ottod --features embed-ui
 #   `embed-ui` bakes ui/dist into the binary so the daemon serves the SPA
 #   same-origin — https://<host>/ returns the app (hash-router deep links /
 #   refresh / back all resolve correctly). REQUIRED for remote / phone access
 #   over HTTP or a Cloudflare Tunnel; without it those requests get the
 #   "UI not embedded" placeholder while /api/v1/health still reports ok, so a
 #   redeploy that drops the feature breaks sharing with no obvious symptom.
-#   Drop the flag only for a local desktop-only build (the Tauri webview loads
-#   the frontend from the app bundle, not from the daemon).
+#   A desktop-only build can omit this flag. The Rune shell loads the
+#   frontend from Contents/Resources/ui inside the application bundle.
 #   Build order matters: step 1 (npm run build → ui/dist) MUST run first,
 #   because rust-embed reads ui/dist at compile time.
 #   See docs/remote-access-runbook.md for exposure (Cloudflare Tunnel) + PWA install.
 #   `packaging/deploy.sh` does all of this with embed-ui on by default.
 
-# 3. Bundle the daemon as the app's sidecar (Tauri externalBin).
-#    The filename MUST carry the host target triple.
-mkdir -p apps/desktop/src-tauri/binaries
-cp target/release/ottod \
-   apps/desktop/src-tauri/binaries/ottod-$(rustc -vV | sed -n 's/host: //p')
-
-# 4. Build the desktop app. `cargo-tauri` is not installed in this repo — invoke
-#    the Tauri CLI via npx. Omitting `--bundles` builds both the app and the dmg
-#    (the targets configured in tauri.conf.json); pass `--bundles app` for app only.
-cd apps/desktop/src-tauri && npx --yes @tauri-apps/cli@^2 build && cd -
-#   → apps/desktop/src-tauri/target/release/bundle/macos/Otto.app
-#   → apps/desktop/src-tauri/target/release/bundle/dmg/Otto_<version>_<arch>.dmg
+# 3. Build the Rune desktop executable and assemble the unsigned app.
+python3 packaging/build-desktop.py --profile release
+app=apps/desktop/src-tauri/target/release/bundle/macos/Otto.app
+python3 packaging/build-desktop.py --check-assembly "$app"
+plutil -lint "$app/Contents/Info.plist"
+for binary in otto-desktop ottod; do
+  deps="$(otool -L "$app/Contents/MacOS/$binary")" || exit 1
+  if printf '%s\n' "$deps" | grep -E '/opt/homebrew/|/usr/local/'; then
+    echo "$binary depends on a developer machine library" >&2
+    exit 1
+  fi
+done
 ```
 
-- [ ] `ui/dist` rebuilt
-- [ ] `ottod` release binary built
-- [ ] Sidecar copied to `binaries/ottod-<host-triple>` (e.g. `ottod-aarch64-apple-darwin`)
-- [ ] `Otto.app` produced under the bundle dir
+- [ ] Rebuild `ui/dist` before compiling `ottod`.
+- [ ] Confirm the app includes both executables and the frontend.
+- [ ] Verify both executables can load without Homebrew.
+- [ ] Check the version, identifier, icon, `otto://` handler and microphone
+      and speech usage descriptions in the assembled Info.plist.
 
 ## 3. Sign (macOS requires it)
 
@@ -398,8 +408,8 @@ packaging/sign.sh apps/desktop/src-tauri/target/release/bundle/macos/Otto.app ta
 
 ## 4. DMG
 
-`cargo tauri build` above already emits a `.dmg` (the `dmg` target is enabled in
-`tauri.conf.json`). To repackage a *signed* app into a DMG explicitly:
+Create the DMG from the signed app. The local deploy script runs this step
+when passed `--dmg`.
 
 ```bash
 packaging/dmg.sh apps/desktop/src-tauri/target/release/bundle/macos/Otto.app Otto.dmg

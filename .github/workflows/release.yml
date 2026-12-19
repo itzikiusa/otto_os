@@ -24,8 +24,8 @@ name: Release
 #
 # Every job refuses the TEST signing identity / TEST update key the repo
 # carries until the owner's real ones replace them. Actions are pinned to commit
-# SHAs; the sign job runs no code fetched at run time except the Tauri CLI from
-# packaging/signer's committed lockfile (integrity-checked, no install scripts).
+# SHAs. The isolated archive signer builds from its own committed Cargo
+# lockfile before this job receives signing credentials.
 # Kiri is not embedded, as in a default deploy.sh build: the containers runtime
 # is not shipped.
 
@@ -181,11 +181,10 @@ jobs:
           path: target/dist/ottod
           retention-days: 1
 
-  # Runs in parallel with build-ottod so the Tauri compile is 100% hidden behind
-  # ottod. Bundles Otto.app with a temporary placeholder sidecar, removes the
-  # placeholder, and hands the app skeleton to `build` to drop in the real ottod.
+  # Compile Rune in parallel with ottod. This shell artifact carries the real
+  # frontend. The assembly job adds the independently built daemon.
   build-app:
-    name: Build desktop shell (Tauri, arm64)
+    name: Build desktop shell (Rune, arm64)
     runs-on: macos-latest # Apple Silicon
     timeout-minutes: 60
     permissions:
@@ -222,8 +221,14 @@ jobs:
       - name: Build UI
         run: cd ui && npm ci && npm run build && rm -rf dist/.vite
 
-      - name: Fingerprint the embedded UI
-        run: python3 packaging/release-ui.py record ui/dist "$RUNNER_TEMP/app.json"
+      - name: Build desktop app (Rune)
+        # Only this distribution build participates in automatic updates.
+        env:
+          OTTO_UPDATE_CHANNEL: release
+        run: python3 packaging/build-desktop.py --profile dist --shell-only
+
+      - name: Fingerprint the bundled UI
+        run: python3 packaging/release-ui.py record apps/desktop/src-tauri/target/dist/bundle/macos/Otto.app/Contents/Resources/ui "$RUNNER_TEMP/app.json"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -231,25 +236,6 @@ jobs:
           path: ${{ runner.temp }}/app.json
           retention-days: 1
           if-no-files-found: error
-
-      - name: Stage placeholder sidecar for Tauri bundle layout
-        run: |
-          triple=$(rustc -vV | sed -n 's/host: //p')
-          mkdir -p apps/desktop/src-tauri/binaries
-          printf '#!/bin/sh\nexit 1\n' > "apps/desktop/src-tauri/binaries/ottod-${triple}"
-          chmod +x "apps/desktop/src-tauri/binaries/ottod-${triple}"
-
-      # App only: the sign job signs it and makes the DMG from the signed app.
-      - name: Build desktop app (Tauri)
-        working-directory: apps/desktop/src-tauri
-        # Bakes in the release channel (updater/mod.rs `channel()`): only a
-        # build made here installs updates; deploy.sh and source builds never do.
-        env:
-          OTTO_UPDATE_CHANNEL: release
-        run: |
-          npm ci --ignore-scripts --prefix ../../../packaging/signer
-          ../../../packaging/signer/node_modules/.bin/tauri build --bundles app -- --profile dist
-          rm -f target/dist/bundle/macos/Otto.app/Contents/MacOS/ottod
 
       - name: Pack app skeleton
         run: tar -czf "$RUNNER_TEMP/otto-app-skeleton.tar.gz" -C apps/desktop/src-tauri/target/dist/bundle/macos Otto.app
@@ -280,7 +266,8 @@ jobs:
             /packaging/
             /crates/ottod/Cargo.toml
             /apps/desktop/src-tauri/Cargo.toml
-            /apps/desktop/src-tauri/tauri.conf.json
+            /apps/desktop/src-tauri/desktop.json
+            /apps/desktop/src-tauri/Info.plist
             /apps/desktop/src-tauri/release-identity.json
 
       - name: Release config is not the TEST one
@@ -321,7 +308,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/stage"
           tar -xzf "$RUNNER_TEMP/skeleton/otto-app-skeleton.tar.gz" -C "$RUNNER_TEMP/stage"
           install -m 0755 "$RUNNER_TEMP/ottod/ottod" "$RUNNER_TEMP/stage/Otto.app/Contents/MacOS/ottod"
-          file "$RUNNER_TEMP/stage/Otto.app/Contents/MacOS/ottod" | grep -q "Mach-O 64-bit"
+          python3 packaging/build-desktop.py --check-assembly "$RUNNER_TEMP/stage/Otto.app"
           tar -czf "$RUNNER_TEMP/otto-unsigned.tar.gz" -C "$RUNNER_TEMP/stage" Otto.app
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -355,9 +342,11 @@ jobs:
       - name: Release config is not the TEST one
         run: python3 packaging/release-manifest.py check-release-config
 
-      # Before any secret is on this runner. The image's own node runs it.
-      - name: Install the signer (committed lockfile, no install scripts)
-        run: npm ci --ignore-scripts --prefix packaging/signer
+      - name: Build and verify the isolated archive signer before loading keys
+        working-directory: packaging/signer
+        run: |
+          cargo test --locked --release --target-dir target
+          cargo build --locked --release --target-dir target
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -410,8 +399,8 @@ jobs:
 
       - name: Sign the update, latest.json
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          OTTO_UPDATE_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          OTTO_UPDATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           packaging/release-artifacts.sh update "$VERSION" "$RUNNER_TEMP/dist" \
             "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"

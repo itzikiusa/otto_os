@@ -147,7 +147,11 @@ fn main() -> ExitCode {
     if let Ok(exe) = std::env::current_exe() {
         otto_server::register_api_script_host(exe);
     }
-    augment_path();
+    // Test harnesses put isolated stand-ins first. A user-local bin
+    // discovered here must never displace them.
+    if !otto_core::e2e::isolated() {
+        augment_path();
+    }
 
     let cfg = Config::load();
     // Hold ownership through runtime shutdown too: a blocking task can outlive
@@ -915,7 +919,7 @@ fn serve_alt_loopback(
 ) -> tokio::task::JoinHandle<()> {
     // Advertised as `localhost`, not `[::1]`: a distinct pool key from
     // `127.0.0.1` either way, CSP host-sources cannot express IPv6
-    // literals (the Tauri CSP already allows `localhost:7700`), and with
+    // literals (the desktop CSP already allows `localhost:7700`), and with
     // BOTH loopback addresses held by this process `localhost` reaches
     // this daemon whichever one the resolver picks.
     let base = format!("http://localhost:{port}");

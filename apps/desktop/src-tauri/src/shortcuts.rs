@@ -17,12 +17,29 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Mutex;
 
+use crate::native::AppHandle;
+use global_hotkey::{
+    hotkey::HotKey as Shortcut, GlobalHotKeyEvent, GlobalHotKeyManager,
+    HotKeyState as ShortcutState,
+};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+thread_local! {static KEYS:std::cell::OnceCell<GlobalHotKeyManager>=const{std::cell::OnceCell::new()};}
+fn change(shortcut: Shortcut, enable: bool) -> Result<(), String> {
+    crate::native::on_main(|| {
+        KEYS.with(|keys| {
+            let manager = keys.get().ok_or("Global shortcuts unavailable")?;
+            if enable {
+                manager.register(shortcut)
+            } else {
+                manager.unregister(shortcut)
+            }
+            .map_err(|e| e.to_string())
+        })
+    })
+}
 
 /// One registrable chord.
 pub struct Spec {
@@ -96,18 +113,20 @@ fn with_live<R>(f: impl FnOnce(&mut Live) -> R) -> R {
     f(guard.get_or_insert_with(Live::default))
 }
 
-fn config_dir(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_config_dir().ok()
+fn load_config(app: &AppHandle) -> Config {
+    app.app_data_dir()
+        .and_then(|dir| read_config(&dir))
+        .unwrap_or_default()
 }
 
-fn load_config(app: &AppHandle) -> Config {
-    let Some(dir) = config_dir(app) else {
-        return Config::default();
+fn read_config(dir: &Path) -> Result<Config, String> {
+    let mut cfg: Config = match fs::read(dir.join("shortcuts.json")) {
+        Ok(raw) => {
+            serde_json::from_slice(&raw).map_err(|e| format!("Cannot read shortcuts.json: {e}"))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        Err(e) => return Err(format!("Cannot open shortcuts.json: {e}")),
     };
-    let mut cfg: Config = fs::read(dir.join("shortcuts.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default();
     if !cfg.shortcuts.contains_key("snip") {
         let legacy = fs::read(dir.join("snip.json"))
             .ok()
@@ -117,17 +136,7 @@ fn load_config(app: &AppHandle) -> Config {
             cfg.shortcuts.insert("snip".into(), accel);
         }
     }
-    cfg
-}
-
-/// Atomic write (`create_new` sibling temp + `sync_all` + `rename`) — a crash
-/// mid-write must not lose every chord.
-fn save_config(app: &AppHandle, cfg: &Config) {
-    let Some(dir) = config_dir(app) else { return };
-    let path = dir.join("shortcuts.json");
-    if let Err(e) = crate::fs_atomic::write_atomic_json_pretty(&path, cfg, None) {
-        eprintln!("shortcuts: save failed: {e}");
-    }
+    Ok(cfg)
 }
 
 /// The accelerator an id should hold: the user's override, else the default.
@@ -164,7 +173,10 @@ fn parse(accel: &str) -> Result<Shortcut, String> {
 /// (Re)bind `id` to `accel` with the OS. Empty `accel` = disable. Only this
 /// id's previous chord is released; a failed new registration re-arms the old
 /// one so a typo in Settings never leaves the feature without its chord.
-pub fn register(app: &AppHandle, id: &str, accel: &str) -> Result<(), String> {
+pub fn register(_: &AppHandle, id: &str, accel: &str) -> Result<(), String> {
+    crate::native::on_main(|| bind(id, accel))
+}
+fn bind(id: &str, accel: &str) -> Result<(), String> {
     let spec = spec(id).ok_or_else(|| format!("unknown shortcut id {id:?}"))?;
     let id: &'static str = spec.id;
     let next = if accel.trim().is_empty() {
@@ -188,7 +200,6 @@ pub fn register(app: &AppHandle, id: &str, accel: &str) -> Result<(), String> {
         }
     }
 
-    let gs = app.global_shortcut();
     let prev = with_live(|l| l.active.remove(id));
     if let Some(p) = prev {
         if Some(p) == next {
@@ -199,7 +210,12 @@ pub fn register(app: &AppHandle, id: &str, accel: &str) -> Result<(), String> {
             });
             return Ok(());
         }
-        let _ = gs.unregister(p);
+        if let Err(e) = change(p, false) {
+            with_live(|l| {
+                l.active.insert(id, p);
+            });
+            return Err(format!("Could not release the previous shortcut: {e}"));
+        }
     }
     let Some(sc) = next else {
         with_live(|l| {
@@ -208,7 +224,7 @@ pub fn register(app: &AppHandle, id: &str, accel: &str) -> Result<(), String> {
         return Ok(());
     };
 
-    let result = gs.on_shortcut(sc, move |app, _sc, event| dispatch(app, id, event.state()));
+    let result = change(sc, true);
     match result {
         Ok(()) => {
             with_live(|l| {
@@ -220,10 +236,7 @@ pub fn register(app: &AppHandle, id: &str, accel: &str) -> Result<(), String> {
         Err(e) => {
             let msg = format!("could not register {accel:?}: {e}");
             if let Some(p) = prev {
-                if gs
-                    .on_shortcut(p, move |app, _sc, event| dispatch(app, id, event.state()))
-                    .is_ok()
-                {
+                if change(p, true).is_ok() {
                     with_live(|l| {
                         l.active.insert(id, p);
                     });
@@ -245,6 +258,23 @@ fn spec_label(id: &str) -> &'static str {
 /// app holding a chord only disables that one feature's global trigger (the
 /// in-app triggers still work) and the error shows in `shortcuts_list`.
 pub fn init(app: &AppHandle) {
+    KEYS.with(|keys| {
+        if let Ok(manager) = GlobalHotKeyManager::new() {
+            let _ = keys.set(manager);
+        }
+    });
+    let owner = app.clone();
+    GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+        let id = with_live(|l| {
+            l.active
+                .iter()
+                .find(|(_, k)| k.id() == e.id())
+                .map(|(&id, _)| id)
+        });
+        if let Some(id) = id {
+            crate::panic_guard::guard("shortcut", || dispatch(&owner, id, e.state()));
+        }
+    }));
     for s in SPECS {
         let accel = accel_for(app, s.id);
         if let Err(e) = register(app, s.id, &accel) {
@@ -256,11 +286,38 @@ pub fn init(app: &AppHandle) {
 /// Persist + arm a new chord for `id` (register first: nothing is saved
 /// unless the OS accepted it).
 pub fn set(app: &AppHandle, id: &str, accel: &str) -> Result<(), String> {
-    register(app, id, accel)?;
-    let mut cfg = load_config(app);
-    cfg.shortcuts
-        .insert(id.to_string(), accel.trim().to_string());
-    save_config(app, &cfg);
+    update_at(&app.app_data_dir()?, id, accel, |value| {
+        register(app, id, value)
+    })
+}
+
+fn update_at(
+    dir: &Path,
+    id: &str,
+    accel: &str,
+    mut apply: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    // The bridge orders requests within each view. Different settings windows
+    // and the snip editor still share one file. Only IPC workers take this
+    // lock, never the main-queue callbacks that register and fire shortcuts.
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _guard = WRITER.lock().unwrap_or_else(|p| p.into_inner());
+    let s = spec(id).ok_or_else(|| format!("unknown shortcut id {id:?}"))?;
+    let mut cfg = read_config(dir)?;
+    let accel = accel.trim();
+    apply(accel)?;
+    let prior = cfg.shortcuts.insert(id.to_string(), accel.to_string());
+    if let Err(e) =
+        crate::fs_atomic::write_atomic_json_pretty(&dir.join("shortcuts.json"), &cfg, None)
+    {
+        let reason = format!("Could not save shortcut: {e}");
+        if let Err(restore) = apply(prior.as_deref().unwrap_or(s.default)) {
+            return Err(format!(
+                "{reason}. Could not restore the previous shortcut: {restore}"
+            ));
+        }
+        return Err(reason);
+    }
     Ok(())
 }
 
@@ -278,7 +335,6 @@ pub struct ShortcutInfo {
     pub error: Option<String>,
 }
 
-#[tauri::command]
 pub fn shortcuts_list(app: AppHandle) -> Vec<ShortcutInfo> {
     SPECS
         .iter()
@@ -297,13 +353,11 @@ pub fn shortcuts_list(app: AppHandle) -> Vec<ShortcutInfo> {
         .collect()
 }
 
-#[tauri::command]
 pub fn shortcuts_set(app: AppHandle, id: String, accel: String) -> Result<(), String> {
     set(&app, &id, &accel)
 }
 
 /// Back to the built-in default for `id`.
-#[tauri::command]
 pub fn shortcuts_reset(app: AppHandle, id: String) -> Result<(), String> {
     let s = spec(&id).ok_or_else(|| format!("unknown shortcut id {id:?}"))?;
     set(&app, s.id, s.default)
@@ -312,6 +366,54 @@ pub fn shortcuts_reset(app: AppHandle, id: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_windows_update_the_same_file_without_losing_other_shortcuts() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("snip.json"), br#"{"shortcut":"Control+KeyS"}"#).unwrap();
+        std::thread::scope(|scope| {
+            for id in ["assistant", "keep-awake", "clipboard"] {
+                let dir = &dir;
+                scope.spawn(move || {
+                    update_at(dir, id, "", |_| {
+                        std::thread::yield_now();
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let cfg = read_config(&dir).unwrap();
+        assert_eq!(cfg.shortcuts.len(), 4);
+        assert_eq!(cfg.shortcuts["snip"], "Control+KeyS");
+        assert_eq!(cfg.shortcuts["assistant"], "");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_error_restores_previous_binding_and_bad_config_is_preserved() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("shortcuts.json");
+        fs::write(&file, b"invalid").unwrap();
+        assert!(update_at(&dir, "snip", "", |_| panic!("must not bind")).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"invalid");
+        fs::write(&file, br#"{"shortcuts":{"snip":"Control+KeyT"}}"#).unwrap();
+        let mut calls = vec![];
+        let result = update_at(&dir, "snip", "", |accel| {
+            calls.push(accel.to_string());
+            if calls.len() == 1 {
+                // A directory cannot be atomically replaced with a file.
+                fs::rename(&file, dir.join("old.json")).unwrap();
+                fs::create_dir(&file).unwrap();
+            }
+            Ok(())
+        });
+        assert!(result.unwrap_err().contains("Could not save"));
+        assert_eq!(calls, ["", "Control+KeyT"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn specs_have_unique_ids_and_parseable_defaults() {

@@ -520,7 +520,7 @@ impl Drop for Kit {
     }
 }
 
-/// A TEST minisign key pair and a signer that writes Tauri's `.sig` format
+/// A TEST minisign key pair and a signer that writes the installed `.sig` format
 /// (base64 of the minisign text, trusted comment binding `version:`).
 pub struct Minisign {
     kp: minisign::KeyPair,

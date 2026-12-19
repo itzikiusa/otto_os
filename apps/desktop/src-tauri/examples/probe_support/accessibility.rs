@@ -4,13 +4,13 @@
 //! an unavailable tree is an explicit failure, never a DOM-based substitute.
 use objc2::{msg_send, runtime::AnyObject, sel};
 use objc2_foundation::NSString;
+use otto_desktop::native::Webview;
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     panic::AssertUnwindSafe,
     time::{Duration, Instant},
 };
-use tauri::Webview;
 
 const MAX_NODES: usize = 1024;
 const MAX_DEPTH: usize = 32;

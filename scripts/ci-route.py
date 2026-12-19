@@ -14,7 +14,7 @@ Outputs:
   plugin  The Team Performance plugin suites (examples/plugins/
           team-performance), which also read ui/src/lib/tokens.css.
   daemon  macOS daemon crates (macos.yml): anything outside apps/desktop/.
-  desktop macOS Tauri app, its embedded preview, or macos.yml itself.
+  desktop macOS Rune app, its embedded UI inputs, or macos.yml itself.
   db_ui   The route-mocked DB Explorer specs in the E2E gate (ui/e2e/gate-specs.ts
           DB_PR_SPECS): the DB module, its stores and helpers, or a DB spec.
 
@@ -31,12 +31,12 @@ import re
 import sys
 
 # Paths that can never change what the Rust jobs build or test.
-# Note: ui/src/lib/{sidebar.ts,sidePane.ts,uiCommands*} are mirrored by
-# otto-mcp guard tests (mirroring GUARD_INPUTS in scripts/check.sh), so edits
+# UI page ids and commands are mirrored by otto-mcp and otto-telemetry
+# guard tests (mirroring GUARD_INPUTS in scripts/check.sh), so edits
 # there MUST still run the Rust jobs on PRs.
 NOT_RUST = re.compile(
     r"^(?:"
-    r"ui/(?!src/lib/(?:sidebar\.ts|sidePane\.ts|uiCommands(?:/|\.|$)))"
+    r"ui/(?!src/plugins/|src/lib/(?:sidebar\.ts|sidePane\.ts|uiCommands(?:/|\.|$)))"
     r"|examples/|marketing/|apps/desktop/|dev/|packaging/|forge/"
     r"|docs/(?!contracts/)"  # docs/contracts/ui-commands.json is include_str!'d
     r"|\.github/(?!workflows/ci\.yml$)"
@@ -51,7 +51,9 @@ PLUGIN = re.compile(
     r"^(?:examples/plugins/team-performance/|ui/src/lib/tokens\.css$"
     r"|ui/package(?:-lock)?\.json$|\.github/workflows/ci\.yml$)"
 )
-DESKTOP = re.compile(r"^(?:apps/desktop/|ui/public/file-preview\.html$|\.github/workflows/macos\.yml$)")
+DESKTOP = re.compile(
+    r"^(?:apps/desktop/|ui/public/(?:file-preview\.html|room-recap-worklet\.js)$|\.github/workflows/macos\.yml$)"
+)
 DB_UI = re.compile(
     r"^ui/(?:src/modules/database/|src/lib/database/|src/lib/stores/database/"
     r"|e2e/(?:desktop-)?db-|e2e/gate-specs\.ts$)"

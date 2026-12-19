@@ -119,19 +119,18 @@ parameters service (not env vars). When a story introduces configurable behavior
 
 ---
 
-## Desktop (Tauri / Rust + Svelte)
+## Desktop (Rune, Rust and Svelte)
 
-Otto's desktop app is a Tauri application. Stories touching the app involve:
+The desktop entry point is `apps/desktop/src-tauri/src/lib.rs`. Rune hosts the
+shared Svelte application under `ui/src/` in a native view. AppKit and WebKit
+objects stay on the main thread. The HTTP and WebSocket daemon has a separate
+API and owns the user’s sessions and persistent state.
 
-- **Rust backend**: `src-tauri/src/` — Tauri commands registered with `#[tauri::command]`,
-  invoked from the frontend via `invoke()`
-- **Svelte frontend**: `apps/desktop/src/` — Svelte components, stores, routes
-- **IPC boundary**: any new command added to Rust must be declared in `invoke_handler`
-  registration (`main.rs` or `lib.rs`) and typed on the frontend side
-- **State**: Tauri `State<>` managed objects are singletons per app instance; concurrent
-  access from multiple commands needs interior mutability (`Mutex`, `RwLock`)
+For a desktop command, check the following.
 
-When a story adds a new Tauri command, check:
-1. Is it registered in the `invoke_handler`?
-2. Is there a matching TypeScript type / wrapper on the frontend?
-3. Does it need to be exposed in tests (unit or integration)?
+1. Confirm its registration and caller restrictions in `src/native/bridge.rs`
+   within the desktop crate.
+2. Match its named arguments in `docs/contracts/desktop.md` and the TypeScript
+   caller or helper under `ui/src/lib/native/`.
+3. Cover the desktop and browser paths, including cancellation, view ownership
+   and the effect of closing a window during the operation.

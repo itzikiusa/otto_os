@@ -3,8 +3,7 @@
 //! `X-Frame-Options` / CSP `frame-ancestors` and can load `http://localhost`, so
 //! it behaves like a normal browser. The SPA owns the tab strip and drives each
 //! tab's webview through these commands, keeping the ACTIVE tab's bounds in sync
-//! with the panel rect and hiding the rest. Requires Tauri's `unstable`
-//! multiwebview feature.
+//! with the panel rect and hiding the rest. The views are Wry children of the workspace.
 //!
 //! Each tab webview is labelled `otto-browser-<tabId>` where `<tabId>` is an
 //! opaque id minted by the SPA.
@@ -25,14 +24,14 @@
 //!     source; `catch_unwind` below is belt-and-suspenders for any other wry
 //!     panic so it degrades to a no-op instead of crashing the app.
 
+use crate::native::{LogicalPosition, LogicalSize, WebviewUrl};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, OnceLock};
-use tauri::webview::{NewWindowFeatures, NewWindowResponse};
-use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl};
+use wry::{NewWindowFeatures, NewWindowResponse};
 
-/// Label prefix for every browser-tab webview (`otto-browser-<window>-<tabId>`).
-const PREFIX: &str = "otto-browser-";
+/// Labels length-prefix the window id so that tab ids can contain hyphens.
+pub(crate) const PREFIX: &str = "otto-browser-";
 
 /// Emitted (payload = requested URL) when a tab asks to open a new window.
 const NEW_TAB_EVENT: &str = "otto://browser-new-tab";
@@ -70,10 +69,10 @@ fn macos_major(plist: &str) -> Option<u32> {
 }
 
 /// `builder` on the browser's own data store, where macOS has one.
-fn with_browser_store<R: tauri::Runtime>(
-    builder: tauri::webview::WebviewBuilder<R>,
-) -> tauri::webview::WebviewBuilder<R> {
-    if own_data_store() {
+fn with_browser_store(builder: crate::native::WebviewBuilder) -> crate::native::WebviewBuilder {
+    if crate::native::probe::MODE.get().is_some() {
+        builder.incognito(true)
+    } else if own_data_store() {
         builder.profile_identifier(BROWSER_DATA_STORE)
     } else {
         builder
@@ -84,7 +83,7 @@ fn with_browser_store<R: tauri::Runtime>(
 /// else (`file:`, `tauri:`, `asset:`, custom app schemes, `javascript:`…) is
 /// refused — a tab must never become a way to read local files or reach an
 /// app-internal / OS URL handler.
-fn allowed_tab_url(u: &tauri::Url) -> bool {
+fn allowed_tab_url(u: &crate::native::Url) -> bool {
     match u.scheme() {
         "http" | "https" => true,
         "about" => u.as_str() == "about:blank",
@@ -105,11 +104,23 @@ fn shown_urls() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
 }
 
 /// Record (`Some`) or forget (`None`) what webview `lbl` shows.
-fn set_shown(lbl: &str, url: Option<&tauri::Url>) {
+fn set_shown(lbl: &str, url: Option<&crate::native::Url>) {
     match url {
         Some(u) => shown_urls().insert(lbl.to_string(), u.to_string()),
         None => shown_urls().remove(lbl),
     };
+}
+
+/// A tab can also disappear when the owning window is destroyed without
+/// receiving a browser_close command from the SPA.
+pub(crate) fn closed_view(lbl: &str) {
+    if lbl.starts_with(PREFIX) {
+        set_shown(lbl, None);
+    }
+}
+
+pub(crate) fn has_tab(lbl: &str) -> bool {
+    shown_urls().contains_key(lbl)
 }
 
 /// Whether `browser_open` must navigate webview `lbl` to `url` — not when it
@@ -117,12 +128,12 @@ fn set_shown(lbl: &str, url: Option<&tauri::Url>) {
 /// `https://a.example/` are the same page). A re-mounted Browser view
 /// re-opening its tab must not reload the page and lose its scroll, form and
 /// app state; an explicit reload is `browser_reload`.
-fn needs_navigation(lbl: &str, url: &tauri::Url) -> bool {
+fn needs_navigation(lbl: &str, url: &crate::native::Url) -> bool {
     shown_urls().get(lbl).map(String::as_str) != Some(url.as_str())
 }
 
-fn parse_url(url: &str) -> Result<tauri::Url, String> {
-    let u: tauri::Url = url.parse().map_err(|e| format!("bad url '{url}': {e}"))?;
+fn parse_url(url: &str) -> Result<crate::native::Url, String> {
+    let u: crate::native::Url = url.parse().map_err(|e| format!("bad url '{url}': {e}"))?;
     if !allowed_tab_url(&u) {
         return Err(format!(
             "unsupported url scheme '{}:' (http/https only)",
@@ -135,11 +146,10 @@ fn parse_url(url: &str) -> Result<tauri::Url, String> {
 /// Open (or reposition + show, navigating only when it shows another URL —
 /// see [`needs_navigation`]) the webview for tab `id` at the given panel rect. Coordinates are logical (CSS) pixels relative to the
 /// window's top-left, matching `getBoundingClientRect()` in the SPA.
-#[tauri::command]
-#[allow(clippy::too_many_arguments)] // tauri command: flat invoke args (id + url + rect)
+#[allow(clippy::too_many_arguments)] // native command: flat invoke args (id + url + rect)
 pub fn browser_open(
-    app: tauri::AppHandle,
-    window: tauri::Window,
+    app: crate::native::AppHandle,
+    window: crate::native::Window,
     id: String,
     url: String,
     x: f64,
@@ -176,21 +186,21 @@ pub fn browser_open(
     let app_new = app.clone();
     let lbl_seen = lbl.clone();
     set_shown(&lbl, Some(&parsed));
-    let builder = tauri::webview::WebviewBuilder::new(&lbl, WebviewUrl::External(parsed));
+    let builder = crate::native::WebviewBuilder::new(&lbl, WebviewUrl::External(parsed));
     let builder = with_browser_store(builder)
         .transparent(false)
         // Track in-page navigation for the address bar (never calls url()).
         .on_navigation(allowed_tab_url)
-        .on_page_load(move |_, payload| {
-            if payload.event() == tauri::webview::PageLoadEvent::Finished {
-                let u = payload.url();
+        .on_page_load(move |event, url| {
+            if matches!(event, wry::PageLoadEvent::Finished) {
+                let u = url;
                 set_shown(&lbl_seen, Some(u));
                 let _ =
                     app_nav.emit_to(lbl_nav.as_str(), URL_EVENT, (id_nav.clone(), u.to_string()));
             }
         })
         // Deny OS popups; ask the SPA to open a real in-app tab instead.
-        .on_new_window(move |u: tauri::Url, _features: NewWindowFeatures| {
+        .on_new_window(move |u: crate::native::Url, _features: NewWindowFeatures| {
             if allowed_tab_url(&u) {
                 let _ = app_new.emit_to(win_label.as_str(), NEW_TAB_EVENT, u.to_string());
             }
@@ -210,10 +220,9 @@ pub fn browser_open(
 }
 
 /// Reposition/resize tab `id`'s webview to track the panel.
-#[tauri::command]
 pub fn browser_bounds(
-    app: tauri::AppHandle,
-    window: tauri::Window,
+    app: crate::native::AppHandle,
+    window: crate::native::Window,
     id: String,
     x: f64,
     y: f64,
@@ -233,23 +242,31 @@ pub fn browser_bounds(
 /// overlay-injection bridge (marks/notes over a live page) — the promise
 /// resolves once WebKit's `evaluateJavaScript` completion handler fires, so a
 /// caller can `await` a value straight out of the page.
-#[tauri::command]
 pub async fn browser_eval(
-    app: tauri::AppHandle,
-    window: tauri::Window,
+    app: crate::native::AppHandle,
+    caller: &crate::native::Document,
     id: String,
     js: String,
 ) -> Result<String, String> {
-    let Some(wv) = app.get_webview(&label(window.label(), &id)) else {
-        return Err(format!("no live webview for tab {id}"));
-    };
+    let wv = caller.with_window(|window| {
+        app.get_webview(&label(window.label(), &id))
+            .ok_or_else(|| format!("no live webview for tab {id}"))
+    })?;
+    // A new tab can receive its first overlay request before WebKit has
+    // committed a document. Do not lose the callback or replay the script.
+    let deadline = tokio::time::Instant::now() + EVAL_TIMEOUT;
+    tokio::time::timeout_at(deadline, wv.first_commit())
+        .await
+        .map_err(|_| "The browser tab has not loaded yet.".to_owned())??;
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     let tx = std::sync::Mutex::new(Some(tx));
     let dispatch = catch_unwind(AssertUnwindSafe(|| {
-        wv.eval_with_callback(js, move |result: String| {
-            if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = tx.send(result);
-            }
+        caller.with_window(|_| {
+            wv.eval_with_callback(js, move |result: String| {
+                if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send(result);
+                }
+            })
         })
     }));
     match dispatch {
@@ -257,7 +274,11 @@ pub async fn browser_eval(
         Ok(Err(e)) => return Err(e.to_string()),
         Err(_) => return Err("browser webview panicked while evaluating".into()),
     }
-    await_eval_result(rx, EVAL_TIMEOUT).await
+    await_eval_result(
+        rx,
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .await
 }
 
 /// How long an eval may take before the call gives up. WebKit only fires the
@@ -278,10 +299,9 @@ async fn await_eval_result(
 }
 
 /// Navigate tab `id`'s webview to a new URL.
-#[tauri::command]
 pub fn browser_navigate(
-    app: tauri::AppHandle,
-    window: tauri::Window,
+    app: crate::native::AppHandle,
+    window: crate::native::Window,
     id: String,
     url: String,
 ) -> Result<(), String> {
@@ -297,8 +317,7 @@ pub fn browser_navigate(
 }
 
 /// Reload tab `id`'s current page.
-#[tauri::command]
-pub fn browser_reload(app: tauri::AppHandle, window: tauri::Window, id: String) {
+pub fn browser_reload(app: crate::native::AppHandle, window: crate::native::Window, id: String) {
     if let Some(wv) = app.get_webview(&label(window.label(), &id)) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _ = wv.eval("location.reload()");
@@ -306,8 +325,7 @@ pub fn browser_reload(app: tauri::AppHandle, window: tauri::Window, id: String) 
     }
 }
 
-#[tauri::command]
-pub fn browser_show(app: tauri::AppHandle, window: tauri::Window, id: String) {
+pub fn browser_show(app: crate::native::AppHandle, window: crate::native::Window, id: String) {
     if let Some(wv) = app.get_webview(&label(window.label(), &id)) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _ = wv.show();
@@ -315,8 +333,7 @@ pub fn browser_show(app: tauri::AppHandle, window: tauri::Window, id: String) {
     }
 }
 
-#[tauri::command]
-pub fn browser_hide(app: tauri::AppHandle, window: tauri::Window, id: String) {
+pub fn browser_hide(app: crate::native::AppHandle, window: crate::native::Window, id: String) {
     if let Some(wv) = app.get_webview(&label(window.label(), &id)) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _ = wv.hide();
@@ -328,20 +345,17 @@ pub fn browser_hide(app: tauri::AppHandle, window: tauri::Window, id: String) {
 /// overlay (palette, modal, context menu) opens over the panel, or when the
 /// Browser tab isn't visible. Scoped per window so window A's palette doesn't
 /// blank window B's browser.
-#[tauri::command]
-pub fn browser_hide_all(app: tauri::AppHandle, window: tauri::Window) {
+pub fn browser_hide_all(app: crate::native::AppHandle, window: crate::native::Window) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         for (lbl, wv) in app.webviews() {
-            if lbl.starts_with(PREFIX) && wv.window().label() == window.label() {
+            if lbl.starts_with(PREFIX) && wv.window() == window {
                 let _ = wv.hide();
             }
         }
     }));
 }
 
-#[tauri::command]
-pub fn browser_close(app: tauri::AppHandle, window: tauri::Window, id: String) {
-    set_shown(&label(window.label(), &id), None);
+pub fn browser_close(app: crate::native::AppHandle, window: crate::native::Window, id: String) {
     if let Some(wv) = app.get_webview(&label(window.label(), &id)) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _ = wv.close();
@@ -350,13 +364,12 @@ pub fn browser_close(app: tauri::AppHandle, window: tauri::Window, id: String) {
 }
 
 /// Toggle the web inspector (DevTools — console, network, elements, …) for tab
-/// `id`, opened **DETACHED** (its own window). Tauri's `open_devtools()` shows it
+/// `id`, opened **DETACHED** (its own window). Wry’s `open_devtools()` shows it
 /// docked, which resizes the in-panel child webview to make room — that fought
 /// our bounds-sync (constant flicker) and made the webview spread over the
 /// session. Detaching pops the inspector into a separate window, so the panel
-/// webview is never touched. Enabled in release via the tauri `devtools` feature.
-#[tauri::command]
-pub fn browser_devtools(app: tauri::AppHandle, window: tauri::Window, id: String) {
+/// webview is never touched. Enabled in release via the Wry `devtools` feature.
+pub fn browser_devtools(app: crate::native::AppHandle, window: crate::native::Window, id: String) {
     let Some(wv) = app.get_webview(&label(window.label(), &id)) else {
         return;
     };
@@ -392,12 +405,10 @@ pub fn browser_devtools(app: tauri::AppHandle, window: tauri::Window, id: String
 
 /// Close (destroy) the invoking window's browser-tab webviews — used when the
 /// panel unmounts (per-window, same scoping rationale as `browser_hide_all`).
-#[tauri::command]
-pub fn browser_close_all(app: tauri::AppHandle, window: tauri::Window) {
+pub fn browser_close_all(app: crate::native::AppHandle, window: crate::native::Window) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         for (lbl, wv) in app.webviews() {
-            if lbl.starts_with(PREFIX) && wv.window().label() == window.label() {
-                set_shown(&lbl, None);
+            if lbl.starts_with(PREFIX) && wv.window() == window {
                 let _ = wv.close();
             }
         }
@@ -410,8 +421,10 @@ pub fn browser_close_all(app: tauri::AppHandle, window: tauri::Window) {
 /// touched; on macOS before 14 (no separate store) this is refused instead.
 /// WebKit clears asynchronously; a page already loaded keeps its in-memory
 /// state until it reloads.
-#[tauri::command]
-pub fn browser_clear_data(app: tauri::AppHandle, window: tauri::Window) -> Result<(), String> {
+pub fn browser_clear_data(
+    app: crate::native::AppHandle,
+    window: crate::native::Window,
+) -> Result<(), String> {
     if !own_data_store() {
         return Err(
             "Clearing browsing data needs macOS 14 or later — before it the browser \
@@ -430,8 +443,8 @@ pub fn browser_clear_data(app: tauri::AppHandle, window: tauri::Window) -> Resul
             .map_err(|e| e.to_string());
     }
     // No tab open: a hidden blank webview on the same store does it, then goes.
-    let blank = tauri::Url::parse("about:blank").map_err(|e| e.to_string())?;
-    let builder = with_browser_store(tauri::webview::WebviewBuilder::new(
+    let blank = crate::native::Url::parse("about:blank").map_err(|e| e.to_string())?;
+    let builder = with_browser_store(crate::native::WebviewBuilder::new(
         CLEAR_LABEL,
         WebviewUrl::External(blank),
     ));
@@ -445,7 +458,7 @@ pub fn browser_clear_data(app: tauri::AppHandle, window: tauri::Window) -> Resul
     let _ = wv.hide();
     let cleared = wv.clear_all_browsing_data().map_err(|e| e.to_string());
     // Let WebKit's removal start before the webview goes.
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         let _ = wv.close();
     });

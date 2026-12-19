@@ -13,7 +13,7 @@ Guards:
                      Workflow, MCP, Session, and DB-history queries — failing
                      on any unallowlisted `SCAN` or `TEMP B-TREE`.
   * static-ratchets  Cross-stack constant & structural ratchets across the
-                     macOS Tauri supervisor (guarded even on Linux CI), IDE
+                     macOS Rune supervisor (guarded even on Linux CI), IDE
                      terminal env, usage ingestion SQLite config, vt100 live
                      rewrap cap, PTY snapshot concurrency, Terminal reconnect /
                      view-attach, TermPark memory budget, KeepAlivePool cap and
@@ -513,7 +513,7 @@ def _extract_const(text: str, name: str, rel: str) -> tuple[int | None, str | No
 
 
 def check_supervisor(text: str, rel: str = "apps/desktop/src-tauri/src/supervisor.rs") -> list[str]:
-    """Guard macOS Tauri supervisor startup swap invariants (even on Linux CI)."""
+    """Guard macOS Rune supervisor startup swap invariants (even on Linux CI)."""
     errors: list[str] = []
 
     prewarm_call = re.search(r"\bprewarm_binary\s*\(", text)

@@ -6,7 +6,7 @@ name: macOS
 # confines), the objc2 Vision FFI and Darwin resource probes (otto-rooms,
 # otto-server, otto-telemetry-collector), ottod's launchd/Keychain wiring,
 # otto-pty's Darwin PTY semantics, the Keychain store, otto-ssh's real-OpenSSH SFTP test, and the
-# standalone Tauri desktop workspace (apps/desktop/src-tauri — not part of the
+# standalone Rune desktop workspace (apps/desktop/src-tauri — not part of the
 # root workspace).
 #
 # ONE workflow, one cargo cache (S12-310): the old macos.yml + macos-server.yml
@@ -20,7 +20,7 @@ name: macOS
 #   * the `crates/<dir>/**` trigger paths = those crates plus their reverse
 #     dependents. A forward-dependency change that breaks macOS-only code is
 #     caught by the nightly run and the push to main.
-# The desktop job runs only when apps/desktop/ (or this file) changed. On a
+# Desktop runs for apps/desktop/, its embedded UI inputs or this file. On a
 # PR the daemon job runs the macOS-cfg clippy and tests only when a
 # Darwin-behaviour crate changed (see the route step) — main + nightly
 # always run both.
@@ -83,6 +83,7 @@ on:
       - '.config/nextest.toml'
       - 'apps/desktop/**'
       - 'ui/public/file-preview.html'
+      - 'ui/public/room-recap-worklet.js'
       - '.github/workflows/macos.yml'
   push:
     branches: [main]
@@ -142,6 +143,7 @@ on:
       - '.config/nextest.toml'
       - 'apps/desktop/**'
       - 'ui/public/file-preview.html'
+      - 'ui/public/room-recap-worklet.js'
       - '.github/workflows/macos.yml'
   schedule:
     - cron: '53 3 * * *'
@@ -275,7 +277,7 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: apps/desktop/src-tauri/target/ci-nextest-desktop.tar.zst
-          key: nextest-mac-desktop-pr-v1-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/examples/**', 'ui/public/file-preview.html') }}
+          key: nextest-mac-desktop-pr-v1-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/desktop.json', 'apps/desktop/src-tauri/release-identity.json', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/examples/**', 'ui/public/file-preview.html', 'ui/public/room-recap-worklet.js') }}
 
       - name: Install stable toolchain
         if: >-
@@ -472,7 +474,7 @@ jobs:
             cargo nextest run $MAC_SCOPE --profile ci --no-fail-fast
           fi
 
-      # ── Desktop app (Tauri, macOS) ────────────────────────────────────────
+      # ── Desktop app (Rune, macOS) ────────────────────────────────────────
       # Runs in the same macOS VM so PRs never queue for a second macOS runner.
       - name: Cache desktop Cargo registry
         if: needs.changes.outputs.desktop == 'true' && (github.event_name != 'pull_request' || steps.desktop-nx-cache.outputs.cache-hit != 'true')
@@ -495,7 +497,7 @@ jobs:
             apps/desktop/src-tauri/target/debug/build
             apps/desktop/src-tauri/target/debug/deps
             apps/desktop/src-tauri/target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-desktop-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/examples/**', 'ui/public/file-preview.html') }}
+          key: cargo-full-${{ runner.os }}-desktop-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/desktop.json', 'apps/desktop/src-tauri/release-identity.json', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/examples/**', 'ui/public/file-preview.html', 'ui/public/room-recap-worklet.js') }}
           restore-keys: |
             cargo-full-${{ runner.os }}-desktop-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-
             cargo-full-${{ runner.os }}-desktop-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-
@@ -504,16 +506,6 @@ jobs:
       - name: Restore desktop cached source mtimes
         if: needs.changes.outputs.desktop == 'true' && (github.event_name != 'pull_request' || steps.desktop-nx-cache.outputs.cache-hit != 'true')
         run: python3 scripts/ci-cargo-cache.py restore apps/desktop/src-tauri
-
-      - name: Stage placeholder sidecar + frontend
-        if: needs.changes.outputs.desktop == 'true' && (github.event_name != 'pull_request' || steps.desktop-nx-cache.outputs.cache-hit != 'true')
-        working-directory: apps/desktop/src-tauri
-        run: |
-          triple=$(rustc -vV | sed -n 's/^host: //p')
-          mkdir -p binaries ../../../ui/dist
-          printf '#!/bin/sh\nexit 0\n' > "binaries/ottod-${triple}"
-          chmod +x "binaries/ottod-${triple}"
-          [ -f ../../../ui/dist/index.html ] || echo '<!doctype html><title>Otto</title>' > ../../../ui/dist/index.html
 
       - name: Desktop · cargo fmt & clippy
         if: needs.changes.outputs.desktop == 'true' && (github.event_name != 'pull_request' || steps.desktop-nx-cache.outputs.cache-hit != 'true')
@@ -534,7 +526,7 @@ jobs:
         uses: actions/cache/save@v6.1.0
         with:
           path: apps/desktop/src-tauri/target/ci-nextest-desktop.tar.zst
-          key: nextest-mac-desktop-pr-v1-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/examples/**', 'ui/public/file-preview.html') }}
+          key: nextest-mac-desktop-pr-v1-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/desktop.json', 'apps/desktop/src-tauri/release-identity.json', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/examples/**', 'ui/public/file-preview.html', 'ui/public/room-recap-worklet.js') }}
 
       - name: Desktop · prune superseded test archives
         if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && needs.changes.outputs.desktop == 'true' && steps.desktop-nx-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -557,7 +549,7 @@ jobs:
             apps/desktop/src-tauri/target/debug/build
             apps/desktop/src-tauri/target/debug/deps
             apps/desktop/src-tauri/target/.ci-source-hashes.json
-          key: cargo-full-${{ runner.os }}-desktop-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/examples/**', 'ui/public/file-preview.html') }}
+          key: cargo-full-${{ runner.os }}-desktop-${{ github.event_name == 'pull_request' && 'pr-v1' || 'v1' }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.toml', 'apps/desktop/src-tauri/Cargo.lock') }}-${{ hashFiles('apps/desktop/src-tauri/build.rs', 'apps/desktop/src-tauri/desktop.json', 'apps/desktop/src-tauri/release-identity.json', 'apps/desktop/src-tauri/src/**', 'apps/desktop/src-tauri/examples/**', 'ui/public/file-preview.html', 'ui/public/room-recap-worklet.js') }}
 
       - name: Desktop · prune superseded cargo caches
         if: steps.prep-desktop-cache.outputs.dirty == 'true'

@@ -19,10 +19,8 @@
 
 use std::sync::Mutex;
 
+use crate::native::{AppHandle, LogicalPosition, LogicalSize, WebviewUrl, WebviewWindowBuilder};
 use serde::Serialize;
-use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder,
-};
 
 pub const LABEL: &str = "otto-bar";
 
@@ -72,26 +70,17 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn build(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+fn build(app: &AppHandle) -> crate::native::Result<crate::native::WebviewWindow> {
     if let Some(w) = app.get_webview_window(LABEL) {
         return Ok(w);
     }
     let win = match WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html#/bar".into()))
         .title("Otto Assistant")
         .inner_size(DEFAULT_W, PILL_H)
-        .decorations(false)
+        .panel()
         .transparent(true)
-        .shadow(true)
-        .resizable(false)
-        .maximizable(false)
-        .minimizable(false)
-        .always_on_top(true)
-        .visible_on_all_workspaces(true)
-        .skip_taskbar(true)
         .visible(false)
-        .focused(false)
         .accept_first_mouse(true)
-        .disable_drag_drop_handler()
         .initialization_script(format!("window.__OTTO_WIN__='{LABEL}';"))
         .build()
     {
@@ -105,7 +94,6 @@ fn build(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     };
     let for_main = win.clone();
     let _ = app.run_on_main_thread(move || {
-        crate::panel::make_nonactivating_panel(&for_main);
         apply_glass(&for_main, PILL_H / 2.0);
     });
     Ok(win)
@@ -115,17 +103,11 @@ fn build(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
 /// when the shape changes: the pill is fully round, the expanded thread uses a
 /// smaller radius. State `Active` keeps the material lit although a
 /// non-activating panel never makes Otto the active app.
-fn apply_glass(win: &tauri::WebviewWindow, radius: f64) {
+fn apply_glass(win: &crate::native::WebviewWindow, radius: f64) {
     #[cfg(target_os = "macos")]
     {
-        use window_vibrancy::{
-            apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial, NSVisualEffectState,
-        };
-        let _ = clear_vibrancy(win);
-        let _ = apply_vibrancy(
-            win,
-            NSVisualEffectMaterial::HudWindow,
-            Some(NSVisualEffectState::Active),
+        win.vibrancy(
+            window_vibrancy::NSVisualEffectMaterial::HudWindow,
             Some(radius),
         );
     }
@@ -133,20 +115,7 @@ fn apply_glass(win: &tauri::WebviewWindow, radius: f64) {
 
 /// Bottom-centre anchor on the screen under the cursor (else the primary).
 fn anchor_for_cursor(app: &AppHandle) -> Option<Anchor> {
-    let monitors = app.available_monitors().ok()?;
-    let cursor = app.cursor_position().ok();
-    let monitor = cursor
-        .and_then(|c| {
-            monitors.iter().find(|m| {
-                let p = m.position();
-                let s = m.size();
-                c.x >= p.x as f64
-                    && c.x < p.x as f64 + s.width as f64
-                    && c.y >= p.y as f64
-                    && c.y < p.y as f64 + s.height as f64
-            })
-        })
-        .or_else(|| monitors.first())?;
+    let monitor = app.monitor_under_cursor()?;
     let scale = monitor.scale_factor();
     let wa = monitor.work_area();
     let left = wa.position.x as f64 / scale;
@@ -176,7 +145,7 @@ fn fit(anchor: &Anchor, w: f64, h: f64) -> (f64, f64, f64, f64) {
     (x, anchor.bottom - h, w, h)
 }
 
-fn place(win: &tauri::WebviewWindow, frame: (f64, f64, f64, f64)) {
+fn place(win: &crate::native::WebviewWindow, frame: (f64, f64, f64, f64)) {
     let (x, y, w, h) = frame;
     // Size first: `setContentSize:` keeps the bottom-left origin, then the
     // top-left move lands the frame exactly — both are queued on the main
@@ -256,17 +225,14 @@ pub fn voice(app: &AppHandle, pressed: bool) {
 
 // ---- commands (the bar page + in-app entry points) ----
 
-#[tauri::command]
 pub fn bar_show(app: AppHandle) {
     show(&app);
 }
 
-#[tauri::command]
 pub fn bar_hide(app: AppHandle) {
     hide(&app);
 }
 
-#[tauri::command]
 pub fn bar_toggle(app: AppHandle) {
     toggle(&app);
 }
@@ -282,7 +248,6 @@ pub struct BarFrame {
 /// Resize the bar to its content, growing upward from the bottom anchor.
 /// `height`/`width` are logical px (CSS px); `radius` reshapes the glass
 /// (default: fully round while at pill height, 18 when expanded).
-#[tauri::command]
 pub fn bar_resize(
     app: AppHandle,
     height: f64,

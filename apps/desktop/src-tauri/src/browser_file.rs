@@ -1,9 +1,9 @@
 //! Text previews requested explicitly in the desktop address bar. These never
 //! create a daemon tab, live child webview, history entry or agent attachment.
+use crate::native::Url;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use tauri::Url;
 
 // Bound the UTF-8 buffer and its IPC copy. Refuse the entire file rather
 // than passing a truncated document to an HTML or JSON renderer.
@@ -58,9 +58,8 @@ fn read_text(address: &str) -> Result<String, &'static str> {
     String::from_utf8(bytes).map_err(|_| TEXT_ONLY)
 }
 
-#[tauri::command]
 pub async fn browser_read_local_file(
-    webview: tauri::Webview,
+    webview: crate::native::Webview,
     address: String,
 ) -> Result<String, String> {
     let caller = webview.url().map_err(|_| UNREADABLE)?;
@@ -72,16 +71,16 @@ pub async fn browser_read_local_file(
     {
         return Err("Open the file in the local Otto desktop app.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || read_text(&address))
+    tokio::task::spawn_blocking(move || read_text(&address))
         .await
         .map_err(|_| UNREADABLE)?
         .map_err(String::from)
 }
 
-// Packaged HTML inherits Tauri's app-wide script policy. Only this fixed
+// Packaged HTML inherits the app-wide script policy. Only this fixed
 // bootstrap has a separate origin and script policy. No URL maps to disk.
-pub fn preview(uri: &tauri::http::Uri) -> tauri::http::Response<&'static [u8]> {
-    use tauri::http::Response;
+pub fn preview(uri: &http::Uri) -> http::Response<&'static [u8]> {
+    use http::Response;
     if uri.authority().map(|a| a.as_str()) != Some("localhost")
         || uri.path() != "/file-preview.html"
         || uri.query().is_some()

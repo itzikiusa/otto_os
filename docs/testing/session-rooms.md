@@ -34,11 +34,10 @@ npx playwright test --config playwright.rooms.config.ts
 With the UI build present, the standalone desktop workspace passed 27 tests:
 
 ```sh
-TAURI_CONFIG='{"bundle":{"externalBin":[]}}' cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 ```
 
-The test override avoids requiring a bundled sidecar. It is compile/unit
-evidence, not a signed application build or a packaged remote-window IPC test.
+This standalone check needs no bundled sidecar. See the [native probe](room-media-native.md) for the separate desktop exercise.
 
 ## Final integrated verification
 

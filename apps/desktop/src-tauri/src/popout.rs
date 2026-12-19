@@ -26,10 +26,14 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::native::{AppHandle, WebviewUrl, WebviewWindowBuilder};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 
-use crate::windows::{clamp_frame, fit_frame, live_frame, monitors_of, WinFrame};
+use crate::windows::{
+    live_frame,
+    placement::{place, Displays},
+    WinFrame,
+};
 
 pub const PREFIX: &str = "popout-";
 const DEFAULT_W: u32 = 1100;
@@ -190,14 +194,14 @@ pub fn schedule_save(app: &AppHandle, label: &str) {
     let gen = SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let app = app.clone();
     let label = label.to_string();
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(400)).await;
         if SAVE_GEN.load(Ordering::SeqCst) == gen {
             let route = with_open(|o| o.get(&label).cloned());
             let frame = app.get_window(&label).as_ref().and_then(live_frame);
             if let (Some(route), Some(frame)) = (route, frame) {
                 if !frame.fullscreen {
-                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let _ = tokio::task::spawn_blocking(move || {
                         remember(&route, frame);
                     })
                     .await;
@@ -214,9 +218,9 @@ pub fn on_destroyed(label: &str) {
 
 // ---- windows -------------------------------------------------------------
 
-fn initial_frame(app: &AppHandle, route: &str) -> WinFrame {
-    let monitors = monitors_of(app);
-    let mut frame = remembered(route).unwrap_or_else(|| {
+fn initial_frame(app: &AppHandle, saved: Option<WinFrame>) -> WinFrame {
+    let displays = Displays::current(app);
+    let mut frame = saved.map(|f| displays.points(f)).unwrap_or_else(|| {
         // Cascade from the focused app window (else main), at a pop-out size.
         let base = app
             .windows()
@@ -224,7 +228,7 @@ fn initial_frame(app: &AppHandle, route: &str) -> WinFrame {
             .find(|w| crate::windows::is_app_window(w.label()) && w.is_focused().unwrap_or(false))
             .and_then(live_frame)
             .or_else(|| app.get_window("main").as_ref().and_then(live_frame));
-        match base {
+        match base.map(|f| displays.points(f)) {
             Some(b) => WinFrame {
                 label: String::new(),
                 x: b.x + 48,
@@ -232,6 +236,7 @@ fn initial_frame(app: &AppHandle, route: &str) -> WinFrame {
                 w: DEFAULT_W.min(b.w),
                 h: DEFAULT_H.min(b.h),
                 fullscreen: false,
+                scale: Some(1.),
             },
             None => WinFrame {
                 label: String::new(),
@@ -240,12 +245,12 @@ fn initial_frame(app: &AppHandle, route: &str) -> WinFrame {
                 w: DEFAULT_W,
                 h: DEFAULT_H,
                 fullscreen: false,
+                scale: Some(1.),
             },
         }
     });
     frame.fullscreen = false;
-    clamp_frame(&mut frame, &monitors);
-    fit_frame(&mut frame, &monitors);
+    displays.fit(&mut frame);
     frame
 }
 
@@ -255,7 +260,7 @@ fn build(
     route: &str,
     title: &str,
     frame: &WinFrame,
-) -> tauri::Result<tauri::WebviewWindow> {
+) -> crate::native::Result<crate::native::WebviewWindow> {
     // `title` is JSON-encoded, which is a valid JS string literal (escapes
     // quotes, backslashes and U+2028/9) — no injection through the init script.
     let title_js = serde_json::to_string(title).unwrap_or_else(|_| "\"Otto\"".into());
@@ -263,22 +268,19 @@ fn build(
     let win = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
         .title(title)
         .min_inner_size(MIN_W, MIN_H)
-        .title_bar_style(tauri::TitleBarStyle::Overlay)
-        .hidden_title(true)
+        .overlay()
         .transparent(true)
         .accept_first_mouse(true)
-        .disable_drag_drop_handler()
         .background_throttling(crate::NO_THROTTLE)
         .initialization_script(format!(
             "window.__OTTO_WIN__='{label}';window.__OTTO_POPOUT__={{title:{title_js}}};"
         ))
         .build()?;
-    let _ = win.set_position(PhysicalPosition::new(frame.x, frame.y));
-    let _ = win.set_size(PhysicalSize::new(frame.w, frame.h));
+    place(&win, frame);
     #[cfg(target_os = "macos")]
     {
-        use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
-        let _ = apply_vibrancy(&win, NSVisualEffectMaterial::Sidebar, None, None);
+        use window_vibrancy::NSVisualEffectMaterial;
+        win.vibrancy(NSVisualEffectMaterial::Sidebar, None);
     }
     Ok(win)
 }
@@ -309,17 +311,33 @@ fn focus_existing(app: &AppHandle, route: &str) -> Option<String> {
 }
 
 /// Open (or focus) a native window showing one route. Returns its label.
-#[tauri::command]
 pub fn open_popout(app: AppHandle, route: String, title: Option<String>) -> Result<String, String> {
     let route = normalize_route(&route);
     if !route_ok(&route) {
         return Err(format!("route {route:?} can't open in its own window"));
     }
+    let saved = if crate::native::probe::MODE.get().is_none() {
+        remembered(&route)
+    } else {
+        None
+    };
+    // Requests can arrive on different webviews' workers. Focus, registration
+    // and creation must execute as one main-queue operation. Otherwise another
+    // worker can discard the pending label before its window exists.
+    crate::native::on_main(move || open_on_main(app, route, title, saved))
+}
+
+fn open_on_main(
+    app: AppHandle,
+    route: String,
+    title: Option<String>,
+    saved: Option<WinFrame>,
+) -> Result<String, String> {
     if let Some(label) = focus_existing(&app, &route) {
         return Ok(label);
     }
     let title = clean_title(title.as_deref());
-    let mut frame = initial_frame(&app, &route);
+    let mut frame = initial_frame(&app, saved);
     let label = format!("{PREFIX}{}", NEXT_ID.fetch_add(1, Ordering::SeqCst));
     frame.label = label.clone();
     // Registered BEFORE build so the first Moved/Resized events already map
@@ -340,7 +358,6 @@ pub fn open_popout(app: AppHandle, route: String, title: Option<String>) -> Resu
 /// Bring Otto's main window forward (activating the app) and optionally
 /// navigate it to `route`. Hides the assistant bar + tray popover: the work
 /// continues in the full window.
-#[tauri::command]
 pub fn open_in_otto(app: AppHandle, route: Option<String>) -> Result<(), String> {
     let route = match route.as_deref().map(normalize_route) {
         Some(r) if r.is_empty() => None,
@@ -348,20 +365,28 @@ pub fn open_in_otto(app: AppHandle, route: Option<String>) -> Result<(), String>
         Some(r) => return Err(format!("route {r:?} is not navigable")),
         None => None,
     };
+    crate::native::on_main(move || foreground(app, route))
+}
+
+fn foreground(app: AppHandle, route: Option<String>) -> Result<(), String> {
     crate::bar::hide(&app);
     crate::tray::hide_popover(&app);
-    let win =
-        crate::windows::primary_window(&app).ok_or_else(|| "no Otto window to open".to_string())?;
-    let _ = win.unminimize();
-    let _ = win.show();
-    let _ = win.set_focus();
-    if let Some(r) = route {
-        // Safe to splice: route_ok admits no quote, backslash or newline.
-        if let Some(view) = app.get_webview(win.label()) {
-            let _ = view.eval(format!("location.hash='#/{r}'"));
+    // Hosted rooms and pop-outs may be the last window. An explicit app
+    // open must leave them intact and create a regular workspace.
+    let existing = crate::windows::workspace_window(&app);
+    let win = if let Some(win) = existing {
+        if let Some(r) = route {
+            app.get_webview(win.label())
+                .ok_or("Workspace view is closed")?
+                .eval(format!("location.hash='#/{r}'"))?;
         }
-    }
-    Ok(())
+        win
+    } else {
+        crate::windows::create_workspace(&app, route.as_deref())?
+    };
+    win.unminimize()?;
+    win.show()?;
+    win.set_focus()
 }
 
 /// Top-level Otto app routes admissible via external `otto://` deep links.
@@ -458,7 +483,7 @@ fn canonicalize_deep_link_path(path: &str) -> Result<String, &'static str> {
 /// credentials, ports, fragments, traversal (`..` or encoded `%2e`/`%2f`/`%5c`/`%25`),
 /// mutating query params, control characters, quotes/backslashes, share views
 /// (`s/...`), and panel routes (`bar`/`tray`) are all rejected.
-pub fn parse_deep_link_url(url: &tauri::Url) -> Result<Option<String>, &'static str> {
+pub fn parse_deep_link_url(url: &crate::native::Url) -> Result<Option<String>, &'static str> {
     if !url.scheme().eq_ignore_ascii_case("otto") {
         return Err("unsupported scheme");
     }
@@ -533,7 +558,7 @@ pub fn parse_deep_link_url(url: &tauri::Url) -> Result<Option<String>, &'static 
 
 /// Handle macOS `RunEvent::Opened` URLs routed to Otto via `CFBundleURLTypes`.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub fn handle_open_urls(app: &AppHandle, urls: &[tauri::Url]) {
+pub fn handle_open_urls(app: &AppHandle, urls: &[crate::native::Url]) {
     for url in urls {
         match parse_deep_link_url(url) {
             Ok(route) => {
@@ -574,6 +599,7 @@ mod tests {
                         w: 900,
                         h: 700,
                         fullscreen: false,
+                        scale: Some(1.),
                     })
                 },
                 |key, frame| saved.push((key.to_owned(), frame.x)),
@@ -689,6 +715,7 @@ mod tests {
                             w: 900,
                             h: 700,
                             fullscreen: false,
+                            scale: Some(1.),
                         },
                     );
                 });
@@ -742,7 +769,7 @@ mod tests {
             ("otto://", None),
         ];
         for (raw, expected) in cases {
-            let u = tauri::Url::parse(raw).expect("valid url");
+            let u = crate::native::Url::parse(raw).expect("valid url");
             assert_eq!(
                 parse_deep_link_url(&u),
                 Ok(expected.map(str::to_string)),
@@ -786,7 +813,7 @@ mod tests {
             "otto://open/home#smuggled",
             "otto://open?only=query",
         ] {
-            let u = tauri::Url::parse(raw).expect("parseable url");
+            let u = crate::native::Url::parse(raw).expect("parseable url");
             assert!(
                 parse_deep_link_url(&u).is_err(),
                 "expected {raw:?} to be rejected"

@@ -1,7 +1,7 @@
 //! Panic visibility + containment for the desktop shell.
 //!
 //! The shell's callbacks run inside AppKit's Objective-C event dispatch
-//! (`NSApplication sendEvent:` → tao → our run/menu handlers). A Rust panic
+//! (`NSApplication sendEvent:` → native shell → our run/menu handlers). A Rust panic
 //! can't unwind through those frames, so it becomes `panic_cannot_unwind` →
 //! `abort()` — the whole app dies, and because a GUI app's stderr goes
 //! nowhere, the panic message is lost (the crash report only shows the abort).

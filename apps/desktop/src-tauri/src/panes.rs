@@ -1,22 +1,14 @@
 //! One live local side document per normal host. Only the side WKWebView is
 //! reparented; primary detach changes the host's frame, preserving both DOMs.
+use crate::native::{
+    AppHandle, LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Webview,
+    WebviewBuilder, WebviewUrl, Window, WindowBuilder,
+};
 use crate::panes_policy as policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard};
-use tauri::{
-    AppHandle, Emitter, EventTarget, LogicalPosition, LogicalSize, Manager, PhysicalPosition,
-    PhysicalSize, Webview, WebviewBuilder, WebviewUrl, Window, WindowBuilder,
-};
-
-// Only isolated debug examples install this managed state. It is deliberately
-// absent from the IPC surface and release builds; fixture credentials never
-// enter the installed app's persistent WKWebsiteDataStore.
-#[cfg(debug_assertions)]
-pub struct ProbeIsolation {
-    pub initialization_script: String,
-}
 
 pub const PREFIX: &str = "otto-pane-window-";
 static PAIRS: LazyLock<Mutex<HashMap<String, Pair>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -107,7 +99,7 @@ struct Pair {
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
-fn local_url(url: &tauri::Url) -> bool {
+fn local_url(url: &crate::native::Url) -> bool {
     policy::local_document(url.scheme(), url.host_str(), url.path(), url.fragment())
         && url.port().is_none()
         && url.username().is_empty()
@@ -175,29 +167,16 @@ fn state(app: &AppHandle, pair: &Pair) -> PaneState {
 fn emit(app: &AppHandle, pair: &Pair) -> PaneState {
     let value = state(app, pair);
     for label in [&pair.host, &pair.child] {
-        let _ = app.emit_to(EventTarget::webview(label), "otto://pane-state", &value);
+        let _ = app.emit_to(String::from(label), "otto://pane-state", &value);
     }
     value
 }
 fn put(pair: &Pair) {
     pairs().insert(pair.host.clone(), pair.clone());
 }
-/// On macOS Tauri 2.11 reports the first webview's bounds as inner_size
-/// after reparent into a Window built without children. Recover the actual
-/// decorated content rectangle from native inner/outer positions instead.
+/// The native host reports the content rect independently of its children.
 fn content_size(win: &Window) -> Result<PhysicalSize<u32>, String> {
-    if !win.label().starts_with(PREFIX) {
-        return win.inner_size().map_err(err);
-    }
-    let outer = win.outer_size().map_err(err)?;
-    let origin = win.outer_position().map_err(err)?;
-    let content = win.inner_position().map_err(err)?;
-    let border = (content.x - origin.x).max(0) as u32;
-    let top = (content.y - origin.y).max(0) as u32;
-    Ok(PhysicalSize::new(
-        outer.width.saturating_sub(border * 2).max(1),
-        outer.height.saturating_sub(top + border).max(1),
-    ))
+    win.inner_size()
 }
 fn layout_child(app: &AppHandle, pair: &mut Pair) -> Result<bool, String> {
     if pair.mode == Mode::Attached {
@@ -263,7 +242,6 @@ fn route_ok(route: &str) -> bool {
         && !matches!(route.split(['/', '?']).next(), Some("room" | "snip"))
         && !route.split('/').next().unwrap_or("").contains('%')
 }
-#[tauri::command]
 pub async fn pane_open(
     app: AppHandle,
     webview: Webview,
@@ -304,15 +282,14 @@ pub async fn pane_open(
         WebviewUrl::App(format!("index.html?embed=1#/{route}").into()),
     )
     .initialization_script(init)
-    .disable_drag_drop_handler()
     .background_throttling(crate::NO_THROTTLE)
     .on_navigation(local_url)
-    .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
+    .on_new_window(|_, _| wry::NewWindowResponse::Deny);
     #[cfg(debug_assertions)]
-    let builder = if let Some(probe) = app.try_state::<ProbeIsolation>() {
-        builder
-            .incognito(true)
-            .initialization_script(&probe.initialization_script)
+    let builder = if let Some(crate::native::probe::Fixture::Spa { init, .. }) =
+        crate::native::probe::MODE.get()
+    {
+        builder.incognito(true).initialization_script(init)
     } else {
         builder
     };
@@ -328,7 +305,6 @@ pub async fn pane_open(
     }
     Ok(emit(&app, &pair))
 }
-#[tauri::command]
 pub async fn pane_layout(
     app: AppHandle,
     webview: Webview,
@@ -355,7 +331,6 @@ pub async fn pane_layout(
     }
     Ok(())
 }
-#[tauri::command]
 pub async fn pane_state(app: AppHandle, webview: Webview) -> Result<Option<PaneState>, String> {
     local(&webview)?;
     if !policy::host_label(webview.label()) && !pairs().values().any(|p| p.child == webview.label())
@@ -438,38 +413,48 @@ fn relay_ok(message: &Value, guest: bool) -> bool {
             }),
         (true, "open-external") => message.get("url").and_then(Value::as_str).is_some_and(|s| {
             s.len() <= 2048
-                && s.parse::<tauri::Url>()
+                && s.parse::<crate::native::Url>()
                     .is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
         }),
         _ => false,
     }
 }
-#[tauri::command]
+/// A leave check is point-to-point and never an arbitrary event broadcast.
+pub fn leave_event(
+    view: &Webview,
+    target: String,
+    event: String,
+    payload: Value,
+) -> Result<(), String> {
+    let pair = pair_for(view)?;
+    let valid = match event.as_str() {
+        "otto://pane-can-leave-req" => view.label() == pair.host && target == pair.child,
+        "otto://pane-can-leave-ack" | "otto://pane-can-leave-res" => {
+            view.label() == pair.child && target == pair.host && payload["child"] == pair.child
+        }
+        _ => false,
+    };
+    if !valid || !payload["id"].is_string() || payload.to_string().len() > 16 * 1024 {
+        return Err("Invalid pane leave request".into());
+    }
+    view.app_handle().emit_to(target, &event, payload)
+}
 pub async fn pane_to_host(app: AppHandle, webview: Webview, message: Value) -> Result<(), String> {
     let pair = pair_for(&webview)?;
     if webview.label() != pair.child || !relay_ok(&message, true) {
         return Err("Invalid pane guest message".into());
     }
-    app.emit_to(
-        EventTarget::webview(&pair.host),
-        "otto://pane-to-host",
-        message,
-    )
-    .map_err(err)
+    app.emit_to(String::from(&pair.host), "otto://pane-to-host", message)
+        .map_err(err)
 }
-#[tauri::command]
 pub async fn pane_to_guest(app: AppHandle, webview: Webview, message: Value) -> Result<(), String> {
     let pair = pair_for(&webview)?;
     host_only(&webview, &pair)?;
     if !relay_ok(&message, false) {
         return Err("Invalid pane host message".into());
     }
-    app.emit_to(
-        EventTarget::webview(&pair.child),
-        "otto://pane-to-guest",
-        message,
-    )
-    .map_err(err)
+    app.emit_to(String::from(&pair.child), "otto://pane-to-guest", message)
+        .map_err(err)
 }
 fn fit_window(
     app: &AppHandle,
@@ -487,25 +472,9 @@ fn fit_window(
         w: size.width.round() as u32,
         h: size.height.round() as u32,
         fullscreen: false,
+        scale: Some(1.),
     };
-    let monitors = app
-        .available_monitors()
-        .map_err(err)?
-        .iter()
-        .map(|m| {
-            let area = m.work_area();
-            let p = area.position.to_logical::<f64>(m.scale_factor());
-            let s = area.size.to_logical::<f64>(m.scale_factor());
-            (
-                p.x.round() as i32,
-                p.y.round() as i32,
-                s.width.round() as u32,
-                s.height.round() as u32,
-            )
-        })
-        .collect::<Vec<_>>();
-    crate::windows::clamp_frame(&mut frame, &monitors);
-    crate::windows::fit_frame(&mut frame, &monitors);
+    crate::windows::placement::Displays::current(app).fit(&mut frame);
     win.set_position(LogicalPosition::new(frame.x as f64, frame.y as f64))
         .map_err(err)?;
     win.set_size(LogicalSize::new(frame.w as f64, frame.h as f64))
@@ -564,7 +533,6 @@ fn return_pair(app: &AppHandle, pair: &mut Pair) -> Result<(), String> {
     emit(app, pair);
     layout_result.and(close_result)
 }
-#[tauri::command]
 pub async fn pane_detach(
     app: AppHandle,
     webview: Webview,
@@ -656,14 +624,12 @@ pub async fn pane_detach(
     put(&pair);
     Ok(emit(&app, &pair))
 }
-#[tauri::command]
 pub async fn pane_return(app: AppHandle, webview: Webview) -> Result<PaneState, String> {
     let _guard = ACTION.lock().await;
     let mut pair = pair_for(&webview)?;
     return_pair(&app, &mut pair)?;
     Ok(state(&app, &pair))
 }
-#[tauri::command]
 pub async fn pane_focus(app: AppHandle, webview: Webview, pane: Mode) -> Result<(), String> {
     let _guard = ACTION.lock().await;
     let pair = pair_for(&webview)?;
@@ -682,7 +648,6 @@ pub struct PaneMonitor {
     name: String,
     current: bool,
 }
-#[tauri::command]
 pub async fn pane_monitors(app: AppHandle, webview: Webview) -> Result<Vec<PaneMonitor>, String> {
     let pair = pair_for(&webview)?;
     let win = detached_window(&app, &pair).or_else(|_| host_window(&app, &pair))?;
@@ -704,7 +669,6 @@ pub async fn pane_monitors(app: AppHandle, webview: Webview) -> Result<Vec<PaneM
         })
         .collect())
 }
-#[tauri::command]
 pub async fn pane_window_action(
     app: AppHandle,
     webview: Webview,
@@ -716,8 +680,7 @@ pub async fn pane_window_action(
     let win = detached_window(&app, &pair)?;
     match action.as_str() {
         "toggle-top" => {
-            // Tao schedules the NSWindow level asynchronously. Remember the
-            // successful request instead of immediately reading the old level.
+            // Remember the applied level for the next state broadcast.
             let next = !pair.always_on_top;
             win.set_always_on_top(next).map_err(err)?;
             pair.always_on_top = next;
@@ -765,7 +728,6 @@ pub async fn pane_window_action(
     }
     Ok(emit(&app, &pair))
 }
-#[tauri::command]
 pub async fn pane_close(app: AppHandle, webview: Webview) -> Result<(), String> {
     let _guard = ACTION.lock().await;
     let mut pair = pair_for(&webview)?;
@@ -773,12 +735,8 @@ pub async fn pane_close(app: AppHandle, webview: Webview) -> Result<(), String> 
     return_pair(&app, &mut pair)?;
     child_view(&app, &pair)?.close().map_err(err)?;
     pairs().remove(&pair.host);
-    app.emit_to(
-        EventTarget::webview(&pair.host),
-        "otto://pane-state",
-        Value::Null,
-    )
-    .map_err(err)
+    app.emit_to(String::from(&pair.host), "otto://pane-state", Value::Null)
+        .map_err(err)
 }
 /// Close of either detached surface means Return. Event callback must not block
 /// AppKit while a command is waiting for a native operation on the same thread.
@@ -792,7 +750,7 @@ pub fn intercept_close(app: &AppHandle, label: &str) -> bool {
         .cloned();
     if let Some(mut pair) = pair {
         let app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        tokio::spawn(async move {
             let _guard = ACTION.lock().await;
             if let Some(current) = pairs().get(&pair.host).cloned() {
                 pair = current;
@@ -817,7 +775,7 @@ pub fn resized(app: &AppHandle, label: &str) {
             bump_resize_gen(&mut gens, &host)
         };
         let app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        tokio::spawn(async move {
             tokio::time::sleep(RESIZE_COALESCE_DELAY).await;
             let still_latest = || {
                 let gens = RESIZE_GEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -830,7 +788,10 @@ pub fn resized(app: &AppHandle, label: &str) {
             if !still_latest() {
                 return;
             }
-            if let Some(mut pair) = pairs().get(&host).cloned() {
+            // Release the registry mutex before calling AppKit or writing
+            // back. An if-let temporary would hold it across both calls.
+            let snapshot = pairs().get(&host).cloned();
+            if let Some(mut pair) = snapshot {
                 if matches!(layout_child(&app, &mut pair), Ok(true)) {
                     put(&pair);
                     emit(&app, &pair);
@@ -847,9 +808,7 @@ pub fn destroyed(app: &AppHandle, label: &str) {
     let pair = pairs().remove(label);
     if let Some(pair) = pair {
         // Never destroy a window from inside another window's Destroyed
-        // callback: that re-enters tao's event handler from AppKit's
-        // sendEvent, and a panic there aborts the app (it can't unwind
-        // through the Objective-C frames). Run it on the next loop turn.
+        // callback. Let AppKit finish the current close first.
         let companion = companion_label(&pair);
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -872,6 +831,7 @@ pub fn original_frame(label: &str) -> Option<crate::windows::WinFrame> {
         w: s.size.width,
         h: s.size.height,
         fullscreen: s.fullscreen,
+        scale: Some(s.scale),
     })
 }
 /// Map a companion's physical window back to its one logical host. For an
@@ -883,7 +843,7 @@ pub fn menu_host(app: &AppHandle, label: &str) -> String {
         .cloned();
     if let Some(pair) = pair {
         let _ = app.emit_to(
-            EventTarget::webview(&pair.host),
+            String::from(&pair.host),
             "otto://pane-to-host",
             json!({"ns":"otto-side","type":"focus"}),
         );

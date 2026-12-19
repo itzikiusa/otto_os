@@ -9,7 +9,7 @@
 // `open_snip_window` command that mints a `w<N>` editor window pre-routed to
 // `#/snip/<id>` via an injected `__OTTO_ROUTE__`.
 
-use tauri::{AppHandle, Emitter, Manager};
+use crate::native::AppHandle;
 
 pub const DEFAULT_SHORTCUT: &str = "Cmd+Ctrl+Shift+2";
 
@@ -38,11 +38,7 @@ pub fn emit_snip(app: &AppHandle) {
     match target {
         Some(label) => {
             let host = crate::panes::menu_host(app, &label);
-            let _ = app.emit_to(
-                tauri::EventTarget::webview(host),
-                "otto://menu",
-                "snip".to_string(),
-            );
+            let _ = app.emit_to(host, "otto://menu", "snip".to_string());
         }
         None => {
             // No local host is available. Never broadcast native actions.
@@ -52,18 +48,15 @@ pub fn emit_snip(app: &AppHandle) {
 
 /// The snip chord lives in the shortcuts.rs registry now; these two commands
 /// stay for the Snipping settings page (SnipSettings.svelte).
-#[tauri::command]
 pub fn snip_get_shortcut(app: AppHandle) -> String {
     crate::shortcuts::accel_for(&app, "snip")
 }
 
-#[tauri::command]
 pub fn snip_set_shortcut(app: AppHandle, accel: String) -> Result<(), String> {
     crate::shortcuts::set(&app, "snip", &accel)
 }
 
 /// Open a dedicated editor window for a snip, pre-routed to `#/snip/<id>`.
-#[tauri::command]
 pub fn open_snip_window(app: AppHandle, snip_id: String) -> Result<(), String> {
     if !snip_id_ok(&snip_id) {
         return Err("invalid snip id".into());

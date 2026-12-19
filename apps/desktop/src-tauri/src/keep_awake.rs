@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::native::AppHandle;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
 
 /// The `keep-awake` global shortcut's default (shortcuts.rs; C for
 /// caffeinate): on indefinitely when off, off when on.
@@ -268,7 +268,7 @@ pub fn on_menu(app: &AppHandle, id: &str) {
             let _ = crate::popout::open_in_otto(app.clone(), None);
             if let Some(win) = crate::windows::primary_window(app) {
                 let _ = app.emit_to(
-                    tauri::EventTarget::webview(win.label()),
+                    String::from(win.label()),
                     "otto://menu",
                     MENU_CUSTOM.to_string(),
                 );
@@ -282,18 +282,15 @@ pub fn on_menu(app: &AppHandle, id: &str) {
     }
 }
 
-#[tauri::command]
 pub fn keep_awake_state() -> KeepAwake {
     state()
 }
 
 /// `minutes: null` = until turned off.
-#[tauri::command]
 pub fn keep_awake_start(app: AppHandle, minutes: Option<u32>) -> Result<KeepAwake, String> {
     start(&app, minutes)
 }
 
-#[tauri::command]
 pub fn keep_awake_stop(app: AppHandle) -> KeepAwake {
     stop(&app)
 }

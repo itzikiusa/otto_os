@@ -82,10 +82,11 @@ if os.environ["ALL"] == "1" or any(c.startswith(build_files) for c in changed_pa
 changed = sorted({n for n, d in dirs.items() for c in changed_paths if c.startswith(d)})
 # Non-crate inputs that Rust guard tests read or mirror: the route/policy
 # inventories and ws.md drift guard (otto-server) and the ui-commands catalog
-# (include_str! in otto-mcp, whose paneKeys mirror sidebar.ts / sidePane.ts).
+# (include_str! in otto-mcp), pane keys and UI telemetry page ids.
 # A docs- or UI-only change must still run those tests (S12-311).
 GUARD_INPUTS = {
     "docs/contracts/": ("otto-server", "otto-mcp"),
+    "ui/src/plugins/": ("otto-mcp", "otto-telemetry"),
     "ui/src/lib/sidebar.ts": ("otto-mcp",),
     "ui/src/lib/sidePane.ts": ("otto-mcp",),
     "ui/src/lib/uiCommands": ("otto-mcp",),

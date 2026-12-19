@@ -21,11 +21,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::native::{AppHandle, LogicalPosition, WebviewUrl, WebviewWindowBuilder};
+use muda::{Menu, PredefinedMenuItem, Submenu};
 use serde::Serialize;
-use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager, WebviewUrl, WebviewWindowBuilder};
+use tray_icon::{Icon, TrayIcon};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 pub const TRAY_ID: &str = "otto";
 pub const POPOVER_LABEL: &str = "otto-tray";
@@ -161,8 +161,9 @@ fn cached_rgba(glyph: Glyph) -> &'static [u8] {
     slot.get_or_init(|| render(glyph)).as_slice()
 }
 
-fn icon(glyph: Glyph) -> Image<'static> {
-    Image::new(cached_rgba(glyph), ICON_PX, ICON_PX)
+fn icon(glyph: Glyph) -> Icon {
+    Icon::from_rgba(cached_rgba(glyph).to_vec(), ICON_PX, ICON_PX)
+        .expect("constant icon dimensions")
 }
 
 // ---- tray item -----------------------------------------------------------
@@ -175,11 +176,10 @@ pub fn init(app: &AppHandle) {
 
 /// The right-click menu. Rebuilt when keep awake turns on or off (its
 /// submenu's label and Turn Off item follow the state).
-fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+fn menu() -> muda::Result<Menu> {
     let awake = crate::keep_awake::state().active;
-    let item = |id: &str, text: &str| MenuItem::with_id(app, id, text, true, None::<&str>);
+    let item = |id: &str, text: &str| crate::menu_item(id, text, true, None::<&str>);
     let keep_awake = Submenu::with_items(
-        app,
         if awake {
             "Keep Awake — On"
         } else {
@@ -192,70 +192,69 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             &item("keep-awake-120", "For 2 Hours")?,
             &item(crate::keep_awake::MENU_CUSTOM, "For a Custom Time…")?,
             &item("keep-awake-on", "Indefinitely")?,
-            &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "keep-awake-off", "Turn Off", awake, None::<&str>)?,
+            &PredefinedMenuItem::separator(),
+            &crate::menu_item("keep-awake-off", "Turn Off", awake, None::<&str>)?,
         ],
     )?;
-    Menu::with_items(
-        app,
-        &[
-            &MenuItem::with_id(app, MENU_OPEN, "Open Otto", true, None::<&str>)?,
-            &MenuItem::with_id(app, MENU_ASK, "Ask Otto…", true, None::<&str>)?,
-            &PredefinedMenuItem::separator(app)?,
-            &keep_awake,
-            &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, MENU_SETTINGS, "Settings…", true, None::<&str>)?,
-            &MenuItem::with_id(
-                app,
-                MENU_RESTART_DAEMON,
-                "Restart Daemon",
-                true,
-                None::<&str>,
-            )?,
-            &PredefinedMenuItem::separator(app)?,
-            // Same id as the app menu's Quit: main.rs runs the snapshot-then-
-            // exit path for it.
-            &MenuItem::with_id(app, "quit", "Quit Otto", true, None::<&str>)?,
-        ],
-    )
+    Menu::with_items(&[
+        &crate::menu_item(MENU_OPEN, "Open Otto", true, None::<&str>)?,
+        &crate::menu_item(MENU_ASK, "Ask Otto…", true, None::<&str>)?,
+        &PredefinedMenuItem::separator(),
+        &keep_awake,
+        &PredefinedMenuItem::separator(),
+        &crate::menu_item(MENU_SETTINGS, "Settings…", true, None::<&str>)?,
+        &crate::menu_item(MENU_RESTART_DAEMON, "Restart Daemon", true, None::<&str>)?,
+        &PredefinedMenuItem::separator(),
+        // Same id as the app menu's Quit: main.rs runs the snapshot-then-
+        // exit path for it.
+        &crate::menu_item("quit", "Quit Otto", true, None::<&str>)?,
+    ])
 }
 
 /// Keep awake changed or its countdown ticked: the time left as the status
 /// item's title (beside the glyph), and the menu when it turned on/off.
 pub fn show_keep_awake(app: &AppHandle, rebuild_menu: bool) {
-    let Some(tray) = app.tray_by_id(TRAY_ID) else {
-        return;
-    };
-    let _ = tray.set_title(crate::keep_awake::title(
-        crate::keep_awake::state(),
-        now_ms(),
-    ));
-    if rebuild_menu {
-        if let Ok(m) = menu(app) {
-            let _ = tray.set_menu(Some(m));
+    let _ = app.run_on_main_thread(move || {
+        let Some(tray) = tray() else { return };
+        tray.set_title(crate::keep_awake::title(
+            crate::keep_awake::state(),
+            now_ms(),
+        ));
+        if rebuild_menu {
+            if let Ok(m) = menu() {
+                tray.set_menu(Some(Box::new(m)));
+            }
         }
-    }
+    });
+}
+thread_local! {static STATUS:std::cell::OnceCell<TrayIcon>=const{std::cell::OnceCell::new()};}
+fn tray() -> Option<TrayIcon> {
+    STATUS.with(|s| s.get().cloned())
 }
 
-fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    TrayIconBuilder::with_id(TRAY_ID)
-        .icon_templated(icon(Glyph::Idle))
-        .tooltip("Otto")
-        .menu(&menu(app)?)
-        // Left click = popover; the menu is the right-click affordance.
-        .show_menu_on_left_click(false)
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                rect,
-                ..
-            } = event
-            {
-                toggle_popover(tray.app_handle(), Some(rect));
-            }
-        })
-        .build(app)?;
+fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let status = TrayIconBuilder::new()
+        .with_id(TRAY_ID)
+        .with_icon_templated(icon(Glyph::Idle))
+        .with_tooltip("Otto")
+        .with_menu(Box::new(menu()?))
+        .with_menu_on_left_click(false)
+        .build()?;
+    STATUS.with(|s| {
+        let _ = s.set(status);
+    });
+    let app = app.clone();
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            rect,
+            ..
+        } = event
+        {
+            crate::panic_guard::guard("tray", || toggle_popover(&app, Some(rect)));
+        }
+    }));
     *CURRENT.lock().unwrap_or_else(|p| p.into_inner()) = TrayState {
         glyph: Some(Glyph::Idle),
         tooltip: Some("Otto".to_string()),
@@ -263,14 +262,17 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn set_glyph(app: &AppHandle, glyph: Glyph, tooltip: &str) {
+fn set_glyph(_: &AppHandle, glyph: Glyph, tooltip: &str) {
+    crate::native::on_main(|| render_glyph(glyph, tooltip));
+}
+fn render_glyph(glyph: Glyph, tooltip: &str) {
     let mut cur = CURRENT.lock().unwrap_or_else(|p| p.into_inner());
     let glyph_changed = cur.glyph != Some(glyph);
     let tooltip_changed = cur.tooltip.as_deref() != Some(tooltip);
     if !glyph_changed && !tooltip_changed {
         return;
     }
-    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+    let Some(tray) = tray() else {
         return;
     };
     if tooltip_changed && tray.set_tooltip(Some(tooltip)).is_ok() {
@@ -303,11 +305,13 @@ fn tooltip_for(running: u32, needs_you: u32) -> String {
 /// Counts from the primary app window → glyph + tooltip.
 /// The menu-bar icon is app-global, so only the primary app window writes it
 /// (same single-writer rule as `set_badge_count`).
-#[tauri::command]
-pub fn tray_set_status(app: AppHandle, webview: tauri::Webview, running: u32, needs_you: u32) {
-    let is_primary =
-        crate::windows::primary_window(&app).is_some_and(|w| w.label() == webview.label());
-    if !is_primary {
+pub fn tray_set_status(
+    app: AppHandle,
+    webview: crate::native::Webview,
+    running: u32,
+    needs_you: u32,
+) {
+    if !crate::windows::is_status_writer(&app, &webview) {
         return;
     }
     set_glyph(
@@ -319,7 +323,7 @@ pub fn tray_set_status(app: AppHandle, webview: tauri::Webview, running: u32, ne
 
 // ---- popover -------------------------------------------------------------
 
-fn build_popover(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+fn build_popover(app: &AppHandle) -> crate::native::Result<crate::native::WebviewWindow> {
     if let Some(w) = app.get_webview_window(POPOVER_LABEL) {
         return Ok(w);
     }
@@ -330,35 +334,13 @@ fn build_popover(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     )
     .title("Otto")
     .inner_size(POPOVER_W, POPOVER_H)
-    .decorations(false)
+    .panel()
     .transparent(true)
-    .shadow(true)
-    .resizable(false)
-    .maximizable(false)
-    .minimizable(false)
-    .always_on_top(true)
-    .visible_on_all_workspaces(true)
-    .skip_taskbar(true)
     .visible(false)
-    .focused(false)
     .accept_first_mouse(true)
-    .disable_drag_drop_handler()
     .initialization_script(format!("window.__OTTO_WIN__='{POPOVER_LABEL}';"))
     .build()?;
-    let for_main = win.clone();
-    let _ = app.run_on_main_thread(move || {
-        crate::panel::make_nonactivating_panel(&for_main);
-        #[cfg(target_os = "macos")]
-        {
-            use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
-            let _ = apply_vibrancy(
-                &for_main,
-                NSVisualEffectMaterial::Popover,
-                Some(NSVisualEffectState::Active),
-                Some(12.0),
-            );
-        }
-    });
+    win.vibrancy(window_vibrancy::NSVisualEffectMaterial::Popover, Some(12.0));
     Ok(win)
 }
 
@@ -379,39 +361,26 @@ fn popover_origin(icon: (f64, f64, f64, f64), screen: (f64, f64, f64, f64)) -> (
 
 /// The tray reports its rect in physical px of the menu-bar screen; convert
 /// with THAT screen's scale factor and clamp the popover into it.
-fn position_popover(app: &AppHandle, win: &tauri::WebviewWindow, rect: tauri::Rect) {
+fn position_popover(app: &AppHandle, win: &crate::native::WebviewWindow, rect: tray_icon::Rect) {
     let monitors = app.available_monitors().unwrap_or_default();
-    let (ppos, psize) = match (rect.position, rect.size) {
-        (tauri::Position::Physical(p), tauri::Size::Physical(s)) => {
-            ((p.x as f64, p.y as f64), (s.width as f64, s.height as f64))
-        }
-        (tauri::Position::Logical(p), tauri::Size::Logical(s)) => {
-            // Already points: place directly on the first matching screen.
-            let screen = monitors
-                .iter()
-                .map(logical_rect)
-                .find(|&(x, y, w, h)| p.x >= x && p.x < x + w && p.y >= y && p.y < y + h)
-                .unwrap_or((p.x - POPOVER_W, p.y, POPOVER_W * 3.0, POPOVER_H * 2.0));
-            let (x, y) = popover_origin((p.x, p.y, s.width, s.height), screen);
-            let _ = win.set_position(LogicalPosition::new(x, y));
-            return;
-        }
-        // Mixed units never happen in practice; fall back to physical math.
-        (pos, size) => {
-            let p = pos.to_physical::<f64>(1.0);
-            let s = size.to_physical::<f64>(1.0);
-            ((p.x, p.y), (s.width, s.height))
-        }
+    let ppos = (rect.position.x, rect.position.y);
+    let psize = (rect.size.width as f64, rect.size.height as f64);
+    // The click supplies the display even when physical coordinate ranges
+    // overlap. A programmatic open may have its cursor away from the icon.
+    let cursor = app.monitor_under_cursor();
+    let covers_icon = |m: &&crate::native::Monitor| {
+        let scale = m.scale_factor();
+        m.contains_point(
+            (ppos.0 + psize.0 * 0.5) / scale,
+            (ppos.1 + psize.1 * 0.5) / scale,
+        )
     };
-    let monitor = monitors.iter().find(|m| {
-        let p = m.position();
-        let s = m.size();
-        ppos.0 >= p.x as f64
-            && ppos.0 < p.x as f64 + s.width as f64
-            && ppos.1 >= p.y as f64
-            && ppos.1 < p.y as f64 + s.height as f64
-    });
-    let Some(m) = monitor.or_else(|| monitors.first()) else {
+    let Some(m) = cursor
+        .as_ref()
+        .filter(covers_icon)
+        .or_else(|| monitors.iter().find(covers_icon))
+        .or_else(|| monitors.first())
+    else {
         return;
     };
     let scale = m.scale_factor();
@@ -425,7 +394,7 @@ fn position_popover(app: &AppHandle, win: &tauri::WebviewWindow, rect: tauri::Re
     let _ = win.set_position(LogicalPosition::new(x, y));
 }
 
-fn logical_rect(m: &tauri::Monitor) -> (f64, f64, f64, f64) {
+fn logical_rect(m: &crate::native::Monitor) -> (f64, f64, f64, f64) {
     let scale = m.scale_factor();
     let p = m.position();
     let s = m.size();
@@ -437,12 +406,9 @@ fn logical_rect(m: &tauri::Monitor) -> (f64, f64, f64, f64) {
     )
 }
 
-pub fn show_popover(app: &AppHandle, rect: Option<tauri::Rect>) {
+pub fn show_popover(app: &AppHandle, rect: Option<tray_icon::Rect>) {
     let Ok(win) = build_popover(app) else { return };
-    let rect = rect.or_else(|| {
-        app.tray_by_id(TRAY_ID)
-            .and_then(|t| t.rect().ok().flatten())
-    });
+    let rect = rect.or_else(|| crate::native::on_main(|| tray().and_then(|t| t.rect())));
     if let Some(r) = rect {
         position_popover(app, &win, r);
     }
@@ -462,7 +428,7 @@ pub fn hide_popover(app: &AppHandle) {
     }
 }
 
-fn toggle_popover(app: &AppHandle, rect: Option<tauri::Rect>) {
+fn toggle_popover(app: &AppHandle, rect: Option<tray_icon::Rect>) {
     let visible = app
         .get_webview_window(POPOVER_LABEL)
         .and_then(|w| w.is_visible().ok())
@@ -488,13 +454,12 @@ pub fn on_blur(app: &AppHandle) {
         LAST_BLUR_HIDE_MS.store(now_ms(), Ordering::SeqCst);
         // Hide on the next loop turn, not inside the popover's own
         // Focused(false) dispatch (re-entrant window events can abort the
-        // app from tao's sendEvent — see panes::destroyed).
+        // app from AppKit’s sendEvent — see panes::destroyed).
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || hide_popover(&handle));
     }
 }
 
-#[tauri::command]
 pub fn tray_popover_hide(app: AppHandle) {
     hide_popover(&app);
 }
@@ -506,10 +471,9 @@ pub struct TrayInfo {
     pub has_tray: bool,
 }
 
-#[tauri::command]
-pub fn tray_info(app: AppHandle) -> TrayInfo {
+pub fn tray_info(_app: AppHandle) -> TrayInfo {
     TrayInfo {
-        has_tray: app.tray_by_id(TRAY_ID).is_some(),
+        has_tray: crate::native::on_main(|| tray().is_some()),
     }
 }
 

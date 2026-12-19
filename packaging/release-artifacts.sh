@@ -12,7 +12,7 @@
 #       app, writes Otto_<v>_aarch64.app.tar.gz, the DMG (signed, notarized,
 #       stapled) + .sha256, notes.md.
 #   release-artifacts.sh update <version> <out-dir> <asset-base-url>
-#       Env TAURI_SIGNING_PRIVATE_KEY (+ _PASSWORD): the updater's minisign key.
+#       Env OTTO_UPDATE_PRIVATE_KEY and OTTO_UPDATE_KEY_PASSWORD: the updater's minisign key.
 #       Signs the archive bound to <version> and writes latest.json.
 #       asset-base-url: https://github.com/<owner>/<repo>/releases/download/v<version>
 #
@@ -46,9 +46,8 @@ NAME="Otto_${VERSION}_aarch64"
 TAR="$OUT/$NAME.app.tar.gz"
 
 if [[ "$PHASE" == update ]]; then
-    # The Tauri CLI from packaging/signer's lockfile (npm ci --ignore-scripts);
-    # --app-version needs >= 2.12.
-    "${OTTO_TAURI_CLI:-$HERE/signer/node_modules/.bin/tauri}" signer sign --app-version "$VERSION" "$TAR" >/dev/null
+    # Built from the committed lockfile before credentials are provided.
+    "$HERE/signer/target/release/otto-release-signer" sign "$VERSION" "$TAR"
     base64 --decode < "$TAR.sig" | grep -q $'\tversion:'"$VERSION"'$' \
         || { echo "signature does not carry version:$VERSION" >&2; exit 1; }
     manifest latest-json "$VERSION" "$TAR.sig" "$BASE_URL/$NAME.app.tar.gz" > "$OUT/latest.json"

@@ -18,7 +18,7 @@ def decode(text):
 
 
 def verify(archive, public, signature, version, scratch):
-    # Same prehashed Minisign format as the locked Tauri signer. Verify both
+    # Same prehashed Minisign format as the installed clients. Verify both
     # Ed25519 signatures, including the trusted version comment, via Node's
     # built-in crypto (already on the signing runner). No installed packages.
     key = decode(decode(public).splitlines()[1])
@@ -109,7 +109,7 @@ if __name__ == "__main__":
     parser.add_argument("repo")
     parser.add_argument("version")
     args = parser.parse_args()
-    config = json.loads(Path("apps/desktop/src-tauri/tauri.conf.json").read_text())
+    config = json.loads(Path("apps/desktop/src-tauri/desktop.json").read_text())
     versions = re.findall(r"^### What's new in (\d+\.\d+\.\d+)$", Path("CHANGELOG.md").read_text(), re.M)
     previous = versions[versions.index(args.version.split("-")[0]) + 1]
     probe(args.dist, args.repo, args.version, previous, config["plugins"]["updater"]["pubkey"])

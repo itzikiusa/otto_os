@@ -1,6 +1,6 @@
 //! Show an isolated remote view only after its leaf pin matches and WebKit
 //! commits a document for that origin. A slow subresource must not delay pairing.
-use tauri::{webview::PageLoadEvent, Url};
+use crate::native::{PageLoadEvent, Url};
 use tokio::{
     sync::oneshot,
     time::{timeout, Duration},

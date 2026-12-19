@@ -85,8 +85,8 @@ void (async () => {
   };
   window.addEventListener('pagehide', () => { void stop(); });
   if (role === 'local') {
-    await window.__TAURI_INTERNALS__.invoke('daemon_restart'); // Harmless fixture sentinel.
-    await window.__TAURI_INTERNALS__.invoke('open_room_window', {url: window.__probeInvitation});
+    await window.__OTTO_DESKTOP__.invoke('daemon_restart'); // Harmless fixture sentinel.
+    await window.__OTTO_DESKTOP__.invoke('open_room_window', {url: window.__probeInvitation});
   }
   status();
 })();

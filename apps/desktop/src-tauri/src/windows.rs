@@ -20,10 +20,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use tauri::{Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
+use crate::native::{WebviewUrl, WebviewWindowBuilder};
 
-/// One window's persisted placement (physical pixels, like tauri reports them).
+pub(crate) mod placement;
+use placement::{place, Displays};
+use serde::{Deserialize, Serialize};
+
+/// One window's persisted placement (physical pixels, as reported by the native host).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct WinFrame {
     pub label: String,
@@ -33,6 +36,9 @@ pub struct WinFrame {
     pub h: u32,
     #[serde(default)]
     pub fullscreen: bool,
+    /// Scale at capture time. Absent for layouts written by older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -76,8 +82,7 @@ pub fn save(path: &Path, reg: &Registry) -> std::io::Result<()> {
     crate::fs_atomic::write_atomic_json_pretty(path, reg, None)
 }
 
-/// Clamp a frame onto the available monitors (each `(x, y, w, h)` in physical
-/// px). A frame whose title-bar region intersects no monitor (unplugged screen)
+/// Clamp a frame onto the available monitors in the same coordinate system. A frame whose title-bar region intersects no monitor (unplugged screen)
 /// is recentred on the first monitor; sizes are left alone (the OS clips).
 pub fn clamp_frame(frame: &mut WinFrame, monitors: &[(i32, i32, u32, u32)]) {
     if monitors.is_empty() {
@@ -122,11 +127,20 @@ pub fn fit_frame(frame: &mut WinFrame, monitors: &[(i32, i32, u32, u32)]) {
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut guard = REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
-    let reg = guard.get_or_insert_with(|| load(&registry_path()));
+    let reg = guard.get_or_insert_with(|| {
+        if crate::native::probe::MODE.get().is_some() {
+            Registry::default()
+        } else {
+            load(&registry_path())
+        }
+    });
     f(reg)
 }
 
 fn persist_snapshot(gen: u64, snapshot: &Registry, coalesce: bool) {
+    if crate::native::probe::MODE.get().is_some() {
+        return;
+    }
     let mut last = PERSIST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if gen <= *last || (coalesce && PERSIST_GEN.load(Ordering::SeqCst) > gen) {
         return;
@@ -151,7 +165,7 @@ fn persist() {
 fn persist_async() {
     let (gen, snapshot) =
         with_registry(|r| (PERSIST_GEN.fetch_add(1, Ordering::SeqCst) + 1, r.clone()));
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         persist_snapshot(gen, &snapshot, true);
     });
 }
@@ -204,48 +218,102 @@ fn keeps_app_alive(label: &str) -> bool {
     is_app_window(label) || label.starts_with("host-room-")
 }
 
-/// The window "Open Otto" should surface: `main`, else the focused app window,
-/// else any app window.
-pub fn primary_window(app: &tauri::AppHandle) -> Option<tauri::Window> {
+/// Rune knows its primary surface. Otto also owns independent AppKit windows
+/// that can outlive it. A Dock click should surface a surviving workspace
+/// without reopening a closed primary or displacing a visible secondary.
+pub fn reopen(app: &crate::native::AppHandle) -> bool {
+    let windows = app.windows();
+    let live = windows.values().filter(|w| keeps_app_alive(w.label()));
+    if live
+        .clone()
+        .any(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+    {
+        return true;
+    }
+    let target = live.min_by_key(|w| {
+        (
+            w.label() != "main",
+            !is_registry_window(w.label()),
+            !is_app_window(w.label()),
+            w.label(),
+        )
+    });
+    if let Some(w) = target {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+    // With no eligible window, the last close is already requesting quit.
+    true
+}
+
+fn workspace_rank(label: &str) -> (bool, u32, &str) {
+    let number = label.strip_prefix('w').and_then(|n| n.parse().ok());
+    (label != "main", number.unwrap_or(u32::MAX), label)
+}
+
+/// The Dock and tray have one writer even after the first window closes.
+/// Focus changes must not hand the job to a pop-out or another WebView.
+/// Compare the live window identity as well as the label to reject stale IPC.
+pub fn is_status_writer(app: &crate::native::AppHandle, view: &crate::native::Webview) -> bool {
+    crate::native::on_main(|| {
+        let writer = app.get_window("main").or_else(|| {
+            let wins = app.windows();
+            wins.values()
+                .filter(|win| is_registry_window(win.label()))
+                .min_by_key(|win| workspace_rank(win.label()))
+                .cloned()
+        });
+        writer.is_some_and(|win| view.label() == win.label() && view.window() == win)
+    })
+}
+
+/// Prefer the original workspace, then the focused workspace, then the oldest.
+pub fn workspace_window(app: &crate::native::AppHandle) -> Option<crate::native::Window> {
     if let Some(main) = app.get_window("main") {
         return Some(main);
     }
     let wins = app.windows();
     wins.values()
-        .find(|w| is_app_window(w.label()) && w.is_focused().unwrap_or(false))
-        .or_else(|| wins.values().find(|w| is_registry_window(w.label())))
-        .or_else(|| wins.values().find(|w| is_app_window(w.label())))
+        .filter(|win| is_registry_window(win.label()))
+        .min_by_key(|win| {
+            (
+                !win.is_focused().unwrap_or(false),
+                workspace_rank(win.label()),
+            )
+        })
         .cloned()
 }
 
-pub(crate) fn monitors_of(app: &tauri::AppHandle) -> Vec<(i32, i32, u32, u32)> {
-    app.available_monitors()
-        .map(|ms| {
-            ms.iter()
-                .map(|m| {
-                    let p = m.position();
-                    let s = m.size();
-                    (p.x, p.y, s.width, s.height)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// General shell events may also target a surviving pop-out.
+pub fn primary_window(app: &crate::native::AppHandle) -> Option<crate::native::Window> {
+    workspace_window(app).or_else(|| {
+        let wins = app.windows();
+        wins.values()
+            .filter(|win| is_app_window(win.label()))
+            .min_by_key(|win| (!win.is_focused().unwrap_or(false), win.label()))
+            .cloned()
+    })
 }
 
 /// Current physical frame of a live window (None while minimized/gone).
-pub(crate) fn live_frame(win: &tauri::Window) -> Option<WinFrame> {
+pub(crate) fn live_frame(win: &crate::native::Window) -> Option<WinFrame> {
     if let Some(frame) = crate::panes::original_frame(win.label()) {
         return Some(frame);
     }
-    let pos = win.outer_position().ok()?;
-    let size = win.outer_size().ok()?;
-    Some(WinFrame {
-        label: win.label().to_string(),
-        x: pos.x,
-        y: pos.y,
-        w: size.width,
-        h: size.height,
-        fullscreen: win.is_fullscreen().unwrap_or(false),
+    // Use one main-queue snapshot. Moving across a display boundary in
+    // between position, size and scale queries would corrupt the next restore.
+    crate::native::on_main(|| {
+        let pos = win.outer_position().ok()?;
+        let size = win.outer_size().ok()?;
+        Some(WinFrame {
+            label: win.label().to_string(),
+            x: pos.x,
+            y: pos.y,
+            w: size.width,
+            h: size.height,
+            fullscreen: win.is_fullscreen().unwrap_or(false),
+            scale: win.scale_factor().ok(),
+        })
     })
 }
 
@@ -256,7 +324,7 @@ fn remember_frame(reg: &mut Registry, frame: WinFrame) {
     }
 }
 
-fn record_live_frames(app: &tauri::AppHandle) {
+fn record_live_frames(app: &crate::native::AppHandle) {
     let frames: Vec<WinFrame> = app
         .windows()
         .values()
@@ -272,23 +340,23 @@ fn record_live_frames(app: &tauri::AppHandle) {
 
 /// Write every live window's frame into the registry (+ disk synchronously).
 /// Used on quit.
-pub fn snapshot_all(app: &tauri::AppHandle) {
+pub fn snapshot_all(app: &crate::native::AppHandle) {
     record_live_frames(app);
     persist();
 }
 
 /// Snapshot every live window's frame and flush to disk off the main thread.
-fn snapshot_all_async(app: &tauri::AppHandle) {
+fn snapshot_all_async(app: &crate::native::AppHandle) {
     record_live_frames(app);
     persist_async();
 }
 
 /// Debounced snapshot: coalesce the Moved/Resized event storm into one save
 /// ~400ms after the last event.
-pub fn schedule_snapshot(app: &tauri::AppHandle) {
+pub fn schedule_snapshot(app: &crate::native::AppHandle) {
     let gen = SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(400)).await;
         if SAVE_GEN.load(Ordering::SeqCst) == gen && !is_quitting() {
             // Serialize the read and merge with Destroyed. A worker holding
@@ -303,10 +371,10 @@ pub fn schedule_snapshot(app: &tauri::AppHandle) {
     });
 }
 
-/// Tauri holds a close with a JS listener while the editor saves or cancels.
+/// The desktop host holds a close with a JS listener while the editor saves or cancels.
 /// Keep the final geometry while the native handle is still available. Only
 /// Destroyed commits a close, even if the same window requests it twice.
-pub fn on_close_requested(app: &tauri::AppHandle, label: &str) {
+pub fn on_close_requested(app: &crate::native::AppHandle, label: &str) {
     if !is_quitting() && is_registry_window(label) {
         if let Some(frame) = app.get_window(label).as_ref().and_then(live_frame) {
             with_registry(|reg| remember_frame(reg, frame));
@@ -340,7 +408,7 @@ fn after_destroy(
     AfterDestroy::Forgotten
 }
 
-/// Tauri has already removed the native window from its manager. The last
+/// The native registry no longer contains the closed window. The last
 /// working window keeps its saved frame for the normal quit snapshot. Hidden
 /// panels may still be open, so the caller must explicitly request exit.
 pub fn on_destroyed(label: &str, remaining: usize) -> bool {
@@ -355,7 +423,7 @@ pub fn on_destroyed(label: &str, remaining: usize) -> bool {
 }
 
 /// App windows (the ones that keep Otto running) other than `except`.
-pub fn alive_window_count(app: &tauri::AppHandle, except: Option<&str>) -> usize {
+pub fn alive_window_count(app: &crate::native::AppHandle, except: Option<&str>) -> usize {
     app.windows()
         .keys()
         .filter(|l| keeps_app_alive(l) && Some(l.as_str()) != except)
@@ -363,45 +431,45 @@ pub fn alive_window_count(app: &tauri::AppHandle, except: Option<&str>) -> usize
 }
 
 /// Builder options shared by every Otto window — parity with the `main` window
-/// declared in tauri.conf.json, plus the per-window id the SPA keys state off.
-fn build_window(app: &tauri::AppHandle, frame: &WinFrame) -> tauri::Result<tauri::WebviewWindow> {
-    build_window_with_init(app, frame, None)
+/// declared in desktop.json, plus the per-window id the SPA keys state off.
+fn build_window(
+    app: &crate::native::AppHandle,
+    frame: &WinFrame,
+) -> crate::native::Result<crate::native::WebviewWindow> {
+    build_window_at(app, frame, None)
 }
 
-/// `extra_init` is appended to the identity init script — used by the snip
-/// editor window to inject its initial route (`__OTTO_ROUTE__`). Callers are
-/// responsible for only passing validated, quote-free payloads.
-fn build_window_with_init(
-    app: &tauri::AppHandle,
+/// Supply the initial hash before the first navigation. A later eval could
+/// race the first WebKit commit or briefly restore a previous route.
+fn build_window_at(
+    app: &crate::native::AppHandle,
     frame: &WinFrame,
-    extra_init: Option<&str>,
-) -> tauri::Result<tauri::WebviewWindow> {
-    let win = WebviewWindowBuilder::new(app, &frame.label, WebviewUrl::App("index.html".into()))
+    route: Option<&str>,
+) -> crate::native::Result<crate::native::WebviewWindow> {
+    let url = match route {
+        Some(r) if crate::popout::route_ok(r) => format!("index.html#/{r}"),
+        Some(_) => return Err("Invalid initial route".into()),
+        None => "index.html".into(),
+    };
+    let win = WebviewWindowBuilder::new(app, &frame.label, WebviewUrl::App(url.into()))
         .title("Otto")
         .min_inner_size(980.0, 640.0)
-        .title_bar_style(tauri::TitleBarStyle::Overlay)
-        .hidden_title(true)
+        .overlay()
         .transparent(true)
         .accept_first_mouse(true)
-        .disable_drag_drop_handler()
         // Terminal parse (setTimeout) and paint (rAF) stall for ~1 s per
         // frame when WebKit decides an occluded window is "inactive".
         .background_throttling(crate::NO_THROTTLE)
-        .initialization_script(format!(
-            "window.__OTTO_WIN__='{}';{}",
-            frame.label,
-            extra_init.unwrap_or("")
-        ))
+        .initialization_script(format!("window.__OTTO_WIN__='{}';", frame.label))
         .build()?;
-    let _ = win.set_position(PhysicalPosition::new(frame.x, frame.y));
-    let _ = win.set_size(PhysicalSize::new(frame.w, frame.h));
+    place(&win, frame);
     if frame.fullscreen {
         let _ = win.set_fullscreen(true);
     }
     #[cfg(target_os = "macos")]
     {
-        use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
-        let _ = apply_vibrancy(&win, NSVisualEffectMaterial::Sidebar, None, None);
+        use window_vibrancy::NSVisualEffectMaterial;
+        win.vibrancy(NSVisualEffectMaterial::Sidebar, None);
     }
     Ok(win)
 }
@@ -413,16 +481,15 @@ const SECONDARY_RESTORE_DELAY: Duration = Duration::from_millis(120);
 /// Startup: restore the main window's frame immediately and defer secondary
 /// windows recorded in the registry (clamped back on-screen if displays
 /// changed) so secondary WebViews never block primary launch.
-pub fn restore(app: &tauri::AppHandle) {
-    let monitors = monitors_of(app);
+pub fn restore(app: &crate::native::AppHandle) {
+    let displays = Displays::current(app);
     let entries = with_registry(|reg| reg.windows.clone());
     let mut secondary = Vec::new();
-    for mut frame in entries {
-        clamp_frame(&mut frame, &monitors);
+    for saved in entries {
+        let frame = displays.restore(saved);
         if frame.label == "main" {
             if let Some(main) = app.get_window("main") {
-                let _ = main.set_position(PhysicalPosition::new(frame.x, frame.y));
-                let _ = main.set_size(PhysicalSize::new(frame.w, frame.h));
+                place(&main, &frame);
                 if frame.fullscreen {
                     let _ = main.set_fullscreen(true);
                 }
@@ -447,7 +514,7 @@ pub fn restore(app: &tauri::AppHandle) {
     persist_async();
     if !secondary.is_empty() {
         let app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        tokio::spawn(async move {
             tokio::time::sleep(SECONDARY_RESTORE_DELAY).await;
             if is_quitting() {
                 return;
@@ -475,21 +542,31 @@ pub fn restore(app: &tauri::AppHandle) {
 
 /// `File → New Window`: mint the next label, cascade from the focused window,
 /// record it, create it.
-pub fn create_new_window(app: &tauri::AppHandle) {
-    let monitors = monitors_of(app);
+pub fn create_new_window(app: &crate::native::AppHandle) {
+    if let Err(e) = create_workspace(app, None) {
+        eprintln!("could not create window: {e}");
+    }
+}
+
+pub(crate) fn create_workspace(
+    app: &crate::native::AppHandle,
+    route: Option<&str>,
+) -> crate::native::Result<crate::native::Window> {
+    let displays = Displays::current(app);
     let base = app
         .windows()
         .values()
         .find(|w| w.is_focused().unwrap_or(false) && is_registry_window(w.label()))
         .and_then(live_frame)
         .or_else(|| app.get_window("main").as_ref().and_then(live_frame));
-    let mut frame = base.unwrap_or(WinFrame {
+    let mut frame = base.map(|f| displays.points(f)).unwrap_or(WinFrame {
         label: String::new(),
         x: 120,
         y: 120,
         w: 1280,
         h: 800,
         fullscreen: false,
+        scale: Some(1.),
     });
     frame.label = with_registry(|reg| {
         let n = reg.next_id.max(2);
@@ -499,36 +576,33 @@ pub fn create_new_window(app: &tauri::AppHandle) {
     frame.x += 24;
     frame.y += 24;
     frame.fullscreen = false;
-    clamp_frame(&mut frame, &monitors); // recentre if it landed on no monitor
-    fit_frame(&mut frame, &monitors); // then keep every edge grabbable
-    match build_window(app, &frame) {
-        Ok(_) => {
-            with_registry(|reg| reg.windows.push(frame));
-            persist_async();
-        }
-        Err(e) => eprintln!("could not create window: {e}"),
-    }
+    displays.fit(&mut frame);
+    let win = build_window_at(app, &frame, route)?;
+    let actual = live_frame(&win).unwrap_or(frame);
+    with_registry(|reg| remember_frame(reg, actual));
+    persist_async();
+    Ok(win)
 }
 
 /// Snip editor window: a normal `w<N>` window (same ACL/registry/restore
 /// path as File → New Window) whose init script pre-routes the SPA to
-/// `#/snip/<id>`. The id is validated by the caller (snip.rs) — alnum only —
-/// before it is embedded in the script.
-pub fn create_snip_window(app: &tauri::AppHandle, snip_id: &str) -> Result<(), String> {
-    let monitors = monitors_of(app);
+/// `#/snip/<id>`. The caller (snip.rs) validates the id.
+pub fn create_snip_window(app: &crate::native::AppHandle, snip_id: &str) -> Result<(), String> {
+    let displays = Displays::current(app);
     let base = app
         .windows()
         .values()
         .find(|w| w.is_focused().unwrap_or(false) && is_registry_window(w.label()))
         .and_then(live_frame)
         .or_else(|| app.get_window("main").as_ref().and_then(live_frame));
-    let mut frame = base.unwrap_or(WinFrame {
+    let mut frame = base.map(|f| displays.points(f)).unwrap_or(WinFrame {
         label: String::new(),
         x: 120,
         y: 120,
         w: 1160,
         h: 800,
         fullscreen: false,
+        scale: Some(1.),
     });
     frame.label = with_registry(|reg| {
         let n = reg.next_id.max(2);
@@ -540,12 +614,12 @@ pub fn create_snip_window(app: &tauri::AppHandle, snip_id: &str) -> Result<(), S
     frame.w = frame.w.min(1160);
     frame.h = frame.h.min(820);
     frame.fullscreen = false;
-    clamp_frame(&mut frame, &monitors);
-    fit_frame(&mut frame, &monitors);
-    let init = format!("window.__OTTO_ROUTE__='snip/{snip_id}';");
-    match build_window_with_init(app, &frame, Some(&init)) {
+    displays.fit(&mut frame);
+    let route = format!("snip/{snip_id}");
+    match build_window_at(app, &frame, Some(&route)) {
         Ok(win) => {
-            with_registry(|reg| reg.windows.push(frame));
+            let actual = live_frame(&win).unwrap_or(frame);
+            with_registry(|reg| remember_frame(reg, actual));
             persist_async();
             // The capture usually starts while another app (Chrome, …) is
             // frontmost — the global shortcut works app-unfocused — so the
@@ -558,7 +632,6 @@ pub fn create_snip_window(app: &tauri::AppHandle, snip_id: &str) -> Result<(), S
 }
 
 /// Live window labels for the SPA's stale-state GC (`windows_registry` command).
-#[tauri::command]
 pub fn windows_registry() -> Vec<String> {
     with_registry(|reg| reg.windows.iter().map(|w| w.label.clone()).collect())
 }
@@ -575,6 +648,7 @@ mod tests {
             w: 1000,
             h: 700,
             fullscreen: false,
+            scale: Some(1.),
         }
     }
 
@@ -660,6 +734,13 @@ mod tests {
     }
 
     #[test]
+    fn workspace_order_is_stable_across_focus_and_numeric_labels() {
+        let mut labels = ["w101", "w3", "main", "w10", "w2"];
+        labels.sort_by_key(|label| workspace_rank(label));
+        assert_eq!(labels, ["main", "w2", "w3", "w10", "w101"]);
+    }
+
+    #[test]
     fn ephemeral_and_remote_windows_never_enter_registry() {
         assert!(is_registry_window("main"));
         assert!(is_registry_window("w2"));
@@ -707,6 +788,7 @@ mod tests {
                     w: 1280,
                     h: 800,
                     fullscreen: false,
+                    scale: Some(1.),
                 },
                 WinFrame {
                     label: "w2".into(),
@@ -715,6 +797,7 @@ mod tests {
                     w: 1000,
                     h: 700,
                     fullscreen: true,
+                    scale: Some(1.),
                 },
             ],
         };
@@ -745,6 +828,7 @@ mod tests {
             w: 1280,
             h: 800,
             fullscreen: false,
+            scale: Some(1.),
         };
         let before = ok.clone();
         clamp_frame(&mut ok, &monitors);
@@ -758,6 +842,7 @@ mod tests {
             w: 1280,
             h: 800,
             fullscreen: false,
+            scale: Some(1.),
         };
         clamp_frame(&mut lost, &monitors);
         assert_eq!(lost.x, (2560 - 1280) / 2);
@@ -771,6 +856,7 @@ mod tests {
             w: 100,
             h: 100,
             fullscreen: false,
+            scale: Some(1.),
         };
         let before = untouched.clone();
         clamp_frame(&mut untouched, &[]);
@@ -788,6 +874,7 @@ mod tests {
             w: 2560,
             h: 1410,
             fullscreen: false,
+            scale: Some(1.),
         };
         fit_frame(&mut f, &monitors);
         assert!(f.x + f.w as i32 <= 1728 + 2560, "right edge on-screen");
@@ -806,6 +893,7 @@ mod tests {
             w: 2560,
             h: 1410,
             fullscreen: false,
+            scale: Some(1.),
         };
         fit_frame(&mut f, &monitors);
         assert_eq!((f.w, f.h), (1512, 982));
@@ -822,6 +910,7 @@ mod tests {
             w: 1280,
             h: 800,
             fullscreen: false,
+            scale: Some(1.),
         };
         let before = ok.clone();
         fit_frame(&mut ok, &monitors);
@@ -842,6 +931,7 @@ mod tests {
             w: 2560,
             h: 1410,
             fullscreen: false,
+            scale: Some(1.),
         };
         fit_frame(&mut f, &monitors);
         // Fitted within the SECOND monitor's bounds.
@@ -850,133 +940,46 @@ mod tests {
         assert!(f.y + f.h as i32 <= 1440);
     }
 
-    /// Guard: the capability file must grant IPC to every real Otto window
-    /// (`main`, `w2`, `w3`, …) or drag/maximize/menu/zoom silently die in
-    /// secondary windows.
-    ///
-    /// Security invariant, pinned two ways: embedded-browser tabs
-    /// (`otto-browser-*`) are child WEBVIEWS of these very windows, so they
-    /// PASS tauri's window-label predicate — what actually denies them IPC is
-    /// the execution context: this capability must stay local-only (no
-    /// `remote` block, `local` not disabled, no `webviews` list). The label
-    /// assertions below are a second tripwire against someone widening the
-    /// patterns themselves (e.g. `"*"` or `"otto-*"`).
     #[test]
-    fn capability_covers_secondary_windows_but_not_browser() {
-        // '*'-only glob, mirroring how tauri matches capability window
-        // patterns. Any other glob syntax must extend this helper, not
-        // silently mismatch tauri semantics.
-        fn glob_match(pat: &str, s: &str) -> bool {
-            assert!(
-                !pat.contains('?') && !pat.contains('['),
-                "extend glob_match for {pat}"
-            );
-            match pat.split_once('*') {
-                None => pat == s,
-                Some((pre, rest)) => {
-                    assert!(!rest.contains('*'), "extend glob_match for {pat}");
-                    s.strip_prefix(pre)
-                        .is_some_and(|tail| tail.ends_with(rest) && tail.len() >= rest.len())
-                }
+    fn native_controls_are_bound_to_local_views() {
+        use crate::native::bridge::{local_view, permits};
+        for label in [
+            "main",
+            "w2",
+            "w34",
+            "popout-7",
+            "otto-pane-w2",
+            "otto-pane-main",
+            crate::bar::LABEL,
+            crate::tray::POPOVER_LABEL,
+            "otto-ide-window",
+            "ide-2",
+        ] {
+            assert!(local_view(label), "{label}");
+            for command in [
+                "window_drag",
+                "window_close",
+                "window_destroy",
+                "window_toggle_maximize",
+                "view_zoom",
+            ] {
+                assert!(permits(label, command), "{label} {command}");
             }
         }
-        let raw = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/capabilities/default.json"
-        ))
-        .expect("capability file");
-        let cap: serde_json::Value = serde_json::from_slice(&raw).expect("valid json");
-        let patterns: Vec<String> = cap["windows"]
-            .as_array()
-            .expect("windows array")
-            .iter()
-            .map(|v| v.as_str().expect("string pattern").to_string())
-            .collect();
-        let covered = |label: &str| patterns.iter().any(|p| glob_match(p, label));
-        assert!(covered("main"), "main window must keep IPC");
-        assert!(covered("w2"), "first secondary window needs IPC");
-        assert!(covered("w34"), "all minted w<N> labels need IPC");
-        // Pop-outs and the two panels load the bundled SPA and need IPC too
-        // (listen, invoke, drag) — labels pinned to the modules' constants.
-        assert!(
-            covered(&format!("{}7", crate::popout::PREFIX)),
-            "pop-outs need IPC"
-        );
-        assert!(covered(crate::bar::LABEL), "assistant bar needs IPC");
-        assert!(
-            covered(crate::tray::POPOVER_LABEL),
-            "tray popover needs IPC"
-        );
-        assert!(
-            covered("otto-ide-window") && covered("ide-2"),
-            "standalone IDE windows need IPC"
-        );
-        // Tripwire only: browser webviews reach the label predicate via their
-        // PARENT window's label, so this alone can't protect them — the
-        // context assertions below are the real gate.
-        assert!(
-            !covered("otto-browser-1"),
-            "window patterns must never be widened toward otto-browser-*"
-        );
-        // The actual remote-content gate: local-only execution context. A
-        // `remote` block (or `local: false`, or a `webviews` list naming the
-        // browser webviews) would hand IPC to remote pages inside these
-        // windows.
-        assert!(
-            cap.get("remote").is_none(),
-            "capability must not grant a remote execution context"
-        );
-        assert!(
-            cap.get("local").and_then(|v| v.as_bool()).unwrap_or(true),
-            "capability must stay enabled for the local context only"
-        );
-        assert!(
-            cap.get("webviews").is_none(),
-            "capability must match by window label, never by webview label"
-        );
-        // Drag + double-click-maximize both go through JS IPC (windowDrag.ts).
-        let perms: Vec<&str> = cap["permissions"]
-            .as_array()
-            .expect("permissions array")
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect();
-        assert!(perms.contains(&"core:window:allow-start-dragging"));
-        assert!(perms.contains(&"core:window:allow-toggle-maximize"));
-        // A JS `onCloseRequested` listener (the snip editor) makes Tauri hold
-        // the native close and finish it with `destroy()`: without it the
-        // window ignores Close, the red button and Delete alike.
-        assert!(perms.contains(&"core:window:allow-close"));
-        assert!(perms.contains(&"core:window:allow-destroy"));
-    }
-
-    /// Guard: `opener:allow-open-url` as a bare string only enables the
-    /// command — its URL scope is EMPTY, so `open_url` answers ForbiddenUrl
-    /// for every link and no external link in the app opens (terminal URLs,
-    /// PR links, markdown links all go through ui/src/lib/external.ts). The
-    /// grant must carry exactly the schemes `safeExternalUrl()` lets through.
-    #[test]
-    fn capability_scopes_open_url_to_web_and_mail_links() {
-        let raw = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/capabilities/default.json"
-        ))
-        .expect("capability file");
-        let cap: serde_json::Value = serde_json::from_slice(&raw).expect("valid json");
-        let grant = cap["permissions"]
-            .as_array()
-            .expect("permissions array")
-            .iter()
-            .find(|p| p["identifier"] == "opener:allow-open-url")
-            .expect("opener:allow-open-url must be granted WITH a url scope (object form)");
-        let mut allowed: Vec<&str> = grant["allow"]
-            .as_array()
-            .expect("allow list")
-            .iter()
-            .map(|e| e["url"].as_str().expect("url entry"))
-            .collect();
-        allowed.sort_unstable();
-        assert_eq!(allowed, ["http://*", "https://*", "mailto:*"]);
+        for label in [
+            "",
+            "w",
+            "w0",
+            "wrong",
+            "otto-pane-window-main",
+            "otto-pane-room-2",
+            "otto-browser-1",
+            "room-1",
+            "remote-otto-2",
+            "popout-foreign",
+        ] {
+            assert!(!local_view(label), "{label}");
+        }
     }
 
     #[test]
@@ -994,6 +997,7 @@ mod tests {
                 w: 1280,
                 h: 800,
                 fullscreen: false,
+                scale: Some(1.),
             }],
         };
         save(&path, &reg).expect("atomic save succeeds");

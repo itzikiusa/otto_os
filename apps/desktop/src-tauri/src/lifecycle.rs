@@ -231,8 +231,8 @@ pub fn heartbeat(count: impl Fn() -> usize + Send + 'static) {
 /// CloseRequested).
 static CLOSING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// A `CloseRequested` (title-bar ×, ⌘⇧W, or `close()` from code — Tauri
-/// routes both through it); `remaining` = app windows left if it closes.
+/// A `CloseRequested` (title-bar ×, ⌘⇧W, or `close()` from code).
+/// `remaining` counts app windows left if it closes.
 pub fn close_requested(label: &str, remaining: usize) {
     {
         let mut c = CLOSING.lock().unwrap_or_else(|e| e.into_inner());

@@ -3,8 +3,8 @@
 //! `packaging/deploy.sh` quits the app (AppleScript, then SIGTERM) and gives
 //! each attempt a few seconds; "app did not exit" meant a quit that started
 //! but never finished — a wedged main thread never ran the exit request, or
-//! the process hung after `applicationWillTerminate` (tao's `LoopDestroyed`,
-//! Tauri's cleanup, `exit()`'s atexit work). Nothing bounded either. Now:
+//! the process hung during teardown after `applicationWillTerminate`.
+//! A single deadline covers both cases.
 //!
 //! - every explicit quit (menu Quit, `app.exit`, the last app window closing,
 //!   AppKit's `terminate:` from an AppleScript quit) [`arm`]s a one-shot
@@ -25,11 +25,11 @@ use std::time::Duration;
 /// SIGTERM); a healthy quit (snapshot + teardown) takes well under a second.
 pub const DEADLINE: Duration = Duration::from_secs(3);
 
-static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+static APP: OnceLock<crate::native::AppHandle> = OnceLock::new();
 static ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Make the running app reachable from the signal thread (call in `setup`).
-pub fn register(app: &tauri::AppHandle) {
+pub fn register(app: &crate::native::AppHandle) {
     let _ = APP.set(app.clone());
 }
 
@@ -55,7 +55,7 @@ pub fn on_signal(app_ready: bool, already_quitting: bool) -> OnSignal {
 /// Quit the whole app the way menu Quit does: arm the deadline, mark the
 /// window set as quitting (so per-window close bookkeeping doesn't forget
 /// open windows) and snapshot it BEFORE exiting.
-pub fn quit_app(app: &tauri::AppHandle, reason: &str) {
+pub fn quit_app(app: &crate::native::AppHandle, reason: &str) {
     crate::lifecycle::durable(&format!("exit: {reason}"));
     arm(reason);
     crate::windows::mark_quitting();

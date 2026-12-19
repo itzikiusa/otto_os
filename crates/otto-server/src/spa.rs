@@ -44,8 +44,8 @@ const REVALIDATE: &str = "no-cache";
 
 /// CSP for the UI when ottod itself serves it (remote/LAN/Tailscale clients,
 /// `npm run preview` against the daemon). Mirrors the desktop app's CSP in
-/// `apps/desktop/src-tauri/tauri.conf.json` minus the Tauri-only sources
-/// (`ipc:` / `http://ipc.localhost`). `'self'` is the daemon origin, which —
+/// `apps/desktop/src-tauri/desktop.json` with the daemon as the page origin.
+/// For the web client, `'self'` is the daemon origin, which —
 /// per CSP3 — also matches same-host `ws:`/`wss:` for the event/terminal
 /// sockets. `frame-ancestors 'self'` stops another site from framing the UI
 /// (clickjacking); the same-origin side pane (`?embed=1`) still works.
