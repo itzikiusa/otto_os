@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace, seedShellSession } from './seed';
-import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
+import { expectFullyInViewport, expectNoHorizontalOverflow, redrawTerminal, showSavedOutputs } from './helpers';
 
 test.use({ serviceWorkers: 'block', contextOptions: { reducedMotion: 'reduce' } });
 let workspaceId = '';
@@ -27,7 +27,7 @@ async function boot(page: Page) {
     localStorage.setItem('otto_view_mode', 'tabs');
   }, { workspaceId });
   await page.goto(`/#/agents/${sessionId}`);
-  await expect(page.getByTestId('outputs-panel')).toBeVisible();
+  await showSavedOutputs(page);
 }
 test('Outputs distinguishes a failed list from empty and retries in place', async ({ page }) => {
   // The recovered list opens its first preview automatically.
@@ -128,14 +128,12 @@ test('Outputs list supports arrow and Home/End keyboard selection', async ({ pag
   await expect(options.nth(1)).toBeFocused();
 });
 
-test('terminal applies an in-flight resize snapshot that arrives after a selection', async ({ page }) => {
+test('terminal applies an in-flight redraw snapshot that arrives after a selection', async ({ page }) => {
   const { ctx, base } = await apiCtx();
   await ctx.post(`${base}/api/v1/sessions/${sessionId}/input`, { data: { text: 'for i in $(seq 1 20); do echo SELECTION-REVIEW-$i; done', submit: true } });
   await ctx.dispose();
-  // Hold the first snapshot that follows a RESIZE (the post-resize compact)
-  // and everything behind it, so the user selects while it is in flight. The
-  // attach itself carries the grid, so boot alone may never produce a second
-  // snapshot — the widening resize below is what makes one.
+  // Hold the redraw and everything behind it so the user selects while the
+  // snapshot for the new grid is in flight.
   let armed = false;
   let held: (string | Buffer)[] | null = null;
   let release: (() => void) | undefined;
@@ -161,8 +159,8 @@ test('terminal applies an in-flight resize snapshot that arrives after a selecti
   await boot(page);
   await expect(page.locator('.xterm-rows')).toContainText('SELECTION-REVIEW-20', { timeout: 20_000 });
   armed = true;
-  // Widen: a narrower grid is left to the TUI's SIGWINCH repaint (resizeDecision).
   await page.setViewportSize({ width: 1440, height: 800 });
+  await redrawTerminal(page);
   await expect.poll(() => !!release, { timeout: 15_000 }).toBe(true);
   const box = await page.locator('.xterm-screen').boundingBox();
   if (!box) throw new Error('Terminal screen not rendered');

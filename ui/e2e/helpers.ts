@@ -490,3 +490,21 @@ export async function hideThreadList(page: Page): Promise<void> {
   await page.getByRole('menuitem', { name: /^Hide Threads/ }).click();
   await expect(list).toBeHidden();
 }
+
+/** The saved Outputs tab is inline on desktop. A fresh compact layout always
+ *  starts with its drawer closed, even if the desktop panel was open. */
+export async function showSavedOutputs(page: Page): Promise<void> {
+  if ((page.viewportSize()?.width ?? 1280) <= 1024) {
+    await expect(page.locator('.xterm-screen')).toBeVisible();
+    await page.getByRole('button', { name: 'Side panel', exact: true }).click();
+  }
+  await expect(page.getByTestId('outputs-panel')).toBeVisible();
+}
+
+/** Request an authoritative snapshot of the single visible pane. An ordinary
+ *  resize now lets the PTY repaint without fetching another snapshot. */
+export async function redrawTerminal(page: Page): Promise<void> {
+  await page.locator('button.pane-more').click();
+  await page.getByRole('menuitem', { name: 'Session settings' }).click();
+  await page.getByRole('menuitem', { name: 'Redraw terminal' }).click();
+}
