@@ -36,7 +36,7 @@ use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::fs::{
     browse_canceled, filesystem_work, lang_from_path, read_at_most, FsBrowse, FsEntry, FsRead,
-    BINARY_PROBE_BYTES, MAX_READ_BYTES,
+    BINARY_PROBE_BYTES, MAX_BROWSE_ENTRIES, MAX_READ_BYTES,
 };
 use crate::state::ServerCtx;
 
@@ -45,6 +45,8 @@ pub struct RelPathParams {
     /// Relative to the session's cwd; empty or absent = its root.
     #[serde(default)]
     path: Option<String>,
+    /// Only applies to browse requests.
+    name_filter: Option<String>,
 }
 
 /// What a non-root read/browse may not reach even inside its own cwd.
@@ -197,7 +199,13 @@ pub async fn browse(
         std::sync::OnceLock::new();
     filesystem_work(admission(&ADMISSION), DEADLINE, move |cancel| {
         let restrict = restricted.then(|| Restrict::for_data_dir(&data_dir));
-        browse_sync(&root, &rel, restrict.as_ref(), &cancel)
+        browse_sync(
+            &root,
+            &rel,
+            restrict.as_ref(),
+            &cancel,
+            params.name_filter.as_deref(),
+        )
     })
     .await
     .map(Json)
@@ -209,6 +217,7 @@ fn browse_sync(
     rel: &str,
     restrict: Option<&Restrict>,
     cancel: &std::sync::atomic::AtomicBool,
+    name_filter: Option<&str>,
 ) -> ApiResult<FsBrowse> {
     browse_canceled(cancel)?;
     let (root, dir) = resolve(root, rel)?;
@@ -220,13 +229,15 @@ fn browse_sync(
     }
     let read_dir = std::fs::read_dir(&dir)
         .map_err(|e| ApiError(Error::Invalid(format!("cannot list {rel}: {e}"))))?;
-    const MAX_BROWSE_ENTRIES: usize = 5_000;
+    let filter = name_filter.unwrap_or_default().trim().to_lowercase();
+    let mut truncated = false;
     let mut dirs: Vec<FsEntry> = Vec::new();
     let mut files: Vec<FsEntry> = Vec::new();
     for entry in read_dir.flatten() {
         browse_canceled(cancel)?;
-        if dirs.len() + files.len() >= MAX_BROWSE_ENTRIES {
-            break;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
+            continue;
         }
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -249,7 +260,13 @@ fn browse_sync(
             // APFS `d_type` avoids per-entry `canonicalize()` + `stat()`.
             (ft.is_dir(), ft.is_file(), entry.path())
         };
-        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_dir && !is_file {
+            continue;
+        }
+        if dirs.len() + files.len() >= MAX_BROWSE_ENTRIES {
+            truncated = true;
+            break;
+        }
         let path = rel_of(&root, &dir.join(&name));
         if is_dir {
             let skip_git = matches!(
@@ -269,7 +286,7 @@ fn browse_sync(
                 is_dir: true,
                 is_git_repo: !skip_git && target.join(".git").is_dir(),
             });
-        } else if is_file {
+        } else {
             files.push(FsEntry {
                 name,
                 path,
@@ -287,6 +304,7 @@ fn browse_sync(
         parent,
         is_git_repo: dir.join(".git").is_dir(),
         entries: dirs,
+        truncated,
     })
 }
 
@@ -505,13 +523,18 @@ mod tests {
         std::fs::write(root.join("src/a/lib.rs"), "y").unwrap();
 
         let live = std::sync::atomic::AtomicBool::new(false);
-        let top = browse_sync(&root, "", None, &live).unwrap();
+        let top = browse_sync(&root, "", None, &live, None).unwrap();
         assert_eq!(top.path, "");
         assert_eq!(top.parent, None);
         let names: Vec<_> = top.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(names, vec!["src", "README.md"]);
+        assert!(!top.truncated);
+        let filtered = browse_sync(&root, "", None, &live, Some("ReAdMe")).unwrap();
+        assert_eq!(filtered.entries.len(), 1);
+        assert_eq!(filtered.entries[0].path, "README.md");
+        assert!(!filtered.truncated);
 
-        let nested = browse_sync(&root, "src/a", None, &live).unwrap();
+        let nested = browse_sync(&root, "src/a", None, &live, None).unwrap();
         assert_eq!(nested.parent.as_deref(), Some("src"));
         assert_eq!(nested.entries[0].path, "src/a/lib.rs");
 
@@ -528,7 +551,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.txt"), "x").unwrap();
         let canceled = std::sync::atomic::AtomicBool::new(true);
-        let e = browse_sync(&root, "", None, &canceled).unwrap_err();
+        let e = browse_sync(&root, "", None, &canceled, None).unwrap_err();
         assert!(matches!(e.0, Error::Conflict(_)), "{e:?}");
     }
 }

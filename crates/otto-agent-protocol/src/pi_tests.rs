@@ -57,7 +57,9 @@ fn handshake_turn_tools_and_settle() {
     req.effort = Some("max".into());
     let s = d.prompt("t1", &req).unwrap();
     assert_eq!(sent(&s, 0)["level"], "max");
-    let p = sent(&s, 1);
+    assert_eq!(s.writes.len(), 1);
+    let applied = d.on_line(&json!({"id":sent(&s,0)["id"],"type":"response","command":"set_thinking_level","success":true}).to_string());
+    let p = sent(&applied, 0);
     assert_eq!(
         (p["type"].as_str(), p["message"].as_str()),
         (Some("prompt"), Some("hi"))
@@ -101,6 +103,45 @@ fn handshake_turn_tools_and_settle() {
         .on_line(r#"{"type":"agent_settled","aborted":false}"#)
         .events
         .is_empty());
+}
+
+#[test]
+fn the_first_late_settle_cannot_complete_a_followup_waiting_to_start() {
+    let mut d = PiDriver::with_program("pi");
+    d.start(&ctx(None, RuntimeAccessMode::ApprovalRequired));
+    d.prompt("first", &RuntimePromptReq::of("hi")).unwrap();
+    d.on_line(r#"{"type":"agent_start"}"#);
+    let end = r#"{"type":"agent_end","messages":[],"willRetry":false}"#;
+    let settled = r#"{"type":"agent_settled","aborted":false}"#;
+    assert!(matches!(
+        d.on_line(end).events.last(),
+        Some(DriverEvent::Terminal { .. })
+    ));
+
+    // The queue can drain synchronously between two lines of Pi stdout.
+    d.prompt("next", &RuntimePromptReq::of("again")).unwrap();
+    let mut resumed = PiDriver::with_program("pi");
+    resumed.restore_state(&d.snapshot_state()).unwrap();
+    assert!(resumed.on_line(settled).events.is_empty());
+    assert_eq!(resumed.turn_id.as_deref(), Some("next"));
+    resumed.on_line(r#"{"type":"agent_start"}"#);
+    let answer = resumed.on_line(
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Two"}}"#,
+    );
+    assert!(matches!(
+        answer.events.first(),
+        Some(DriverEvent::TurnItem(i)) if i.id.starts_with("next:") &&
+            matches!(&i.kind, TurnItemKind::AssistantMessage { text, .. } if text == "Two")
+    ));
+    resumed.on_line(r#"{"type":"message_end","message":{"role":"assistant"}}"#);
+    assert!(resumed.on_line(end).events.is_empty());
+    assert!(matches!(
+        resumed.on_line(settled).events.last(),
+        Some(DriverEvent::Terminal {
+            status: TurnTerminalStatus::Completed,
+            ..
+        })
+    ));
 }
 
 /// Once pi has sent `agent_settled` (1.x), `agent_end` no longer ends the
@@ -153,9 +194,103 @@ fn a_settling_pi_ends_turns_at_agent_settled_with_the_runs_outcome() {
 }
 
 #[test]
+fn pi_uses_native_off_and_confirms_the_shared_none_choice() {
+    let mut d = PiDriver::default();
+    let init = sent(&d.start(&ctx(None, RuntimeAccessMode::ApprovalRequired)), 0);
+    d.on_line(
+        &json!({"type":"response","id":init["id"],"success":true,"data":{"sessionId":"s"}})
+            .to_string(),
+    );
+    let req = RuntimePromptReq {
+        effort: Some("none".into()),
+        ..RuntimePromptReq::of("go")
+    };
+    let change = sent(&d.prompt("t", &req).unwrap(), 0);
+    assert_eq!(change["level"], "off");
+    let step = d.on_line(
+        &json!({"id":change["id"],"type":"response","success":true,"data":{}}).to_string(),
+    );
+    assert!(step.events.contains(&DriverEvent::EffortApplied {
+        turn_id: "t".into(),
+        level: "none".into(),
+        latest: true
+    }));
+}
+
+#[test]
+fn deferred_pi_input_checks_identity_then_reads_back_a_clamped_level() {
+    let mut d = PiDriver::default();
+    let init = sent(&d.start(&ctx(Some("s"), RuntimeAccessMode::FullAccess)), 0);
+    let req = RuntimePromptReq {
+        effort: Some("max".into()),
+        ..RuntimePromptReq::of("work")
+    };
+    assert!(d.prompt("t", &req).unwrap().writes.is_empty());
+    let response = |id: &Value, data: Value| {
+        json!({"id":id,"type":"response","success":true,"data":data}).to_string()
+    };
+    let step = d.on_line(&response(
+        &init["id"],
+        json!({"sessionId":"s","thinkingLevel":"medium"}),
+    ));
+    let set = sent(&step, 1);
+    assert_eq!(set["type"], "set_thinking_level");
+    assert_eq!(step.writes.len(), 2);
+    let check = d.on_line(&response(&set["id"], json!({})));
+    assert_eq!(sent(&check, 0)["type"], "get_state");
+    let step = d.on_line(&response(
+        &sent(&check, 0)["id"],
+        json!({"sessionId":"s","thinkingLevel":"high"}),
+    ));
+    assert_eq!(sent(&step, 0)["message"], "work");
+    assert!(check.dispatch_turn.is_none());
+    assert_eq!(step.dispatch_turn.as_deref(), Some("t"));
+    assert!(step.events.contains(&DriverEvent::EffortApplied {
+        turn_id: "t".into(),
+        level: "high".into(),
+        latest: true
+    }));
+}
+
+#[test]
+fn pi_does_not_send_after_a_different_native_session_or_interrupted_configuration() {
+    for stop in [true, false] {
+        let mut d = PiDriver::default();
+        let init = sent(
+            &d.start(&ctx(Some("saved"), RuntimeAccessMode::FullAccess)),
+            0,
+        );
+        let req = RuntimePromptReq {
+            effort: Some("high".into()),
+            ..RuntimePromptReq::of("work")
+        };
+        assert!(d.prompt("t", &req).unwrap().writes.is_empty());
+        let step = d.on_line(
+            &json!({"id":init["id"],"type":"response","success":true,
+            "data":{"sessionId":if stop {"saved"} else {"wrong"}}})
+            .to_string(),
+        );
+        if stop {
+            let set = sent(&step, 1);
+            d.interrupt();
+            let late =
+                d.on_line(&json!({"id":set["id"],"type":"response","success":true}).to_string());
+            assert!(late.writes.is_empty());
+        } else {
+            assert!(matches!(&step.events[..], [DriverEvent::Fatal(_)]));
+            assert!(step.writes.is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_refused_prompt_fails() {
     let mut d = PiDriver::with_program("pi");
-    d.start(&ctx(None, RuntimeAccessMode::FullAccess));
+    let init = sent(&d.start(&ctx(None, RuntimeAccessMode::FullAccess)), 0);
+    d.on_line(
+        &json!({"id":init["id"],"type":"response","success":true,"data":{"sessionId":"s"}})
+            .to_string(),
+    );
     let s = d.prompt("t1", &RuntimePromptReq::of("hi")).unwrap();
     let p = sent(&s, 0);
     let s = d.on_line(&format!(
@@ -293,10 +428,12 @@ fn steer_sends_rpc_steer_mid_turn_and_surfaces_refusal_without_ending_turn() {
         ..RuntimePromptReq::of("check edge case")
     };
     let s = d.steer(&steer_req).unwrap();
-    assert_eq!(s.writes.len(), 2);
+    assert_eq!(s.writes.len(), 1);
     assert_eq!(sent(&s, 0)["type"], "set_thinking_level");
     assert_eq!(sent(&s, 0)["level"], "high");
-    let st_cmd = sent(&s, 1);
+    let applied = d.on_line(&json!({"id":sent(&s,0)["id"],"type":"response","command":"set_thinking_level","success":true}).to_string());
+    let st_cmd = sent(&applied, 0);
+    let pending = s.pending_steer_id.unwrap();
     assert_eq!(st_cmd["type"], "steer");
     assert_eq!(st_cmd["message"], "check edge case");
     assert_eq!(
@@ -323,7 +460,13 @@ fn steer_sends_rpc_steer_mid_turn_and_surfaces_refusal_without_ending_turn() {
         r#"{{"id":"{}","type":"response","command":"steer","success":true}}"#,
         st_cmd["id"].as_str().unwrap()
     ));
-    assert!(ok_step.events.is_empty());
+    assert_eq!(
+        ok_step.events,
+        [DriverEvent::Interjection {
+            item_id: pending,
+            status: TurnItemStatus::Completed
+        }]
+    );
 
     let done = d.on_line(
         r#"{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop"}],"willRetry":false}"#,

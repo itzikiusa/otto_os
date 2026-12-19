@@ -25,7 +25,7 @@ fn tokens(s: &str) -> usize {
 struct Turn<'a> {
     /// The agent that ran it (after several switches, they differ).
     by: String,
-    user: Option<&'a str>,
+    users: Vec<&'a str>,
     images: u32,
     answer: Option<&'a str>,
     files: Vec<&'a str>,
@@ -39,11 +39,11 @@ impl Turn<'_> {
     fn render(&self) -> String {
         use std::fmt::Write as _;
         let mut s = String::with_capacity(128);
-        match self.user {
-            Some(t) => {
-                let _ = writeln!(s, "Person: {t}");
-            }
-            None => s.push_str("(The agent continued on its own.)\n"),
+        if self.users.is_empty() {
+            s.push_str("(The agent continued on its own.)\n");
+        }
+        for t in &self.users {
+            let _ = writeln!(s, "Person: {t}");
         }
         if self.images > 0 {
             let _ = writeln!(
@@ -105,6 +105,12 @@ fn open_plan<'a>(
     order: &HashMap<&str, usize>,
 ) -> Option<String> {
     let plan = plans
+        // A plan in the projection may precede the user's last /clear.
+        .filter(|p| {
+            p.turn_id
+                .as_deref()
+                .is_some_and(|id| order.contains_key(id))
+        })
         .filter(|p| {
             p.steps
                 .iter()
@@ -177,8 +183,12 @@ pub(super) fn build<'a>(
             continue;
         }
         match &i.kind {
-            TurnItemKind::UserMessage { text, attachments } => {
-                t.user = Some(text);
+            // A steer is another instruction, not a replacement for the
+            // prompt that began the turn. Skip rejected or unconfirmed ones.
+            TurnItemKind::UserMessage { text, attachments }
+                if i.status == otto_core::agent_runtime::TurnItemStatus::Completed =>
+            {
+                t.users.push(text);
                 t.images += attachments
                     .iter()
                     .filter(|a| a.kind == AttachmentKind::Image)
@@ -199,7 +209,7 @@ pub(super) fn build<'a>(
             _ => {}
         }
     }
-    turns.retain(|t| t.user.is_some() || t.answer.is_some() || !t.files.is_empty());
+    turns.retain(|t| !t.users.is_empty() || t.answer.is_some() || !t.files.is_empty());
     let images_omitted = turns.iter().map(|t| t.images).sum();
     let mut out = ContextHandoff {
         from_provider: from.to_string(),

@@ -33,6 +33,10 @@ pub struct RuntimeDraftContent {
     pub model_default: bool,
     pub effort: Option<String>,
     pub access_mode: Option<RuntimeAccessMode>,
+    /// Keep a planning request in Plan mode even after the slash command
+    /// has been stripped from the editable text. Older drafts default off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan: bool,
     pub fresh_context: bool,
     /// An armed provider switch: the next send continues on this provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -69,8 +69,11 @@ export interface UserGrantsReq {
 /** `GET /api/v1/auth/capabilities` response — the caller's effective map.
  *  Root receives `admin` for every feature. */
 export interface CapabilitiesResp {
-  /** snake_case feature name → snake_case capability string. */
+  /** Feature grants, plus non-conflicting plugin slugs for older clients. */
   capabilities: Record<string, string>;
+  /** Installed plugins by slug, independent of feature names. Older daemons
+   *  returned a single map for both kinds of grants. */
+  plugin_capabilities?: Record<string, string>;
 }
 
 // ---------------------------------------------------------------------------

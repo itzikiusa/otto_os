@@ -296,6 +296,8 @@ export interface ThreadMetaPatch {
  *  ACP agents that advertise them; Antigravity is text only. Unsupported input
  *  is a 400. */
 export interface RuntimePromptReq {
+  /** Omit Otto's optional first-message delegation instructions only. */
+  skip_delegation_instructions?: boolean;
   /** Start a fresh provider conversation in the same thread; refuses outstanding work. */
   fresh_context?: boolean;
   /** Continue the thread on another provider (a slug, built-in or a named
@@ -346,7 +348,7 @@ export interface RuntimePromptResp {
   sequence: number;
   queued_id?: Id;
   steered?: boolean;
-  /** Follow this user item for a Grok interjection acknowledgement. */
+  /** Follow this pending user item for Codex, Pi, Grok or a Claude steer awaiting settings. */
   pending_steer_id?: Id;
 }
 
@@ -381,6 +383,8 @@ export interface RuntimeDraftContent {
   /** null inherits the thread effort, '' explicitly clears the pin. */
   effort: import('../../../providerModels').EffortLevel | '' | null;
   access_mode: RuntimeAccessMode | null;
+  /** Plan intent is separate from access. Absent on older drafts. */
+  plan?: boolean;
   fresh_context: boolean;
   /** An armed provider switch (`RuntimePromptReq.provider` of the next send). */
   provider?: string | null;

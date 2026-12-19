@@ -16,6 +16,8 @@ export interface FsBrowse {
   /** True when the browsed directory is itself a git repo. */
   is_git_repo: boolean;
   entries: FsEntry[];
+  /** More matching entries exist. Absent on older daemons. */
+  truncated?: boolean;
 }
 
 /** `GET /fs/stat` — one path's existence and kind, without a listing. */

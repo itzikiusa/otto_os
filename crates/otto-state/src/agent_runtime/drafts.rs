@@ -75,7 +75,9 @@ impl AgentRuntimeRepo {
             || draft.model_default
             || draft.effort.is_some()
             || draft.access_mode.is_some()
-            || draft.provider.is_some();
+            || draft.plan
+            || draft.provider.is_some()
+            || draft.account_id.is_some();
         let payload = (has_content || has_preferences).then_some(json.as_str());
         let mut tx = self
             .pool
@@ -300,6 +302,41 @@ mod tests {
         assert_eq!(raw.0, 1, "GET must not mutate stored revision");
         assert!(raw.1.is_some(), "GET must not prune payload_json on read");
         assert_eq!(raw.2, 0);
+    }
+
+    #[tokio::test]
+    async fn plan_and_login_alone_survive_reload_without_text() {
+        let (repo, _pool) = seeded().await;
+        let (u, w, r) = ("u1".into(), "w1".into(), "r1".into());
+        let mut revision = 0;
+        for (plan, account) in [(true, None), (false, Some("work")), (false, Some(""))] {
+            let draft = RuntimeDraftContent {
+                plan,
+                account_id: account.map(str::to_owned),
+                ..Default::default()
+            };
+            let saved = repo
+                .save_composer_draft(&u, &w, &r, revision, &draft)
+                .await
+                .unwrap();
+            revision = saved.revision;
+            let restored = repo
+                .composer_draft(&u, &w, &r)
+                .await
+                .unwrap()
+                .draft
+                .unwrap();
+            assert_eq!(restored.plan, plan);
+            assert_eq!(restored.account_id.as_deref(), account);
+        }
+        let legacy: RuntimeDraftContent = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.plan);
+        assert!(serde_json::to_value(&legacy).unwrap().get("plan").is_none());
+        let cleared = repo
+            .save_composer_draft(&u, &w, &r, revision, &legacy)
+            .await
+            .unwrap();
+        assert!(cleared.draft.is_none());
     }
 
     #[tokio::test]

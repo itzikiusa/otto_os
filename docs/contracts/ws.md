@@ -1792,7 +1792,10 @@ published on the streaming path, never through the internal bus.
 
 - `event` is a `RuntimeEvent`: `session_id`, `sequence`, `ts` plus one of
   (`type` tag → payload): `provider_session.updated {provider_session}`
-  (`provider_session.thread?`: the session's client-owned thread meta —
+  (the current `model` and `effort` replace previous values, including on
+  reset to `null`. `access_mode?` mirrors `RuntimeSession.access_mode`,
+  including agent-initiated narrowing. Older snapshots may omit it.
+  `provider_session.thread?` holds the session's client-owned thread meta —
   `{thread_pinned?, thread_history?, thread_seen_at?}` plus an armed
   `resume_at` (api.md `POST /runtime-sessions/{id}/resume-at`), absent when none is
   set — so a pin / History / "seen" written on one device reaches every
@@ -1837,6 +1840,12 @@ published on the streaming path, never through the internal bus.
   `POST …/prompt`). `provider_turn.model?` /
   `provider_turn.effort?` are the model and effort the turn started with
   (a refused switch rewrites `model` to the one kept).
+  `provider_turn.input?` in updates and snapshots is the opening message's
+  prepared input summary from [Turn input](api.md). It contains
+  `{provider, access_mode, plan?, delegation_instructions?, history_handoff?, workspace_text?}`.
+  The last four keys are flags omitted when false. Older or agent-initiated
+  turns can omit the whole summary. Check the opening user message for
+  its delivery status even when the summary is present.
   `queue.updated`'s `queued_prompts[].error?` marks a failed delivery or a
   delivery interrupted by a daemon restart. It waits for explicit retry,
   editing or removal. Queue events carry summaries only. The
@@ -1849,9 +1858,15 @@ published on the streaming path, never through the internal bus.
   (api.md `RuntimeSession.capabilities`). ACP configuration changes publish
   a fresh list, including no tiers when only the default remains. A partial
   update without the effort option keeps the previous list. `provider_session.effort`
-  is the current reasoning pin, or null for default. A prompt's ACP effort
-  changes the session and its original turn only on acknowledgement.
-  A Grok `user_message` with a pending interjection has status `pending`,
+  is the current reasoning pin, or null for default. An effort selected
+  with a prompt changes the session and its original turn upon provider
+  acknowledgement. Pi can return a lower level when the model limits it.
+  An initial `user_message` waiting for startup or settings is `pending`.
+  Its next update is `completed` on transport submission, `failed` if
+  startup or settings failed before submission, or `interrupted` on
+  cancellation or uncertain delivery. Its ID and ordinal are stable.
+  A Codex, Pi or Grok interjection, or a Claude steer waiting on
+  a setting change, has `user_message` status `pending`,
   `completed` on acceptance, `failed` on rejection or `interrupted` if
   delivery is uncertain. It can include an explanatory `error`.
   The Codex effort list describes

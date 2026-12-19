@@ -431,6 +431,8 @@ export interface WorkspaceContextConfig {
   extra_context_md: string;
   include_memory: boolean;
   include_repo_map?: boolean; // opt-in tree-sitter repo map
+  /** Explicit per-provider sharing of curated text on a new Threads conversation. */
+  thread_context_providers?: Array<'gemini' | 'muse'>;
   repo_map_max_lines?: number | null;
 }
 
@@ -440,6 +442,7 @@ export interface UpdateWorkspaceContextReq {
   extra_context_md?: string;
   include_memory?: boolean;
   include_repo_map?: boolean;
+  thread_context_providers?: Array<'gemini' | 'muse'>;
   goal_md?: string;
   memory_md?: string;
   decisions_md?: string;

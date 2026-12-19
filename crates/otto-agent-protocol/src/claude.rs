@@ -17,6 +17,8 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
+#[path = "claude_config.rs"]
+mod config;
 #[path = "claude_tasks.rs"]
 pub(crate) mod tasks;
 
@@ -160,6 +162,8 @@ pub struct ClaudeDriver {
     /// `--session-id` for a fresh thread (the resume key from the start).
     fresh_session_id: String,
     session_id: Option<String>,
+    #[serde(default)]
+    resumed: bool,
     next_req: u64,
     init_req: Option<String>,
     turn_id: Option<String>,
@@ -190,6 +194,10 @@ pub struct ClaudeDriver {
     access: RuntimeAccessMode,
     /// Launched with `--allow-dangerously-skip-permissions` (full access).
     bypass_allowed: bool,
+    delivery: Option<config::Delivery>,
+    control: Option<(String, String, config::Change)>,
+    /// Older holder checkpoints may still contain the previous concurrent
+    /// controls. Continue to recognise their replies after an upgrade.
     /// Ids of in-flight `set_model` / `apply_flag_settings` /
     /// `set_permission_mode` requests.
     switches: Vec<String>,
@@ -239,6 +247,7 @@ impl ClaudeDriver {
             program: "claude".into(),
             fresh_session_id: uuid::Uuid::new_v4().to_string(),
             session_id: None,
+            resumed: false,
             next_req: 0,
             init_req: None,
             turn_id: None,
@@ -256,6 +265,8 @@ impl ClaudeDriver {
             effort: None,
             access: RuntimeAccessMode::default(),
             bypass_allowed: false,
+            delivery: None,
+            control: None,
             switches: Vec::new(),
             model_switch: None,
             effort_switch: None,
@@ -306,7 +317,7 @@ impl ClaudeDriver {
         }
     }
 
-    fn send_user(&mut self, step: &mut DriverStep, req: &RuntimePromptReq) {
+    fn user_line(req: &RuntimePromptReq) -> String {
         let mut content: Vec<Value> = req
             .images
             .iter()
@@ -318,38 +329,13 @@ impl ClaudeDriver {
         if !req.text.is_empty() {
             content.push(json!({"type": "text", "text": req.text}));
         }
-        step.write(
-            json!({
-                "type": "user",
-                "session_id": "",
-                "message": {"role": "user", "content": content},
-                "parent_tool_use_id": null,
-            })
-            .to_string(),
-        );
-    }
-
-    /// `set_model` / `apply_flag_settings` for a model / effort `req` picks
-    /// that this process does not run yet (the SDK's `setModel` /
-    /// `applyFlagSettings`).
-    fn switch_selection(&mut self, step: &mut DriverStep, req: &RuntimePromptReq) {
-        if req.model.is_some() && req.model != self.model {
-            self.model = req.model.clone();
-            let (id, line) =
-                self.control_request(json!({"subtype": "set_model", "model": req.model}));
-            self.model_switch = Some(id.clone());
-            self.switches.push(id);
-            step.write(line);
-        }
-        if req.effort.is_some() && req.effort != self.effort {
-            self.effort = req.effort.clone();
-            let settings = json!({"effortLevel": req.effort});
-            let (id, line) = self
-                .control_request(json!({"subtype": "apply_flag_settings", "settings": settings}));
-            self.effort_switch = Some(id.clone());
-            self.switches.push(id);
-            step.write(line);
-        }
+        json!({
+            "type": "user",
+            "session_id": "",
+            "message": {"role": "user", "content": content},
+            "parent_tool_use_id": null,
+        })
+        .to_string()
     }
 
     fn block_item(&self, b: &Block, streaming: bool) -> TurnItem {
@@ -964,6 +950,7 @@ impl ClaudeDriver {
     }
 
     fn on_result(&mut self, step: &mut DriverStep, msg: &Value) {
+        self.discard_delivery(step);
         let (status, failure, reason) = terminal_from_result(msg);
         if matches!(
             status,
@@ -1084,6 +1071,14 @@ impl ClaudeDriver {
     fn on_control_response(&mut self, step: &mut DriverStep, resp: &Value) {
         let id = resp.get("request_id").and_then(Value::as_str);
         let error = resp.get("subtype").and_then(Value::as_str) == Some("error");
+        if self
+            .control
+            .as_ref()
+            .is_some_and(|(request, _, _)| id == Some(request.as_str()))
+        {
+            self.selection_response(step, resp);
+            return;
+        }
         if let Some(n) = self.switches.iter().position(|s| Some(s.as_str()) == id) {
             self.switches.remove(n);
             let was_model = id.is_some() && self.model_switch.as_deref() == id;
@@ -1173,6 +1168,7 @@ impl ClaudeDriver {
                     .collect(),
             ));
         }
+        self.advance_delivery(step);
     }
 }
 
@@ -1339,6 +1335,7 @@ impl StructuredDriver for ClaudeDriver {
         self.cwd = ctx.cwd.clone();
         self.access = ctx.access_mode;
         self.bypass_allowed = ctx.access_mode == RuntimeAccessMode::FullAccess;
+        self.resumed = ctx.resume.is_some();
         self.session_id = Some(
             ctx.resume
                 .clone()
@@ -1356,29 +1353,17 @@ impl StructuredDriver for ClaudeDriver {
             return Err(DriverError("a prompt is already running".into()));
         }
         self.turn_id = Some(turn_id.to_string());
-        // The CLI reads stdin in order: switches and the prompt may follow
-        // `initialize` before its answer (as the SDK streams them).
-        let mut step = DriverStep::default();
-        self.switch_selection(&mut step, req);
-        let access = req.access_mode.unwrap_or(self.access);
-        // Plan mode is a permission mode; leaving it restores the access
-        // mode. Re-sent on every plan turn: approving `ExitPlanMode` leaves
-        // plan mode inside the CLI.
-        if access != self.access || req.plan || self.plan {
-            self.access = access;
-            self.plan = req.plan;
-            let mode = if req.plan {
-                "plan"
-            } else {
-                permission_mode(access)
-            };
-            let (id, line) =
-                self.control_request(json!({"subtype": "set_permission_mode", "mode": mode}));
-            self.switches.push(id);
-            step.write(line);
-        }
-        self.send_user(&mut step, req);
-        Ok(step)
+        Ok(self.begin_delivery(req, false))
+    }
+
+    fn confirms_effort(&self) -> bool {
+        true
+    }
+
+    fn pending_dispatch(&self) -> Option<&str> {
+        self.delivery
+            .as_ref()
+            .map(|p| p.steer.as_deref().unwrap_or(&p.turn))
     }
 
     /// The CLI reads stdin in order and hands a user message that arrives
@@ -1386,18 +1371,15 @@ impl StructuredDriver for ClaudeDriver {
     /// A model / effort picked with it switches first, so the rest of the
     /// running turn uses it (T3 Code #34564).
     fn steer(&mut self, req: &RuntimePromptReq) -> Result<DriverStep, DriverError> {
-        if self.turn_id.is_none() {
-            return Err(DriverError("no turn is running".into()));
+        if self.turn_id.is_none() || self.delivery.is_some() || self.control.is_some() {
+            return Err(DriverError("the agent is not ready for a steer".into()));
         }
         if req.plan != self.plan {
             return Err(DriverError(
                 "plan mode changes wait for the next turn".into(),
             ));
         }
-        let mut step = DriverStep::default();
-        self.switch_selection(&mut step, req);
-        self.send_user(&mut step, req);
-        Ok(step)
+        Ok(self.begin_delivery(req, true))
     }
 
     fn switches_model_live(&self) -> bool {
@@ -1431,6 +1413,15 @@ impl StructuredDriver for ClaudeDriver {
         for (_, p) in open {
             let r = Self::permission_result(&p, ApprovalDecision::Cancel);
             step.write(Self::control_success(&p.cli_request_id, r));
+        }
+        if self.discard_delivery(&mut step) {
+            self.turn_id = None;
+            step.push(DriverEvent::Terminal {
+                status: TurnTerminalStatus::Interrupted,
+                failure: None,
+                reason: None,
+            });
+            return step;
         }
         let (_, line) = self.control_request(json!({"subtype": "interrupt"}));
         step.write(line);
@@ -1560,6 +1551,8 @@ impl StructuredDriver for ClaudeDriver {
     }
 
     fn on_exit(&mut self, _code: Option<i32>) -> DriverStep {
+        self.delivery = None;
+        self.control = None;
         self.pending.clear();
         self.tools.clear();
         self.blocks.clear();
@@ -1685,8 +1678,20 @@ impl ClaudeDriver {
                     self.on_control_response(&mut step, resp);
                 }
             }
-            "system" if msg.get("subtype").and_then(Value::as_str) == Some("init") => {
+            "system" if root && msg.get("subtype").and_then(Value::as_str) == Some("init") => {
                 if let Some(sid) = msg.get("session_id").and_then(Value::as_str) {
+                    // Claude may report this ID only after accepting the first
+                    // input. Preserve the resume key, but never promise the
+                    // message was withheld or retry it automatically.
+                    if self.resumed && self.session_id.as_deref() != Some(sid) {
+                        step.push(DriverEvent::Fatal(ProviderFailure {
+                            class: "provider_error".into(),
+                            message: "Claude opened a different conversation while resuming. Check whether your message was delivered before retrying.".into(),
+                            code: None,
+                            retryable: None,
+                        }));
+                        return step;
+                    }
                     self.session_id = Some(sid.to_string());
                 }
                 step.push(DriverEvent::Ready {
@@ -1824,6 +1829,88 @@ mod tests {
         assert!(matches!(s.events[0], DriverEvent::Ready { .. }));
     }
 
+    fn ack(d: &mut ClaudeDriver, step: &DriverStep) -> DriverStep {
+        assert_eq!(
+            step.writes.len(),
+            1,
+            "user input cannot precede control acknowledgement"
+        );
+        let request: Value = serde_json::from_str(&step.writes[0]).unwrap();
+        feed(
+            d,
+            json!({"type":"control_response","response":{"subtype":"success","request_id":request["request_id"],"response":{}}}),
+        )
+    }
+
+    #[test]
+    fn late_init_cannot_redirect_a_resumed_claude_thread() {
+        let mut driver = ClaudeDriver::new();
+        let init = driver.start(&ctx(Some("saved")));
+        ack(&mut driver, &init);
+        driver
+            .prompt("turn", &RuntimePromptReq::of("hello"))
+            .unwrap();
+        let child = feed(
+            &mut driver,
+            json!({"type":"system","subtype":"init","session_id":"child","parent_tool_use_id":"tool"}),
+        );
+        assert!(child.events.is_empty());
+        let step = feed(
+            &mut driver,
+            json!({"type":"system","subtype":"init","session_id":"other"}),
+        );
+        assert!(matches!(step.events.as_slice(), [DriverEvent::Fatal(_)]));
+        assert_eq!(driver.session_id.as_deref(), Some("saved"));
+        assert!(step.writes.is_empty());
+    }
+
+    #[test]
+    fn cancelled_control_does_not_release_old_input_or_change_the_next_turn_policy() {
+        let mut d = ClaudeDriver::new();
+        ready(&mut d);
+        let edit = RuntimePromptReq {
+            access_mode: Some(RuntimeAccessMode::AutoAcceptEdits),
+            ..RuntimePromptReq::of("never send")
+        };
+        let change = d.prompt("first", &edit).unwrap();
+        let interrupted = d.interrupt();
+        assert!(matches!(
+            interrupted.events.last(),
+            Some(DriverEvent::Terminal {
+                status: TurnTerminalStatus::Interrupted,
+                ..
+            })
+        ));
+        let next = d
+            .prompt("second", &RuntimePromptReq::of("new input"))
+            .unwrap();
+        assert!(next.writes.is_empty());
+        let restore = ack(&mut d, &change);
+        let w: Value = serde_json::from_str(&restore.writes[0]).unwrap();
+        assert_eq!(w["request"]["mode"], "default");
+        let input = ack(&mut d, &restore);
+        assert!(input.writes[0].contains("new input"));
+    }
+
+    #[test]
+    fn rejected_plan_mode_never_sends_input() {
+        let mut d = ClaudeDriver::new();
+        ready(&mut d);
+        let req = RuntimePromptReq {
+            plan: true,
+            ..RuntimePromptReq::of("design only")
+        };
+        let change = d.prompt("first", &req).unwrap();
+        let control: Value = serde_json::from_str(&change.writes[0]).unwrap();
+        assert_eq!(control["request"]["mode"], "plan");
+        let failure = feed(
+            &mut d,
+            json!({"type":"control_response","response":{"request_id":control["request_id"],"subtype":"error","error":"no plan mode"}}),
+        );
+        assert!(failure.writes.is_empty());
+        assert!(matches!(failure.events.as_slice(), [DriverEvent::Fatal(_)]));
+    }
+
     #[test]
     fn claude_plan_change_waits_for_the_next_prompt() {
         let mut d = ClaudeDriver::new();
@@ -1837,7 +1924,8 @@ mod tests {
         assert!(d.steer(&plan).is_err());
         assert!(d.steer(&normal).is_ok());
         feed(&mut d, json!({"type":"result","subtype":"success"}));
-        d.prompt("u", &plan).unwrap();
+        let change = d.prompt("u", &plan).unwrap();
+        ack(&mut d, &change);
         assert!(d.steer(&normal).is_err());
         assert!(d.steer(&plan).is_ok());
     }
@@ -1908,7 +1996,7 @@ mod tests {
             ..RuntimePromptReq::of("first")
         };
         d.prompt("t", &req).unwrap();
-        let id = d.switches[0].clone();
+        let id = d.control.as_ref().unwrap().0.clone();
         feed(
             &mut d,
             json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"refused"}}),
@@ -1972,7 +2060,7 @@ mod tests {
     #[test]
     fn model_and_effort_switch_live_before_an_image_prompt() {
         let mut d = ClaudeDriver::new();
-        d.start(&ctx(None)); // launched on `haiku`
+        ready(&mut d); // launched on `haiku`
         let req = RuntimePromptReq {
             model: Some("sonnet".into()),
             effort: Some("high".into()),
@@ -1984,48 +2072,48 @@ mod tests {
             ..RuntimePromptReq::of("what is this?")
         };
         let s = d.prompt("t1", &req).unwrap();
-        let w: Vec<Value> = s
-            .writes
-            .iter()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
+        assert_eq!(s.writes.len(), 1);
+        let model: Value = serde_json::from_str(&s.writes[0]).unwrap();
         assert_eq!(
-            w[0]["request"],
+            model["request"],
             json!({"subtype":"set_model","model":"sonnet"})
         );
-        assert_eq!(w[1]["request"]["settings"], json!({"effortLevel":"high"}));
-        let content = &w[2]["message"]["content"];
+        let e = feed(
+            &mut d,
+            json!({"type":"control_response","response":{"subtype":"error","request_id":model["request_id"],"error":"no such model"}}),
+        );
+        assert!(e.writes.is_empty(), "no fallback to a different model");
+        assert!(
+            matches!(&e.events[0], DriverEvent::Error(f) if f.message == "no such model"
+            && f.code.as_deref() == Some(otto_core::agent_runtime::MODEL_SWITCH_REFUSED))
+        );
+        assert!(matches!(
+            e.events.last(),
+            Some(DriverEvent::Terminal {
+                status: TurnTerminalStatus::Failed,
+                ..
+            })
+        ));
+        let retry = d.prompt("t2", &req).unwrap();
+        let effort = ack(&mut d, &retry);
+        let control: Value = serde_json::from_str(&effort.writes[0]).unwrap();
+        assert_eq!(
+            control["request"]["settings"],
+            json!({"effortLevel":"high"})
+        );
+        let accepted = ack(&mut d, &effort);
+        assert!(effort.dispatch_turn.is_none());
+        assert_eq!(accepted.dispatch_turn.as_deref(), Some("t2"));
+        assert!(
+            matches!(&accepted.events[0], DriverEvent::EffortApplied { level, .. } if level == "high")
+        );
+        let user: Value = serde_json::from_str(&accepted.writes[0]).unwrap();
+        let content = &user["message"]["content"];
         assert_eq!(
             content[0]["source"],
             json!({"type":"base64","media_type":"image/png","data":"AAAA"})
         );
         assert_eq!(content[1]["text"], "what is this?");
-        // A refused switch is reported; the session goes on.
-        let rid = w[0]["request_id"].as_str().unwrap();
-        let e = feed(
-            &mut d,
-            json!({"type":"control_response","response":{"subtype":"error","request_id":rid,"error":"no such model"}}),
-        );
-        assert!(
-            matches!(&e.events[0], DriverEvent::Error(f) if f.message == "no such model"
-            && f.code.as_deref() == Some(otto_core::agent_runtime::MODEL_SWITCH_REFUSED))
-        );
-        // The refused model never ran: picking it again asks again (the
-        // accepted effort is not re-sent).
-        feed(
-            &mut d,
-            json!({"type":"result","subtype":"success","is_error":false}),
-        );
-        let s = d.prompt("t2", &req).unwrap();
-        assert_eq!(s.writes.len(), 2);
-        let again: Value = serde_json::from_str(&s.writes[0]).unwrap();
-        assert_eq!(again["request"]["subtype"], "set_model");
-        // An accepted switch is remembered: the same pick sends nothing extra.
-        let rid = again["request_id"].as_str().unwrap().to_string();
-        feed(
-            &mut d,
-            json!({"type":"control_response","response":{"subtype":"success","request_id":rid}}),
-        );
         feed(
             &mut d,
             json!({"type":"result","subtype":"success","is_error":false}),
@@ -2292,6 +2380,8 @@ mod tests {
             w["request"],
             json!({"subtype":"set_permission_mode","mode":"acceptEdits"})
         );
+        let user = ack(&mut d, &s);
+        assert!(user.writes[0].contains("go"));
         feed(&mut d, json!({"type":"result","subtype":"success"}));
         assert_eq!(d.prompt("t2", &req).unwrap().writes.len(), 1, "unchanged");
         // Launched in full access: every mode switches live.
@@ -2765,7 +2855,12 @@ mod tests {
             w[0]["request"],
             json!({"subtype":"set_model","model":"opus"})
         );
-        assert_eq!(w[1]["message"]["content"][0]["text"], "use opus");
+        let sent = ack(&mut d, &s);
+        let steer: Value = serde_json::from_str(&sent.writes[0]).unwrap();
+        assert_eq!(steer["message"]["content"][0]["text"], "use opus");
+        assert!(
+            matches!(&sent.events[0], DriverEvent::Interjection{ item_id, status:TurnItemStatus::Completed } if Some(item_id) == s.pending_steer_id.as_ref())
+        );
         assert_eq!(d.steer(&req).unwrap().writes.len(), 1);
     }
     #[test]

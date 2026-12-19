@@ -178,6 +178,7 @@ fn browse_sync(root: &FsPath, rel: &str) -> ApiResult<FsBrowse> {
         parent,
         is_git_repo: dir.join(".git").is_dir(),
         entries: dirs,
+        truncated: false,
     })
 }
 

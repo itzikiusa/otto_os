@@ -211,6 +211,10 @@ pub struct WorkspaceContextConfig {
     /// context section (trimmed first under the line budget).
     #[serde(default)]
     pub include_repo_map: bool,
+    /// Explicit opt-in to send the six curated workspace fields to these
+    /// built-in ACP providers on a new interactive Threads conversation.
+    #[serde(default)]
+    pub thread_context_providers: Vec<String>,
     /// Cap on the repo map's emitted lines (default 100 when `None`).
     #[serde(default)]
     pub repo_map_max_lines: Option<usize>,
@@ -235,6 +239,7 @@ impl Default for WorkspaceContextConfig {
             include_memory: true,
             repo_rules_md: String::new(),
             include_repo_map: false,
+            thread_context_providers: Vec::new(),
             repo_map_max_lines: None,
         }
     }
@@ -261,6 +266,8 @@ pub struct UpdateWorkspaceContextReq {
     pub include_memory: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_repo_map: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_context_providers: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_md: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

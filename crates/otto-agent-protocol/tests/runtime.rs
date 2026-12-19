@@ -39,6 +39,7 @@ const WAIT: Duration = Duration::from_secs(15);
 
 struct TestHost {
     root: String,
+    settings: serde_json::Value,
     refuse: bool,
     linked_cap: std::sync::atomic::AtomicUsize,
     fake_acp: bool,
@@ -64,12 +65,16 @@ impl RuntimeHost for TestHost {
         self.teaches.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn builtin_context_target(&self, slug: &str) -> bool {
+        self.settings.get("context").is_some() && matches!(slug, "gemini" | "muse")
+    }
+
     async fn workspace(&self, id: &Id) -> Result<Workspace> {
         Ok(Workspace {
             id: id.clone(),
             name: "W".into(),
             root_path: self.root.clone(),
-            settings: serde_json::json!({}),
+            settings: self.settings.clone(),
             archived: false,
             created_at: Utc::now(),
         })
@@ -127,6 +132,7 @@ impl TestHost {
     fn new(root: &str, refuse: bool) -> Arc<Self> {
         Arc::new(Self {
             root: root.into(),
+            settings: serde_json::json!({}),
             refuse,
             linked_cap: std::sync::atomic::AtomicUsize::new(
                 otto_agent_protocol::runtime::MAX_LINKED_OPEN,
@@ -2085,6 +2091,14 @@ fn notices(host: &TestHost) -> Vec<String> {
 #[path = "runtime/acp_queue.rs"]
 mod acp_queue;
 
+#[cfg(target_os = "macos")]
+#[path = "runtime/installed_offline.rs"]
+mod installed_offline;
+#[path = "runtime/long_threads.rs"]
+mod long_threads;
+#[path = "runtime/turn_input.rs"]
+mod turn_input;
+
 fn queued(mode: otto_core::agent_runtime::PromptDelivery, text: &str) -> RuntimePromptReq {
     RuntimePromptReq {
         delivery: Some(mode),
@@ -2515,6 +2529,7 @@ async fn a_child_interrupted_by_restart_reports_to_its_parent() {
         origin: otto_core::agent_runtime::TurnOrigin::User,
         model: None,
         effort: None,
+        input: None,
     };
     let in_turn = |id: &str, ordinal: u32, status: TurnItemStatus, kind: TurnItemKind| {
         let mut i = otto_agent_protocol::driver::item(id.into(), status, None, kind);
@@ -2851,7 +2866,16 @@ async fn reopen_resumes_the_thread_or_starts_fresh_with_a_notice() {
     );
     rt.prompt(&s.id, "fresh").await.unwrap();
     host.wait_n(is_terminal, 3).await;
-    assert_eq!(last_assistant_text(&host), "echo: fresh");
+    let answer = last_assistant_text(&host);
+    assert!(answer.contains("Person: hi\nAgent: echo: hi"), "{answer}");
+    assert!(
+        answer.contains("Person: again\nAgent: echo: again"),
+        "{answer}"
+    );
+    assert!(answer.ends_with("[End of handoff]\n\nfresh"), "{answer}");
+    rt.prompt(&s.id, "next").await.unwrap();
+    host.wait_n(is_terminal, 4).await;
+    assert_eq!(last_assistant_text(&host), "echo: next");
 }
 
 /// T3 Code #34912: a Stop that lands while a prompt is still starting (its
@@ -3084,12 +3108,157 @@ async fn a_prompt_to_a_dormant_thread_the_provider_lost_starts_fresh() {
     let rt = runtime(&pool, &host, RuntimeConfig::default());
     rt.prompt(&s.id, "still there?").await.unwrap();
     host.wait(is_terminal).await;
-    assert_eq!(last_assistant_text(&host), "echo: still there?");
+    let answer = last_assistant_text(&host);
+    assert!(answer.contains("Person: hi\nAgent: echo: hi"), "{answer}");
+    assert!(
+        answer.ends_with("[End of handoff]\n\nstill there?"),
+        "{answer}"
+    );
+    assert!(host.items().iter().any(|i| matches!(
+        &i.kind, TurnItemKind::UserMessage { text, .. } if text == "still there?"
+    )));
     assert!(notices(&host)
         .iter()
         .any(|n| n.contains("could not be resumed")));
     let fresh = rt.get(&s.id).await.unwrap().native_thread_id.unwrap();
     assert_ne!(fresh, native);
+}
+
+async fn busy_codex_writer(pool: &DbPool, cwd: &str) -> Id {
+    let id = {
+        let host = TestHost::new(cwd, false);
+        let rt = runtime(pool, &host, RuntimeConfig::default());
+        let s = create_as(&rt, cwd, RuntimeProvider::Codex).await;
+        rt.prompt(&s.id, "start here").await.unwrap();
+        host.wait(is_terminal).await;
+        rt.shutdown().await;
+        s.id
+    };
+    let repo = AgentRuntimeRepo::new(pool.clone());
+    repo.set_native_thread_id(&id, "busy-writer").await.unwrap();
+    id
+}
+
+#[tokio::test]
+async fn fast_reopen_counts_the_initial_handshake_against_the_retry_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let pool = pool().await;
+    let id = busy_codex_writer(&pool, cwd).await;
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool, &host, RuntimeConfig::default());
+    rt.reopen_fast(&id).await.unwrap();
+    host.wait(|event| {
+        matches!(&event.body, RuntimeEventBody::ProviderSessionUpdated { provider_session }
+            if provider_session.last_error.as_deref().is_some_and(|e| e.contains("Could not resume the conversation.")))
+    }).await;
+    assert_eq!(host.prepared.lock().unwrap().len(), 2);
+    assert_eq!(
+        rt.get(&id).await.unwrap().native_thread_id.as_deref(),
+        Some("busy-writer")
+    );
+    assert!(!host.all().iter().any(is_ready));
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_busy_codex_writer_never_forks_the_thread_or_sends_the_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let pool = pool().await;
+    let id = busy_codex_writer(&pool, cwd).await;
+    let repo = AgentRuntimeRepo::new(pool.clone());
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool, &host, RuntimeConfig::default());
+    let err = rt.prompt(&id, "do not send").await.unwrap_err();
+    assert_eq!(host.prepared.lock().unwrap().len(), 2);
+    assert!(
+        err.to_string().contains("open in another Codex client"),
+        "{err}"
+    );
+    assert_eq!(
+        rt.get(&id).await.unwrap().native_thread_id.as_deref(),
+        Some("busy-writer")
+    );
+    rt.flush(&id).await;
+    assert_eq!(
+        repo.get(&id)
+            .await
+            .unwrap()
+            .session
+            .native_thread_id
+            .as_deref(),
+        Some("busy-writer")
+    );
+    assert!(!host.all().iter().any(is_ready));
+    assert!(host
+        .items()
+        .iter()
+        .all(|i| !matches!(i.kind, TurnItemKind::UserMessage { .. })));
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_codex_history_survives_a_restart_before_the_first_recovery_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let pool = pool().await;
+    let id = {
+        let host = TestHost::new(cwd, false);
+        let rt = runtime(&pool, &host, RuntimeConfig::default());
+        let s = create_as(&rt, cwd, RuntimeProvider::Codex).await;
+        rt.prompt(&s.id, "old secret context").await.unwrap();
+        host.wait(is_terminal).await;
+        rt.prompt_with(
+            &s.id,
+            &RuntimePromptReq {
+                fresh_context: true,
+                ..RuntimePromptReq::of("active context")
+            },
+        )
+        .await
+        .unwrap();
+        host.wait_n(is_terminal, 2).await;
+        rt.shutdown().await;
+        s.id
+    };
+    AgentRuntimeRepo::new(pool.clone())
+        .set_native_thread_id(&id, "no-longer-on-disk")
+        .await
+        .unwrap();
+    {
+        let host = TestHost::new(cwd, false);
+        let rt = runtime(&pool, &host, RuntimeConfig::default());
+        rt.reopen(&id).await.unwrap();
+        assert!(notices(&host)
+            .iter()
+            .any(|n| n.contains("could not be resumed")));
+        assert!(
+            !host.all().iter().any(is_terminal),
+            "revive sends no prompt"
+        );
+        rt.shutdown().await;
+    }
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool, &host, RuntimeConfig::default());
+    rt.prompt(&id, "/cmd").await.unwrap();
+    host.wait(is_terminal).await;
+    assert!(
+        !last_assistant_text(&host).contains("active context"),
+        "slash commands stay first"
+    );
+    rt.prompt(&id, "/Users/me/file.rs needs review")
+        .await
+        .unwrap();
+    host.wait_n(is_terminal, 2).await;
+    let answer = last_assistant_text(&host);
+    assert!(answer.contains("Person: active context"), "{answer}");
+    assert!(!answer.contains("old secret context"), "{answer}");
+    assert!(
+        answer.contains("[End of handoff]\n\n/Users/me/file.rs needs review"),
+        "{answer}"
+    );
+    rt.shutdown().await;
 }
 
 #[tokio::test]
@@ -4471,7 +4640,7 @@ async fn codex_steer_lands_in_the_running_turn_without_cancelling_it() {
         ..Default::default()
     };
     let r = rt.prompt_with(&s.id, &steer_req).await.unwrap();
-    assert!(r.steered);
+    let pending = r.pending_steer_id.expect("Codex acknowledges the RPC");
     assert_eq!(r.turn_id, first.turn_id);
     host.wait(|e| {
         matches!(&e.body, RuntimeEventBody::TurnItemUpdated { turn_item }
@@ -4479,6 +4648,7 @@ async fn codex_steer_lands_in_the_running_turn_without_cancelling_it() {
     })
     .await;
 
+    host.wait(|e| matches!(&e.body, RuntimeEventBody::TurnItemUpdated { turn_item } if turn_item.id == pending && turn_item.status == TurnItemStatus::Completed)).await;
     let steered_user = host
         .items()
         .into_iter()
@@ -4615,8 +4785,9 @@ for raw in sys.stdin:
         ..Default::default()
     };
     let r = rt.prompt_with(&s.id, &steer_req).await.unwrap();
-    assert!(r.steered);
+    let pending = r.pending_steer_id.expect("pi acknowledges the RPC");
     assert_eq!(r.turn_id, first.turn_id);
+    host.wait(|e| matches!(&e.body, RuntimeEventBody::TurnItemUpdated { turn_item } if turn_item.id == pending && turn_item.status == TurnItemStatus::Completed)).await;
     let done = host.wait(is_terminal).await;
     assert_eq!(terminal(&done), Some(TurnTerminalStatus::Completed));
     assert_eq!(

@@ -19,6 +19,41 @@ fn patch(value: Value) -> UpdateWorkspaceContextReq {
 }
 
 #[tokio::test]
+async fn sharing_curated_text_requires_current_revision_and_supported_targets() {
+    let (repo, id) = fixture().await;
+    for invalid in [
+        json!({"thread_context_providers":["muse"]}),
+        json!({"context_version":0,"thread_context_providers":["gemini-work"]}),
+        json!({"context_version":0,"thread_context_providers":["muse","muse"]}),
+    ] {
+        assert!(matches!(
+            repo.update_context(&id, &patch(invalid)).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    let grant = patch(json!({"context_version":0,"thread_context_providers":["gemini"]}));
+    repo.update_context(&id, &grant).await.unwrap();
+    let saved = repo
+        .update_context(&id, &patch(json!({"include_memory":true})))
+        .await
+        .unwrap();
+    assert_eq!(
+        saved.settings["context"]["thread_context_providers"],
+        json!(["gemini"])
+    );
+    let revoke = patch(json!({"context_version":2,"thread_context_providers":[]}));
+    let saved = repo.update_context(&id, &revoke).await.unwrap();
+    assert_eq!(
+        saved.settings["context"]["thread_context_providers"],
+        json!([])
+    );
+    assert!(matches!(
+        repo.update_context(&id, &grant).await,
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[tokio::test]
 async fn workspace_context_cas_preserves_legacy_fields_and_explicitly_clears() {
     let (repo, id) = fixture().await;
     let initial = patch(

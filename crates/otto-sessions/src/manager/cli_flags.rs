@@ -64,8 +64,9 @@ pub(super) fn model_args(template: Option<&[String]>, meta: &serde_json::Value) 
         .collect()
 }
 
-/// Expand `meta.effort` (`low | medium | high | xhigh | max | ultra | persistent`) into the
-/// provider CLI's reasoning-effort flags. Unknown or blank values are ignored.
+/// Expand `meta.effort` into the CLI's reasoning flags. Pi and Codex support
+/// minimal reasoning and Pi accepts `off` for the shared `none` choice.
+/// Unknown or blank values are ignored.
 pub(super) fn effort_args(provider: &str, meta: &serde_json::Value) -> Vec<String> {
     let Some(raw) = meta.get("effort").and_then(|v| v.as_str()) else {
         return vec![];
@@ -75,8 +76,10 @@ pub(super) fn effort_args(provider: &str, meta: &serde_json::Value) -> Vec<Strin
     if !matches!(
         effort.as_str(),
         "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-    ) && (fam != "codex" || effort != "persistent")
-    {
+    ) && !matches!(
+        (fam.as_str(), effort.as_str()),
+        ("codex", "minimal" | "persistent") | ("pi", "minimal" | "none" | "off")
+    ) {
         return vec![];
     }
     match fam.as_str() {
@@ -94,10 +97,10 @@ pub(super) fn effort_args(provider: &str, meta: &serde_json::Value) -> Vec<Strin
         ],
         // pi 1.5: `--thinking off|minimal|low|medium|high|xhigh|max`.
         "pi" => {
-            let mapped = if effort == "ultra" {
-                "max"
-            } else {
-                effort.as_str()
+            let mapped = match effort.as_str() {
+                "ultra" => "max",
+                "none" => "off",
+                level => level,
             };
             vec!["--thinking".to_string(), mapped.to_string()]
         }
@@ -300,6 +303,21 @@ mod tests {
         for fam in ["muse", "opencode", "grok", "gemini", "shell"] {
             assert!(!terminal_takes_effort(fam), "{fam}");
         }
+    }
+
+    #[test]
+    fn terminal_preserves_the_lowest_supported_thread_efforts() {
+        for (level, wire) in [("none", "off"), ("off", "off"), ("minimal", "minimal")] {
+            let meta = json!({"effort":level});
+            assert_eq!(effort_args("pi", &meta), ["--thinking", wire]);
+            assert!(effort_args("claude", &meta).is_empty());
+            assert!(effort_args("agy", &meta).is_empty());
+        }
+        assert_eq!(
+            effort_args("codex", &json!({"effort":"minimal"})),
+            ["-c", "model_reasoning_effort=\"minimal\""]
+        );
+        assert!(effort_args("codex", &json!({"effort":"none"})).is_empty());
     }
 
     #[test]

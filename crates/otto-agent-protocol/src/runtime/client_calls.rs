@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
-use super::{apply_step, Inner, Live, State};
+use super::{apply_step_with_activity, Inner, Live, State};
 use crate::driver::ClientOp;
 use otto_core::Id;
 
@@ -96,7 +96,7 @@ struct Terminal {
 }
 
 /// Start `op` for the session `st` belongs to.
-pub(super) fn start(inner: &Inner, st: &State, id: String, op: ClientOp) {
+pub(super) fn start(inner: &Inner, st: &mut State, id: String, op: ClientOp) {
     let (Some(inner), Some(live), Some(epoch)) = (
         inner.me.upgrade(),
         inner.live.get(&st.session.id).map(|l| Arc::clone(&l)),
@@ -105,9 +105,20 @@ pub(super) fn start(inner: &Inner, st: &State, id: String, op: ClientOp) {
         return;
     };
     let sid = st.session.id.clone();
+    let waiting = matches!(op, ClientOp::TerminalWait { .. });
+    let turn = st.turn.as_mut().map(|t| {
+        if waiting {
+            t.client_terminal_waits += 1;
+        }
+        t.id.clone()
+    });
+    let poll = matches!(op, ClientOp::TerminalOutput { .. });
     tokio::spawn(async move {
-        let result = run(&inner, &live, epoch, &sid, op).await;
-        deliver(&inner, &live, epoch, |d| d.on_client_result(&id, result));
+        let result = run(&inner, &live, epoch, &sid, turn.as_ref(), op).await;
+        let progress = turn.as_ref().filter(|_| !poll);
+        deliver(&inner, &live, epoch, progress, waiting, |d| {
+            d.on_client_result(&id, result)
+        });
     });
 }
 
@@ -123,6 +134,8 @@ fn deliver(
     inner: &Inner,
     live: &Live,
     epoch: u64,
+    progress: Option<&Id>,
+    finished_wait: bool,
     f: impl FnOnce(&mut dyn crate::driver::StructuredDriver) -> crate::driver::DriverStep,
 ) {
     let mut st = live.lock();
@@ -130,7 +143,21 @@ fn deliver(
         return;
     };
     let step = f(proc.driver.as_mut());
-    apply_step(inner, live, &mut st, step);
+    // A read can finish without a timeline event. Re-arm idle settlement
+    // once the driver's last client wait is cleared. Output from a terminal
+    // left running by an earlier turn cannot keep a later turn alive.
+    let current = if let Some(turn) = st.turn.as_mut().filter(|t| progress == Some(&t.id)) {
+        if finished_wait {
+            turn.client_terminal_waits = turn.client_terminal_waits.saturating_sub(1);
+        }
+        true
+    } else {
+        false
+    };
+    if !current && !step.writes.is_empty() {
+        live.deadline_changed.notify_waiters();
+    }
+    apply_step_with_activity(inner, live, &mut st, step, false, true, current);
 }
 
 /// `path` (absolute) inside `root`, both canonical. A file that does not
@@ -228,6 +255,7 @@ async fn run(
     live: &Arc<Live>,
     epoch: u64,
     sid: &Id,
+    turn: Option<&Id>,
     op: ClientOp,
 ) -> Result<Value, String> {
     let term = |tid: &str| {
@@ -339,6 +367,7 @@ async fn run(
             }
             let mut readers = Vec::new();
             for mut pipe in pipes.into_iter().flatten() {
+                let turn = turn.cloned();
                 let (t, inner, live, tid) = (
                     Arc::clone(&t),
                     Arc::clone(inner),
@@ -356,7 +385,9 @@ async fn run(
                             let mut o = t.output.lock().unwrap_or_else(|e| e.into_inner());
                             o.push(&chunk, limit);
                         }
-                        deliver(&inner, &live, epoch, |d| d.on_client_output(&tid, &chunk));
+                        deliver(&inner, &live, epoch, turn.as_ref(), false, |d| {
+                            d.on_client_output(&tid, &chunk)
+                        });
                     }
                 }));
             }

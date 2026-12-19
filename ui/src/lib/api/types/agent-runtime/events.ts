@@ -13,9 +13,12 @@ export type ProviderSessionStatus = 'starting' | 'ready' | 'running' | 'waiting'
 
 export interface ProviderSession {
   status: ProviderSessionStatus;
+  /** Current thread access. Older daemons and snapshots omit this field. */
+  access_mode?: RuntimeAccessMode;
   /** Confirmed reasoning pin. Old daemons omit this field. */
   effort?: string | null;
   cwd: string;
+  /** Selected model or reported default. Null clears a stale client pick. */
   model: string | null;
   updated_at: string;
   last_error: string | null;
@@ -206,6 +209,18 @@ export interface TurnTokenUsage {
   cost_usd?: number;
 }
 
+/** Prepared at the driver boundary. Check the opening user_message for
+ *  dispatch status. Excludes the CLI's own configuration and launch hooks. */
+export interface TurnInput {
+  provider: RuntimeProvider;
+  access_mode: RuntimeAccessMode;
+  plan?: boolean;
+  delegation_instructions?: boolean;
+  history_handoff?: boolean;
+  /** Only the separately prepared Gemini / Muse ACP background block. */
+  workspace_text?: boolean;
+}
+
 export interface ProviderTurn {
   id: Id;
   ordinal: number;
@@ -214,6 +229,8 @@ export interface ProviderTurn {
   completed_at: string | null;
   turn_token_usage?: TurnTokenUsage;
   origin?: TurnOrigin;
+  /** Omitted when unavailable, including earlier snapshots. */
+  input?: TurnInput;
   /** The model / effort this turn actually ran on (absent on older daemons). */
   model?: string | null;
   effort?: string | null;
@@ -250,6 +267,8 @@ export interface ProviderFailure {
 
 /** The type-specific part of a turn item. */
 export type TurnItemKind =
+  /** A first input can be pending through startup and control replies.
+   *  Completed means submitted to the transport. */
   | { type: 'user_message'; text: string; attachments?: MessageAttachment[]; error?: string }
   | { type: 'assistant_message'; message_id: string; text: string; streaming: boolean }
   | { type: 'reasoning'; text: string; streaming: boolean }

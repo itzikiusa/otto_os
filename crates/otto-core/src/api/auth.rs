@@ -394,13 +394,15 @@ pub struct UserGrantsReq {
     pub grants: Vec<GrantEntry>,
 }
 
-/// `GET /api/v1/auth/capabilities` response — the caller's effective
-/// `{feature: capability}` map.  Root users receive `admin` for every feature.
-/// Any authenticated user may call this endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `GET /api/v1/auth/capabilities` returns two independent grant sets.
+/// A root user receives `admin` on every feature and installed plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitiesResp {
-    /// snake_case feature name → snake_case capability string.
+    /// Built-in features and non-conflicting plugin aliases for older clients.
     pub capabilities: std::collections::HashMap<String, String>,
+    /// All installed plugins keyed by slug, including names shared with features.
+    #[serde(default)]
+    pub plugin_capabilities: std::collections::HashMap<String, String>,
 }
 
 // ---------------------------------------------------------------------------

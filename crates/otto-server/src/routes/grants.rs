@@ -177,9 +177,8 @@ pub async fn put_grants<C: GrantsCtx>(
 
 /// `GET /api/v1/auth/capabilities`
 ///
-/// Returns the **caller's** effective `{feature: capability}` map.  Root receives
-/// `"admin"` for every feature.  Any authenticated user may call this (Exempt in
-/// the policy table).
+/// Returns the caller's effective feature and plugin grants. Any authenticated
+/// user may call this (Exempt in the policy table).
 pub async fn capabilities<C: GrantsCtx>(
     State(ctx): State<C>,
     CurrentUser(user): CurrentUser,
@@ -189,7 +188,7 @@ pub async fn capabilities<C: GrantsCtx>(
         .grants_repo()
         .capabilities_for_user(&user, &slugs)
         .await?;
-    Ok(Json(CapabilitiesResp { capabilities: caps }))
+    Ok(Json(caps))
 }
 
 // ---------------------------------------------------------------------------

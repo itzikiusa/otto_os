@@ -1048,8 +1048,13 @@ the agent's own name for the conversation replaces it: Codex
 (`capabilities`: `{steer, images, files, efforts?: string[], plan}` — what the
 thread's agent takes: the provider's baseline until a running driver reports
 its own after the handshake, which `provider_session.capabilities` carries
-live — an ACP agent's `promptCapabilities` and its effort config option
-(agy and Muse `thought_level`, grok `reasoning_effort`). `steer`: Claude (stdin),
+live. ACP uses `promptCapabilities`, the advertised session modes and
+`configOptions`. Config categories `thought_level`, `mode` and `model`
+identify controls even when the provider uses custom IDs or grouped choices.
+The runtime validates queued input again after negotiation and waits for
+model, effort and mode replies before sending `session/prompt`. A failed
+plan or access change prevents dispatch. An effort refusal produces a
+notice and keeps the previous confirmed setting. `steer`: Claude (stdin),
 Codex (`turn/steer`), pi (RPC `steer`), Grok (`_x.ai/interject`, text and
 images; T3 Code #37335), and agy (a new `session/prompt` joins the active
 turn). Agy queues the message while an approval or elicitation is pending,
@@ -1061,7 +1066,8 @@ to the text, T3 Code's `providerMessageTextWithAttachmentPaths`. `plan`: a
 prompt may carry `plan: true` — Claude permission mode `plan`, Codex
 `collaborationMode {mode: plan}` (a later turn sends `default` once with
 Otto's instructions back), an ACP agent's advertised `plan` session mode
-(agy); grok, pi, opencode, gemini and Muse have none. The UI gates Send now,
+(including agy and opencode) or a `plan` choice on the ACP mode control.
+Pi has no plan mode. The UI gates Send now,
 attachments, effort and the Plan chip on it) (`meta`: the
 server-owned meta a personal agent's run / chat thread runs under, migration
 0201 — see "Personal Agents"; absent on a plain thread, never settable by a
@@ -1114,6 +1120,25 @@ collab call is one background card (`tool_name: "spawnAgent"`, `prompt`,
 card's status (`output` = the state's message), and its turn never ends the
 root's.
 
+**Native settings.** Claude waits for the SDK to confirm model, effort and
+permission changes before submitting the message. A refused model change
+fails that input. A refused permission or plan change stops the process.
+Codex commits the selected model and reasoning effort on acceptance of
+`turn/start`. Pi waits for `set_thinking_level` and reads back
+`get_state.thinkingLevel` where available to reflect the actual level
+supported by the selected model. A refused effort leaves the confirmed
+setting in effect and adds an error to the timeline. Pi fails the input
+if it cannot apply the requested thinking level.
+
+**Initial message delivery.** A successful prompt response admits the turn.
+While the driver waits for startup or settings, the `user_message` is
+`pending`. The same item becomes `completed` when the driver submits the
+input to the agent transport. This status does not assert that the model
+answered. A startup or settings failure that prevented dispatch leaves
+the message `failed`. Uncertain delivery or cancellation while pending
+leaves it `interrupted`. Neither consumes a pending recovery handoff or
+the first regular message for workspace text sharing.
+
 **Queue and steer.** A prompt sent while a turn runs is refused (409) unless
 it says `delivery`: `queue` — it waits in the session's **queue** (persisted
 with the projection: it survives a daemon restart, after which it is sent)
@@ -1121,11 +1146,13 @@ and goes out when the turn ends, one per turn, oldest first; `steer` — into
 the running turn now (Claude reads it at its next step, Codex takes it as
 `turn/steer`, pi as its RPC `steer`, Grok as `_x.ai/interject` (accepted when
 it returns `{status: "queued"}`), and agy as another `session/prompt`).
-Otto records it as a `user_message` of that turn. Grok returns
-`pending_steer_id` (the user item ID) instead of `steered` while awaiting
-acknowledgement. Its `turn_item.updated` status moves from `pending` to
-`completed` on confirmation or `failed` on refusal. A refusal disables
-steering for this process and allows a manual retry with the same attachments.
+Otto records it as a `user_message` of that turn. Codex, Pi and Grok
+return `pending_steer_id` (the user item ID) while awaiting acknowledgement.
+Claude also returns this ID for a steer waiting on a model or effort change.
+A pending response omits `steered`. Its `turn_item.updated` status moves from
+`pending` to `completed` on confirmation (on write for Claude), or `failed`
+on refusal. A Grok refusal disables steering for this process. A failed
+message allows a manual retry with the same attachments.
 After 30 seconds without confirmation, an ambiguous reply or a turn ending
 first, `interrupted` means delivery is unknown. A late reply can still settle
 that item. Otto never automatically resends it. Gemini and other
@@ -1192,6 +1219,13 @@ review context and fresh intent stay recoverable until successful acceptance.
 `/clear` arms this behavior in the structured Threads composer; Cancel disarms
 it. `/new` still creates another visible thread.
 
+**Live selections.** `provider_session.updated` and the snapshot's
+`provider_session` carry the current `model`, `effort` and `access_mode`.
+Older snapshots may omit `access_mode`. A reported default model can be
+shown without becoming an explicit model choice on a later launch.
+Clients replace earlier values on a change or reset, preserving any local
+draft overrides until the person sends or clears them.
+
 **Reasoning effort.** For a prompt or saved draft, missing or null `effort`
 inherits the thread selection. An empty string explicitly resets to the
 provider default. A new selection is stored after acceptance. A queued
@@ -1204,6 +1238,14 @@ unsupported explicit pick for a known Codex model returns 400 before
 creation or delivery. A switch to an incompatible model clears an inherited
 effort. Plan mode also sends the selected model and effort inside the
 Codex collaboration settings.
+
+An ACP configuration reply can report changes to several settings at
+once. Otto checks the returned mode after model and effort selection. If
+a later reply explicitly contradicts a previously confirmed model or the
+turn's requested effort, the turn fails before prompt delivery with
+`failure.class: "configuration_changed"` and `retryable: true`. The next
+attempt starts a fresh process. A partial reply leaves unmentioned
+confirmations in place.
 
 **Continue on another provider.** `provider: "<slug>"` on the prompt (a
 built-in provider or a named account from Settings › Providers, enabled and
@@ -1218,9 +1260,12 @@ the new provider (MCP servers, access-mode mapping, sandbox, account). Its
 first prompt is a bounded handoff block followed by the person's message whole;
 the `user_message` item keeps only the person's text. The block holds whole
 turns since the last plain fresh start, newest first within 16,000 estimated
-tokens (4 bytes each), never cut mid-item: each turn's message, final answer,
+tokens (4 bytes each), never cut mid-item. The block includes each turn's
+original message, delivered mid-turn instructions in order, final answer,
 changed file paths and a count of its tool calls (no tool output), and an open
-plan first; earlier images are never handed over. On acceptance the thread's
+plan first. Earlier images, undelivered messages and plans from before the
+last plain fresh start stay out of the handoff. Delegation to a child thread
+also respects that boundary. On acceptance the thread's
 `provider`, `meta.provider_slug` and `meta.account_id` are persisted, `provider_session.updated`
 carries `provider` / `provider_slug` / `account_id`, and the `session_boundary` item carries
 `handoff: {from_provider, to_provider, from_account_id?, to_account_id?, from_model?, to_model?, turns,
@@ -1228,15 +1273,34 @@ omitted_turns, images_omitted, text}` (`text` = the block as sent). Switching
 back is another handoff; the earlier conversation on that provider is not
 resumed. Sending the current provider and account is no switch.
 
+If a provider or login change needs to carry history, a raw provider slash
+command receives **400** before Otto retires or reopens a process. Send an
+ordinary message to carry the history, or cancel the switch and run the
+command here. An empty handoff allows a command and leaves
+`input.history_handoff` unset. The first token of a command is a slash
+followed by one or more ASCII letters, digits or `_ : . -`, then whitespace
+or the end of the message. A path like `/Users/me/project` is ordinary text.
+
 Public runtime request IDs are opaque and unique to the provider process that
 issued them. Native RPC IDs are preserved internally; a reused native ID in a
 fresh process cannot overwrite retained request history or accept an old card's
 answer. Clients must submit the exact public ID from the request event.
 
-**Revive and delete.** A closed or dormant session can be revived without sending a prompt (its agent respawns
-resuming `native_thread_id`; when the provider refuses the resume — it
-exits before it is ready — it starts a fresh conversation, keeps the
-timeline, and adds a `system_notice` saying the agent does not remember it).
+**Revive and delete.** Reviving a closed or dormant session respawns its agent with
+`native_thread_id` without sending a prompt. A temporary failure retries once.
+An unresolved failure, including a busy writer or authentication error, keeps the
+original key and reports the error. Only a confirmed missing conversation or a
+provider without a native resume capability can start a new conversation
+automatically. Engine threads always require an exact resume.
+
+After a successful recovery handshake the timeline gains a turnless
+`session_boundary` and a `system_notice`. When prior context is available,
+`session_boundary.handoff` contains the bounded history prepared for the
+same provider and account. The first regular message carries this handoff,
+including after a daemon restart. Slash commands leave the handoff pending.
+A fresh context discards it. Earlier images, tool output and turns before the
+last explicit clear stay out of the handoff. The visible message stays unchanged.
+
 One process per session at any time: concurrent reopens / prompts share the
 spawn. Delete stops the agent and removes the row, its projection and its
 attachments.
@@ -1251,7 +1315,7 @@ attachments.
 | PATCH /runtime-sessions/{id} | owner-or-admin, person; `meta` also ws **editor** | `UpdateRuntimeSessionReq {title?, meta?}` — at least one. `title` trimmed, non-empty. `meta`: a merge patch of the **client-owned thread keys** only — `thread_pinned` (bool), `thread_history` (bool: moved to History), `thread_seen_at` (RFC 3339: when the person last had the thread in front of them); `null` removes a key; any other key, a wrong type or an empty object is **400**. A share / guest, agent or MCP credential is **403** (person only), so is a workspace viewer for `meta`. The same keys go on a terminal session through `PATCH /sessions/{id}` `meta` | `RuntimeSession` with the new title / `meta` (the server-owned keys untouched). Allowed on a `closed` session too (it stays listed as history). Every client hears a `meta` change live: `provider_session.updated` carries the thread keys as `provider_session.thread` (ws.md). **400** empty title |
 | GET /runtime-sessions/{id}/draft | ws viewer + owner-or-admin, **person only** | — | `RuntimeDraftRecord {revision, draft: RuntimeDraftContent \| null}` for the authenticated person only. Another admin receives their own draft, never the owner's. Missing/expired content returns `null` with its current revision; a never-written draft has revision `0` |
 | PUT /runtime-sessions/{id}/draft | ws editor + owner-or-admin, **person only** | `{revision, draft: RuntimeDraftContent}`; body ≤ 24 MiB | `RuntimeDraftRecord` with incremented revision. **409** stale revision; **413** size/count quota; **400** malformed attachment or selection; **415** unsupported attachment MIME. No prompt is sent |
-| POST /runtime-sessions/{id}/prompt | owner-or-admin, person | `{text, model?, effort?, access_mode?, plan?: boolean, fresh_context?: boolean, provider?: string, delivery?: "queue"\|"steer"\|"interrupt", images?: [{mime, name?, data_base64}], files?: [{mime, name, data_base64}]}` — `text` non-empty unless `images` / `files` are; `files` only `application/pdf`; body ≤ 32 MiB | **202** `{turn_id, sequence, queued_id?, steered?, pending_steer_id?}` (`sequence` of the turn's first `provider_turn.updated`; with `delivery` while a turn runs: `queued_id` + empty `turn_id` when queued, `steered: true` + the running turn's id when steered — see "Queue and steer"). Respawns a `dormant` session first. `model` sticks (it becomes the session's `model`; `model: ""` clears a pinned model back to the provider default — stored as NULL, and the agent restarts without `--model` and resumes its thread, since no CLI can unset a model live; a `""` on an unpinned thread changes nothing): Claude switches live (`set_model`), Codex passes it on `turn/start`, agy and opencode switch live, gemini, grok, muse and pi restart the CLI with the new model and resume the thread. A live switch the agent refuses (Claude `set_model` error, ACP `-32602`; an `error` item with `failure.code: "model_switch_refused"`) puts the session's `model` back to the one it runs and adds a `Model` row (below). `effort` is session state like `model`: an effort the agent accepted with a prompt becomes the session's `effort` (persisted) and is sent with every later prompt that names none, so it survives an idle suspend, a daemon restart, a switch restart and fresh context; `effort: ""` clears it (the agent restarts without it). Each accepted change of model, effort or access mode adds one `system_notice` item where it takes effect: `{type: "system_notice", title: "Model"\|"Effort"\|"Access", message: "Model: opus → sonnet"}` (`default` names the provider's own; a refusal reads `"Model: bad was refused — still on sonnet"`), and each `provider_turn` carries the `model?` / `effort?` it started with. `effort` (Claude `apply_flag_settings` `effortLevel`, Codex `turn/start` `effort`) and `images` (Claude image blocks, Codex `image` data-URL inputs, ACP `image` blocks when the agent advertises `promptCapabilities.image`) and `files` (Claude base64 `document` blocks, ACP `resource` blobs when the agent advertises `promptCapabilities.embeddedContext`; Codex and pi: the saved file's path appended to the text) are refused with **400** where unsupported, with a readable reason; agy takes text + images/PDFs over `agy acp`. `plan` (`capabilities.plan`) runs this turn in plan mode; **400** for an agent without one. A leading `/name` runs one of the agent's own commands (`commands.updated`): Claude and ACP agents take it as typed, pi runs its prompt templates / skills, Codex maps one of its skills to a `{type: skill}` input. `access_mode` applies from this turn on (table above). Images and files are stored under the daemon data dir (`runtime-attachments/<session>/`, removed with the session; optional `PromptImage.name` is preserved across queued prompts and timeline attachments) and listed on the turn's `user_message` item as `attachments: [{id, kind: "image"\|"file", mime, name?}]`. **409** while a turn runs (one turn at a time) or after `close`. A CLI that refuses its handshake (signed out, unsupported account) fails the running turn with that failure, or — when it refused before the prompt reached it — answers **400** `the agent could not start: <reason>`; either way the session goes `dormant` with `provider_session.last_error`, and the next prompt respawns it |
+| POST /runtime-sessions/{id}/prompt | owner-or-admin, person | `{text, model?, effort?, access_mode?, plan?: boolean, fresh_context?: boolean, provider?: string, account_id?: string, skip_delegation_instructions?: boolean, delivery?: "queue"\|"steer"\|"interrupt", images?: [{mime, name?, data_base64}], files?: [{mime, name, data_base64}]}` — `text` non-empty unless `images` / `files` are; `files` only `application/pdf`; body ≤ 32 MiB | **202** `{turn_id, sequence, queued_id?, steered?, pending_steer_id?}` (`sequence` of the turn's first `provider_turn.updated`; with `delivery` while a turn runs: `queued_id` + empty `turn_id` when queued, `steered: true` + the running turn's id when steered — see "Queue and steer"). Respawns a `dormant` session first. `model` sticks (it becomes the session's `model`; `model: ""` clears a pinned model back to the provider default — stored as NULL, and the agent restarts without `--model` and resumes its thread, since no CLI can unset a model live; a `""` on an unpinned thread changes nothing): Claude switches live (`set_model`), Codex passes it on `turn/start`, agy and opencode switch live, gemini, grok, muse and pi restart the CLI with the new model and resume the thread. A live switch the agent refuses (Claude `set_model` error, ACP `-32602`; an `error` item with `failure.code: "model_switch_refused"`) puts the session's `model` back to the one it runs and adds a `Model` row (below). `effort` is session state like `model`: an effort the agent accepted with a prompt becomes the session's `effort` (persisted) and is sent with every later prompt that names none, so it survives an idle suspend, a daemon restart, a switch restart and fresh context; `effort: ""` clears it (the agent restarts without it). Each accepted change of model, effort or access mode adds one `system_notice` item where it takes effect: `{type: "system_notice", title: "Model"\|"Effort"\|"Access", message: "Model: opus → sonnet"}` (`default` names the provider's own; a refusal reads `"Model: bad was refused — still on sonnet"`), and each `provider_turn` carries the `model?` / `effort?` it started with. `effort` (Claude `apply_flag_settings` `effortLevel`, Codex `turn/start` `effort`) and `images` (Claude image blocks, Codex `image` data-URL inputs, ACP `image` blocks when the agent advertises `promptCapabilities.image`) and `files` (Claude base64 `document` blocks, ACP `resource` blobs when the agent advertises `promptCapabilities.embeddedContext`; Codex and pi: the saved file's path appended to the text) are refused with **400** where unsupported, with a readable reason; agy takes text + images/PDFs over `agy acp`. `plan` (`capabilities.plan`) runs this turn in plan mode; **400** for an agent without one. A leading `/name` runs one of the agent's own commands (`commands.updated`): Claude and ACP agents take it as typed, pi runs its prompt templates / skills, Codex maps one of its skills to a `{type: skill}` input. `access_mode` applies from this turn on (table above). Images and files are stored under the daemon data dir (`runtime-attachments/<session>/`, removed with the session; optional `PromptImage.name` is preserved across queued prompts and timeline attachments) and listed on the turn's `user_message` item as `attachments: [{id, kind: "image"\|"file", mime, name?}]`. **409** while a turn runs (one turn at a time) or after `close`. A CLI that refuses its handshake (signed out, unsupported account) fails the running turn with that failure, or — when it refused before the prompt reached it — answers **400** `the agent could not start: <reason>`; either way the session goes `dormant` with `provider_session.last_error`, and the next prompt respawns it |
 | POST /runtime-sessions/{id}/queue/{queued_id} | owner-or-admin, person | `QueuedDeliverReq {delivery: "queue"\|"steer"\|"interrupt"}` | **202** `RuntimePromptResp` — delivers a queued message now (`steer` into the running turn, or stop it and send this next; with no turn running it simply starts one). `queue` on a message whose last delivery failed (`QueuedPrompt.error`) clears the error and sends it in its place in line (Retry); on any other message it is a no-op. Failures keep the original queue ID and position with an `error`. If Otto restarts during a queued delivery, the uncertain message waits for manual review and Retry while later messages can proceed. **404** no longer queued |
 | DELETE /runtime-sessions/{id}/queue/{queued_id} | owner-or-admin, person | — | `UnqueuePromptResp {ok: true, text, images?: PromptImage[], files?: PromptFile[], model?: string, effort?: string, access_mode?: RuntimeAccessMode, plan: boolean}` — removes the message and returns its text, attachments and original turn overrides for Edit or Undo on any device. Empty model and effort strings preserve explicit defaults. The provider account stays with the session. Waits for a delivery in flight (the prompt lock) and answers **404** once sent |
 | POST /runtime-sessions/{id}/interrupt | owner-or-admin, person | — | `{interrupted, background_tasks}` — `interrupted: false` when no turn was running; `background_tasks`: how many background tasks still run. **It does not stop background work** — `POST …/tasks/stop` does. Pending requests → `cancelled` (`cancel_reason: "interrupt"`); the provider ends the turn (`turn.terminal` `interrupted`); if it has not within 10 s its process group is killed and the turn ends `interrupted` anyway |
@@ -1259,7 +1323,7 @@ attachments.
 | POST /runtime-sessions/{id}/requests/{request_id} | owner-or-admin, person (`Admin` class) | Exactly one of `{decision}` for an approval, `{answers: QuestionAnswer[]}` for a question, or `{question_action: "decline"|"cancel"}` to dismiss a question (see below) | **204** resolved; **404** unknown / no longer pending, **400** wrong response kind, missing/duplicate field, invalid option or unoffered decision, **409** provider cannot accept the response. The resolved request carries `resolved_by`: the answering person's user id (`thread:<id>` when a parent thread's agent answered through `…/peers/{peer}/answer`) |
 | POST /runtime-sessions/{id}/close | owner-or-admin, person | — | `RuntimeSession` (`status: closed`). Pending requests → `cancelled` (`cancel_reason: "closed"`). Ends a running turn `interrupted`, closes the child's stdin (SIGTERM / SIGKILL to its group after 3 s each). Idempotent; later prompts **409** (reopen first) |
 | POST /runtime-sessions/{id}/resume-at | owner-or-admin, person | `ResumeAtReq {at: RFC 3339 \| null}` | `RuntimeSession` — "Resume at reset" for a thread whose last turn hit its provider's usage limit: stores `meta.resume_at` (server-owned; sent to clients with the thread keys, `provider_session.thread`) and when due takes the same turn-admission lock as user prompts. It clears the matching arm before sending one short "continue" prompt and respawns the agent if needed. Cancelled on close, by `POST …/interrupt` (Stop, a family Stop), and by any new prompt (a provider switch, a fresh start, a message). Arming a closed thread returns **409**. Skipped when it was cancelled (`at: null`) or moved meanwhile, the thread was closed, or its last turn no longer ended on the usage limit (the person sent something). A daemon restart re-arms it (one already due fires at boot). **400** more than 7 days ahead |
-| POST /runtime-sessions/{id}/reopen | owner-or-admin, person | — | `RuntimeSession` — revives a `closed` or `dormant` session without sending a prompt: its agent respawns now, resuming `native_thread_id` (a refused resume → a fresh conversation + `system_notice`). Its `meta` is kept. No-op while the agent process is live. Spawn failures as for create (**400**; the session stays open, the next prompt retries) |
+| POST /runtime-sessions/{id}/reopen | owner-or-admin, person | — | `RuntimeSession` — revives a `closed` or `dormant` session without sending a prompt: its agent respawns now, resuming `native_thread_id` (see recovery rules above, with background errors via `provider_session.updated`). Its `meta` is kept. No-op while the agent process is live. Spawn failures as for create (**400**; the session stays open, the next prompt retries) |
 | DELETE /runtime-sessions/{id} | owner-or-admin, person | — | **204** — closes the session (as above), then removes its row, projection and attachments. Not undoable |
 | GET /runtime-sessions/{id}/tasks/{task_id}/output | ws viewer + owner-or-admin | — | `{text, truncated}`: the tail (64 KiB) of a Claude background command's output so far, from the file Claude writes it to (`<tmp>/claude-<uid>/…/<native_thread_id>/tasks/<task_id>.output`). **404** for another provider, an unknown task, or output Claude no longer keeps |
 | POST /runtime-sessions/{id}/tasks/{task_id}/stop | owner-or-admin, person | — | **200** `{task_id, outcome: "native"\|"signal"\|"asked"}`. `native`: the provider's own stop call was accepted (Claude Code control request `stop_task`; Codex `turn/interrupt` on a spawned agent's child thread). `signal`: Otto killed a process it knows for certain is the task's own (reserved — no driver knows a task's pid today). `asked`: Otto sent the agent a message asking it to stop the task (steered into a running turn, else queued or a turn of its own) — not a guarantee; used for ACP agents, Pi, a task the driver cannot address, and when the provider refuses the native call. The task is marked `stopping` and leaves `background_tasks` only when the provider settles it (`system_notice` with `task_settlement.status: "stopped"`); unconfirmed past its grace it gets `stop_error`. **404** unknown task, **409** it already ended or the thread is closed; a failed ask returns that error with a readable `message` |
@@ -1281,7 +1345,29 @@ attachments.
 | POST /workspaces/{id}/runtime-sessions/council | ws editor, person | `CreateCouncilReq {prompt, title?, cwd?, usage_surface?, seats: [{provider, provider_slug?, model?, effort?, account_id?}], images?}` — 2–10 seats. Optional `usage_surface: "ide"` attributes all seats and their comparison to the IDE. Other values return **400**. (`provider` accepts enabled built-in or custom provider slugs; the same provider may sit more than once. Each optional account ID is validated for the creator and provider, then stored in that seat’s `meta.account_id`) | **201** `CouncilResp {seats: RuntimeSession[]}`, seat 1 first. One linked group: seat 1 is the root, seats 2–10 have `parent_id` = seat 1. Every seat carries `meta.council {id, seat, role: "seat", effort?, provider?, model?}` (`seat` 1-based; `provider` = the custom slug picked, else the built-in id; `model` / `effort` only when picked — rows made before these keys existed lack `provider`) and `meta.read_only: true`, and is titled `<council title> · Seat <n> · <Provider>[ <model>][ <Effort>]` (`Provider` = `Claude`, `Codex`, `Gemini`, … or the custom slug; the effort's first letter upper-cased: `Cache choice · Seat 3 · Claude High`) (read-only Seatbelt profile and tool list; `access_mode` `approval-required`), so parallel seats never write the same files. All seats are created or none: a seat that fails to start (refused folder, missing CLI, disabled/unknown provider) removes the seats already made, and so does a refused prompt (an image a provider cannot take); the error names it — `seat N (provider [model]): …`, same status. The prompt then goes to every seat at once (`effort` per seat). **400** fewer than 2 / more than 10 seats or an empty prompt. **409** when memory pressure is critical or the requested peers exceed `thread_max_linked_open` (seat 1 is the root, so ten seats need nine slots). A council is started and watched by a person: it takes no background-admission slot. No new WS events — each seat streams on its own `agent_runtime_event` channel |
 | POST /runtime-sessions/{id}/council/synthesize | ws editor + owner-or-admin, person | `SynthesizeCouncilReq {provider, provider_slug?, model?, effort?, stop_background?}` — the judge (enabled built-in or custom provider slug); `{id}` = any thread of the council | **201** `RuntimeSession` — the judge of each seat's LATEST exchange: a thread linked to seat 1 (`meta.council {id, seat: 0, role: "synthesis", effort?, provider?, model?}`, read-only like the seats), titled `<council title> · synthesis`. Its first prompt is built by the daemon — for every seat its last top-level user message and the answer after it (a follow-up typed in that seat's own composer counts like any other; ≤ 24 000 characters each; a cut-off answer is marked as possibly incomplete); one shared question is shown once, differing questions are shown per seat; a line names every seat without an answer — never silently dropped — and the task: where they agree, where they disagree and who is right, a pick or a merge, open questions — and is sent without the "Opened by …" header. Counts against the group's dynamic open-thread cap (`thread_max_linked_open`, default `MAX_LINKED_OPEN` = 20 besides the root). **400** `{id}` is not in a council; **409** while a seat or an earlier synthesis is still working, while seat 1 is closed, before any seat has answered, or when the group is full |
 
-**Delegation rules.** A top-level thread's first turn (and the first after a fresh context — a provider switch's handoff turn included, so the new provider gets them too) reaches its agent with a short `<otto_instructions>…</otto_instructions>` block ahead of the person's words (`crates/otto-agent-protocol/src/runtime/delegation.rs`): delegate with `otto.thread_open`, check `otto.thread_capabilities` first, completion wakes you — never poll. Subagents, council threads and slash commands go without it; the timeline keeps the person's own text.
+**Delegation rules.** By default the first regular message in a new or fresh
+top-level conversation carries a short `<otto_instructions>…</otto_instructions>`
+block about how to delegate through Otto. This includes a handoff to a new
+provider. Subagents, council and review threads and slash commands omit it.
+The timeline keeps the person's own text. A slash command or a refusal
+before submission leaves the next regular message eligible.
+
+`RuntimePromptReq.skip_delegation_instructions` defaults to false. Set it to
+true on a message to omit just this block. This choice travels with a queued
+send. A new send can use the current device preference. It has no effect on
+access, tools, approval checks, history handoffs, workspace sharing or the
+CLI's own instructions. Older daemons ignore the field.
+
+**Turn input.** In a replay or snapshot, `ProviderTurn.input?` records what
+Otto prepared for the opening message. It contains `provider` (driver family),
+`access_mode` at the start of the turn and four optional flags. `plan` requests
+planning. `delegation_instructions` describes the block above. `history_handoff`
+indicates prior conversation text. `workspace_text` indicates the separate
+opted-in Gemini or Muse ACP block. False flags are omitted. This summary
+excludes prompt text, credentials, account IDs, tool configuration and
+context loaded at CLI launch. A missing summary means unknown, including
+legacy and agent-initiated turns. The opening `user_message.status` records
+submission independently. A prepared prompt can still fail before delivery.
 
 **Agent-to-agent loop guard.** Per linked group (the root and every thread
 whose `parent_id` is it), the daemon counts, in memory, the prompts an AGENT
@@ -1318,9 +1404,9 @@ request while the first still waits raises nothing; when the episode ends
 a background source (`BACKGROUND_SESSION_SOURCES`: workflow steps, reviews,
 scheduled tasks, …) raise none.
 
-**Recoverable composer drafts.** `RuntimeDraftContent` is `{text, images: [{mime, name, data_base64}], model: string|null, model_default?: boolean, effort: string|null, access_mode: RuntimeAccessMode|null, fresh_context: boolean, provider?: string, account_id?: string, context: [{id, kind: "review-comment"|"diff", label, text, url?, path?, author?}]}` (`model_default: true` distinguishes an explicit "Default model" override from an unchosen `model: null` inheriting `session.model`). Missing content fields default to empty/null/false. Action flags such as sending/awaiting/reopening are never persisted. The SQLite key is `(authenticated user, session workspace, session)`. Neither prompt text nor attachment bytes enter browser storage. Both reads and writes reject managed-agent, MCP and share credentials.
+**Recoverable composer drafts.** `RuntimeDraftContent` is `{text, images: [{mime, name, data_base64}], model: string|null, model_default?: boolean, effort: string|null, access_mode: RuntimeAccessMode|null, plan?: boolean, fresh_context: boolean, provider?: string, account_id?: string, context: [{id, kind: "review-comment"|"diff", label, text, url?, path?, author?}]}` (`model_default: true` distinguishes an explicit "Default model" override from an unchosen `model: null` inheriting `session.model`). `plan: true` preserves Plan mode even after the composer strips an initial `/plan` from the text. This does not change access. Missing content fields default to empty/null/false. Action flags such as sending/awaiting/reopening are never persisted. The SQLite key is `(authenticated user, session workspace, session)`. Neither prompt text nor attachment bytes enter browser storage. Both reads and writes reject managed-agent, MCP and share credentials.
 
-Drafts allow 1 MiB of text, 20 attachments (10 MiB decoded each), 32 context chips (128 KiB text each), 24 MiB total serialized content, and 64 MiB / 128 nonempty drafts per person per workspace. Attachments accept PNG, JPEG, GIF, WebP or PDF; base64, size and file signatures are checked. Quota errors are explicit, with no silent truncation. Clearing content remains possible at quota; model/effort/access choices can remain without consuming a nonempty-draft slot. Empty defaults produce a revision tombstone. Payloads older than 30 days are removed on daemon recovery and draft reads/writes; the revision remains until thread deletion, which cascades the row. Expiry includes attachment bytes and preferences.
+Drafts allow 1 MiB of text, 20 attachments (10 MiB decoded each), 32 context chips (128 KiB text each), 24 MiB total serialized content, and 64 MiB / 128 nonempty drafts per person per workspace. Attachments accept PNG, JPEG, GIF, WebP or PDF; base64, size and file signatures are checked. Quota errors are explicit, with no silent truncation. Clearing content remains possible at quota. Model, effort, access, Plan, provider and account choices can remain without consuming a nonempty-draft slot. An account-only choice survives reload, including `account_id: ""` for the default login. Empty defaults produce a revision tombstone. Payloads older than 30 days are removed on daemon recovery and draft reads/writes; the revision remains until thread deletion, which cascades the row. Expiry includes attachment bytes and preferences.
 
 The UI serializes saves and reports Restoring/Saving/Saved or an inline Retry. Typing is allowed during recovery; send waits for recovery, and a delayed load cannot replace local text/selection edits. Context added during recovery merges by stable ID. A competing window produces a conflict; explicit Retry saves the local version against a fresh revision. Accepted prompt/queue requests clear only their submitted content, preserving subsequent edits; failure retains the draft. Recovery never sends automatically.
 
@@ -2782,7 +2868,8 @@ no separate project selection for ordinary sessions. Stored under
 instructions), `goal_md`, `memory_md`, `decisions_md` (all strings), `references`
 and `artifacts` (`string[]`), `context_version` (integer, initially 0),
 `include_memory` (boolean, initially true), `include_repo_map` (boolean, initially
-false), `repo_map_max_lines` (integer or null), and machine-owned `repo_rules_md`.
+false), `thread_context_providers` (a unique list of `"gemini"` and/or `"muse"`,
+initially empty), `repo_map_max_lines` (integer or null), and machine-owned `repo_rules_md`.
 New strings/lists default to empty without migrating existing data.
 
 `UpdateWorkspaceContextReq` is a field patch despite the existing PUT method:
@@ -2791,13 +2878,25 @@ all editable fields above are optional, except that `repo_rules_md` and
 explicitly clear strings/lists; `skills: null` and `soul: null` reset those
 selections. `context_version` is the **expected current revision**; a stale
 revision returns `409`, preserving the saved context. It is required (`400`
-when absent) if any of `goal_md`, `memory_md`, `decisions_md`, `references`, or
-`artifacts` is supplied. Legacy clients editing only legacy fields may omit the
+when absent) if any of `goal_md`, `memory_md`, `decisions_md`, `references`,
+`artifacts` or `thread_context_providers` is supplied. Legacy clients editing only legacy fields may omit the
 revision; their patches preserve new fields. Every successful context edit
 increments the revision. Machine-rule refreshes preserve user fields and do
 not increment that revision. Generic workspace settings PATCH requests preserve
 the current `context` block even if their settings snapshot includes an older
 copy; edit context through this dedicated endpoint.
+
+`thread_context_providers` opts each listed built-in provider into a
+workspace-wide sharing rule. In ordinary trusted Threads, the first regular
+prompt of a new conversation includes a separate ACP text block with the
+workspace goal, shared instructions, curated memory, decisions, references
+and artifacts. Otto labels these values as background data and records a
+timeline notice. Slash commands leave this pending. Follow-up prompts and
+native resumes do not repeat it. Fresh context, a provider switch or a
+confirmed missing conversation begins a new conversation. Exclusions include
+custom providers, linked or automated runs, reviews, terminal sessions,
+files, automatic memory, skills, personas and repo maps. Removing a provider
+applies to future sends and cannot remove text already in its history.
 
 Example: `PUT /workspaces/{id}/context` with
 `{"context_version":0,"extra_context_md":"Use UTC","goal_md":"Ship safely","references":["vault://runbooks/release"]}`
@@ -2947,9 +3046,9 @@ workspace from the workflow/run row.
 | GET /workspaces/{wid}/workflow-runs/active | ws viewer | — | `ActiveWorkflowRun[]` — in-flight runs (pending\|running) plus effectively held runs (paused `canceled`, blocked/exhausted `error`, see Run view) across the workspace, newest first, each with `overview?`; backs the "Running" sidebar list |
 | GET /workspaces/{wid}/workflow-runs/queue | ws viewer | — | `WorkflowRunQueue {max_parallel_runs, max_long_runs, queued: [{run_id, position, lane}]}` — the daemon-wide parallel-run cap (`OTTO_WF_MAX_PARALLEL_RUNS`, default 2) and THIS workspace's queued runs (fresh `pending`, no step progress) with their 1-based place in that lane's global FIFO line. `lane: "long"` uses `max_long_runs` (`OTTO_WF_MAX_LONG_RUNS`, default 2), while a null lane uses `max_parallel_runs`; runs of other workspaces are never listed, only counted in the positions. Backs the Running list's "2nd in line, behind …" |
 | GET /workflow-runs/{id} | ws viewer | — | WorkflowRun — includes up to 200 checkpoint summaries. Use `/checkpoints` to page every summary and `/checkpoints/{node_id}` for the full body. Also returns `context_dir?` and `attachments` (read from `<context>/attachments.json`) when the context dir exists, and `overview` recomputed when the stored one is stale or missing (also on `/progress`) |
-| GET /workflow-runs/{id}/context/browse | ws viewer on the run's workspace (root passes; share / MCP-only / agent-session tokens 403, as `get_run`) | `?path=<rel>` — relative to the run's context dir `<data_dir>/workflow-context/<run_id>`; empty/absent = its root | `FsBrowse` (the `/fs/browse?files=true` shape) with `path`, `parent` and every entry `path` RELATIVE to the context dir (`parent: null` at its root). Symlinks are followed only to targets inside the dir; escaping or broken links are not listed. `400` absolute path, `..`, or a path whose canonical target escapes the dir (symlink); `403` not a member; `404` unknown run, no context dir, or missing path. Exists because `/fs/*` refuses Otto's data dir to non-root callers |
+| GET /workflow-runs/{id}/context/browse | ws viewer on the run's workspace (root passes; share / MCP-only / agent-session tokens 403, as `get_run`) | `?path=<rel>` — relative to the run's context dir `<data_dir>/workflow-context/<run_id>`; empty/absent = its root | `FsBrowse` (the `/fs/browse?files=true` shape) with `path`, `parent` and every entry `path` RELATIVE to the context dir (`parent: null` at its root). This listing has no entry cap and returns `truncated: false`. Symlinks are followed only to targets inside the dir; escaping or broken links are not listed. `400` absolute path, `..`, or a path whose canonical target escapes the dir (symlink); `403` not a member; `404` unknown run, no context dir, or missing path. Exists because `/fs/*` refuses Otto's data dir to non-root callers |
 | GET /workflow-runs/{id}/context/read | ws viewer on the run's workspace (as `context/browse`) | `?path=<rel>` (required) | `FsRead` (the `/fs/read` shape and ~400 KiB bound; binary → empty `content`, `truncated: true`) with a relative `path`. The run's deliverable is `?path=final-output.md`. Same `400`/`403`/`404` rules as `context/browse`; a key-like file name (the `/fs/read` deny list) is `403` for non-root. With `&download=1` the response is the file's bytes (`application/octet-stream`, `Content-Disposition: attachment; filename="<name>"`, `X-Content-Type-Options: nosniff`) under the same rules; over 50 MiB is `400` (DR-114: binary attachments on the run page) |
-| GET /sessions/{id}/files/browse | session owner, ws admin or root, plus ws viewer (share / MCP-only / agent-session tokens 403, as `/fs/*`) | `?path=<rel>` — relative to the session's canonical `cwd`; empty/absent = its root | `FsBrowse` (the `/fs/browse?files=true` shape) with `path`, `parent` and every entry `path` RELATIVE to the cwd (`parent: null` at its root). Joined with `confine_join`; symlinks are followed only to targets inside the cwd. Non-root: key-like files, `otto.db*` / `secrets.json` are `403`, and so is any protected dir (Otto's data dir, `~/.ssh`, …) unless the session's cwd is itself one work dir strictly inside an agent work area (`AGENT_DATA_SUBDIRS`, never the area itself) — a cwd of `~` does not open other users' work dirs. `400` absolute path, `..` or an escaping symlink; `403` not allowed; `404` unknown session or missing path. At most four admitted per route — **409** "Filesystem access is busy. Retry shortly." beyond that — and a 10 s deadline, **502** on timeout (as `/fs/read`). Exists because engine-made session cwds (workflow worktrees, persona folders, goal-loop / scheduled / swarm work dirs) live in Otto's data dir, which `/fs/*` refuses non-root callers; `/fs/*` is unchanged |
+| GET /sessions/{id}/files/browse | session owner, ws admin or root, plus ws viewer (share / MCP-only / agent-session tokens 403, as `/fs/*`) | `?path=<rel>` — relative to the session's canonical `cwd`; empty/absent = its root | `FsBrowse` (the `/fs/browse?files=true` shape) with `path`, `parent` and every entry `path` RELATIVE to the cwd (`parent: null` at its root). Accepts `name_filter` and reports `truncated` at the same 5,000-result limit as `/fs/browse`. Joined with `confine_join`; symlinks are followed only to targets inside the cwd. Non-root: key-like files, `otto.db*` / `secrets.json` are `403`, and so is any protected dir (Otto's data dir, `~/.ssh`, …) unless the session's cwd is itself one work dir strictly inside an agent work area (`AGENT_DATA_SUBDIRS`, never the area itself) — a cwd of `~` does not open other users' work dirs. `400` absolute path, `..` or an escaping symlink; `403` not allowed; `404` unknown session or missing path. At most four admitted per route — **409** "Filesystem access is busy. Retry shortly." beyond that — and a 10 s deadline, **502** on timeout (as `/fs/read`). Exists because engine-made session cwds (workflow worktrees, persona folders, goal-loop / scheduled / swarm work dirs) live in Otto's data dir, which `/fs/*` refuses non-root callers; `/fs/*` is unchanged |
 | GET /sessions/{id}/files/read | as `files/browse` | `?path=<rel>` (required) | `FsRead` (the `/fs/read` shape and ~400 KiB bound; binary → empty `content`, `truncated: true`) with a relative `path`. Same `400`/`403`/`404` rules, busy **409** and timeout **502** as `files/browse` |
 | POST /workflow-runs/{id}/nodes/{node_id}/skip | ws editor | — | `{ok: true}` — skips that one running step (the chat `skip` marker): the step stops and is settled skipped, its running siblings continue, the effect arrives as `workflow_run_updated`. **409** when the step is not running or is the approval gate the run waits on |
 | POST /workflow-runs/{id}/cancel | ws editor | — | WorkflowRun — cancel a `pending`/`running` run (status-only, conditional: a no-op once the run settled; never rewrites `nodes` — the engine stops the in-flight step, marks the rest skipped and re-emits). A cancel that lands while the run is still starting up is honored: nothing executes |
@@ -3627,14 +3726,17 @@ user may call it.
 | PUT /users/{id}/grants | root (403 for a non-root Users:Admin: granting would let it escalate itself) | `UserGrantsReq {grants: GrantEntry[]}` | `UserGrantsResp` (atomically replaces all grants; audited) |
 | GET /users/{id}/plugin-grants | root | — | `UserGrantsResp` (plugin grants; `GrantEntry.feature` = plugin slug) |
 | PUT /users/{id}/plugin-grants | root | `UserGrantsReq` (`feature` = plugin slug) | `UserGrantsResp` (atomically replaces all plugin grants; audited) |
-| GET /auth/capabilities | member (any authed user) | — | `CapabilitiesResp {capabilities: {feature-or-slug: capability}}` |
+| GET /auth/capabilities | member (any authed user) | — | `CapabilitiesResp {capabilities: {feature: capability}, plugin_capabilities: {slug: capability}}` |
 
 - `GrantEntry` = `{feature: string, capability: string}` using snake_case strings
   (e.g. `{feature:"database", capability:"view"}`).
 - **Custom plugins** reuse `GrantEntry` with `feature` set to the plugin **slug** on the
   `/users/{id}/plugin-grants` endpoints (string-keyed RBAC axis, parallel to the closed
-  `Feature` enum). `/auth/capabilities` additionally returns each installed plugin's
-  `slug → capability` so the UI can gate the plugin's nav entry. See the Custom Plugins
+  `Feature` enum). Read an installed plugin's grant from `plugin_capabilities`
+  even when it shares its slug with a built-in feature. For compatibility,
+  `capabilities` also includes plugin slugs that do not name built-in features.
+  An older daemon returns only that flat map. The two grant endpoints and
+  the enforcement of each grant remain independent. See the Custom Plugins
   section and `docs/plugins/AUTHORING.md`.
 
 ## Custom Plugins (runtime, out-of-process)
@@ -3945,7 +4047,7 @@ artifacts. The final manifest is published by atomic rename as the last action.
 
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
-| GET /fs/browse?path= | root, or Agents Edit | — | non-root callers get 403 inside Otto's data dir (`$OTTO_DATA_DIR` and the default `~/Library/Application Support/Otto`), `~/.ssh`/`~/.aws`/`~/.gnupg`/… and for key-like file names. Complete directory listing (for shared path pickers; optional `files=true`). Authorized filesystem work runs off async workers, with four admitted listings globally and a 10-second response deadline. Saturation returns retryable 409; timeout returns 502. Canceled/timed-out OS work retains admission until it really exits. Picker search still filters the complete listing; no silent entry truncation. |
+| GET /fs/browse?path= | root, or Agents Edit | — | non-root callers get 403 inside Otto's data dir (`$OTTO_DATA_DIR` and the default `~/Library/Application Support/Otto`), `~/.ssh`/`~/.aws`/`~/.gnupg`/… and for key-like file names. `FsBrowse {path, parent, is_git_repo, entries, truncated}` lists directories and optionally files (`files=true`). An optional `name_filter` matches a case-insensitive substring of each entry name before the 5,000-result cap. `truncated` is true only when another matching entry exists. Older daemons omit the flag. Authorized filesystem work runs off async workers, with four admitted listings globally and a 10-second response deadline. Saturation returns retryable 409; timeout returns 502. Canceled/timed-out OS work retains admission until it really exits. Narrow a partial listing with `name_filter`. |
 | GET /fs/read?path= | root, or Agents Edit | — | same non-root deny list as `/fs/browse` (403). Regular-file contents, bounded to 400 KiB; binary content returns an empty string with `truncated:true`. Four admitted reads globally, 10-second response deadline; 409 when busy, 502 on timeout. |
 | GET /fs/raw?path= | root, or Agents Edit | — | inline binary media preview (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/avif`, `image/bmp`, `image/x-icon`, `image/svg+xml`, `application/pdf`; any other extension → 415; >16 MiB → 413; agent-session credentials → 403). Refuses `otto.db*`, `secrets*`, `*.key`, `*.pem`, and `secret_paths::is_denied_file` (403). Non-root callers are confined to registered workspace/repo/session roots plus `<data_dir>/snips/`, `<data_dir>/sessions/<sid>/inbox/`, and `~/.gemini/antigravity*/brain/`. Served with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'`, and `Cache-Control: private, max-age=300`. |
 | GET /fs/stat?path= | root, or Agents Edit | — | same non-root deny list as `/fs/browse` (403); agent-session credentials 403 (host-files guard). `FsStat {exists, path, is_dir, is_git_repo}` for ONE path — no listing, no per-child `.git` probe: the typed-folder pre-checks (New Session, first-run coach) use it instead of `/fs/browse`. `path` is canonical (`~`, `..`, symlinks resolved); a file is 200 with `is_dir:false`; a missing path (or `ENOTDIR` when traversing through a file) is 404 unless `allow_missing=1|true` (200 with `exists:false`); empty `path` 400. Its own pool of eight admitted stats (never waits behind picker listings), 5-second deadline; 409 when busy, 502 on timeout. |

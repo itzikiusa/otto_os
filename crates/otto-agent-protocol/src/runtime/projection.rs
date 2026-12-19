@@ -69,6 +69,11 @@ pub(crate) struct Projection {
     pub(super) mcp_servers: Vec<McpServerStatus>,
     pub(super) next_item_ordinal: u32,
     pub(super) next_turn_ordinal: u32,
+    /// The latest boundary or regular request determines whether a recovery
+    /// handoff is still waiting. Rows can hydrate in any order on restart.
+    context_ordinal: u32,
+    pub(super) context_has_prompt: bool,
+    pub(super) pending_recovery: Option<Id>,
 }
 
 impl Projection {
@@ -266,6 +271,27 @@ impl Projection {
 
     pub(super) fn upsert_item_entry(&mut self, item: TurnItem) {
         let id = item.id.clone();
+        if item.ordinal >= self.context_ordinal {
+            match &item.kind {
+                TurnItemKind::SessionBoundary { handoff } => {
+                    self.context_ordinal = item.ordinal;
+                    self.context_has_prompt = false;
+                    self.pending_recovery = (handoff.is_some()
+                        && id.starts_with(super::reopen::RECOVERY_PREFIX))
+                    .then(|| id.clone());
+                }
+                TurnItemKind::UserMessage { text, .. }
+                    if item.status == TurnItemStatus::Completed
+                        && id.ends_with(":user")
+                        && !crate::driver::is_slash_command(text) =>
+                {
+                    self.context_ordinal = item.ordinal;
+                    self.context_has_prompt = true;
+                    self.pending_recovery = None;
+                }
+                _ => {}
+            }
+        }
         let is_streaming = item.is_streaming();
         if is_streaming {
             self.streaming_ids.insert(id.clone());

@@ -177,6 +177,19 @@ struct Spent {
     cost_reported: bool,
 }
 
+/// A typed prompt or steer awaiting the session identity and, when
+/// requested, a thinking-level change. The encoded message preserves
+/// attachment paths across a detached holder restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingInput {
+    turn: String,
+    command: Value,
+    steer_item: Option<String>,
+    level: Option<String>,
+    config_req: Option<String>,
+    verifying: bool,
+}
+
 /// Serialized whole for a daemon restart ([`StructuredDriver::snapshot_state`]):
 /// every field must stay serializable, new ones `#[serde(default)]`.
 /// Every field may be missing from a snapshot an older build wrote (a
@@ -189,8 +202,12 @@ pub struct PiDriver {
     program: String,
     next_id: u64,
     state_req: Option<String>,
+    resume: Option<String>,
     prompt_req: Option<String>,
     steer_reqs: Vec<String>,
+    steer_items: HashMap<String, String>,
+    pending_input: Option<PendingInput>,
+    reports_thinking_level: bool,
     ready: bool,
     turn_id: Option<String>,
     auto_turns: u64,
@@ -206,6 +223,11 @@ pub struct PiDriver {
     /// This pi sends `agent_settled` (1.x): a turn ends there, and a
     /// non-retrying `agent_end` only stashes its outcome in `ended`.
     settles: bool,
+    /// A pi 0.x-compatible end already released this run. Its first 1.x
+    /// settlement can arrive after the queue has started the next prompt,
+    /// even across a holder reattach between the two lines.
+    #[serde(default)]
+    released_before_settle: bool,
     ended: Option<(TurnTerminalStatus, Option<ProviderFailure>)>,
     #[serde(default)]
     in_agent_run: bool,
@@ -243,8 +265,12 @@ impl PiDriver {
             program: program.into(),
             next_id: 0,
             state_req: None,
+            resume: None,
             prompt_req: None,
             steer_reqs: Vec::new(),
+            steer_items: HashMap::new(),
+            pending_input: None,
+            reports_thinking_level: false,
             ready: false,
             turn_id: None,
             auto_turns: 0,
@@ -256,6 +282,7 @@ impl PiDriver {
             tools: HashMap::new(),
             subagent_order: Vec::new(),
             settles: false,
+            released_before_settle: false,
             ended: None,
             in_agent_run: false,
             pending_abort: false,
@@ -311,6 +338,7 @@ impl PiDriver {
         self.settle_foreground_tools_on_finish(step, status);
         self.turn_id = None;
         self.prompt_req = None;
+        self.pending_input = None;
         self.steer_reqs.clear();
         self.ended = None;
         self.in_agent_run = false;
@@ -965,13 +993,13 @@ impl PiDriver {
                 self.finish(step, status, failure);
             }
             // A run that will not retry. pi 0.x has no `agent_settled`, so
-            // until this process has sent one the run ends the turn (a later
-            // `agent_settled` then finds no open turn).
+            // until this process has sent one the run ends the turn.
             Some("agent_end") if v.get("willRetry").and_then(Value::as_bool) != Some(true) => {
                 let (status, failure) = Self::run_outcome(v);
                 if self.settles {
                     self.ended = Some((status, failure));
                 } else {
+                    self.released_before_settle = true;
                     self.finish(step, status, failure);
                 }
             }
@@ -1330,10 +1358,147 @@ impl PiDriver {
         );
     }
 
+    fn begin_input(
+        &mut self,
+        req: &RuntimePromptReq,
+        turn: String,
+        steer: bool,
+    ) -> Result<DriverStep, DriverError> {
+        if req.plan {
+            return Err(DriverError("pi has no plan mode".into()));
+        }
+        let level = req
+            .effort
+            .as_deref()
+            .filter(|e| !e.trim().is_empty())
+            .map(|e| {
+                thinking_level(e)
+                    .map(str::to_owned)
+                    .ok_or_else(|| DriverError(format!("pi has no '{e}' thinking level")))
+            })
+            .transpose()?;
+        let mut command = json!({
+            "type": if steer {"steer"} else {"prompt"},
+            "message": with_file_paths(&req.text, &req.files)
+        });
+        if let Some(images) = Self::prompt_images(req) {
+            command["images"] = images;
+        }
+        let mut step = DriverStep::default();
+        let steer_item = steer.then(|| format!("{turn}:steer:{}", self.next_id + 1));
+        step.pending_steer_id = steer_item.clone();
+        self.pending_input = Some(PendingInput {
+            turn,
+            command,
+            steer_item,
+            level,
+            config_req: None,
+            verifying: false,
+        });
+        self.advance_input(&mut step);
+        Ok(step)
+    }
+
+    fn advance_input(&mut self, step: &mut DriverStep) {
+        if !self.ready {
+            return;
+        }
+        let Some(mut pending) = self.pending_input.take() else {
+            return;
+        };
+        if let Some(level) = &pending.level {
+            pending.config_req =
+                Some(self.command(step, json!({"type":"set_thinking_level", "level":level})));
+            self.pending_input = Some(pending);
+            return;
+        }
+        let id = self.command(step, pending.command);
+        if let Some(item) = pending.steer_item {
+            self.steer_items.insert(id.clone(), item);
+            self.steer_reqs.push(id);
+        } else {
+            step.dispatch_turn = Some(pending.turn);
+            self.prompt_req = Some(id);
+        }
+    }
+
+    fn thinking_reply(&mut self, step: &mut DriverStep, v: &Value, ok: bool) {
+        let Some(mut pending) = self.pending_input.take() else {
+            return;
+        };
+        if !ok {
+            let failure = ProviderFailure {
+                class: "provider_error".into(),
+                message: v
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pi refused the thinking level")
+                    .to_owned(),
+                code: None,
+                retryable: Some(true),
+            };
+            if let Some(item_id) = pending.steer_item {
+                step.push(DriverEvent::Interjection {
+                    item_id,
+                    status: TurnItemStatus::Failed,
+                });
+                step.push(DriverEvent::Error(failure));
+            } else {
+                self.finish(step, TurnTerminalStatus::Failed, Some(failure));
+            }
+            return;
+        }
+        if self.reports_thinking_level && !pending.verifying {
+            // The RPC returns success even when pi clamps to the model's
+            // highest level. Read it back when supported by this CLI.
+            pending.verifying = true;
+            pending.config_req = Some(self.command(step, json!({"type":"get_state"})));
+            self.pending_input = Some(pending);
+            return;
+        }
+        if pending.verifying {
+            if let Err(failure) = crate::driver::native_session_id(
+                self.resume.as_deref(),
+                v.pointer("/data/sessionId").and_then(Value::as_str),
+            ) {
+                step.push(DriverEvent::Fatal(failure));
+                return;
+            }
+        }
+        if let Some(wanted) = pending.level.take() {
+            let actual = v
+                .pointer("/data/thinkingLevel")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(&wanted);
+            if actual != wanted {
+                step.push(DriverEvent::TurnItem(crate::driver::notice(
+                    format!("{}:pi-thinking:{}", pending.turn, self.next_id),
+                    format!("pi confirmed {actual} thinking after Otto requested {wanted}."),
+                )));
+            }
+            step.push(DriverEvent::EffortApplied {
+                turn_id: pending.turn.clone(),
+                level: if actual == "off" { "none" } else { actual }.to_owned(),
+                latest: true,
+            });
+        }
+        self.pending_input = Some(pending);
+        self.advance_input(step);
+    }
+
     fn on_response(&mut self, step: &mut DriverStep, v: &Value) {
         let id = v.get("id").and_then(Value::as_str);
         let ok = v.get("success").and_then(Value::as_bool) == Some(true);
-        if id.is_some() && id == self.commands_req.as_deref() {
+        if id.is_some()
+            && id
+                == self
+                    .pending_input
+                    .as_ref()
+                    .and_then(|p| p.config_req.as_deref())
+        {
+            self.thinking_reply(step, v, ok);
+        } else if id.is_some() && id == self.commands_req.as_deref() {
             self.commands_req = None;
             let list = v.pointer("/data/commands").and_then(Value::as_array);
             if let (true, Some(list)) = (ok, list) {
@@ -1351,17 +1516,28 @@ impl PiDriver {
         } else if id.is_some() && id == self.state_req.as_deref() {
             self.state_req = None;
             if ok {
+                let session = match crate::driver::native_session_id(
+                    self.resume.as_deref(),
+                    v.pointer("/data/sessionId").and_then(Value::as_str),
+                ) {
+                    Ok(id) => id,
+                    Err(failure) => {
+                        step.push(DriverEvent::Fatal(failure));
+                        return;
+                    }
+                };
                 self.ready = true;
+                self.resume = Some(session.clone());
+                self.reports_thinking_level = v
+                    .pointer("/data/thinkingLevel")
+                    .is_some_and(Value::is_string);
                 self.context_window = v
                     .pointer("/data/model/contextWindow")
                     .and_then(Value::as_u64);
                 let cid = self.command(step, json!({"type": "get_commands"}));
                 self.commands_req = Some(cid);
                 step.push(DriverEvent::Ready {
-                    native_thread_id: v
-                        .pointer("/data/sessionId")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
+                    native_thread_id: Some(session),
                     // pi with no model available reports `unknown/unknown`.
                     model: v
                         .pointer("/data/model/provider")
@@ -1370,6 +1546,7 @@ impl PiDriver {
                         .filter(|(p, _)| *p != "unknown")
                         .map(|(p, m)| format!("{p}/{m}")),
                 });
+                self.advance_input(step);
             } else {
                 step.push(DriverEvent::Fatal(ProviderFailure {
                     class: "handshake_error".into(),
@@ -1413,8 +1590,18 @@ impl PiDriver {
             } else if v.pointer("/data/disposition").and_then(Value::as_str) == Some("handled") {
                 self.finish(step, TurnTerminalStatus::Completed, None);
             }
-        } else if let Some(pos) = id.and_then(|id| self.steer_reqs.iter().position(|r| r == id)) {
-            self.steer_reqs.swap_remove(pos);
+        } else if let Some(id) = id.filter(|id| {
+            self.steer_items.contains_key(*id) || self.steer_reqs.iter().any(|r| r == id)
+        }) {
+            self.steer_reqs.retain(|r| r != id);
+            if let Some(item_id) = self.steer_items.remove(id) {
+                let status = if ok {
+                    TurnItemStatus::Completed
+                } else {
+                    TurnItemStatus::Failed
+                };
+                step.push(DriverEvent::Interjection { item_id, status });
+            }
             if !ok {
                 let message = v
                     .get("error")
@@ -1471,6 +1658,8 @@ impl StructuredDriver for PiDriver {
     /// `get_state` reports the session id (the resume key) and the model.
     fn start(&mut self, ctx: &LaunchContext) -> DriverStep {
         let mut step = DriverStep::default();
+        self.settles = false;
+        self.released_before_settle = false;
         // The thread's server list says which servers this mode left out.
         if !self.user_mcp.is_empty() {
             use otto_core::agent_runtime::{McpServerSource as Src, McpServerState as St};
@@ -1487,6 +1676,7 @@ impl StructuredDriver for PiDriver {
                 spawn: false,
             });
         }
+        self.resume = ctx.resume.clone();
         if ctx.resume.is_none() {
             self.tools.clear();
             self.subagent_order.clear();
@@ -1509,65 +1699,53 @@ impl StructuredDriver for PiDriver {
         step
     }
 
+    fn confirms_effort(&self) -> bool {
+        true
+    }
+
+    fn pending_dispatch(&self) -> Option<&str> {
+        self.pending_input
+            .as_ref()
+            .map(|p| p.steer_item.as_deref().unwrap_or(&p.turn))
+    }
+
     fn prompt(&mut self, turn_id: &str, req: &RuntimePromptReq) -> Result<DriverStep, DriverError> {
         if self.turn_id.is_some() {
             return Err(DriverError("a prompt is already running".into()));
         }
-        let mut step = DriverStep::default();
-        if let Some(e) = req.effort.as_deref().filter(|e| !e.trim().is_empty()) {
-            let level = thinking_level(e)
-                .ok_or_else(|| DriverError(format!("pi has no '{e}' thinking level")))?;
-            self.command(
-                &mut step,
-                json!({"type": "set_thinking_level", "level": level}),
-            );
-        }
+        let step = self.begin_input(req, turn_id.to_owned(), false)?;
         self.turn_id = Some(turn_id.to_string());
         self.messages = 0;
         self.in_agent_run = false;
         self.pending_abort = false;
         self.spent = Spent::default();
-        let mut cmd = json!({"type": "prompt", "message": with_file_paths(&req.text, &req.files)});
-        if let Some(images) = Self::prompt_images(req) {
-            cmd["images"] = images;
-        }
-        let id = self.command(&mut step, cmd);
-        self.prompt_req = Some(id);
         Ok(step)
     }
 
     fn steer(&mut self, req: &RuntimePromptReq) -> Result<DriverStep, DriverError> {
-        if !self.ready || self.turn_id.is_none() {
-            return Err(DriverError("no prompt is running".into()));
+        if !self.ready
+            || self.turn_id.is_none()
+            || self.pending_input.is_some()
+            || self.steer_items.len() >= 128
+        {
+            return Err(DriverError("pi is not ready for another steer".into()));
         }
         if req.text.is_empty() && req.images.is_empty() && req.files.is_empty() {
             return Err(DriverError("empty steer input".into()));
         }
-        let level = match req.effort.as_deref().filter(|e| !e.trim().is_empty()) {
-            Some(e) => Some(
-                thinking_level(e)
-                    .ok_or_else(|| DriverError(format!("pi has no '{e}' thinking level")))?,
-            ),
-            None => None,
-        };
-        let mut step = DriverStep::default();
-        if let Some(level) = level {
-            self.command(
-                &mut step,
-                json!({"type": "set_thinking_level", "level": level}),
-            );
-        }
-        let mut cmd = json!({"type": "steer", "message": with_file_paths(&req.text, &req.files)});
-        if let Some(images) = Self::prompt_images(req) {
-            cmd["images"] = images;
-        }
-        let id = self.command(&mut step, cmd);
-        self.steer_reqs.push(id);
-        Ok(step)
+        self.begin_input(req, self.turn().to_owned(), true)
     }
 
     fn interrupt(&mut self) -> DriverStep {
         let mut step = DriverStep::default();
+        if self
+            .pending_input
+            .take()
+            .is_some_and(|p| p.steer_item.is_none())
+        {
+            self.finish(&mut step, TurnTerminalStatus::Interrupted, None);
+            return step;
+        }
         self.command(&mut step, json!({"type": "abort"}));
         if self.turn_id.is_some() && !self.in_agent_run {
             self.finish(&mut step, TurnTerminalStatus::Interrupted, None);
@@ -1701,6 +1879,9 @@ impl StructuredDriver for PiDriver {
         if v.get("type").and_then(Value::as_str) == Some("agent_settled") {
             // Even after the turn closed (at a pi-0.x-style `agent_end`).
             self.settles = true;
+            if std::mem::take(&mut self.released_before_settle) {
+                return step;
+            }
         }
         if v.get("type").and_then(Value::as_str) == Some("response") {
             self.on_response(&mut step, &v);

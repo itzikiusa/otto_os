@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::DbPool;
+use otto_core::api::CapabilitiesResp;
 use otto_core::auth::GrantsInvalidator;
 use otto_core::domain::{Capability, Feature, User, WorkspaceRole};
 use otto_core::{Error, Result};
@@ -288,7 +289,7 @@ impl GrantsRepo {
         Self::parse_cap(rows.get(feature.as_str()).cloned())
     }
 
-    /// Return the effective `{feature/plugin_slug: capability}` map for `user`
+    /// Return independent feature and plugin grant maps for `user`
     /// in a single pass (at most 2 SQLite queries cold, 0 warm in
     /// [`GrantCache`]).
     ///
@@ -298,23 +299,11 @@ impl GrantsRepo {
         &self,
         user: &User,
         plugin_slugs: &[String],
-    ) -> Result<HashMap<String, String>> {
-        let mut caps = HashMap::with_capacity(Feature::ALL.len() + plugin_slugs.len());
-        if user.is_root {
-            for &feature in Feature::ALL {
-                caps.insert(
-                    feature.as_str().to_string(),
-                    Capability::Admin.as_str().to_string(),
-                );
-            }
-            for slug in plugin_slugs {
-                caps.insert(slug.clone(), Capability::Admin.as_str().to_string());
-            }
-            return Ok(caps);
-        }
-
+    ) -> Result<CapabilitiesResp> {
         let need_plugins = !plugin_slugs.is_empty();
-        let (features, plugins) = if let Some(cache) = &self.cache {
+        let (features, plugins) = if user.is_root {
+            (HashMap::new(), None)
+        } else if let Some(cache) = &self.cache {
             if let Some(hit) = cache.lookup_all(&user.id, need_plugins) {
                 hit
             } else {
@@ -338,18 +327,31 @@ impl GrantsRepo {
             (features, plugins)
         };
 
+        let resolve = |stored: Option<&String>| {
+            if user.is_root {
+                Ok(Capability::Admin)
+            } else {
+                Self::parse_cap(stored.cloned())
+            }
+        };
+        let mut capabilities = HashMap::with_capacity(Feature::ALL.len() + plugin_slugs.len());
+        let mut plugin_capabilities = HashMap::with_capacity(plugin_slugs.len());
         for &feature in Feature::ALL {
-            let cap = Self::parse_cap(features.get(feature.as_str()).cloned())?;
-            caps.insert(feature.as_str().to_string(), cap.as_str().to_string());
+            let cap = resolve(features.get(feature.as_str()))?;
+            capabilities.insert(feature.as_str().to_owned(), cap.as_str().to_owned());
         }
         for slug in plugin_slugs {
-            let stored = plugins
-                .as_ref()
-                .and_then(|map| map.get(slug.as_str()).cloned());
-            let cap = Self::parse_cap(stored)?;
-            caps.insert(slug.clone(), cap.as_str().to_string());
+            let cap = resolve(plugins.as_ref().and_then(|map| map.get(slug)))?;
+            plugin_capabilities.insert(slug.clone(), cap.as_str().to_owned());
+            // Preserve the legacy flat key only when it is unambiguous.
+            capabilities
+                .entry(slug.clone())
+                .or_insert_with(|| cap.as_str().to_owned());
         }
-        Ok(caps)
+        Ok(CapabilitiesResp {
+            capabilities,
+            plugin_capabilities,
+        })
     }
 
     /// Gate a **global** (workspace-less) resource on the feature axis.
@@ -927,7 +929,8 @@ mod tests {
             .unwrap();
 
         let slugs = vec!["deploy".to_string(), "other".to_string()];
-        let caps = repo.capabilities_for_user(&user, &slugs).await.unwrap();
+        let grants = repo.capabilities_for_user(&user, &slugs).await.unwrap();
+        let caps = &grants.capabilities;
         assert_eq!(caps.get("git").map(String::as_str), Some("edit"));
         assert_eq!(caps.get("ci").map(String::as_str), Some("view"));
         assert_eq!(caps.get("database").map(String::as_str), Some("none"));
@@ -938,12 +941,21 @@ mod tests {
 
         // Second call hits the cache with zero DB loads.
         let caps2 = repo.capabilities_for_user(&user, &slugs).await.unwrap();
-        assert_eq!(caps, caps2);
+        assert_eq!(grants, caps2);
+        assert_eq!(grants.plugin_capabilities.len(), slugs.len());
+        let overlap = repo
+            .capabilities_for_user(&user, &["git".into()])
+            .await
+            .unwrap();
+        assert_eq!(overlap.capabilities["git"], "edit");
+        assert_eq!(overlap.plugin_capabilities["git"], "none");
         assert_eq!(cache.loads(), 1);
 
         // Root gets admin for everything without touching the cache.
         let root_caps = repo.capabilities_for_user(&root, &slugs).await.unwrap();
-        assert!(root_caps.values().all(|v| v == "admin"));
+        assert!(root_caps.capabilities.values().all(|v| v == "admin"));
+        assert_eq!(root_caps.plugin_capabilities.len(), slugs.len());
+        assert!(root_caps.plugin_capabilities.values().all(|v| v == "admin"));
         assert_eq!(cache.loads(), 1);
     }
 }

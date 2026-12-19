@@ -15,10 +15,16 @@ import { api, ApiError } from './client';
 import type { FsBrowse, FsRead } from './types';
 
 const enc = encodeURIComponent;
+const filterParam = (name?: string) => name ? `&name_filter=${enc(name)}` : '';
+
+/** Narrow by name on the host so a partial listing still has a usable filter. */
+export function browseFiles(path: string, signal?: AbortSignal, name?: string): Promise<FsBrowse> {
+  return api.get<FsBrowse>(`/fs/browse?path=${enc(path)}&files=true${filterParam(name)}`, signal);
+}
 
 /** List one directory of a session's cwd (`''` = its root). */
-export function browseSessionFiles(sessionId: string, path: string, signal?: AbortSignal): Promise<FsBrowse> {
-  return api.get<FsBrowse>(`/sessions/${enc(sessionId)}/files/browse?path=${enc(path)}`, signal);
+export function browseSessionFiles(sessionId: string, path: string, signal?: AbortSignal, name?: string): Promise<FsBrowse> {
+  return api.get<FsBrowse>(`/sessions/${enc(sessionId)}/files/browse?path=${enc(path)}${filterParam(name)}`, signal);
 }
 
 /** Read one file of a session's cwd (same `FsRead` shape and 400 KiB bound as `/fs/read`). */
@@ -58,13 +64,13 @@ const isForbidden = (e: unknown): boolean => e instanceof ApiError && e.status =
 /** FileTree `lister` / `reader` for an agent session's Files tab. */
 export function sessionFs(sessionId: string, cwd: string) {
   return {
-    lister: async (path: string, signal?: AbortSignal): Promise<FsBrowse> => {
+    lister: async (path: string, signal?: AbortSignal, name?: string): Promise<FsBrowse> => {
       try {
-        return await api.get<FsBrowse>(`/fs/browse?path=${enc(path)}&files=true`, signal);
+        return await browseFiles(path, signal, name);
       } catch (e) {
         const rel = relativeToCwd(cwd, path);
         if (!isForbidden(e) || rel === null) throw e;
-        return absoluteBrowse(cwd, await browseSessionFiles(sessionId, rel, signal));
+        return absoluteBrowse(cwd, await browseSessionFiles(sessionId, rel, signal, name));
       }
     },
     reader: async (path: string, signal?: AbortSignal): Promise<FsRead> => {

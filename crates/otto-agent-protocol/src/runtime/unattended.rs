@@ -138,6 +138,7 @@ struct Wait {
 #[derive(Default)]
 struct Look {
     turn: bool,
+    dispatching: bool,
     background: bool,
     /// A queued message that will go out (not one held by the loop guard).
     ready_queue: bool,
@@ -285,7 +286,7 @@ impl AgentRuntime {
         id: &Id,
         req: &RuntimePromptReq,
         opts: TurnOpts,
-        mut on: impl FnMut(StepEvent) + Send,
+        on: impl FnMut(StepEvent) + Send,
     ) -> Result<SettledTurn> {
         let since = {
             let live = self.live(id).await?;
@@ -299,8 +300,7 @@ impl AgentRuntime {
             st.proj.next_turn_ordinal
         };
         otto_core::heap(|| self.prompt_with(id, req)).await?;
-        on(StepEvent::Working);
-        otto_core::heap(|| self.settle(id, since, opts, on, Some(true))).await
+        otto_core::heap(|| self.settle(id, since, opts, on, true)).await
     }
 
     /// Wait until the thread settles; usage and turns count every turn with
@@ -314,19 +314,21 @@ impl AgentRuntime {
         opts: TurnOpts,
         on: impl FnMut(StepEvent) + Send,
     ) -> Result<SettledTurn> {
-        self.settle(id, since, opts, on, None).await
+        self.settle(id, since, opts, on, false).await
     }
 
-    /// `working`: the phase already reported (`run_turn` reports its turn).
+    /// `first_send`: a new turn must report Working once, even if a
+    /// fast provider already completed by the first evaluation.
     async fn settle(
         &self,
         id: &Id,
         since: u32,
         opts: TurnOpts,
         mut on: impl FnMut(StepEvent) + Send,
-        mut working: Option<bool>,
+        mut first_send: bool,
     ) -> Result<SettledTurn> {
         let started = Instant::now();
+        let mut working = None;
         let root = self.live(id).await?;
         self.card_swarm_members(&root).await;
         let mut descendants: Vec<(Id, Arc<Live>)> = Vec::new();
@@ -359,6 +361,15 @@ impl AgentRuntime {
             }
             let now = Instant::now();
             let waiting = !look.waits.is_empty();
+            // A detached holder can only carry on with a message that
+            // reached its stdin. A pending handshake or setting change
+            // still needs this daemon to release the input. Keep watching
+            // cancellation and deadlines in the meantime.
+            if first_send && !look.dispatching {
+                on(StepEvent::Working);
+                working = Some(true);
+                first_send = false;
+            }
             // Subagent changes are reported immediately. Other progress is
             // coalesced, including the final update in a burst.
             let mut heartbeat_due = look
@@ -370,9 +381,10 @@ impl AgentRuntime {
                     }
                     _ => None,
                 })
-                .filter(|_| !waiting);
+                .filter(|_| !waiting && !first_send);
             let rows_changed = look.subagents != shown;
-            if !waiting && (rows_changed || heartbeat_due.is_some_and(|t| t <= now)) {
+            if !waiting && !first_send && (rows_changed || heartbeat_due.is_some_and(|t| t <= now))
+            {
                 shown = std::mem::take(&mut look.subagents);
                 let mut activity = sub_activity(&shown);
                 if !rows_changed && activity.pending_tasks == 0 {
@@ -405,7 +417,7 @@ impl AgentRuntime {
                 break Ended::Settled;
             }
             let busy_turn = look.turn;
-            if working != Some(busy_turn) {
+            if !first_send && working != Some(busy_turn) {
                 if busy_turn {
                     on(StepEvent::Working);
                 } else if working.is_some() && !look.settled(now) {
@@ -503,6 +515,11 @@ impl AgentRuntime {
             look.subagents = subagents(&st.proj, since);
             look.closed = st.session.status == RuntimeSessionStatus::Closed;
             look.turn = st.turn.is_some() || st.starting > 0;
+            look.dispatching = st.turn.is_some()
+                && st
+                    .proc
+                    .as_ref()
+                    .is_some_and(|p| p.driver.pending_dispatch().is_some());
             look.background = !st.session.background_tasks.is_empty();
             (look.ready_queue, look.held_wake) = queue_state(&st);
             look.pending = has_pending(&st);

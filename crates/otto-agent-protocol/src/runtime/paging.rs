@@ -906,6 +906,7 @@ mod tests {
                 origin: TurnOrigin::User,
                 model: None,
                 effort: None,
+                input: None,
             });
             let uid = format!("u-{ord}");
             p.upsert_item_entry(TurnItem {
@@ -1104,6 +1105,7 @@ mod tests {
                 origin: TurnOrigin::User,
                 model: None,
                 effort: None,
+                input: None,
             });
             let uid = format!("u-{ord}");
             p.upsert_item_entry(TurnItem {
@@ -1233,6 +1235,7 @@ mod tests {
                 origin: TurnOrigin::User,
                 model: None,
                 effort: None,
+                input: None,
             });
             let uid = format!("u-{ord}");
             p.upsert_item_entry(TurnItem {
@@ -1313,6 +1316,7 @@ mod tests {
                 origin: TurnOrigin::User,
                 model: None,
                 effort: None,
+                input: None,
             });
             p.upsert_item_entry(TurnItem {
                 id: format!("i-{ord}"),

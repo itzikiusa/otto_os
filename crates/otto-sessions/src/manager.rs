@@ -1664,7 +1664,23 @@ impl SessionManager {
         session: &Session,
         cached: Option<&runtime_spawn::SandboxSetting>,
     ) {
-        if session.kind != SessionKind::Agent || session.cwd.trim().is_empty() {
+        if session.kind != SessionKind::Agent {
+            return;
+        }
+        // This is the common final spawn step for the PTY, its respawn and
+        // Threads. Pin the E2E shim before wrapping with Seatbelt, even if a
+        // login shell, profile or account changed PATH on the way here.
+        if otto_core::e2e::isolated() {
+            if let Some(bin) = std::env::var_os("OTTO_E2E_AGENT_BIN") {
+                if let Some(shim) = runtime_spawn::isolated_program(
+                    std::path::Path::new(&bin),
+                    &self.cli_family(&session.provider),
+                ) {
+                    spec.program = shim;
+                }
+            }
+        }
+        if session.cwd.trim().is_empty() {
             return;
         }
         if !otto_sandbox::is_supported() {
@@ -2297,29 +2313,16 @@ impl SessionManager {
                 .await;
             spec.args.extend(codex_user_args);
             if let Some(hook) = &self.pre_spawn_hook {
-                let hook = Arc::clone(hook);
-                let ws_owned = ws.clone();
-                let cwd = session.cwd.clone();
-                let prov = self
-                    .providers
-                    .model_family_for(&session.provider)
-                    .unwrap_or_else(|| session.provider.clone());
-                let persona = runtime_spawn::persona(&session);
-                let context = (account.is_some() || project_context.is_some()).then(|| {
-                    otto_core::hooks::SessionSpawnContext {
-                        namespace: session.id.clone(),
-                        provider_home: account.as_ref().map(|(_, home)| home.clone()),
-                        extra_context_md: project_context.clone().unwrap_or_default(),
-                    }
-                });
-                let injection = tokio::task::spawn_blocking(move || match context {
-                    Some(context) => hook.before_spawn_session(&ws_owned, &cwd, &prov, &context),
-                    None => runtime_spawn::inject(&*hook, &ws_owned, &cwd, &prov, persona),
-                })
-                .await
-                .unwrap_or_default();
-                spec.args.extend(injection.args);
-                spec.env.extend(injection.env);
+                runtime_spawn::inject(
+                    hook,
+                    ws,
+                    &session,
+                    &self.cli_family(&session.provider),
+                    &mut spec,
+                    account.as_ref().map(|(_, home)| home.as_path()),
+                    project_context.as_deref(),
+                )
+                .await;
             }
             spec.env.extend(self.ingest_env(&session.id));
             ide_env
@@ -5199,28 +5202,16 @@ impl SessionManager {
         // including spec overrides and review sessions. Reusing the persisted
         // bundle would silently retain pre-edit shared knowledge.
         if let (Some(hook), Some(workspace)) = (&self.pre_spawn_hook, workspace) {
-            let hook = Arc::clone(hook);
-            let cwd = session.cwd.clone();
-            let provider = self
-                .providers
-                .model_family_for(&session.provider)
-                .unwrap_or_else(|| session.provider.clone());
-            let persona = runtime_spawn::persona(&session);
-            let context = (account.is_some() || project_context.is_some()).then(|| {
-                otto_core::hooks::SessionSpawnContext {
-                    namespace: session.id.clone(),
-                    provider_home: account.as_ref().map(|(_, home)| home.clone()),
-                    extra_context_md: project_context.clone().unwrap_or_default(),
-                }
-            });
-            let injection = tokio::task::spawn_blocking(move || match context {
-                Some(context) => hook.before_spawn_session(&workspace, &cwd, &provider, &context),
-                None => runtime_spawn::inject(&*hook, &workspace, &cwd, &provider, persona),
-            })
-            .await
-            .unwrap_or_default();
-            spec.args.extend(injection.args);
-            spec.env.extend(injection.env);
+            runtime_spawn::inject(
+                hook,
+                &workspace,
+                &session,
+                &self.cli_family(&session.provider),
+                &mut spec,
+                account.as_ref().map(|(_, home)| home.as_path()),
+                project_context.as_deref(),
+            )
+            .await;
         }
 
         if let Some((account, _)) = &account {
@@ -6041,6 +6032,9 @@ mod background_archive;
 mod child_usage;
 #[path = "manager/cli_flags.rs"]
 mod cli_flags;
+#[path = "manager/codex_instructions.rs"]
+mod codex_instructions;
+pub use codex_instructions::codex_developer_instructions;
 #[path = "manager/codex_rollout.rs"]
 mod codex_rollout;
 use codex_rollout::{

@@ -21,12 +21,12 @@ use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v1::schema::{
     AuthenticateRequest, AvailableCommandInput, BlobResourceContents, CancelNotification,
     CompactionStatus, ContentBlock, EmbeddedResource, EmbeddedResourceResource, EnvVariable,
-    ImageContent, InitializeRequest, InitializeResponse, LoadSessionRequest, McpServer,
-    McpServerStdio, NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
-    Plan, PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionNotification, SessionUpdate, SetSessionModeRequest, StopReason, TextContent, ToolCall,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    ImageContent, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio,
+    NewSessionRequest, PermissionOption, PermissionOptionKind, Plan, PlanEntryStatus,
+    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
+    SetSessionModeRequest, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate, ToolKind,
 };
 use otto_core::agent_runtime::{
     ApprovalDecision, ApprovalOption, BackgroundTask, PlanStep, PlanStepStatus, ProviderCommand,
@@ -46,6 +46,8 @@ use crate::driver::{
 mod bg;
 #[path = "acp_client.rs"]
 pub(crate) mod client;
+#[path = "acp_config.rs"]
+mod config;
 #[path = "acp_raw.rs"]
 mod raw;
 #[path = "acp_subagent.rs"]
@@ -262,11 +264,8 @@ pub(super) struct Pending {
 pub(super) struct AcpDriverState {
     pub(super) cwd: String,
     pub(super) resume: Option<String>,
-    /// There was a conversation to resume but the agent could not load it
-    /// (no `loadSession`, or the load failed): the new session's `Ready`
-    /// says so in the thread instead of silently starting fresh.
-    #[serde(default)]
-    pub(super) lost_resume: bool,
+    /// `session/load` and `session/resume` are independent capabilities.
+    pub(super) load_supported: bool,
     /// Otto runtime session ID (for scoping `/tmp/otto-acp-bg/<sid>/` tails).
     #[serde(default)]
     pub(super) otto_session_id: Option<String>,
@@ -284,6 +283,7 @@ pub(super) struct AcpDriverState {
     /// once ready.
     pub(super) model: Option<String>,
     pub(super) config_req: Option<u64>,
+    controls: config::Controls,
     /// The model write failed for a reason other than a refusal: written
     /// again before the next prompt (T3 Code #34782).
     pub(super) config_retry: bool,
@@ -468,6 +468,7 @@ impl AcpDriver {
                 mcp_servers: Vec::new(),
                 model: None,
                 config_req: None,
+                controls: config::Controls::default(),
                 config_retry: false,
                 next_id: 0,
                 phase: Phase::Initializing,
@@ -536,7 +537,7 @@ impl AcpDriver {
                 cost_total: None,
                 cost_at_turn: None,
                 sideband_usage: TurnTokenUsage::default(),
-                lost_resume: false,
+                load_supported: false,
             },
         }
     }
@@ -881,26 +882,6 @@ impl AcpDriver {
         step.write(line);
     }
 
-    /// The agent could not reload the earlier conversation (a model or
-    /// access switch restarts it, as does a daemon restart): a session
-    /// boundary plus a notice, never a silent new session.
-    fn push_fresh_boundary(&self, step: &mut DriverStep) {
-        let id = otto_core::new_id();
-        step.push(DriverEvent::TurnItem(item(
-            format!("acp-reset:{id}:session-boundary"),
-            TurnItemStatus::Completed,
-            None,
-            TurnItemKind::SessionBoundary { handoff: None },
-        )));
-        step.push(DriverEvent::TurnItem(notice(
-            format!("acp-reset:{id}"),
-            format!(
-                "{} could not reload this conversation \u{2014} it starts fresh from here and does not remember the messages above.",
-                provider_name(self.provider)
-            ),
-        )));
-    }
-
     fn session_meta(&self) -> Option<serde_json::Map<String, Value>> {
         let text = self.state.system_append.as_ref()?;
         let meta = json!({"antigravity": {"systemPrompt": {"append": text}}});
@@ -911,7 +892,7 @@ impl AcpDriver {
     /// `session/set_model` (`flavor.set_model`).
     fn write_model_config(&mut self, step: &mut DriverStep) {
         if let (true, Some(model), Some(sid)) = (
-            self.flavor.set_model,
+            self.flavor.set_model && self.model_option().is_none(),
             self.state.model.clone(),
             self.state.session_id.clone(),
         ) {
@@ -922,7 +903,7 @@ impl AcpDriver {
             self.state.config_req = Some(id);
             step.write(line);
         } else if let (Some(config_id), Some(model), Some(sid)) = (
-            self.flavor.model_config_id,
+            self.model_option().map(str::to_string),
             self.state.model.clone(),
             self.state.session_id.clone(),
         ) {
@@ -935,37 +916,14 @@ impl AcpDriver {
         }
     }
 
-    fn update_effort_options(&mut self, root: &Value) -> bool {
-        let Some(config_id) = self.flavor.effort_config_id else {
-            return false;
-        };
-        let Some(opts) = root
-            .get("configOptions")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|c| c.get("id").and_then(Value::as_str) == Some(config_id))
-            })
-            .and_then(|c| c.get("options"))
-            .and_then(Value::as_array)
-        else {
-            return false;
-        };
-        let vals: Vec<String> = opts
-            .iter()
-            .filter_map(|o| o.get("value").and_then(Value::as_str).map(str::to_string))
-            // opencode's `default` is "no pick", not a tier.
-            .filter(|v| v != "default")
-            .collect();
-        let changed = vals != self.state.effort_options || !self.state.effort_advertised;
-        self.state.effort_advertised = true;
-        self.state.effort_options = vals;
-        changed
-    }
-
+    /// Only Antigravity encodes tiers as model suffixes. Other agents
+    /// may advertise one or many models alongside an explicit effort list.
     fn efforts_for_model(&self, model: &str) -> Option<Vec<String>> {
-        if self.state.available_models.is_empty()
-            || (self.state.effort_advertised && self.state.effort_options.is_empty())
+        if self.provider != RuntimeProvider::Agy
+            || self.state.available_models.is_empty()
+            || (self.state.effort_advertised
+                && self.state.effort_options.is_empty()
+                && self.state.model.as_deref() == Some(model))
         {
             return None;
         }
@@ -1000,7 +958,13 @@ impl AcpDriver {
         if !opts.is_empty() {
             return Some(opts);
         }
-        if self.state.available_models.iter().any(|m| m == base) {
+        if self.state.available_models.iter().any(|m| m == base)
+            && self
+                .state
+                .available_models
+                .iter()
+                .any(|m| SUFFIXES.iter().any(|(suffix, _)| m.ends_with(suffix)))
+        {
             return Some(Vec::new());
         }
         None
@@ -1020,7 +984,7 @@ impl AcpDriver {
 
     fn resolve_effort_with(&self, options: &[String], raw: &str) -> Result<String, DriverError> {
         let name = self.provider.as_str();
-        if self.flavor.effort_config_id.is_none() {
+        if self.effort_option().is_none() {
             return Err(DriverError(format!(
                 "{name} does not take a reasoning effort"
             )));
@@ -1029,7 +993,9 @@ impl AcpDriver {
         // models takes none (Muse 1.4.25: "this session offers no option").
         if self.state.phase == Phase::Ready
             && options.is_empty()
-            && (self.state.available_models.is_empty() || self.state.effort_advertised)
+            && (self.state.available_models.is_empty()
+                || self.state.effort_advertised
+                || self.model_is_untiered())
         {
             return Err(DriverError(format!(
                 "{name} does not take a reasoning effort"
@@ -1038,8 +1004,8 @@ impl AcpDriver {
         let raw = raw.trim().to_ascii_lowercase();
         // A tier the agent lists by that name goes as is (Muse's `none`,
         // `minimal`, `ultra`).
-        if options.contains(&raw) {
-            return Ok(raw);
+        if let Some(value) = options.iter().find(|v| v.eq_ignore_ascii_case(&raw)) {
+            return Ok(value.clone());
         }
         let rank = match raw.as_str() {
             "minimal" | "low" => 0,
@@ -1066,67 +1032,24 @@ impl AcpDriver {
         Ok(options[0].clone())
     }
 
-    fn send_prompt(&mut self, step: &mut DriverStep, turn_id: String, req: &RuntimePromptReq) {
-        let model_changed = req
-            .model
-            .as_ref()
-            .is_some_and(|m| self.state.model.as_ref() != Some(m));
-        if let Some(m) = req.model.as_ref().filter(|_| model_changed) {
-            self.state.model = Some(m.clone());
-            if let Some(opts) = self.efforts_for_model(m) {
-                self.state.effort_options = opts;
-            }
-        }
-        if std::mem::take(&mut self.state.config_retry) || model_changed {
-            self.write_model_config(step);
-        }
+    fn dispatch_prompt(&mut self, step: &mut DriverStep, turn_id: String, req: &RuntimePromptReq) {
         let sid = self.state.session_id.clone().unwrap_or_default();
-        if !self.model_is_untiered() {
-            if let Some(raw) = req.effort.as_deref().filter(|e| !e.trim().is_empty()) {
-                if let (Some(config_id), Ok(val)) =
-                    (self.flavor.effort_config_id, self.resolve_effort(raw))
-                {
-                    let (id, line) = self.request(
-                        M_SET_CONFIG_OPTION,
-                        json!({"sessionId": sid, "configId": config_id, "value": val}),
-                    );
-                    self.state
-                        .pending_efforts
-                        .insert(id, (turn_id.clone(), val));
-                    // A nonconforming provider may ignore configuration RPCs.
-                    if self.state.pending_efforts.len() > 128 {
-                        if let Some(first) = self.state.pending_efforts.keys().min().copied() {
-                            self.state.pending_efforts.remove(&first);
-                        }
-                    }
-                    step.write(line);
-                }
-            }
-        }
-        let blocks = Self::prompt_blocks(req);
-        let access_changed = req.access_mode.is_some_and(|m| m != self.state.access);
-        self.state.access = req.access_mode.unwrap_or(self.state.access);
-        if req.plan && self.state.modes.iter().any(|m| m == "plan") {
-            // Plan mode is one of the agent's session modes (agy `plan`).
-            if !self.state.plan_active {
-                self.set_mode(step, &sid, "plan");
-                self.state.plan_active = true;
-            }
-        } else if self.state.plan_active {
-            // Leaving plan mode: back to the access mode's own mode, else
-            // the one the session opened in.
-            self.state.plan_active = false;
-            let back = self
-                .flavor
-                .mode_id
-                .and_then(|f| f(self.state.access))
-                .map(str::to_string)
-                .or_else(|| self.state.base_mode.clone());
-            if let Some(mode) = back {
-                self.set_mode(step, &sid, &mode);
-            }
-        } else if access_changed {
-            self.write_mode(step, &sid, self.state.access);
+        let mut blocks = Self::prompt_blocks(req);
+        if let Some((_, text)) = self
+            .state
+            .controls
+            .workspace_background
+            .take()
+            .filter(|(id, _)| *id == turn_id)
+        {
+            blocks.push(ContentBlock::Text(TextContent::new(text)));
+            step.push(DriverEvent::TurnItem(notice(
+                format!("{turn_id}:workspace-context"),
+                format!(
+                    "Included this workspace’s saved text in the message to {}.",
+                    provider_name(self.provider)
+                ),
+            )));
         }
         self.state.cost_at_turn = self.state.cost_total;
         let (id, line) = self.request(M_SESSION_PROMPT, PromptRequest::new(sid, blocks));
@@ -1134,6 +1057,7 @@ impl AcpDriver {
         self.retire_tools();
         self.state.cancelling = false;
         self.state.prompt_id = Some(id);
+        step.dispatch_turn = Some(turn_id.clone());
         self.state.turn_id = Some(turn_id);
         self.state.autonomous = false;
         self.state.segments = 0;
@@ -1223,32 +1147,6 @@ impl AcpDriver {
         )));
     }
 
-    /// The model the agent reports in a `config_option_update` (its model
-    /// config option), when it differs from the one the person picked.
-    fn follow_model(&mut self, step: &mut DriverStep, update: &Value) {
-        let (Some(config_id), Some(current)) =
-            (self.flavor.model_config_id, self.state.model.clone())
-        else {
-            return;
-        };
-        let reported = update
-            .get("configOptions")
-            .and_then(Value::as_array)
-            .and_then(|a| {
-                a.iter()
-                    .find(|c| c.get("id").and_then(Value::as_str) == Some(config_id))
-            })
-            .and_then(|c| c.get("currentValue"))
-            .and_then(Value::as_str);
-        if let Some(m) = reported.filter(|m| *m != current) {
-            self.state.model = Some(m.to_string());
-            step.push(DriverEvent::AgentSettings {
-                model: Some(m.to_string()),
-                access: None,
-            });
-        }
-    }
-
     /// An agent error as the thread shows it. opencode's sign-in failure
     /// names the model and where to pick one that works (opencode only lists
     /// the models of its configured providers; an expired or missing login
@@ -1291,6 +1189,7 @@ impl AcpDriver {
             ),
         };
         self.state.mode_req = Some(id);
+        self.state.controls.mode_target = Some(mode.to_owned());
         step.write(line);
     }
 
@@ -2115,8 +2014,7 @@ impl AcpDriver {
             }
             SessionUpdate::CurrentModeUpdate(u) => {
                 let id = u.current_mode_id.0.as_ref();
-                self.state.plan_active = id == "plan";
-                self.follow_mode(step, id);
+                self.on_mode_update(step, id);
                 return;
             }
             _ => {}
@@ -2407,10 +2305,18 @@ impl AcpDriver {
             }
         }
         if id == self.state.init_id && self.state.phase == Phase::Initializing {
-            let result_resume = result
-                .as_ref()
-                .and_then(|r| r.pointer("/agentCapabilities/sessionCapabilities/resume"))
-                .is_some();
+            let caps = result.as_ref().and_then(|r| r.get("agentCapabilities"));
+            self.state.resuming = caps
+                .and_then(|c| c.pointer("/sessionCapabilities/resume"))
+                .is_some_and(Value::is_object);
+            self.state.load_supported = caps
+                .and_then(|c| c.get("loadSession"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let accepts =
+                |path| caps.and_then(|c| c.pointer(path)).and_then(Value::as_bool) == Some(true);
+            self.state.images = accepts("/promptCapabilities/image");
+            self.state.embedded = accepts("/promptCapabilities/embeddedContext");
             self.state.auth_methods = result
                 .as_ref()
                 .and_then(|r| r.get("authMethods"))
@@ -2425,19 +2331,21 @@ impl AcpDriver {
                         .collect()
                 })
                 .unwrap_or_default();
-            let caps = result
-                .and_then(|r| serde_json::from_value::<InitializeResponse>(r).ok())
-                .map(|r| r.agent_capabilities);
-            let load = caps.as_ref().is_some_and(|c| c.load_session);
-            self.state.resuming = result_resume;
-            self.state.images = caps.as_ref().is_some_and(|c| c.prompt_capabilities.image);
-            self.state.embedded = caps.is_some_and(|c| c.prompt_capabilities.embedded_context);
             if let Some(e) = error {
                 step.push(DriverEvent::Fatal(rpc_failure("handshake_error", &e)));
                 return;
             }
-            self.state.lost_resume = self.state.resume.is_some() && !load;
-            self.create_session(step, load && self.state.resume.is_some());
+            let loading = self.state.resume.is_some();
+            if loading && !(self.state.resuming || self.state.load_supported) {
+                step.push(DriverEvent::Fatal(ProviderFailure {
+                    class: "resume_unsupported".into(),
+                    message: "This agent does not support session resume.".into(),
+                    code: None,
+                    retryable: Some(false),
+                }));
+                return;
+            }
+            self.create_session(step, loading);
         } else if id == self.state.create_id && matches!(self.state.phase, Phase::Creating { .. }) {
             let loading = matches!(self.state.phase, Phase::Creating { loading: true });
             if let Some(e) = error {
@@ -2454,146 +2362,46 @@ impl AcpDriver {
                         return;
                     }
                 }
-                if loading && std::mem::take(&mut self.state.resuming) {
-                    // A refused `session/resume`: the replaying `session/load`.
+                if loading
+                    && self.state.load_supported
+                    && e.get("code").and_then(Value::as_i64) != Some(AUTH_REQUIRED)
+                    && std::mem::take(&mut self.state.resuming)
+                {
+                    // Prefer a replay to a new conversation. The runtime
+                    // decides if an actual failure permits a fresh start.
                     self.create_session(step, true);
-                    return;
-                }
-                if loading {
-                    // T3 Code: a failed load / resume starts a fresh session
-                    // (and the thread says so at `Ready`).
-                    self.state.resume = None;
-                    self.state.lost_resume = true;
-                    self.create_session(step, false);
                     return;
                 }
                 step.push(DriverEvent::Fatal(self.failure("handshake_error", &e)));
                 return;
             }
-            if let Some(r) = &result {
-                self.update_effort_options(r);
-            }
-            self.state.available_models = result
-                .as_ref()
-                .and_then(|r| r.pointer("/models/availableModels"))
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|m| Some(m.get("modelId")?.as_str()?.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if let Some(opts) = self
-                .state
-                .model
-                .as_deref()
-                .and_then(|m| self.efforts_for_model(m))
-            {
-                self.state.effort_options = opts;
-            }
-            self.state.modes = result
-                .as_ref()
-                .and_then(|r| r.pointer("/modes/availableModes"))
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|m| Some(m.get("id")?.as_str()?.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut current_mode = result
-                .as_ref()
-                .and_then(|r| r.pointer("/modes/currentModeId"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let mode_option = result
-                .as_ref()
-                .and_then(|r| r.get("configOptions"))
-                .and_then(Value::as_array)
-                .and_then(|a| {
-                    a.iter()
-                        .find(|c| c.get("category").and_then(Value::as_str) == Some("mode"))
-                })
-                .filter(|_| self.state.modes.is_empty());
-            if let Some(c) = mode_option {
-                self.state.mode_config_id = c.get("id").and_then(Value::as_str).map(str::to_string);
-                self.state.modes = c
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|o| Some(o.get("value")?.as_str()?.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                current_mode = c
-                    .get("currentValue")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-            }
-            self.state.plan_active = current_mode.as_deref() == Some("plan");
             // A new session has spent nothing; a loaded one's running cost is
             // unknown until its first `usage_update` (that turn counts none).
             self.state.cost_total = (!loading).then_some(0.0);
-            self.state.base_mode = current_mode.clone().filter(|m| m != "plan");
-            self.state.session_id = if loading {
-                self.state.resume.clone()
-            } else {
-                result
-                    .and_then(|r| serde_json::from_value::<NewSessionResponse>(r).ok())
-                    .map(|r| r.session_id.0.to_string())
+            // Session setup may include vendor-specific configuration.
+            // Parse identity independently so an extension cannot erase it.
+            let returned = result.as_ref().and_then(|r| r.get("sessionId"));
+            let reported = match returned {
+                None if loading => self.state.resume.as_deref(),
+                Some(v) => v.as_str(),
+                None => None,
             };
+            self.state.session_id =
+                match crate::driver::native_session_id(self.state.resume.as_deref(), reported) {
+                    Ok(id) => Some(id),
+                    Err(failure) => {
+                        step.push(DriverEvent::Fatal(failure));
+                        return;
+                    }
+                };
             if self.provider == RuntimeProvider::Agy {
                 if let Some(sid) = self.state.session_id.clone() {
                     self.state.note_agy_conv_id(&sid);
                 }
             }
-            self.state.phase = Phase::Ready;
-            step.push(DriverEvent::Ready {
-                native_thread_id: self.state.session_id.clone(),
-                model: None,
-            });
-            if !loading && std::mem::take(&mut self.state.lost_resume) {
-                self.push_fresh_boundary(step);
-            }
-            self.write_model_config(step);
-            // A mode no launch flag gave (agy has none): set it now.
-            if let Some(want) = self.flavor.mode_id.and_then(|f| f(self.state.access)) {
-                if current_mode.as_deref() != Some(want)
-                    && self.state.modes.iter().any(|m| m == want)
-                {
-                    let sid = self.state.session_id.clone().unwrap_or_default();
-                    self.write_mode(step, &sid, self.state.access);
-                }
-            }
-            // A prompt queued before `initialize` answered goes as is; the
-            // agent refuses images it cannot take.
-            if let Some((turn, req)) = self.state.queued.take() {
-                self.send_prompt(step, turn, &req);
-            } else {
-                self.state.sideband.ensure_idle_floor();
-            }
+            self.configure_session(step, result.as_ref().unwrap_or(&Value::Null));
         } else if Some(id) == self.state.config_req {
-            self.state.config_req = None;
-            if let Some(r) = &result {
-                if self.update_effort_options(r) {
-                    step.push(DriverEvent::CapabilitiesChanged);
-                }
-            }
-            if let Some(e) = error {
-                // -32602: the agent refused the value; anything else (an
-                // internal error, a dropped request) was not applied.
-                let refused = e.get("code").and_then(Value::as_i64) == Some(-32602);
-                self.state.config_retry = !refused;
-                let mut failure = rpc_failure("provider_error", &e);
-                if refused {
-                    // The agent still runs its earlier model; the runtime puts
-                    // the thread back on it, and the next pick is sent again.
-                    self.state.model = None;
-                    failure.code = Some(otto_core::agent_runtime::MODEL_SWITCH_REFUSED.into());
-                }
-                step.push(DriverEvent::Error(failure));
-            }
+            self.model_answer(step, result.as_ref(), error.as_ref());
         } else if let Some(item_id) = self.state.interjections.remove(&id) {
             let reply = result
                 .as_ref()
@@ -2613,29 +2421,9 @@ impl AcpDriver {
                 step.push(DriverEvent::CapabilitiesChanged);
             }
         } else if let Some((turn_id, level)) = self.state.pending_efforts.remove(&id) {
-            if let Some(e) = error {
-                let mut failure = rpc_failure("provider_error", &e);
-                failure.message = format!("Could not apply {level} reasoning. {}", failure.message);
-                step.push(DriverEvent::Error(failure));
-            } else if let Some(r) = &result {
-                let latest = id > self.state.confirmed_effort_id;
-                if latest {
-                    self.state.confirmed_effort_id = id;
-                    if self.update_effort_options(r) {
-                        step.push(DriverEvent::CapabilitiesChanged);
-                    }
-                }
-                step.push(DriverEvent::EffortApplied {
-                    turn_id,
-                    level,
-                    latest,
-                });
-            }
+            self.effort_answer(step, id, turn_id, level, result.as_ref(), error.as_ref());
         } else if Some(id) == self.state.mode_req {
-            self.state.mode_req = None;
-            if let Some(e) = error {
-                step.push(DriverEvent::Error(rpc_failure("provider_error", &e)));
-            }
+            self.mode_answer(step, result.as_ref(), error.as_ref());
         } else if Some(id) == self.state.prompt_id {
             self.on_prompt_response(step, result, error);
         }
@@ -3084,17 +2872,6 @@ impl AcpDriver {
                     .params
                     .and_then(|p| serde_json::from_str::<Value>(p.get()).ok())
                     .unwrap_or(Value::Null);
-                if let Some(up) = params.get("update") {
-                    if self.update_effort_options(up) {
-                        step.push(DriverEvent::CapabilitiesChanged);
-                    }
-                    if up.get("sessionUpdate").and_then(Value::as_str)
-                        == Some("config_option_update")
-                        && self.state.config_req.is_none()
-                    {
-                        self.follow_model(&mut step, up);
-                    }
-                }
                 if self.state.cancelling {
                     return step;
                 }
@@ -3103,6 +2880,20 @@ impl AcpDriver {
                     subagent::Owner::Subagent(id) => Some(id),
                     subagent::Owner::UnresolvedExplicitParent => return step,
                 };
+                if let Some(up) = params.get("update").filter(|u| {
+                    u.get("sessionUpdate").and_then(Value::as_str) == Some("config_option_update")
+                }) {
+                    // Some ACP agents multiplex subagent updates over the
+                    // same connection. A child cannot change the root's
+                    // active model, effort menu or permission policy.
+                    if parent_cid.is_none()
+                        && params.get("sessionId").and_then(Value::as_str)
+                            == self.state.session_id.as_deref()
+                    {
+                        self.on_options_update(&mut step, up);
+                    }
+                    return step;
+                }
                 let has_raw_status = params.pointer("/update/status").is_some();
                 let parsed = env
                     .params
@@ -3248,11 +3039,14 @@ impl StructuredDriver for AcpDriver {
         if self.state.phase == Phase::Ready {
             c.images = self.state.images;
             c.files = self.state.embedded;
-            if self.flavor.effort_config_id.is_none() {
+            if self.effort_option().is_none() {
                 c.efforts.clear();
             } else if !self.state.effort_options.is_empty() {
                 c.efforts = effort_levels(&self.state.effort_options);
-            } else if self.state.available_models.is_empty() || self.state.effort_advertised {
+            } else if self.state.available_models.is_empty()
+                || self.state.effort_advertised
+                || self.model_is_untiered()
+            {
                 c.efforts.clear();
             }
             c.plan = self.state.modes.iter().any(|m| m == "plan");
@@ -3427,66 +3221,69 @@ impl StructuredDriver for AcpDriver {
     }
 
     fn prompt(&mut self, turn_id: &str, req: &RuntimePromptReq) -> Result<DriverStep, DriverError> {
+        self.prompt_with_background(turn_id, req, None)
+    }
+
+    fn mark_builtin_context_target(&mut self) {
+        self.state.controls.builtin_context_target = matches!(
+            self.provider,
+            RuntimeProvider::Gemini | RuntimeProvider::Muse
+        );
+    }
+
+    fn accepts_workspace_background(&self) -> bool {
+        self.state.controls.builtin_context_target
+    }
+
+    fn prompt_with_background(
+        &mut self,
+        turn_id: &str,
+        req: &RuntimePromptReq,
+        background: Option<String>,
+    ) -> Result<DriverStep, DriverError> {
         if self.state.prompt_id.is_some()
             || self.state.queued.is_some()
             || self.state.turn_id.is_some()
         {
             return Err(DriverError("a prompt is already running".into()));
         }
-        let name = self.provider.as_str();
+        if self.state.phase == Phase::Ready
+            && req
+                .model
+                .as_ref()
+                .is_none_or(|m| Some(m) == self.state.model.as_ref())
+        {
+            self.validate_prompt(req)?;
+        }
+        self.state.controls.workspace_background = background
+            .filter(|_| {
+                self.accepts_workspace_background() && !crate::driver::is_slash_command(&req.text)
+            })
+            .map(|text| (turn_id.to_string(), text));
         let mut step = DriverStep::default();
-        // An effort the agent cannot take is dropped with a notice, never a
-        // refused prompt (an "Ask another agent" create carries the
-        // previous provider's level).
-        let mut owned = None;
-        if let Some(raw) = req.effort.as_deref().filter(|e| !e.trim().is_empty()) {
-            let next_opts = req.model.as_deref().and_then(|m| self.efforts_for_model(m));
-            let opts = next_opts.as_deref().unwrap_or(&self.state.effort_options);
-            if let Err(DriverError(why)) = self.resolve_effort_with(opts, raw) {
-                step.push(DriverEvent::TurnItem(notice(
-                    format!("{turn_id}:effort-dropped"),
-                    format!(
-                        "{why} \u{2014} this turn runs at {}'s default effort.",
-                        provider_name(self.provider)
-                    ),
-                )));
-                owned = Some(RuntimePromptReq {
-                    effort: None,
-                    ..req.clone()
-                });
+        if self.state.phase != Phase::Ready && self.switches_model_live() {
+            if let Some(m) = &req.model {
+                self.state.model = Some(m.clone());
             }
         }
-        let req = owned.as_ref().unwrap_or(req);
-        // Capabilities are only known once `initialize` answered; before that a
-        // queued attachment goes out and the agent itself refuses it if it must.
-        let ready = self.state.phase == Phase::Ready;
-        if ready && req.plan && !self.state.modes.iter().any(|m| m == "plan") {
-            return Err(DriverError(format!("{name} has no plan mode")));
-        }
-        if ready && !req.images.is_empty() && !self.state.images {
-            return Err(DriverError(format!("{name} does not accept images")));
-        }
-        if ready && !req.files.is_empty() && !self.state.embedded {
-            return Err(DriverError(format!(
-                "{name} does not accept file attachments"
-            )));
-        }
-        if ready {
-            self.send_prompt(&mut step, turn_id.to_string(), req);
-        } else {
-            if self.switches_model_live() {
-                if let Some(m) = &req.model {
-                    self.state.model = Some(m.clone());
-                }
-            }
-            self.state.turn_id = Some(turn_id.to_string());
-            self.state.queued = Some((turn_id.to_string(), req.clone()));
-        }
+        self.prepare_prompt(
+            &mut step,
+            turn_id.to_string(),
+            std::borrow::Cow::Borrowed(req),
+        );
         Ok(step)
     }
 
+    fn pending_dispatch(&self) -> Option<&str> {
+        self.state.queued.as_ref().map(|(turn, _)| turn.as_str())
+    }
+
     fn switches_model_live(&self) -> bool {
-        self.flavor.set_model || self.flavor.model_config_id.is_some()
+        self.flavor.set_model || self.model_option().is_some()
+    }
+
+    fn retrying_model(&self) -> bool {
+        self.state.config_retry
     }
 
     /// Live only through an advertised `session/set_mode`, between modes
@@ -3526,7 +3323,12 @@ impl StructuredDriver for AcpDriver {
             let resp = RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled);
             step.write(json!({"jsonrpc":"2.0","id":p.rpc_id,"result":resp}).to_string());
         }
-        if self.state.queued.take().is_some() {
+        if let Some((turn, _)) = self.state.queued.take() {
+            self.state.controls.workspace_background = None;
+            self.state.controls.queued_effort = None;
+            self.state
+                .pending_efforts
+                .retain(|_, (owner, _)| owner != &turn);
             self.state.cancelling = false;
             self.state.autonomous = false;
             self.state.turn_id = None;
@@ -3874,6 +3676,236 @@ mod tests {
         serde_json::from_str(&step.writes[i]).unwrap()
     }
 
+    /// Every preparation write is serialized. No message may share a frame
+    /// batch with a request whose answer determines how it runs.
+    fn ack(d: &mut AcpDriver, s: &DriverStep, result: Value) -> DriverStep {
+        assert_eq!(s.writes.len(), 1, "{:?}", s.writes);
+        let id = &sent(s, 0)["id"];
+        d.on_line(&json!({"jsonrpc":"2.0","id":id,"result":result}).to_string())
+    }
+
+    mod config_acks {
+        use super::*;
+        include!("acp_config_tests.rs");
+    }
+
+    #[test]
+    fn curated_context_is_a_separate_block_only_on_eligible_provider_prompts() {
+        for mut d in [
+            AcpDriver::gemini("gemini"),
+            AcpDriver::muse("muse"),
+            AcpDriver::grok(),
+        ] {
+            d.mark_builtin_context_target();
+            let init = d.start(&ctx(None));
+            let pending = d
+                .prompt_with_background(
+                    "one",
+                    &RuntimePromptReq::of("/Users/me/file.rs needs review"),
+                    Some("curated text".into()),
+                )
+                .unwrap();
+            assert!(pending.writes.is_empty());
+            let create = ack(&mut d, &init, json!({"protocolVersion":1}));
+            let send = ack(&mut d, &create, json!({"sessionId":"s"}));
+            let frame = sent(&send, 0);
+            assert_eq!(
+                frame["params"]["prompt"][0]["text"],
+                "/Users/me/file.rs needs review"
+            );
+            if d.provider == RuntimeProvider::Grok {
+                assert_eq!(frame["params"]["prompt"].as_array().unwrap().len(), 1);
+            } else {
+                assert_eq!(frame["params"]["prompt"][1]["text"], "curated text");
+                assert!(send.events.iter().any(|e| matches!(e,DriverEvent::TurnItem(item) if item.id == "one:workspace-context")));
+            }
+            ack(&mut d, &send, json!({"stopReason":"end_turn"}));
+            let next = d.prompt("two", &RuntimePromptReq::of("follow up")).unwrap();
+            assert!(!next.writes[0].contains("curated text"));
+        }
+        let mut custom = AcpDriver::gemini("custom");
+        let init = custom.start(&ctx(None));
+        let create = ack(&mut custom, &init, json!({"protocolVersion":1}));
+        ack(&mut custom, &create, json!({"sessionId":"s"}));
+        let send = custom
+            .prompt_with_background(
+                "one",
+                &RuntimePromptReq::of("first"),
+                Some("private".into()),
+            )
+            .unwrap();
+        assert!(!send.writes[0].contains("private"));
+    }
+
+    #[test]
+    fn config_model_effort_and_plan_are_serialized_before_the_actual_prompt() {
+        let mut d = AcpDriver::opencode();
+        let init = d.start(&ctx(None));
+        let create = ack(&mut d, &init, json!({"protocolVersion":1}));
+        let make = |name: &str, level: &str| {
+            json!({"sessionId":"s", "configOptions":[
+                {"id":"model-selector","category":"model","type":"select","currentValue":name,
+                    "options":[{"group":"models","options":[{"value":"one"},{"value":"two"}]}]},
+                {"id":"depth","category":"thought_level","type":"select","currentValue":"default",
+                    "options":[{"group":"efforts","options":[{"value":"default"},{"value":"low"},{"value":level}]}]},
+                {"id":"work-style","category":"mode","type":"select","currentValue":"build",
+                    "options":[{"value":"build"},{"value":"plan"}]}
+            ]})
+        };
+        let ready = ack(&mut d, &create, make("one", "medium"));
+        assert!(matches!(&ready.events[..], [DriverEvent::Ready{model:Some(m), ..}] if m == "one"));
+        assert_eq!(d.capabilities().efforts, ["low", "medium"]);
+        d.on_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"different","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"depth","category":"thought_level","options":[{"value":"high"}]}]}}}"#);
+        assert_eq!(d.capabilities().efforts, ["low", "medium"]);
+        assert!(d.capabilities().plan);
+        let req = RuntimePromptReq {
+            model: Some("two".into()),
+            effort: Some("xhigh".into()),
+            plan: true,
+            ..RuntimePromptReq::of("review, no edits")
+        };
+        let model = d.prompt("t", &req).unwrap();
+        assert_eq!(sent(&model, 0)["params"]["configId"], "model-selector");
+        let effort = ack(&mut d, &model, make("two", "xhigh"));
+        assert_eq!(d.capabilities().efforts, ["low", "xhigh"]);
+        assert_eq!(sent(&effort, 0)["params"]["configId"], "depth");
+        assert_eq!(sent(&effort, 0)["params"]["value"], "xhigh");
+        let mode = ack(&mut d, &effort, json!({}));
+        assert_eq!(sent(&mode, 0)["params"]["configId"], "work-style");
+        assert_eq!(sent(&mode, 0)["params"]["value"], "plan");
+        assert!(mode.dispatch_turn.is_none());
+        let prompt = ack(&mut d, &mode, json!({}));
+        assert_eq!(prompt.dispatch_turn.as_deref(), Some("t"));
+        assert_eq!(prompt.writes.len(), 1);
+        assert_eq!(sent(&prompt, 0)["method"], "session/prompt");
+        assert_eq!(sent(&prompt, 0)["params"]["prompt"][0]["text"], req.text);
+    }
+
+    #[test]
+    fn config_model_catalog_does_not_erase_explicit_grok_efforts() {
+        let mut d = AcpDriver::grok();
+        let init = d.start(&LaunchContext {
+            model: Some("grok".into()),
+            ..ctx(None)
+        });
+        let create = ack(&mut d, &init, json!({"protocolVersion":1}));
+        ack(
+            &mut d,
+            &create,
+            json!({"sessionId":"s",
+                "models":{"currentModelId":"grok","availableModels":[{"modelId":"grok"}]},
+                "configOptions":[{"id":"reasoning_effort","category":"thought_level","options":[
+                    {"value":"high"},{"value":"medium"},{"value":"low"}]}]
+            }),
+        );
+        assert_eq!(d.capabilities().efforts, ["low", "medium", "high"]);
+        let effort = d
+            .prompt(
+                "t",
+                &RuntimePromptReq {
+                    effort: Some("high".into()),
+                    ..RuntimePromptReq::of("go")
+                },
+            )
+            .unwrap();
+        assert_eq!(sent(&effort, 0)["params"]["value"], "high");
+        let prompt = ack(&mut d, &effort, json!({}));
+        assert_eq!(sent(&prompt, 0)["method"], "session/prompt");
+    }
+
+    #[test]
+    fn config_early_prompt_cannot_escape_plan_or_attachment_checks() {
+        for req in [
+            RuntimePromptReq {
+                plan: true,
+                ..RuntimePromptReq::of("do not implement")
+            },
+            RuntimePromptReq {
+                images: vec![otto_core::agent_runtime::PromptImage {
+                    mime: "image/png".into(),
+                    data_base64: "AA==".into(),
+                    name: None,
+                }],
+                ..RuntimePromptReq::of("inspect")
+            },
+            RuntimePromptReq {
+                files: vec![otto_core::agent_runtime::PromptFile {
+                    mime: "application/pdf".into(),
+                    data_base64: "AA==".into(),
+                    name: "a.pdf".into(),
+                    path: None,
+                }],
+                ..RuntimePromptReq::of("inspect")
+            },
+        ] {
+            let mut d = AcpDriver::gemini("gemini");
+            let init = d.start(&ctx(None));
+            assert!(d.prompt("t", &req).unwrap().writes.is_empty());
+            let create = ack(&mut d, &init, json!({"protocolVersion":1}));
+            let step = ack(&mut d, &create, json!({"sessionId":"s"}));
+            assert!(step.writes.is_empty(), "{:?}", step.writes);
+            assert!(step.events.iter().any(|ev| matches!(
+                ev,
+                DriverEvent::Terminal {
+                    status: TurnTerminalStatus::Failed,
+                    ..
+                }
+            )));
+            assert_eq!(
+                d.prompt("t2", &RuntimePromptReq::of("plain"))
+                    .unwrap()
+                    .writes
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn config_a_refused_plan_mode_or_a_stop_never_delivers_the_pending_message() {
+        for stopped in [false, true] {
+            let mut d = AcpDriver::opencode();
+            let init = d.start(&ctx(None));
+            let create = ack(&mut d, &init, json!({"protocolVersion":1}));
+            ack(
+                &mut d,
+                &create,
+                json!({"sessionId":"s","configOptions":[
+                {"id":"mode","category":"mode","currentValue":"build","options":[{"value":"build"},{"value":"plan"}]}]}),
+            );
+            let request = d
+                .prompt(
+                    "t",
+                    &RuntimePromptReq {
+                        plan: true,
+                        ..RuntimePromptReq::of("plan only")
+                    },
+                )
+                .unwrap();
+            assert_eq!(request.writes.len(), 1, "{:?}", request.writes);
+            if stopped {
+                let step = d.interrupt();
+                assert!(step.events.iter().any(|ev| matches!(
+                    ev,
+                    DriverEvent::Terminal {
+                        status: TurnTerminalStatus::Interrupted,
+                        ..
+                    }
+                )));
+                assert!(ack(&mut d, &request, json!({})).writes.is_empty());
+            } else {
+                let step = d.on_line(
+                    &json!({"jsonrpc":"2.0","id":sent(&request,0)["id"],
+                    "error":{"code":-32602,"message":"mode unavailable"}})
+                    .to_string(),
+                );
+                assert!(step.writes.is_empty());
+                assert!(step.events.iter().any(|ev| matches!(ev,
+                    DriverEvent::Fatal(f) if f.message.contains("mode unavailable"))));
+            }
+        }
+    }
+
     /// agy: full access is a launch flag, so only the asking modes switch
     /// live; the session opens in the mode no flag gave and carries the
     /// bundle's system-prompt append (the env var is consumed).
@@ -3916,8 +3948,14 @@ mod tests {
         let s = d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"accept-edits"}]}}}"#);
         assert_eq!(sent(&s, 0)["method"], "session/set_model");
         assert_eq!(sent(&s, 0)["params"]["modelId"], "gemini-4-argon-high");
-        assert_eq!(sent(&s, 1)["method"], "session/set_mode");
-        assert_eq!(sent(&s, 1)["params"]["modeId"], "accept-edits");
+        let mode = ack(&mut d, &s, json!({}));
+        assert_eq!(sent(&mode, 0)["method"], "session/set_mode");
+        assert_eq!(sent(&mode, 0)["params"]["modeId"], "accept-edits");
+        let ready = ack(&mut d, &mode, json!({}));
+        assert!(matches!(
+            ready.events.first(),
+            Some(DriverEvent::Ready { .. })
+        ));
         assert!(d.switches_access_live(RuntimeAccessMode::ApprovalRequired));
         assert!(!d.switches_access_live(RuntimeAccessMode::FullAccess));
     }
@@ -3945,7 +3983,8 @@ mod tests {
             ),
             (Some("thought_level"), Some("high"))
         );
-        assert_eq!(w[1]["method"], "session/prompt");
+        let prompt = ack(&mut d, &s, json!({}));
+        assert_eq!(sent(&prompt, 0)["method"], "session/prompt");
         // grok lists high → low; `max` is its top level, the picker sorts low → high.
         assert_eq!(
             AcpDriver::grok()
@@ -4024,8 +4063,14 @@ mod tests {
             ),
             (Some("model"), Some("muse-spark-1.3"))
         );
-        assert_eq!(w[1]["method"], "session/set_mode");
-        assert_eq!(w[1]["params"]["modeId"], "promptUnmatched");
+        let mode = ack(&mut d, &s, json!({}));
+        assert_eq!(sent(&mode, 0)["method"], "session/set_mode");
+        assert_eq!(sent(&mode, 0)["params"]["modeId"], "promptUnmatched");
+        let ready = ack(&mut d, &mode, json!({}));
+        assert!(matches!(
+            ready.events.first(),
+            Some(DriverEvent::Ready { .. })
+        ));
         let caps = d.capabilities();
         assert!(caps.images && caps.files && !caps.plan && !caps.steer);
         assert_eq!(
@@ -4040,6 +4085,7 @@ mod tests {
             let mut step = DriverStep::default();
             d.write_mode(&mut step, "01a1e323", m);
             assert_eq!(sent(&step, 0)["params"]["modeId"], id, "{m:?}");
+            ack(&mut d, &step, json!({}));
         }
         let mut req = RuntimePromptReq::of("go");
         req.effort = Some("ultra".into());
@@ -4052,7 +4098,8 @@ mod tests {
             ),
             (Some("thought_level"), Some("ultra"))
         );
-        assert_eq!(w[1]["method"], "session/prompt");
+        let prompt = ack(&mut d, &s, json!({}));
+        assert_eq!(sent(&prompt, 0)["method"], "session/prompt");
         assert!(d.prompt("t2", &RuntimePromptReq::of("again")).is_err());
     }
 
@@ -4408,9 +4455,11 @@ mod tests {
             )
         };
         assert_eq!(cfg(&w[0]), (json!("effort"), json!("high")));
-        assert_eq!(cfg(&w[1]), (json!("mode"), json!("plan")));
-        assert_eq!(w[2]["method"], "session/prompt");
-        d.on_line(r#"{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}"#);
+        let mode = ack(&mut d, &s, json!({}));
+        assert_eq!(cfg(&sent(&mode, 0)), (json!("mode"), json!("plan")));
+        let prompt = ack(&mut d, &mode, json!({}));
+        assert_eq!(sent(&prompt, 0)["method"], "session/prompt");
+        ack(&mut d, &prompt, json!({"stopReason":"end_turn"}));
         let s = d.prompt("t2", &RuntimePromptReq::of("now build")).unwrap();
         assert_eq!(cfg(&sent(&s, 0)), (json!("mode"), json!("build")));
     }
@@ -4533,18 +4582,55 @@ mod tests {
     }
 
     #[test]
-    fn failed_load_falls_back_to_a_new_session() {
+    fn failed_load_is_reported_without_forking() {
         let mut d = AcpDriver::gemini("gemini");
         d.start(&ctx(Some("gone")));
         d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#);
         let s = d.on_line(
             r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"no such session"}}"#,
         );
-        assert_eq!(sent(&s, 0)["method"], "session/new");
-        let s = d.on_line(r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"fresh"}}"#);
-        assert!(
-            matches!(&s.events[0], DriverEvent::Ready { native_thread_id: Some(n), .. } if n == "fresh")
-        );
+        assert!(s.writes.is_empty());
+        assert!(matches!(&s.events[0], DriverEvent::Fatal(f) if f.message == "no such session"));
+    }
+
+    #[test]
+    fn resume_only_agent_keeps_the_native_id_and_never_attempts_load() {
+        for ok in [true, false] {
+            let mut d = AcpDriver::new(RuntimeProvider::Gemini, "fake", Vec::new());
+            d.start(&ctx(Some("g1")));
+            let s = d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}"#);
+            assert_eq!(sent(&s, 0)["method"], "session/resume");
+            let s = d.on_line(if ok {
+                r#"{"jsonrpc":"2.0","id":2,"result":{}}"#
+            } else {
+                r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"busy"}}"#
+            });
+            assert!(s.writes.is_empty());
+            if ok {
+                assert!(
+                    matches!(&s.events[0], DriverEvent::Ready { native_thread_id: Some(id), .. } if id == "g1")
+                );
+            } else {
+                assert!(matches!(&s.events[0], DriverEvent::Fatal(f) if f.message == "busy"));
+            }
+        }
+    }
+
+    #[test]
+    fn no_prompt_reaches_a_missing_or_redirected_session() {
+        for (old, result) in [
+            (None, json!({"sessionId":""})),
+            (None, json!({})),
+            (Some("g1"), json!({"sessionId":"g2"})),
+        ] {
+            let mut d = AcpDriver::gemini("gemini");
+            d.start(&ctx(old));
+            d.prompt("t", &RuntimePromptReq::of("hello")).unwrap();
+            d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#);
+            let s = d.on_line(&json!({"jsonrpc":"2.0","id":2,"result":result}).to_string());
+            assert!(s.writes.is_empty());
+            assert!(matches!(&s.events[0], DriverEvent::Fatal(f) if f.class == "handshake_error"));
+        }
     }
 
     /// Live wire (grok 1.0.92, approval-required, Claude `defaultMode:
@@ -4776,7 +4862,10 @@ mod tests {
                 ..ctx(None)
             });
             d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-            d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"d"},{"id":"accept-edits","name":"a"},{"id":"promptUnmatched","name":"p"},{"id":"onRequest","name":"o"},{"id":"allowAll","name":"x"}]}}}"#);
+            let opening = d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"d"},{"id":"accept-edits","name":"a"},{"id":"promptUnmatched","name":"p"},{"id":"onRequest","name":"o"},{"id":"allowAll","name":"x"}]}}}"#);
+            if !opening.writes.is_empty() {
+                ack(d, &opening, json!({}));
+            }
         };
         let settings = |s: &DriverStep| {
             s.events.iter().find_map(|e| match e {
@@ -5127,7 +5216,8 @@ mod tests {
             ..ctx(None)
         });
         d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"o"}}"#);
+        let set = d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"o"}}"#);
+        ack(&mut d, &set, json!({}));
         let mut prompt = d.prompt("t1", &RuntimePromptReq::of("hi")).unwrap();
         let id = (0..prompt.writes.len())
             .map(|i| sent(&prompt, i))
@@ -6117,10 +6207,11 @@ mod tests {
         let s = d.prompt("t1", &req).unwrap();
         assert_eq!(sent(&s, 0)["method"], "session/set_mode");
         assert_eq!(sent(&s, 0)["params"]["modeId"], "autoEdit");
-        assert_eq!(sent(&s, 1)["method"], "session/prompt");
+        assert_eq!(s.writes.len(), 1);
         let e =
             d.on_line(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"bad mode"}}"#);
-        assert!(matches!(&e.events[0], DriverEvent::Error(f) if f.message == "bad mode"));
+        assert!(matches!(&e.events[0], DriverEvent::Fatal(f) if f.message.contains("bad mode")));
+        assert!(e.writes.is_empty());
     }
 
     #[test]
@@ -6279,34 +6370,46 @@ mod tests {
     #[test]
     fn a_model_config_write_that_failed_is_retried_before_the_next_prompt() {
         let mut d = AcpDriver::opencode();
-        let c = LaunchContext {
-            model: Some("anthropic/claude-sonnet".into()),
-            ..ctx(None)
-        };
-        d.start(&c);
+        d.start(&ctx(None));
         d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-        let s = d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_1"}}"#);
-        let set_id = sent(&s, 0)["id"].clone();
-        let lost =
-            json!({"jsonrpc":"2.0","id":set_id,"error":{"code":-32603,"message":"internal error"}});
+        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_1"}}"#);
+        let set = d
+            .prompt(
+                "t1",
+                &RuntimePromptReq {
+                    model: Some("anthropic/claude-sonnet".into()),
+                    ..RuntimePromptReq::of("go")
+                },
+            )
+            .unwrap();
+        assert_eq!(set.writes.len(), 1);
+        let lost = json!({"jsonrpc":"2.0","id":sent(&set,0)["id"],"error":{"code":-32603,"message":"internal error"}});
         let s = d.on_line(&lost.to_string());
-        assert!(matches!(&s.events[0], DriverEvent::Error(_)));
-        let s = d.prompt("t1", &RuntimePromptReq::of("go")).unwrap();
+        assert!(matches!(
+            &s.events[..],
+            [
+                DriverEvent::Error(_),
+                DriverEvent::Terminal {
+                    status: TurnTerminalStatus::Failed,
+                    ..
+                }
+            ]
+        ));
+        assert!(s.writes.is_empty());
+        let s = d.prompt("t2", &RuntimePromptReq::of("go")).unwrap();
         let again = sent(&s, 0);
+        assert_eq!(s.writes.len(), 1);
         assert_eq!(again["method"], "session/set_config_option");
         assert_eq!(again["params"]["configId"], "model");
         assert_eq!(again["params"]["value"], "anthropic/claude-sonnet");
-        let prompt = sent(&s, 1);
-        assert_eq!(prompt["method"], "session/prompt");
-        // A refusal (-32602) is final: the next prompt goes alone.
+        // A refusal (-32602) restores the earlier model. Both attempts
+        // failed before sending any prompt to the wrong model.
         let refused = json!({"jsonrpc":"2.0","id":again["id"],"error":{"code":-32602,"message":"unknown model"}});
         let s = d.on_line(&refused.to_string());
-        // …and says so, so the runtime puts the thread back on its model.
         assert!(matches!(&s.events[0], DriverEvent::Error(f)
             if f.code.as_deref() == Some(otto_core::agent_runtime::MODEL_SWITCH_REFUSED)));
-        let done = json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}});
-        d.on_line(&done.to_string());
-        let s = d.prompt("t2", &RuntimePromptReq::of("again")).unwrap();
+        assert!(s.writes.is_empty());
+        let s = d.prompt("t3", &RuntimePromptReq::of("again")).unwrap();
         assert_eq!(s.writes.len(), 1);
         assert_eq!(sent(&s, 0)["method"], "session/prompt");
     }
@@ -6517,7 +6620,7 @@ mod tests {
         };
         d.start(&c);
         d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-        d.on_line(
+        let initial = d.on_line(
             &json!({
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -6533,26 +6636,29 @@ mod tests {
             .to_string(),
         );
 
+        ack(&mut d, &initial, json!({}));
         let req = RuntimePromptReq {
             model: Some("gemini-4-argon-high".into()),
             effort: Some("max".into()),
             ..RuntimePromptReq::of("think")
         };
         let s = d.prompt("t1", &req).unwrap();
-        assert_eq!(s.writes.len(), 3);
+        assert_eq!(s.writes.len(), 1);
         assert_eq!(sent(&s, 0)["method"], "session/set_model");
         assert_eq!(sent(&s, 0)["params"]["modelId"], "gemini-4-argon-high");
-        assert_eq!(sent(&s, 1)["method"], "session/set_config_option");
-        assert_eq!(sent(&s, 1)["params"]["configId"], "thought_level");
-        assert_eq!(sent(&s, 1)["params"]["value"], "high");
-        assert_eq!(sent(&s, 2)["method"], "session/prompt");
+        let effort = ack(&mut d, &s, json!({}));
+        assert_eq!(sent(&effort, 0)["method"], "session/set_config_option");
+        assert_eq!(sent(&effort, 0)["params"]["configId"], "thought_level");
+        assert_eq!(sent(&effort, 0)["params"]["value"], "high");
+        let prompt = ack(&mut d, &effort, json!({}));
+        assert_eq!(sent(&prompt, 0)["method"], "session/prompt");
 
         // Switching to a unified family (`gemini-4-hydrogen`) that advertises
         // `xhigh` in `models.availableModels` updates `effort_options` before
         // resolving `thought_level`, so `xhigh` is preserved without clamping
         // to the previous family's `high` ceiling.
         let mut d2 = AcpDriver::agy("agy");
-        d2.start(&ctx(Some("gemini-4-carbon")));
+        d2.start(&ctx(None));
         d2.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
         d2.on_line(
             &json!({
@@ -6592,9 +6698,11 @@ mod tests {
             .unwrap();
         assert_eq!(sent(&s2, 0)["method"], "session/set_model");
         assert_eq!(sent(&s2, 0)["params"]["modelId"], "gemini-4-hydrogen");
-        assert_eq!(sent(&s2, 1)["method"], "session/set_config_option");
-        assert_eq!(sent(&s2, 1)["params"]["value"], "xhigh");
-        let p2_id = sent(&s2, 2)["id"].clone();
+        let effort = ack(&mut d2, &s2, json!({}));
+        assert_eq!(sent(&effort, 0)["method"], "session/set_config_option");
+        assert_eq!(sent(&effort, 0)["params"]["value"], "xhigh");
+        let prompt = ack(&mut d2, &effort, json!({}));
+        let p2_id = sent(&prompt, 0)["id"].clone();
         d2.on_line(
             &json!({"jsonrpc":"2.0","id":p2_id,"result":{"stopReason":"end_turn"}}).to_string(),
         );
@@ -6611,22 +6719,39 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(s3.writes.len(), 2);
+        assert_eq!(s3.writes.len(), 1);
         assert_eq!(sent(&s3, 0)["method"], "session/set_model");
         assert_eq!(sent(&s3, 0)["params"]["modelId"], "gemini-pro-orchestrator");
-        assert_eq!(sent(&s3, 1)["method"], "session/prompt");
-        let p3_id = sent(&s3, 1)["id"].clone();
+        let prompt = ack(&mut d2, &s3, json!({}));
+        assert_eq!(sent(&prompt, 0)["method"], "session/prompt");
+        let p3_id = sent(&prompt, 0)["id"].clone();
         d2.on_line(
             &json!({"jsonrpc":"2.0","id":p3_id,"result":{"stopReason":"end_turn"}}).to_string(),
         );
+
+        let back = RuntimePromptReq {
+            model: Some("gemini-4-hydrogen".into()),
+            effort: Some("xhigh".into()),
+            ..RuntimePromptReq::of("think again")
+        };
+        let switched = d2.prompt("t4", &back).unwrap();
+        assert!(
+            d2.capabilities().efforts.is_empty(),
+            "the switch is still pending"
+        );
+        let effort = ack(&mut d2, &switched, json!({}));
+        assert_eq!(sent(&effort, 0)["params"]["value"], "xhigh");
 
         // Switching to `-minimal` / `-ultra` variants maps to canonical `low` / `max`,
         // and launching directly with a unified model (`LaunchContext.model`) resolves
         // its family effort options during `session/new`.
         let mut d3 = AcpDriver::agy("agy");
-        d3.start(&ctx(Some("gemini-4-flash")));
+        d3.start(&LaunchContext {
+            model: Some("gemini-4-flash".into()),
+            ..ctx(None)
+        });
         d3.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-        d3.on_line(
+        let start = d3.on_line(
             &json!({
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -6640,6 +6765,7 @@ mod tests {
             })
             .to_string(),
         );
+        ack(&mut d3, &start, json!({}));
         let s4 = d3
             .prompt(
                 "t4",

@@ -365,6 +365,7 @@ fn archive_inert_settles_runtime_netbridge_and_rejects_plugin_state_spoofing() {
         origin: otto_core::agent_runtime::TurnOrigin::User,
         model: None,
         effort: None,
+        input: None,
     };
     let mut rt_ent: ArchiveRow = [
         ("kind".into(), json!("turn")),

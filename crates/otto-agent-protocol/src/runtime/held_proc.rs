@@ -69,13 +69,16 @@ pub(super) fn build_checkpoint(st: &State) -> Option<HolderCheckpoint> {
         id: t.id.clone(),
         origin: t.origin,
         interrupting: t.interrupting,
-        stalled: t.stalled,
+        stalled: t.stalled_after.is_some(),
     });
     let active_turn_id = active_turn.as_ref().map(|t| t.id.clone());
 
     Some(HolderCheckpoint {
         session_id: st.session.id.clone(),
         provider: st.session.provider,
+        handshake_pending: proc.handshake_pending,
+        reported_model: st.session.model.clone().filter(|_| st.model_from_provider),
+        switch_from: st.switch_from.clone(),
         acked_seq: *acked_seq,
         driver_state: proc.driver.snapshot_state_raw(),
         active_turn_id,
@@ -83,7 +86,7 @@ pub(super) fn build_checkpoint(st: &State) -> Option<HolderCheckpoint> {
         streaming_items,
         request_ids_prefix: proc.request_ids.prefix().to_string(),
         claude_login: claude_login.clone(),
-        fresh_starting: st.fresh_starting,
+        fresh_starting: st.fresh_starting || st.staging_selection || proc.recovering,
     })
 }
 
@@ -229,7 +232,13 @@ pub(super) async fn spawn_via_holder(
     launcher: &HolderLauncher,
 ) -> Result<()> {
     let request_ids = RequestIds::new();
-    let fresh_starting = live.lock().fresh_starting;
+    let (fresh_starting, recovering) = {
+        let st = live.lock();
+        (
+            st.fresh_starting || st.staging_selection,
+            ctx.resume.is_none() && st.session.native_thread_id.is_some(),
+        )
+    };
     let start_step =
         super::provider_lists::with_spawn_mcp(driver.start(ctx), inner.host.mcp_status(session));
     let spec = HolderSpawnSpec {
@@ -242,6 +251,9 @@ pub(super) async fn spawn_via_holder(
         initial_checkpoint: HolderCheckpoint {
             session_id: session.id.clone(),
             provider: session.provider,
+            handshake_pending: true,
+            reported_model: None,
+            switch_from: None,
             acked_seq: 0,
             driver_state: driver.snapshot_state_raw(),
             active_turn_id: None,
@@ -249,7 +261,7 @@ pub(super) async fn spawn_via_holder(
             streaming_items: Vec::new(),
             request_ids_prefix: request_ids.prefix().to_string(),
             claude_login: claude_login.clone(),
-            fresh_starting,
+            fresh_starting: fresh_starting || recovering,
         }
         .to_wire_value(),
         exit_linger_ms: None,
@@ -268,6 +280,8 @@ pub(super) async fn spawn_via_holder(
         let epoch = st.epoch;
         st.proc = Some(Proc {
             epoch,
+            handshake_pending: true,
+            recovering,
             request_ids,
             pid: cli_pid,
             transport: ProcTransport::Held {
@@ -409,13 +423,8 @@ async fn pump_held_inner(
                     }
                     continue;
                 }
-                let stalled =
-                    stall_deadline(&st, &inner.config).is_some_and(|at| at <= Instant::now());
-                if stalled {
+                if super::mark_stalled(&mut st, &inner.config, Instant::now()) {
                     tracing::warn!(session = %st.session.id, "runtime turn stalled; stopping it");
-                    if let Some(t) = st.turn.as_mut() {
-                        t.stalled = true;
-                    }
                     drop(st);
                     interrupt_turn(inner, live);
                 }
