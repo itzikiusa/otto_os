@@ -366,6 +366,12 @@ pub(super) struct AcpDriverState {
     pub(super) child_tools: HashMap<String, subagent::ChildToolEntry>,
     #[serde(default)]
     pub(super) finished_bg_ids: VecDeque<String>,
+    #[serde(default)]
+    pub(super) pending_agy_links: VecDeque<subagent::PendingAgySubagentLink>,
+    #[serde(default)]
+    pub(super) early_bg_outputs: HashMap<String, String>,
+    #[serde(default)]
+    pub(super) early_killed_bg_ids: VecDeque<String>,
     pub(super) pending: HashMap<String, Pending>,
     pub(super) questions: HashMap<String, (Value, Vec<otto_core::agent_runtime::RuntimeQuestion>)>,
     #[serde(default, alias = "agy_tail")]
@@ -506,6 +512,9 @@ impl AcpDriver {
                 subagents: HashMap::new(),
                 child_tools: HashMap::new(),
                 finished_bg_ids: VecDeque::new(),
+                pending_agy_links: VecDeque::new(),
+                early_bg_outputs: HashMap::new(),
+                early_killed_bg_ids: VecDeque::new(),
                 pending: HashMap::new(),
                 questions: HashMap::new(),
                 sideband: crate::acp_sideband::AcpSideband::for_provider(provider),
@@ -2806,7 +2815,14 @@ impl AcpDriver {
         let DriverEvent::Terminal { status, .. } = &ev else {
             unreachable!("prompt response always yields a terminal event");
         };
-        self.settle_foreground_subagents(step, status.item_status());
+        let terminal_status = *status;
+        self.settle_foreground_subagents(step, terminal_status.item_status());
+        if self.provider == RuntimeProvider::Agy
+            && terminal_status == TurnTerminalStatus::Interrupted
+        {
+            // agy force-cancels all its subagents and background tasks on `session/cancel`.
+            self.cancel_all_agy_background_work(step);
+        }
         self.retire_tools();
         step.push(ev);
         self.state.autonomous = false;
@@ -3644,6 +3660,22 @@ impl StructuredDriver for AcpDriver {
             self.state.pending_steer_ids.clear();
             self.on_prompt_response(&mut step, result, error);
         }
+        let open_cids: Vec<String> = self
+            .state
+            .subagents
+            .iter()
+            .filter(|(_, a)| a.status.is_open())
+            .map(|(cid, _)| cid.clone())
+            .collect();
+        for cid in open_cids {
+            self.finish_subagent_children(&mut step, &cid, TurnItemStatus::Interrupted);
+            if let Some(mut card) = self.state.subagents.remove(&cid) {
+                card.status = TurnItemStatus::Interrupted;
+                card.completed_at = Some(chrono::Utc::now());
+                step.push(DriverEvent::TurnItem(self.subagent_turn_item(&card)));
+            }
+        }
+        let had_bg = !self.state.bg_tasks.is_empty();
         self.retire_requests();
         self.state.tools.clear();
         self.state.retired_tool_ids.clear();
@@ -3653,6 +3685,9 @@ impl StructuredDriver for AcpDriver {
         self.state.swarm.clear();
         self.state.child_tools.clear();
         self.state.finished_bg_ids.clear();
+        self.state.pending_agy_links.clear();
+        self.state.early_bg_outputs.clear();
+        self.state.early_killed_bg_ids.clear();
         self.state.pending_steer_ids.clear();
         self.state.prompt_fallback = None;
         self.state.superseded_prompt_ids.clear();
@@ -3661,6 +3696,9 @@ impl StructuredDriver for AcpDriver {
         self.state.segment = None;
         self.state.closed_named.clear();
         self.state.sideband.on_turn_settled();
+        if had_bg {
+            step.push(DriverEvent::BackgroundTasks(Vec::new()));
+        }
         step
     }
 
@@ -3787,22 +3825,27 @@ impl StructuredDriver for AcpDriver {
             return step;
         };
         let has_open_subagent = self.state.subagents.values().any(|a| a.status.is_open());
+        let in_prompt = self.state.prompt_id.is_some() || self.state.queued.is_some();
         let actions = self.state.sideband.on_payload(
             self.provider,
             self.state.session_id.as_deref(),
             has_open_subagent,
+            in_prompt,
             prim,
         );
         if !ready_and_live {
             return step;
         }
-        if self.state.prompt_id.is_some() || self.state.queued.is_some() {
-            let child_actions: Vec<_> = actions
+        if in_prompt {
+            let allowed_actions: Vec<_> = actions
                 .into_iter()
-                .filter(|a| matches!(a, crate::acp_sideband::SidebandAction::ChildScope { .. }))
+                .filter(|a| {
+                    matches!(a, crate::acp_sideband::SidebandAction::ChildScope { .. })
+                        || a.is_metadata_only()
+                })
                 .collect();
-            if !child_actions.is_empty() {
-                self.apply_sideband_actions(&mut step, child_actions);
+            if !allowed_actions.is_empty() {
+                self.apply_sideband_actions(&mut step, allowed_actions);
             }
             return step;
         }

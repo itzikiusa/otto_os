@@ -8,7 +8,7 @@
 //! Otto's timeline and arms [`BurstFilter`] on the next `session/prompt` so any
 //! buffered stdout replay burst is absorbed without dropping new-turn output.
 
-mod agy;
+pub(crate) mod agy;
 pub(crate) mod burst;
 pub(crate) mod confinement;
 mod gemini;
@@ -40,6 +40,15 @@ const WARM_IDLE_AFTER_MS: u64 = 10_000;
 const COLD_IDLE_AFTER_MS: u64 = 60_000;
 const UNRESOLVED_BACKOFF_MS: u64 = 3_000;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgyActiveSubagent {
+    pub conversation_id: String,
+    pub role: Option<String>,
+    pub log_uri: Option<String>,
+    pub state: Option<String>,
+    pub state_detail: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SidebandAction {
     TurnStarted,
@@ -47,6 +56,30 @@ pub(crate) enum SidebandAction {
         sender: Option<String>,
         content: String,
     },
+    /// Metadata-only wakeup from a background subagent/task observed in the
+    /// parent transcript while a prompted or native-autonomous turn is active.
+    /// Settles the matching background task without opening a duplicate turn.
+    BackgroundWakeup {
+        sender: Option<String>,
+        content: String,
+    },
+    /// `agy` parent transcript reported `Created the following subagent: { ... }`.
+    SubagentLinked {
+        conversation_id: String,
+        role: Option<String>,
+        log_uri: Option<String>,
+    },
+    /// `agy` parent transcript reported `manage_subagents(Action="list")` JSON.
+    SubagentsSnapshot {
+        active: Vec<AgyActiveSubagent>,
+        observed_at_ms: Option<u64>,
+    },
+    /// `agy` parent transcript reported `Successfully killed ... Killed roles: ...`.
+    SubagentsKilled {
+        roles: Vec<String>,
+    },
+    /// `agy` parent transcript reported force-cancellation of all subagents/tasks.
+    BackgroundTasksCancelled,
     Thought {
         text: String,
         streaming: bool,
@@ -87,6 +120,19 @@ pub(crate) enum SidebandAction {
         parent_tool_id: Option<String>,
         inner: Box<SidebandAction>,
     },
+}
+
+impl SidebandAction {
+    pub(crate) fn is_metadata_only(&self) -> bool {
+        matches!(
+            self,
+            Self::BackgroundWakeup { .. }
+                | Self::SubagentLinked { .. }
+                | Self::SubagentsSnapshot { .. }
+                | Self::SubagentsKilled { .. }
+                | Self::BackgroundTasksCancelled
+        )
+    }
 }
 
 /// Some ACP packets include cache in the reported input. Respect a complete
@@ -273,7 +319,7 @@ impl AcpSideband {
         }
         let allow_dir_scan = now >= self.unresolved_until_ms;
         let source = self.source_for(provider, cwd, session_id, allow_dir_scan)?;
-        let mut interval = if poll_child_subagents && !idle_between_prompts {
+        let mut interval = if poll_child_subagents {
             POLL_FAST_INTERVAL
         } else {
             self.poll_interval_at(now)
@@ -468,8 +514,10 @@ impl AcpSideband {
         provider: RuntimeProvider,
         session_id: Option<&str>,
         include_child_subcalls: bool,
+        in_prompted_turn: bool,
         payload: SidebandPayload,
     ) -> Vec<SidebandAction> {
+        let agy_metadata_only = in_prompted_turn || self.native_autonomous_seen;
         let actions = match payload {
             SidebandPayload::Unresolved => {
                 if provider == RuntimeProvider::Gemini {
@@ -500,6 +548,7 @@ impl AcpSideband {
                         next_offset,
                         &bytes,
                         self.idle_since_ms,
+                        agy_metadata_only,
                         &mut self.mirrored,
                     )
                 }
@@ -537,7 +586,13 @@ impl AcpSideband {
             }
             SidebandPayload::Batch { primary, .. } => match primary {
                 Some(inner) => {
-                    return self.on_payload(provider, session_id, include_child_subcalls, *inner)
+                    return self.on_payload(
+                        provider,
+                        session_id,
+                        include_child_subcalls,
+                        in_prompted_turn,
+                        *inner,
+                    )
                 }
                 None => Vec::new(),
             },

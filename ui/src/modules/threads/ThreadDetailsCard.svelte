@@ -549,29 +549,37 @@
 </DetailsCard>
 
 {#snippet subagentLabel(r: SubagentRow)}
+      {@const elapsed = (r.word === 'Working' || r.word === 'Needs you') ? taskElapsed(r, nowMs) : null}
+      {@const step = (r.word === 'Working' || r.word === 'Needs you') ? r.task?.stepSummary : null}
       {#if r.provider && hasProviderIcon(r.provider)}
         <ProviderIcon provider={r.provider} size={14} />
       {:else}
         <Icon name="assistant" size={14} />
       {/if}
-      <span class="dc-label" dir="auto">{r.title}</span>
-      <span class="dc-word" data-word={r.word}>{r.word}</span>
-      {#if r.word === 'Working' || r.word === 'Needs you'}
-        <span class="dc-end mono">{taskElapsed(r, nowMs) ?? ''}</span>
-      {/if}
+      <span class="dc-sub-stack">
+        <span class="dc-label" dir="auto" title={r.title}>{r.title}</span>
+        <span class="dc-sub-meta">
+          <span class="dc-word" data-word={r.word}>{r.word}</span>
+          {#if elapsed}<span class="dc-sub-sep" aria-hidden="true">·</span><span class="mono">{elapsed}</span>{/if}
+          {#if step}<span class="dc-sub-sep" aria-hidden="true">·</span><span class="dc-step ellipsis" dir="auto" title={step}>{step}</span>{/if}
+        </span>
+      </span>
 {/snippet}
 
 {#snippet subagent(r: SubagentRow)}
-  <div class="dc-line" data-testid="details-subagent" data-word={r.word}>
-    {#if canOpenSubagent(r)}
-      <button type="button" class="dc-row dc-grow" title={`Open ${r.title}`} onclick={(e) => openSubagent(r, e)}>
-        {@render subagentLabel(r)}
-        <Icon name="chevronRight" size={12} />
-      </button>
-    {:else}
-      <div class="dc-row dc-grow dc-static" title={r.title}>{@render subagentLabel(r)}</div>
-    {/if}
-    {#if r.task && threadId && runtimeThreads.get(threadId)}<RuntimeTaskStop part="button" sessionId={threadId} task={r.task} />{/if}
+  <div class="dc-sub-wrap" data-testid="details-subagent" data-word={r.word}>
+    <div class="dc-line dc-sub-line">
+      {#if canOpenSubagent(r)}
+        <button type="button" class="dc-row dc-grow dc-sub-row" title={`Open ${r.title}`} onclick={(e) => openSubagent(r, e)}>
+          {@render subagentLabel(r)}
+          <Icon name="chevronRight" size={12} />
+        </button>
+      {:else}
+        <div class="dc-row dc-grow dc-static dc-sub-row" title={r.title}>{@render subagentLabel(r)}</div>
+      {/if}
+      {#if r.task && threadId && runtimeThreads.get(threadId)}<RuntimeTaskStop part="button" sessionId={threadId} task={r.task} />{/if}
+    </div>
+    {#if r.task && threadId && runtimeThreads.get(threadId)}<RuntimeTaskStop part="note" sessionId={threadId} task={r.task} />{/if}
   </div>
 {/snippet}
 
@@ -627,9 +635,46 @@
   .dc-del {
     color: var(--danger);
   }
+  .dc-sub-wrap {
+    display: flex;
+    flex-direction: column;
+    min-inline-size: 0;
+  }
+  .dc-sub-line {
+    gap: 4px;
+    padding-inline-end: 8px;
+  }
+  .dc-sub-row {
+    padding-block: 6px;
+  }
+  .dc-sub-stack {
+    flex: 1;
+    min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .dc-sub-meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-inline-size: 0;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .dc-sub-sep {
+    flex: none;
+    opacity: 0.6;
+  }
+  .dc-step {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
   .dc-word {
     flex: none;
-    font-size: var(--fs-s);
+    font-size: var(--fs-xs);
     color: var(--text-dim);
   }
   .dc-word[data-word='Needs you'] {

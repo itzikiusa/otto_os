@@ -56,3 +56,41 @@ test('swarm background work uses its board selection id until the member card lo
   const swarmCard = { ...card, tool_name: 'swarm' } as TurnItem;
   assert.deepEqual(nativeTaskRows([swarmCard], [worker]).map(({ id }) => id), ['card1']);
 });
+
+test('running agy subagent rows show step count and last tool instead of raw prompt', () => {
+  const runningWithSteps = {
+    id: 'agy-1',
+    type: 'subagent',
+    tool_name: 'invoke_subagent',
+    description: 'Browser Live CDP Engine Upgrader',
+    prompt: 'Very long multi-line prompt that should not masquerade as live progress',
+    status: 'running',
+    tool_uses: 14,
+    last_tool: 'Edit cdp.go',
+  } as TurnItem;
+  const runningNoSteps = {
+    id: 'agy-2',
+    type: 'subagent',
+    tool_name: 'invoke_subagent',
+    description: 'DB Explorer Upgrader',
+    prompt: 'Long prompt',
+    status: 'running',
+    tool_uses: 0,
+  } as TurnItem;
+  const stoppedCard = {
+    id: 'agy-3',
+    type: 'subagent',
+    tool_name: 'invoke_subagent',
+    description: 'Killed Worker',
+    status: 'cancelled',
+    tool_uses: 3,
+    last_tool: 'run_command',
+  } as TurnItem;
+  const rows = nativeTaskRows([runningWithSteps, runningNoSteps, stoppedCard], []);
+  assert.equal(rows[0].status, 'running');
+  assert.equal(rows[0].stepSummary, '14 steps · Edit cdp.go');
+  assert.equal(rows[1].status, 'running');
+  assert.equal(rows[1].stepSummary, null);
+  assert.equal(rows[2].status, 'stopped');
+  assert.equal(rows[2].stepSummary, '3 steps');
+});

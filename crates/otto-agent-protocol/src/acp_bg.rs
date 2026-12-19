@@ -14,6 +14,7 @@ use super::subagent::{
     BgTaskMeta,
 };
 use super::{command_text, AcpDriver, Tool};
+use crate::acp_sideband::agy::{parse_agy_killed_roles, parse_agy_subagents_list_output};
 use crate::acp_sideband::confinement::validate_task_log_candidate;
 use crate::driver::DriverStep;
 
@@ -65,7 +66,7 @@ impl AcpDriver {
         }
 
         if lower.contains("manage_subagents") {
-            self.note_manage_subagents(step, t.raw_input.as_ref());
+            self.note_manage_subagents(step, t.raw_input.as_ref(), &t.output);
             return;
         }
 
@@ -249,7 +250,20 @@ impl AcpDriver {
         )
     }
 
-    fn note_manage_subagents(&mut self, step: &mut DriverStep, raw_input: Option<&Value>) {
+    fn note_manage_subagents(
+        &mut self,
+        step: &mut DriverStep,
+        raw_input: Option<&Value>,
+        output: &str,
+    ) {
+        if let Some(active) = parse_agy_subagents_list_output(output) {
+            self.reconcile_agy_subagents_snapshot(step, active, None);
+        }
+        let killed_roles = parse_agy_killed_roles(output);
+        if !killed_roles.is_empty() {
+            self.settle_agy_subagents_by_roles(step, &killed_roles);
+        }
+
         let Some(v) = raw_input else { return };
         let action = v
             .get("Action")
@@ -299,7 +313,9 @@ impl AcpDriver {
                 ids.push(single.to_string());
             }
             for id in ids {
-                self.settle_bg_task(step, &id, TurnItemStatus::Cancelled, None, None);
+                if !self.settle_bg_task(step, &id, TurnItemStatus::Cancelled, None, None) {
+                    self.note_early_bg_kill(&id);
+                }
             }
         }
     }
