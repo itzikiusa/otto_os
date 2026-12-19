@@ -2,7 +2,7 @@ import { request, type FullConfig } from '@playwright/test';
 import { execFileSync, execSync, spawn } from 'node:child_process';
 import { orphanHolders } from './holders.ts';
 import { checkFixturePort } from './fixture-port.ts';
-import { fixtureAgentEnv } from './fixture-agent-env.ts';
+import { fixtureAgentEnv, fixtureDataParent } from './fixture-agent-env.ts';
 import { fileURLToPath } from 'node:url';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
@@ -57,7 +57,7 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
     // eslint-disable-next-line no-console
     console.warn(`[e2e] WARNING: ${leftovers.length} orphaned runtime-holder process(es) from an earlier run (pids ${leftovers.map((p) => p.pid).join(', ')}). They run agent CLIs until killed.`);
   }
-  const dataDir = mkdtempSync(join(tmpdir(), 'otto-e2e-'));
+  const dataDir = mkdtempSync(join(fixtureDataParent(tmpdir()), 'otto-e2e-'));
   // Harmless stand-ins for the agent CLIs, first on the test daemon's PATH.
   // Sessions launch providers by bare name, so without these a spec that opens
   // (or reviews through) a claude/codex session would start the user's REAL

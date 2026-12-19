@@ -1,7 +1,17 @@
 // A Playwright daemon must not inherit the invoking agent's account or live
 // Otto connection. Keep developer tools discoverable without making HOME a
 // real profile. The Rust launcher also pins built-ins to OTTO_E2E_AGENT_BIN.
-import { join } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { join, sep } from 'node:path';
+
+// Many shell fixtures open /tmp. The session guard rejects a directory that
+// contains HOME, and on Linux tmpdir() is usually /tmp itself. Keep the
+// daemon data and its sibling throwaway home together outside that tree.
+export function fixtureDataParent(temp: string): string {
+  const shell = realpathSync('/tmp');
+  const parent = realpathSync(temp);
+  return parent === shell || parent.startsWith(shell + sep) ? realpathSync('/var/tmp') : parent;
+}
 
 export function fixtureAgentEnv(
   home: string, fakeBin: string, parent: NodeJS.ProcessEnv = process.env,

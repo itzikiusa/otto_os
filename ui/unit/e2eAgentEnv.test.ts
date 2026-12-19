@@ -1,6 +1,22 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fixtureAgentEnv } from '../e2e/fixture-agent-env.ts';
+import { mkdtempSync, realpathSync, rmdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { fixtureAgentEnv, fixtureDataParent } from '../e2e/fixture-agent-env.ts';
+
+test('a Linux-style TMPDIR keeps the isolated daemon home outside the shell fixture cwd', () => {
+  const nested = mkdtempSync('/tmp/otto-e2e-parent-');
+  try {
+    const shell = realpathSync('/tmp');
+    for (const temp of ['/tmp', shell, nested]) {
+      const home = join(fixtureDataParent(temp), 'otto-e2e-test-home');
+      assert.ok(!home.startsWith(shell + '/'), home);
+    }
+    assert.equal(fixtureDataParent('/var/tmp'), realpathSync('/var/tmp'));
+  } finally {
+    rmdirSync(nested);
+  }
+});
 
 test('test agents get their own home and launcher even when Playwright runs inside an Otto agent', () => {
   const inherited = {
