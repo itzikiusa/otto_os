@@ -10,8 +10,15 @@ import { DB_PR_SPECS, DESKTOP_GATE_SPECS, MOBILE_GATE_SPECS, gateMatcher } from 
 // Defaults (slot 0) keep the normal single-run workflow working unchanged.
 
 const SLOT = process.env.OTTO_E2E_SLOT ?? '0';
+// Vite 8 rejects a second dev or preview server even on a separate port.
+// Leave the normal lock intact for non-slotted local runs.
+const SLOT_VITE_ARGS = process.env.OTTO_E2E_SLOT ? ' --bypass-lock' : '';
 const PW_PORT = process.env.OTTO_E2E_PW_PORT ?? '5173';
 const UI = process.env.OTTO_E2E_UI ?? `http://localhost:${PW_PORT}`;
+// With an embed-ui binary the daemon started by global-setup can also
+// serve the SPA. Plugin frames then have the same origin as in a browser
+// deployment, without adding test servers to the production framing policy.
+const EMBEDDED = UI === `http://127.0.0.1:${process.env.OTTO_E2E_PORT ?? '7799'}`;
 const STATE = `e2e/.auth-${SLOT}/state.json`;
 // CI's blocking functional job (ci.yml `e2e-functional`) sets this: the perf
 // specs belong to the perf-gates job (desktop-webkit, scaled budgets), so the
@@ -58,10 +65,10 @@ export default defineConfig({
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
   },
-  webServer: {
+  webServer: EMBEDDED ? undefined : {
     command: PREVIEW
-      ? `npx vite preview --port ${PW_PORT} --strictPort --host 127.0.0.1`
-      : `npm run dev -- --port ${PW_PORT} --strictPort`,
+      ? `npx vite preview --port ${PW_PORT} --strictPort --host 127.0.0.1${SLOT_VITE_ARGS}`
+      : `npm run dev -- --port ${PW_PORT} --strictPort${SLOT_VITE_ARGS}`,
     url: UI,
     reuseExistingServer: !process.env.CI,
     timeout: 90_000,
@@ -82,7 +89,7 @@ export default defineConfig({
     { name: 'android-phone-landscape', testIgnore: MOBILE_IGNORE, use: { ...devices['Pixel 7 landscape'], storageState: STATE } },
     { name: 'android-tablet-portrait', testIgnore: MOBILE_IGNORE, use: { ...devices['Galaxy Tab S4'], storageState: STATE } },
     { name: 'android-tablet-landscape', testIgnore: MOBILE_IGNORE, use: { ...devices['Galaxy Tab S4 landscape'], storageState: STATE } },
-    // Desktop BROWSER (non-Tauri): exercises the ≥1025px 3-pane shell (the
+    // Desktop browser exercises the ≥1025px 3-pane shell (the
     // remote-desktop path). testMatch restricts it to the desktop-* spec so the
     // mobile specs don't run at desktop width.
     {
@@ -97,7 +104,7 @@ export default defineConfig({
     // (long tasks, CDP heap) skip themselves here; see e2e/perf.ts.
     {
       name: 'desktop-webkit',
-      testMatch: /desktop-(?:.*perf.*|db-query-open|db-grid-range|ide-picker-reopen|ide-tree-changes|ide-phone-report|ide-tidy-preview|report-dates|security-multiroot-switch|security-failed-report-scope|security-root-reconcile|security-root-interrupt|security-workspace-scope|ticket-pr-states|security-sec17-selection|threads-mcp-reload|companion-budget|side-resize|help|help-discoverability|help-journeys|browser-files|browser-local-file-a11y|review-cross-surface|provenance-import|ticket-pr-stale-status|connection-targets|ci-edit|k8s-kubeconfig|forge-repo-states|i9-trail-offline|idle-prefetch|navigation-typing|security-sec7-final|security-sec17-history-states|security-sec18-final|home-height|home-briefing|home-timeline|home-integrated|workspace-tasks-b12|resume-b345|story-links|report-entry|settings-links|action-receipts|receipt-retry|security-sec10-trace-order|security-sec23|jenkins-receipt-recovery|review-routine-cost|review-lifecycle-map|review-bulk-concurrency|review-surface-alignment|security-sec9|security-sec45|security-sec67|security-sec810|security-sec1112|security-sec1314|security-sec1516|security-sec1718|security-u6|security-r23|security-r4|security-r5|entry-access|ux-cloud|f12-e9-data|daily-journey-evidence|daily-route-parity|ide-draft-continuity|load-recovery|phone-menus|review-counts-parity|fix-suggestion-lifecycle|forge-repo-selection|jira-followup-inert|ticket-pr-sync|review-trail-return|i9-return-lifecycle|review-build-back|remote-reopen|remote-interruption|mcp-code-mode|agent-ui-control|mcp-two-tabs|annotation-reopen|review-changed-reason|first-project-keyboard|first-session-keyboard|security-sec17-relaunch|companion-resume|companion-two-views|tray-late-read|jira-dev-retry|pr-status-refresh|thread-switch-draft|saved-freshness-switch|lint-import-accounting|import-explain|view-versions|workflow-recording|workflow-investigation|runtime-scope|memory-review|threads-working-set|dense-toolbars|layout-continuity|appearance-continuity|recent-performance|jenkins-saved-report|db-blob-json|artifact-search|idle-work|view-retention|edit-overlap|agent-checkpoints|attention-queue|session-identity|home-recent|git-branch-base|git-pane-width|git-commit-notice|api-review-ownership|api-response-copy|git-header-verbs|work-log|connection-selection|selection-inspector|unattended-budget|build-return|handoff-preview|shell-background|remote-pane|remote-client|remote-workspace-labels|remote-computers|terminal-park-redraw|terminal-links|ide-security-(?:ux|scale|policy|review-task)|agents-inbox|mcp-connection-help|workspace-first-use|session-lookup)\.spec\.ts/,
+      testMatch: /desktop-(?:.*perf.*|db-query-open|db-grid-range|ide-picker-reopen|ide-tree-changes|ide-phone-report|ide-tidy-preview|report-dates|security-multiroot-switch|security-failed-report-scope|security-root-reconcile|security-root-interrupt|security-workspace-scope|ticket-pr-states|security-sec17-selection|threads-(?:mcp-reload|files|history-return|client|reading|provider-switch|sync)|companion-budget|side-resize|help|help-discoverability|help-journeys|browser-files|browser-local-file-a11y|review-cross-surface|provenance-import|ticket-pr-stale-status|connection-targets|ci-edit|k8s-kubeconfig|forge-repo-states|i9-trail-offline|idle-prefetch|navigation-typing|security-sec7-final|security-sec17-history-states|security-sec18-final|home-height|home-briefing|home-timeline|home-integrated|workspace-tasks-b12|resume-b345|story-links|report-entry|settings-links|action-receipts|receipt-retry|security-sec10-trace-order|security-sec23|jenkins-receipt-recovery|review-routine-cost|review-lifecycle-map|review-bulk-concurrency|review-surface-alignment|security-sec9|security-sec45|security-sec67|security-sec810|security-sec1112|security-sec1314|security-sec1516|security-sec1718|security-u6|security-r23|security-r4|security-r5|entry-access|ux-cloud|f12-e9-data|daily-journey-evidence|daily-route-parity|ide-draft-continuity|load-recovery|phone-menus|review-counts-parity|fix-suggestion-lifecycle|forge-repo-selection|jira-followup-inert|ticket-pr-sync|review-trail-return|i9-return-lifecycle|review-build-back|remote-reopen|remote-interruption|mcp-code-mode|agent-ui-control|mcp-two-tabs|annotation-reopen|review-changed-reason|first-project-keyboard|first-session-keyboard|security-sec17-relaunch|companion-resume|companion-two-views|tray-late-read|jira-dev-retry|pr-status-refresh|thread-switch-draft|saved-freshness-switch|lint-import-accounting|import-explain|view-versions|workflow-recording|workflow-investigation|runtime-scope|memory-review|threads-working-set|dense-toolbars|layout-continuity|appearance-continuity|recent-performance|jenkins-saved-report|db-blob-json|artifact-search|idle-work|view-retention|edit-overlap|agent-checkpoints|attention-queue|session-identity|home-recent|git-branch-base|git-pane-width|git-commit-notice|api-review-ownership|api-response-copy|git-header-verbs|work-log|connection-selection|selection-inspector|unattended-budget|build-return|handoff-preview|shell-background|remote-pane|remote-client|remote-workspace-labels|remote-computers|terminal-park-redraw|terminal-links|ide-security-(?:ux|scale|policy|review-task)|agents-inbox|mcp-connection-help|workspace-first-use|session-lookup)\.spec\.ts/,
       // No service worker: once sw.js claims the page, WebKit's fetches go
       // through it and `page.route` mocks (most perf fixtures) never fire.
       use: {

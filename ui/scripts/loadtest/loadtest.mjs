@@ -691,7 +691,7 @@ async function main() {
       await scaleTo(env, LEAK_N);
       await uiState(B, 'tiled', { ...env, label: 'churn-p1' });
       await holdPhase(B, 45, { phase: 'p1-main-tiled', n: LEAK_N, state: 'tiled' });
-      // (c) a pop-out window (?popout=1 + __OTTO_WIN__, what the Tauri shell injects) on session 1
+      // (c) a pop-out window (?popout=1 + __OTTO_WIN__, what the Rune shell injects) on session 1
       const pop = await B.context.newPage();
       await pop.addInitScript(() => {
         window.__OTTO_WIN__ = 'popout-loadtest';

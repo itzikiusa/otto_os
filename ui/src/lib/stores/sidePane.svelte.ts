@@ -24,7 +24,8 @@ import { winKey } from '../win';
 import { lsGet, lsSet } from '../storage';
 import { moduleLabel } from '../sidebar';
 import { openExternal } from '../external';
-import { ui, isTauri } from './ui.svelte';
+import { modalKeyVerdict } from '../keys';
+import { ui, isDesktopApp } from './ui.svelte';
 import type { MenuItem } from '../contextmenu.svelte';
 import {
   SIDE_NS,
@@ -87,6 +88,7 @@ class SidePaneStore {
   private transportReady: Promise<void> = Promise.resolve();
 
   private frame: HTMLIFrameElement | null = null;
+  private guestOverlayOpen = false;
   private focusOnReady = false;
   private readyTimer: ReturnType<typeof setTimeout> | null = null;
   private leavePending = false;
@@ -222,8 +224,8 @@ class SidePaneStore {
     const id = `leave-${++this.leaveReqSeq}-${Date.now()}`;
     try {
       const [{ getCurrentWebview }, { emitTo }] = await Promise.all([
-        import('@tauri-apps/api/webview'),
-        import('@tauri-apps/api/event'),
+        import('#desktop/webview'),
+        import('#desktop/event'),
       ]);
       const view = getCurrentWebview();
       return await new Promise<boolean>((resolve) => {
@@ -309,6 +311,7 @@ class SidePaneStore {
   }
 
   private clearPane(): void {
+    this.guestOverlayOpen = false;
     this.route = null;
     this.placement = 'trailing';
     this.commands = [];
@@ -473,12 +476,12 @@ class SidePaneStore {
 
   /** Tell the pane which module the main pane shows, and whether its top
    *  row sits under the traffic lights (it leads and the sidebar is the
-   *  narrow Rail — Tauri only). */
+   *  narrow Rail — Rune only). */
   postHost(): void {
     this.post({
       type: 'host',
       primary: this.primaryKey,
-      padTraffic: isTauri && !this.detached && this.placement === 'leading' && !ui.railExpanded,
+      padTraffic: isDesktopApp && !this.detached && this.placement === 'leading' && !ui.railExpanded,
     });
   }
 
@@ -512,9 +515,13 @@ class SidePaneStore {
     const focused = this.retained
       ? nativeSideFocused(this.focused, document.hasFocus())
       : this.focused || (this.frame !== null && document.activeElement === this.frame);
+    if (focused && modalKeyVerdict(id, this.guestOverlayOpen) === 'drop') return true;
     const target = sideMenuTarget(id, focused, this.key);
     if (target === 'main') return false;
-    if (target === 'close-pane') this.close();
+    // A ready guest owns its top sheet and any page-specific ⌘W handler.
+    // Its menu bridge requests 'close' when neither one claims the chord.
+    // Keep the direct close path for a pane that failed to load.
+    if (target === 'close-pane' && this.status !== 'ready') this.close();
     else this.post({ type: 'menu', id });
     return true;
   }
@@ -550,8 +557,9 @@ class SidePaneStore {
           break;
         }
         case 'route':
+          this.guestOverlayOpen = msg.overlayOpen === true;
           // The pane navigated itself: remember it (a reload restores it).
-          if (this.route !== null && restorableRoute(msg.route) && paneKey(msg.route) !== this.primaryKey) {
+          if (this.route !== msg.route && restorableRoute(msg.route) && paneKey(msg.route) !== this.primaryKey) {
             this.route = msg.route;
             this.persist();
           }

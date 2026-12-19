@@ -96,6 +96,34 @@ async function paneReady(page: Page, id: string): Promise<void> {
   await page.waitForTimeout(500); // ui-guards: allow — let the open settle before the idle window
 }
 
+test('an empty workspace never opens or registers the newest foreign thread on reload', async ({ page }) => {
+  const empty = await ctx.post(base + '/api/v1/workspaces', { data: { name: 'Empty workspace', root_path: dir } });
+  expect(empty.ok(), await empty.text()).toBeTruthy();
+  const id = (await empty.json()).id as string;
+  const foreign = await thread(wsB, 'Newest unrelated task');
+  await page.addInitScript(workspace => {
+    sessionStorage.setItem('thread-reads-init', '1');
+    localStorage.setItem('otto_workspace', workspace);
+    localStorage.setItem('otto_nav_all_ws', '1');
+    localStorage.setItem('otto_firstrun_dismissed', '1');
+  }, id);
+  const reads: string[] = [];
+  page.on('request', r => {
+    const path = new URL(r.url()).pathname;
+    if (path.endsWith('/runtime-sessions/' + foreign + '/events') || path.endsWith('/workspaces/' + wsB + '/repos/detect')) reads.push(path);
+  });
+  await page.goto('/#/threads/new');
+  await expect(page.getByTestId('new-thread-stage')).toBeVisible();
+  await page.reload();
+  const row = page.getByTestId('thread-row-' + foreign);
+  await expect(row).toBeVisible();
+  await expect(page.getByTestId('new-thread-stage')).toBeVisible();
+  expect(reads).toEqual([]);
+  await row.click();
+  await expect(page.getByTestId('runtime-thread-' + foreign)).toBeVisible();
+  await expect.poll(() => reads.some(path => path.endsWith('/events'))).toBe(true);
+});
+
 test('an Agents chat pane reads its thread once — a lone tab, split, tiled, restored', async ({ page }) => {
   const id = await thread(wsA, 'Nesta chat');
   const hits = readsOf(page, id);

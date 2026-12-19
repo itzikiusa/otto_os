@@ -4,7 +4,7 @@ import { apiCtx, seedWorkspace } from './seed';
 // Regression net for the Agents redesign (the owner's daily driver): six
 // sessions started, tiled from the inbox, switched tabs ⇄ tiled ⇄ free layout,
 // and all of them found again after a reload. The keyboard shortcuts (⌃1–⌃9,
-// ⌘T) are unchanged. (Pop-out windows are Tauri-only; a daemon restart is
+// ⌘T) are unchanged. (Pop-out windows are Rune-only; a daemon restart is
 // covered by the daemon's own session re-adoption tests, not this shared harness.)
 
 let ctx: APIRequestContext;

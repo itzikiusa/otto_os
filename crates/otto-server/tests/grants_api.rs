@@ -326,6 +326,53 @@ async fn capabilities_reflects_grant() {
     );
 }
 
+#[tokio::test]
+async fn plugin_and_feature_can_share_a_name_without_sharing_grants() {
+    let pool = mk_pool().await;
+    let member = seed_user(&pool, "studio_member", false).await;
+    let repo = GrantsRepo::new(pool.clone());
+    repo.set_grants(&member.id, &[(Feature::Design, Capability::Edit)])
+        .await
+        .unwrap();
+    let plugins = PluginsRepo::new(pool.clone());
+    for slug in ["design", "git", "activity"] {
+        plugins
+            .upsert(otto_state::NewPlugin {
+                slug: slug.into(),
+                name: slug.into(),
+                icon: "box".into(),
+                version: "1".into(),
+                description: String::new(),
+                source: "fixture".into(),
+                exec: vec!["/usr/bin/false".into()],
+                ui_dir: None,
+                health: "/health".into(),
+                token: format!("fixture-{slug}"),
+            })
+            .await
+            .unwrap();
+    }
+    repo.set_plugin_grants(
+        &member.id,
+        &[
+            ("git".into(), Capability::View),
+            ("activity".into(), Capability::Edit),
+        ],
+    )
+    .await
+    .unwrap();
+    let app = build_app(pool, member);
+    let (status, body) = do_req(&app, Method::GET, "/api/v1/auth/capabilities", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["capabilities"]["design"], "edit");
+    assert_eq!(body["capabilities"]["git"], "none");
+    assert_eq!(body["capabilities"]["activity"], "edit", "legacy alias");
+    assert_eq!(
+        body["plugin_capabilities"],
+        serde_json::json!({"design": "none", "git": "view", "activity": "edit"})
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Root ⇒ all features are "admin" in /auth/capabilities.
 // ---------------------------------------------------------------------------

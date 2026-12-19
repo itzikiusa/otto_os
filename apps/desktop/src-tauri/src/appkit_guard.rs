@@ -10,17 +10,15 @@
 //! a mouse-entered event reaches a tracking area whose remote view it already
 //! tore down.
 //!
-//! A plain Cocoa app survives that: `-[NSApplication run]` reports the
-//! exception and keeps going. Under tao the exception unwinds into tao's
-//! `extern "C" send_event` override, which cannot unwind, so Rust aborts the
-//! whole app.
+//! An exception that escapes into a non-unwinding Rust callback can
+//! abort the desktop process. Keep it inside the Objective-C dispatch.
 //!
 //! - [`disable_writing_tools_affordance`] removes the trigger: the controller's
 //!   eligibility class methods answer NO in this process, so the affordance
 //!   never shows in Otto. Writing Tools stays in the Edit/context menus.
 //! - [`install_exception_guard`] is the net for anything else AppKit throws:
-//!   the superclass `sendEvent:` implementations tao calls into are wrapped in
-//!   an Objective-C `@try`, so an exception is caught below tao's frame, logged
+//!   the AppKit `sendEvent:` implementations are wrapped in
+//!   an Objective-C `@try`, so an exception is caught before reaching Rust, logged
 //!   to `desktop-panic.log`, and only that event is dropped.
 //!
 //! Both are no-ops when the class or selector is missing (older/newer macOS).

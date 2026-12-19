@@ -62,10 +62,28 @@
 
   const wsId = $derived(ws.currentId);
 
-  // The agent CLIs this feature can materialize into. The backend only knows how
-  // to write a context bundle for these three (anything else is skipped), so the
-  // set is a genuine capability limit — NOT the full provider registry.
-  const MATERIALIZE_PROVIDERS = ['claude', 'codex', 'agy'] as const;
+  // Matches otto_context::materialize::delivers_context. Gemini and Muse
+  // instead have a separate opt-in for curated background text in Threads.
+  const MATERIALIZE_PROVIDERS = ['claude', 'codex', 'agy', 'grok', 'opencode', 'pi'] as const;
+  const threadProviders = [['gemini', 'Gemini'], ['muse', 'Muse']] as const;
+  function setThreadContext(provider: 'gemini' | 'muse', enabled: boolean) {
+    if (!cfg) return;
+    const next = new Set(cfg.thread_context_providers ?? []);
+    if (enabled) next.add(provider);
+    else next.delete(provider);
+    cfg.thread_context_providers = [...next].sort();
+  }
+
+  function sharedText(c: WorkspaceContextConfig) {
+    return [
+      ['Goal', c.goal_md],
+      ['Shared instructions', c.extra_context_md],
+      ['Workspace memory', c.memory_md],
+      ['Decisions', c.decisions_md],
+      ['References', lines(references).join('\n')],
+      ['Artifacts', lines(artifacts).join('\n')],
+    ].filter(([, text]) => text.trim());
+  }
 
   // Which provider the dry-run preview targets. Seed from the configured default
   // agent, constrained to the materializable set (fall back to the first one).
@@ -121,6 +139,7 @@
       artifacts: lines(artifacts),
       include_memory: !!c.include_memory,
       include_repo_map: !!c.include_repo_map,
+      thread_context_providers: [...(c.thread_context_providers ?? [])].sort(),
     });
   }
   let savedKey = $state('');
@@ -232,6 +251,7 @@
         goal_md: current.goal_md, memory_md: current.memory_md, decisions_md: current.decisions_md,
         references: lines(references), artifacts: lines(artifacts), context_version: current.context_version,
         include_memory: current.include_memory, include_repo_map: current.include_repo_map ?? false,
+        thread_context_providers: current.thread_context_providers ?? [],
       };
       const saved = await contextApi.updateWorkspaceContext(id, body);
       if (request !== generation || wsId !== id) return;
@@ -299,7 +319,7 @@
   </PageHeader>
   <PageBody width="readable" onrefresh={wsId && !dirty && !loading && !saving ? () => load(wsId!) : undefined}>
   <WorkspaceScope />
-  <SectionIntro>Workspace goals, instructions, memory and references apply across agent providers when sessions start or restart.</SectionIntro>
+  <SectionIntro>Choose the context agents receive in this workspace. Gemini and Muse have separate sharing controls for Threads.</SectionIntro>
 
   <div class="form-note" role="status">
     {#if wsId && cfg}
@@ -458,6 +478,32 @@
           onchange={(v) => { if (cfg) cfg.include_repo_map = v; }}
         />
       </SettingsGroup>
+
+      <SettingsGroup title="Share workspace text in Threads" testid="context-thread-sharing">
+        <div class="field">
+          <span class="hint">This setting applies to everyone in the workspace. Each selected provider gets the saved text with the first message after a new conversation, fresh start or provider switch. Slash commands, files and automatic memories are excluded.</span>
+          <details>
+            <summary>Review text to share</summary>
+            {#each sharedText(cfg) as [label, text] (label)}
+              <p class="context-label">{label}</p>
+              <p class="context-value" dir="auto">{text}</p>
+            {:else}
+              <p class="hint">This workspace has no saved or draft text to share yet.</p>
+            {/each}
+          </details>
+        </div>
+        {#each threadProviders as [provider, name] (provider)}
+          <SettingToggle
+            label={`Share with ${name}`}
+            checked={!!cfg.thread_context_providers?.includes(provider)}
+            testid={`context-thread-${provider}`}
+            onchange={(v) => setThreadContext(provider, v)}
+          />
+        {/each}
+        {#snippet footer()}
+          <p class="card-info dim">Save to apply changes. Turning sharing off leaves past messages in the provider’s history.</p>
+        {/snippet}
+      </SettingsGroup>
     </fieldset>
 
     <!-- Materialize -->
@@ -474,7 +520,7 @@
           </button>
         {/each}
         {#if providers.length === 0}
-          <span class="dim">No supported agent CLIs are enabled (claude, codex or agy).</span>
+          <span class="dim">No enabled agent supports context files.</span>
         {/if}
       </div>
       {#snippet footer()}
@@ -625,6 +671,22 @@
   .hint {
     font-size: var(--fs-xs);
     color: var(--text-dim);
+  }
+  summary {
+    cursor: pointer;
+    font-size: var(--fs-s);
+    color: var(--accent-text);
+  }
+  .context-label {
+    margin-block: var(--sp-3) var(--sp-1);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+  }
+  .context-value {
+    margin: 0;
+    font-size: var(--fs-s);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   textarea {
     resize: vertical;

@@ -26,7 +26,7 @@
   import { STUDIOS, studioInfo } from './model';
   import { library } from './library.svelte';
   import { NO_FILTERS, type GridScope } from './designGrid';
-  import { openStoryInProduct } from './nav';
+  import { canOpenProduct, openStoryInProduct } from './nav';
   import { untrack } from 'svelte';
 
   interface Props {
@@ -138,7 +138,7 @@
       <button class="btn small" data-overflow="-2" data-icon="archive" onclick={archiveProject}>Archive…</button>
       <button class="btn small" data-overflow="-1" data-icon="edit" onclick={renameProject}>Rename…</button>
     {/if}
-    {#if scope.kind === 'story'}
+    {#if scope.kind === 'story' && canOpenProduct()}
       <button class="btn small" data-icon="external" onclick={() => openStoryInProduct(scope.id)}><Icon name="external" size={12} /> Open in Product</button>
     {/if}
     {#if canEdit && count}

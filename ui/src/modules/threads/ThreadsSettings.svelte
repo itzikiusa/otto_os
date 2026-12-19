@@ -162,6 +162,13 @@
   }
 </script>
 
+{#snippet toggle(id: string, label: string, hint: string, on: boolean, set: (v: boolean) => void)}
+  <label class="tg">
+    <input type="checkbox" checked={on} onchange={(e) => set(e.currentTarget.checked)} data-testid={id} aria-describedby="{id}-hint" />
+    <span class="tg-text"><span class="tg-label">{label}</span><span class="tg-hint" id="{id}-hint">{hint}</span></span>
+  </label>
+{/snippet}
+
 <div class="settings-section" data-testid="settings-threads">
   <PageHeader title={sectionLabel('threads')} subtitle="How Threads behaves on this device" />
   <PageBody width="readable">
@@ -221,14 +228,12 @@
     <p class="hint-line">Where a subagent’s thread opens when you pick it from its parent. A phone always opens it full screen.</p>
     {/if}
 
+    <div class="toggle-block">
+      {@render toggle('threads-pref-delegation', 'Include subagent instructions', 'On the first message in a new or fresh conversation, tell the agent how to delegate through Otto. Turn this off to compare with the terminal. Tools, permissions and shared workspace context stay the same.', threadPrefs.delegationInstructions, (v) => threadPrefs.setDelegationInstructions(v))}
+    </div>
+
     <div class="section-title">Layout</div>
     <div class="toggle-block">
-      {#snippet toggle(id: string, label: string, hint: string, on: boolean, set: (v: boolean) => void)}
-        <label class="tg">
-          <input type="checkbox" checked={on} onchange={(e) => set(e.currentTarget.checked)} data-testid={id} aria-describedby="{id}-hint" />
-          <span class="tg-text"><span class="tg-label">{label}</span><span class="tg-hint" id="{id}-hint">{hint}</span></span>
-        </label>
-      {/snippet}
       {@render toggle('threads-pref-group', 'Group the sidebar by project', 'Folders per project instead of one inbox of every thread.', threads.groupByProject, (v) => threads.setGroupByProject(v))}
       {@render toggle('threads-pref-card', 'Show the thread details card', 'The card beside the conversation with the thread’s folder, branch, changes and agents, where there is room. It always heads the right panel.', threadsChrome.cardVisible, (v) => { if (v !== threadsChrome.cardVisible) threadsChrome.toggleCard(); })}
     </div>

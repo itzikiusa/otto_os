@@ -57,7 +57,14 @@ test.beforeEach(async ({ page }, info) => {
 });
 
 const hash = (page: Page) => page.evaluate(() => location.hash);
-const navTo = (page: Page, id: string) => page.locator(`:is(.nav-item, .rail-btn)[data-nav-id="${id}"]:visible`).first().click();
+async function navTo(page: Page, id: string) {
+  // Threads collapses the navigator when it mounts. After reload a click
+  // can otherwise latch onto the outgoing button as it becomes hidden.
+  if (id === 'agents' && (await hash(page)).startsWith('#/threads')) {
+    await expect(page.getByTestId('threads-page')).toBeVisible();
+  }
+  await page.locator(`:is(.nav-item, .rail-btn)[data-nav-id="${id}"]:visible`).first().click();
+}
 const openToast = (page: Page) => page.getByText(/Couldn’t open this (thread|session)/);
 /** Where routes, Threads panes and Agents tabs/panes are remembered. */
 const memory = (page: Page) =>

@@ -384,8 +384,7 @@ export async function awsDownloadBlob(
   return { blob: new Blob(chunks, { type: contentType }), filename, contentType };
 }
 
-/** Hand a Blob to the browser as a file download (`<a download>`). Works in the
- *  Tauri WKWebView too (the shell routes the download to ~/Downloads). */
-export function saveBlob(blob: Blob, filename: string): void {
-  downloadBlob(blob, filename);
+/** Use the desktop Save sheet or hand the download to the browser. */
+export function saveBlob(blob: Blob, filename: string, signal?: AbortSignal): Promise<boolean> {
+  return downloadBlob(blob, filename, signal);
 }

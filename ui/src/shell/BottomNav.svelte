@@ -39,9 +39,7 @@
   const PRIMARY_COUNT = 4;
 
   const pluginEntries = $derived(
-    plugins.list
-      .filter((p) => auth.canPlugin(p.slug, 'view'))
-      .map((p) => ({ id: `plugin/${p.slug}`, icon: p.icon, label: p.name })),
+    plugins.navigation((slug) => auth.canPlugin(slug, 'view')),
   );
   const light = $derived(lightMode.active);
   // Flattened section by section, so the bar's order matches the sidebar's —

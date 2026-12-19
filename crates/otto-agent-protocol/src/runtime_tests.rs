@@ -614,12 +614,15 @@ async fn holder_checkpoint_throttles_streaming_deltas_and_flushes_immediately_on
         st.epoch = 1;
         st.turn = Some(super::ActiveTurn {
             id: "t-held".into(),
+            client_terminal_waits: 0,
             origin: otto_core::agent_runtime::TurnOrigin::User,
             interrupting: false,
-            stalled: false,
+            stalled_after: None,
         });
         st.proc = Some(super::Proc {
             epoch: 1,
+            handshake_pending: false,
+            recovering: false,
             request_ids: super::RequestIds::new(),
             pid: 99_999,
             transport: super::ProcTransport::Held {
@@ -1055,6 +1058,82 @@ async fn dormant_thread() -> (
     (dir, host, rt, s)
 }
 
+/// A two-hour turn can pause for six minutes. A working tool gets longer
+/// and only actual output restarts its inactivity allowance.
+#[tokio::test]
+async fn long_turn_watchdog_distinguishes_output_from_terminal_polling() {
+    use super::{apply_step, stall_deadline};
+    use crate::driver::ClientOp;
+    use std::time::Instant;
+
+    let (_dir, _host, rt, session) = dormant_thread().await;
+    let live = rt.live(&session.id).await.unwrap();
+    let mut st = live.lock();
+    super::open_agent_turn(&rt.inner, &live, &mut st, "build".into());
+    st.proj.turns.get_mut("build").unwrap().started_at =
+        Some(Utc::now() - chrono::TimeDelta::hours(2));
+    let cfg = &rt.inner.config;
+    let six_minutes = Duration::from_secs(6 * 60);
+    let ordinary = Duration::from_secs(15 * 60);
+    let tool = Duration::from_secs(45 * 60);
+    let start = Instant::now();
+    st.last_activity = start;
+    assert!(!super::mark_stalled(&mut st, cfg, start + six_minutes));
+    assert!(stall_deadline(&st, cfg).unwrap() > start + six_minutes);
+    assert_eq!(stall_deadline(&st, cfg), Some(start + ordinary));
+
+    let mut step = DriverStep::default();
+    step.push(DriverEvent::TurnItem(item(
+        "command".into(),
+        TurnItemStatus::Running,
+        None,
+        TurnItemKind::CommandExecution {
+            input: "build".into(),
+            output: None,
+            exit_code: None,
+        },
+    )));
+    apply_step(&rt.inner, &live, &mut st, step);
+    // Exercise an unchanged terminal/output read without touching a real
+    // provider. No process is attached to this synthetic turn.
+    let last_chunk = Instant::now() - Duration::from_secs(10);
+    st.last_activity = last_chunk;
+    assert_eq!(stall_deadline(&st, cfg), Some(last_chunk + tool));
+    let mut poll = DriverStep::default();
+    poll.push(DriverEvent::ClientCall {
+        id: "poll".into(),
+        op: ClientOp::TerminalOutput {
+            terminal_id: "t1".into(),
+        },
+    });
+    apply_step(&rt.inner, &live, &mut st, poll);
+    assert_eq!(stall_deadline(&st, cfg), Some(last_chunk + tool));
+
+    let mut output = DriverStep::default();
+    output.push(DriverEvent::CommandOutput {
+        item_id: "command".into(),
+        chunk: "compiled".into(),
+    });
+    apply_step(&rt.inner, &live, &mut st, output);
+    assert!(st.last_activity > last_chunk);
+    assert_eq!(stall_deadline(&st, cfg), Some(st.last_activity + tool));
+    let last = st.last_activity;
+    assert!(!super::mark_stalled(&mut st, cfg, last + ordinary));
+    assert!(super::mark_stalled(&mut st, cfg, last + tool));
+    super::finish_turn(
+        &rt.inner,
+        &live,
+        &mut st,
+        TurnTerminalStatus::Interrupted,
+        None,
+        None,
+    );
+    assert!(matches!(
+        &st.proj.items["build:stalled"].kind,
+        TurnItemKind::SystemNotice { message, .. } if message.contains("45 min")
+    ));
+}
+
 async fn wait_terminals(host: &LibTestHost, n: usize) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while host
@@ -1191,9 +1270,10 @@ async fn the_sweep_keeps_threads_still_in_use() {
         ("a running turn", |st| {
             st.turn = Some(super::ActiveTurn {
                 id: "t".into(),
+                client_terminal_waits: 0,
                 origin: TurnOrigin::User,
                 interrupting: false,
-                stalled: false,
+                stalled_after: None,
             });
         }),
         ("a starting turn", |st| st.starting = 1),

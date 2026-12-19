@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Locator } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 import { expectNoHorizontalOverflow } from './helpers';
 import { setupFileThread } from './threadFilesFixture';
@@ -10,6 +10,16 @@ test.beforeAll(async () => {
   workspaceId = await seedWorkspace(ctx, base, 'Files WS');
   await ctx.dispose();
 });
+
+// CodeMirror initially paints estimated line heights. Let it measure
+// the visible viewport before simulating the reader's first scroll.
+async function scrollSource(scroller: Locator, top: number): Promise<void> {
+  await expect(scroller).toBeVisible();
+  await scroller.evaluate(async (el, y) => {
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    el.scrollTop = y;
+  }, top);
+}
 
 test('the project folder picker can be cancelled and used with the keyboard', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 820 });
@@ -74,7 +84,7 @@ for (const phone of [false, true]) {
     expect((await panel.boundingBox())!.width).toBeCloseTo(initial.width, 2);
     if (!phone) {
       const scroller = files.locator('.cm-scroller');
-      await scroller.evaluate((el) => el.scrollTop = 2200);
+      await scrollSource(scroller, 2200);
       await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeGreaterThan(2100);
       await page.locator('a.file-ref', { hasText: 'results/notes.md' }).last().click();
       await expect(files.getByRole('heading', { name: 'Design notes' })).toBeVisible();
@@ -129,6 +139,79 @@ test('keyboard navigation through the project tree keeps the pinned report and r
   await expect(link).toBeFocused();
 });
 
+test('file tree reports incomplete folders, including when their files are filtered out', async ({ page }) => {
+  await page.setViewportSize({ width: 1540, height: 920 });
+  await page.route('**/api/v1/fs/browse?*', r => {
+    const path = new URL(r.request().url()).searchParams.get('path')!;
+    const name = path.split('/').at(-1);
+    const nested = name === 'results' || name === 'legacy';
+    const entries = Array.from({ length: name === 'results' ? 1 : 5000 }, (_, i) => {
+      const file = !nested && i < 2 ? ['results', 'legacy'][i] : `note-${i}.md`;
+      return { path: `${path}/${file}`, name: file, is_dir: !nested && i < 2, is_git_repo: false };
+    });
+    return r.fulfill({ json: {
+      path, parent: nested ? '/tmp/harbor' : '/tmp', is_git_repo: false, entries,
+      ...(name === 'legacy' ? {} : { truncated: nested }),
+    } });
+  });
+  await setupFileThread(page, workspaceId, false);
+  await page.locator('a.file-ref', { hasText: 'results/out.html' }).last().press('Enter');
+  const files = page.getByTestId('inspector-files-tab');
+  await files.getByRole('button', { name: 'Browse files' }).press('Enter');
+  const results = files.getByRole('treeitem', { name: 'results', exact: true });
+  await expect(results).toBeVisible();
+  const warning = files.getByTestId('file-tree-limit');
+  await expect(warning).toBeHidden(); // 5,000 and explicitly complete
+  await results.press('ArrowRight');
+  await expect(warning).toContainText('results');
+  const filter = files.getByRole('textbox', { name: 'Filter files' });
+  await filter.fill('missing');
+  await expect(files.getByText(/No loaded files match/)).toBeVisible();
+  await expect(warning).toContainText('results');
+  await filter.fill('');
+  await results.press('ArrowLeft');
+  await expect(warning).toBeHidden();
+  await files.getByRole('treeitem', { name: 'legacy', exact: true }).press('ArrowRight');
+  await expect(warning).toContainText('legacy');
+  await expectNoHorizontalOverflow(page);
+});
+
+test('filters an expanded partial directory on the host, opens the match and restores its rows', async ({ page }) => {
+  await page.setViewportSize({ width: 1540, height: 920 });
+  const queries: string[] = [];
+  await page.route('**/api/v1/fs/browse?*', r => {
+    const params = new URL(r.request().url()).searchParams;
+    const path = params.get('path')!;
+    const nested = path.endsWith('/results');
+    const query = params.get('name_filter');
+    if (query) queries.push(`${path}:${query}`);
+    const names = !nested ? ['results'] : query === 'notes' ? ['notes.md'] : ['first.md'];
+    const entries = names.map(name => ({ name, is_dir: !nested, path: `${path}/${name}`, is_git_repo: false }));
+    return r.fulfill({ json: { path, parent: '/tmp', entries, is_git_repo: false, truncated: nested && !query } });
+  });
+  await setupFileThread(page, workspaceId, false);
+  await page.locator('a.file-ref', { hasText: 'results/out.html' }).last().press('Enter');
+  const files = page.getByTestId('inspector-files-tab');
+  await files.getByRole('button', { name: 'Browse files' }).press('Enter');
+  await files.getByRole('treeitem', { name: 'results', exact: true }).press('ArrowRight');
+  await expect(files.getByTestId('file-tree-limit')).toContainText('results');
+  const filter = files.getByRole('textbox', { name: 'Filter files' });
+  await filter.fill('NOTES');
+  const match = files.getByRole('treeitem', { name: 'notes.md' });
+  await expect(match).toBeVisible();
+  // The host searched beyond the loaded results. The local row count
+  // is not a valid total even when the top-level listing was complete.
+  await expect(files.locator('.ft-match-cnt')).toHaveText('1');
+  await expect(files.getByTestId('file-tree-limit')).toBeHidden();
+  await match.click();
+  await expect(files.getByRole('heading', { name: 'Design notes' })).toBeVisible();
+  await filter.clear();
+  await expect(files.getByRole('treeitem', { name: 'first.md' })).toBeVisible();
+  await expect(match).toHaveCount(0);
+  expect(queries).toHaveLength(1);
+  expect(queries[0]).toMatch(/\/results:notes$/);
+});
+
 test('inserting a report reference replaces the selection and returns to the same composer', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await setupFileThread(page, workspaceId, true);
@@ -142,6 +225,9 @@ test('inserting a report reference replaces the selection and returns to the sam
   await expect(panel).toBeHidden();
   await expect(draft).toBeFocused();
   await expect(draft).toHaveValue('בדיקה 👩‍💻 @results/out.html ');
+  const chip = page.getByTestId('runtime-context-chips').getByRole('button', { name: 'View context @results/out.html' });
+  await chip.click();
+  await expect(page.getByRole('dialog')).toContainText('File path: /tmp/harbor/results/out.html');
 });
 
 test('the Side panel button and shortcut return to the same thread file and line', async ({ page }) => {
@@ -164,8 +250,7 @@ test('the Side panel button and shortcut return to the same thread file and line
   await expect(page.getByTestId('threads-inspector-close')).toHaveCount(0);
   expect((await toggle.boundingBox())!.x).toBeCloseTo(home.x, 0);
   await files.getByRole('button', { name: 'Source' }).click();
-  await expect(scroller).toBeVisible();
-  await scroller.evaluate(el => el.scrollTop = 2200);
+  await scrollSource(scroller, 2200);
   await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeCloseTo(2200, 0);
   for (const flip of [() => toggle.click(), () => page.keyboard.press('Meta+j')]) {
     await flip();
@@ -187,6 +272,37 @@ test('the Side panel button and shortcut return to the same thread file and line
   await page.evaluate(() => { location.hash = '#/home'; });
   await expect(page.locator('.rpanel')).toBeVisible();
   await expect(page.getByTestId('rpanel-tab-files')).toHaveAttribute('aria-selected', 'true');
+});
+
+test('a source remounted behind the compact file tree returns to the same line', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => localStorage.setItem('otto_threads_chrome_v1', JSON.stringify({ surfaces: ['files', 'flow'] })));
+  await page.route('**/api/v1/fs/browse?*', r => r.fulfill({ json: {
+    path: '/tmp/harbor', parent: '/tmp', is_git_repo: false, entries: [],
+  } }));
+  await setupFileThread(page, workspaceId, true);
+  await page.locator('a.file-ref', { hasText: 'results/out.html' }).last().click();
+  const files = page.getByTestId('inspector-files-tab');
+  const scroller = files.locator('.cm-scroller');
+  await files.getByRole('button', { name: 'Source' }).click();
+  await scrollSource(scroller, 2200);
+  await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeCloseTo(2200, 0);
+  await files.getByRole('button', { name: 'Browse files' }).click();
+  const back = files.getByRole('button', { name: /Return to out.html/ });
+  await expect(back).toBeVisible();
+  await page.getByTestId('threads-tab-flow').click();
+  await expect(scroller).toHaveCount(0);
+  await page.getByTestId('threads-tab-files').click();
+  await expect(scroller).toBeAttached();
+  await expect(scroller).toBeHidden();
+  await back.click();
+  await expect(scroller).toBeVisible();
+  await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeCloseTo(2200, 0);
+  await scroller.hover();
+  await page.mouse.wheel(0, -3200);
+  await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBe(0);
+  await page.mouse.wheel(0, 2200);
+  await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeCloseTo(2200, 0);
 });
 
 test('switching to workspace tools is explicit and the thread panel comes back to its file', async ({ page }) => {
@@ -272,9 +388,10 @@ test('reading and working layouts keep independent places beside the same file a
   await draft.evaluate((node: HTMLTextAreaElement) => node.setSelectionRange(5, 7));
   await page.locator('a.file-ref', { hasText: 'results/out.html' }).last().press('Enter');
   const files = page.getByTestId('inspector-files-tab');
+  await expect(files.getByTestId('file-preview-html-frame')).toBeVisible();
   await files.getByRole('button', { name: 'Source' }).click();
   const source = files.locator('.cm-scroller');
-  await source.evaluate(el => el.scrollTop = 2200);
+  await scrollSource(source, 2200);
   const scroll = page.locator('.rt-scroll');
   const toggle = async (on: boolean) => {
     await page.getByTestId('threads-thread-menu').click();
@@ -339,7 +456,7 @@ test('the same link rechecks a regenerated report and keeps its source offset', 
   let revision = 1;
   await page.route('**/api/v1/fs/read?*', route => route.fulfill({ json: {
     path: '/tmp/harbor/results/out.html', language: 'html', truncated: false,
-    content: '<h1>Report ' + revision + '</h1>\n' + ('<!-- revision ' + revision + ' -->\n').repeat(640),
+    content: '<h1>Report ' + revision + '</h1>\n' + ('<!-- revision ' + revision + ' -->\n').repeat(revision === 4 ? 1 : 640),
   } }));
   const link = page.locator('a.file-ref', { hasText: 'results/out.html' }).last();
   const files = page.getByTestId('inspector-files-tab');
@@ -351,12 +468,17 @@ test('the same link rechecks a regenerated report and keeps its source offset', 
   await expect(report).toHaveText('Report 2');
   await files.getByRole('button', { name: 'Source' }).press('Enter');
   const scroll = files.locator('.cm-scroller');
-  await scroll.evaluate(el => el.scrollTop = 2200);
+  await scrollSource(scroll, 2200);
   await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBeCloseTo(2200, 0);
   revision = 3;
   await link.press('Enter');
   await expect(files.locator('.cm-content')).toContainText('revision 3');
   await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBeCloseTo(2200, 0);
+  revision = 4;
+  await link.press('Enter');
+  await expect(files.locator('.cm-content')).toContainText('revision 4');
+  await expect.poll(() => scroll.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+  await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBe(0);
 });
 
 test('the narrow file view switch keeps focus while its action changes', async ({ page }) => {

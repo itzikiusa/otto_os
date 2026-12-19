@@ -29,6 +29,7 @@ import {
   targetOrigin,
 } from '../src/lib/sidePane.ts';
 import { activeNavId } from '../src/lib/sidebar.ts';
+import { modalKeyVerdict } from '../src/lib/keys.ts';
 
 test('isEmbedSearch: only embed=1 marks the side pane document', () => {
   assert.equal(isEmbedSearch('?embed=1'), true);
@@ -53,8 +54,8 @@ test('paneKey groups routes by the sidebar entry that owns them', () => {
   assert.equal(paneKey('connections/abc'), 'connections');
   assert.equal(paneKey('database/abc'), 'connections');
   assert.equal(paneKey('brokers/c1/topic'), 'connections');
-  assert.equal(paneKey('design/a1'), 'product');
-  assert.equal(paneKey('canvas/scene'), 'product');
+  assert.equal(paneKey('design/a1'), 'design');
+  assert.equal(paneKey('canvas/scene'), 'design');
   assert.equal(paneKey('personal-agents/rooms'), 'scheduled-tasks');
   assert.equal(paneKey('plugin/jira/x'), 'plugin/jira');
   assert.equal(paneKey('settings/appearance'), 'settings');
@@ -170,6 +171,8 @@ test('sideMenuTarget: only a focused pane takes the pane-scoped menu items', () 
 
 test('readGuestMsg validates everything the host acts on', () => {
   assert.deepEqual(readGuestMsg({ ns: SIDE_NS, type: 'route', route: '#/git/r' }), { ns: SIDE_NS, type: 'route', route: 'git/r' });
+  assert.deepEqual(readGuestMsg({ ns: SIDE_NS, type: 'route', route: 'git', overlayOpen: true }), { ns: SIDE_NS, type: 'route', route: 'git', overlayOpen: true });
+  assert.deepEqual(readGuestMsg({ ns: SIDE_NS, type: 'route', route: 'git', overlayOpen: 'true' }), { ns: SIDE_NS, type: 'route', route: 'git' });
   assert.deepEqual(readGuestMsg({ ns: SIDE_NS, type: 'key', action: 'palette' }), { ns: SIDE_NS, type: 'key', action: 'palette' });
   assert.deepEqual(readGuestMsg({ ns: SIDE_NS, type: 'key', action: 'jumpSession', index: 3 }), {
     ns: SIDE_NS,
@@ -263,7 +266,8 @@ test('sidePane close and promote ask iframe guest with to: null so same-module g
       '../storage': { lsGet: () => null, lsSet: () => {} },
       '../sidebar': { moduleLabel: (m: string) => m },
       '../external': { openExternal: async () => {} },
-      './ui.svelte': { ui: { railExpanded: true }, isTauri: false },
+      '../keys': { modalKeyVerdict },
+      './ui.svelte': { ui: { railExpanded: true }, isDesktopApp: false },
       '../sidePane': {
         SIDE_NS, SIDE_PANE_KEY: 'otto_side_pane', SPLIT_DEFAULT, clampShare, embedSrc, fitsTwoPanes,
         leadingShare, paneKey, parseSaved, readGuestMsg, restorableRoute, serializeSaved, sideMenuTarget,
@@ -306,7 +310,7 @@ test('sidePane close and promote ask iframe guest with to: null so same-module g
   assert.deepEqual(approvedRoutes, ['vault/note-1']);
 });
 
-test('sidePane close and promote ask native desktop guest over Tauri events with to: null (I3 High #9)', async () => {
+test('sidePane close and promote ask native desktop guest over Rune events with to: null (I3 High #9)', async () => {
   const listeners = new Map<string, (e: { payload: unknown }) => void>();
   const emitted: Array<{ target: unknown; event: string; payload: unknown }> = [];
   let nativeClosed = 0;
@@ -340,13 +344,14 @@ test('sidePane close and promote ask native desktop guest over Tauri events with
       '../storage': { lsGet: () => null, lsSet: () => {} },
       '../sidebar': { moduleLabel: (m: string) => m },
       '../external': { openExternal: async () => {} },
-      './ui.svelte': { ui: { railExpanded: true }, isTauri: true },
+      '../keys': { modalKeyVerdict },
+      './ui.svelte': { ui: { railExpanded: true }, isDesktopApp: true },
       '../sidePane': {
         SIDE_NS, SIDE_PANE_KEY: 'otto_side_pane', SPLIT_DEFAULT, clampShare, embedSrc, fitsTwoPanes,
         leadingShare, paneKey, parseSaved, readGuestMsg, restorableRoute, serializeSaved, sideMenuTarget,
         sideShareFor, targetOrigin,
       },
-      '@tauri-apps/api/webview': {
+      '#desktop/webview': {
         getCurrentWebview: () => ({
           listen: async (name: string, cb: (e: { payload: unknown }) => void) => {
             listeners.set(name, cb);
@@ -354,7 +359,7 @@ test('sidePane close and promote ask native desktop guest over Tauri events with
           },
         }),
       },
-      '@tauri-apps/api/event': {
+      '#desktop/event': {
         emitTo: async (target: unknown, event: string, payload: { id: string; to: string | null }) => {
           emitted.push({ target, event, payload });
           if (event === 'otto://pane-can-leave-req') {

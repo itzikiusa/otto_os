@@ -700,7 +700,7 @@ test('Checklist: a stuck check waits for a decision, evidence opens, checks chan
     }),
     check('c2', 2, {
       title: 'The release page shows the 0.8 notes', kind: 'ui', status: 'failed', attempts: 1, how: 'npm run e2e -- release-page',
-      evidence: [evidence({ kind: 'image', summary: 'The 0.8 heading is missing', files: ['release-page.png'] })],
+      evidence: [evidence({ kind: 'image', summary: 'The 0.8 heading is missing', files: ['release-page.png', 'evidence.log'] })],
     }),
     check('c3', 3, { title: 'npm test passes', priority: 'high', command: 'npm test', status: 'passed', attempts: 1, evidence: [evidence({ passed: true, summary: 'exit 0', command: 'npm test', exit_code: 0, output_tail: '42 passing' })] }),
     check('c4', 4, { title: 'The notes read well', kind: 'human', priority: 'low', how: 'Read docs/release/0.8.md' }),
@@ -723,6 +723,9 @@ test('Checklist: a stuck check waits for a decision, evidence opens, checks chan
   });
   await page.route(/\/api\/v1\/thread-flows\/run1\/checks\/[^/]+\/evidence\//, (r) => {
     files.push(new URL(r.request().url()).pathname);
+    if (r.request().url().endsWith('/evidence.log')) {
+      return r.fulfill({ status: 200, contentType: 'text/html', body: '<b>plain text in the log</b>' });
+    }
     return r.fulfill({ status: 200, contentType: 'image/png', body: PNG });
   });
 
@@ -770,6 +773,15 @@ test('Checklist: a stuck check waits for a decision, evidence opens, checks chan
   await expect(page.getByTestId('image-lightbox')).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(page.getByTestId('image-lightbox')).toBeHidden();
+  await list.getByRole('button', { name: 'evidence.log' }).click();
+  const preview = page.getByRole('dialog', { name: 'evidence.log' });
+  await expect(preview.locator('pre')).toHaveText('<b>plain text in the log</b>');
+  await expect(preview.locator('b')).toHaveCount(0);
+  const downloaded = page.waitForEvent('download');
+  await preview.getByRole('button', { name: 'Download' }).click();
+  expect((await downloaded).suggestedFilename()).toBe('evidence.log');
+  await preview.getByRole('button', { name: 'Close', exact: true }).last().click();
+  await expect(preview).toBeHidden();
 
   // Add a check of your own.
   await list.getByTestId('flow-check-add').click();
@@ -872,7 +884,9 @@ test('Checklist: 64 checks by task group with the ladder mix and one filter; Tas
   await shoot(page, 'flow-tasks-groups');
   // 390 px: nothing spills sideways.
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.getByTestId('thread-flow-banner').getByRole('button', { name: 'Monitor' }).click();
+  // Narrowing the open inspector keeps the flow visible in a drawer.
+  // The banner is behind the modal and must not take the next click.
+  await expect(page.getByRole('dialog', { name: 'Thread details' })).toBeVisible();
   await expect(page.getByTestId('flow-task-group')).toHaveCount(4);
   await expectNoHorizontalOverflow(page);
   await shoot(page, 'flow-tasks-groups-390');
@@ -916,7 +930,7 @@ test('Checklist: an api check shows the daemon\'s API client run, step by step, 
   await expect(run.locator('li').nth(1)).toContainText('{"title":"0.7","items":[]}');
   await shoot(page, 'flow-checklist-api-run');
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.getByTestId('thread-flow-banner').getByRole('button', { name: 'Monitor' }).click();
+  await expect(page.getByRole('dialog', { name: 'Thread details' })).toBeVisible();
   const narrow = page.getByTestId('flow-checklist').getByTestId('flow-check-c1');
   if (!(await narrow.getByTestId('flow-api-steps').isVisible())) await narrow.locator('.fcl-toggle').click();
   await narrow.getByTestId('flow-api-steps').scrollIntoViewIfNeeded();

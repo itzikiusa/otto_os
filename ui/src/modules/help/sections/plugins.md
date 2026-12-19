@@ -8,7 +8,9 @@ summary: Add whole new sections to Otto at runtime — each plugin is its own lo
 
 ## What it's for
 
-A plugin adds a new section to Otto: its own page in the sidebar and its own backend. It is a separate program on your Mac that Otto starts, supervises and puts behind its sign-in and permissions. Plugins can be written in any language that can serve HTTP on a local port, and you install, enable and remove them while Otto is running.
+**Settings → Appearance → Built-in plugins on this device** lets you turn optional pages on or off. Turning off a page leaves saved work, automations and permissions in place. An authorized user can reopen it from a saved link. Hiding a sidebar item only removes its row, so you can still open it with ⌘K.
+
+An external plugin adds a new section to Otto: its own page in the sidebar and its own backend. It is a separate program on your Mac that Otto starts, supervises and puts behind its sign-in and permissions. Plugins can be written in any language that can serve HTTP on a local port, and you install, enable and remove them while Otto is running.
 
 You manage plugins in **Settings → Plugins**. Each enabled plugin with a page appears in the sidebar's **Plugins** group and opens at `#/plugin/<slug>`.
 
@@ -27,7 +29,7 @@ You manage plugins in **Settings → Plugins**. Each enabled plugin with a page 
 - **Browse…** opens a folder picker that starts in `~/otto-plugins`.
 - The table lists each plugin's icon and name, source, slug, version and an **enabled** / **disabled** badge.
 - **Enable** starts the plugin's process on a free local port and waits briefly for its health check. If it won't start, the enable is rolled back and you see the error.
-- **Disable** stops the process; its sidebar entry disappears.
+- **Disable** stops the custom plugin's process and blocks new requests for everyone using this daemon. Files and grants stay in place. If the package also contributes an IDE extension, manage that separately in **IDE extensions & plugins**.
 - **Remove** stops it and unregisters it. Its files under `~/otto-plugins` are kept, so you can reinstall from the same folder.
 - If the daemon is briefly unreachable (for example right after an update), the page retries once and then shows **Retry**.
 

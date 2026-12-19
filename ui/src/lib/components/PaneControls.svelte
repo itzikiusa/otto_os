@@ -5,7 +5,7 @@
   // on the primary pane and operate on the authenticated native pair.
   import Icon from './Icon.svelte';
   import { postToHost } from '../embedGuest';
-  import { isTauri } from '../desktop';
+  import { isDesktopApp } from '../desktop';
   import { ctxMenu } from '../contextmenu.svelte';
   import { sidePane } from '../stores/sidePane.svelte';
   import { observeNativePane, type PaneState } from '../nativePane';
@@ -13,7 +13,7 @@
 
   let { pane = 'side' }: { pane?: 'side' | 'primary' } = $props();
   let nativeState: PaneState | null = $state.raw(null);
-  $effect(() => isTauri ? observeNativePane((state) => { nativeState = state; }) : undefined);
+  $effect(() => isDesktopApp ? observeNativePane((state) => { nativeState = state; }) : undefined);
   function showWindowMenu(event: MouseEvent): void {
     const items = paneWindowMenuItems();
     if (nativeState?.mode === 'attached') {
@@ -29,7 +29,7 @@
 
 <div class="pane-controls" role="group" aria-label={pane === 'side' ? 'Side pane' : 'Main pane'} data-testid="pane-controls">
   <span class="pc-sep" aria-hidden="true"></span>
-  {#if isTauri}
+  {#if isDesktopApp}
     <button class="icon-btn" onclick={showWindowMenu} aria-label="Pane window" title="Pane window" data-testid="pane-window-menu" aria-haspopup="menu" disabled={!nativeState}>
       <Icon name="more" size={14} />
     </button>

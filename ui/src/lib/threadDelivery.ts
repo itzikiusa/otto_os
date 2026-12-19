@@ -3,9 +3,10 @@ import { safeJsonParse } from './safeJson.ts';
 export const THREAD_PREFS_KEY = 'otto_threads_prefs_v1';
 export type MidTurn = 'queue' | 'steer';
 
-export function readThreadPrefs(): { midTurn?: unknown; tools?: unknown; subagentIn?: unknown } {
+type ThreadPrefs = { midTurn?: unknown; tools?: unknown; subagentIn?: unknown; delegationInstructions?: unknown };
+export function readThreadPrefs(): ThreadPrefs {
   try {
-    const parsed = safeJsonParse<{ midTurn?: unknown; tools?: unknown; subagentIn?: unknown } | null>(
+    const parsed = safeJsonParse<ThreadPrefs | null>(
       localStorage.getItem(THREAD_PREFS_KEY),
       null,
     );

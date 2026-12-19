@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './productTest';
 import { realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx, seedWorkspace, tempDir } from './seed';

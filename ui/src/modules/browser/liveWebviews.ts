@@ -80,7 +80,7 @@ export interface NativeEventHandlers {
 
 /** Ref-counted singleton bridge for native child-webview events. Multiple
  *  mounted BrowserView instances (standalone page + embedded panels / split
- *  ThreadInspector) share ONE underlying Tauri listener so `window.open()` /
+ *  ThreadInspector) share ONE underlying Rune listener so `window.open()` /
  *  `onUrlChange` never fire once per mounted view and duplicate tabs. */
 export function createNativeEventHub() {
   const locals = new Set<(id: string, url: string) => void>();

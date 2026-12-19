@@ -137,7 +137,7 @@ async fn fetch_daemon_version() -> Option<String> {
         .and_then(|v| v.get("version")?.as_str().map(String::from))
 }
 
-/// Locate the ottod binary bundled as a Tauri sidecar next to the app binary.
+/// Locate the ottod binary bundled beside the Rune desktop executable.
 fn bundled_ottod() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -1247,14 +1247,13 @@ async fn wait_healthy_or_preempt(
 }
 
 /// Emit `report` as `otto://daemon-state` to every window and remember it.
-pub fn publish(app: &tauri::AppHandle, report: &DaemonReport) {
-    use tauri::Emitter;
+pub fn publish(app: &crate::native::AppHandle, report: &DaemonReport) {
     let revision = reports().record(report);
     let _ = app.emit("otto://daemon-state", report);
     // Version metadata can arrive after another restart. Enrich only that
     // snapshot, without emitting a second (potentially stale) ready event.
     if report.healthy && report.daemon_version.is_none() {
-        tauri::async_runtime::spawn(async move {
+        tokio::spawn(async move {
             if let Some(version) = fetch_daemon_version().await {
                 reports().cache_version(revision, version);
             }
@@ -1265,7 +1264,7 @@ pub fn publish(app: &tauri::AppHandle, report: &DaemonReport) {
 /// [`ensure_daemon`] with every interim and final report published. While
 /// another supervisor operation is already in flight, answers the current
 /// status instead of starting a second install.
-pub async fn ensure_and_publish(app: &tauri::AppHandle) -> DaemonReport {
+pub async fn ensure_and_publish(app: &crate::native::AppHandle) -> DaemonReport {
     let start_gen = RESTART_PREEMPT_GEN.load(std::sync::atomic::Ordering::Acquire);
     let Ok(_guard) = SUPERVISOR_OP.try_lock() else {
         return daemon_status().await;
@@ -1444,7 +1443,6 @@ async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> Daem
 
 /// Health now; while the daemon is down, `detail` is the last published
 /// diagnosis (a window opened after the boot event still shows it).
-#[tauri::command]
 pub async fn daemon_status() -> DaemonReport {
     let revision = {
         let state = reports();
@@ -1457,13 +1455,11 @@ pub async fn daemon_status() -> DaemonReport {
     reports().after_probe(revision, is_swap_in_progress(), health)
 }
 
-#[tauri::command]
-pub async fn daemon_start(app: tauri::AppHandle) -> Result<DaemonReport, String> {
+pub async fn daemon_start(app: crate::native::AppHandle) -> Result<DaemonReport, String> {
     Ok(ensure_and_publish(&app).await)
 }
 
-#[tauri::command]
-pub async fn daemon_restart(app: tauri::AppHandle) -> Result<String, String> {
+pub async fn daemon_restart(app: crate::native::AppHandle) -> Result<String, String> {
     // Wake any passive `Recovery::WaitForBoot` poll inside `ensure_daemon` so
     // an explicit user restart never blocks behind up to 40 s of boot waiting.
     signal_restart_preempt();
@@ -1541,7 +1537,6 @@ pub async fn daemon_restart(app: tauri::AppHandle) -> Result<String, String> {
 }
 
 /// Force reinstall (used after an app update ships a newer ottod).
-#[tauri::command]
 pub async fn daemon_install() -> Result<String, String> {
     let _guard = SUPERVISOR_OP.lock().await;
     let _swap_guard = SwapInProgressGuard::enter();

@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Page } from './productTest';
 import { join } from 'node:path';
 import { apiCtx, seedWorkspace } from './seed';
 import { seedProductStory } from './seed-product';

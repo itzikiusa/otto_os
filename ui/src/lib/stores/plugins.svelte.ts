@@ -1,6 +1,7 @@
 // Runtime custom-plugins: the enabled set (for sidebar) is fetched from the
 // daemon (GET /plugins) — plugins are installed/removed at runtime, not bundled.
 
+import { runtimePluginEntries } from '../pluginNavigation';
 import { api } from '../api/client';
 import { asIcon, type IconName } from '../components/Icon.svelte';
 
@@ -39,6 +40,10 @@ class PluginsStore {
   /** Enabled plugins for the current user's sidebar (UI filters by canPlugin). */
   list = $state.raw<PluginNav[]>([]);
   private bySlug = new Map<string, PluginNav>();
+
+  navigation(canView: (slug: string) => boolean) {
+    return runtimePluginEntries(this.list, canView);
+  }
 
   /** Refresh the enabled-plugin list (non-fatal on error). */
   async load(): Promise<void> {

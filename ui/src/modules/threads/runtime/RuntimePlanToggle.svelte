@@ -1,8 +1,8 @@
 <script lang="ts">
   // A structured thread's Plan mode: on, every prompt asks for a plan until
-  // the person turns it off here (or ⇧⇥ in the composer).
+  // the person turns it off here (or ⌃⇧P in the composer).
   import Icon from '../../../lib/components/Icon.svelte';
-  import { runtimeThreads } from './runtimeThreads.svelte';
+  import { runtimeDrafts } from '../../../lib/stores/runtimeDrafts.svelte';
 
   let { id, on, disabled }: { id: string; on: boolean; disabled: boolean } = $props();
 </script>
@@ -15,7 +15,7 @@
   title="Plan first: the agent researches and proposes, and changes nothing (⌃⇧P)"
   data-testid="runtime-plan"
   {disabled}
-  onclick={() => (runtimeThreads.planIds[id] = !on)}
+  onclick={() => (runtimeDrafts.for(id).plan = !on)}
 >
   <Icon name="compass" size={13} /> Plan
 </button>

@@ -2,7 +2,7 @@
 // fixtures only: two local throwaway repositories named alike in two
 // workspaces, a mocked Jira story and dev status, mocked forge reads. Nothing
 // is created, sent or published; Jira and git are never written.
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './productTest';
 import { execFileSync } from 'node:child_process';
 import { apiCtx, seedWorkspace, tempDir } from './seed';
 import { taskEvidence, taskTheme } from './task-evidence';

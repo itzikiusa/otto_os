@@ -1,6 +1,6 @@
 # RTL, Responsive Shell, Theming & Per-Device Sessions
 
-Otto's UI is a single Svelte 5 app served two ways — inside the Tauri desktop
+Otto's UI is a single Svelte 5 app served two ways — inside the Rune desktop
 window and over the network to a phone/tablet browser (see
 [`./connections-ssh-sftp.md`](./connections-ssh-sftp.md) and the remote-access
 runbook at `../remote-access-runbook.md`). One codebase therefore has to cover a
@@ -364,7 +364,7 @@ are now fixed and regression-guarded:
   drawer toggled from the top bar's panel button. Landscape (>1024px) gets the full
   desktop 3-pane shell with an inline collapsible sidebar.
 
-App-level zoom: in **Tauri** it uses the native WKWebView page-zoom
+App-level zoom: in **Rune** it uses the native WKWebView page-zoom
 (`applyNativeZoom`) so the terminal stays crisp; in a **browser** Otto applies *no*
 CSS `zoom` to the shell (CSS zoom stretches the WebGL canvas and skews
 hit-testing) — users scale with the browser's own ⌘+/− instead.

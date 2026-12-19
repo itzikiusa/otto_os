@@ -20,12 +20,15 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const PartialFolderSearch = lazyComponent(() => import('./PartialFolderSearch.svelte'));
   const FolderPickerModal = lazyComponent(() => import('../../lib/components/FolderPicker.svelte'));
   import { emptyHistory, folderCrumbs, historyTarget, parentFolder, resolveJump, settleFolder } from '../../lib/components/folderNavigation';
   import { lsGet, lsSet } from '../../lib/storage';
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { tabRowIn, treeKeyAction } from './treeKeys';
-  import type { FsBrowse, FsEntry, FsRead } from '../../lib/api/types';
+  import type { FsEntry, FsRead } from '../../lib/api/types';
+  import { browseFiles } from '../../lib/api/fs';
+  import { fileTreeFilter, folderLimit, makeNode, type FolderLimit, type ListDirectory, type TreeNode } from './fileTreeFilter.svelte';
 
   interface Props {
     root?: string;
@@ -36,27 +39,18 @@
     onpick?: (path: string, pin: boolean) => void;
     selectedPath?: string | null;
     navigation?: boolean;
-    lister?: (path: string, signal?: AbortSignal) => Promise<FsBrowse>;
+    lister?: ListDirectory;
     reader?: (path: string, signal?: AbortSignal) => Promise<FsRead>;
   }
-  const fsList = (p: string, signal?: AbortSignal) => api.get<FsBrowse>(`/fs/browse?path=${encodeURIComponent(p)}&files=true`, signal);
   const fsRead = (p: string, signal?: AbortSignal) => api.get<FsRead>(`/fs/read?path=${encodeURIComponent(p)}`, signal);
-  let { root = undefined, onpick, selectedPath, onClose = undefined, onAddSection = undefined, primary = false, navigation = false, lister = fsList, reader = fsRead }: Props = $props();
-
-  interface TreeNode {
-    entry: FsEntry;
-    depth: number;
-    open: boolean;
-    loaded: boolean;
-    loading: boolean;
-    children: TreeNode[];
-  }
+  let { root = undefined, onpick, selectedPath, onClose = undefined, onAddSection = undefined, primary = false, navigation = false, lister = browseFiles, reader = fsRead }: Props = $props();
 
   const wsRoot = $derived(ws.activeSession?.cwd || ws.current?.root_path || '');
   let overriddenRoot = $state<string | undefined>(undefined);
   const effectiveRoot = $derived(overriddenRoot ?? root ?? wsRoot);
 
   let rootNodes: TreeNode[] = $state([]);
+  let rootLimit = $state<FolderLimit>(null);
   let rootLoading = $state(false);
   let rootError = $state('');
   let loadedRoot = $state('');
@@ -86,7 +80,6 @@
   let pathInput = $state<HTMLInputElement | null>(null);
   let crumbsEl = $state<HTMLElement | null>(null);
   let filterQuery = $state('');
-  let activeFilter = $state('');
 
   function navigate(path: string, index?: number): void {
     if (path === loadedRoot && !rootError) {
@@ -192,6 +185,7 @@
     rootRequest = controller;
     loadedRoot = r;
     rootLoading = true;
+    rootLimit = null;
     rootError = '';
     const index = walkIndex;
     walkIndex = undefined;
@@ -199,6 +193,7 @@
       const data = await lister(r, controller.signal);
       if (generation !== rootGeneration) return;
       rootNodes = data.entries.map((e) => makeNode(e, 0));
+      rootLimit = folderLimit(data);
       listedPath = data.path;
       listedParent = data.parent;
       history = settleFolder(history, data.path, index);
@@ -209,10 +204,6 @@
     } finally {
       if (generation === rootGeneration) rootLoading = false;
     }
-  }
-
-  function makeNode(entry: FsEntry, depth: number): TreeNode {
-    return { entry, depth, open: false, loaded: false, loading: false, children: [] };
   }
 
   async function toggleDir(node: TreeNode): Promise<void> {
@@ -226,6 +217,7 @@
           const data = await lister(node.entry.path);
           if (generation !== rootGeneration) return;
           node.children = data.entries.map((e) => makeNode(e, node.depth + 1));
+          node.limit = folderLimit(data);
           node.loaded = true;
         } catch (e) {
           if (generation !== rootGeneration) return;
@@ -244,9 +236,8 @@
   function onTreeRowKey(e: KeyboardEvent, node: TreeNode): void {
     if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) return rowMenu(e, node);
     const list = (e.currentTarget as HTMLElement).closest<HTMLElement>('.tree-list');
-    const rows = visibleNodes.map((n) => ({ depth: n.depth, isDir: n.entry.is_dir, open: n.open }));
-    const i = visibleNodes.findIndex((n) => n.entry.path === node.entry.path);
-    const act = treeKeyAction(e.key, rows, i, !!list && getComputedStyle(list).direction === 'rtl');
+    const i = visibleNodes.indexOf(node);
+    const act = treeKeyAction(e.key, visibleNodes, i, !!list && getComputedStyle(list).direction === 'rtl');
     if (act.kind === 'none' || !list) return;
     e.preventDefault();
     if (act.kind === 'toggle') void toggleDir(node);
@@ -260,13 +251,12 @@
     list.querySelectorAll<HTMLButtonElement>('button.tree-row')[i - treeRange.start]?.focus();
   }
 
-  async function openFile(entry: FsEntry): Promise<void> {
-    if (onpick) return onpick(entry.path, false);
-    await readFile(entry.path, undefined, undefined, false);
+  function openFile(entry: FsEntry) {
+    return onpick ? onpick(entry.path, false) : readFile(entry.path, undefined, undefined, false);
   }
   const folderOf = (path: string): string => parentFolder(path) ?? '/';
-  async function openPath(path: string, line?: number, col?: number): Promise<void> {
-    await readFile(path, line, col, true);
+  function openPath(path: string, line?: number, col?: number): Promise<void> {
+    return readFile(path, line, col, true);
   }
 
   async function readFile(path: string, line: number | undefined, col: number | undefined, revealParent: boolean): Promise<void> {
@@ -329,34 +319,14 @@
     return out;
   });
 
-  // ── Tree flattening & filtering ───────────────────────────────────────────
-  function flatten(nodes: TreeNode[], hidden: boolean): TreeNode[] {
-    const out: TreeNode[] = [];
-    for (const n of nodes) {
-      if (!hidden && n.entry.name.startsWith('.')) continue;
-      out.push(n);
-      if (n.open && n.children.length > 0) out.push(...flatten(n.children, hidden));
-    }
-    return out;
-  }
-
-  const allFlat = $derived(flatten(rootNodes, showHidden || !navigation));
-  $effect(() => {
-    const q = filterQuery;
-    if (!q.trim() || untrack(() => allFlat.length) <= 500) { activeFilter = q; return; }
-    const t = setTimeout(() => { activeFilter = q; }, 120);
-    return () => clearTimeout(t);
+  const matches = fileTreeFilter({
+    get nodes() { return rootNodes; },
+    get root() { return effectiveRoot; },
+    get query() { return filterQuery; },
+    get hidden() { return showHidden || !navigation; },
+    get limit() { return rootLimit; },
   });
-  const nodeNameLower = new WeakMap<FsEntry, string>();
-  const visibleNodes = $derived.by(() => {
-    const q = activeFilter.trim().toLowerCase();
-    if (!q) return allFlat;
-    return allFlat.filter((n) => {
-      let l = nodeNameLower.get(n.entry);
-      if (l === undefined) { l = n.entry.name.toLowerCase(); nodeNameLower.set(n.entry, l); }
-      return l.includes(q);
-    });
-  });
+  const visibleNodes = $derived(matches.visible);
 
   function treePositions(nodes: TreeNode[]): Map<string, { pos: number; size: number }> {
     const out = new Map<string, { pos: number; size: number }>();
@@ -403,10 +373,6 @@
     }
   }
 
-  async function copyStr(val: string, label: string): Promise<void> {
-    await copyWithToast(val, label);
-  }
-
   function rowMenu(e: MouseEvent | KeyboardEvent, node: TreeNode): void {
     e.preventDefault();
     const full = node.entry.path;
@@ -423,8 +389,8 @@
     }
     items.push(
       { separator: true },
-      { label: 'Copy relative path', icon: 'copy', action: () => void copyStr(rel, 'relative path') },
-      { label: 'Copy full path', icon: 'copy', action: () => void copyStr(full, 'full path') },
+      { label: 'Copy relative path', icon: 'copy', action: () => void copyWithToast(rel, 'relative path') },
+      { label: 'Copy full path', icon: 'copy', action: () => void copyWithToast(full, 'full path') },
       { separator: true },
       { label: 'Refresh', icon: 'refresh', action: () => effectiveRoot && void loadRoot(effectiveRoot) },
     );
@@ -556,12 +522,15 @@
           spellcheck="false"
         />
         {#if filterQuery}
-          <span class="ft-match-cnt">{visibleNodes.length}/{allFlat.length}</span>
+          <span class="ft-match-cnt">{visibleNodes.length}{!matches.partial.length ? `/${matches.count}` : ''}</span>
           <button type="button" class="icon-btn ft-clear" title="Clear filter" aria-label="Clear filter" onclick={() => (filterQuery = '')}>
             <Icon name="x" size={12} />
           </button>
         {/if}
       </div>
+      {#if matches.partial.length}
+        <LazyMount lazy={PartialFolderSearch} what="folder search" variant="compact" props={{ matches, list: lister }} />
+      {/if}
     </div>
   {/if}
 
@@ -641,10 +610,10 @@
           </div>
         {/each}
         {#if treeRange.bottom > 0}<div style="height:{treeRange.bottom}px" aria-hidden="true"></div>{/if}
-        {#if visibleNodes.length === 0}
+        {#if !matches.pending && visibleNodes.length === 0}
           <div class="empty-dir dim">
             {#if filterQuery}
-              No files match “{filterQuery}”. <button type="button" class="btn small ghost" onclick={() => (filterQuery = '')}>Clear</button>
+              {matches.limited ? 'No loaded files' : 'No files'} match “{filterQuery}”. <button type="button" class="btn small ghost" onclick={() => (filterQuery = '')}>Clear</button>
             {:else if hiddenCount > 0}
               Only hidden items here. <button type="button" class="btn small ghost" onclick={toggleHidden}>Show hidden</button>
             {:else}
@@ -731,7 +700,6 @@
   .ft-crumb[aria-current] { color: var(--text); font-weight: 600; }
   .ft-crumb-sep { flex-shrink: 0; }
   .ft-path-input { flex: 1; min-inline-size: 0; block-size: 24px; font-size: var(--fs-xs); }
-  /* Instant filter strip */
   .ft-filter-bar { padding-block: 4px; padding-inline: 8px; border-block-end: 1px solid var(--separator); flex-shrink: 0; }
   .ft-filter {
     display: flex;

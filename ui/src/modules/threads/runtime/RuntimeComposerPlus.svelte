@@ -7,6 +7,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { accessMenu } from './accessModes';
+  import { pickFiles } from './textFiles';
 
   interface Props {
     extraItems?: () => MenuItem[];
@@ -25,19 +26,29 @@
     onmention: () => void;
     onemoji: () => void;
     onplan: (on: boolean) => void;
+    onrecover?: () => void;
+    oncontext?: () => void;
     onaccess: (m: RuntimeAccessMode) => void;
   }
-  let { extraItems, canImages, canFiles, canPlan, planOn, access, agent, cwd, disabled, attachTestId, onfiles, onmention, onemoji, onplan, onaccess }: Props = $props();
+  let { extraItems, canImages, canFiles, canPlan, planOn, access, agent, cwd, disabled, attachTestId, onfiles, onmention, onemoji, onplan, onrecover, onaccess, oncontext }: Props = $props();
   let fileEl = $state<HTMLInputElement | null>(null);
+  let trigger = $state<HTMLButtonElement | null>(null);
+
+  export function chooseAccess(): void {
+    if (trigger && !disabled && access) ctxMenu.showAt(trigger, accessMenu(access, agent, cwd, onaccess));
+  }
 
   function open(e: MouseEvent): void {
     const items: MenuItem[] = [
-      ...(canImages ? [{ label: canFiles ? 'Attach an image or PDF…' : 'Attach an image…', icon: 'image', hint: 'or paste / drop', action: () => fileEl?.click() }] : []),
+      ...(canImages || canFiles ? [{ label: canFiles ? (canImages ? 'Attach an image or PDF…' : 'Attach a PDF…') : 'Attach an image…', icon: 'image', hint: 'or paste / drop', action: () => pickFiles(fileEl, { images: canImages, files: canFiles }) }] : []),
+      { label: 'Attach text or code…', icon: 'file', hint: 'up to 128 KiB', action: () => pickFiles(fileEl) },
+      ...(oncontext ? [{ label: 'Add workspace context…', icon: 'folder', action: oncontext }] : []),
       { label: 'Mention a file or agent', icon: 'link', hint: '@', action: onmention },
       { label: 'Insert emoji…', icon: 'smile', hint: ':', action: onemoji },
       ...(canPlan ? [{ separator: true }, { label: 'Plan mode', icon: 'compass', hint: '⌃⇧P', checked: planOn, title: 'Plan first: the agent researches and proposes, and changes nothing', action: () => onplan(!planOn) }] : []),
       ...(access ? [{ separator: true }, ...accessMenu(access, agent, cwd, onaccess).map((i) => ({ ...i, label: `Access: ${i.label}` }))] : []),
     ];
+    if (onrecover) items.push({ separator: true }, { label: 'Start fresh with recent messages…', icon: 'threads', action: onrecover });
     const context = extraItems?.();
     if (context?.length) items.push({ separator: true }, ...context);
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { filter: !!context && items.length > 14 });
@@ -45,6 +56,7 @@
 </script>
 
 <button
+  bind:this={trigger}
   type="button"
   class="icon-btn rt-plus"
   aria-haspopup="menu"
@@ -59,7 +71,6 @@
 <input
   bind:this={fileEl}
   type="file"
-  accept={canFiles ? 'image/*,application/pdf' : 'image/*'}
   multiple
   hidden
   data-testid={attachTestId}

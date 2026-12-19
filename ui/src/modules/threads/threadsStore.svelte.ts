@@ -57,7 +57,10 @@ class ThreadsStore {
   }
   setInspectorOpen(open: boolean): void {
     if (this.inspectorCompact) this.inspectorOverlayOpen = open;
-    else this.inspectorOpen = open;
+    else if (this.inspectorOpen !== open) {
+      this.inspectorOpen = open;
+      this.save(); // Escape and the panel launcher bypass toggleInspector().
+    }
   }
 
   inspectorTab = $state<ThreadsInspectorTab>('changes');

@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { OPEN_GAP_MS, reportLinkBridge } from '../src/modules/insights/reportFrame.ts';
-import { pluginFrameAction, pluginSlugOk, postPluginInit } from '../src/modules/plugins/pluginFrame.ts';
+import { pluginContentMounted, pluginFrameAction, pluginSlugOk, postPluginInit } from '../src/modules/plugins/pluginFrame.ts';
 
 const frame = { name: 'report-frame' };
 const other = { name: 'some-other-window' };
@@ -75,6 +75,31 @@ test('plugin slugs: plain identifiers only', () => {
   for (const bad of ['', '..', '../ui', '%2e%2e', 'A', '1abc', 'a/b', 'a.b', 'a'.repeat(65)]) {
     assert.equal(pluginSlugOk(bad), false, bad);
   }
+});
+
+test('desktop plugins can boot behind an origin boundary while empty same-origin pages still time out', () => {
+  const unavailable = { get contentDocument(): Document { throw new DOMException('Cross-origin', 'SecurityError'); } };
+  for (const frame of [{ contentDocument: null }, unavailable]) {
+    assert.equal(pluginContentMounted(frame, true), true);
+    assert.equal(pluginContentMounted(frame, false), false);
+  }
+  assert.equal(pluginContentMounted(undefined, true), false);
+  const body = { childElementCount: 0, textContent: '  ' };
+  const frame = { contentDocument: { body } as Document };
+  assert.equal(pluginContentMounted(frame, false), false);
+  body.textContent = 'Starting';
+  assert.equal(pluginContentMounted(frame, false), true);
+  body.textContent = '';
+  body.childElementCount = 1;
+  assert.equal(pluginContentMounted(frame, false), true);
+});
+
+test('plugin readiness requires the current plugin frame and origin', () => {
+  const origin = 'http://127.0.0.1:7700';
+  const event = { source: frame, origin, data: { type: 'otto:ready' } };
+  assert.deepEqual(pluginFrameAction(event, frame, origin), { kind: 'ready' });
+  assert.equal(pluginFrameAction(event, other, origin), null);
+  assert.equal(pluginFrameAction(event, frame, 'https://another.example'), null);
 });
 
 test('plugin init: an invalid slug never gets otto:init (or the token)', () => {

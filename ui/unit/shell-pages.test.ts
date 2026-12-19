@@ -5,25 +5,34 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { SIDEBAR_MODULES } from '../src/lib/sidebar.ts';
+import { BUILTIN_PAGES, SIDEBAR_MODULES } from '../src/plugins/builtins.ts';
 import { chainTo, staticClosure } from './staticClosure.ts';
 
 const SRC = join(import.meta.dirname, '..', 'src');
 const read = (p: string) => readFileSync(join(SRC, p), 'utf8');
 
-/** Keys of the LOADERS map in shell/pages.svelte.ts. */
-function loaderKeys(): Set<string> {
-  const src = read('shell/pages.svelte.ts');
-  const body = src.slice(src.indexOf('const LOADERS'), src.indexOf('};', src.indexOf('const LOADERS')));
-  return new Set([...body.matchAll(/^\s*'?([a-z][a-z-]*)'?:\s*\(\)/gm)].map((m) => m[1]));
-}
+test('every sidebar module and its subpages point at a lazy page component', () => {
+  for (const { id, routes } of SIDEBAR_MODULES) {
+    for (const key of [id, ...Object.keys(routes ?? {})]) {
+      assert.equal(BUILTIN_PAGES.get(key)?.owner?.id, id, key);
+    }
+  }
+  for (const id of ['settings', 'walkthroughs', 'plugin', 'snip', 'canvas', 'design', 'personal-agents']) {
+    assert.ok(BUILTIN_PAGES.has(id), id);
+  }
+  for (const [id, page] of BUILTIN_PAGES) {
+    const path = String(page.load).match(/import\(['"]([^'"]+\.svelte)['"]\)/)?.[1];
+    assert.ok(path, `${id} needs a literal dynamic import`);
+    assert.ok(statSync(join(SRC, 'plugins', path)).isFile(), path);
+  }
+});
 
-test('every sidebar module routes to its own page chunk', () => {
-  const keys = loaderKeys();
-  // Connections is the Database page (an alias in pageKeyOf).
-  const missing = SIDEBAR_MODULES.map((m) => (m.id === 'connections' ? 'database' : m.id)).filter((id) => !keys.has(id));
-  assert.deepEqual(missing, [], 'add a loader in shell/pages.svelte.ts — an unmapped module renders the Agents page');
-  for (const id of ['settings', 'walkthroughs', 'plugin', 'snip', 'canvas', 'design', 'personal-agents']) assert.ok(keys.has(id), id);
+test('Design Hall has no static dependency on Product or its story store', () => {
+  const entry = join(SRC, 'modules/design-hall/DesignHallPage.svelte');
+  const closure = staticClosure(entry);
+  for (const file of ['modules/product/ProductPage.svelte', 'lib/stores/product.svelte.ts']) {
+    assert.ok(!closure.has(join(SRC, file)), chainTo(entry, join(SRC, file), SRC).join(' → '));
+  }
 });
 
 test('the shell imports no module page statically', () => {

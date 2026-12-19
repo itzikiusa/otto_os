@@ -1,4 +1,4 @@
-import { test, expect, type Page, type TestInfo, type Locator } from '@playwright/test';
+import { test, expect, type Page, type TestInfo, type Locator } from './productTest';
 import { realpathSync } from 'node:fs';
 import { mockDbRoutes, seedMockDbConnection } from './db-mock';
 import { expectNoHorizontalOverflow } from './helpers';

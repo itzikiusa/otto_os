@@ -40,3 +40,17 @@ export function workspaceFolders(rows: readonly WorkspaceRow[]): Map<string, str
   }
   return result;
 }
+
+/** Keep registered names unless two visible folders share one. The same
+ * shortest distinct suffix used by the workspace switcher identifies them
+ * in project headings, their action labels and the project filter. */
+export function labelProjectFolders<T extends { cwd: string; label: string }>(rows: T[]): T[] {
+  const suffixes = workspaceFolders(rows.map(({ cwd, label }) => ({ id: cwd, name: label, root_path: cwd })));
+  if (!suffixes.size) return rows;
+  return rows.map((row) => {
+    const suffix = suffixes.get(row.cwd);
+    if (!suffix) return row;
+    const label = row.cwd.split(/[\\/]/).filter(Boolean).at(-1) === row.label ? suffix : row.label + ' · ' + suffix;
+    return { ...row, label };
+  });
+}

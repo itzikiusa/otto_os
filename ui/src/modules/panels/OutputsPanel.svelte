@@ -10,9 +10,9 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { activity } from '../../lib/stores/activity.svelte';
   import { authedBlobUrl, authedText } from '../../lib/api/client';
-  import { renderNote } from '../../lib/render/markdown';
   import { toasts } from '../../lib/toast.svelte';
   import { downloadBlob } from '../../lib/downloadBlob';
+  import { downloadLink } from '../../lib/downloadLink';
   import { rel } from '../../lib/stores/now.svelte';
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -129,7 +129,10 @@
         if (stale()) return;
         preview = { kind, html, raw: html, mime: 'text/html;charset=utf-8' };
       } else if (kind === 'md') {
-        const md = await authedText(route);
+        const [md, { renderNote }] = await Promise.all([
+          authedText(route),
+          import('../../lib/render/markdown'),
+        ]);
         if (stale()) return;
         preview = { kind, html: renderNote(md, { resolve: () => null, assetUrl: () => null }), raw: md, mime: 'text/markdown;charset=utf-8' };
       } else {
@@ -329,7 +332,7 @@
               <Icon name="link" size={12} />
             </button>
             {#if preview?.kind === 'download' || preview?.kind === 'image' || preview?.kind === 'pdf'}
-              <a class="icon-btn pact" href={preview.url} download={downloadName(selected)} title="Download" aria-label="Download">
+              <a class="icon-btn pact" href={preview.url} download={downloadName(selected)} onclick={downloadLink} title="Download" aria-label="Download">
                 <Icon name="download" size={12} />
               </a>
             {/if}
@@ -374,7 +377,7 @@
         {:else if preview?.kind === 'download'}
           <div class="pbody dim">
             No inline preview for this type.
-            <a href={preview.url} download={downloadName(selected)}>Download {downloadName(selected)}</a>
+            <a href={preview.url} download={downloadName(selected)} onclick={downloadLink}>Download {downloadName(selected)}</a>
           </div>
         {/if}
       </div>

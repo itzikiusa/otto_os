@@ -127,8 +127,7 @@ custom CLI provider needs an absolute **Executable path**: a bare name such as
 
 ### 1.3 Connect Voice Studio
 
-Voice Studio is **Product → Voice** (the Stories · Designs · Voice ·
-Learnings switcher), route `#/design/tts`; Design Hall's **⋯ → Voice Studio
+Open **Design Hall → Voice** or follow `#/design/tts`. Design Hall's **⋯ → Voice Studio
 (TTS)**, its **New ▾ → Voice / TTS Studio** and ⌘K **Go to Voice Studio (TTS)**
 open it too. The built-in **macOS Built-in Voices** provider (`macos-say`,
 default voice Samantha) works with no setup.

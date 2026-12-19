@@ -7,6 +7,10 @@
 use super::*;
 use otto_core::agent_runtime::{RuntimeAccessMode, MODEL_SWITCH_REFUSED};
 
+#[path = "selection_admission.rs"]
+mod admission;
+pub(super) use admission::Admission;
+
 /// What a prompt's `model` / `effort` asks for. `""` is the documented way
 /// to drop a pin ("Default model"): the provider's own default runs next.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,9 +102,14 @@ pub(super) fn set_model(
     live_switch: bool,
 ) {
     let from = pinned(st).cloned();
-    st.switch_from = live_switch.then(|| st.session.model.clone());
+    if !(live_switch && st.proc.as_ref().is_some_and(|p| p.driver.retrying_model())) {
+        st.switch_from = live_switch.then(|| (st.session.model.clone(), st.model_from_provider));
+    }
     st.session.model = to.clone();
     st.model_from_provider = false;
+    if st.staging_selection {
+        return;
+    }
     let _ = live.persist.send(PersistOp::Model(to.clone()));
     if from != to {
         note_change(inner, live, st, "Model", from.as_deref(), to.as_deref());
@@ -109,6 +118,9 @@ pub(super) fn set_model(
 
 pub(super) fn set_access(inner: &Inner, live: &Live, st: &mut State, to: RuntimeAccessMode) {
     let from = std::mem::replace(&mut st.session.access_mode, to);
+    if st.staging_selection {
+        return;
+    }
     let _ = live.persist.send(PersistOp::Access(to));
     note_change(
         inner,
@@ -135,6 +147,10 @@ pub(super) fn follow_agent(
     if let Some(a) = access.filter(|a| *a != st.session.access_mode) {
         set_access(inner, live, st, a);
     }
+    // Send the new selection even if the process and turn status did not
+    // change (an ACP config notification can arrive between turns).
+    let (status, last_error) = current_status(st);
+    set_session_status(inner, live, st, status, last_error);
 }
 
 pub(super) fn set_effort(inner: &Inner, live: &Live, st: &mut State, to: Option<String>) {
@@ -142,6 +158,9 @@ pub(super) fn set_effort(inner: &Inner, live: &Live, st: &mut State, to: Option<
         return;
     }
     let from = std::mem::replace(&mut st.session.effort, to.clone());
+    if st.staging_selection {
+        return;
+    }
     let _ = live.persist.send(PersistOp::Effort(to.clone()));
     note_change(inner, live, st, "Effort", from.as_deref(), to.as_deref());
 }
@@ -158,40 +177,44 @@ pub(super) fn accept_effort(inner: &Inner, live: &Live, st: &mut State, req: &Ru
     }
 }
 
+pub(super) fn rollback_model(inner: &Inner, live: &Live, st: &mut State) {
+    if let Some((prev, reported)) = st.switch_from.take() {
+        let refused = std::mem::replace(&mut st.session.model, prev.clone());
+        st.model_from_provider = reported;
+        let _ = live.persist.send(PersistOp::Model(pinned(st).cloned()));
+        let turn = st
+            .turn
+            .as_ref()
+            .and_then(|t| st.proj.turns.get(&t.id))
+            .cloned();
+        if let Some(mut turn) = turn {
+            turn.model = prev.clone();
+            emit(
+                inner,
+                live,
+                st,
+                RuntimeEventBody::ProviderTurnUpdated {
+                    provider_turn: turn,
+                },
+            );
+        }
+        let message = format!(
+            "Model: {} was refused — still on {}",
+            refused.as_deref().unwrap_or("default"),
+            prev.as_deref().unwrap_or("default")
+        );
+        note(inner, live, st, "Model", message);
+        let (status, last_error) = current_status(st);
+        set_session_status(inner, live, st, status, last_error);
+    }
+}
+
 /// A driver error. A refused live model switch rolls the thread back to the
 /// model it runs (memory, DB, the running turn's record) and says so; every
 /// error is also an `error` row, as before.
 pub(super) fn on_error(inner: &Inner, live: &Live, st: &mut State, failure: ProviderFailure) {
     if failure.code.as_deref() == Some(MODEL_SWITCH_REFUSED) {
-        if let Some(prev) = st.switch_from.take() {
-            let refused = std::mem::replace(&mut st.session.model, prev.clone());
-            st.model_from_provider = false;
-            let _ = live.persist.send(PersistOp::Model(prev.clone()));
-            let turn = st
-                .turn
-                .as_ref()
-                .and_then(|t| st.proj.turns.get(&t.id))
-                .cloned();
-            if let Some(mut turn) = turn {
-                turn.model = prev.clone();
-                emit(
-                    inner,
-                    live,
-                    st,
-                    RuntimeEventBody::ProviderTurnUpdated {
-                        provider_turn: turn,
-                    },
-                );
-            }
-            let message = format!(
-                "Model: {} was refused — still on {}",
-                refused.as_deref().unwrap_or("default"),
-                prev.as_deref().unwrap_or("default")
-            );
-            note(inner, live, st, "Model", message);
-            let (status, last_error) = current_status(st);
-            set_session_status(inner, live, st, status, last_error);
-        }
+        rollback_model(inner, live, st);
     }
     let mut e = item(
         new_id(),
@@ -262,6 +285,7 @@ impl AgentRuntime {
         &self,
         live: &Arc<Live>,
         req: &RuntimePromptReq,
+        admission: &mut Admission<'_>,
     ) -> Result<RuntimePromptReq> {
         let model = pick(req.model.as_deref());
         let mut out = for_driver(req);
@@ -298,7 +322,7 @@ impl AgentRuntime {
             }
         }
         let wants_switch = model != Pick::Keep || clear_effort || req.access_mode.is_some();
-        if wants_switch {
+        if wants_switch || req.fresh_context {
             let _spawning = live.spawn_lock.lock().await;
             let stale = {
                 let mut st = live.lock();
@@ -306,12 +330,18 @@ impl AgentRuntime {
                 let restart_clear =
                     clear_needs_restart(&st, req) || (clear_effort && st.session.effort.is_some());
                 let mode = req.access_mode.filter(|m| *m != st.session.access_mode);
+                if req.fresh_context
+                    || mode.is_some()
+                    || restart_clear
+                    || matches!(&model, Pick::Set(m) if pinned(&st) != Some(m))
+                {
+                    admission.stage(&mut st);
+                }
                 let new_model = match &model {
                     Pick::Set(m) if st.session.model.as_ref() != Some(m) => Some(Some(m.clone())),
                     // The model the agent reported, now pinned: no switch.
-                    Pick::Set(m) if st.model_from_provider => {
+                    Pick::Set(_) if st.model_from_provider => {
                         st.model_from_provider = false;
-                        let _ = live.persist.send(PersistOp::Model(Some(m.clone())));
                         None
                     }
                     Pick::Clear if pinned(&st).is_some() => Some(None),

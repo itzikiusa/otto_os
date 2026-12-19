@@ -31,7 +31,7 @@
   import { registry } from '../../lib/commands.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { rel, now } from '../../lib/stores/now.svelte';
-  import { isPopout, isTauri, openPopout } from '../../lib/desktop';
+  import { isPopout, isDesktopApp, openPopout } from '../../lib/desktop';
   import { initialSelection, rememberSelection } from '../../lib/lastSelection';
   import Icon from '../../lib/components/Icon.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -84,7 +84,7 @@
       const { capabilitiesApi } = await import('./capabilities');
       const bundle: SupportBundle = await capabilitiesApi.bundle();
       const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      downloadJson(bundle, `otto-support-bundle-${ts}.json`);
+      if (!(await downloadJson(bundle, `otto-support-bundle-${ts}.json`))) return;
       toasts.success(
         'Support bundle downloaded',
         `${plural(bundle.redaction_hits, 'secret value')} redacted.`,
@@ -317,7 +317,7 @@
   function fileStem(r: InsightReport): string {
     return `insights-${r.kind}-${r.period_start}${r.period_end !== r.period_start ? `_${r.period_end}` : ''}`;
   }
-  function exportMd(r: InsightReport): void {
+  async function exportMd(r: InsightReport): Promise<void> {
     const text = markdownOf(r);
     if (!markdownReadyOf(r) || !text.trim()) {
       if (s.summaryError[keyOf(r)]) {
@@ -328,7 +328,7 @@
       }
       return;
     }
-    downloadText(text, `${fileStem(r)}.md`, 'text/markdown');
+    if (!(await downloadText(text, `${fileStem(r)}.md`, 'text/markdown'))) return;
     toasts.success('Summary exported', `${fileStem(r)}.md`);
   }
   async function downloadHtml(r: InsightReport): Promise<void> {
@@ -348,7 +348,7 @@
   async function openWindow(r: InsightReport): Promise<void> {
     const route = `insights/r/${r.kind}/${r.period_start}/${r.period_end}`;
     try {
-      if (isTauri && (await openPopout(route, `Insights · ${periodShort(r)}`))) return;
+      if (isDesktopApp && (await openPopout(route, `Insights · ${periodShort(r)}`))) return;
       if (!r.html_path) return;
       const html = await insightsApi.readText(r.html_path);
       const attr = escapeHtml(html);

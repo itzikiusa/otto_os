@@ -3,10 +3,10 @@
 // where one stray reactive read used to re-run boot code (c14b1d5e). Returns
 // one teardown for all of them (sign-out unmounts the shell).
 
-import { badgeWriter, tauriBadgeSink } from '../lib/dockBadge';
-import { tauriTrayStatusSink, trayStatusCounts, trayStatusWriter } from '../lib/trayStatus';
+import { badgeWriter, desktopBadgeSink } from '../lib/dockBadge';
+import { desktopTrayStatusSink, trayStatusCounts, trayStatusWriter } from '../lib/trayStatus';
 import { isEmbedded } from '../lib/desktop';
-import { isTauri, ui } from '../lib/stores/ui.svelte';
+import { isDesktopApp, ui } from '../lib/stores/ui.svelte';
 import { auth } from '../lib/stores/auth.svelte';
 import { notifications } from '../lib/stores/notifications.svelte';
 import { availableModules } from '../lib/sidebar';
@@ -50,17 +50,17 @@ export function installShell(deps: PaletteDeps): () => void {
   const stopPalette = installPaletteSources(deps);
   const stopBadge = $effect.root(() => {
     // Dock badge = sessions waiting on you (A1). Once per window; the shell
-    // command itself only honours the main window. Unmount (sign-out) → 0.
-    if (!isTauri || isEmbedded) return;
-    const badge = badgeWriter(tauriBadgeSink);
+    // command honours the main or oldest surviving workspace. Sign-out → 0.
+    if (!isDesktopApp || isEmbedded) return;
+    const badge = badgeWriter(desktopBadgeSink);
     $effect(() => badge.set(ws.needsYouCount));
     return () => badge.flush(0);
   });
   const stopTrayStatus = $effect.root(() => {
     // Menu-bar glyph & tooltip: driven from the primary app window so the
     // tray popover WebView stays unbuilt until first click. Unmount → (0, 0).
-    if (!isTauri || isEmbedded) return;
-    const status = trayStatusWriter(tauriTrayStatusSink);
+    if (!isDesktopApp || isEmbedded) return;
+    const status = trayStatusWriter(desktopTrayStatusSink);
     $effect(() => {
       if (auth.phase !== 'ready') return;
       const counts = trayStatusCounts({

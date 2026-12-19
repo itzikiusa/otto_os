@@ -42,8 +42,8 @@ async function nativeFixture(page: Page, host = false) {
     Object.assign(window, {
       __roomNative: fixture,
       __OTTO_WIN__: host ? 'host-room-1' : 'main',
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
-      __TAURI_INTERNALS__: {
+      __OTTO_EVENTS__: { unregisterListener() {} },
+      __OTTO_DESKTOP__: {
         metadata: { currentWindow: {label: host ? 'host-room-1' : 'main'}, currentWebview: {label: host ? 'host-room-1' : 'main'} },
         transformCallback(callback: (value: unknown) => void) { callbacks.set(++id, callback); return id; },
         unregisterCallback(key: number) { callbacks.delete(key); },
@@ -145,7 +145,7 @@ for (const scheme of ['light', 'dark'] as const) {
   });
 }
 
-// Browser (no Tauri): a hosted room opens in its own tab and receives the
+// Browser (no Rune): a hosted room opens in its own tab and receives the
 // credential from the tab that opened it by postMessage. The credential is
 // often a Svelte `$state` proxy (StartRoomModal's `created`), which
 // postMessage cannot clone — the reply threw DataCloneError and the room tab

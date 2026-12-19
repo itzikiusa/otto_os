@@ -1,3 +1,4 @@
+import { TELEMETRY_COMPONENTS } from '../src/plugins/telemetry.ts';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
@@ -8,6 +9,7 @@ import { loadSource, deferred } from './sourceHarness.ts';
 function load(): Record<string, any> & { clocks: () => number } {
   let clocks = 0;
   const telemetry = loadSource(new URL('../src/lib/telemetryRuntime.ts', import.meta.url), {
+    '../plugins/telemetry': { TELEMETRY_COMPONENTS },
     './telemetry': { installTelemetryRuntime() {} },
     './poll': { pollWhileVisible: () => { clocks++; return { stop: () => clocks-- }; } },
   }, { crypto: webcrypto, performance });
@@ -19,6 +21,7 @@ test('initial application hooks need no runtime; an opt-in import connects the s
   assert.equal(hooks.startMeasurement('ui.render', 'agents'), null);
   assert.equal(hooks.apiComponent('/repos/private'), 'other');
   const runtime = loadSource(new URL('../src/lib/telemetryRuntime.ts', import.meta.url), {
+    '../plugins/telemetry': { TELEMETRY_COMPONENTS },
     './telemetry': hooks,
     './poll': { pollWhileVisible: () => ({ stop() {} }) },
   });
@@ -182,6 +185,7 @@ test('hiding a view during paint discards render and navigation instead of recor
   const doc = { hidden: false, addEventListener: (name: string, fn: () => void) => listeners.set(name, fn), removeEventListener: (name: string) => listeners.delete(name) };
   let frame: (() => void) | undefined;
   const t = loadSource(new URL('../src/lib/telemetryRuntime.ts', import.meta.url), {
+    '../plugins/telemetry': { TELEMETRY_COMPONENTS },
     './telemetry': { installTelemetryRuntime() {} },
     './poll': { pollWhileVisible: () => ({ stop() {} }) },
   }, { crypto: webcrypto, performance, document: doc, requestAnimationFrame: (fn: () => void) => { frame = fn; return 1; }, cancelAnimationFrame: () => { frame = undefined; } });
@@ -291,6 +295,7 @@ test('frame-delay probe records a stalled frame, not a throttled 30 Hz cadence',
   const frames: Array<() => void> = [];
   const doc = { hidden: false, addEventListener() {}, removeEventListener() {} };
   const t = loadSource(new URL('../src/lib/telemetryRuntime.ts', import.meta.url), {
+    '../plugins/telemetry': { TELEMETRY_COMPONENTS },
     './telemetry': { installTelemetryRuntime() {} },
     './poll': { pollWhileVisible: () => ({ stop() {} }) },
   }, {
@@ -413,6 +418,7 @@ test('unfocused window and visibility resume grace suppress false ui.frame_delay
   };
   let pollMs = 0;
   const t = loadSource(new URL('../src/lib/telemetryRuntime.ts', import.meta.url), {
+    '../plugins/telemetry': { TELEMETRY_COMPONENTS },
     './telemetry': { installTelemetryRuntime() {} },
     './poll': { pollWhileVisible: (_fn: unknown, opts: { ms: number }) => { pollMs = opts.ms; return { stop() {} }; } },
   }, {
@@ -488,6 +494,7 @@ test('telemetryBoot skips beginNavigation while document is hidden', async () =>
 test('client spans treat 404 as ok, drop AbortError as canceled, and gate decode/queue spans with parent linking', async () => {
   let clock = 100;
   const t = loadSource(new URL('../src/lib/telemetryRuntime.ts', import.meta.url), {
+    '../plugins/telemetry': { TELEMETRY_COMPONENTS },
     './telemetry': { installTelemetryRuntime() {} },
     './poll': { pollWhileVisible: () => ({ stop() {} }) },
   }, { crypto: webcrypto, performance: { now: () => clock, timeOrigin: 0 } });

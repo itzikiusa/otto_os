@@ -1,4 +1,4 @@
-import type { FileDiff, PrComment } from '../../../lib/api/types';
+import type { FileDiff, PrComment, Repo } from '../../../lib/api/types';
 
 /** Context is separate from the person's draft and only assembled on send. */
 export interface ComposerContext {
@@ -20,10 +20,14 @@ export function addComposerContext(current: readonly ComposerContext[], added: C
 export function assembleComposerMessage(text: string, context: readonly ComposerContext[]): string {
   if (!context.length) return text;
   const headerFor = (c: ComposerContext): string => {
+    if (c.id.startsWith('document:')) return 'Attached text file';
+    if (c.id.startsWith('thread:')) return 'Related thread excerpt';
+    if (c.id.startsWith('vault:')) return 'Vault note';
     if (c.id.startsWith('file:')) return 'File context';
     if (c.id.startsWith('dir:')) return 'Folder context';
     if (c.id.startsWith('terminal:')) return 'Terminal output';
     if (c.id.startsWith('notes:')) return 'Review notes on the diff';
+    if (c.id.startsWith('recovery:')) return 'Previous conversation for reference';
     return c.kind === 'diff' ? 'Diff context' : 'Review conversation';
   };
   return [text, ...context.map((c) => `--- ${headerFor(c)}: ${c.label} ---\n${c.text}`)].filter(Boolean).join('\n\n');
@@ -76,8 +80,19 @@ export function terminalContext(selection: string): ComposerContext {
   return { id: `terminal:${text.length}:${(h >>> 0).toString(36)}`, kind: 'diff', label: `Terminal · ${n} ${n === 1 ? 'line' : 'lines'}`, text };
 }
 
+// Keep the stable id for matching a draft chip, but give the person and
+// provider the checkout name they recognize. A remote URL isn't needed.
+export type DiffRepo = Pick<Repo, 'id' | 'name'>;
+
+export function diffHeader(repo: DiffRepo, file: FileDiff, target: string): string {
+  const source = target === 'working' ? 'Working tree (uncommitted)' : target;
+  const name = repo.name?.replace(/[\r\n]/g, ' ').trim() || 'Current checkout';
+  const previous = file.old_path ? `\nPrevious path: ${file.old_path}` : '';
+  return `Repository: ${name}\nDiff: ${source}\nFile: ${file.path}${previous}`;
+}
+
 /** Keep the displayed selection, including old/new numbering for deleted lines. */
-export function diffContext(repoId: string, file: FileDiff, selection?: { hunk: number; line?: number }, target = 'working'): ComposerContext {
+export function diffContext(repo: DiffRepo, file: FileDiff, selection?: { hunk: number; line?: number }, target = 'working'): ComposerContext {
   const hunk = selection ? file.hunks[selection.hunk] : null;
   const line = selection?.line != null ? hunk?.lines[selection.line] : null;
   const location = line ? `${file.path}:${line.new_line ?? line.old_line ?? ''}` : file.path;
@@ -87,8 +102,8 @@ export function diffContext(repoId: string, file: FileDiff, selection?: { hunk: 
     return `[${nums}] ${l.origin === 'add' ? '+' : l.origin === 'del' ? '-' : ' '}${l.content.replace(/\n$/, '')}`;
   })].join('\n')).join('\n');
   return {
-    id: `diff:${repoId}:${target}:${file.path}:${selection ? `${hunk?.header ?? selection.hunk}:${line ? `${line.origin}:${line.old_line}:${line.new_line}` : 'hunk'}` : 'file'}`,
+    id: `diff:${repo.id}:${target}:${file.path}:${selection ? `${hunk?.header ?? selection.hunk}:${line ? `${line.origin}:${line.old_line}:${line.new_line}` : 'hunk'}` : 'file'}`,
     kind: 'diff', label: `${location}${selection && !line ? ' · hunk' : ''}`, path: file.path,
-    text: `Repository: ${repoId}\nDiff: ${target === 'working' ? 'Working tree (uncommitted)' : target}\nFile: ${file.path}${file.old_path ? `\nPrevious path: ${file.old_path}` : ''}\n\n${body}`,
+    text: `${diffHeader(repo, file, target)}\n\n${body}`,
   };
 }

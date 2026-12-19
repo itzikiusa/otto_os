@@ -22,7 +22,7 @@
   import StudioBadge from './StudioBadge.svelte';
   import { EXPLICIT_RELS, policyLabel, relLabel, type LinkRow } from './model';
   import { library } from './library.svelte';
-  import { openArtifact, openStoryInProduct } from './nav';
+  import { canOpenProduct, openArtifact, openStoryInProduct } from './nav';
   import { isMirroredError } from './versionRows';
 
   interface Props {
@@ -282,7 +282,7 @@
       <div class="field">
         <span class="lbl" id="dh-link-target">Target</span>
         <div class="seg-row" role="radiogroup" aria-labelledby="dh-link-target">
-          {#each [['artifact', 'A design'], ['story', 'A story'], ['url', 'A web page']] as [k, l] (k)}
+          {#each [['artifact', 'A design'], ['story', 'A story'], ['url', 'A web page']].filter(([id]) => id !== 'story' || canOpenProduct() || target === 'story') as [k, l] (k)}
             <button type="button" role="radio" aria-checked={target === k} tabindex={target === k ? 0 : -1} onkeydown={radioKey} class="pill-toggle" class:on={target === k}
               onclick={() => (target = k as typeof target)}>{l}</button>
           {/each}

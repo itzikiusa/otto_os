@@ -11,7 +11,7 @@ import time
 BUILD_JOBS = {
     "Tagged commit is on main with green CI",
     "Build ottod (arm64, release)",
-    "Build desktop shell (Tauri, arm64)",
+    "Build desktop shell (Rune, arm64)",
     "Build Otto.app (arm64, unsigned)",
 }
 PROTECTED = {"Sign and package", "Draft release"}
@@ -86,7 +86,7 @@ def candidate(run, jobs):
     job = failed[0]
     if job.get("steps") or job.get("runner_id") or job.get("runner_name"):
         return None
-    if job["name"] in ("Build ottod (arm64, release)", "Build desktop shell (Tauri, arm64)"):
+    if job["name"] in ("Build ottod (arm64, release)", "Build desktop shell (Rune, arm64)"):
         if any(j["name"] == "Build Otto.app (arm64, unsigned)" and j["conclusion"] != "skipped" for j in jobs):
             return None
     return job

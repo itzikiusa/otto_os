@@ -5,7 +5,7 @@
 # Three tiers:
 #   * Tier A (<0.8s):  scripts/perf-guards.py (:memory: SQLite migrations +
 #                      EXPLAIN QUERY PLAN zero-SCAN/TEMP-BTREE checks +
-#                      cross-stack Rust/Tauri/UI static constant & AST ratchets)
+#                      cross-stack Rust/Rune/UI static constant & AST ratchets)
 #   * Tier B (<2.0s):  ui/unit/perfGuards.test.ts (deterministic UI eviction,
 #                      batch, lane, and network-call counter invariants)
 #   * Tier C (<18s):   leaf-crate `--lib` `perf_guard_*` operation-count unit

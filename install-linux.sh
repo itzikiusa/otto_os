@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # install-linux.sh — provision a Linux host and build the Otto daemon (ottod) +
-# web UI from source. No DMG, no Tauri desktop shell (that part is macOS-only) —
+# web UI from source. No DMG, no Rune desktop shell (that part is macOS-only) —
 # just the headless daemon + the browser UI it serves, exactly what you want on a
 # server / CI box (e.g. Jenkins).
 #

@@ -115,6 +115,7 @@ pub(super) async fn steer_turn(
             }
         };
         let epoch = proc.epoch;
+        let confirms_effort = proc.driver.confirms_effort();
         let mut user = item(
             step.pending_steer_id
                 .clone()
@@ -141,8 +142,10 @@ pub(super) async fn steer_turn(
             if let Some(item_id) = step.pending_steer_id.take() {
                 watch_interjection(inner, live, item_id);
             }
-            let response = pending.publish(inner, live, &mut st, (!acp_steer).then_some(req));
+            let response = pending.publish(inner, live, &mut st, (!confirms_effort).then_some(req));
             apply_step_opts(inner, live, &mut st, step, true, true);
+            drop(st);
+            super::admission::watch_dispatch(inner, live);
             return Ok(Some(response));
         };
 
@@ -254,6 +257,8 @@ impl SteerItem {
         if let Some(req) = effort {
             selection::accept_effort(inner, live, st, req);
         }
+        let (status, last_error) = current_status(st);
+        set_session_status(inner, live, st, status, last_error);
         let pending_steer_id =
             (self.user.status == TurnItemStatus::Pending).then(|| self.user.id.clone());
         upsert_item(inner, live, st, self.user);
@@ -277,7 +282,7 @@ fn watch_interjection(inner: &Arc<Inner>, live: &Arc<Live>, item_id: Id) {
             return;
         };
         let mut st = live.lock();
-        settle_interjection(
+        settle_delivery(
             &inner,
             &live,
             &mut st,
@@ -287,7 +292,7 @@ fn watch_interjection(inner: &Arc<Inner>, live: &Arc<Live>, item_id: Id) {
     });
 }
 
-pub(super) fn settle_interjection(
+pub(super) fn settle_delivery(
     inner: &Inner,
     live: &Live,
     st: &mut State,
@@ -310,7 +315,10 @@ pub(super) fn settle_interjection(
     };
     user.status = status;
     user.error = match status {
-        TurnItemStatus::Failed => Some("Grok declined this message.".into()),
+        TurnItemStatus::Failed => Some(format!(
+            "{} declined this message.",
+            crate::driver::provider_name(st.session.provider)
+        )),
         TurnItemStatus::Interrupted => {
             Some("Delivery unconfirmed. Check the reply before resending.".into())
         }

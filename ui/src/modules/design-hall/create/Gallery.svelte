@@ -11,6 +11,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { getProduction, listCreations } from '../../../lib/api/productions';
+  import { canViewAudio } from '../../../lib/design/audioAccess';
   import { pollWhileVisible } from '../../../lib/poll';
   import { syncPollerWithPageActive, usePageActive } from '../../../lib/pageActive.svelte';
   import type { DesignArtifact, Production, ProductionSummary, TtsClip } from '../../../lib/api/types';
@@ -40,7 +41,8 @@
   // Ones still being worked on come first.
   const active = (e: Entry) => e.type === 'scene' && ['running', 'planning', 'ready'].includes((createStore.productions[e.p.id] ?? e.p).status);
   const shown = $derived.by<Entry[]>(() => {
-    const all = [...started.map((p): Entry => ({ key: `p:${p.id}`, at: p.updated_at, type: 'scene', p })), ...entries];
+    const visible = canViewAudio() ? entries : entries.filter(e => e.type !== 'clip');
+    const all = [...started.map((p): Entry => ({ key: `p:${p.id}`, at: p.updated_at, type: 'scene', p })), ...visible];
     return [...all.filter(active), ...all.filter((e) => !active(e))];
   });
   const projects = $derived(projectsOf(summaries));

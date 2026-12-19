@@ -1,4 +1,4 @@
-// Bridges native Tauri menu-bar events to in-app actions. The Rust shell emits
+// Bridges native Rune menu-bar events to in-app actions. The Rust shell emits
 // `otto://menu` with the menu item id; the SPA owns all behavior.
 
 import { computerPane } from './stores/computerPane.svelte';
@@ -11,16 +11,16 @@ import { selectAllInFocus } from './selectall';
 import { installUndoKeyGuard, undoRedoInFocus } from './undoredo';
 import { sidePane } from './stores/sidePane.svelte';
 import { nativePane } from './nativePane';
-import { isEmbedded, closePopoutWindow } from './desktop';
+import { isEmbedded, isPopout, closePopoutWindow } from './desktop';
 import { postToHost } from './embedGuest';
 import { dismissTopDialog, keyContext, modalKeyVerdict, pageClaimsAlias } from './keys';
 import { sessionVerbsApply } from './stores/sessionScope';
 import { updates } from './stores/updates.svelte';
 
 export function handleMenu(id: string): void {
-  // A dialog is up in this window: Close Tab closes it, and New Session /
-  // End Session / … never act on the window behind it.
-  const verdict = modalKeyVerdict(id, ui.modalCount > 0);
+  // The command palette owns its own dialog and doesn't push modalCount.
+  // Check overlays before forwarding to a pane or changing the active route.
+  const verdict = modalKeyVerdict(id, ui.overlayOpen);
   if (verdict === 'dismiss') return dismissTopDialog();
   if (verdict === 'drop') return;
   // The window's menu while its side-by-side pane has focus: ⌘A / ⌘W / the
@@ -118,19 +118,21 @@ export function handleMenu(id: string): void {
   }
 }
 
-/** Subscribe to native menu events (Tauri only). Returns an unlisten fn.
+/** Subscribe to native menu events (Rune only). Returns an unlisten fn.
  *  Listens on THIS webview window (not globally): the shell emits menu ids to
  *  the focused window only, so Cmd+W/Cmd+T act on one window — a global
  *  listener would receive targeted events for every window and re-broadcast
  *  the action (multi-window). */
-export async function attachMenuBridge(): Promise<() => void> {
+export async function attachMenuBridge(enableUpdates: boolean): Promise<() => void> {
   // Once per window: the side-by-side pane gets menu items forwarded by its
   // host instead (a second listener would run every item twice), though it
   // still needs the undo key guard so relayed ⌘Z never double-undoes.
-  if (!('__TAURI_INTERNALS__' in window)) return () => {};
+  if (!('__OTTO_DESKTOP__' in window)) return () => {};
   if (isEmbedded) return installUndoKeyGuard();
   try {
-    const { getCurrentWebview } = await import('@tauri-apps/api/webview');
+    // A native menu action can trigger a check before the lazy dialog mounts.
+    if (enableUpdates) await updates.init(!isPopout);
+    const { getCurrentWebview } = await import('#desktop/webview');
     const unlisten = await getCurrentWebview().listen<string>('otto://menu', (e) =>
       handleMenu(e.payload),
     );
@@ -145,7 +147,7 @@ export async function attachMenuBridge(): Promise<() => void> {
 }
 
 /**
- * Window-close behavior (Tauri).
+ * Window-close behavior (Rune).
  *
  * Sessions are owned by the daemon (ottod), which runs under launchd with
  * KeepAlive and persists independently of the app window — exactly like loom's

@@ -1,13 +1,13 @@
 //! Isolated synthetic WKWebView proof. Does not start ottod or load Otto state.
 //! Run: cargo run --example pane_reparent_probe
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use tauri::{
-    LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl, WebviewWindowBuilder,
+use otto_desktop::native::{
+    self, probe, LogicalPosition, LogicalSize, WebviewBuilder, WebviewUrl, WebviewWindowBuilder,
     WindowBuilder,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
-fn evaluate(view: &tauri::Webview, script: &str) -> String {
+fn evaluate(view: &native::Webview, script: &str) -> String {
     let (tx, rx) = std::sync::mpsc::channel();
     view.eval_with_callback(script, move |value| {
         let _ = tx.send(value);
@@ -19,24 +19,15 @@ fn evaluate(view: &tauri::Webview, script: &str) -> String {
 
 static PROBE_RESULT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(2);
 fn main() {
-    let mut context = tauri::generate_context!();
-    context.config_mut().app.windows.clear();
-    context.config_mut().identifier =
-        format!("com.otto.pane-reparent-probe-{}", std::process::id());
     let loads = Arc::new(AtomicUsize::new(0));
-    tauri::Builder::default()
-        .register_uri_scheme_protocol("paneproof", |_, _| {
-            tauri::http::Response::builder().header("Content-Type", "text/html").body(b"<!doctype html><title>Isolated pane proof</title><textarea id=draft>unsaved draft</textarea><div style='height:4000px'>Live document</div>".to_vec()).unwrap()
-        })
-        .setup(move |app| {
+    probe::run(probe::Fixture::Scheme("paneproof", "<!doctype html><title>Isolated pane proof</title><textarea id=draft>unsaved draft</textarea><div style='height:4000px'>Live document</div>"), move |app| {
             let _host = WebviewWindowBuilder::new(app, "main", WebviewUrl::External("paneproof://localhost/host".parse().unwrap())).incognito(true).title("Isolated pane proof host").inner_size(800.0,600.0).build()?;
             let detached = WindowBuilder::new(app, "proof-detached").title("Isolated pane proof detached").inner_size(600.0,450.0).build()?;
             let counter = loads.clone();
             let host_window = app.get_window("main").unwrap();
-            let child = host_window.add_child(WebviewBuilder::new("proof-child", WebviewUrl::External("paneproof://localhost/child".parse().unwrap())).incognito(true).on_page_load(move |_, payload| {
-                if payload.event() == tauri::webview::PageLoadEvent::Finished { counter.fetch_add(1, Ordering::SeqCst); }
+            let child = host_window.add_child(WebviewBuilder::new("proof-child", WebviewUrl::External("paneproof://localhost/child".parse().unwrap())).incognito(true).on_page_load(move |event,_| {if matches!(event, wry::PageLoadEvent::Finished) { counter.fetch_add(1, Ordering::SeqCst); }
             }), LogicalPosition::new(400.0,0.0), LogicalSize::new(400.0,600.0))?;
-            let app = app.handle().clone();
+            let app = app.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -62,7 +53,6 @@ fn main() {
                 let code=if result.is_ok(){0}else{1};PROBE_RESULT.store(code,std::sync::atomic::Ordering::SeqCst);if code != 0 {std::process::exit(code)}app.exit(code);
             });
             Ok(())
-        })
-        .run(context).expect("isolated probe runtime");
+        });
     std::process::exit(PROBE_RESULT.load(std::sync::atomic::Ordering::SeqCst));
 }

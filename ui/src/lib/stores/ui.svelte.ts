@@ -84,7 +84,7 @@ const LS = {
   apiBuilderH: 'otto_api_builder_h',
 };
 
-export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+export const isDesktopApp = typeof window !== 'undefined' && '__OTTO_DESKTOP__' in window;
 
 /** Read a JSON-encoded value from localStorage, falling back on miss/parse-error. */
 function lsGetJson<T>(key: string, fallback: T): T {
@@ -127,7 +127,7 @@ function savedPhoto(): { light: string; dark: string } | null {
 }
 
 function savedBrowserPanelVersion(): BrowserPanelVersion {
-  return lsGet(LS.browserPanelVersion) === 'v1' && isTauri && !isEmbedded ? 'v1' : 'v2';
+  return lsGet(LS.browserPanelVersion) === 'v1' && isDesktopApp && !isEmbedded ? 'v1' : 'v2';
 }
 
 function savedClosePref(): '' | 'archive' | 'delete' {
@@ -532,7 +532,7 @@ class UiStore {
     lsSet(LS.apiBuilderH, '0');
   }
   setBrowserPanelVersion(v: BrowserPanelVersion): void {
-    this.browserPanelVersion = isTauri && !isEmbedded ? v : 'v2';
+    this.browserPanelVersion = isDesktopApp && !isEmbedded ? v : 'v2';
     lsSet(LS.browserPanelVersion, v);
   }
   setBrowserAgentOpen(on: boolean): void {
@@ -607,7 +607,7 @@ class UiStore {
   }
 
   /**
-   * In Tauri, scale the page via the native WKWebView zoom instead of CSS
+   * In Rune, scale the page via the native WKWebView zoom instead of CSS
    * `zoom`. CSS `zoom` rasterizes the WebGL terminal canvas at the unscaled
    * size and then stretches it → blurry text at any zoom ≠ 100%. Native page
    * zoom re-rasterizes everything (terminal included) at the proper resolution,
@@ -615,9 +615,9 @@ class UiStore {
    * shell falls back to CSS `zoom`. macOS support relies on `macos-private-api`.
    */
   async applyNativeZoom(): Promise<void> {
-    if (!isTauri) return;
+    if (!isDesktopApp) return;
     try {
-      const { getCurrentWebview } = await import('@tauri-apps/api/webview');
+      const { getCurrentWebview } = await import('#desktop/webview');
       await getCurrentWebview().setZoom(this.zoom);
     } catch {
       /* zoom permission/API unavailable — CSS fallback still applies in web */

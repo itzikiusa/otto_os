@@ -14,7 +14,7 @@ import { isWebkitProject } from './perf';
 //     fired inside VALUES data → requests carry only the current statement and
 //     never fire inside string literals;
 //   • switching query tabs rebuilt (re-parsed) the editor and dropped undo.
-// Runs in WebKit (≈ Tauri's WKWebView). The typing budget is deliberately
+// Runs in WebKit (≈ Rune's WKWebView). The typing budget is deliberately
 // generous (loaded CI machines) — the structural assertions catch regressions.
 // Uses the Docker-free mocked connection (db-mock.ts).
 // ─────────────────────────────────────────────────────────────────────────────

@@ -1,4 +1,4 @@
-// App updates (the desktop shell's updater, apps/desktop/src-tauri/src/updater.rs).
+// App updates (the desktop shell's updater, apps/desktop/src-tauri/src/updater/mod.rs).
 // The shell checks, downloads, verifies and stages a release build and owns the
 // truth; this store mirrors it (`otto://update`) for the sidebar row, the
 // Update dialog and Settings ▸ Updates. Only the root account in the desktop
@@ -14,7 +14,7 @@
 // which name what keeps running before the restart. Nothing here restarts on
 // its own.
 
-import { isTauri } from '../desktop';
+import { isDesktopApp } from '../desktop';
 import { api } from '../api/client';
 import { confirmer } from '../confirm.svelte';
 import { toasts } from '../toast.svelte';
@@ -181,7 +181,7 @@ export function restartAsk(
 }
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  const { invoke } = await import('@tauri-apps/api/core');
+  const { invoke } = await import('#desktop/core');
   return invoke<T>(cmd, args);
 }
 
@@ -199,21 +199,30 @@ class UpdatesStore {
   restarting = $state(false);
   /** True while `restartNow` runs its bounded pre-restart check + impact count. */
   checkingBeforeRestart = $state(false);
-  #started = false;
+  #listening: Promise<void> | null = null;
   #toasts = false;
   #impactSeq = 0;
   #restartPending = false;
 
   /** Read the shell's state once and follow its broadcasts (idempotent).
    *  `toasts`: this window announces how the last update went (main only). */
-  init(toastsHere: boolean): void {
-    if (!isTauri || this.#started) return;
-    this.#started = true;
+  init(toastsHere: boolean): Promise<void> {
+    if (!isDesktopApp) return Promise.resolve();
+    if (this.#listening) return this.#listening;
     this.#toasts = toastsHere;
-    void call<UpdateState>('update_state').then((s) => this.apply(s)).catch(() => {});
-    void import('@tauri-apps/api/event')
-      .then(({ listen }) => listen<UpdateState>('otto://update', (e) => this.apply(e.payload)))
-      .catch(() => {});
+    // Listen before taking the snapshot. The menu is live as soon as this
+    // promise settles, even if the update dialog chunk is still loading.
+    this.#listening = import('#desktop/event').then(async ({ listen }) => {
+      let received = false;
+      await listen<UpdateState>('otto://update', (e) => {
+        received = true;
+        this.apply(e.payload);
+      }).catch(() => {});
+      void call<UpdateState>('update_state').then((state) => {
+        if (!received) this.apply(state);
+      }).catch(() => {});
+    }).catch(() => { this.#listening = null; });
+    return this.#listening;
   }
 
   apply(s: UpdateState): void {
@@ -249,7 +258,7 @@ class UpdatesStore {
   /** A check the person asked for; its failure (offline…) arrives as an
    *  error state and is shown, unlike an automatic one's. */
   async check(): Promise<void> {
-    if (!isTauri) return;
+    if (!isDesktopApp) return;
     this.checkError = null;
     try {
       const s = await call<UpdateState>('update_check');
@@ -324,7 +333,7 @@ class UpdatesStore {
    *  running and run a bounded check for an even newer release, let the user
    *  choose when a newer version is available, else confirm once and install. */
   async restartNow(): Promise<void> {
-    if (!isTauri || this.restarting || this.checkingBeforeRestart || this.state?.phase !== 'staged' || !readyVersion(this.state)) return;
+    if (!isDesktopApp || this.restarting || this.checkingBeforeRestart || this.state?.phase !== 'staged' || !readyVersion(this.state)) return;
     this.checkingBeforeRestart = true;
     try {
       const tasks: Promise<unknown>[] = [this.loadImpact()];

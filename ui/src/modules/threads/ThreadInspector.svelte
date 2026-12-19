@@ -10,6 +10,7 @@
   // hover, so the panel itself stays light.
   import { tick, untrack } from 'svelte';
   import { runtimeDrafts } from '../../lib/stores/runtimeDrafts.svelte';
+  import { toasts } from '../../lib/toast.svelte';
   import { addComposerContext, type ComposerContext } from './runtime/composerContext';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -56,6 +57,11 @@
   let { wsKey }: { wsKey: string } = $props();
   const rootPath = $derived(contextCwd ?? ws.scratch?.root_path ?? '');
   const repo = $derived(threadRepos.repoFor(contextCwd, workspaceId));
+  const repoError = $derived(threadRepos.error(contextCwd, workspaceId));
+  const repoHint = $derived(repoError ? 'Couldn’t verify the checkout' : threadRepos.checked(contextCwd, workspaceId) ? 'Not a git repository' : 'Checking the checkout…');
+  // A picked commit, file selection and pending PR belong to one checkout.
+  // Replacing the surface also aborts its requests before the next pane loads.
+  const checkoutKey = $derived(JSON.stringify([wsKey, contextCwd, repo?.id]));
   const branch = $derived(repo ? (git.statusById[repo.id]?.branch ?? null) : null);
   const pr = $derived(threadPrs.prFor(repo, branch));
   const prNeedsAccount = $derived(!!repo && threadPrs.needsAccount(repo, branch));
@@ -71,15 +77,22 @@
     });
   });
 
-  function addContext(context: ComposerContext, ownerId: string): void {
-    if (contextThreadId !== ownerId || threads.focusedSessionId !== ownerId) return;
+  function addContext(context: ComposerContext, ownerId: string): boolean {
+    if (contextThreadId !== ownerId || threads.focusedSessionId !== ownerId) return false;
     const draft = runtimeDrafts.for(ownerId);
-    draft.context = addComposerContext(draft.context, context);
+    const existing = draft.context.find(c => c.id === context.id);
+    if (!existing && draft.context.length >= 32) {
+      toasts.info('Message context full', 'Remove a context item before adding another.');
+      return false;
+    }
+    // A path from Files must not overwrite a richer excerpt already attached.
+    if (!existing || !context.id.startsWith('file:')) draft.context = addComposerContext(draft.context, context);
     if (threads.inspectorCompact) threads.setInspectorOpen(false);
     void tick().then(() => {
       if (threads.focusedSessionId !== ownerId) return;
       document.querySelector<HTMLTextAreaElement>(`[data-testid="runtime-thread-${CSS.escape(ownerId)}"] [data-testid="runtime-composer"]`)?.focus();
     });
+    return true;
   }
 
   interface Surface {
@@ -103,13 +116,13 @@
   const launcher = $derived<Surface[]>([
     { id: 'browser', label: 'Browser', key: 'B', icon: 'globe', prefetch: () => BrowserTab.prefetch() },
     { id: 'files', label: 'Files', key: 'F', icon: 'file', prefetch: () => FilesView.prefetch() },
-    { id: 'changes', label: 'Changes', key: 'C', icon: 'branch', disabled: repo ? null : 'Not a git repository', prefetch: () => ChangesView.prefetch() },
+    { id: 'changes', label: 'Changes', key: 'C', icon: 'branch', disabled: repo || repoError ? null : repoHint, prefetch: () => ChangesView.prefetch() },
     {
       id: 'pr',
       label: 'Pull request',
       key: 'P',
       icon: 'pr',
-      disabled: pr || prNeedsAccount ? null : repo ? 'No open pull request for this branch' : 'Not a git repository',
+      disabled: pr || prNeedsAccount ? null : repo ? 'No open pull request for this branch' : repoHint,
       prefetch: () => PrSurfaceView.prefetch(),
     },
     { id: 'side', label: 'Side chat', key: 'S', icon: 'comment', disabled: canSide ? null : 'Open an agent thread first', prefetch: () => SideChatView.prefetch() },
@@ -360,18 +373,22 @@
       {#if visited.includes('files')}
         <div class="ti-surface" hidden={active !== 'files'} role={onlyFiles ? 'region' : 'tabpanel'} id="threads-insp-panel-files" aria-labelledby="threads-insp-tab-files">
           {#key wsKey}
-            <LazyMount lazy={FilesView} what="files" variant="panel" props={{ rootPath, wsKey, visible: active === 'files' }} />
+            <LazyMount lazy={FilesView} what="files" variant="panel" props={{ rootPath, wsKey, visible: active === 'files', oncontext: addContext }} />
           {/key}
         </div>
       {/if}
       {#if visited.includes('changes')}
         <div class="ti-surface" hidden={active !== 'changes'} role="tabpanel" id="threads-insp-panel-changes" aria-labelledby="threads-insp-tab-changes">
-          <LazyMount lazy={ChangesView} what="changes" variant="panel" props={{ workspaceId, sessionCwd: contextCwd, wsKey, threadId: contextThreadId, oncontext: addContext }} />
+          {#key checkoutKey}
+            <LazyMount lazy={ChangesView} what="changes" variant="panel" props={{ workspaceId, sessionCwd: contextCwd, wsKey, threadId: contextThreadId, oncontext: addContext, visible: active === 'changes' && threads.inspectorVisible }} />
+          {/key}
         </div>
       {/if}
       {#if visited.includes('pr')}
         <div class="ti-surface" hidden={active !== 'pr'} role="tabpanel" id="threads-insp-panel-pr" aria-labelledby="threads-insp-tab-pr">
-          <LazyMount lazy={PrSurfaceView} what="the pull request" variant="panel" props={{ repo, branch, threadId: contextThreadId, oncontext: addContext }} />
+          {#key checkoutKey}
+            <LazyMount lazy={PrSurfaceView} what="the pull request" variant="panel" props={{ repo, branch, threadId: contextThreadId, oncontext: addContext }} />
+          {/key}
         </div>
       {/if}
       {#if visited.includes('side')}

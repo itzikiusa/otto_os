@@ -5,7 +5,7 @@ export type WindowOpenPlan = 'main' | 'detach' | 'popout' | 'side' | 'refuse';
 
 export function windowOpenPlan(p: {
   /** The desktop app (native windows exist). */
-  tauri: boolean;
+  desktop: boolean;
   /** This document is a side pane. */
   embedded: boolean;
   /** The side pane is a native view that can detach into a window. */
@@ -21,6 +21,6 @@ export function windowOpenPlan(p: {
   // The pane already showing it moves out with its document.
   if (p.embedded || p.sideShows) return p.detachable ? 'detach' : p.fallback ? 'side' : 'refuse';
   // A new window of its own: the side pane keeps what it shows.
-  if (p.tauri) return 'popout';
+  if (p.desktop) return 'popout';
   return p.fallback ? 'side' : 'refuse';
 }

@@ -4,14 +4,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { loadSource } from './sourceHarness.ts';
+import { modalKeyVerdict } from '../src/lib/keys.ts';
 
-function menu(closedTab: boolean, attached = false) {
+function menu(closedTab: boolean, attached = false, embedded = false) {
   const calls: string[] = [];
-  const ui = { modalCount: 0, newSessionOpen: false };
+  const ui = { overlayOpen: false, newSessionOpen: false };
   const { handleMenu } = loadSource(new URL('../src/lib/menu.ts', import.meta.url), {
     './stores/ui.svelte': { ui },
     './stores/workspace.svelte': { ws: { activeSessionId: 'local', requestRestart: () => calls.push('restart'), requestCloseTab: () => calls.push('kill'), closeActiveTab: () => { calls.push('tab'); return closedTab; } } },
-    './router.svelte': { router: { go() {} } },
+    './router.svelte': { router: { go: (route: string) => calls.push(route) } },
     './snip': { startSnip() {} },
     './keepAwake.svelte': { keepAwake: { promptCustom() {} } },
     './selectall': { selectAllInFocus() {} },
@@ -19,9 +20,9 @@ function menu(closedTab: boolean, attached = false) {
     './stores/computerPane.svelte': { computerPane: { active: attached ? {} : null } },
     './stores/sidePane.svelte': { sidePane: { handleMenu: () => false, nativeState: null, focused: false } },
     './nativePane': { nativePane: { focus: async () => {} } },
-    './desktop': { isEmbedded: false, closePopoutWindow: async () => { calls.push('window'); return true; } },
-    './embedGuest': { postToHost() {} },
-    './keys': { dismissTopDialog() {}, modalKeyVerdict: () => 'run', keyContext: { terminalFocused: false }, pageClaimsAlias: () => false },
+    './desktop': { isEmbedded: embedded, closePopoutWindow: async () => { calls.push('window'); return true; } },
+    './embedGuest': { postToHost: (message: { type: string }) => calls.push(message.type) },
+    './keys': { dismissTopDialog: () => calls.push('dismiss'), modalKeyVerdict, keyContext: { terminalFocused: false }, pageClaimsAlias: () => false },
     './stores/sessionScope': { sessionVerbsApply: () => true },
     './stores/updates.svelte': { updates: { openDialog: (check?: boolean) => calls.push(`updates:${!!check}`), restartNow: async () => { calls.push('restartNow'); } } },
   });
@@ -40,6 +41,17 @@ test('Close Tab that closed a session tab leaves the window alone', () => {
   assert.deepEqual(m.calls, ['tab']);
 });
 
+test('a focused guest consumes Close Tab in its dialog, then asks the host to close an unclaimed pane', () => {
+  const m = menu(false, false, true);
+  m.ui.overlayOpen = true;
+  for (const id of ['new-session', 'settings', 'walkthroughs', 'session-kill', 'close-tab']) m.handleMenu(id);
+  assert.equal(m.ui.newSessionOpen, false);
+  assert.deepEqual(m.calls, ['dismiss']);
+  m.ui.overlayOpen = false;
+  m.handleMenu('close-tab');
+  assert.deepEqual(m.calls, ['dismiss', 'tab', 'close']);
+});
+
 test('Otto ▸ Check for Updates… opens the Update dialog (the shell runs the check)', () => {
   const m = menu(true);
   m.handleMenu('check-updates');
@@ -55,7 +67,7 @@ test('Otto ▸ Restart to Update to … runs the footer’s restart (count, conf
 test('closePopoutWindow never closes the main window or a pane', () => {
   const src = readFileSync(new URL('../src/lib/desktop.ts', import.meta.url), 'utf8');
   assert.match(src, /if \(!isPopout \|\| isEmbedded\) return false;/);
-  const rs = readFileSync(new URL('../../apps/desktop/src-tauri/src/main.rs', import.meta.url), 'utf8');
+  const rs = readFileSync(new URL('../../apps/desktop/src-tauri/src/lib.rs', import.meta.url), 'utf8');
   assert.match(rs, /"close-window",\s*"Close Window",\s*true,\s*Some\("Cmd\+Shift\+W"\)/, 'File ▸ Close Window (⌘⇧W)');
 });
 

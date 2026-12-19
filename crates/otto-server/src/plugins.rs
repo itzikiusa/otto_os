@@ -364,7 +364,7 @@ impl PluginManager {
         self.repo.upsert(record).await
     }
 
-    /// Spawn every enabled plugin (best-effort; logs per-plugin failures).
+    /// Start enabled plugins that have no live sidecar yet.
     pub async fn start_enabled(&self) {
         let _guard = self.lifecycle.lock().await;
         let enabled = match self.repo.list_enabled().await {
@@ -375,6 +375,18 @@ impl PluginManager {
             }
         };
         futures_util::future::join_all(enabled.into_iter().map(|p| async move {
+            // Boot recovery runs after the API starts accepting requests.
+            // An early enable may already have work in flight. The lifecycle
+            // lock serializes that enable with this check, and the watcher
+            // removes exited children from the map.
+            if self
+                .running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&p.slug)
+            {
+                return;
+            }
             if let Err(e) = self.spawn(&p).await {
                 tracing::warn!(plugin = %p.slug, "plugins: spawn failed: {e}");
                 self.set_last_error(&p.slug, e);
@@ -1367,7 +1379,7 @@ fn ui_dir_inside_source(source: &str, c_base: &std::path::Path) -> bool {
 /// `<base>` hijacking, and third-party framing while keeping local plugin
 /// bundles, inline bootstrap scripts, and `blob:` report downloads working.
 ///
-/// `frame-ancestors` must name the Tauri shell: the packaged app's page is
+/// `frame-ancestors` must name the desktop origin: the packaged app's page is
 /// `tauri://localhost` (`http://tauri.localhost` on some WebKit builds), not
 /// the daemon origin, so `'self'` alone made every plugin page render blank in
 /// the desktop app. No `X-Frame-Options` for the same reason — SAMEORIGIN
@@ -1861,6 +1873,55 @@ mod proxy_timeout_tests {
         assert!(manager.port_of("fixture").is_none());
         assert!(repo.find_enabled_by_token("old").await.unwrap().is_none());
         assert!(repo.find_enabled_by_token("new").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn delayed_startup_preserves_early_enable_and_explicit_restart_still_replaces_it() {
+        let repo = PluginsRepo::new(otto_state::db::test_pool().await);
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(
+            repo.clone(),
+            tmp.path().join("plugins"),
+            tmp.path().into(),
+            "http://127.0.0.1:1".into(),
+        );
+        for slug in ["early", "pending", "disabled"] {
+            repo.upsert(NewPlugin {
+                slug: slug.into(),
+                name: slug.into(),
+                icon: "box".into(),
+                version: "1".into(),
+                description: String::new(),
+                source: tmp.path().to_string_lossy().into(),
+                exec: vec!["/bin/sleep".into(), "60".into()],
+                ui_dir: None,
+                health: "/health".into(),
+                token: slug.into(),
+            })
+            .await
+            .unwrap();
+        }
+        repo.set_enabled("pending", true).await.unwrap();
+        let generation = || manager.running.lock().unwrap()["early"].generation;
+        {
+            let _guard = manager.lifecycle.lock().await;
+            manager.enable("early").await.unwrap();
+        }
+        let original = generation();
+        manager.start_enabled().await;
+        let recovered = generation();
+        let pending = manager.port_of("pending");
+        let disabled = manager.port_of("disabled");
+        {
+            let _guard = manager.lifecycle.lock().await;
+            manager.restart("early").await.unwrap();
+        }
+        let restarted = generation();
+        manager.stop_all().await;
+        assert_eq!(recovered, original, "startup interrupted an early enable");
+        assert!(pending.is_some());
+        assert!(disabled.is_none());
+        assert_ne!(restarted, recovered);
     }
 
     #[tokio::test]

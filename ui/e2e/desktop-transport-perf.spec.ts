@@ -7,7 +7,7 @@ import { apiCtx, daemonInfo, seedWorkspace } from './seed';
 // pass criteria). The UI reaches the daemon over plain HTTP/1.1 and the engine
 // opens at most ~6 sockets per HOST, shared by every page of one network
 // session (every Otto window). This spec measures, in Chromium AND WebKit
-// (≈ Tauri's WKWebView), from a page on the UI origin — so every call is
+// (≈ Rune's WKWebView), from a page on the UI origin — so every call is
 // cross-origin + `Authorization`, i.e. preflighted, exactly like the app:
 //
 //  M1  `/health` latency while 12 long-held requests (`/sessions/{id}/wait`,

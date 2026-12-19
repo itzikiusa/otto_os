@@ -52,9 +52,9 @@ test('Sound waits calmly and a missing kit is one friendly state', async ({ page
   await soundAndKit(page, seed, info);
 });
 
-test('Create is Product’s first tab and the sidebar lands on it', async ({ page }) => {
+test('Create is the first Design Hall tab', async ({ page }) => {
   await page.addInitScript((ws) => localStorage.setItem('otto_workspace', ws), seed.wsId);
-  await page.goto('/#/product');
+  await page.goto('/#/design');
   const tabs = page.getByRole('tablist', { name: 'View' });
   await expect(tabs.getByRole('tab').first()).toHaveText('Create');
   await tabs.getByRole('tab', { name: 'Create' }).click();

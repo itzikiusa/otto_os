@@ -60,6 +60,9 @@
   // Theme (native / pro-dark / warm), scheme (auto / light / dark), accent.
   import { ui, TERM_FONT_OPTIONS, type SchemePref, type ThemeName, type Direction } from '../../lib/stores/ui.svelte';
   import { inboxDensity } from '../../lib/stores/inboxDensity.svelte';
+  import { OPTIONAL_PLUGINS, builtinEnabled, builtinPermitted, inModuleScope } from '../../lib/sidebar';
+  import { setBuiltinEnabled } from '../../lib/stores/builtinPlugins.svelte';
+  import { auth } from '../../lib/stores/auth.svelte';
   import { agentEmoji } from '../../lib/stores/agentEmoji.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { radioKey } from '../../lib/radioKey';
@@ -67,6 +70,12 @@
   import { AMBIENT_MODES, ambientImage, type AmbientMode } from '../../lib/ambient';
   import { barStore } from '../../lib/stores/bar.svelte';
   import type { BarPref } from '../../lib/floatingBar';
+
+  const optionalPlugins = $derived(OPTIONAL_PLUGINS.filter(({ id }) =>
+    inModuleScope(id) && builtinPermitted(id, (f) => auth.can(f, 'view'))));
+  function togglePlugin(id: string, enabled: boolean): void {
+    if (!setBuiltinEnabled(id, enabled)) toasts.info('Changed for this window only', 'This device couldn’t save the preference.');
+  }
 
   // Below the fold: their own chunks, so the default Settings page paints light.
   const LightModeSection = lazyComponent(() => import('./AppearanceLightMode.svelte'));
@@ -443,6 +452,22 @@
         keep the ⌘K sheet. Saved per device.
       </p>
     </div>
+    {#if optionalPlugins.length}
+      <div class="appearance-row">
+        <h3 class="section-title">Built-in plugins on this device</h3>
+        <div class="toggle-block">
+          {#each optionalPlugins as plugin (plugin.id)}
+            <SettingToggle
+              label={plugin.label}
+              hint={plugin.optional?.description}
+              checked={builtinEnabled(plugin.id)}
+              onchange={(on) => togglePlugin(plugin.id, on)}
+              testid={`builtin-${plugin.id}`}
+            />
+          {/each}
+        </div>
+      </div>
+    {/if}
     <div class="appearance-row">
       <h3 class="section-title">Sessions on this device</h3>
       <div class="toggle-block">

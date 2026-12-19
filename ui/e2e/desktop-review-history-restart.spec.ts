@@ -10,6 +10,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { killClickhouseFor } from './global-teardown';
+import { fixtureAgentEnv } from './fixture-agent-env.ts';
 import { report } from './securityReviewFixture';
 
 const BIN = process.env.OTTO_E2E_BIN ?? resolve('..', 'target/debug/ottod');
@@ -33,14 +34,15 @@ class Daemon {
   async start() {
     const fake = join(this.dir, 'fake-agent-bin');
     mkdirSync(fake, { recursive: true });
-    for (const cli of ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'muse']) {
+    const home = join(this.dir, 'home');
+    mkdirSync(home, { recursive: true });
+    for (const cli of ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'muse', 'pi']) {
       writeFileSync(join(fake, cli), '#!/bin/sh\necho "otto e2e: agent CLIs are disabled here"\nexec cat\n');
       chmodSync(join(fake, cli), 0o755);
     }
     const out = openSync(this.log, 'a');
     this.child = spawn(BIN, [], { stdio: ['ignore', out, out], env: {
-      ...process.env,
-      PATH: fake + ':' + (process.env.PATH ?? ''),
+      ...fixtureAgentEnv(home, fake),
       OTTO_DATA_DIR: this.dir, OTTO_PORT: String(this.port),
       OTTO_SELF_IMPROVE: '0', OTTO_CLI_UPDATE: '0', OTTO_E2E: '1',
       OTTO_TAILSCALE_CLI: join(this.dir, 'no-tailscale'),

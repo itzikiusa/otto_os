@@ -243,7 +243,7 @@ pub fn build_router_with_assets(
 /// `CorsLayer::permissive()` (which echoed *any* origin) for a restricted
 /// allowlist that rejects arbitrary public web origins while keeping every way
 /// the UI actually reaches the daemon working:
-///   - the Tauri native shell (`tauri://localhost`, `http://tauri.localhost`);
+///   - the desktop webview (`tauri://localhost`, `http://tauri.localhost`);
 ///   - same-origin / loopback (the SPA served by the daemon, and `vite` in dev);
 ///   - private LAN + Tailscale hosts (the remote/mobile access feature).
 ///
@@ -303,7 +303,7 @@ const CORS_PREFLIGHT_MAX_AGE: std::time::Duration = std::time::Duration::from_se
 /// Whether a request `Origin` is trusted by [`cors_layer`], given the request's
 /// own `Host` (port-stripped).
 ///
-/// Loopback + Tauri origins are always trusted (the desktop app, `vite` in dev).
+/// Loopback + desktop origins are always trusted (the desktop app, `vite` in dev).
 /// A private-LAN (RFC-1918) or Tailscale (`*.ts.net`) origin is trusted only
 /// when it names the SAME host the request was sent to — i.e. a page this
 /// machine serves on another port (vite `--host`, the network listener). It
@@ -328,11 +328,11 @@ fn is_allowed_origin_for(origin: &str, request_host: Option<&str>) -> bool {
         && (is_private_lan_host(&host) || host_guard::tailscale_allowed(&host))
 }
 
-/// Origins trusted regardless of the request's `Host`: the Tauri webview
+/// Origins trusted regardless of the request's `Host`: the desktop webview
 /// origins and loopback (any port). Everything else (LAN, tailnet, arbitrary
 /// public web origins) goes through [`is_allowed_origin_for`].
 fn is_allowed_origin(origin: &str) -> bool {
-    // Tauri native shell.
+    // Installed WebKit origins, retained across desktop upgrades.
     if origin == "tauri://localhost" || origin == "http://tauri.localhost" {
         return true;
     }

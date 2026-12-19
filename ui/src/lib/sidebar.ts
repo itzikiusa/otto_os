@@ -9,6 +9,10 @@ import { safeJsonParseArray } from './safeJson.ts';
 // plugin list.
 
 import type { IconName } from './components/Icon.svelte';
+import { BUILTIN_PAGES, SIDEBAR_MODULES, renamedRoute } from '../plugins/builtins.ts';
+import type { SidebarGroupId, SidebarModuleDef } from '../plugins/registry.ts';
+export { BUILTIN_PAGES, OPTIONAL_PLUGINS, ROUTE_GATE, SIDEBAR_MODULES } from '../plugins/builtins.ts';
+export type { SidebarGroupId, SidebarModuleDef } from '../plugins/registry.ts';
 import type { Feature } from './api/types';
 
 /**
@@ -20,8 +24,6 @@ import type { Feature } from './api/types';
  * plugins get their own trailing section. A favorited module leaves its
  * section for the pinned-first Favorites section (see {@link sidebarSections}).
  */
-export type SidebarGroupId = 'work' | 'automate' | 'build' | 'infra' | 'insight' | 'plugins';
-
 export interface SidebarGroupDef {
   id: SidebarGroupId;
   label: string;
@@ -36,34 +38,6 @@ export const SIDEBAR_GROUPS: SidebarGroupDef[] = [
   { id: 'plugins', label: 'Plugins' },
 ];
 
-/** A built-in module entry in the canonical registry. */
-export interface SidebarModuleDef {
-  /** Route id (`router.go(id)`) and the key used for ordering/hiding. */
-  id: string;
-  /** Icon name (see Icon.svelte). Unique across modules — the collapsed Rail
-   *  shows icons only, so a shared glyph makes two entries indistinguishable. */
-  icon: IconName;
-  /** Display label. */
-  label: string;
-  /** Sidebar section (see {@link SIDEBAR_GROUPS}). */
-  group: SidebarGroupId;
-  /** Extra ⌘K fuzzy-match terms for the derived "Go to …" command. */
-  keywords?: string;
-  /** RBAC feature gate (checked at 'view'). Omitted = ungated: always visible
-   *  to any authenticated member (e.g. Goal Loops, Canvas). */
-  feature?: Feature;
-  /** Alternative gates: visible when ANY of these features is viewable (used by
-   *  Connections, which fronts both the connections and database features). */
-  featureAny?: Feature[];
-  /** Agents/Connections render a nested live-session list in the Navigator and
-   *  so need bespoke markup; every other module is a plain nav row. */
-  special?: boolean;
-  /** Route a click lands on when it differs from {@link id} (the entry keeps
-   *  its id so saved order/hidden/favorite prefs survive). Personal Agents
-   *  keeps the historical `scheduled-tasks` id but opens on its Agents tab. */
-  home?: string;
-}
-
 /** A resolved, currently-available module (a built-in or a runtime plugin). */
 export interface SidebarModule {
   id: string;
@@ -77,78 +51,26 @@ export interface SidebarModule {
 /** A permitted runtime plugin as the callers build it (its section is implied). */
 export type SidebarPluginEntry = Omit<SidebarModule, 'group'>;
 
-/**
- * Canonical default order — section by section, so the shipped flat order and
- * the grouped layout agree. Vault and Message Brokers have no RBAC feature key
- * (ungated). Runtime plugins are not listed here; they are appended at resolve
- * time (see {@link availableModules}).
- */
-export const SIDEBAR_MODULES: SidebarModuleDef[] = [
-  // ── Work ──
-  // Home — the personal dashboard (views of live boxes). Ungated: every box
-  // kind is gated individually by its own feature, so the page itself is safe
-  // for any role.
-  { id: 'home', icon: 'home', label: 'Home', group: 'work', keywords: 'dashboard overview boxes views' },
-  { id: 'agents', icon: 'terminal', label: 'Agents', group: 'work', feature: 'agents', special: true, keywords: 'sessions terminal claude codex shell' },
-  { id: 'threads', icon: 'threads', label: 'Threads', group: 'work', feature: 'agents', keywords: 'threads chat conversational agents v2 pandacode t3code multi-session split pins history files' },
-  { id: 'rooms', icon: 'people', label: 'Rooms', group: 'work', feature: 'agents', keywords: 'collaborate join invite session room chat voice' },
-  // ── Automate ──
-  { id: 'workflows', icon: 'split', label: 'Workflows', group: 'automate', feature: 'workflows', keywords: 'pipeline steps runs pr review automation goal loop objective criteria iterate' },
-  {
-    id: 'scheduled-tasks',
-    icon: 'user',
-    label: 'Personal Agents',
-    home: 'personal-agents',
-    group: 'automate',
-    feature: 'scheduled_tasks',
-    keywords: 'cron recurring job report cadence hourly daily personal agents persona soul bot channels chat schedule recap',
-  },
-  // ── Build ──
-  // IDE: projects and the built-in Scratches project (each user's scratch
-  // folder, the same in every workspace; `#/workbench` forwards to it).
-  { id: 'ide', icon: 'ide', label: 'IDE', group: 'build', feature: 'agents', keywords: 'ide editor code intellij goland debug breakpoints java go rust typescript javascript python lsp ssh refactor workbench scratch scratches scripts snippets format json markdown html mermaid d2 sql notes preview send' },
-  { id: 'git', icon: 'branch', label: 'Git', group: 'build', feature: 'git', keywords: 'repos prs pull requests diff commit' },
-  {
-    id: 'product',
-    icon: 'note',
-    label: 'Product',
-    // Create (the plain-words front door) is Product's first tab and landing.
-    home: 'design/create',
-    group: 'build',
-    featureAny: ['product', 'design'],
-    keywords: 'story jira confluence analysis rfc design hall studio frames graphics site 3d whiteboard canvas brand kit mockup diagram sketch excalidraw mermaid d2 spatial',
-  },
-  // Vault v3 — the file-backed docs home (Obsidian-parity markdown vaults, OKF).
-  { id: 'vault', icon: 'book', label: 'Vault', group: 'build', keywords: 'docs notes markdown obsidian okf knowledge graph' },
-  { id: 'skills-eval', icon: 'zap', label: 'Skills Lab', group: 'build', feature: 'skill_eval', keywords: 'skill lab evaluate validate review edit improve' },
-  // ── Infrastructure ──
-  // The unified hub: SSH/custom terminals + databases + Kafka clusters live in
-  // ONE tree here, so there are no separate Database / Message Brokers entries —
-  // their views (`#/database`, `#/brokers`) are reached by opening a row and
-  // highlight this entry (see navIdForModule). Visible with EITHER feature.
-  // Plain row (no nested open-connections list in the sidebar): open
-  // connections already show as tabs on the Agents view.
-  {
-    id: 'connections',
-    icon: 'plug',
-    label: 'Connections',
-    group: 'infra',
-    featureAny: ['connections', 'database'],
-    keywords: 'ssh mysql postgres redis mongodb clickhouse database kafka',
-  },
-  // AWS fronts seven keys (account mgmt + one per service) — visible when ANY
-  // of them is viewable, same shape as Connections/Database.
-  { id: 'aws', icon: 'cloud', label: 'AWS', group: 'infra', featureAny: ['aws', 'aws_s3', 'aws_sqs', 'aws_ec2', 'aws_athena', 'aws_eks', 'aws_rds'], keywords: 'amazon cloud s3 bucket sqs queue ec2 instance athena query eks account profile sso' },
-  { id: 'kubernetes', icon: 'helm', label: 'Kubernetes', group: 'infra', feature: 'kubernetes', keywords: 'k8s kubectl k9s cluster context namespace pod deployment logs exec rollout argo argocd restart' },
-  { id: 'containers', icon: 'containers', label: 'Containers', group: 'infra', feature: 'containers', keywords: 'docker kiri container compose stack image volume network runtime colima orbstack' },
-  { id: 'ci', icon: 'pipeline', label: 'CI/CD', group: 'infra', feature: 'ci', keywords: 'jenkins ci cd pipeline github actions teamcity bitbucket build job jenkinsfile groovy stage log replay multibranch agent queue' },
-  { id: 'api', icon: 'send', label: 'API', group: 'infra', feature: 'api_client', keywords: 'api client postman http request rest curl' },
-  { id: 'browser', icon: 'compass', label: 'Browser', group: 'infra', feature: 'browser', keywords: 'reader mode tabs annotate url fetch page web' },
-  { id: 'mcp', icon: 'server', label: 'MCP Control Plane', group: 'infra', feature: 'mcp', keywords: 'model context protocol server tool governance allowlist policy approval audit injection risk' },
-  // ── Insight ──
-  { id: 'insights', icon: 'gauge', label: 'Insights', group: 'insight', feature: 'insights', keywords: 'reports daily weekly monthly summary analytics activity' },
-  { id: 'usage', icon: 'chart', label: 'Usage', group: 'insight', feature: 'usage', keywords: 'cost tokens clickhouse metrics cpu ram billing analytics' },
-];
+let preference: ((id: string) => boolean | undefined) | null = null;
+
+/** Installed before mount. Callers in deriveds track the preference read. */
+export function setBuiltinPreferenceReader(read: typeof preference): void {
+  preference = read;
+}
+
+export function builtinEnabled(id: string): boolean {
+  const plugin = BUILTIN_PAGES.get(id)?.owner;
+  return !plugin?.optional || (preference?.(plugin.id) ?? plugin.optional.defaultEnabled);
+}
+
+/** Check access separately so a saved link can offer activation only to
+ *  someone already entitled to use the plugin. */
+export function builtinPermitted(id: string, can: (feature: Feature) => boolean): boolean {
+  const page = BUILTIN_PAGES.get(id);
+  const m = page?.owner;
+  if (!m || page?.ownAccess) return true;
+  return m.featureAny ? m.featureAny.some(can) : m.feature == null || can(m.feature);
+}
 
 /** Narrows which modules every navigation surface offers — the phone's light
  *  version (lib/lightMode.svelte.ts) installs it. Callers read it inside their
@@ -185,7 +107,7 @@ export function availableModules(
 
 function allowedModules(can: (feature: Feature) => boolean, plugins: SidebarPluginEntry[]): SidebarModule[] {
   const builtins = SIDEBAR_MODULES.filter((m) =>
-    m.featureAny ? m.featureAny.some(can) : m.feature == null || can(m.feature),
+    builtinEnabled(m.id) && builtinPermitted(m.id, can),
   ).map(
     (m): SidebarModule => ({
       id: m.id,
@@ -207,36 +129,19 @@ function allowedModules(can: (feature: Feature) => boolean, plugins: SidebarPlug
  * registry entry is allowed (it has no gate of its own to check).
  */
 export function routeAllowed(route: string, can: (feature: Feature) => boolean): boolean {
-  const id = route.split(/[/?]/)[0];
-  // `#/canvas` only forwards into Design Hall now, so the Hall's grant gates it.
-  if (id === 'design' || id === 'canvas') return can('design');
-  if (id === 'personal-agents') return can('scheduled_tasks');
-  if (id === 'workbench') return can('agents');
-  const m = SIDEBAR_MODULES.find((x) => x.id === id);
-  if (!m) return true;
-  return m.featureAny ? m.featureAny.some(can) : m.feature == null || can(m.feature);
+  const id = (renamedRoute(route) ?? route).split(/[/?]/)[0];
+  return builtinEnabled(id) && builtinPermitted(id, can);
 }
 
-/**
- * The sidebar entry a router module belongs to. Merged views highlight their
- * unified parent module: Database / Message Brokers → Connections, Design Hall
- * / Whiteboard → Product, and Scheduled Tasks → the Personal Agents entry
- * (whose id is still `scheduled-tasks`).
- */
 /** The route a sidebar entry opens on (its `home`, else its id). */
 export function moduleHome(id: string): string {
   if (id === 'settings') return 'settings/appearance';
-  return SIDEBAR_MODULES.find((m) => m.id === id)?.home ?? id;
+  const owner = BUILTIN_PAGES.get(id)?.owner;
+  return owner?.id === id ? owner.home ?? id : id;
 }
 
 export function navIdForModule(routerModule: string): string {
-  if (routerModule === 'database' || routerModule === 'brokers') return 'connections';
-  if (routerModule === 'design' || routerModule === 'canvas') return 'product';
-  if (routerModule === 'personal-agents') return 'scheduled-tasks';
-  if (routerModule === 'workbench') return 'ide';
-  // The older goal loops' history lives under Workflows (goal.md §5.2).
-  if (routerModule === 'loops') return 'workflows';
-  return routerModule;
+  return BUILTIN_PAGES.get(routerModule)?.owner?.id ?? routerModule;
 }
 
 /**
@@ -664,20 +569,7 @@ export function groupLabel(group: SidebarGroupId): string {
  * first letter capitalised — never the raw kebab-case id.
  */
 export function moduleLabel(routerModule: string): string {
-  const def = SIDEBAR_MODULES.find((m) => m.id === routerModule);
-  if (def) return def.label;
-  const other: Record<string, string> = {
-    database: 'Database',
-    brokers: 'Message Brokers',
-    design: 'Product',
-    canvas: 'Whiteboard',
-    'personal-agents': 'Personal Agents',
-    workbench: 'IDE',
-    settings: 'Settings',
-    walkthroughs: 'Help',
-    plugin: 'Plugin',
-  };
-  return other[routerModule] ?? routerModule.replace(/-/g, ' ').replace(/^./, (c) => c.toUpperCase());
+  return BUILTIN_PAGES.get(routerModule)?.label ?? routerModule.replace(/-/g, ' ').replace(/^./, (c) => c.toUpperCase());
 }
 
 /** One ⌘K "Go to …" destination. `route` is passed to `router.openModule` for a
@@ -718,7 +610,7 @@ export function goToEntries(mods: SidebarModule[]): GoToEntry[] {
     viaModule: true,
   }));
   const taken = new Set(mods.map((m) => m.id));
-  const extras = EXTRA_GOTO.filter((e) => !taken.has(e.id) && inModuleScope(e.id)).map((e): GoToEntry => ({
+  const extras = EXTRA_GOTO.filter((e) => !taken.has(e.id) && builtinEnabled(e.id) && inModuleScope(e.id)).map((e): GoToEntry => ({
     id: `core.go-${e.id}`,
     title: `Go to ${e.label}`,
     detail: e.detail,
@@ -729,7 +621,7 @@ export function goToEntries(mods: SidebarModule[]): GoToEntry[] {
   return [...fromModules, ...extras];
 }
 
-const SIDEBAR_LS_KEYS = {
+export const SIDEBAR_LS_KEYS = {
   order: 'otto_sidebar_order',
   hidden: 'otto_sidebar_hidden',
   collapsedGroups: 'otto_sidebar_groups_collapsed',
@@ -754,15 +646,28 @@ export function loadReconciledSidebarStorage(
       /* malformed JSON treated as unknown */
     }
   }
+  // Before the split, Product was Design Hall's only sidebar entry. Copy
+  // that slot and its preferences once. Retain the original for an opt-in.
+  const order = lsGetStrings(SIDEBAR_LS_KEYS.order);
+  const hidden = lsGetStrings(SIDEBAR_LS_KEYS.hidden);
+  const favorites = lsGetStrings(SIDEBAR_LS_KEYS.favorites);
+  const previous = knownModules ?? [...order, ...hidden, ...favorites];
+  const split = previous.includes('product') && !previous.includes('design');
+  if (split) {
+    for (const ids of [order, hidden, favorites]) {
+      const at = ids.indexOf('product');
+      if (at >= 0 && !ids.includes('design')) ids.splice(at, 0, 'design');
+    }
+    knownModules?.push('design');
+  }
   const reconciled = reconcileNewSidebarModules({
-    order: lsGetStrings(SIDEBAR_LS_KEYS.order),
-    hidden: lsGetStrings(SIDEBAR_LS_KEYS.hidden),
-    favorites: lsGetStrings(SIDEBAR_LS_KEYS.favorites),
+    order, hidden, favorites,
     collapsedGroups: lsGetStrings(SIDEBAR_LS_KEYS.collapsedGroups),
     groupOrder,
     knownModules,
     available,
   });
+  if (split) reconciled.changed = true;
   if (reconciled.changed) {
     if (reconciled.order.length > 0 || lsGet(SIDEBAR_LS_KEYS.order) !== null) {
       lsSet(SIDEBAR_LS_KEYS.order, JSON.stringify(reconciled.order));

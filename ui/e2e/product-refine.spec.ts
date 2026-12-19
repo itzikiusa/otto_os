@@ -1,4 +1,4 @@
-import { test, expect, type Page, type BrowserContext } from '@playwright/test';
+import { test, expect, type Page, type BrowserContext } from './productTest';
 import { apiCtx, seedWorkspace } from './seed';
 import { seedProductStory } from './seed-product';
 

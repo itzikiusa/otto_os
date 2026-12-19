@@ -22,7 +22,7 @@ function loadStore(handler: (method: string, path: string, body?: unknown) => un
     '../../../lib/stores/runtimeAttention.svelte': { noteRuntimeWaiting: () => {}, syncRuntimeWaiting: () => {} },
     '../../../lib/stores/uiControl.svelte': { uiControl: { addSource: () => {} } },
     '../threadsStore.svelte': { threads: {} },
-    '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: { forget: () => () => {}, ...drafts } },
+    '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: { forget: () => () => {}, peek: () => undefined, ...drafts } },
     './childThreads': { inWatchedFamily: () => false, isEngineThread: () => false },
     '../../../lib/loadError': { loadErrorText: (e: unknown) => String(e) },
     '../../../lib/providers': { isRuntimeProvider: () => true, RUNTIME_PROVIDERS: ['claude'], sessionProviderSlug: (r: { provider: string }) => r.provider },
@@ -185,7 +185,7 @@ test('start returns created thread and seeds its draft when first prompt fails (
     '../../../lib/stores/runtimeAttention.svelte': { noteRuntimeWaiting: () => {}, syncRuntimeWaiting: () => {} },
     '../../../lib/stores/uiControl.svelte': { uiControl: { addSource: () => {} } },
     '../threadsStore.svelte': { threads: {} },
-    '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: { forget: () => () => {}, for: getDraft } },
+    '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: { forget: () => () => {}, for: getDraft, peek: (id: string) => drafts.get(id) } },
     './childThreads': { inWatchedFamily: () => false, isEngineThread: () => false },
     '../../../lib/loadError': { loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)) },
     '../../../lib/providers': { isRuntimeProvider: () => true, RUNTIME_PROVIDERS: ['claude'], sessionProviderSlug: (r: { provider: string }) => r.provider },
@@ -198,6 +198,7 @@ test('start returns created thread and seeds its draft when first prompt fails (
     model: null,
     effort: 'high',
     accessMode: 'full-access',
+    plan: true,
     prompt: 'First prompt that failed',
   });
   assert.equal(created.id, 'created-1');
@@ -205,6 +206,7 @@ test('start returns created thread and seeds its draft when first prompt fails (
   const draft = drafts.get('created-1');
   assert.ok(draft, 'created thread received a draft');
   assert.equal(draft.text, 'First prompt that failed');
+  assert.equal(draft.plan, true);
   assert.equal(draft.effort, 'high');
   assert.equal(draft.pickedMode, 'full-access');
   assert.equal(draft.startError, 'network timeout');

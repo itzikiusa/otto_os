@@ -6,10 +6,10 @@
   import { sectionLabel } from './sections';
   import PageBody from '../../lib/components/PageBody.svelte';
   // Settings → Snipping: the system-wide capture shortcut (desktop app only —
-  // the chord is registered by the Tauri shell via tauri-plugin-global-shortcut
+  // the chord is registered by the Rune shell via global-hotkey
   // and persisted in the app config dir, so it works while Otto runs in the
   // background). In a plain browser only the in-app triggers exist.
-  import { isTauri } from '../../lib/stores/ui.svelte';
+  import { isDesktopApp } from '../../lib/stores/ui.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { startSnip } from '../../lib/snip';
   import SectionIntro from './SectionIntro.svelte';
@@ -50,13 +50,13 @@
   let unavailable = $state(false);
 
   $effect(() => {
-    if (!isTauri) {
+    if (!isDesktopApp) {
       loading = false;
       return;
     }
     void (async () => {
       try {
-        const { invoke } = await import('@tauri-apps/api/core');
+        const { invoke } = await import('#desktop/core');
         accel = await invoke<string>('snip_get_shortcut');
       } catch {
         // Older shell without the command; leave the section read-only.
@@ -72,7 +72,7 @@
     saveError = '';
     saving = next;
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
+      const { invoke } = await import('#desktop/core');
       await invoke('snip_set_shortcut', { accel: next });
       accel = next;
       toasts.success(next ? `Snip shortcut set to ${pretty(next)}` : 'Snip shortcut disabled');
@@ -115,7 +115,7 @@
     <div class="snip-row">
       <div class="row-text">
         <span class="row-title">Capture on the Mac running Otto</span>
-        <span class="row-desc">{isTauri ? 'Use ⌘⇧S, File → Take Snip or the command palette.' : 'Start here, then select a region on that Mac. The editor opens in this browser.'}</span>
+        <span class="row-desc">{isDesktopApp ? 'Use ⌘⇧S, File → Take Snip or the command palette.' : 'Start here, then select a region on that Mac. The editor opens in this browser.'}</span>
       </div>
       <div class="row-controls">
         <button class="btn primary" disabled={capturing} onclick={() => void capture()}><Icon name="image" size={13} /> {capturing ? 'Capturing…' : captureError ? 'Try capture again' : 'Take a snip'}</button>
@@ -124,7 +124,7 @@
     {#if captureError}<div class="error" use:announceShown={{ text: captureError, assertive: true }}>{captureError}</div>{/if}
   </div>
 
-  {#if isTauri}
+  {#if isDesktopApp}
     <div class="card snip-card">
       <div class="snip-row">
         <div class="row-text">

@@ -1,4 +1,4 @@
-// The desktop supervisor's daemon diagnosis (error-handling-5-01). The Tauri
+// The desktop supervisor's daemon diagnosis (error-handling-5-01). The Rune
 // shell installs/starts ottod under launchd and publishes what it found as
 // `otto://daemon-state` (apps/desktop/src-tauri/src/supervisor.rs
 // `DaemonReport`): "loaded but not answering", "install failed: launchctl
@@ -8,7 +8,7 @@
 // Reinstall after a failed install.
 //
 // Self-contained (no relative imports) so `node --test` can load it. Every
-// call is a no-op outside the Tauri shell.
+// call is a no-op outside the Rune shell.
 
 /** Mirrors `supervisor::DaemonReport`. */
 export interface DaemonReport {
@@ -19,8 +19,8 @@ export interface DaemonReport {
   detail: string;
 }
 
-const inTauri = (): boolean =>
-  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+const inDesktop = (): boolean =>
+  typeof window !== 'undefined' && '__OTTO_DESKTOP__' in window;
 
 /** The supervisor's own diagnosis worth showing while the daemon is down
  *  (`null` when healthy or when it said nothing). */
@@ -43,29 +43,29 @@ export function supervisorErrorText(e: unknown): string {
 }
 
 async function invoke<T>(cmd: string): Promise<T> {
-  const { invoke } = await import('@tauri-apps/api/core');
+  const { invoke } = await import('#desktop/core');
   return invoke<T>(cmd);
 }
 
 export const daemonSupervisor = {
   /** Subscribe to every published report (app-wide event). */
   async onState(cb: (report: DaemonReport) => void): Promise<() => void> {
-    if (!inTauri()) return () => {};
-    const { listen } = await import('@tauri-apps/api/event');
+    if (!inDesktop()) return () => {};
+    const { listen } = await import('#desktop/event');
     return listen<DaemonReport>('otto://daemon-state', (e) => cb(e.payload));
   },
   /** Health now, plus the last diagnosis while the daemon is down. */
   status: (): Promise<DaemonReport | null> =>
-    inTauri() ? invoke<DaemonReport>('daemon_status') : Promise.resolve(null),
+    inDesktop() ? invoke<DaemonReport>('daemon_status') : Promise.resolve(null),
   /** Install + start (single-flight in the shell); reports are published. */
   start: (): Promise<DaemonReport | null> =>
-    inTauri() ? invoke<DaemonReport>('daemon_start') : Promise.resolve(null),
+    inDesktop() ? invoke<DaemonReport>('daemon_start') : Promise.resolve(null),
   /** Replace a wedged daemon (`kickstart -k`; reinstalls an unloaded job). */
   restart: (): Promise<string | null> =>
-    inTauri() ? invoke<string>('daemon_restart') : Promise.resolve(null),
+    inDesktop() ? invoke<string>('daemon_restart') : Promise.resolve(null),
   /** Rewrite the launchd plist and bootstrap again. */
   reinstall: (): Promise<string | null> =>
-    inTauri() ? invoke<string>('daemon_install') : Promise.resolve(null),
+    inDesktop() ? invoke<string>('daemon_install') : Promise.resolve(null),
 };
 
 /** Listen immediately and query the current state for a window opened after
@@ -89,7 +89,7 @@ export function watchDaemon(
     onReport(report);
     if (report.healthy) { attempt = 0; return; }
     // Events normally win. Polling covers a missed final event between
-    // the status snapshot and Tauri's asynchronous listener installation.
+    // the status snapshot and Rune's asynchronous listener installation.
     const delay = [300, 600, 1_000, 2_000][Math.min(3, attempt++)];
     poll = setTimeout(() => void refresh(), delay);
   }

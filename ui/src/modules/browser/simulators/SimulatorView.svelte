@@ -587,11 +587,11 @@
     try {
       const { id, name } = dev;
       const blobUrl = await simulatorsApi.screenshotBlobUrl(id, 'png');
-      downloadBlobUrl(
+      const saved = await downloadBlobUrl(
         blobUrl,
         `otto-sim-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}.png`,
       );
-      toasts.success('Simulator screenshot saved', name);
+      if (saved) toasts.success('Simulator screenshot saved', name);
     } catch (e) {
       toastError('Couldn’t capture simulator screenshot', e);
     }

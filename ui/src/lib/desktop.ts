@@ -1,8 +1,8 @@
 // Desktop-shell bridge: typed wrappers over the native companion layer in
 // apps/desktop/src-tauri (global shortcuts, the ⌥Space assistant bar panel,
 // the menu-bar item + popover, pop-out windows). Every call is a no-op (or
-// resolves false/null) outside the Tauri shell, so callers can use it from
-// shared code without their own `isTauri` checks.
+// resolves false/null) outside the Rune shell, so callers can use it from
+// shared code without their own `isDesktopApp` checks.
 //
 // Window routes the shell loads (all chromeless):
 //   #/bar            — the assistant bar panel (`otto-bar`)
@@ -15,16 +15,16 @@
 import { isEmbedSearch } from './sidePane';
 import { readNativePaneContext } from './nativePanePolicy';
 
-export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+export const isDesktopApp = typeof window !== 'undefined' && '__OTTO_DESKTOP__' in window;
 
-export const nativePaneContext = readNativePaneContext(isTauri,
+export const nativePaneContext = readNativePaneContext(isDesktopApp,
   typeof window === 'undefined' ? null : (window as { __OTTO_NATIVE_PANE__?: unknown }).__OTTO_NATIVE_PANE__);
 export const isNativePane = nativePaneContext !== null;
 
 // A paired computer serves its own browser client. It has neither a native
 // bridge nor an iframe parent to receive commands. This is a layout choice
 // only. The remote daemon still authenticates and authorizes every request.
-const requestedPane = !isTauri && typeof window !== 'undefined' && window.parent === window
+const requestedPane = !isDesktopApp && typeof window !== 'undefined' && window.parent === window
   ? new URLSearchParams(window.location.search).get('ottoPane') : null;
 export const ottoPane = requestedPane === 'sessions' || requestedPane === 'threads' ? requestedPane : null;
 export const paneModule = ottoPane === 'sessions' ? 'agents' : ottoPane;
@@ -56,8 +56,8 @@ export const isEmbedded: boolean =
 export async function closePopoutWindow(): Promise<boolean> {
   if (!isPopout || isEmbedded) return false;
   try {
-    if (isTauri) {
-      const mod = await import('@tauri-apps/api/window');
+    if (isDesktopApp) {
+      const mod = await import('#desktop/window');
       await mod.getCurrentWindow().close();
     } else {
       window.close(); // a script-opened `?popout=1` browser window
@@ -77,7 +77,7 @@ export function popoutTitle(): string {
 }
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  const { invoke } = await import('@tauri-apps/api/core');
+  const { invoke } = await import('#desktop/core');
   return invoke<T>(cmd, args);
 }
 
@@ -91,14 +91,14 @@ export function currentRoute(): string {
  *  window's label (its `window_id`), or null outside the desktop app (the
  *  caller can fall back to `router.go`). */
 export async function openPopout(route: string, title?: string): Promise<string | null> {
-  if (!isTauri) return null;
+  if (!isDesktopApp) return null;
   return call<string>('open_popout', { route, title: title ?? null });
 }
 
 /** Bring the main Otto window forward (activating the app), optionally at a
- *  route. Hides the bar + tray popover. Outside Tauri: navigates in place. */
+ *  route. Hides the bar + tray popover. Outside Rune: navigates in place. */
 export async function openInOtto(route?: string): Promise<void> {
-  if (!isTauri) {
+  if (!isDesktopApp) {
     if (route) window.location.hash = `#/${route.replace(/^#?\/?/, '')}`;
     return;
   }
@@ -113,9 +113,9 @@ export interface BarFrame {
 }
 
 export const bar = {
-  show: (): Promise<void> => (isTauri ? call<void>('bar_show') : Promise.resolve()),
-  hide: (): Promise<void> => (isTauri ? call<void>('bar_hide') : Promise.resolve()),
-  toggle: (): Promise<void> => (isTauri ? call<void>('bar_toggle') : Promise.resolve()),
+  show: (): Promise<void> => (isDesktopApp ? call<void>('bar_show') : Promise.resolve()),
+  hide: (): Promise<void> => (isDesktopApp ? call<void>('bar_hide') : Promise.resolve()),
+  toggle: (): Promise<void> => (isDesktopApp ? call<void>('bar_toggle') : Promise.resolve()),
   /** Size the bar window to its content (CSS px). It grows UPWARD from the
    *  pill, capped at 560 px and the screen; `radius` reshapes the native glass
    *  (default: a full pill at pill height, 18 when expanded). */
@@ -123,7 +123,7 @@ export const bar = {
     height: number,
     opts: { width?: number; radius?: number } = {},
   ): Promise<BarFrame | null> =>
-    isTauri
+    isDesktopApp
       ? call<BarFrame>('bar_resize', {
           height,
           width: opts.width ?? null,
@@ -136,14 +136,14 @@ export const tray = {
   /** Report counts for the menu-bar glyph: dot while work runs, amber when
    *  something needs you. */
   setStatus: (running: number, needsYou: number): Promise<void> =>
-    isTauri
+    isDesktopApp
       ? call<void>('tray_set_status', {
           running: Math.max(0, Math.floor(running)),
           needsYou: Math.max(0, Math.floor(needsYou)),
         })
       : Promise.resolve(),
   hidePopover: (): Promise<void> =>
-    isTauri ? call<void>('tray_popover_hide') : Promise.resolve(),
+    isDesktopApp ? call<void>('tray_popover_hide') : Promise.resolve(),
 };
 
 /** One system-wide chord (the Settings UI lists these). `accel` uses the
@@ -161,13 +161,13 @@ export interface ShortcutBinding {
 
 export const shortcuts = {
   list: (): Promise<ShortcutBinding[]> =>
-    isTauri ? call<ShortcutBinding[]>('shortcuts_list') : Promise.resolve([]),
+    isDesktopApp ? call<ShortcutBinding[]>('shortcuts_list') : Promise.resolve([]),
   /** Rejects with a readable message on a clash or an unparseable chord;
    *  nothing is saved unless the OS accepted it. */
   set: (id: ShortcutBinding['id'], accel: string): Promise<void> =>
-    isTauri ? call<void>('shortcuts_set', { id, accel }) : Promise.resolve(),
+    isDesktopApp ? call<void>('shortcuts_set', { id, accel }) : Promise.resolve(),
   reset: (id: ShortcutBinding['id']): Promise<void> =>
-    isTauri ? call<void>('shortcuts_reset', { id }) : Promise.resolve(),
+    isDesktopApp ? call<void>('shortcuts_reset', { id }) : Promise.resolve(),
 };
 
 /** Native → page events for the bar / tray windows. */
@@ -180,13 +180,13 @@ export type DesktopEvent =
   | 'otto://clipboard-changed';
 
 /** Listen for a desktop event on THIS window (the shell targets each event at
- *  one window label). Resolves a no-op unlisten outside Tauri. */
+ *  one window label). Resolves a no-op unlisten outside Rune. */
 export async function onDesktopEvent<T = unknown>(
   name: DesktopEvent,
   cb: (payload: T) => void,
 ): Promise<() => void> {
-  if (!isTauri) return () => {};
-  const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+  if (!isDesktopApp) return () => {};
+  const { getCurrentWebviewWindow } = await import('#desktop/webviewWindow');
   return getCurrentWebviewWindow().listen<T>(name, (e) => cb(e.payload));
 }
 

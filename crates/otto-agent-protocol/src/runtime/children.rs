@@ -84,7 +84,7 @@ pub(super) fn child_meta_with_slug(
 
 /// The opener's tool set a subagent keeps (`open_linked`): its MCP profiles,
 /// browser opt-in and network profile — and its named account when the
-/// subagent runs on the same provider (an account belongs to one CLI). What
+/// subagent runs on the same provider (an account belongs to one slug). What
 /// the opener's request already set wins.
 pub(super) fn inherit_tools(
     opener: &RuntimeSession,
@@ -94,11 +94,18 @@ pub(super) fn inherit_tools(
     let Some(from) = opener.meta.as_ref().and_then(|m| m.as_object()) else {
         return;
     };
-    let same = opener.provider == provider;
     let m = meta.get_or_insert_with(|| serde_json::json!({}));
     let Some(dst) = m.as_object_mut() else {
         return;
     };
+    // Custom providers can share a driver's protocol. The launcher checks
+    // named accounts against the resolved provider slug, including aliases.
+    let target_slug = dst
+        .get(PROVIDER_SLUG_META_KEY)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| provider.as_str());
+    let same = opener.provider == provider && opener.provider_slug() == target_slug;
     // Linked questions and council comparisons belong to their opener's
     // surface even across providers. Never override an engine-owned source.
     if from.get("usage_surface").and_then(|v| v.as_str()) == Some("ide")
@@ -269,9 +276,47 @@ fn wake_text_how(child: &RuntimeSession, how: &str, answer: &str) -> String {
     )
 }
 
+/// Respect the same context boundary as a provider handoff. A retained
+/// timeline can hold many earlier conversations. Select the rows before
+/// allocating text, and preserve bracketed user input such as issue keys.
+fn conversation_context<'a>(items: impl Iterator<Item = &'a TurnItem>) -> String {
+    let mut messages = Vec::new();
+    let mut cut = 0;
+    for item in items.filter(|i| i.parent_item_id.is_none()) {
+        match &item.kind {
+            TurnItemKind::SessionBoundary { handoff: None } => cut = cut.max(item.ordinal),
+            TurnItemKind::UserMessage { text, .. }
+                if item.status == TurnItemStatus::Completed
+                    && !text.trim().is_empty()
+                    && ![
+                        "[Message from thread ",
+                        "[Reply from subagent ",
+                        "[Question from subagent ",
+                        "[Subagent task from thread ",
+                    ]
+                    .iter()
+                    .any(|prefix| text.starts_with(prefix)) =>
+            {
+                messages.push((item.ordinal, "Person", text.trim()));
+            }
+            TurnItemKind::AssistantMessage { text, .. } if !text.trim().is_empty() => {
+                messages.push((item.ordinal, "Agent", text.trim()));
+            }
+            _ => {}
+        }
+    }
+    messages.sort_unstable_by_key(|(ordinal, _, _)| *ordinal);
+    context_text(
+        messages
+            .into_iter()
+            .filter(|(ordinal, _, _)| *ordinal > cut)
+            .map(|(_, label, text)| format!("{label}: {text}")),
+    )
+}
+
 /// The context block from `lines` (oldest first): the newest that fit in
 /// [`CONTEXT_MAX_CHARS`], in order; empty when there is none.
-fn context_text(lines: Vec<String>) -> String {
+fn context_text(lines: impl IntoIterator<Item = String, IntoIter: DoubleEndedIterator>) -> String {
     let mut kept: Vec<String> = Vec::new();
     let mut used = 0;
     for l in lines.into_iter().rev() {
@@ -558,25 +603,8 @@ impl AgentRuntime {
         let Ok(live) = self.live(id).await else {
             return String::new();
         };
-        let mut said: Vec<(u32, String)> = {
-            let st = live.lock();
-            st.proj
-                .items
-                .values()
-                .filter(|i| i.parent_item_id.is_none())
-                .filter_map(|i| match &i.kind {
-                    TurnItemKind::UserMessage { text, .. } if !text.starts_with('[') => {
-                        Some((i.ordinal, format!("Person: {}", text.trim())))
-                    }
-                    TurnItemKind::AssistantMessage { text, .. } if !text.trim().is_empty() => {
-                        Some((i.ordinal, format!("Agent: {}", text.trim())))
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-        said.sort_by_key(|(o, _)| *o);
-        context_text(said.into_iter().map(|(_, t)| t).collect())
+        let st = live.lock();
+        conversation_context(st.proj.items.values())
     }
 
     /// Remove children a failed ask already made (none has answered yet).
@@ -953,6 +981,29 @@ mod tests {
     }
 
     #[test]
+    fn custom_peers_do_not_inherit_the_builtin_account_for_the_same_driver() {
+        for (provider, slug) in [
+            (RuntimeProvider::Claude, "claudework"),
+            (RuntimeProvider::Codex, "codexwork"),
+        ] {
+            let mut lead = session(provider);
+            lead.meta = Some(serde_json::json!({
+                "account_id": "work", "network_profile_id": "vpn",
+            }));
+            let mut meta = Some(child_meta_with_slug(
+                &lead.id,
+                ChildOpener::Agent,
+                Some(slug),
+            ));
+            inherit_tools(&lead, provider, &mut meta);
+            let child = meta.unwrap();
+            assert_eq!(child[PROVIDER_SLUG_META_KEY], slug);
+            assert_eq!(child["network_profile_id"], "vpn");
+            assert_eq!(child.get("account_id"), None, "child provider {slug}");
+        }
+    }
+
+    #[test]
     fn replies_waiting_together_wake_the_agent_once() {
         let rec = |id: &str, text: &str, wake: bool| QueuedRecord {
             id: id.into(),
@@ -987,6 +1038,43 @@ mod tests {
         let t = context_text(vec!["Person: dropped".into(), long]);
         assert!(!t.contains("dropped"));
         assert!(t.chars().count() < CONTEXT_MAX_CHARS + 200);
+    }
+
+    #[test]
+    fn delegated_context_starts_after_the_latest_plain_boundary() {
+        let user = |ordinal, text: &str| {
+            let mut i = item(
+                format!("u{ordinal}"),
+                TurnItemStatus::Completed,
+                None,
+                TurnItemKind::UserMessage {
+                    text: text.into(),
+                    attachments: vec![],
+                },
+            );
+            i.ordinal = ordinal;
+            i
+        };
+        let mut cut = item(
+            "clear".into(),
+            TurnItemStatus::Completed,
+            None,
+            TurnItemKind::SessionBoundary { handoff: None },
+        );
+        cut.ordinal = 2;
+        let mut rejected = user(5, "not delivered");
+        rejected.status = TurnItemStatus::Failed;
+        let rows = [
+            user(3, "[BUG-42] check again"),
+            user(1, "old thread"),
+            rejected,
+            cut,
+            user(4, "[Message from thread x]"),
+        ];
+        assert_eq!(
+            conversation_context(rows.iter()),
+            context_text(vec!["Person: [BUG-42] check again".into(),])
+        );
     }
 
     #[test]

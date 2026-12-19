@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 
 // Multi-window per-window state isolation (browser-side of the feature: the
-// Tauri shell injects `__OTTO_WIN__`; browser/E2E contexts pass `?win=<id>`).
+// Rune shell injects `__OTTO_WIN__`; browser/E2E contexts pass `?win=<id>`).
 // A secondary window must keep its layout state under `otto_win_<id>::…` keys,
 // never touching the main window's legacy unprefixed keys — and vice versa.
 //

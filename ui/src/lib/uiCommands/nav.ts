@@ -6,11 +6,13 @@
 import { auth } from '../stores/auth.svelte';
 import { sidePane } from '../stores/sidePane.svelte';
 import { router } from '../router.svelte';
-import { isEmbedded, isTauri, isNativePane, openPopout } from '../desktop';
+import { isEmbedded, isDesktopApp, isNativePane, openPopout } from '../desktop';
 import { nativePane, nativePaneSnapshot } from '../nativePane';
 import { hostPrimaryKey, postToHost } from '../embedGuest';
 import { paneKey, restorableRoute, routeOf } from '../sidePane';
-import { availableModules, moduleLabel } from '../sidebar';
+import { BUILTIN_PAGES, availableModules, moduleLabel } from '../sidebar';
+import { commandPageIds } from '../../plugins/registry';
+import { renamedRoute } from '../../plugins/builtins';
 import { windowOpenPlan } from './windowPlacement';
 import {
   UiCommandError,
@@ -53,24 +55,11 @@ function labelFor(route: string): string {
   return moduleLabel(paneKey(routeOf(route)));
 }
 
-/** Module ids this user may open (sidebar entries they can view + the
- *  Connections hub's own views). */
+/** Only available built-ins and their registered subpages may be opened
+ *  through UI commands. Shell-only routes require an explicit allowance. */
 function openableModules(): Set<string> {
-  const ids = availableModules((f) => auth.can(f, 'view'), []).map((m) => m.id);
-  const set = new Set(ids);
-  if (set.has('connections')) {
-    set.add('database');
-    set.add('brokers');
-  }
-  // `canvas` only forwards into Design Hall (boards live there now).
-  if (auth.can('design', 'view')) {
-    set.add('design');
-    set.add('canvas');
-  }
-  if (set.has('scheduled-tasks')) set.add('personal-agents');
-  if (set.has('ide')) set.add('workbench');
-  set.add('settings');
-  return set;
+  const set = new Set(availableModules((f) => auth.can(f, 'view'), []).map((m) => m.id));
+  return commandPageIds(BUILTIN_PAGES, set);
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -108,13 +97,15 @@ interface OpenArgs {
 function openTarget(args: OpenArgs): { route: string; key: string; label: string } {
   const module = typeof args.module === 'string' ? args.module.trim() : '';
   if (!module) throw new UiCommandError('invalid_args', '`module` is required');
-  if (!openableModules().has(module)) {
+  const allowed = openableModules();
+  if (!allowed.has(module)) {
     throw new UiCommandError('not_found', `There’s no ${module} module you can open in Otto`);
   }
   const route = restorableRoute(typeof args.route === 'string' && args.route.trim() ? args.route : module);
   if (!route) throw new UiCommandError('invalid_args', `Can’t open route ${String(args.route)}`);
   const key = paneKey(route);
-  if (key !== paneKey(module)) {
+  const raw = routeOf(route);
+  if (key !== paneKey(module) || !allowed.has((renamedRoute(raw) ?? raw).split(/[/?]/)[0])) {
     throw new UiCommandError('invalid_args', `Route ${route} isn’t part of ${module}`);
   }
   return { route, key, label: labelFor(route) };
@@ -177,9 +168,9 @@ async function open(args: OpenArgs, ctx: UiCommandCtx): Promise<unknown> {
 }
 
 async function focusWindow(): Promise<void> {
-  if (isTauri) {
+  if (isDesktopApp) {
     try {
-      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      const { getCurrentWindow } = await import('#desktop/window');
       await getCurrentWindow().setFocus();
       return;
     } catch {
@@ -267,7 +258,7 @@ async function state(): Promise<unknown> {
 async function openInWindow(args: OpenArgs, ctx: UiCommandCtx): Promise<unknown> {
   const { route, key, label } = openTarget(args);
   const plan = windowOpenPlan({
-    tauri: isTauri,
+    desktop: isDesktopApp,
     embedded: isEmbedded,
     detachable: nativePaneSnapshot() !== null,
     sideShows: !isEmbedded && sidePane.active && sidePane.key === key,

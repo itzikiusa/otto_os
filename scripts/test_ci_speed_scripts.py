@@ -106,6 +106,12 @@ class AffectedCratesTests(unittest.TestCase):
         self.assertFalse(s["rust_all"])
         self.assertEqual(s["rust_packages"], ["otto-mcp", "otto-server", "ottod"])
 
+    def test_builtin_projection_selects_both_consumers(self) -> None:
+        dirs = {**self.dirs, "otto-telemetry": "crates/otto-telemetry/"}
+        s = affected.compute_scope(["ui/src/plugins/builtins.ts"], dirs, self.rdeps)
+        self.assertFalse(s["rust_all"])
+        self.assertEqual(s["rust_packages"], ["otto-mcp", "otto-server", "otto-telemetry", "ottod"])
+
     def test_all_buckets_partition_workspace_disjointly(self) -> None:
         dirs, rdeps = affected.load_workspace_graph()
         s = affected.compute_scope([], dirs, rdeps, force_all=True)

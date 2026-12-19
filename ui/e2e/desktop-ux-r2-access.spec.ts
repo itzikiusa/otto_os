@@ -73,7 +73,7 @@ for(const variant of variants) test(`Long Markdown and short sheet: ${variant.na
   const body='---\ndescription: Synthetic shared style fixture\n---\n\n# Long content review\n\nA complete command: `'+ 'long_path_segment/'.repeat(25) +'file.json`\n\n```sh\n./run --description "'+ 'Long code line '.repeat(40)+'"\n```\n\n| First column | Second column | Third column | Final column |\n| --- | --- | --- | --- |\n| '+ 'Long cell content '.repeat(25)+' | Secondary details | More details | LAST-COLUMN |\n\n> Readable shared quotation.\n';
   const response=await ctx.post(`${base}/api/v1/library/skills`,{data:{name,category:'review',description:'Synthetic shared style fixture',body}}); expect(response.ok()).toBeTruthy(); await ctx.dispose();
   // Model the reduced layout space at 120%; native WKWebView zoom itself
-  // needs a Tauri run (the browser shell deliberately does not apply CSS zoom).
+  // needs a Rune run (the browser shell deliberately does not apply CSS zoom).
   await page.setViewportSize({width:Math.round(variant.width/variant.zoom),height:Math.round(variant.height/variant.zoom)});
   await page.emulateMedia({reducedMotion:'reduce'});
   await page.addInitScript(({id,v})=>{localStorage.setItem('otto_workspace',id);localStorage.setItem('otto_firstrun_dismissed','1');localStorage.setItem('otto_theme',v.theme);localStorage.setItem('otto_scheme',v.scheme);localStorage.setItem('otto_direction',v.direction);},{id,v:variant});

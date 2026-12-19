@@ -71,10 +71,9 @@ fn swap_meta(
     was
 }
 
-/// Move the thread onto `sw` in memory (persisted once the first prompt is
-/// accepted, `commit_fresh`), with `model` (the prompt's pick) or the new
-/// provider's default, and the handoff its first prompt carries.
-fn switch_to(st: &mut State, sw: Switch, model: Option<String>) -> Before {
+/// Build the actual handoff once, before any irreversible part of a switch.
+/// A command must stay at the beginning of the provider's input.
+fn prepare_switch(st: &State, sw: Switch, text: &str) -> Result<(Switch, ContextHandoff)> {
     let from = st.session.provider_slug().to_string();
     // A named account reads as its own slug ("claudework").
     let from_name = if from == st.session.provider.as_str() {
@@ -90,6 +89,18 @@ fn switch_to(st: &mut State, sw: Switch, model: Option<String>) -> Before {
         &sw.slug,
         handoff::BUDGET_TOKENS,
     );
+    if !h.text.is_empty() && crate::driver::is_slash_command(text) {
+        return Err(Error::Invalid(
+            "Send a regular message first to carry conversation history to the new provider or account. Or cancel the switch and run the slash command here.".into(),
+        ));
+    }
+    Ok((sw, h))
+}
+
+/// Move the thread onto `sw` in memory (persisted once the first prompt is
+/// accepted, `commit_fresh`), with `model` (the prompt's pick) or the new
+/// provider's default, and the handoff its first prompt carries.
+fn switch_to(st: &mut State, sw: Switch, h: ContextHandoff, model: Option<String>) -> Before {
     let from_account_id = st.session.account_id().map(str::to_string);
     let to_account_id = sw.account_id.clone();
     let slug = swap_meta(
@@ -131,7 +142,7 @@ impl AgentRuntime {
         id: &Id,
         live: &Arc<Live>,
         req: &RuntimePromptReq,
-        switch: Option<Switch>,
+        mut switch: Option<Switch>,
     ) -> Result<RuntimePromptResp> {
         // A switch sets the model itself (`apply_selection` then sees none).
         let model = req
@@ -157,13 +168,16 @@ impl AgentRuntime {
         // Closed threads can retain queued prompts. Refuse before reserving
         // a linked slot for the replacement; no pump runs while closed.
         let closed = live.lock().session.status == RuntimeSessionStatus::Closed;
+        let mut prepared = None;
         if closed {
-            let queued = !live.lock().proj.queue.is_empty();
-            if queued {
-                return Err(Error::Conflict(busy_message(
-                    &live.lock(),
-                    "starting fresh",
-                )));
+            {
+                let st = live.lock();
+                if !st.proj.queue.is_empty() {
+                    return Err(Error::Conflict(busy_message(&st, "starting fresh")));
+                }
+                if let Some(sw) = switch.take() {
+                    prepared = Some(prepare_switch(&st, sw, &req.text)?);
+                }
             }
             self.reserve_linked_reopen(id, live).await?;
         }
@@ -180,6 +194,12 @@ impl AgentRuntime {
                 };
                 return Err(Error::Conflict(busy_message(&st, what)));
             }
+            // For a live thread the idle check, history snapshot and process
+            // replacement must share this lock. A closed thread was already
+            // checked before reserving its linked slot.
+            if let Some(sw) = switch {
+                prepared = Some(prepare_switch(&st, sw, &req.text)?);
+            }
             let grace = self.inner.config.close_grace;
             let dropped =
                 selection::drop_proc(&self.inner, live, &mut st, grace).then(|| st.session.clone());
@@ -192,7 +212,7 @@ impl AgentRuntime {
                 Self::mark_reopened(live, &mut st);
             }
             st.fresh_starting = true;
-            let before = switch.map(|sw| switch_to(&mut st, sw, model));
+            let before = prepared.map(|(sw, h)| switch_to(&mut st, sw, h, model));
             (old_native, old_thread, was_closed, dropped, before)
         };
         if let Some(session) = dropped {
@@ -331,13 +351,7 @@ impl AgentRuntime {
     pub(super) async fn fresh_process_ready(&self, live: &Arc<Live>) -> bool {
         self.wait_started(live).await;
         let st = live.lock();
-        st.proc.is_some()
-            && st.proj.session.as_ref().is_some_and(|p| {
-                !matches!(
-                    p.status,
-                    ProviderSessionStatus::Starting | ProviderSessionStatus::Stopped
-                )
-            })
+        st.proc.as_ref().is_some_and(|p| !p.handshake_pending)
     }
 
     /// Called after the driver accepts the first prompt, under the state lock.
@@ -353,8 +367,8 @@ impl AgentRuntime {
             let _ = live
                 .persist
                 .send(PersistOp::Provider(s.provider, slug, account_id));
-            let _ = live.persist.send(PersistOp::Model(s.model.clone()));
-            let _ = live.persist.send(PersistOp::Effort(None));
+            // The staged model, effort and permission are persisted by
+            // selection::Admission after this provider/account commit.
             // The old agent's commands go unless the new one listed its own.
             if st.proj.commands.is_empty() {
                 let commands = Vec::new();
@@ -450,7 +464,28 @@ impl AgentRuntime {
 /// A provider switch's first prompt as the driver reads it: the handoff, then
 /// the message (the timeline keeps the message alone).
 pub(super) fn with_handoff(st: &State, req: &RuntimePromptReq) -> Option<RuntimePromptReq> {
-    let h = st.handoff.as_ref().filter(|_| req.fresh_context)?;
+    let h = if req.fresh_context {
+        st.handoff.as_ref()?
+    } else {
+        // Commands must stay at the beginning. The recovery is consumed
+        // only when the driver dispatches a regular user message.
+        if crate::driver::is_slash_command(&req.text) {
+            return None;
+        }
+        let boundary = st.proj.items.get(st.proj.pending_recovery.as_ref()?)?;
+        let TurnItemKind::SessionBoundary { handoff: Some(h) } = &boundary.kind else {
+            return None;
+        };
+        if h.to_provider != st.session.provider_slug()
+            || h.to_account_id.as_deref() != st.session.account_id()
+        {
+            return None;
+        }
+        h
+    };
+    if h.text.is_empty() {
+        return None;
+    }
     Some(RuntimePromptReq {
         text: handoff::prompt_text(h, &req.text),
         ..req.clone()

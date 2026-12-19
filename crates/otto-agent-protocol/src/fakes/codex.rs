@@ -603,7 +603,11 @@ pub fn main() {
             }
             "thread/resume" => {
                 let tid = params["threadId"].as_str().unwrap_or_default();
-                if tid.starts_with("fake-th-") {
+                if tid == "busy-writer" {
+                    out(json!({"id": id, "error": {
+                        "code": -32600, "message": "thread already has an active writer"
+                    }}));
+                } else if tid.starts_with("fake-th-") {
                     thread = tid.to_string();
                     out(
                         json!({"id": id, "result": {"thread": {"id": thread}, "model": "fake-model"}}),

@@ -7,10 +7,8 @@
 //     `otto:init` with the viewer's token — so an invalid slug gets NO init.
 //   - Messages are honoured only from the plugin's own frame window.
 
-/** = otto-server plugins.rs `valid_slug`. */
-export function pluginSlugOk(slug: string): boolean {
-  return /^[a-z][a-z0-9-]{0,63}$/.test(slug);
-}
+import { pluginSlugOk } from '../../lib/pluginNavigation.ts';
+export { pluginSlugOk };
 
 export interface PluginInitDeps {
   /** Daemon base URL (no trailing slash). */
@@ -18,6 +16,25 @@ export interface PluginInitDeps {
   /** The viewer's bearer token. */
   token: string | null;
   providers: unknown;
+}
+
+/** The desktop serves the host and the plugin from different origins.
+ *  WebKit returns null for that document, while some browsers throw.
+ *  A legacy plugin can still be ready after load without otto:ready.
+ *  When the document is readable, keep detecting an empty page. */
+export function pluginContentMounted(
+  frame: Pick<HTMLIFrameElement, 'contentDocument'> | undefined,
+  crossOrigin: boolean,
+): boolean {
+  if (!frame) return false;
+  try {
+    const doc = frame.contentDocument;
+    if (!doc) return crossOrigin;
+    const body = doc.body;
+    return !!body && (body.childElementCount > 0 || !!body.textContent?.trim());
+  } catch {
+    return crossOrigin;
+  }
 }
 
 /** Hand the frame its `otto:init` extras (API base + token) through `post` —

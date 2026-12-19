@@ -645,7 +645,7 @@ Types:
   (`{"type":"terminated"}`) and drop the cached auth entry — no lingering window.
 - **No secrets on disk.** Login tokens and the Gmail App Password live in the macOS
   Keychain; the DB stores only opaque references.
-- **Restricted CORS.** The daemon allows only Tauri origins, loopback (any port),
+- **Restricted CORS.** The daemon allows only the desktop webview origins, loopback (any port),
   RFC-1918 LAN hosts, and `*.ts.net` — arbitrary public web origins are rejected
   (`is_allowed_origin`). Same-origin tunnel serving never needs the hostname added.
 - **Per-user RBAC + data isolation** apply throughout — see
@@ -667,7 +667,7 @@ Types:
 | Emailed link points at `127.0.0.1` and won't open on a phone | Set **Public link domain** (`share_base_url`) to your tunnel hostname (§4). |
 | Guest dropped with a "terminated" message | The owner **revoked** the share (or revoked all), or the ≤12h OTP window elapsed (re-pends → **Extend**). |
 | Remote control dies when the Mac is idle | The Mac slept. Keep it awake (`caffeinate` / Energy-Saver); sessions run on the host. |
-| Cross-origin requests rejected | Only loopback, RFC-1918 LAN, `*.ts.net`, and Tauri origins are allowed; same-origin tunnel serving avoids this entirely — don't proxy from an arbitrary public origin. |
+| Cross-origin requests rejected | Only loopback, RFC-1918 LAN, `*.ts.net`, and the desktop webview origins are allowed; same-origin tunnel serving avoids this entirely — don't proxy from an arbitrary public origin. |
 
 ---
 

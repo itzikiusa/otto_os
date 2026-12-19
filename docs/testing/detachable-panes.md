@@ -56,7 +56,8 @@ OTTO_E2E_BIN=/absolute/path/to/ottod node scripts/probe-detachable-panes.mjs
 The wrapper reserves test port 7821, creates a throwaway daemon and workspace,
 and supplies temporary credentials only to the isolated probe. Both native
 documents use separate nonpersistent stores seeded with fixture settings.
-The probe loads the actual bundled SPA and exercises real toolbar controls,
+The probe starts a temporary Rune application via Launch Services and loads
+`Contents/Resources/ui`. Keep it in the foreground for the focus checks. It exercises real toolbar controls,
 child bootstrap/Return, unchanged documents/drafts, native sizing and menus.
 The wrapper tears down its daemon and temporary data in `finally`.
 

@@ -72,6 +72,9 @@
   const runtime = $derived(runtimeThreads.get(paneId));
   const session = $derived(ws.getSession(paneId) ?? (runtime ? asThreadSession(runtime) : ws.archivedSessions.find(s => s.id === paneId) ?? null));
   const archived = $derived(!runtime && !!session?.archived);
+  // An explicit native-agent start has a PTY, even if its family has no
+  // transcript parser. Keep that terminal in the pane across reloads.
+  const terminalThread = $derived(!runtime && session?.meta?.terminal_thread === true);
   let reopening = $state(false);
   async function reopen(): Promise<void> {
     if (!session || !archived || reopening) return;
@@ -125,7 +128,7 @@
     if (!detectedRepo) return null;
     return git.statusById[detectedRepo.id]?.branch || null;
   });
-  const branch = $derived(detectedBranch ?? sessionBranch(session, git.repos, git.statusById));
+  const branch = $derived(detectedBranch ?? sessionBranch(session, () => detectedRepo, git.statusById));
 
   let convRef = $state<{ triggerSearch(): void } | null>(null);
   let titleBtn = $state<HTMLButtonElement | null>(null);
@@ -280,7 +283,7 @@
       ? [{ label: zoomed ? 'Restore split' : 'Zoom pane', icon: zoomed ? 'minimize' : 'maximize', action: ontogglezoom }]
       : [];
     const term: MenuItem[] =
-      !archived && narrow && !isPlainShellSession(session)
+      !archived && narrow && !terminalThread && !isPlainShellSession(session)
         ? [{ label: showTerminal ? 'Hide terminal drawer' : 'Terminal drawer', icon: 'terminal', action: toggleTerminal }]
         : [];
     const prefix = [...zoomItem, ...swapItems, ...term];
@@ -391,7 +394,7 @@
         {/if}
       </div>
       <div class="tp-actions">
-        {#if !archived && !isPlainShellSession(session) && !narrow}
+        {#if !archived && !terminalThread && !isPlainShellSession(session) && !narrow}
           <button
             type="button"
             class="icon-btn"
@@ -464,8 +467,8 @@
       {/key}
     {:else if archived && isPlainShellSession(session)}
       <EmptyState variant="panel" icon="terminal" title="Closed terminal" body="Reopen this thread to use the terminal." />
-    {:else if isPlainShellSession(session)}
-      <div class="tp-shell-wrap otto-force-dark">
+    {:else if isPlainShellSession(session) || (terminalThread && !archived)}
+      <div class="tp-shell-wrap otto-force-dark" data-testid={terminalThread ? 'thread-agent-terminal' : undefined}>
         <LazyMount lazy={ShellTerminal} what="the terminal" variant="panel" props={{ sessionId: paneId, forceDark: true, autoFocus: focused, resumeOnOpen: focused }} />
       </div>
     {:else if LegacyConversation.component}
@@ -498,7 +501,7 @@
 
   {#if showTerminal && runtime && TerminalDrawerView.component}
     {#if runtimeShell}<TerminalDrawerView.component sessionId={runtimeShell.id} title={runtime.title} onclose={toggleTerminal} threadId={runtime.id} />{/if}
-  {:else if showTerminal && session && !isPlainShellSession(session) && TerminalDrawerView.component}
+  {:else if showTerminal && session && !terminalThread && !isPlainShellSession(session) && TerminalDrawerView.component}
     <TerminalDrawerView.component
       sessionId={paneId}
       title={session.title}

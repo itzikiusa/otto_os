@@ -1,6 +1,6 @@
 //! Cached User Login + Interactive Shell Environment Resolver (`ShellEnvResolver`).
 //!
-//! When `ottod` runs as a macOS `launchd` service or bundled Tauri sidecar inside
+//! When `ottod` runs as a macOS `launchd` service or bundled desktop sidecar inside
 //! `Otto.app`, `std::env::vars()` lacks user-exported variables from `~/.zshenv`,
 //! `~/.zprofile`, `~/.zshrc`, `~/.bash_profile`, and `~/.bashrc` (for example
 //! `GO_DEBUGGING_PRODAMS`, `GO_DEBUGGING_PARAMS`, `GOPRIVATE`, `GONOSUMDB`,

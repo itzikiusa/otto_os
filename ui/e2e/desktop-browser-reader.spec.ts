@@ -93,6 +93,44 @@ async function openFixture(page: Page): Promise<void> {
   await expect(page.locator('.reader .page-title')).toHaveText('Fixture Page', { timeout: 15_000 });
 }
 
+test('Reader follows a nested link in its tab and the explicit browser command opens that page once', async ({ page }) => {
+  const next = 'https://example.invalid/next';
+  await page.context().route('https://example.invalid/**', (route) => route.abort());
+  await page.route('**/browser/page?url=**', (route) => {
+    const url = new URL(route.request().url()).searchParams.get('url');
+    return route.fulfill({ json: {
+      url, title: url === next ? 'Next Page' : 'Fixture Page', engine: 'mock', degraded: false,
+      markdown: '[**Follow this link**](https://example.invalid/next)',
+    } });
+  });
+  // The reader fetch and the subsequent tab update both check DNS. Keep the
+  // intentionally unresolvable fixture URL local for the navigation too.
+  await page.route('**/api/v1/browser/tabs/*', (route) => {
+    const request = route.request();
+    if (request.method() !== 'PATCH') return route.fallback();
+    return route.fulfill({ json: {
+      id: request.url().split('/').pop(), workspace_id: wsId, mode: 'reader',
+      created_at: '2026-01-01T00:00:00Z', ...request.postDataJSON(),
+    } });
+  });
+  await openFixture(page);
+  const opened = await page.evaluateHandle(() => {
+    const calls: string[] = [];
+    window.open = (url) => { calls.push(String(url)); return null; };
+    return calls;
+  });
+  await page.locator('.reader article a strong').click();
+  await expect(page.locator('.reader .page-title')).toHaveText('Next Page');
+  await expect(page.locator('.tab .tab-main')).toContainText('Next Page');
+  expect(await opened.jsonValue()).toEqual([]);
+
+  await page.keyboard.press('ControlOrMeta+k');
+  const palette = page.getByRole('combobox', { name: 'Ask Otto or search commands' });
+  await palette.fill('Open this page in your browser');
+  await page.getByRole('option', { name: /^Open this page in your browser/ }).click();
+  await expect.poll(() => opened.jsonValue()).toEqual([next]);
+});
+
 test('restores the selected reader after reload and captures responsive reader states', async ({ page }, info) => {
   await openFixture(page);
   await page.reload();

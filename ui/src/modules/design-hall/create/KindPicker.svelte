@@ -5,6 +5,7 @@
   import { untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { createStore } from './createStore.svelte';
+  import { canEditAudio } from '../../../lib/design/audioAccess';
   import { router } from '../../../lib/router.svelte';
   import { createHref } from './plan';
   import knight from './art/knight.jpg';
@@ -17,7 +18,14 @@
     { id: 'sound', label: 'Sound & music', hint: 'Noises and songs for a place', img: null, icon: 'volume', to: createHref('sound') },
   ] as const;
 
+  const kinds = $derived(KINDS.filter(({ id }) => {
+    if (id === 'voice') return canEditAudio();
+    if (id === 'sound') return canEditAudio() && createStore.soundReady;
+    return true;
+  }));
+
   $effect(() => {
+    if (!canEditAudio()) return;
     untrack(() => {
       if (createStore.soundReady === null) void createStore.loadSoundEngine();
     });
@@ -27,7 +35,7 @@
 <h1 class="cr-h1">What do you want to make?</h1>
 <p class="cr-sub">Pick one thing.</p>
 <div class="kp">
-  {#each KINDS.filter((item) => item.id !== 'sound' || createStore.soundReady) as k (k.id)}
+  {#each kinds as k (k.id)}
     <button type="button" class="kp-card" onclick={() => router.go(k.to)} data-testid={`create-kind-${k.id}`}>
       <span class="kp-pic" aria-hidden="true">
         {#if k.img}<img src={k.img} alt="" />{:else if k.icon}<Icon name={k.icon} size={24} />{/if}

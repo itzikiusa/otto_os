@@ -24,6 +24,7 @@ struct ScriptDriver {
     provider: RuntimeProvider,
     rec: Arc<StdMutex<Rec>>,
     live_model: bool,
+    waiting_turn: Option<String>,
     /// Never answers its handshake.
     silent: bool,
 }
@@ -33,6 +34,7 @@ echo READY
 while IFS= read -r l; do
   case "$l" in
     EXIT) exit 0 ;;
+    CONFIG) echo ACK ;;
     SLOW) sleep 0.5; echo DONE ;;
     TITLE*) echo "$l"; echo DONE ;;
     *) echo DONE ;;
@@ -61,7 +63,7 @@ impl StructuredDriver for ScriptDriver {
 
     fn prompt(
         &mut self,
-        _turn_id: &str,
+        turn_id: &str,
         req: &RuntimePromptReq,
     ) -> std::result::Result<DriverStep, DriverError> {
         self.rec.lock().unwrap().prompts.push(req.clone());
@@ -77,8 +79,19 @@ impl StructuredDriver for ScriptDriver {
                 retryable: None,
             }));
         }
-        step.write(req.text.clone());
+        if req.text.ends_with("BLOCK_CONFIG") || req.text.ends_with("DEFER_CONFIG") {
+            self.waiting_turn = Some(turn_id.into());
+            if req.text.ends_with("DEFER_CONFIG") {
+                step.write("CONFIG".into());
+            }
+        } else {
+            step.write(req.text.clone());
+        }
         Ok(step)
+    }
+
+    fn pending_dispatch(&self) -> Option<&str> {
+        self.waiting_turn.as_deref()
     }
 
     fn switches_model_live(&self) -> bool {
@@ -100,6 +113,10 @@ impl StructuredDriver for ScriptDriver {
     fn on_line(&mut self, line: &str) -> DriverStep {
         let mut step = DriverStep::default();
         match line {
+            "ACK" => {
+                step.dispatch_turn = self.waiting_turn.take();
+                step.write("accepted".into());
+            }
             "READY" => step.push(DriverEvent::Ready {
                 native_thread_id: Some("native-1".into()),
                 model: None,
@@ -207,6 +224,7 @@ async fn fixture(live_model: bool, silent: bool, config: RuntimeConfig) -> (Fixt
             provider: p,
             rec: Arc::clone(&r),
             live_model,
+            waiting_turn: None,
             silent,
         }))
     });
@@ -304,6 +322,26 @@ fn with_model(text: &str, model: &str) -> RuntimePromptReq {
     }
 }
 
+#[tokio::test]
+async fn an_idle_agent_selection_updates_the_snapshot_without_a_status_transition() {
+    let (f, id) = fixture(true, false, RuntimeConfig::default()).await;
+    f.send(&id, RuntimePromptReq::of("hi")).await;
+    let live = f.live(&id);
+    let mut st = live.lock();
+    let mode = RuntimeAccessMode::AutoAcceptEdits;
+    follow_agent(
+        &f.rt.inner,
+        &live,
+        &mut st,
+        Some("sonnet".into()),
+        Some(mode),
+    );
+    let ps = st.proj.session.as_ref().unwrap();
+    assert_eq!(ps.status, ProviderSessionStatus::Ready);
+    assert_eq!(ps.model.as_deref(), Some("sonnet"));
+    assert_eq!(ps.access_mode, Some(mode));
+}
+
 /// F1: "Default model" (`model: ""`) drops the pin in memory and in the
 /// DB, and the agent restarts without `--model`.
 #[tokio::test]
@@ -315,6 +353,10 @@ async fn default_model_clears_the_pin_and_respawns_without_it() {
     f.rt.flush(&id).await;
     assert_eq!(f.rt.get(&id).await.unwrap().model, None);
     assert_eq!(f.rt.repo().get(&id).await.unwrap().session.model, None);
+    assert_eq!(
+        f.live(&id).lock().proj.session.as_ref().unwrap().model,
+        None
+    );
     assert_eq!(
         f.rec.lock().unwrap().launches,
         [Some("opus".to_string()), None],
@@ -379,6 +421,17 @@ async fn a_refused_live_switch_rolls_back_and_is_noted() {
     f.send(&id, with_model("hi", "sonnet")).await;
     assert_eq!(f.notices(&id, "Model"), ["Model: opus → sonnet"]);
     assert_eq!(f.last_turn(&id).model.as_deref(), Some("sonnet"));
+    assert_eq!(
+        f.live(&id)
+            .lock()
+            .proj
+            .session
+            .as_ref()
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("sonnet")
+    );
     f.send(&id, with_model("try", "bad")).await;
     f.rt.flush(&id).await;
     assert_eq!(
@@ -399,6 +452,32 @@ async fn a_refused_live_switch_rolls_back_and_is_noted() {
         ]
     );
     assert_eq!(f.rec.lock().unwrap().launches.len(), 1, "switched live");
+}
+
+#[tokio::test]
+async fn a_reported_default_is_never_relaunched_as_a_pin_even_after_a_refusal() {
+    let (f, id) = fixture(true, false, RuntimeConfig::default()).await;
+    f.send(&id, with_model("clear pin", "")).await;
+    {
+        let live = f.live(&id);
+        let mut st = live.lock();
+        provider_ready(&f.rt.inner, &live, &mut st, None, Some("reported".into()));
+        assert_eq!(
+            st.proj.session.as_ref().unwrap().model.as_deref(),
+            Some("reported")
+        );
+    }
+    f.send(&id, with_model("refused", "bad")).await;
+    f.rt.flush(&id).await;
+    assert!(f.rt.repo().get(&id).await.unwrap().session.model.is_none());
+    assert_eq!(f.last_turn(&id).model.as_deref(), Some("reported"));
+    f.rt.prompt(&id, "EXIT").await.unwrap();
+    f.until(&id, "the agent to exit", |st| {
+        st.proc.is_none() && st.turn.is_none()
+    })
+    .await;
+    f.send(&id, RuntimePromptReq::of("check default")).await;
+    assert_eq!(f.rec.lock().unwrap().launches.last(), Some(&None));
 }
 
 /// H3 + F7: a switch that restarts the agent settles the old process's
@@ -497,9 +576,10 @@ async fn the_queue_is_capped() {
     // Keep a turn "running" while we queue.
     f.live(&id).lock().turn = Some(ActiveTurn {
         id: "t-hold".into(),
+        client_terminal_waits: 0,
         origin: TurnOrigin::User,
         interrupting: false,
-        stalled: false,
+        stalled_after: None,
     });
     let queued = RuntimePromptReq {
         delivery: Some(PromptDelivery::Queue),
@@ -535,6 +615,100 @@ async fn a_silent_handshake_times_out_with_a_clear_error() {
         why.contains("did not answer within") && why.contains("signed in"),
         "{why}"
     );
+}
+
+#[tokio::test]
+async fn a_prompt_queued_at_start_does_not_disarm_the_handshake_timeout() {
+    let (f, id) = fixture(
+        true,
+        true,
+        RuntimeConfig {
+            handshake_timeout: Duration::from_millis(500),
+            stall_after: Duration::ZERO,
+            ..RuntimeConfig::default()
+        },
+    )
+    .await;
+    f.rt.prompt(&id, "a normal first message").await.unwrap();
+    f.until(&id, "startup to fail", |st| {
+        st.proc.is_none() && st.turn.is_none()
+    })
+    .await;
+    assert_eq!(f.last_turn(&id).status, ProviderTurnStatus::Failed);
+    assert!(f
+        .live(&id)
+        .lock()
+        .proj
+        .session
+        .as_ref()
+        .unwrap()
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.contains("did not answer")));
+}
+
+#[tokio::test]
+async fn a_hung_config_reply_cannot_hold_the_composer_forever() {
+    let (f, id) = fixture(
+        true,
+        false,
+        RuntimeConfig {
+            handshake_timeout: Duration::from_millis(500),
+            stall_after: Duration::ZERO,
+            ..RuntimeConfig::default()
+        },
+    )
+    .await;
+    f.send(&id, RuntimePromptReq::of("remember this")).await;
+    let live = f.live(&id);
+    reopen::record_recovery(&f.rt.inner, &live, &mut live.lock(), None);
+    let blocked = f.rt.prompt(&id, "BLOCK_CONFIG").await.unwrap();
+    let user = format!("{}:user", blocked.turn_id);
+    {
+        let st = live.lock();
+        assert_eq!(st.proj.items[&user].status, TurnItemStatus::Pending);
+        assert!(st.proj.items[&user].completed_at.is_none());
+        assert!(!st.proj.context_has_prompt);
+        assert!(st.proj.pending_recovery.is_some());
+    }
+    let live = f
+        .until(&id, "the configuration timeout", |st| {
+            st.proc.is_none() && st.turn.is_none()
+        })
+        .await;
+    assert_eq!(f.last_turn(&id).status, ProviderTurnStatus::Failed);
+    assert!(live
+        .lock()
+        .proj
+        .session
+        .as_ref()
+        .unwrap()
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.contains("No message was sent")));
+    {
+        let st = live.lock();
+        assert_eq!(st.proj.items[&user].status, TurnItemStatus::Failed);
+        assert!(!st.proj.context_has_prompt);
+        assert!(st.proj.pending_recovery.is_some());
+    }
+    let retry = f.rt.prompt(&id, "DEFER_CONFIG").await.unwrap();
+    f.idle(&id).await;
+    {
+        let st = live.lock();
+        let sent = &st.proj.items[&format!("{}:user", retry.turn_id)];
+        assert_eq!(sent.status, TurnItemStatus::Completed);
+        assert!(sent.completed_at.is_some());
+        assert!(st.proj.context_has_prompt);
+        assert!(st.proj.pending_recovery.is_none());
+    }
+    f.send(&id, RuntimePromptReq::of("next")).await;
+    let rec = f.rec.lock().unwrap();
+    let prompts = &rec.prompts;
+    assert_eq!(prompts.len(), 4);
+    assert!(prompts[2].text.contains("remember this"));
+    assert!(!prompts[2].text.contains("BLOCK_CONFIG"));
+    assert_eq!(prompts[3].text, "next");
 }
 
 /// C4: fresh context with only background work left is refused with a 409
@@ -592,6 +766,7 @@ async fn silent_codex() -> (Fixture, Id) {
             provider: p,
             rec: Arc::clone(&r),
             live_model: false,
+            waiting_turn: None,
             silent: p == RuntimeProvider::Codex,
         }))
     });
@@ -742,6 +917,44 @@ fn seed_commands(f: &Fixture, id: &Id) {
         description: String::new(),
         hint: None,
     }];
+}
+
+#[tokio::test]
+async fn refused_input_preserves_access_model_and_effort_even_after_a_fresh_spawn() {
+    for fresh_context in [true, false] {
+        let (f, id) = fixture(true, false, RuntimeConfig::default()).await;
+        f.rt.set_effort(&id, Some("high")).await.unwrap();
+        f.send(&id, RuntimePromptReq::of("hello")).await;
+        let req = RuntimePromptReq {
+            fresh_context,
+            model: Some("sonnet".into()),
+            effort: Some(String::new()),
+            access_mode: Some(RuntimeAccessMode::FullAccess),
+            ..RuntimePromptReq::of("FAIL")
+        };
+        assert!(f.rt.prompt_with(&id, &req).await.is_err());
+        f.rt.flush(&id).await;
+        for s in [
+            f.rt.get(&id).await.unwrap(),
+            f.rt.repo().get(&id).await.unwrap().session,
+        ] {
+            assert_eq!(s.access_mode, RuntimeAccessMode::ApprovalRequired);
+            assert_eq!(s.model.as_deref(), Some("opus"));
+            assert_eq!(s.effort.as_deref(), Some("high"));
+            assert_eq!(s.native_thread_id.as_deref(), Some("native-1"));
+        }
+        let live = f.live(&id);
+        let st = live.lock();
+        assert!(!st
+            .proj
+            .items
+            .values()
+            .any(|item| item.title.as_deref() == Some("Access")));
+        assert_eq!(
+            st.proj.session.as_ref().unwrap().access_mode,
+            Some(RuntimeAccessMode::ApprovalRequired)
+        );
+    }
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
-  import { invoke } from '@tauri-apps/api/core';
+  import { invoke } from '#desktop/core';
   import { ctxMenu } from '../contextmenu.svelte';
   import { paneBounds, LatestPaneLayout, type PaneBounds } from '../nativePanePolicy';
   import { currentPairing } from '../pairedComputers';

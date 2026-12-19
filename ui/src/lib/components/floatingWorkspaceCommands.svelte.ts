@@ -26,7 +26,7 @@ export class FloatingWorkspaceCommands {
   /** Includes capability changes made without signing out. */
   get scope(): string {
     return auth.phase === 'ready' && auth.me
-      ? JSON.stringify([auth.me.id, this.workspace(), auth.me.is_root, auth.capabilities])
+      ? JSON.stringify([auth.me.id, this.workspace(), auth.me.is_root, auth.capabilities, auth.pluginCapabilities])
       : '';
   }
 
@@ -44,8 +44,7 @@ export class FloatingWorkspaceCommands {
     const navigate = (route?: string) => owner === this.scope ? openInOtto(route) : undefined;
     const go = (route?: string) => () => navigate(route);
     const base = (): Command[] => {
-      const entries = plugins.list.filter(p => auth.canPlugin(p.slug, 'view'))
-        .map(p => ({ id: 'plugin/' + p.slug, icon: p.icon, label: p.name }));
+      const entries = plugins.navigation((slug) => auth.canPlugin(slug, 'view'));
       return [
         { id: 'bar.open-otto', title: 'Open Otto', group: 'Navigate', keywords: 'main window app show', run: go() },
         ...goToEntries(availableModules(f => auth.can(f, 'view'), entries))

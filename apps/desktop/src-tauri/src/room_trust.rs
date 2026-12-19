@@ -64,7 +64,7 @@ unsafe fn view_pin(view: &AnyObject) -> Option<&ViewPin> {
         .map(DefinedClass::ivars)
 }
 
-/// Strip Tauri's bootstrap and IPC handlers before loading any network content.
+/// Clear all user scripts and message handlers before loading any network content.
 /// Our macOS minimum is 12.
 ///
 /// # Safety
@@ -191,7 +191,7 @@ pub fn install(wk_webview: *mut c_void) {
         return;
     }
     let webview = wk_webview.cast::<AnyObject>();
-    // SAFETY: a live WKWebView from Tauri's `with_webview`, on the main thread.
+    // SAFETY: a live WKWebView from `with_webview`, on the main thread.
     let delegate: *mut AnyObject = unsafe { msg_send![webview, navigationDelegate] };
     if delegate.is_null() {
         return;

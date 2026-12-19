@@ -128,8 +128,8 @@ test('refresh preserves current provider history, blocks stale exports and recov
   await expect(row).toContainText('Project codex');
   const csv = page.getByTestId('usage-export');
   await expect(csv).toBeDisabled();
-  await held.fail(503, 'History unavailable');
-  await expect(page.getByTestId('usage-where')).toContainText('Couldn’t refresh session history');
+  await held.failUntil(503, 'History unavailable', () =>
+    expect(page.getByTestId('usage-where')).toContainText('Couldn’t refresh session history'));
   await expect(row).toContainText('Project codex');
   await expect(csv).toBeDisabled();
   await page.getByTestId('usage-where').getByRole('button', { name: 'Retry' }).click();
@@ -172,7 +172,8 @@ test('history paginates both sets, retries a failed page and exports each sessio
   await load.click();
   await held.pending;
   await expect(load).toBeDisabled();
-  await held.fail(503, 'Second page unavailable');
+  await held.failUntil(503, 'Second page unavailable', () =>
+    expect(where.getByRole('button', { name: 'Retry' })).toBeVisible());
   await expect(where).toContainText('2000 of 2002 sessions');
   await expect(page.locator('.sess-row').first()).toBeVisible();
   await where.getByRole('button', { name: 'Retry' }).click();

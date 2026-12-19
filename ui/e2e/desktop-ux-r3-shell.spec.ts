@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace, seedShellSession } from './seed';
-import { expectNoHorizontalOverflow } from './helpers';
+import { expectNoHorizontalOverflow, redrawTerminal, showSavedOutputs } from './helpers';
 
 test.use({ serviceWorkers: 'block', contextOptions: { reducedMotion: 'reduce' } });
 let workspaceId = '';
@@ -23,6 +23,7 @@ async function boot(page: Page, outputs = true) {
   }, { workspaceId, outputs });
   await page.goto(`/#/agents/${sessionId}`);
   await expect(page.locator('.xterm-screen')).toBeVisible();
+  if (outputs) await showSavedOutputs(page);
 }
 for (const scheme of ['light', 'dark']) {
   // The in-pane Split view (chat beside the terminal) is retired; the way a
@@ -108,7 +109,8 @@ test('Outputs revokes image URLs resolving after panel unmount', async ({ page }
   await page.getByTestId('outputs-panel').getByRole('option').click();
   await expect.poll(() => requested).toBe(true);
   // Switching the Side panel to another tab unmounts Outputs mid-fetch.
-  await page.getByRole('toolbar', { name: 'Side panel' }).getByRole('button', { name: 'Activity', exact: true }).click();
+  await page.getByTestId('rpanel-add-tab').click();
+  await page.getByRole('menuitemcheckbox', { name: /^Activity( |$)/ }).click();
   await expect(page.getByTestId('outputs-panel')).toBeHidden();
   release();
   await expect.poll(() => page.evaluate(() => (window as unknown as { blobAudit: { created: string[] } }).blobAudit.created.length)).toBeGreaterThan(0);
@@ -118,7 +120,7 @@ test('Outputs revokes image URLs resolving after panel unmount', async ({ page }
   })).toEqual([]);
 });
 
-test('terminal keeps its scrollback when a delayed compact arrives while reading', async ({ page }) => {
+test('terminal keeps its scrollback when a delayed redraw arrives while reading', async ({ page }) => {
   const { ctx, base } = await apiCtx();
   await ctx.post(`${base}/api/v1/sessions/${sessionId}/input`, { data: { text: 'for i in $(seq 1 180); do echo SCROLL-REVIEW-$i; done', submit: true } });
   await ctx.dispose();
@@ -138,7 +140,10 @@ test('terminal keeps its scrollback when a delayed compact arrives while reading
       if (typeof message === 'string' && JSON.parse(message).type === 'scrollback' && ++snapshots === 2) {
         queued.push(message);
         // Preserve WS ordering: delay this snapshot AND every later frame.
-        release = () => { for (const frame of queued.splice(0)) socket.send(frame); };
+        release = () => {
+          release = undefined;
+          for (const frame of queued.splice(0)) socket.send(frame);
+        };
       } else socket.send(message);
     });
   });
@@ -148,12 +153,15 @@ test('terminal keeps its scrollback when a delayed compact arrives while reading
   await page.mouse.wheel(0, 100000);
   await page.waitForTimeout(300); // ui-guards: allow — wheel scroll applied before the resize
   await page.setViewportSize({ width: 1440, height: 900 });
+  await expect.poll(() => grids.length).toBeGreaterThan(0);
+  expect(snapshotRequests, 'a resize does not refetch the scrollback').toBe(1);
+  await redrawTerminal(page);
   await expect.poll(() => !!release).toBe(true);
   const previousGrid = grids.at(-1);
   await page.setViewportSize({ width: 1200, height: 850 });
   await expect.poll(() => grids.at(-1)).not.toBe(previousGrid);
   await page.waitForTimeout(1300); // ui-guards: allow — absence: no extra compact snapshot
-  expect(snapshotRequests, 'attach plus only one pending optional compact').toBe(2);
+  expect(snapshotRequests, 'attach plus only one pending redraw').toBe(2);
   const firstRow = page.locator('.xterm-rows > div').first();
   const slider = page.locator('.xterm-scrollable-element > .scrollbar.vertical > .slider');
   const track = page.locator('.xterm-scrollable-element > .scrollbar.vertical');
@@ -170,14 +178,18 @@ test('terminal keeps its scrollback when a delayed compact arrives while reading
   await expect.poll(() => firstRow.innerText()).not.toBe(bottomRow);
   await expect.poll(() => slider.evaluate(el => parseFloat(getComputedStyle(el).top))).toBeLessThan(bottomTop - 10);
   release!();
-  // A received compact is authoritative (docs/reviews/terminal-redraw-20261009):
+  // A received snapshot is authoritative (docs/reviews/terminal-redraw-20261009):
   // it is never discarded, so it may move a reading position taken after its
   // request — but the rebuilt buffer keeps the history scrollable to the end.
   await expect(firstRow).toHaveText(/SCROLL-REVIEW-\d+/);
   expect((await slider.boundingBox())!.height).toBeLessThan((await track.boundingBox())!.height);
   await page.locator('.xterm-screen').hover();
-  await page.mouse.wheel(0, 100000);
-  await expect(page.locator('.xterm-rows')).toContainText('SCROLL-REVIEW-180');
+  // Wheel deltas can be capped to a screenful. Keep scrolling through the
+  // rebuilt history until the final line is actually visible.
+  await expect.poll(async () => {
+    await page.mouse.wheel(0, 1000);
+    return page.locator('.xterm-rows').innerText();
+  }, { intervals: [100] }).toContain('SCROLL-REVIEW-180');
 });
 
 for (const scheme of ['light', 'dark']) {

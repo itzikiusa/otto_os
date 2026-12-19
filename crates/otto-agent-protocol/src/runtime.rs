@@ -55,6 +55,7 @@ mod swarm_resume;
 mod task_stop;
 mod unattended;
 mod usage_hook;
+mod workspace_text;
 pub use admission::{HANDSHAKE_TIMEOUT, MAX_QUEUED_BYTES, MAX_QUEUED_PROMPTS};
 pub use archive::settle_archived_entity_json;
 use attachments::DecodedAttachment;
@@ -233,6 +234,12 @@ pub(super) enum ProcTransport {
 
 pub(super) struct Proc {
     pub(super) epoch: u64,
+    /// Separate from visible turn status. A first prompt can already be
+    /// "running" while the driver still waits for its startup reply.
+    pub(super) handshake_pending: bool,
+    /// A replacement process for a conversation confirmed missing. Commit
+    /// the boundary and new native key together when this handshake succeeds.
+    pub(super) recovering: bool,
     pub(super) request_ids: RequestIds,
     pub(super) pid: u32,
     pub(super) transport: ProcTransport,
@@ -273,9 +280,12 @@ impl Proc {
 pub(super) struct ActiveTurn {
     pub(super) id: Id,
     pub(super) origin: TurnOrigin,
+    /// In-flight ACP terminal/wait_for_exit calls can have no timeline row.
+    client_terminal_waits: usize,
     pub(super) interrupting: bool,
-    /// Stopped by the stall watchdog.
-    pub(super) stalled: bool,
+    /// Inactivity allowance that triggered the stop, before the provider
+    /// closes its tools or acknowledges the interrupt.
+    pub(super) stalled_after: Option<Duration>,
 }
 
 pub(super) struct State {
@@ -285,6 +295,9 @@ pub(super) struct State {
     pub(super) epoch: u64,
     /// Native identity is committed only after the first fresh prompt is accepted.
     pub(super) fresh_starting: bool,
+    /// Prompt admission may have to launch a process with new settings
+    /// before the driver can validate its input. Defer durable changes.
+    staging_selection: bool,
     /// A provider switch in flight: what its first prompt hands over (`fresh.rs`).
     pub(super) handoff: Option<ContextHandoff>,
     ring: EventRing,
@@ -321,9 +334,9 @@ pub(super) struct State {
     /// `session.model` is what the agent reported, not a pin (a "Default
     /// model" thread): it is shown, never re-launched as `--model`.
     pub(super) model_from_provider: bool,
-    /// The model before a live switch the agent has not refused (yet): a
-    /// refusal rolls back to it (`selection::on_error`).
-    pub(super) switch_from: Option<Option<String>>,
+    /// Preserve whether the previous model was merely reported. A live
+    /// refusal must not turn a CLI default into a durable model pin.
+    pub(super) switch_from: Option<(Option<String>, bool)>,
     /// The idle release stopped its process: once that process is gone,
     /// nothing of the thread stays loaded (T3 Code #39049).
     released: bool,
@@ -1019,6 +1032,7 @@ impl AgentRuntime {
                     reserved: rec.seq_reserved,
                     epoch: 0,
                     fresh_starting: false,
+                    staging_selection: false,
                     handoff: None,
                     ring: EventRing::new(self.inner.config.ring),
                     proj,
@@ -1060,6 +1074,10 @@ impl AgentRuntime {
     }
 
     async fn ensure_process(&self, live: &Arc<Live>) -> Result<()> {
+        self.ensure_process_for(live, false).await
+    }
+
+    async fn ensure_process_for(&self, live: &Arc<Live>, recover: bool) -> Result<()> {
         let _spawning = live.spawn_lock.lock().await;
         let session = {
             let st = live.lock();
@@ -1069,7 +1087,15 @@ impl AgentRuntime {
             if st.proc.is_some() {
                 return Ok(());
             }
-            st.session.clone()
+            let mut session = st.session.clone();
+            if recover {
+                // The durable key remains intact until this process is ready.
+                session.native_thread_id = None;
+            }
+            if st.model_from_provider {
+                session.model = None;
+            }
+            session
         };
         otto_telemetry::context::measure_result(
             "threads.spawn_driver",
@@ -1102,11 +1128,23 @@ impl AgentRuntime {
             mcp_servers: Vec::new(),
         };
         let mut spec = driver.launch(&ctx);
+        let builtin_target = self
+            .inner
+            .host
+            .builtin_context_target(session.provider_slug());
         ctx.mcp_servers = self
             .inner
             .host
             .prepare_spawn(&ws, &session, &mut spec, driver.mcp_delivery())
             .await?;
+        if builtin_target
+            && self
+                .inner
+                .host
+                .builtin_context_target(session.provider_slug())
+        {
+            driver.mark_builtin_context_target();
+        }
         // Off the runtime: a driver may read files the spec names.
         let (mut driver, mut spec) = tokio::task::spawn_blocking(move || {
             driver.adopt_spec(&mut spec);
@@ -1196,6 +1234,8 @@ impl AgentRuntime {
             let step = provider_lists::with_spawn_mcp(driver.start(&ctx), spawn_mcp);
             st.proc = Some(Proc {
                 epoch,
+                handshake_pending: true,
+                recovering: ctx.resume.is_none() && st.session.native_thread_id.is_some(),
                 request_ids: RequestIds::new(),
                 pid: child.pid,
                 transport: ProcTransport::Direct {
@@ -1366,25 +1406,32 @@ impl AgentRuntime {
     ) -> Result<RuntimePromptResp> {
         let live = Arc::clone(live);
         let _starting = Starting::new(&live);
-        let req = &self.apply_selection(&live, req).await?;
-        otto_core::heap(|| self.spawn_resuming(id, &live)).await?;
+        let mut selection = selection::Admission::new(&self.inner, &live);
+        let req = &self.apply_selection(&live, req, &mut selection).await?;
+        otto_core::heap(|| self.spawn_resuming(&live)).await?;
         if req.fresh_context && !self.fresh_process_ready(&live).await {
             return Err(fresh::not_started(&live.lock()));
         }
         if !req.images.is_empty() || !req.files.is_empty() {
-            let still_starting = live.lock().proj.session.as_ref().is_none_or(|p| {
-                matches!(
-                    p.status,
-                    ProviderSessionStatus::Starting | ProviderSessionStatus::Stopped
-                )
-            });
+            let still_starting = live
+                .lock()
+                .proc
+                .as_ref()
+                .is_some_and(|p| p.handshake_pending);
             if still_starting {
                 let _ = self.wait_started(&live).await;
             }
         }
+        let background = self.workspace_background(&live, req).await;
         let attachments = self.store_attachments_from(id, req, predecoded).await?;
         let req = self.with_paths(id, req, &attachments);
-        let res = self.start_turn(&live, req.as_ref(), attachments.clone());
+        let res = self.start_turn(
+            &live,
+            req.as_ref(),
+            attachments.clone(),
+            &mut selection,
+            background,
+        );
         if res.is_err() {
             for a in &attachments {
                 let _ = tokio::fs::remove_file(self.attachments(id).join(&a.id)).await;
@@ -1398,12 +1445,14 @@ impl AgentRuntime {
         live: &Arc<Live>,
         req: &RuntimePromptReq,
         attachments: Vec<Attachment>,
+        selection: &mut selection::Admission<'_>,
+        background: Option<String>,
     ) -> Result<RuntimePromptResp> {
         let mut st = live.lock();
         check_can_prompt(&st)?;
         let work = claim_personal_chat_work(&st)?;
         let turn_id = new_id();
-        let sent = delegation::for_driver(&self.inner, &st, req);
+        let (sent, input) = delegation::for_driver(&self.inner, &st, req, background.is_some());
         let Some(proc) = st.proc.as_mut() else {
             // It died in its handshake (signed out, bad argv) before this
             // prompt reached it; the next prompt respawns.
@@ -1415,8 +1464,9 @@ impl AgentRuntime {
         };
         let step = proc
             .driver
-            .prompt(&turn_id, &sent)
+            .prompt_with_background(&turn_id, &sent, background)
             .map_err(|e| Error::Invalid(e.0))?;
+        let awaiting_dispatch = proc.driver.pending_dispatch().is_some();
         let confirms_effort = proc.driver.confirms_effort();
         if work.is_some() {
             st.personal_chat_work = work;
@@ -1424,6 +1474,7 @@ impl AgentRuntime {
         if req.fresh_context {
             self.commit_fresh(live, &mut st, &turn_id);
         }
+        selection.commit(&mut st);
         if !confirms_effort {
             selection::accept_effort(&self.inner, live, &mut st, req);
         }
@@ -1437,6 +1488,7 @@ impl AgentRuntime {
             completed_at: None,
             turn_token_usage: None,
             origin: TurnOrigin::User,
+            input: Some(input),
             model: st.session.model.clone(),
             effort: if confirms_effort {
                 st.session.effort.clone()
@@ -1447,8 +1499,9 @@ impl AgentRuntime {
         st.turn = Some(ActiveTurn {
             id: turn_id.clone(),
             origin: TurnOrigin::User,
+            client_terminal_waits: 0,
             interrupting: false,
-            stalled: false,
+            stalled_after: None,
         });
         let sequence = emit(
             &self.inner,
@@ -1460,7 +1513,11 @@ impl AgentRuntime {
         );
         let mut user = item(
             format!("{turn_id}:user"),
-            TurnItemStatus::Completed,
+            if awaiting_dispatch {
+                TurnItemStatus::Pending
+            } else {
+                TurnItemStatus::Completed
+            },
             None,
             TurnItemKind::UserMessage {
                 text: req.text.clone(),
@@ -1468,7 +1525,7 @@ impl AgentRuntime {
             },
         );
         user.started_at = Some(now);
-        user.completed_at = Some(now);
+        user.completed_at = (!awaiting_dispatch).then_some(now);
         user.turn_id = Some(turn_id.clone());
         upsert_item(&self.inner, live, &mut st, user);
         set_session_status(
@@ -1483,6 +1540,7 @@ impl AgentRuntime {
         apply_step_opts(&self.inner, live, &mut st, step, true, true);
         let stop = std::mem::take(&mut st.stop_requested);
         drop(st);
+        admission::watch_dispatch(&self.inner, live);
         if stop {
             interrupt_turn(&self.inner, live);
         }
@@ -1737,77 +1795,16 @@ impl AgentRuntime {
         res
     }
 
-    /// Spawn the agent if it is not running, resuming the provider's own
-    /// thread. A provider that refuses the resume (its process dies before
-    /// it is ready — e.g. Claude's "No conversation found" for a thread that
-    /// never got a message before a restart) gets a fresh thread instead and
-    /// the timeline says so; without this every later prompt failed the same
-    /// way and the chat was dead for good.
-    async fn spawn_resuming(&self, id: &Id, live: &Arc<Live>) -> Result<()> {
-        if live.lock().proc.is_some() {
-            self.card_swarm_members(live).await;
-            return Ok(());
-        }
-        otto_core::heap(|| self.ensure_process(live)).await?;
-        let resume = live.lock().session.native_thread_id.clone();
-        if resume.is_none() {
-            return Ok(());
-        }
-        if self.wait_started(live).await {
-            self.card_swarm_members(live).await;
-            return Ok(());
-        }
-        // A refusal that does not say the conversation is gone may pass (a
-        // network blip, a busy transcript): resume once more before giving
-        // the thread up (T3 Code #34762 keeps the native session too).
-        if !resume_refused_for_good(&live.lock()) {
-            otto_core::heap(|| self.ensure_process(live)).await?;
-            if self.wait_started(live).await {
-                self.card_swarm_members(live).await;
-                return Ok(());
-            }
-        }
-        // An engine thread never forgets silently: its step fails instead.
-        if otto_core::agent_runtime::is_engine_thread(live.lock().session.meta.as_ref()) {
-            return Err(Error::Invalid(unattended::RESUME_REFUSED.into()));
-        }
-        // Keep the old key until the fresh thread is up.
-        live.lock().session.native_thread_id = None;
-        let fresh = otto_core::heap(|| self.ensure_process(live)).await;
-        if fresh.is_err() || !self.wait_started(live).await {
-            live.lock().session.native_thread_id = resume;
-            fresh?;
-            return Err(Error::Invalid(
-                "the agent could not start again — send a message to retry".into(),
-            ));
-        }
-        if live.lock().session.native_thread_id.is_none() {
-            self.inner.repo.clear_native_thread_id(id).await?;
-        }
-        self.notice(
-            id,
-            "The earlier conversation could not be resumed, so the agent starts fresh: \
-             the history above is kept here, but the agent does not remember it.",
-        )
-        .await
-    }
-
     /// Whether the spawned process got ready (`false` = it exited first).
     async fn wait_started(&self, live: &Arc<Live>) -> bool {
         let deadline = Instant::now() + self.inner.config.start_wait;
         loop {
             {
                 let st = live.lock();
-                if st.proc.is_none() {
+                let Some(proc) = &st.proc else {
                     return false;
-                }
-                let ready = st.proj.session.as_ref().is_some_and(|p| {
-                    !matches!(
-                        p.status,
-                        ProviderSessionStatus::Starting | ProviderSessionStatus::Stopped
-                    )
-                });
-                if ready {
+                };
+                if !proc.handshake_pending {
                     return true;
                 }
             }
@@ -2211,6 +2208,27 @@ fn emit_queue(inner: &Inner, live: &Live, st: &mut State) -> u64 {
     seq
 }
 
+/// The pump recomputes its deadlines on every output chunk. Look at just
+/// the open items, even after thousands of previous turns.
+fn has_running_tool(st: &State, turn_id: &str) -> bool {
+    st.proj
+        .open_item_ids
+        .iter()
+        .filter_map(|id| st.proj.items.get(id))
+        .any(|i| {
+            i.turn_id.as_deref() == Some(turn_id)
+                && i.status.is_open()
+                && matches!(
+                    i.kind,
+                    TurnItemKind::CommandExecution { .. }
+                        | TurnItemKind::DynamicTool { .. }
+                        | TurnItemKind::WebSearch { .. }
+                        | TurnItemKind::FileChange { .. }
+                        | TurnItemKind::Subagent { .. }
+                )
+        })
+}
+
 /// When the running turn counts as stalled, if it can: not while it waits
 /// on a person or on background work; longer while one of its tools runs.
 fn stall_deadline(st: &State, cfg: &RuntimeConfig) -> Option<Instant> {
@@ -2218,24 +2236,23 @@ fn stall_deadline(st: &State, cfg: &RuntimeConfig) -> Option<Instant> {
     if cfg.stall_after.is_zero() || has_pending(st) || !st.session.background_tasks.is_empty() {
         return None;
     }
-    let tool_running = st.proj.items.values().any(|i| {
-        i.turn_id.as_deref() == Some(turn.id.as_str())
-            && i.status.is_open()
-            && matches!(
-                i.kind,
-                TurnItemKind::CommandExecution { .. }
-                    | TurnItemKind::DynamicTool { .. }
-                    | TurnItemKind::WebSearch { .. }
-                    | TurnItemKind::FileChange { .. }
-                    | TurnItemKind::Subagent { .. }
-            )
-    });
-    let allowance = if tool_running {
+    let allowance = if turn.client_terminal_waits > 0 || has_running_tool(st, &turn.id) {
         cfg.stall_tool_after.max(cfg.stall_after)
     } else {
         cfg.stall_after
     };
     Some(st.last_activity + allowance)
+}
+
+fn mark_stalled(st: &mut State, cfg: &RuntimeConfig, now: Instant) -> bool {
+    let Some(due) = stall_deadline(st, cfg).filter(|due| *due <= now) else {
+        return false;
+    };
+    let Some(turn) = st.turn.as_mut() else {
+        return false;
+    };
+    turn.stalled_after = Some(due.duration_since(st.last_activity));
+    true
 }
 
 /// When an agent-initiated (`origin: agent`) turn whose driver has no protocol
@@ -2252,19 +2269,7 @@ fn idle_settle_deadline(st: &State, cfg: &RuntimeConfig) -> Option<Instant> {
     if !proc.driver.needs_idle_turn_settle() {
         return None;
     }
-    let tool_running = st.proj.items.values().any(|i| {
-        i.turn_id.as_deref() == Some(turn.id.as_str())
-            && i.status.is_open()
-            && matches!(
-                i.kind,
-                TurnItemKind::CommandExecution { .. }
-                    | TurnItemKind::DynamicTool { .. }
-                    | TurnItemKind::WebSearch { .. }
-                    | TurnItemKind::FileChange { .. }
-                    | TurnItemKind::Subagent { .. }
-            )
-    });
-    (!tool_running).then(|| st.last_activity + cfg.autonomous_settle)
+    (!has_running_tool(st, &turn.id)).then(|| st.last_activity + cfg.autonomous_settle)
 }
 
 /// Working: a turn (the person's or the agent's own) or background work.
@@ -2297,6 +2302,8 @@ fn is_busy(st: &State) -> bool {
 fn settled_status(st: &State) -> ProviderSessionStatus {
     if st.turn.is_some() {
         ProviderSessionStatus::Running
+    } else if st.proc.as_ref().is_some_and(|p| p.handshake_pending) {
+        ProviderSessionStatus::Starting
     } else if st.proc.is_some() {
         ProviderSessionStatus::Ready
     } else {
@@ -2339,14 +2346,16 @@ fn open_agent_turn(inner: &Inner, live: &Live, st: &mut State, turn_id: String) 
         completed_at: None,
         turn_token_usage: None,
         origin: TurnOrigin::Agent,
+        input: None,
         model: st.session.model.clone(),
         effort: st.session.effort.clone(),
     };
     st.turn = Some(ActiveTurn {
         id: turn_id,
         origin: TurnOrigin::Agent,
+        client_terminal_waits: 0,
         interrupting: false,
-        stalled: false,
+        stalled_after: None,
     });
     emit(
         inner,
@@ -2429,26 +2438,6 @@ fn has_pending(st: &State) -> bool {
         .requests
         .values()
         .any(|r| r.status == RuntimeRequestStatus::Pending)
-}
-
-/// The provider's exit said it has no such conversation (Claude: "No
-/// conversation found with session ID"), so resuming again cannot help.
-fn resume_refused_for_good(st: &State) -> bool {
-    let error = st
-        .proj
-        .session
-        .as_ref()
-        .and_then(|s| s.last_error.as_deref());
-    error.is_some_and(|e| {
-        let e = e.to_lowercase();
-        [
-            "no conversation found",
-            "session not found",
-            "no such session",
-        ]
-        .iter()
-        .any(|m| e.contains(m))
-    })
 }
 
 /// Close stdin (EOF), then SIGTERM and SIGKILL the group after `grace` via the
@@ -2558,6 +2547,8 @@ fn set_session_status(
     let prev = st.proj.session.as_ref();
     if prev.is_some_and(|p| {
         p.status == status
+            && p.model == model
+            && p.access_mode == Some(st.session.access_mode)
             && p.last_error == last_error
             && p.background_tasks == background_tasks
             && p.effort == st.session.effort
@@ -2573,9 +2564,10 @@ fn set_session_status(
     attention::on_status(inner, st, status);
     let provider_session = ProviderSession {
         status,
+        access_mode: Some(st.session.access_mode),
         effort: st.session.effort.clone(),
         cwd,
-        model: prev.and_then(|p| p.model.clone()).or(model),
+        model,
         updated_at: Utc::now(),
         last_error,
         background_tasks,
@@ -2887,11 +2879,19 @@ fn settle_item(item: &mut TurnItem, status: TurnItemStatus, now: chrono::DateTim
         item.started_at = Some(now);
     }
     if item.status.is_open() {
-        // Ending the prompt is not an acknowledgement of a Grok interjection.
+        // A first message still waiting on a refused startup control was
+        // never sent. A steer can already be in flight without an ack.
         item.status = if item.status == TurnItemStatus::Pending
             && matches!(item.kind, TurnItemKind::UserMessage { .. })
         {
-            TurnItemStatus::Interrupted
+            if status == TurnItemStatus::Failed && item.id.ends_with(":user") {
+                item.error = Some(
+                    "This message was not sent. Check the provider error before retrying.".into(),
+                );
+                TurnItemStatus::Failed
+            } else {
+                TurnItemStatus::Interrupted
+            }
         } else {
             status
         };
@@ -2996,7 +2996,7 @@ fn finish_turn(
         return;
     };
     st.session.last_active_at = Utc::now();
-    let reason = if active.stalled {
+    let reason = if active.stalled_after.is_some() {
         Some("stalled".to_string())
     } else {
         reason
@@ -3007,8 +3007,9 @@ fn finish_turn(
     let now = Utc::now();
     let mut open: Vec<TurnItem> = st
         .proj
-        .items
-        .values()
+        .open_item_ids
+        .union(&st.proj.streaming_ids)
+        .filter_map(|id| st.proj.items.get(id))
         .filter(|i| {
             (i.turn_id.as_deref() == Some(active.id.as_str()) || i.turn_id.is_none())
                 && (i.status.is_open() || i.is_streaming())
@@ -3071,15 +3072,20 @@ fn finish_turn(
         st.cmd_stream_emitted.clear();
     }
     children::on_turn_end(inner, st, &active.id, status);
-    if active.stalled {
-        let mins = inner.config.stall_after.as_secs().div_ceil(60);
+    if let Some(after) = active.stalled_after {
+        let mins = after.as_secs() / 60;
+        let elapsed = if mins > 0 {
+            format!(" for about {mins} min")
+        } else {
+            String::new()
+        };
         let mut n = item(
             format!("{}:stalled", active.id),
             TurnItemStatus::Interrupted,
             None,
             TurnItemKind::SystemNotice {
                 message: format!(
-                    "Stopped: the agent showed no progress for about {mins} min. \
+                    "Stopped: the agent showed no progress{elapsed}. \
                      Send a message to continue."
                 ),
                 task_settlement: None,
@@ -3140,6 +3146,9 @@ fn coalesce_command_output(inner: &Inner, live: &Live, st: &mut State, item_id: 
 
 fn step_forces_checkpoint(step: &DriverStep) -> bool {
     step.signal.is_some()
+        // A final control acknowledgement can release the only copy of
+        // a pending prompt. Persist that transition before any reply.
+        || step.dispatch_turn.is_some()
         || step.events.iter().any(|ev| {
             matches!(
                 ev,
@@ -3168,9 +3177,16 @@ pub(super) fn apply_step_opts(
     sync_checkpoint: bool,
 ) {
     let advances_provider_clock = force_checkpoint
-        || step.events.iter().any(|ev| {
-            !matches!(ev, DriverEvent::TurnItem(i)
-            if i.id.ends_with(crate::driver::RETRY_NOTICE_SUFFIX))
+        || step.dispatch_turn.is_some()
+        || step.events.iter().any(|ev| match ev {
+            DriverEvent::TurnItem(i) => !i.id.ends_with(crate::driver::RETRY_NOTICE_SUFFIX),
+            // Reading the existing buffer is a poll. The actual command
+            // output reaches us separately through client_calls::deliver.
+            DriverEvent::ClientCall {
+                op: crate::driver::ClientOp::TerminalOutput { .. },
+                ..
+            } => false,
+            _ => true,
         });
     apply_step_with_activity(
         inner,
@@ -3190,6 +3206,17 @@ fn provider_ready(
     native_thread_id: Option<String>,
     model: Option<String>,
 ) {
+    if st
+        .proc
+        .as_mut()
+        .is_some_and(|p| std::mem::take(&mut p.recovering))
+    {
+        reopen::record_recovery(inner, live, st, model.as_deref());
+        if native_thread_id.is_none() {
+            st.session.native_thread_id = None;
+            let _ = live.persist.send(PersistOp::ClearNativeThreadId);
+        }
+    }
     if let Some(native) = native_thread_id {
         if st.session.native_thread_id.as_deref() != Some(native.as_str()) {
             st.session.native_thread_id = Some(native.clone());
@@ -3199,11 +3226,31 @@ fn provider_ready(
         }
     }
     if model.is_some() && (st.session.model.is_none() || st.model_from_provider) {
-        st.session.model = model;
+        st.session.model = model.clone();
         st.model_from_provider = true;
+        // A fast first prompt may have been admitted while the CLI was
+        // still discovering its default. Fill this turn's record as well.
+        if let Some(mut turn) = st
+            .turn
+            .as_ref()
+            .and_then(|t| st.proj.turns.get(&t.id))
+            .filter(|turn| turn.model.is_none())
+            .cloned()
+        {
+            turn.model = model;
+            emit(
+                inner,
+                live,
+                st,
+                RuntimeEventBody::ProviderTurnUpdated {
+                    provider_turn: turn,
+                },
+            );
+        }
     }
     // What the agent reported it takes in its handshake.
-    if let Some(p) = st.proc.as_ref() {
+    if let Some(p) = st.proc.as_mut() {
+        p.handshake_pending = false;
         st.session.capabilities = p.driver.capabilities();
         if p.driver.confirms_effort() {
             selection::reconcile_effort(inner, live, st);
@@ -3274,8 +3321,9 @@ fn apply_step_with_activity(
             } => {
                 selection::confirm_effort(inner, live, st, &turn_id, level, latest);
             }
+            DriverEvent::ModelNotApplied => selection::rollback_model(inner, live, st),
             DriverEvent::Interjection { item_id, status } => {
-                steer::settle_interjection(inner, live, st, &item_id, status);
+                steer::settle_delivery(inner, live, st, &item_id, status);
             }
             DriverEvent::TurnItem(mut item) => {
                 if item.turn_id.is_none() {
@@ -3564,7 +3612,9 @@ fn apply_step_with_activity(
                     status
                 };
                 finish_turn(inner, live, st, status, failure, reason);
-                st.switch_from = None; // not refused before the turn ended
+                if !st.proc.as_ref().is_some_and(|p| p.driver.retrying_model()) {
+                    st.switch_from = None;
+                }
                 if st.session.title_auto {
                     if let Some(path) = st.proc.as_ref().and_then(|p| p.driver.title_transcript()) {
                         probe_title(inner, &st.session.id, path);
@@ -3599,11 +3649,23 @@ fn apply_step_with_activity(
         }
     }
     if let Some(p) = st.proc.as_ref() {
+        let mut accepted = !step.writes.is_empty();
         for line in step.writes {
-            p.send_stdin(line);
+            accepted &= p.send_stdin(line);
         }
         if step.signal == Some(ChildSignal::Interrupt) {
             p.interrupt_process_group();
+        }
+        if let Some(turn) = step
+            .dispatch_turn
+            .filter(|id| st.turn.as_ref().is_some_and(|t| t.id == *id))
+        {
+            let status = if accepted {
+                TurnItemStatus::Completed
+            } else {
+                TurnItemStatus::Interrupted
+            };
+            steer::settle_delivery(inner, live, st, &format!("{turn}:user"), status);
         }
     }
     if sync_checkpoint {
@@ -3845,13 +3907,8 @@ async fn pump_inner(
                     }
                     continue;
                 }
-                let stalled =
-                    stall_deadline(&st, &inner.config).is_some_and(|at| at <= Instant::now());
-                if stalled {
+                if mark_stalled(&mut st, &inner.config, Instant::now()) {
                     tracing::warn!(session = %st.session.id, "runtime turn stalled; stopping it");
-                    if let Some(t) = st.turn.as_mut() {
-                        t.stalled = true;
-                    }
                     drop(st);
                     interrupt_turn(inner, live);
                 }

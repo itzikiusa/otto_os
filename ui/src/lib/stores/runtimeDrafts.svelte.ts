@@ -6,6 +6,8 @@ export type ComposerFile = PromptImage & { name: string };
 
 export interface RuntimeComposerDraft {
   text: string;
+  /** Every turn uses Plan until the person leaves it, including after a reload. */
+  plan: boolean;
   freshContext: boolean;
   /** An armed provider switch: the next message continues on this provider. */
   provider: string | null;
@@ -90,6 +92,11 @@ export class RuntimeDrafts {
 
   owns(id: string, draft: RuntimeComposerDraft): boolean {
     return this.byId[id] === draft;
+  }
+
+  /** Reading the current settings must never start a draft sync. */
+  peek(id: string): Readonly<RuntimeComposerDraft> | undefined {
+    return this.byId[id];
   }
 
   /** Whether a view shows `id` now (only those sync on focus and turn events). */
@@ -212,7 +219,7 @@ export class RuntimeDrafts {
     if (this.byId[id]) return this.byId[id];
     const blank: RuntimeComposerDraft = {
       freshContext: false, provider: null, accountId: null, context: [], recovered: false, saveStatus: 'loading', saveError: null, attachError: null, retrySave: () => {}, flushSave: () => {},
-      text: '', images: [], model: undefined, effort: null, pickedMode: null,
+      text: '', images: [], plan: false, model: undefined, effort: null, pickedMode: null,
       sending: false, reopening: false, stopping: false, awaitSeq: null, startError: null,
     };
     // A deleted thread's view, still on screen for a frame, never reads its draft back.

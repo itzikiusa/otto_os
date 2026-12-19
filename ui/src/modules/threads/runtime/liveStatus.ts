@@ -64,9 +64,11 @@ function itemActivity(item: TurnItem): string | null {
 export function activeActivityLabel(p: RuntimeProjection | null): string {
   if (!p) return 'Working…';
   const turn = latestTurn(p);
-  const scope = turn ? p.items.filter((i) => i.turn_id === turn.id && !i.parent_item_id) : p.items;
-  for (let idx = scope.length - 1; idx >= 0; idx -= 1) {
-    const item = scope[idx];
+  // The open item is normally at the end. Avoid allocating a turn-sized
+  // array and scanning every older message for each elapsed tick.
+  for (let idx = p.items.length - 1; idx >= 0; idx -= 1) {
+    const item = p.items[idx];
+    if (item.parent_item_id || (turn && item.turn_id !== turn.id)) continue;
     const open =
       item.status === 'running' ||
       item.status === 'pending' ||

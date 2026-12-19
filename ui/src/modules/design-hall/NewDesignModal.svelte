@@ -18,6 +18,7 @@
   import type { DesignStudio } from '../../lib/api/types';
   import { STUDIOS, formatLabel, studioInfo } from './model';
   import { createDesign, templatesFor } from './create';
+  import { canOpenProduct } from './nav';
   import { library } from './library.svelte';
 
   interface Props {
@@ -185,15 +186,17 @@
           {#each projects as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
         </select>
       </div>
-      <div class="field">
-        <span class="lbl" id="dh-new-story-l">Implements story</span>
-        <button type="button" id="dh-new-story" class="input picker" onclick={storyMenu} aria-haspopup="menu"
-          aria-labelledby="dh-new-story-l dh-new-story" disabled={!stories.length} data-testid="design-new-story"
-          title={stories.length ? 'Search every story in this workspace' : 'No product stories are loaded for this workspace'}>
-          <span class="pv">{storyOf ? `${storyOf.source_key} · ${storyOf.title}` : 'None'}</span>
-          <Icon name="chevronDown" size={12} />
-        </button>
-      </div>
+      {#if canOpenProduct() || storyId}
+        <div class="field">
+          <span class="lbl" id="dh-new-story-l">Implements story</span>
+          <button type="button" id="dh-new-story" class="input picker" onclick={storyMenu} aria-haspopup="menu"
+            aria-labelledby="dh-new-story-l dh-new-story" disabled={!stories.length} data-testid="design-new-story"
+            title={stories.length ? 'Search every story in this workspace' : 'No product stories are loaded for this workspace'}>
+            <span class="pv">{storyOf ? `${storyOf.source_key} · ${storyOf.title}` : 'None'}</span>
+            <Icon name="chevronDown" size={12} />
+          </button>
+        </div>
+      {/if}
     </div>
     {#if error}
       <p class="err" use:announceShown={{ text: error, assertive: true }} title={errorDetail} data-testid="design-new-error">

@@ -2,7 +2,7 @@
 // (Apple Private Use Area U+F700..U+F8FF: arrows, F1..F35, Home, End, Forward
 // Delete, PageUp/Down) into editable text controls as missing-glyph boxes `□`.
 //
-// In Tauri's WKWebView, certain responder transitions cause AppKit's
+// In Rune's WKWebView, certain responder transitions cause AppKit's
 // `interpretKeyEvents:` to forward function keys to `insertText:` (`beforeinput`
 // with `data: "\uF703"`) instead of executing the navigation selector
 // (`moveRight:`). We intercept `beforeinput` in the capture phase to cancel the

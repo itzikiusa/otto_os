@@ -6,28 +6,35 @@ import { apiCtx, seedWorkspace } from './seed';
 
 const SHOTS = process.env.OTTO_E2E_SHOTS ?? '';
 
-export async function setup(page: Page, opts: { inspector: boolean }): Promise<{ sent: string[]; diff: { lines: { origin: string; content: string; old_line: number | null; new_line: number | null }[] } }> {
+export async function setup(page: Page, opts: { inspector: boolean; split?: boolean }): Promise<{ sent: string[]; diff: { lines: { origin: string; content: string; old_line: number | null; new_line: number | null }[] } }> {
   const { ctx, base } = await apiCtx();
   const workspaceId = await seedWorkspace(ctx, base);
   await ctx.dispose();
   const ts = '2026-11-07T08:00:00Z';
   const sessions = [{ id: 'notes-alpha', workspace_id: workspaceId, provider: 'claude', title: 'Notes alpha', cwd: '/tmp/review-notes', status: 'idle', access_mode: 'approval-required', created_by: 'root', created_at: ts, last_active_at: ts, last_sequence: 1, parent_id: null, meta: {}, model: null }];
   const repo = { id: 'notes-repo', workspace_id: workspaceId, name: 'Notes repo', path: '/tmp/review-notes', remote_url: null, provider: null, forge: null, git_account_id: null, created_at: ts };
-  await page.addInitScript(({ workspaceId, inspector }) => {
+  const repos = [repo];
+  if (opts.split) {
+    repos.push({ ...repo, id: 'other-repo', name: 'Other repo', path: '/tmp/other-repo' });
+    sessions.push({ ...sessions[0], id: 'notes-beta', title: 'Notes beta', cwd: '/tmp/other-repo/subdir' });
+  }
+  await page.addInitScript(({ workspaceId, inspector, paneIds }) => {
     localStorage.setItem('otto_workspace', workspaceId);
     if (!sessionStorage.getItem('notes-init')) {
       sessionStorage.setItem('notes-init', '1');
       localStorage.removeItem('otto_threads_review_v1');
-      localStorage.setItem('otto_threads_v1', JSON.stringify({ focusedSessionId: 'notes-alpha', paneIds: ['notes-alpha'], rightOpen: inspector, inspectorTab: 'changes' }));
+      localStorage.setItem('otto_threads_v1', JSON.stringify({ focusedSessionId: 'notes-alpha', paneIds, layoutMode: paneIds.length > 1 ? 'split' : 'single', rightOpen: inspector, inspectorTab: 'changes' }));
       localStorage.setItem('otto_threads_chrome_v1', JSON.stringify({ surfaces: ['changes'] }));
     }
-  }, { workspaceId, inspector: opts.inspector });
+  }, { workspaceId, inspector: opts.inspector, paneIds: sessions.map((s) => s.id) });
   await page.route(`**/api/v1/workspaces/${workspaceId}/runtime-sessions`, (r) => r.fulfill({ json: sessions }));
   await page.route('**/api/v1/runtime-sessions', (r) => r.fulfill({ json: sessions }));
-  await page.route('**/api/v1/runtime-sessions/notes-alpha', (r) => r.fulfill({ json: sessions[0] }));
-  await page.route('**/api/v1/runtime-sessions/notes-*/events**', (r) => r.fulfill({ json: { kind: 'snapshot', snapshot_sequence: 1, snapshot: { provider_session: { status: 'ready', cwd: repo.path, model: null, updated_at: ts, last_error: null }, provider_thread: null, turns: [], turn_items: [], runtime_requests: [], plans: [] } } }));
-  await page.route('**/api/v1/workspaces/*/repos', (r) => r.fulfill({ json: [repo] }));
-  await page.route('**/api/v1/workspaces/*/repos/detect', (r) => r.fulfill({ json: repo }));
+  for (const session of sessions) {
+    await page.route(`**/api/v1/runtime-sessions/${session.id}`, (r) => r.fulfill({ json: session }));
+    await page.route(`**/api/v1/runtime-sessions/${session.id}/events**`, (r) => r.fulfill({ json: { kind: 'snapshot', snapshot_sequence: 1, snapshot: { provider_session: { status: 'ready', cwd: session.cwd, model: null, updated_at: ts, last_error: null }, provider_thread: null, turns: [], turn_items: [], runtime_requests: [], plans: [] } } }));
+  }
+  await page.route('**/api/v1/workspaces/*/repos', (r) => r.fulfill({ json: repos }));
+  await page.route('**/api/v1/workspaces/*/repos/detect', (r) => r.fulfill({ json: repos.find((rpo) => r.request().postDataJSON().path.startsWith(rpo.path)) ?? repo }));
   await page.route('**/api/v1/repos/notes-repo/status', (r) => r.fulfill({ json: { branch: 'feature', upstream: null, ahead: 0, behind: 0, changes: [{ path: 'src/a.ts', orig_path: null, kind: 'modified' }] } }));
   const diff = { lines: [
     { origin: 'context', content: 'const a = 1;', old_line: 8, new_line: 8 },

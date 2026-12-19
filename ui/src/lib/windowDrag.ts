@@ -1,9 +1,6 @@
-// Manual window dragging for the Tauri desktop shell.
+// Manual window dragging for the Rune desktop shell.
 //
-// With `titleBarStyle: "Overlay"` + `transparent: true` + window-vibrancy on
-// macOS, `data-tauri-drag-region` alone doesn't move the window — we call
-// `startDragging()` ourselves on mousedown (the `core:window:allow-start-dragging`
-// permission is granted in the capability). A double-click on the bar toggles
+// Use native dragging in the overlay title bar. A double-click toggles
 // maximize, matching native macOS title-bar behaviour.
 //
 // The handler can sit on a bare strip OR on a container that holds buttons (the
@@ -13,18 +10,22 @@
 
 import { isNativePane } from './desktop';
 
-const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+const isDesktopApp = typeof window !== 'undefined' && '__OTTO_DESKTOP__' in window;
 
 const INTERACTIVE = 'button, a, input, textarea, select, label, [role="button"], [role="tab"], [contenteditable], [data-no-drag]';
 
 export async function startWindowDrag(e: MouseEvent): Promise<void> {
-  if (!isTauri || isNativePane) return;
+  if (!isDesktopApp || isNativePane) return;
   if (e.button !== 0) return;
   // Don't hijack clicks meant for a control inside the drag surface.
   const target = e.target as HTMLElement | null;
   if (target?.closest(INTERACTIVE)) return;
+  // The document handler also covers simple drag regions. Handle a gesture once.
+  const gesture = e as MouseEvent & { ottoHandled?: boolean };
+  if (gesture.ottoHandled) return;
+  gesture.ottoHandled = true;
   try {
-    const mod = await import('@tauri-apps/api/window');
+    const mod = await import('#desktop/window');
     const win = mod.getCurrentWindow();
     if (e.detail === 2) {
       await win.toggleMaximize();

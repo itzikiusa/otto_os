@@ -1,6 +1,6 @@
 // A real saved report and review counts on the isolated daemon. All Jira
 // operations, including the daemon's receipt endpoints, stay in this test's browser context.
-import { expect, test as baseTest, type Page, type TestInfo } from '@playwright/test';
+import { expect, test as baseTest, type Page, type TestInfo } from './productTest';
 import { createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import type { CreateIssueReq, IssueDetail, IssueFollowUp, JiraCreateRequirements, RecoverIssueFollowUp } from '../src/lib/api/types';

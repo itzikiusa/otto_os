@@ -14,7 +14,7 @@
   import Icon from '../lib/components/Icon.svelte';
   import LoadState from '../lib/components/LoadState.svelte';
   import { sidePane } from '../lib/stores/sidePane.svelte';
-  import { ui, isTauri } from '../lib/stores/ui.svelte';
+  import { ui, isDesktopApp } from '../lib/stores/ui.svelte';
 
   interface Props {
     label: string;
@@ -84,7 +84,7 @@
 
   // The cover's header row sits where the page's will: under the traffic
   // lights when this pane leads and the sidebar is the narrow Rail.
-  const padTraffic = $derived(isTauri && sidePane.placement === 'leading' && !ui.railExpanded);
+  const padTraffic = $derived(isDesktopApp && sidePane.placement === 'leading' && !ui.railExpanded);
 </script>
 
 <section bind:this={surface} class="side-pane" class:parked={nativePaneAvailable && !sidePane.showing} aria-label={`${label} (side pane)`} data-testid="side-pane" data-module={sidePane.key}>
@@ -102,7 +102,7 @@
   {/if}
   {#if sidePane.status !== 'ready'}
     <div class="sp-cover" data-testid="side-pane-cover">
-      <div class="sp-head chrome-material" class:tauri-pad={padTraffic}>
+      <div class="sp-head chrome-material" class:desktop-pad={padTraffic}>
         <span class="sp-title ellipsis">{label}</span>
         <span class="sp-grow"></span>
         <button
@@ -176,7 +176,7 @@
     padding-inline: 20px 16px;
     border-block-end: 1px solid var(--separator);
   }
-  .sp-head.tauri-pad {
+  .sp-head.desktop-pad {
     padding-inline-start: 84px;
   }
   .sp-head :global(.icon-btn) {

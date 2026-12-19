@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -130,11 +131,15 @@ esac
         with tempfile.TemporaryDirectory(prefix="otto-build-only-test-") as directory:
             root = Path(directory)
             (root / "packaging").mkdir()
-            (root / "ui").mkdir()
-            bundle = root / "apps/desktop/src-tauri/target/release/bundle/macos/Otto.app/Contents/MacOS"
-            bundle.mkdir(parents=True)
-            (bundle / "ottod").write_text("signed daemon")
-            (bundle / "otto-desktop").write_text("signed desktop")
+            (root / "ui/dist").mkdir(parents=True)
+            (root / "ui/dist/index.html").write_text("<title>Otto</title>")
+            desktop = root / "apps/desktop/src-tauri"
+            (desktop / "target/release").mkdir(parents=True)
+            (desktop / "icons").mkdir()
+            for name in ["desktop.json", "Info.plist", "icons/icon.icns"]:
+                shutil.copyfile(REPO / "apps/desktop/src-tauri" / name, desktop / name)
+            (desktop / "target/release/otto-desktop").write_text("signed desktop")
+            shutil.copyfile(REPO / "packaging/build-desktop.py", root / "packaging/build-desktop.py")
             (root / "target/release").mkdir(parents=True)
             (root / "target/release/ottod").write_text("signed daemon")
             (root / "packaging/deploy.sh").write_text((REPO / "packaging/deploy.sh").read_text())
@@ -143,8 +148,7 @@ esac
             mocks.mkdir()
             commands = {
                 "git": 'case "$*" in *rev-parse*) echo abc123 ;; esac',
-                "rustc": 'echo "host: test-apple-darwin"',
-                "cargo": ":", "npm": ":", "npx": ":", "codesign": ":",
+                "cargo": ":", "npm": ":", "npx": "exit 99", "codesign": ":",
                 # Even a regressed branch cannot reach a real OS operation or
                 # create the launchd/log directories under the actual HOME.
                 "mkdir": 'for arg in "$@"; do case "$arg" in -*) ;; "$TEST_ROOT"/*) ;; *) exit 99 ;; esac; done; /bin/mkdir "$@"',
@@ -164,6 +168,9 @@ esac
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             receipt = root / "apps/desktop/src-tauri/target/release/deploy-build.receipt"
             self.assertIn("commit=abc123", receipt.read_text())
+            app = desktop / "target/release/bundle/macos/Otto.app/Contents"
+            self.assertEqual((app / "Resources/ui/index.html").read_text(), "<title>Otto</title>")
+            self.assertEqual((app / "MacOS/ottod").read_text(), "signed daemon")
             self.assertNotIn("DEPLOY-QUEUED", result.stdout)
             self.assertNotIn("DEPLOY-RECEIPT", result.stdout)
             stale = subprocess.run(
@@ -337,7 +344,7 @@ esac
         self.assertIn("several .Otto.app.old", result.stderr)
 
     def test_quit_only_signals_the_installed_app(self):
-        # S10-10: a `tauri dev` otto-desktop at another path is never killed.
+        # S10-10: a development otto-desktop at another path is never killed.
         result = self.run_finish("ok", previous_app=True)
         self.assertNotIn("UNEXPECTED pkill", result.stdout)
         result = self.run_finish("wrong_app_path", previous_app=True)
@@ -427,6 +434,38 @@ class DeployLock(unittest.TestCase):
         self.lock.mkdir()
         result = self.acquire()
         self.assertNotIn("ACQUIRED", result.stdout)
+
+    def test_owner_is_published_under_the_same_guard_as_stale_recovery(self):
+        # A second open must contend even after the helper that took flock
+        # exited. Check at the actual rename and again after acquisition.
+        self.write_lock(f"{os.getpid()} Thu Jan  1 00:00:00 2026\n")
+        result = self.acquire(body=r"""
+guard_state() {
+    /usr/bin/python3 -I - "$LOCK_DIR.guard" 9>&- <<'PY'
+import fcntl, sys
+with open(sys.argv[1], "a") as guard:
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("HELD")
+    else:
+        print("FREE")
+PY
+}
+mv() { guard_state; command mv "$@"; }
+lock_acquire && guard_state
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-2:], ["HELD", "FREE"])
+
+    def test_a_failed_owner_write_cannot_claim_the_lock(self):
+        result = self.acquire(body='mv() { return 1; }\nif lock_acquire; then echo ACQUIRED; fi\necho "$LOCK_HELD"')
+        self.assertEqual(result.stdout.strip(), "0", result.stderr)
+
+    def test_release_does_not_remove_a_handed_off_lock(self):
+        result = self.acquire(body='lock_acquire && echo "$PPID" > "$LOCK_DIR/pid" && lock_release')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.lock / "pid").read_text().strip(), str(os.getpid()))
 
     def test_two_deploys_racing_a_stale_lock_never_both_win(self):
         for _ in range(5):

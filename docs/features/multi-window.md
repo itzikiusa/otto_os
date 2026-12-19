@@ -21,16 +21,20 @@ apps/desktop/src-tauri/src/windows.rs      window registry + lifecycle
   { "next_id": 3, "windows": [ {label,x,y,w,h,fullscreen}, … ] }
 
 ui/src/lib/win.ts                          per-window identity + key namespacing
-  windowId  = ?win=<id> (browser/E2E)  ||  window.__OTTO_WIN__ (Tauri)  ||  'main'
+  windowId  = ?win=<id> (browser/E2E)  ||  window.__OTTO_WIN__ (Rune)  ||  'main'
   winKey(k) = k                 for the main window (legacy keys, zero migration)
             = otto_win_<id>::k  for secondary windows
 ```
 
-- **Registry (Rust).** The shell persists every window's label + physical frame
-  in `windows.json` (atomic temp-file + rename; a corrupt/missing file degrades
-  to a single main window). On launch it restores the main window's frame and
-  recreates each secondary window — clamped back on-screen if a monitor
-  disappeared — injecting `window.__OTTO_WIN__='<label>'` before the SPA loads.
+- **Registry (Rust).** The shell saves the window label, physical frame and
+  display scale in `windows.json`. A corrupt or missing file gives a single
+  main window. The host restores frames in macOS points and repositions
+  windows if a display is missing. For old files without a scale, it uses the
+  connected displays and window size to estimate the original scale. This
+  can be ambiguous when two displays have overlapping pixel coordinates.
+  The host supplies `window.__OTTO_WIN__='<label>'` before the SPA loads.
+  If only a hosted room or pop-out remains, Open Otto and deep links open a
+  regular workspace and leave that window intact.
 - **Per-window SPA state.** All layout keys the workspace store persists
   (`otto_workspace`, `otto_tabs_<ws>`, `otto_view_mode`) plus the router's
   `otto_last_route` go through `winKey()`. Windows share one localStorage, so
@@ -46,11 +50,11 @@ ui/src/lib/win.ts                          per-window identity + key namespacing
   module's context menu. Share / room routes are never remembered; the
   side-by-side pane keeps its memory in RAM only. It survives a reload, not a
   relaunch (relaunch restores `otto_last_route`).
-- **Close vs quit.** A `CloseRequested` on a non-last window removes it from
-  the registry (that window is gone for good). `⌘Q` — and closing the *last*
-  window, which exits the app — flips a `QUITTING` flag first, so the teardown
-  closes don't "forget" anything, then snapshots all frames.
-- **Menu routing.** Menu accelerators are app-wide in Tauri, so the shell
+- **Close vs quit.** A window can cancel a close while saving edits. Otto
+  removes a secondary window's saved frame only after that window closes.
+  Quitting with `⌘Q` or closing the last workspace preserves the layout
+  for the next launch.
+- **Menu routing.** Menu accelerators are app-wide on macOS, so the shell
   emits `otto://menu` to the **focused** window's logical host webview, and
   `menu.ts` listens per webview. Detached companions map back to their owner;
   pane focus determines which document handles pane-local actions. Otherwise
@@ -59,6 +63,36 @@ ui/src/lib/win.ts                          per-window identity + key namespacing
   Browser panel opened them; their `otto://browser-url` / `otto://browser-new-tab`
   events are emitted to that window only, and hide-all/close-all are scoped per
   window.
+
+## Saving an export
+
+When you download an Otto file such as a transcript, an API response or a
+Design Hall export on macOS, a Save sheet opens in the window where you
+requested it. Choose a folder and filename, then click **Save**. macOS asks
+before replacing an existing file. **Cancel** leaves the destination alone.
+In a browser, the browser handles downloads.
+
+Leave that window open until the export finishes. A reload or a closed
+window ends any unfinished transfer. If the destination changes while the
+file is being prepared, choose a new name and try again.
+
+Some tools write files directly through the daemon and use their own
+destination controls.
+
+- **Jenkins and GitHub Actions** stream requested logs and artifacts to
+  **Downloads** when the desktop connects to the daemon on this Mac. Finder
+  reveals the file. Duplicate names get a numbered suffix.
+- **[SFTP](./connections-ssh-sftp.md)** asks for a destination folder.
+  **[Database Explorer](./database-explorer.md#10-export)** also offers an
+  Otto host path when your role allows it.
+- For **[S3](./aws-console.md)** objects over 100 MiB, a root user with S3
+  edit access can choose a folder on the daemon host. Other readers open a
+  short-lived link in their browser.
+
+The desktop [export command](../contracts/desktop.md#saving-a-file) is
+available in bundled Otto documents. Only macOS and the native writer know
+the selected path. A preview frame, guest room or page opened inside the
+Browser panel cannot use that command.
 
 ## Capabilities & limits
 
@@ -76,7 +110,7 @@ ui/src/lib/win.ts                          per-window identity + key namespacing
   (or ignoring the feature entirely) changes nothing.
 - Browser/E2E contexts select a window identity with `?win=<id>` — that's how
   the Playwright spec (`ui/e2e/desktop-multiwindow.spec.ts`) exercises the
-  namespacing without a Tauri shell.
+  namespacing without a native shell.
 - Window state is macOS-desktop-only (the shell owns it); the web/remote UI is
   untouched.
 
@@ -135,11 +169,10 @@ ui/src/shell/SplitDivider.svelte        the resizable, keyboard-operable divider
 - **Same tab layout in every window** — that's the pre-feature behavior; make
   sure the app was rebuilt (secondary windows need `__OTTO_WIN__` injected by
   the shell).
-- **Secondary window won't drag / double-click-maximize** — the custom
-  titlebar drives both over IPC (`startDragging` / `toggleMaximize`), which the
-  Tauri capability must grant to `w*` labels (`capabilities/default.json`,
-  pinned by a regression test in `windows.rs`). Capabilities are baked at build
-  time — rebuild the app (`deploy.sh`), a daemon-only rebuild is not enough.
+- **Secondary window won't drag or maximize on double-click** — the custom
+  title bar uses the [desktop bridge](../contracts/desktop.md). Only the
+  bundled window can handle the gesture. Use the empty part of the title bar
+  and check that the app contains the matching frontend and native build.
 - **During a desktop update or restart**, workspace windows wait for the
   supervisor when available. Otto retries interrupted reads briefly. If the
   outage lasts longer, choose **Check again** in the status bar or **Retry now**

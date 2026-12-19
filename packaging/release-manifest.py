@@ -4,7 +4,7 @@
   check-version <tag>            tag v<semver> must equal the three version files; prints it
   notes <version>                a final X.Y.Z: CHANGELOG.md's whole "### What's new in X.Y.Z" body;
                                  a candidate X.Y.Z-rc.N: only its "#### X.Y.Z-rc.N" part of it
-  latest-json <v> <sig> <url>    the updater manifest (tauri-plugin-updater format)
+  latest-json <v> <sig> <url>    the updater manifest (Otto updater format)
   check-release-config           refuse the TEST signing identity / TEST update key
   identity                       the release signing identity name
   requirement <identifier>       codesign -R requirement: identifier + accepted teams / leaf certs
@@ -43,7 +43,7 @@ def check_version(tag):
     found = {
         "crates/ottod/Cargo.toml": tomllib.loads(Path("crates/ottod/Cargo.toml").read_text())["package"]["version"],
         f"{DESKTOP}/Cargo.toml": tomllib.loads((DESKTOP / "Cargo.toml").read_text())["package"]["version"],
-        f"{DESKTOP}/tauri.conf.json": json.loads((DESKTOP / "tauri.conf.json").read_text())["version"],
+        f"{DESKTOP}/desktop.json": json.loads((DESKTOP / "desktop.json").read_text())["version"],
     }
     wrong = [f"{f} has {v}" for f, v in found.items() if v != want]
     if wrong:
@@ -93,11 +93,11 @@ def check_release_config():
     if any(leaf.lower() in TEST_LEAVES for leaf in leaves):
         fail(f"{DESKTOP}/release-identity.json accepts the TEST certificate: "
              "list only the release certificate's leaf (docs/RELEASE.md)")
-    pubkey = json.loads((DESKTOP / "tauri.conf.json").read_text())["plugins"]["updater"]["pubkey"]
+    pubkey = json.loads((DESKTOP / "desktop.json").read_text())["plugins"]["updater"]["pubkey"]
     lines = [ln.strip() for ln in base64.b64decode(pubkey).decode().splitlines() if ln.strip()]
     key_id = lines[0].rsplit(" ", 1)[-1] if lines else ""
     if key_id in TEST_UPDATE_KEY_IDS or any(ln in TEST_UPDATE_KEYS for ln in lines[1:]):
-        fail(f"{DESKTOP}/tauri.conf.json carries the TEST update key: "
+        fail(f"{DESKTOP}/desktop.json carries the TEST update key: "
              "put the release key's .pub there first (docs/RELEASE.md)")
 
 

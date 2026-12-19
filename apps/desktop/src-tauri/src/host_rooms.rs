@@ -1,12 +1,12 @@
 //! Local, ephemeral hosted-room windows. Credentials cross only the invoking
 //! view's IPC channel and native memory; never URLs, scripts or persisted state.
 
+use crate::native::{Url, WebviewUrl, WebviewWindowBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use tauri::webview::NewWindowResponse;
-use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
+use wry::NewWindowResponse;
 
 const PREFIX: &str = "host-room-";
 static NEXT_WINDOW: AtomicU64 = AtomicU64::new(1);
@@ -14,7 +14,7 @@ static OPEN: OnceLock<Mutex<HashMap<String, HostRoomContext>>> = OnceLock::new()
 // Serialize opens without holding the registry mutex across native callbacks.
 // A second request therefore focuses the completed first window, even if both
 // requests arrive while its WebKit view is still being created.
-static OPENING: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct RoomCredential {
@@ -72,10 +72,8 @@ fn parse_context(origin: &str, credential: RoomCredential) -> Result<HostRoomCon
     })
 }
 
-/// Tauri loads the config `main` window and every `w<N>` window from plain
-/// `index.html`, which it shortens to `tauri://localhost` — a non-special
-/// scheme with an EMPTY path, not "/". Rejecting "" refused every normal Otto
-/// window (only panes and pop-outs, loaded with a query, reached `/index.html`).
+/// Keep the installed WebKit origin, including its legacy empty path.
+/// Main windows, panes and pop-outs also use the explicit index path.
 fn bundled(url: &Url) -> bool {
     ((url.scheme() == "tauri" && url.host_str() == Some("localhost"))
         || (url.scheme() == "https" && url.host_str() == Some("tauri.localhost")))
@@ -144,10 +142,9 @@ pub fn destroyed(label: &str) {
     }
 }
 
-#[tauri::command]
 pub async fn open_host_room_window(
-    app: tauri::AppHandle,
-    webview: tauri::Webview,
+    app: crate::native::AppHandle,
+    webview: crate::native::Webview,
     origin: String,
     credential: RoomCredential,
 ) -> Result<String, String> {
@@ -179,12 +176,11 @@ pub async fn open_host_room_window(
         .title("Otto room")
         .inner_size(1100.0, 760.0)
         .min_inner_size(480.0, 360.0)
-        .disable_drag_drop_handler()
         .background_throttling(crate::NO_THROTTLE)
         .initialization_script(format!("window.__OTTO_WIN__='{label}';"))
         .on_navigation(move |destination| allows_navigation(&room_id, destination))
         .on_new_window(|_, _| NewWindowResponse::Deny)
-        .on_download(|_, _| false)
+        .deny_downloads()
         .build();
     match built {
         Ok(window) => {
@@ -198,10 +194,9 @@ pub async fn open_host_room_window(
     }
 }
 
-/// The caller chooses neither a label nor a room: lookup is bound to Tauri's
+/// The caller chooses neither a label nor a room: lookup is bound to the
 /// invoking webview, and the live URL must still be that window's own route.
-#[tauri::command]
-pub fn get_host_room_context(webview: tauri::Webview) -> Result<HostRoomContext, String> {
+pub fn get_host_room_context(webview: crate::native::Webview) -> Result<HostRoomContext, String> {
     let url = webview
         .url()
         .map_err(|_| "Hosted room context is unavailable".to_string())?;
@@ -375,14 +370,9 @@ mod tests {
 
     #[test]
     fn host_capability_is_local_only_and_never_matches_guest_windows() {
-        let capability: serde_json::Value =
-            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
-        assert!(capability.get("remote").is_none());
-        assert!(capability.get("webviews").is_none());
-        let patterns = capability["windows"].as_array().unwrap();
-        assert!(patterns.iter().any(|pattern| pattern == "host-room-*"));
-        for pattern in patterns {
-            assert!(!"room-1".starts_with(pattern.as_str().unwrap().trim_end_matches('*')));
-        }
+        use crate::native::bridge::local_view;
+        assert!(local_view("host-room-1"));
+        assert!(!local_view("room-1"));
+        assert!(!local_view("host-room-guest"));
     }
 }

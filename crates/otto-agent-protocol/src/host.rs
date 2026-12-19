@@ -98,6 +98,12 @@ pub trait RuntimeHost: Send + Sync + 'static {
         true
     }
 
+    /// Workspace text sharing is limited to built-in providers. A custom
+    /// command can reuse a built-in name or implement the same protocol.
+    fn builtin_context_target(&self, _slug: &str) -> bool {
+        false
+    }
+
     /// Resolved custom `CLAUDE_CONFIG_DIR` for a Claude-family provider `slug`
     /// (including wrapper-script / `~/.zshrc` alias inference).
     fn claude_config_dir_for(&self, _slug: &str) -> Option<std::path::PathBuf> {
@@ -212,16 +218,19 @@ pub(crate) fn check_agent_cwd_basic(
 }
 
 /// The synthetic PTY-shaped [`Session`] the safety helpers read (never
-/// persisted to `sessions`). Its meta is `{"runtime": "structured"}` plus the
-/// thread's server-owned [`RuntimeSession::meta`] — so a personal agent's
+/// persisted to `sessions`). Its meta carries the structured runtime driver
+/// and the thread's server-owned [`RuntimeSession::meta`] — so a personal agent's
 /// thread spawns confined exactly as its terminal session would (`read_only`
 /// forces the Seatbelt profile and the read-only tool list, `browser` adds
 /// the browser MCP, `personal_agent` binds its `otto` tools to the agent).
 pub fn as_agent_session(s: &RuntimeSession) -> Session {
-    let mut meta = serde_json::json!({ "runtime": "structured" });
+    let mut meta = serde_json::json!({
+        "runtime": "structured",
+        "runtime_driver": s.provider.as_str(),
+    });
     if let Some(serde_json::Value::Object(extra)) = &s.meta {
         for (k, v) in extra {
-            if k != "runtime" {
+            if k != "runtime" && k != "runtime_driver" {
                 meta[k.as_str()] = v.clone();
             }
         }
@@ -348,6 +357,15 @@ impl RuntimeHost for SessionManagerHost {
 
     fn is_provider_enabled(&self, slug: &str) -> bool {
         self.manager.providers().is_enabled(slug)
+    }
+
+    fn builtin_context_target(&self, slug: &str) -> bool {
+        matches!(slug, "gemini" | "muse")
+            && self
+                .manager
+                .providers()
+                .get(slug)
+                .is_some_and(|p| !p.shell_fallback)
     }
 
     fn teaches_delegation(&self) -> bool {

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import unittest
 from pathlib import Path
 
@@ -33,6 +34,8 @@ class CiRouteTests(unittest.TestCase):
 
     def test_ui_files_mirrored_by_rust_guards_run_rust(self) -> None:
         for p in [
+            "ui/src/plugins/builtins.ts",
+            "ui/src/plugins/telemetry.ts",
             "ui/src/lib/sidebar.ts",
             "ui/src/lib/sidePane.ts",
             "ui/src/lib/uiCommands.ts",
@@ -54,9 +57,26 @@ class CiRouteTests(unittest.TestCase):
         r = route(["newdir/thing.toml"])
         self.assertTrue(r["rust"] and r["code"])
 
-    def test_file_preview_is_built_into_the_desktop_app(self) -> None:
-        r = route(["ui/public/file-preview.html"])
-        self.assertTrue(r["desktop"] and r["code"])
+    def test_desktop_embedded_inputs_route_and_invalidate_both_mac_caches(self) -> None:
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/macos.yml").read_text()
+        pull, push = workflow.split("\n  push:\n", 1)
+        push = push.split("\n  schedule:\n", 1)[0]
+        sparse = workflow.split("sparse-checkout: |\n", 1)[1].split("\n\n", 1)[0].split()
+        keys = re.findall(r"^ +key: ((?:nextest-mac-desktop-|cargo-full-.*?-desktop-).*)$", workflow, re.M)
+        self.assertEqual(len(keys), 4, "restore and save keys for desktop nextest and Cargo")
+        for path in ("ui/public/file-preview.html", "ui/public/room-recap-worklet.js",
+                     "apps/desktop/src-tauri/release-identity.json"):
+            with self.subTest(path=path):
+                r = route([path])
+                self.assertTrue(r["desktop"] and r["code"])
+                trigger = "apps/desktop/**" if path.startswith("apps/desktop/") else path
+                for event in (pull, push):
+                    self.assertIn(f"- '{trigger}'", event)
+                self.assertTrue(any("/" + path == entry or (entry.endswith("/") and ("/" + path).startswith(entry))
+                                    for entry in sparse), f"missing checkout input {path}")
+                for key in keys:
+                    self.assertIn(f"'{path}'", key)
+        self.assertFalse(route(["ui/public/unrelated.js"])["desktop"])
 
     def test_plugin_and_desktop_routes(self) -> None:
         self.assertTrue(route(["examples/plugins/team-performance/server.js"])["plugin"])

@@ -1,6 +1,6 @@
 // Tray late-read isolation across show -> hide -> re-show (X12) on the isolated
-// daemon, outside the Tauri shell: the menu-bar popover page (#/tray) at
-// 360x520 with a synthetic Tauri event/invoke bridge and deferred route stubs.
+// daemon, outside the Rune shell: the menu-bar popover page (#/tray) at
+// 360x520 with a synthetic Rune event/invoke bridge and deferred route stubs.
 //
 // Proves that when show #1's tray list GETs are still in flight at hide time:
 //   1. Hiding closes the socket, drops partial show #1 state, and emits 0
@@ -148,8 +148,8 @@ async function installTrayBridge(page: Page): Promise<void> {
     Object.assign(window, {
       __OTTO_WIN__: panel.label,
       __invokes: invokes,
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
-      __TAURI_INTERNALS__: {
+      __OTTO_EVENTS__: { unregisterListener() {} },
+      __OTTO_DESKTOP__: {
         metadata: { currentWindow: panel, currentWebview: panel },
         transformCallback(fn: (value: { payload: unknown }) => void) {
           callbacks.set(++id, fn);

@@ -183,7 +183,7 @@ test('MySQL: Table Designer can add an index and a foreign key', async ({ page }
 //
 // NOTE: BSON type indicators (ObjectId("…")/ISODate("…")) + JSON-view key
 // highlighting render in the RESULTS pane, which the headless wide web shell
-// collapses to zero height (the Tauri app shows it fine). The backend typing is
+// collapses to zero height (the Rune app shows it fine). The backend typing is
 // covered by the `bson_to_json_typed_*` Rust unit test, and the UI humanizing /
 // highlighting are pure functions — so they're not asserted here.
 

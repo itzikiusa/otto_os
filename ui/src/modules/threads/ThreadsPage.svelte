@@ -33,6 +33,8 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const ThreadCanvas = lazyComponent(() => import('./ThreadCanvas.svelte'));
   const ThreadInspector = lazyComponent(() => import('./ThreadInspector.svelte'));
+  const AgentSetup = lazyComponent(() => import('./runtime/AgentSetup.svelte'));
+  let setupId = $state<string | null>(null);
   const ThreadPopoverView = lazyComponent(() => import('./ThreadPopover.svelte'));
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { DetailsCardView, NewThreadStageView, RelatedListView, PullRequestsView, StartRoomView, TerminalDock, ThreadSheetsView } from './threadLazy.svelte';
@@ -41,15 +43,14 @@
   import ThreadSidebar from './ThreadSidebar.svelte';
   import { threadsPageMenu } from './threadsPageMenu';
   import { threadPageMore } from './threadPageMore';
-  import { knownThread, revealThread } from './threadReveal';
-  import { useThreadInbox } from './threadInboxView.svelte';
+  import { knownThread } from './threadReveal';
+  import { useThreadInbox, useThreadRoute } from './threadInboxView.svelte';
   import { historyBrowseState } from './historyBrowseState.svelte';
   import { markThreadControl } from './threadControlTestId';
   import ProjectBadge from '../../lib/components/ProjectBadge.svelte';
   import { CARD_RESERVE, cardFloats } from './threadDetails';
   import { relatedPopover } from './relatedPopover.svelte';
   import { threadPrefs } from './runtime/threadPrefs.svelte';
-  import { prepareDeepLink } from '../../lib/deepLinkOpen';
   import { isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { mcpServersSheet } from './runtime/mcpServersSheet.svelte';
   import { isThreadSession, projectName } from './threadsHelpers';
@@ -107,10 +108,14 @@
       const s = ws.sessions[i];
       if (!s.archived && (isThreadSession(s) || s.meta?.source === 'thread_flow') && threadOrigin(s) === 'main') items.push(s);
     }
+    // Runtime rows span all workspaces. Only auto-open a thread in the
+    // selected workspace. Explicit links and saved panes stay addressable
+    // through runtimeThreads.byId, including an adjacent foreign thread.
+    const workspaceId = ws.currentId ?? ws.scratch?.id;
     const rtRows = runtimeThreads.rows();
     for (let i = 0; i < rtRows.length; i++) {
       const r = rtRows[i];
-      if (threadOrigin(r) === 'main') items.push(r);
+      if (r.workspace_id === workspaceId && threadOrigin(r) === 'main') items.push(r);
     }
     items.sort((a, b) => (b.last_active_at > a.last_active_at ? 1 : b.last_active_at < a.last_active_at ? -1 : 0));
     return items.map((s) => s.id);
@@ -170,53 +175,7 @@
   const restoringArchive = $derived((threads.historyExpanded || historyView.viewingArchive) &&
     (!ws.archivedLoaded || (ws.archivedHasMore && ws.archivedPages < historyView.archivePages)));
 
-  // Route sync: `#/threads`, `#/threads/<sessionId>` and `#/threads/new`
-  // (the composer — the New session sheet's "Start a thread" link).
-  let lastRoutedId: string | null = null;
-  $effect(() => {
-    if (router.module !== 'threads') return;
-    const routeSessionId = router.parts[1] ?? null;
-    if (routeSessionId === 'new') {
-      lastRoutedId = null;
-      draftPushed = true;
-      untrack(() => {
-        threads.startNewThread({ workspaceId: ws.currentId });
-        router.replace('threads');
-      });
-    } else if (routeSessionId && routeSessionId !== lastRoutedId) {
-      lastRoutedId = routeSessionId;
-      untrack(() => {
-        // Resolve the thread's workspace first: a link from another workspace
-        // (a phone QR) switches there instead of opening nothing. A remembered
-        // route (the sidebar's resume point, the last route at launch) to a
-        // thread deleted since goes quietly to the list.
-        const forget = router.remembered ? () => {
-          if (router.parts[1] !== routeSessionId) return;
-          router.replace('threads');
-          // The list then opens on the latest thread, as an arrival on #/threads does.
-          if (threads.paneIds.length === 0 && liveThreadIds.length > 0) threads.selectThread(initialThreadId(liveThreadIds) ?? liveThreadIds[0], { syncRoute: false });
-        } : undefined;
-        void (async () => {
-          // An older thread can fall outside the newest page. Keep the
-          // exact row fetched by the deep link instead of reloading the list.
-          if (threads.focusedSessionId === routeSessionId && (historyView.viewingArchive || ws.archivedSessions.some(row => row.id === routeSessionId))) return;
-          const found = runtimeThreads.get(routeSessionId) ? 'thread'
-            : await prepareDeepLink(ws, routeSessionId, 'thread', forget, (id) => runtimeThreads.loadOne(id));
-          if (!found || router.module !== 'threads' || router.parts[1] !== routeSessionId) return;
-          const id = found === 'thread'
-            ? runtimeThreads.get(routeSessionId)?.id
-            : (await ws.ensureSession(routeSessionId))?.id;
-          if (id && lastRoutedId === routeSessionId && router.module === 'threads' && router.parts[1] === routeSessionId &&
-              (found === 'thread' || !!ws.getSession(id)) && threads.focusedSessionId !== id) {
-            revealThread(id);
-            threads.selectThread(id, { syncRoute: false });
-          }
-        })();
-      });
-    } else if (!routeSessionId) {
-      lastRoutedId = null;
-    }
-  });
+  useThreadRoute(() => liveThreadIds, () => historyView.viewingArchive, () => { draftPushed = true; });
 
   // Keep paneIds clean when sessions are loaded; pick an initial thread or show NewThreadStage.
   $effect(() => {
@@ -343,7 +302,10 @@
       },
       // Off the toolbar ⋯ (≤ 9 entries): the card's "MCP · N servers" row and here.
       ...(focused && runtimeThreads.get(focused.id)
-        ? [{ id: 'threads.mcp-servers', title: 'MCP servers for this thread', group: 'Threads', keywords: 'mcp tools servers missing', run: () => mcpServersSheet.open(focused!.id) }]
+        ? [
+            { id: 'threads.agent-setup', title: 'Agent setup for this thread', group: 'Threads', keywords: 'model reasoning effort account permissions context CLI ACP', run: () => { setupId = focused?.id ?? null; } },
+            { id: 'threads.mcp-servers', title: 'MCP servers for this thread', group: 'Threads', keywords: 'mcp tools servers missing', run: () => mcpServersSheet.open(focused!.id) },
+          ]
         : []),
       {
         id: 'threads.layout.reading',
@@ -404,6 +366,9 @@
     const id = showWelcomeStage ? null : threads.focusedSessionId;
     if (!id) return null;
     return knownThread(id) ?? null;
+  });
+  $effect(() => {
+    if (setupId && (remote || !isPageActive() || focused?.id !== setupId)) setupId = null;
   });
   rightPanel.inspect('threads', () => ({ kind: 'thread', session: remote ? null : focused }));
   const fileKey = $derived(threadFileKey(daemonOrigin(), focused?.workspace_id ?? ws.currentId, focused?.id ?? null));
@@ -492,6 +457,9 @@
     );
     if (!compact && !pageNav.show && !isThreadActionPinned('new-thread')) items.push({ label: 'New thread', icon: 'plus', action: () => threads.startNewThread({ workspaceId: ws.currentId }) });
     const view = items.find((item) => item.label === 'View')?.children ?? items;
+    if (target && isRuntimeThread(target)) {
+      view.unshift({ label: 'Agent setup…', icon: 'sliders', action: () => { setupId = target.id; } }, { separator: true });
+    }
     view.push(ui.pagePanel
       ? { label: 'Workspace tools', icon: 'panel', action: () => ui.openRight(ui.rightTabNow) }
       : { label: 'Thread panel', icon: 'panel', action: () => threads.setInspectorOpen(true) });
@@ -637,6 +605,11 @@
     </div>
   </PageBody>
 </div>
+
+{#if setupId}
+  <LazyMount lazy={AgentSetup} what="agent setup" quiet onerror={() => (setupId = null)}
+    props={{ id: setupId, onclose: () => (setupId = null) }} />
+{/if}
 
 {#if threadsChrome.sheet && ThreadSheetsView.component}
   <ThreadSheetsView.component />

@@ -282,6 +282,11 @@ impl AgentRuntime {
             st.epoch += 1;
             let epoch = st.epoch;
             st.fresh_starting = cp.fresh_starting;
+            if st.session.model.is_none() && cp.reported_model.is_some() {
+                st.session.model = cp.reported_model;
+                st.model_from_provider = true;
+            }
+            st.switch_from = cp.switch_from;
             for item in cp.streaming_items {
                 st.proj.next_item_ordinal = st.proj.next_item_ordinal.max(item.ordinal);
                 if st
@@ -313,6 +318,7 @@ impl AgentRuntime {
                             origin: t_snap.origin,
                             model: st.session.model.clone(),
                             effort: st.session.effort.clone(),
+                            input: None,
                         };
                         emit(
                             &self.inner,
@@ -324,8 +330,12 @@ impl AgentRuntime {
                     st.turn = Some(ActiveTurn {
                         id: t_snap.id,
                         origin: t_snap.origin,
+                        // Client terminals belong to the previous daemon.
+                        client_terminal_waits: 0,
                         interrupting: t_snap.interrupting,
-                        stalled: t_snap.stalled,
+                        // A holder records that we sent Stop, but the elapsed
+                        // time was on the previous daemon's monotonic clock.
+                        stalled_after: t_snap.stalled.then_some(Duration::ZERO),
                     });
                 }
             }
@@ -339,6 +349,8 @@ impl AgentRuntime {
             let _ = live.persist.send(PersistOp::Reserve(st.reserved));
             st.proc = Some(Proc {
                 epoch,
+                handshake_pending: cp.handshake_pending,
+                recovering: false,
                 request_ids: RequestIds::from_prefix(cp.request_ids_prefix),
                 pid: child_pid,
                 transport: ProcTransport::Held {
@@ -356,12 +368,7 @@ impl AgentRuntime {
                 ProviderSessionStatus::Waiting
             } else if st.turn.is_some() {
                 ProviderSessionStatus::Running
-            } else if st
-                .proj
-                .session
-                .as_ref()
-                .is_some_and(|s| s.status == ProviderSessionStatus::Starting)
-            {
+            } else if cp.handshake_pending {
                 ProviderSessionStatus::Starting
             } else {
                 ProviderSessionStatus::Ready
@@ -417,6 +424,8 @@ impl AgentRuntime {
         };
 
         if still_alive {
+            super::admission::watch_handshake(&self.inner, &live);
+            super::admission::watch_dispatch(&self.inner, &live);
             if claude_login.is_some() {
                 descendants::watch(
                     Arc::clone(&self.inner),

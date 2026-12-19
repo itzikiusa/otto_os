@@ -1,4 +1,5 @@
 <script lang="ts" module>
+  import { tick } from 'svelte';
   import type { ProviderTurn, TurnItem } from '../../../lib/api/types';
   import { minimapTicks } from './minimap';
   import { workRowEntries, type TimelineRow } from './timeline';
@@ -41,6 +42,26 @@
     );
   }
 
+  /** Jumping to a request outside the mounted window must not scroll a
+   *  different pane or unpin a visible request. */
+  export function showRequest(scroller: HTMLElement | null, rows: readonly TimelineRow[], requestId: string, reveal: (idx: number) => void): void {
+    if (!scroller) return;
+    const selector = `[data-testid="runtime-approval-${CSS.escape(requestId)}"]`;
+    const row = scroller.querySelector<HTMLElement>(selector);
+    if (row) {
+      const view = scroller.getBoundingClientRect();
+      const rect = row.getBoundingClientRect();
+      if (rect.height > 0 && rect.top >= view.top && rect.bottom <= view.bottom) {
+        row.querySelector('button')?.focus({ preventScroll: true });
+        return;
+      }
+    }
+    const idx = findApprovalRowIndex(rows, requestId);
+    if (idx < 0) return;
+    reveal(idx);
+    void tick().then(() => scroller.querySelector(selector)?.scrollIntoView({ block: 'center' }));
+  }
+
   export function inferMinimapClickTarget(target: EventTarget | null, items: readonly TurnItem[], turns: readonly ProviderTurn[]): string | null {
     if (!(target instanceof Element)) return null;
     const tickBtn = target.closest<HTMLElement>('[data-testid="runtime-minimap-tick"]');
@@ -72,7 +93,6 @@
   // Progressive history windowing + "Load earlier" control for RuntimeThread.
   // Keeps scroll offset anchored to `[data-runtime-stream]`'s height delta so
   // prepending older turns shifts visible messages 0 px.
-  import { tick } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../../../lib/readingAnchor';

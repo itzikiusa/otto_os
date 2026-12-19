@@ -93,7 +93,7 @@ one screen.
 
 ## 2. Sidebar
 
-Every module is **one entry** in `SIDEBAR_MODULES` (`ui/src/lib/sidebar.ts`).
+Every module is **one entry** in `SIDEBAR_MODULES` (`ui/src/plugins/builtins.ts`).
 Rail, Navigator, BottomNav, the Settings → Appearance customiser, the phone
 title and the ⌘K "Go to" commands all come from it. Don't hand-list modules
 anywhere else.

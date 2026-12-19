@@ -41,8 +41,8 @@ async function desktop(page: Page, silent = false) {
     };
     Object.assign(window, {
       bridge,
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
-      __TAURI_INTERNALS__: {
+      __OTTO_EVENTS__: { unregisterListener() {} },
+      __OTTO_DESKTOP__: {
         metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
         transformCallback(cb: (e: unknown) => void) { handlers.set(++id, cb); return id; },
         unregisterCallback() {}, convertFileSrc: (p: string) => p,

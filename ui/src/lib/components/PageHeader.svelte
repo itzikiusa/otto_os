@@ -14,7 +14,7 @@
   //
   // • Fixed height (--chrome-row-h, 46px) and one title size, so every page's chrome
   //   lines up when you move between modules.
-  // • It is the window's drag surface in the Tauri shell (like TabBar):
+  // • It is the window's drag surface in the Rune shell (like TabBar):
   //   `startWindowDrag` bails when the mousedown lands on a control, so the
   //   buttons inside keep working. Pads past the traffic lights when the
   //   sidebar is collapsed (the Rail is narrower than the inset).
@@ -45,7 +45,7 @@
   // omits it.
   import { getContext, tick } from 'svelte';
   import Icon, { type IconName } from './Icon.svelte';
-  import { ui, isTauri } from '../stores/ui.svelte';
+  import { ui, isDesktopApp } from '../stores/ui.svelte';
   import { viewport } from '../stores/viewport.svelte';
   import { windowDrag } from '../windowDrag';
   import { isPopout, isEmbedded } from '../desktop';
@@ -126,7 +126,7 @@
   // Inside the side-by-side pane the page's top row also carries the pane's
   // controls (Swap / Open in main pane / Close — lib/stores/embedChrome).
   $effect(() => (rootEl && isPageActive() ? embedChrome.claim(rootEl) : undefined));
-  const hostsPrimaryPane = $derived(!isEmbedded && isTauri && sidePane.active && !!rootEl && embedChrome.owner === rootEl);
+  const hostsPrimaryPane = $derived(!isEmbedded && isDesktopApp && sidePane.active && !!rootEl && embedChrome.owner === rootEl);
   const hostsPane = $derived(isEmbedded && !!rootEl && embedChrome.owner === rootEl);
   // Agent UI control: the page's top header hosts the "‹agent› is driving…"
   // strip under its row (lib/components/AgentDrivingBar.svelte).
@@ -142,12 +142,12 @@
   // keeps the shell bar for its traffic lights.
   // The shell's centre column: a static marker, never a class a resize toggles.
   const inCenter = $derived(!!rootEl?.closest('[data-shell-center]'));
-  const compactRow = $derived(pageTop && inCenter && !viewport.isDesktop && !isTauri);
+  const compactRow = $derived(pageTop && inCenter && !viewport.isDesktop && !isDesktopApp);
   const phoneRow = $derived(compactRow && viewport.navDrawer);
   // On-demand Side panel toggle in the page's top header across desktop, pop-out,
-  // tablet and phone (narrow Tauri windows host it in the shell's .mtopbar above).
+  // tablet and phone (narrow Rune windows host it in the shell's .mtopbar above).
   const showSideToggle = $derived(
-    hostsBar && inCenter && !isEmbedded && (viewport.isDesktop || isPopout || !isTauri),
+    hostsBar && inCenter && !isEmbedded && (viewport.isDesktop || isPopout || !isDesktopApp),
   );
   // (A nested list that pushes for want of room — paneKeys nestedPush — has its
   // Back here on a tablet or desktop too.)
@@ -169,7 +169,7 @@
   // In a side-by-side split they sit over whichever pane leads: the main
   // pane's header when the side pane trails, the side pane's when it leads.
   const padTraffic = $derived(
-    (isTauri &&
+    (isDesktopApp &&
       !isEmbedded &&
       viewport.isDesktop &&
       !ui.railExpanded &&
@@ -473,11 +473,11 @@
 <header
   bind:this={rootEl}
   class="page-header-bar chrome-material {klass}"
-  class:tauri-pad={padTraffic}
+  class:desktop-pad={padTraffic}
   class:compact-top={compactRow}
   class:phone-top={phoneRow}
   class:has-below={tabsBelow}
-  data-tauri-drag-region
+  data-otto-drag-region
   use:windowDrag
   data-testid={isPageActive() ? 'page-header' : undefined}
 >
@@ -576,8 +576,8 @@
     padding: 4px 12px;
     min-block-size: var(--chrome-row-h);
   }
-  .tauri-pad .ph-navigation,
-  .tauri-pad .ph-row:first-child {
+  .desktop-pad .ph-navigation,
+  .desktop-pad .ph-row:first-child {
     padding-inline-start: 84px;
   }
   .ph-leading {

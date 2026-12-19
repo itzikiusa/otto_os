@@ -56,7 +56,7 @@ pub async fn ensure_adb_server(runner: &dyn CommandRunner, adb_lock: &Mutex<()>,
         .await;
 }
 
-/// Resolve a JDK `JAVA_HOME` when `ottod` runs under launchd / Tauri sidecar
+/// Resolve a JDK `JAVA_HOME` when `ottod` runs under launchd / desktop sidecar
 /// without a login shell's `JAVA_HOME`.
 pub async fn discover_java_home(
     runner: &dyn CommandRunner,

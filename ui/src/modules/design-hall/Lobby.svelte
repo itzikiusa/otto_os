@@ -16,6 +16,7 @@
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { router } from '../../lib/router.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
+  import { canViewAudio } from '../../lib/design/audioAccess';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { designBus } from '../../lib/events.svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
@@ -89,7 +90,7 @@
   let providers3dOpen = $state(false);
   function moreMenu(): MenuItem[] {
     return [
-      { label: 'Voice Studio (TTS)', icon: 'volume', action: () => router.go('design/tts') },
+      ...(canViewAudio() ? [{ label: 'Voice Studio (TTS)', icon: 'volume' as const, action: () => router.go('design/tts') }] : []),
       { label: '3D generation providers…', icon: 'box', action: () => (providers3dOpen = true) },
       { separator: true },
       { label: 'Brand Kit', icon: 'palette', action: () => router.go('design/brand') },
@@ -241,7 +242,7 @@
   </label>
 {/snippet}
 
-<PageHeader title="Product" subtitle="Stories, specs and design studios" class="dh-header" tabsPlacement="start" more={moreMenu}>
+<PageHeader title="Design Hall" subtitle="Designs, studios and brand kits" class="dh-header" tabsPlacement="start" more={moreMenu}>
   {#snippet tabs()}
     <ProductModeTabs active="design" />
   {/snippet}

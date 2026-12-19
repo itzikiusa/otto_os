@@ -5,6 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
+import type { CapabilitiesResp } from '../src/lib/api/types/auth.ts';
 
 class ApiError extends Error {
   status: number;
@@ -13,7 +14,7 @@ class ApiError extends Error {
 
 const MEMBER = { id: 'u1', username: 'm', display_name: 'M', is_root: false };
 
-function boot(capsFailures: number) {
+function boot(capsFailures: number, response: CapabilitiesResp = { capabilities: { agents: 'edit' } }) {
   let token: string | null = 'tok';
   let capsCalls = 0;
   const timers: { fn: () => void; ms: number }[] = [];
@@ -24,7 +25,7 @@ function boot(capsFailures: number) {
       if (path === '/auth/capabilities') {
         capsCalls += 1;
         if (capsCalls <= capsFailures) throw new ApiError(503);
-        return { capabilities: { agents: 'edit' } };
+        return response;
       }
       return {};
     },
@@ -48,6 +49,27 @@ function boot(capsFailures: number) {
 // timers[0] is boot's /meta deadline; every later one is a capabilities retry.
 const backoff = (h: ReturnType<typeof boot>) => h.timers.slice(1);
 const flush = () => new Promise((r) => setImmediate(r));
+
+test('a plugin and a built-in feature can have the same name and different grants', async () => {
+  const { auth } = boot(0, {
+    capabilities: { product: 'view', design: 'none', deploy: 'edit', agents: 'admin' },
+    plugin_capabilities: { product: 'none', design: 'edit', deploy: 'edit' },
+  });
+  await auth.boot();
+  assert.equal(auth.can('product', 'view'), true);
+  assert.equal(auth.canPlugin('product', 'view'), false);
+  assert.equal(auth.can('design', 'view'), false);
+  assert.equal(auth.canPlugin('design', 'edit'), true);
+  assert.equal(auth.canPlugin('agents', 'view'), false, 'no plugin grant exists for Agents');
+  assert.equal(auth.canPlugin('deploy', 'edit'), true);
+});
+
+test('a client connected to a daemon with a single grant map can open its plugins', async () => {
+  const { auth } = boot(0, { capabilities: { deploy: 'view' } });
+  await auth.boot();
+  assert.equal(auth.canPlugin('deploy', 'view'), true);
+  assert.equal(auth.canPlugin('deploy', 'edit'), false);
+});
 
 test('a failed capabilities read is flagged, not a silent all-deny', async () => {
   const h = boot(1);

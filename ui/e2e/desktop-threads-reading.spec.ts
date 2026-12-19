@@ -22,10 +22,6 @@ test.beforeAll(async () => {
   await ctx.dispose();
 });
 
-test.beforeEach(async ({}, info) => {
-  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
-});
-
 async function shoot(page: Page, name: string): Promise<void> {
   if (!SHOTS) return;
   mkdirSync(SHOTS, { recursive: true });
@@ -36,6 +32,39 @@ async function shoot(page: Page, name: string): Promise<void> {
   await page.emulateMedia({ colorScheme: 'light' });
 }
 
+
+test('a long answer keeps rich text, working links and late diff lines', async ({ page }) => {
+  const runs = Array.from({ length: 260 }, (_, i) => '**step' + i + '**').join(' ');
+  const paragraphs = Array.from({ length: 110 }, (_, i) => 'Part ' + i + ' with an *example*');
+  const additions = Array.from({ length: 128 }, (_, i) => '+value-' + i);
+  const code = ['```diff', '@@ -1,1 +1,128 @@', '-before', ...additions, '```'].join('\n');
+  const text = [runs, ...paragraphs, code, '[Read the final report](https://example.invalid/report)'].join('\n\n');
+  await mockThread(page, workspaceId, 'long-answer', [ITEMS[0], { ...ITEMS.at(-1), text }], TURNS);
+  await page.goto('/#/threads/long-answer');
+  const answer = page.getByTestId('runtime-thread-long-answer').locator('.rt-assistant .md-body');
+  await expect(answer.locator('strong')).toHaveCount(260);
+  await expect(answer.locator('em')).toHaveCount(110);
+  await expect(answer.getByRole('link', { name: 'Read the final report' })).toHaveAttribute('href', 'https://example.invalid/report');
+  await expect(answer.locator('.language-diff .hljs-addition').last()).toHaveText('+value-127');
+  await expectNoHorizontalOverflow(page);
+});
+
+test('a long turn retains every command in its expandable work history', async ({ page }) => {
+  const commands = Array.from({ length: 48 }, (_, i) => ({
+    ...ITEMS[1], id: 'cmd' + i, ordinal: i + 2, input: 'echo checkpoint-' + i, output: 'step ' + i,
+  }));
+  await mockThread(page, workspaceId, 'many-commands', [ITEMS[0], ...commands, { ...ITEMS.at(-1), ordinal: 50 }], TURNS);
+  await page.goto('/#/threads/many-commands');
+  const thread = page.getByTestId('runtime-thread-many-commands');
+  const fold = thread.locator('[data-testid^="runtime-fold-"] > summary');
+  await expect(fold).toContainText('48 commands');
+  await fold.click();
+  await thread.getByText('Ran 48 commands', { exact: true }).click();
+  const entries = thread.locator('[data-item-type="command_execution"]');
+  await expect(entries).toHaveCount(commands.length);
+  await expect(entries.first()).toContainText('checkpoint-0');
+  await expect(entries.last()).toContainText('checkpoint-47');
+});
 
 test('a finished thread reads as one calm column', async ({ page }) => {
   await page.setViewportSize({ width: 1600, height: 1000 });

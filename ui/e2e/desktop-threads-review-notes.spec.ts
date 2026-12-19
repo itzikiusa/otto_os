@@ -39,8 +39,7 @@ test('desktop: note a range, it survives a reload, goes to the agent as one mess
   // Per thread, per device: a reload keeps it.
   await page.reload();
   await expect(tab.getByTestId('diff-note')).toHaveCount(1, { timeout: 30_000 });
-  // "Add to message": one context item in the thread's draft (the note reads
-  // Sent while its chip rides the draft); removing the chip takes it back.
+  // "Add to message" attaches a single chip without marking it sent.
   const thread = page.getByTestId('runtime-thread-notes-alpha');
   await bar.getByTestId('diff-review-draft').click();
   await expect(thread.getByTestId('runtime-context-chips')).toContainText('Review · 1 note');
@@ -84,15 +83,21 @@ test('desktop: a note put in the composer goes back to Draft when its chip is re
   const bar = tab.getByTestId('diff-review-bar');
   const chips = page.getByTestId('runtime-thread-notes-alpha').getByTestId('runtime-context-chips');
   await bar.getByTestId('diff-review-draft').click(); // "Add to message"
-  await expect(note.getByTestId('diff-note-state')).toHaveText('Sent');
+  await expect(note.getByTestId('diff-note-state')).toHaveText('In message');
   // Only a chip was added: removing it takes the note back to Draft.
   await chips.getByRole('button', { name: 'Remove Review · 1 note' }).click();
   await expect(note.getByTestId('diff-note-state')).toHaveText('Draft');
   await bar.getByTestId('diff-review-draft').click();
-  await expect(note.getByTestId('diff-note-state')).toHaveText('Sent');
-  // An edited note needs sending again.
+  await expect(note.getByTestId('diff-note-state')).toHaveText('In message');
+  // An edit always removes the obsolete copy from the composer.
   await note.getByRole('button', { name: /^Edit note on/ }).click();
+  await expect(chips).toBeHidden();
   await tab.getByTestId('diff-note-input').fill('Name the queue offlineQueue.');
+  await page.reload();
+  await expect(note.getByTestId('diff-note-state')).toHaveText('Editing');
+  await expect(bar.getByTestId('diff-review-send')).toBeDisabled();
+  await note.getByRole('button', { name: /^Edit note on/ }).click();
+  await expect(tab.getByTestId('diff-note-input')).toHaveValue('Name the queue offlineQueue.');
   await tab.getByTestId('diff-note-input').press('ControlOrMeta+Enter');
   await expect(note.getByTestId('diff-note-state')).toHaveText('Draft');
   await expect(bar.getByTestId('diff-review-send')).toBeEnabled();

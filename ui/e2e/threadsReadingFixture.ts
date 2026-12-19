@@ -32,11 +32,11 @@ export const ITEMS = [
   item('a1', 9, 134, 134, { type: 'assistant_message', message_id: 'a1', text: ANSWER, streaming: false }),
 ];
 
-export async function mockThread(page: Page, workspaceId: string, id: string, items: unknown[], turns: unknown[], cwd = '/tmp/harbor'): Promise<void> {
+export async function mockThread(page: Page, workspaceId: string, id: string, items: unknown[], turns: unknown[], cwd = '/tmp/harbor', plan = false): Promise<void> {
   const row = {
     id, workspace_id: workspaceId, provider: 'claude', title: 'Sync offline edits on reconnect', cwd, status: 'idle',
     access_mode: 'approval-required', created_by: 'root', created_at: at(0), last_active_at: at(134), last_sequence: 3, parent_id: null, meta: {}, model: null,
-    capabilities: { steer: true, images: true, files: true, efforts: ['low', 'medium', 'high'] },
+    capabilities: { steer: true, images: true, files: true, efforts: ['low', 'medium', 'high'], plan },
   };
   await page.addInitScript((w) => {
     localStorage.setItem('otto_workspace', w as string);

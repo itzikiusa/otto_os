@@ -523,7 +523,7 @@
   }
   .gitpage :global(.ph-navigation) { background: transparent; }
   @media (min-width: 1025px) and (pointer: fine) {
-    .gitpage :global(.git-header:not(.tauri-pad) .ph-navigation) { min-block-size: 36px; }
+    .gitpage :global(.git-header:not(.desktop-pad) .ph-navigation) { min-block-size: 36px; }
     .gitpage :global(.git-header:has(.ph-navigation) .ph-row) { block-size: 46px; }
   }
   .gitpage :global(.git-header .ph-tabs-inline) { flex-shrink: 1; }

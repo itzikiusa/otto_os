@@ -136,8 +136,8 @@ test('tray opens one socket and one set of reads per wake with overlapping nativ
     const panel = { label: 'otto-tray' };
     Object.assign(window, {
       __OTTO_WIN__: panel.label,
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
-      __TAURI_INTERNALS__: {
+      __OTTO_EVENTS__: { unregisterListener() {} },
+      __OTTO_DESKTOP__: {
         metadata: { currentWindow: panel, currentWebview: panel },
         transformCallback(fn: (value: unknown) => void) { callbacks.set(++id, fn); return id; },
         unregisterCallback(key: number) { callbacks.delete(key); },

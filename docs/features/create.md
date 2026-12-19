@@ -4,9 +4,8 @@ Create is the easy way to make things for a game in Otto: people, objects,
 voices, and (soon) sounds and music. You say what you want in your own words.
 Otto works out the rest.
 
-You find it in the sidebar under **Product**. It is the first tab, and Product
-opens on it. It looks like every other Product page: the sidebar stays, the
-Product tabs (Create, Stories, Designs, Voice, Learnings) sit at the top, and
+Open **Design Hall** in the sidebar and choose its first tab, **Create**.
+The other tabs take you to **Designs** and **Voice**.
 **My creations** is the button on the right of that bar. Inside Create, **Back**
 under the bar takes you one step back.
 
@@ -59,7 +58,7 @@ You can start another creation while one is being made. It takes its turn
 one. Above the big box, a quiet **In progress** list shows each one with its
 picture and where it is: *Planning*, *Waiting, 1 ahead*, *Making 3 of 15*, or
 *Ready to look* (until you open it). Tap one to open it. **My creations** shows
-them too (from every workspace), and the other Product tabs keep working while
+them too (from every workspace), and the other Design Hall tabs keep working while
 things are made. Opening one never changes the workspace the rest of the app has
 open.
 

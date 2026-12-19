@@ -1,3 +1,4 @@
+import { TELEMETRY_COMPONENTS } from '../src/plugins/telemetry.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
@@ -10,6 +11,7 @@ function fixture() {
   const resources = deferred<unknown[]>();
   let sample = async () => {};
   const timing = loadSource(new URL('../src/lib/telemetryRuntime.ts', import.meta.url), {
+    '../plugins/telemetry': { TELEMETRY_COMPONENTS },
     './telemetry': { installTelemetryRuntime() {} },
     './poll': { pollWhileVisible: () => ({ stop() {} }) },
   });

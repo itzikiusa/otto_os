@@ -357,10 +357,10 @@ test('store: control and answer apply the server response', async () => {
 
 test('IDE is GA: no "(Beta)" in its user-facing labels', () => {
   const read = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8');
-  for (const p of ['../src/lib/sidebar.ts', '../src/modules/ide/IdePage.svelte', '../src/lib/walkthroughs/film.json']) {
+  for (const p of ['../src/plugins/builtins.ts', '../src/modules/ide/IdePage.svelte', '../src/lib/walkthroughs/film.json']) {
     assert.ok(!/IDE \(Beta\)/.test(read(p)), `${p} still says IDE (Beta)`);
   }
-  assert.match(read('../src/lib/sidebar.ts'), /\{ id: 'ide', icon: 'ide', label: 'IDE',/);
+  assert.match(read('../src/plugins/builtins.ts'), /\{ id: 'ide', icon: 'ide', label: 'IDE',/);
 });
 
 // ── Round 1 review fixes ─────────────────────────────────────────────────
@@ -407,7 +407,7 @@ test('/review disambiguation in the composer: a flow token is sent as typed, and
   const runs: string[] = [];
   const parsed: string[] = [];
   const c = componentFunctions(new URL('../src/modules/threads/RuntimeStartComposer.svelte', import.meta.url), ['launch', 'acceptStageCmd'], {
-    busy: false, cmdDismissed: false, prompt: '/review the auth module', flowSlash, flowActive: false, isFlowCommand: startComposer.isFlowCommand, files: { list: [] }, stageContext: [], councilOn: false, councilReady: false, composerEl: null,
+    busy: false, cmdDismissed: false, prompt: '/review the auth module', flowSlash, flowActive: false, isFlowCommand: startComposer.isFlowCommand, files: { list: [], context: [] }, councilOn: false, councilReady: false, composerEl: null,
     parseInteractiveSlashInput: (raw: string) => { parsed.push(raw); return { kind: 'send-prompt', prompt: 'Inspect git status…' }; },
     isImmediateSlashCommand: (name: string) => name === 'review',
     assembleComposerMessage: (s: string) => s,
@@ -866,7 +866,7 @@ test('composer with a flow picked: empty Launch says so, attachments launch it, 
   const runs: string[] = [];
   const c = componentFunctions(new URL('../src/modules/threads/RuntimeStartComposer.svelte', import.meta.url), ['launch'], {
     busy: false, cmdDismissed: false, prompt: '', flowSlash: [], flowActive: true, isFlowCommand: startComposer.isFlowCommand,
-    files: { list: [] }, stageContext: [], councilOn: true, councilReady: false, composerEl: { focus() {} }, ownError: '',
+    files: { list: [], context: [] }, councilOn: true, councilReady: false, composerEl: { focus() {} }, ownError: '',
     parseInteractiveSlashInput: () => null, assembleComposerMessage: (s: string) => s,
     run: async (o: { message: string }) => { runs.push(o.message); return true; },
     toasts: { info: (t: string) => said.push(t) },

@@ -1,6 +1,6 @@
 //! Updates for release builds: check the manifest (60 s after launch, every
 //! 30 min, and on Otto ▸ Check for Updates…), download + minisign-verify (the
-//! updater plugin's `restore_update` / `verify`, version bound), stage and
+//! version is part of the signed comment), stage and
 //! codesign-check the bundle, then — only when the person clicks Restart —
 //! hand over to the detached finisher and quit. "Install updates
 //! automatically" only downloads and stages; nothing restarts unattended.
@@ -9,7 +9,7 @@
 //!
 //! The SPA drives it through the `update_*` commands and listens to
 //! [`EVENT`] (the whole [`UpdateState`] on every change). A source build
-//! (deploy.sh, `tauri dev`, a plain cargo build) never fetches anything.
+//! (deploy.sh or a plain Cargo build) never fetches anything.
 
 mod fetch;
 mod finish;
@@ -21,9 +21,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::native::AppHandle;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Runtime};
-use tauri_plugin_updater::{Update, UpdaterExt};
+mod manifest;
+use manifest::Update;
 use tokio::sync::Notify;
 
 pub use finish::LastResult;
@@ -199,7 +200,7 @@ static INNER: OnceLock<Mutex<Inner>> = OnceLock::new();
 /// release identity, never counts.
 pub fn channel() -> Channel {
     release_channel(
-        cfg!(debug_assertions) || test_config(RELEASE_IDENTITY, TAURI_CONF),
+        cfg!(debug_assertions) || test_config(RELEASE_IDENTITY, DESKTOP_CONF),
         option_env!("OTTO_UPDATE_CHANNEL"),
     )
 }
@@ -475,15 +476,16 @@ fn save_prefs(path: &Path, prefs: &Prefs) {
     let _ = crate::fs_atomic::write_atomic_json_pretty(path, prefs, None);
 }
 
-/// `plugins.updater` of tauri.conf.json: the plugin reads `pubkey` from it;
-/// Otto fetches the first of its `endpoints`.
-fn plugin_config<R: Runtime>(app: &AppHandle<R>) -> serde_json::Value {
-    app.config()
-        .plugins
-        .0
-        .get("updater")
-        .cloned()
-        .unwrap_or_default()
+fn plugin_config(_app: &AppHandle) -> serde_json::Value {
+    let config: serde_json::Value =
+        serde_json::from_str(DESKTOP_CONF).expect("desktop configuration");
+    #[cfg(test)]
+    if let Some(test) = &_app.update_test {
+        let mut cfg = config["plugins"]["updater"].clone();
+        cfg["pubkey"] = serde_json::json!(test.0);
+        return cfg;
+    }
+    config["plugins"]["updater"].clone()
 }
 
 fn endpoint(cfg: &serde_json::Value) -> Option<reqwest::Url> {
@@ -499,7 +501,7 @@ fn endpoint(cfg: &serde_json::Value) -> Option<reqwest::Url> {
 /// release.
 const RELEASE_IDENTITY: &str = include_str!("../../release-identity.json");
 
-const TAURI_CONF: &str = include_str!("../../tauri.conf.json");
+use crate::native::DESKTOP_CONF;
 
 /// The throwaway TEST certificate leaf and update key the repo carries until
 /// the owner's real ones replace them (packaging/release-manifest.py refuses
@@ -510,7 +512,7 @@ const TEST_UPDATE_KEY: &str = "RWTyiF3QLup9KFyJGN8hznaMtX/zcuCEU/GZgVSIqZ5XDDir1
 /// A build from the TEST release config: no `"test": false` marker, the TEST
 /// certificate among the accepted leaves, or the TEST update key (the key
 /// line itself, whatever the comment line says).
-fn test_config(identity: &str, tauri_conf: &str) -> bool {
+fn test_config(identity: &str, desktop_conf: &str) -> bool {
     use base64::Engine as _;
     let v: serde_json::Value = serde_json::from_str(identity).unwrap_or_default();
     let leaves = v.get("acceptedLeaves").and_then(|a| a.as_array());
@@ -520,7 +522,7 @@ fn test_config(identity: &str, tauri_conf: &str) -> bool {
                 .is_some_and(|s| s.eq_ignore_ascii_case(TEST_LEAF))
         })
     });
-    let conf: serde_json::Value = serde_json::from_str(tauri_conf).unwrap_or_default();
+    let conf: serde_json::Value = serde_json::from_str(desktop_conf).unwrap_or_default();
     let pubkey = conf["plugins"]["updater"]["pubkey"]
         .as_str()
         .unwrap_or_default();
@@ -630,10 +632,7 @@ impl From<fetch::FetchError> for Fail {
 /// Fetch the manifest (allowed host, capped) and let the plugin parse it,
 /// compare versions and pick this platform's entry. The download URL must be
 /// an allowed host too, before anything is downloaded.
-async fn find_update<R: Runtime>(
-    app: &AppHandle<R>,
-    endpoint: &reqwest::Url,
-) -> Result<Option<Update>, Fail> {
+async fn find_update(app: &AppHandle, endpoint: &reqwest::Url) -> Result<Option<Update>, Fail> {
     let bytes = fetch::get(endpoint, fetch::MANIFEST_MAX, |_, _| {}).await?;
     let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
         Fail(
@@ -641,16 +640,12 @@ async fn find_update<R: Runtime>(
             format!("the update manifest is not valid JSON: {e}"),
         )
     })?;
-    let update = app
-        .updater_builder()
-        .build()
-        .and_then(|u| u.restore_update(json))
-        .map_err(|e| {
-            Fail(
-                ErrorKind::Failed,
-                format!("the update manifest was refused: {e}"),
-            )
-        })?;
+    let update = Update::read(app, json).map_err(|e| {
+        Fail(
+            ErrorKind::Failed,
+            format!("the update manifest was refused: {e}"),
+        )
+    })?;
     if let Some(u) = &update {
         if !fetch::allowed(&u.download_url) {
             return Err(Fail(
@@ -681,7 +676,7 @@ async fn download_and_stage(
         )
     })?;
     let version = update.version.clone();
-    tauri::async_runtime::spawn_blocking(move || stage::stage(&bytes, &updates, &version, &signers))
+    tokio::task::spawn_blocking(move || stage::stage(&bytes, &updates, &version, &signers))
         .await
         .map_err(|e| Fail(ErrorKind::Failed, e.to_string()))?
         .map_err(|e| Fail(ErrorKind::Verify, format!("the update was refused: {e}")))
@@ -702,12 +697,15 @@ fn publish(app: &AppHandle) {
     }
 }
 
-/// The Otto menu (set once by `build_menu`) and the restart item while shown.
-static APP_MENU: OnceLock<tauri::menu::Submenu<tauri::Wry>> = OnceLock::new();
-static RESTART_ITEM: Mutex<Option<(String, tauri::menu::MenuItem<tauri::Wry>)>> = Mutex::new(None);
-
-pub fn attach_menu(menu: &tauri::menu::Submenu<tauri::Wry>) {
-    let _ = APP_MENU.set(menu.clone());
+// The Otto menu (set once by `build_menu`) and the restart item while shown.
+thread_local! {
+    static APP_MENU: std::cell::OnceCell<muda::Submenu> = const {std::cell::OnceCell::new()};
+    static RESTART_ITEM: std::cell::RefCell<Option<(String,muda::MenuItem)>> = const {std::cell::RefCell::new(None)};
+}
+pub fn attach_menu(menu: &muda::Submenu) {
+    APP_MENU.with(|m| {
+        let _ = m.set(menu.clone());
+    });
 }
 
 /// "Restart to Update to <version>" while an update is staged, else none.
@@ -717,30 +715,28 @@ fn restart_label(s: &UpdateState) -> Option<String> {
 }
 
 /// Show / rename / remove the restart item right under Check for Updates….
-fn sync_restart_menu(app: &AppHandle, label: Option<String>) {
-    let Some(menu) = APP_MENU.get() else { return };
-    let mut item = RESTART_ITEM.lock().unwrap_or_else(|p| p.into_inner());
-    match (label, item.take()) {
+fn sync_restart_menu(_: &AppHandle, label: Option<String>) {
+    let Some(menu) = APP_MENU.with(|m| m.get().cloned()) else {
+        return;
+    };
+    RESTART_ITEM.with_borrow_mut(|item| match (label, item.take()) {
         (Some(l), Some((shown, it))) => {
             if shown != l {
-                let _ = it.set_text(&l);
+                it.set_text(&l);
             }
             *item = Some((l, it));
         }
         (Some(l), None) => {
-            let made = tauri::menu::MenuItem::with_id(app, RESTART_MENU_ID, &l, true, None::<&str>);
-            if let Ok(it) = made {
-                // About (0), Check for Updates… (1), then this.
-                if menu.insert(&it, 2).is_ok() {
-                    *item = Some((l, it));
-                }
+            let it = muda::MenuItem::with_id(RESTART_MENU_ID, &l, true, None);
+            if menu.insert(&it, 2).is_ok() {
+                *item = Some((l, it));
             }
         }
         (None, Some((_, it))) => {
             let _ = menu.remove(&it);
         }
         (None, None) => {}
-    }
+    });
 }
 
 fn fail(app: &AppHandle, Fail(kind, msg): Fail) {
@@ -762,10 +758,7 @@ fn update_date(u: &Update) -> Option<String> {
 
 fn update_size(u: &Update) -> Option<u64> {
     u.raw_json
-        .pointer(&format!(
-            "/platforms/{}/size",
-            tauri_plugin_updater::target().unwrap_or_default()
-        ))
+        .pointer(&format!("/platforms/{}/size", manifest::target()))
         .and_then(|v| v.as_u64())
 }
 
@@ -826,7 +819,7 @@ pub fn init(app: &AppHandle) {
         data,
         app: PathBuf::from(INSTALL_PATH),
     };
-    let current = app.package_info().version.to_string();
+    let current = env!("CARGO_PKG_VERSION").to_string();
     let updates = paths.updates();
     let slot = paths.slot();
     let previous = paths.previous();
@@ -858,10 +851,10 @@ pub fn init(app: &AppHandle) {
     }));
     RECOVERY_STARTED.store(true, std::sync::atomic::Ordering::Release);
     let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let updates_bg = updates.clone();
         let current_bg = current.clone();
-        let (in_flight, landed) = tauri::async_runtime::spawn_blocking(move || {
+        let (in_flight, landed) = tokio::task::spawn_blocking(move || {
             // An interrupted supersede unpack leaves only `staging.new`; never
             // touched by the finisher, so always sweep it off the main thread.
             let _ = std::fs::remove_dir_all(updates_bg.join(stage::STAGING_NEW));
@@ -1193,7 +1186,7 @@ fn download(app: &AppHandle) {
     };
     publish(app);
     let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let mut last_pct = 0;
         let res = download_and_stage(&update, updates, signers, |got, total| {
             with(|i| {
@@ -1300,7 +1293,7 @@ fn download_newer(app: &AppHandle, background: bool) {
     };
     publish(app);
     let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let mut last_pct = 0;
         let res = download_and_stage(&update, updates, signers, |got, total| {
             with(|i| {
@@ -1414,7 +1407,7 @@ fn restart(app: &AppHandle, expected_version: Option<String>) -> Result<(), Stri
 pub fn on_menu(app: &AppHandle) {
     tell_main(app, MENU_ID);
     let handle = app.clone();
-    tauri::async_runtime::spawn(async move { check(&handle, CheckMode::Manual).await });
+    tokio::spawn(async move { check(&handle, CheckMode::Manual).await });
 }
 
 /// Otto ▸ Restart to Update to <version>: the main window's SPA counts what
@@ -1428,7 +1421,7 @@ pub fn on_restart_menu(app: &AppHandle) {
 fn tell_main(app: &AppHandle, id: &str) {
     let _ = crate::popout::open_in_otto(app.clone(), None);
     if let Some(win) = crate::windows::primary_window(app) {
-        let _ = app.emit_to(tauri::EventTarget::webview(win.label()), "otto://menu", id);
+        let _ = app.emit_to(String::from(win.label()), "otto://menu", id);
     }
 }
 
@@ -1436,14 +1429,12 @@ fn snapshot() -> UpdateState {
     with(|i| i.state.clone()).unwrap_or_default()
 }
 
-#[tauri::command]
 pub fn update_state() -> UpdateState {
     snapshot()
 }
 
 /// A manual check (shows a skipped version too), or a quick pre-restart check
 /// (`quick: true`, capped at 4 s); resolves after it ends.
-#[tauri::command]
 pub async fn update_check(app: AppHandle, quick: Option<bool>) -> UpdateState {
     let mode = if quick.unwrap_or(false) {
         CheckMode::PreRestart
@@ -1454,7 +1445,6 @@ pub async fn update_check(app: AppHandle, quick: Option<bool>) -> UpdateState {
     snapshot()
 }
 
-#[tauri::command]
 pub fn update_download(app: AppHandle) -> UpdateState {
     download(&app);
     snapshot()
@@ -1462,19 +1452,16 @@ pub fn update_download(app: AppHandle) -> UpdateState {
 
 /// Download and verify the superseding `state.newer` release instead of
 /// installing the older staged bundle.
-#[tauri::command]
 pub fn update_download_newer(app: AppHandle) -> UpdateState {
     download_newer(&app, false);
     snapshot()
 }
 
-#[tauri::command]
 pub fn update_restart(app: AppHandle, expected_version: Option<String>) -> Result<(), String> {
     restart(&app, expected_version)
 }
 
 /// "Install updates automatically" (download + stage in the background).
-#[tauri::command]
 pub fn update_set_auto(app: AppHandle, on: bool) -> UpdateState {
     with(|i| {
         i.prefs.auto_install = on;
@@ -1487,7 +1474,6 @@ pub fn update_set_auto(app: AppHandle, on: bool) -> UpdateState {
 
 /// "Include release candidates", then a check with the new choice: it offers
 /// a candidate, or forgets the one on offer.
-#[tauri::command]
 pub fn update_set_prereleases(app: AppHandle, on: bool) -> UpdateState {
     with(|i| {
         i.prefs.prereleases = on;
@@ -1496,12 +1482,11 @@ pub fn update_set_prereleases(app: AppHandle, on: bool) -> UpdateState {
     });
     publish(&app);
     let handle = app.clone();
-    tauri::async_runtime::spawn(async move { check(&handle, CheckMode::Background).await });
+    tokio::spawn(async move { check(&handle, CheckMode::Background).await });
     snapshot()
 }
 
 /// Skip `version` (hidden from automatic checks), or unskip with `null`.
-#[tauri::command]
 pub fn update_skip(app: AppHandle, version: Option<String>) -> UpdateState {
     let url = endpoint(&plugin_config(&app));
     with(|i| {
@@ -1524,7 +1509,6 @@ pub fn update_skip(app: AppHandle, version: Option<String>) -> UpdateState {
 }
 
 /// The UI showed `last_result` (toast / inline notice): forget it.
-#[tauri::command]
 pub fn update_result_seen(app: AppHandle) -> UpdateState {
     with(|i| {
         i.state.last_result = None;
@@ -1565,7 +1549,7 @@ mod tests {
         assert!(test_config(real, &conf));
         // The repo carries the owner's Developer ID team and update key.
         assert_eq!(
-            release_channel(test_config(RELEASE_IDENTITY, TAURI_CONF), Some("release")),
+            release_channel(test_config(RELEASE_IDENTITY, DESKTOP_CONF), Some("release")),
             Channel::Release
         );
     }
@@ -1656,19 +1640,10 @@ mod tests {
         assert!(release_url(&"https://example.com/a/b/releases/x".parse().unwrap(), "1").is_none());
     }
 
-    /// A mock Tauri app hosting the updater plugin with `pubkey`, running
-    /// `version`.
-    fn mock_app(pubkey: &str, version: &str) -> tauri::App<tauri::test::MockRuntime> {
-        let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());
-        ctx.config_mut().plugins.0.insert(
-            "updater".into(),
-            serde_json::json!({"pubkey": pubkey, "endpoints": ["https://github.com/o/r/releases/latest/download/latest.json"]}),
-        );
-        ctx.package_info_mut().version = version.parse().unwrap();
-        tauri::test::mock_builder()
-            .plugin(tauri_plugin_updater::Builder::new().build())
-            .build(ctx)
-            .unwrap()
+    fn mock_app(pubkey: &str, version: &str) -> AppHandle {
+        AppHandle {
+            update_test: Some(Arc::new((pubkey.into(), version.into()))),
+        }
     }
 
     fn manifest(version: &str, url: &str, sig: &str) -> Vec<u8> {
@@ -1676,7 +1651,7 @@ mod tests {
             "version": version,
             "notes": "## What's new\n- things",
             "pub_date": "2026-11-25T12:00:00Z",
-            "platforms": {"darwin-aarch64": {"url": url, "signature": sig, "size": 1234}},
+            "platforms": {(super::manifest::target()): {"url": url, "signature": sig, "size": 1234}},
         }))
         .unwrap()
     }
@@ -1694,7 +1669,7 @@ mod tests {
         let srv = Server::start(vec![("/update.tar.gz", 200, archive.clone(), None)]);
         let archive_url = srv.url("/update.tar.gz").to_string();
         let app = mock_app(&keys.pubkey(), "1.2.2");
-        let handle = app.handle().clone();
+        let handle = app;
         let latest = srv.url("/latest.json");
         let updates = temp_dir("e2e-updates");
 
@@ -1865,7 +1840,7 @@ mod tests {
         srv.set("/limited", 403, b"{\"message\": \"rate limit\"}".to_vec());
         let listing = serde_json::json!([{
             "tag_name": "v1.2.3-rc.1",
-            "assets": [{"name": "latest.json", "browser_download_url": rc}],
+            "assets": [{"name": "latest.json", "browser_download_url": rc.as_str()}],
         }]);
         srv.set("/releases", 200, serde_json::to_vec(&listing).unwrap());
         assert_eq!(manifest_url(&endpoint, &srv.url("/releases")).await, rc);

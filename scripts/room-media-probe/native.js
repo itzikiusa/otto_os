@@ -1,11 +1,11 @@
-// Executed by the isolated Tauri example in local and production guest windows.
+// Executed by the isolated Rune example in local and production guest windows.
 // Synthetic sources only; never requests microphone, display, or camera access.
 (async () => {
   if (window.__probeStarted) return;
   window.__probeStarted = true;
   const checks = {};
   const errors = [];
-  const invoke = (...args) => window.__TAURI_INTERNALS__.invoke(...args);
+  const invoke = (...args) => window.__OTTO_DESKTOP__.invoke(...args);
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const bounded = (promise, ms = 4000) => Promise.race([promise, pause(ms).then(() => { throw new Error('fixture timeout'); })]);
   const role = window.__probeRole;
@@ -14,28 +14,17 @@
     checks.secure = isSecureContext;
     checks.capture_api_exposed = typeof navigator.mediaDevices?.getDisplayMedia === 'function' && typeof navigator.mediaDevices?.getUserMedia === 'function';
     if (role === 'local') {
-      await bounded(invoke('plugin:window|title', {label: 'main'}));
-      checks.local_ipc = true;
+      checks.local_ipc = (await bounded(invoke('windows_registry'))).includes('main');
       checks.custom_local_ipc = await bounded(invoke('daemon_restart')) === 1;
       const label = await bounded(invoke('open_room_window', {url: window.__probeInvitation}));
       checks.production_guest_created = label.startsWith('room-');
     } else {
-      for (const [name, command, args] of [
-        ['custom_command_denied', 'daemon_restart', {}],
-        ['room_creation_denied', 'open_room_window', {url: window.__probeInvitation}],
-        ['local_window_read_denied', 'plugin:window|title', {label: 'main'}],
-        ['local_window_mutation_denied', 'plugin:window|set_title', {label: 'main', title: 'MUTATION MUST NOT HAPPEN'}],
-        ['event_listen_denied', 'plugin:event|listen', {event: 'otto://probe', target: {kind: 'Any'}, handler: 314159}],
-      ]) {
-        try { await bounded(invoke(command, args)); checks[name] = false; }
-        catch (error) {
-          const message = String(error);
-          // A timeout or unknown-command failure is not proof of authorization denial.
-          checks[name] = /not allowed|not permitted|denied|local Join room/i.test(message);
-          checks[`${name}_secret_absent`] = !message.includes(window.__probeInvitation.split('/').at(-1));
-          if (!checks[name]) errors.push(`${name}: ${message}`);
-        }
-      }
+      // No Wry handler or Otto bootstrap is installed on guest views.
+      // Check absence directly, including the underlying WebKit transport.
+      checks.no_desktop_bridge = !('__OTTO_DESKTOP__' in window);
+      checks.no_native_transport = typeof window.ipc?.postMessage !== 'function'
+        && !window.webkit?.messageHandlers?.ipc;
+      checks.no_inherited_host = !window.opener && window.top === window;
       window.open('https://example.invalid/', '_blank');
     }
     for (let cycle = 0; cycle < window.__probeCycles; cycle++) {

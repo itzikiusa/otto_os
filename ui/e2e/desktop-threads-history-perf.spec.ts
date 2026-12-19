@@ -27,7 +27,9 @@ async function fixture(page: Page, total: number, options: {
       reads.push(end);
       if (delay && end === delay.cursor) await delay.wait;
       if (reads.length <= failures) {
-        await route.fulfill({ status: 503, json: { code: 'unavailable', message: 'Temporary disconnect' } });
+        // Avoid the automatic daemon warm-up retries for a 503. This
+        // fixture verifies a manual retry of the same bounded cursor.
+        await route.fulfill({ status: 429, json: { code: 'rate_limited', message: 'Try again later' } });
         return;
       }
     }

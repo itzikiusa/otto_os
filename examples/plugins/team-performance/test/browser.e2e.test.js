@@ -235,6 +235,42 @@ after(async () => {
   for (const d of [dataDir, repoDir]) if (d) fs.rmSync(d, { recursive: true, force: true });
 });
 
+test('a desktop parent receives readiness before the first data request finishes', async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const page = await browser.newPage();
+  const origin = `http://127.0.0.1:${uiPort}`;
+  // Use a real loopback parent on another port. Request interception alone
+  // would give the parent a different local network permission context.
+  const parent = http.createServer((_, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`<script>
+      window.signals = [];
+      addEventListener('message', e => {
+        if (e.source === document.querySelector('iframe').contentWindow &&
+            e.origin === '${origin}' && e.data?.type === 'otto:ready') signals.push(e.data);
+      });
+    </script><iframe src="${origin}/" onload="this.contentWindow.postMessage({type:'otto:init',apiBase:'/api'}, '${origin}')"></iframe>`);
+  });
+  let resume;
+  const pending = new Promise((resolve) => { resume = resolve; });
+  try {
+    await page.route(`${origin}/api/config`, async (r) => {
+      await pending;
+      await r.continue();
+    });
+    await page.goto(`http://127.0.0.1:${await listen(parent)}/`);
+    assert.equal(await page.evaluate(() => document.querySelector('iframe').contentDocument), null);
+    await page.waitForFunction(() => window.signals.length > 0, null, { timeout: 5000 });
+    assert.deepEqual(await page.evaluate(() => window.signals), [{ type: 'otto:ready' }]);
+    resume();
+    await page.frameLocator('iframe').locator('#tp-version').waitFor({ state: 'visible' });
+  } finally {
+    resume();
+    await page.close();
+    await new Promise((resolve) => parent.close(resolve));
+  }
+});
+
 /**
  * Open the UI like Otto does: the page is top-level here, so window.parent ===
  * window and a self-postMessage passes the source check in app.js.

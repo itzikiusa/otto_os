@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 import {
+  BUILTIN_PAGES, ROUTE_GATE, builtinEnabled,
   availableModules,
   goToEntries,
   inModuleScope,
@@ -193,7 +194,7 @@ function loadPages(active: boolean) {
     '../lib/stores/auth.svelte': { auth: { phase: 'loading', me: null, capabilitiesError: null, can: () => true } },
     '../lib/stores/ui.svelte': { ui: { rightOpenNow: false } },
     '../lib/toast.svelte': { toasts: { push() {} } },
-    '../lib/sidebar': { routeAllowed },
+    '../lib/sidebar': { BUILTIN_PAGES, ROUTE_GATE, builtinEnabled, routeAllowed },
     '../lib/routeKeys': routeKeys,
     '../lib/lightMode.svelte': {
       LIGHT_HOME: 'threads',

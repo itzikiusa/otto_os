@@ -62,6 +62,8 @@ pub struct BrowseParams {
     /// Defaults to false so existing callers (GraphView/FolderPicker) are unaffected.
     #[serde(default)]
     files: bool,
+    /// Case-insensitive substring of the entry name, before applying the cap.
+    name_filter: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,6 +86,8 @@ pub struct FsBrowse {
     pub is_git_repo: bool,
     /// Directory entries (sorted: dirs first, then files, case-insensitively).
     pub entries: Vec<FsEntry>,
+    /// A further eligible entry exists. Exactly one full page can be complete.
+    pub truncated: bool,
 }
 
 /// `GET /api/v1/fs/stat` — one path's existence and kind, WITHOUT listing it.
@@ -253,7 +257,9 @@ fn non_root_canonical_denied(canonical: &std::path::Path) -> ApiResult<()> {
     Ok(())
 }
 
-/// `GET /api/v1/fs/browse?path=<abs-or-~-path>[&files=true]`
+pub(crate) const MAX_BROWSE_ENTRIES: usize = 5_000;
+
+/// `GET /api/v1/fs/browse?path=<abs-or-~-path>[&files=true][&name_filter=...]`
 pub async fn browse(
     CurrentUser(user): CurrentUser,
     Query(params): Query<BrowseParams>,
@@ -326,7 +332,8 @@ fn browse_sync_with(
     // Parent: None at filesystem root ("/").
     let parent = canonical.parent().map(|p| p.to_string_lossy().into_owned());
 
-    const MAX_BROWSE_ENTRIES: usize = 5_000;
+    let filter = params.name_filter.unwrap_or_default().trim().to_lowercase();
+    let mut truncated = false;
     let mut dirs: Vec<FsEntry> = Vec::new();
     let mut files: Vec<FsEntry> = Vec::new();
     let read_dir = std::fs::read_dir(&canonical)
@@ -334,11 +341,11 @@ fn browse_sync_with(
 
     for entry_res in read_dir {
         browse_canceled(cancel)?;
-        if dirs.len() + files.len() >= MAX_BROWSE_ENTRIES {
-            break;
-        }
         let Ok(entry) = entry_res else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
+        if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
+            continue;
+        }
         let entry_path = entry.path();
         let file_type = match entry.file_type() {
             Ok(ft) if ft.is_symlink() => match std::fs::metadata(&entry_path) {
@@ -348,6 +355,13 @@ fn browse_sync_with(
             Ok(ft) => ft,
             Err(_) => continue,
         };
+        if !(file_type.is_dir() || (file_type.is_file() && params.files)) {
+            continue;
+        }
+        if dirs.len() + files.len() >= MAX_BROWSE_ENTRIES {
+            truncated = true;
+            break;
+        }
         let entry_path_str = entry_path.to_string_lossy().into_owned();
         if file_type.is_dir() {
             let skip_git = matches!(
@@ -368,7 +382,7 @@ fn browse_sync_with(
                 is_dir: true,
                 is_git_repo,
             });
-        } else if file_type.is_file() && params.files {
+        } else {
             files.push(FsEntry {
                 name,
                 path: entry_path_str,
@@ -393,6 +407,7 @@ fn browse_sync_with(
         parent,
         is_git_repo,
         entries: dirs,
+        truncated,
     })
 }
 
@@ -959,6 +974,7 @@ mod tests {
             super::BrowseParams {
                 path: Some(folder.to_string_lossy().into()),
                 files: true,
+                name_filter: None,
             },
             &std::sync::atomic::AtomicBool::new(false),
         )
@@ -991,6 +1007,7 @@ mod tests {
             super::BrowseParams {
                 path: Some(root.to_string_lossy().into_owned()),
                 files: true,
+                name_filter: None,
             },
             &cancel,
         )
@@ -1005,6 +1022,51 @@ mod tests {
         );
         assert!(result.is_git_repo);
         assert_eq!(result.path, root.to_string_lossy());
+    }
+
+    #[test]
+    fn browse_reports_only_real_overflow_and_searches_beyond_the_initial_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let list = |files, name_filter: Option<String>| {
+            super::browse_sync(
+                super::BrowseParams {
+                    path: Some(root.to_string_lossy().into_owned()),
+                    files,
+                    name_filter,
+                },
+                &cancel,
+            )
+            .unwrap()
+        };
+        for i in 0..super::MAX_BROWSE_ENTRIES {
+            std::fs::write(root.join(format!("Entry{i:05}")), b"").unwrap();
+        }
+        let complete = list(true, None);
+        assert_eq!(complete.entries.len(), super::MAX_BROWSE_ENTRIES);
+        assert!(!complete.truncated);
+        std::fs::write(root.join("EntryExtra"), b"").unwrap();
+        let page = list(true, None);
+        assert_eq!(page.entries.len(), super::MAX_BROWSE_ENTRIES);
+        assert!(page.truncated);
+        // read_dir ordering is filesystem-dependent. Search for exactly
+        // the name that was absent from this machine's first listing.
+        let shown: std::collections::HashSet<_> = page.entries.iter().map(|e| &e.name).collect();
+        let missing = complete
+            .entries
+            .into_iter()
+            .map(|e| e.name)
+            .chain(std::iter::once("EntryExtra".to_owned()))
+            .find(|name| !shown.contains(name))
+            .unwrap();
+        let found = list(true, Some(format!(" {} ", missing.to_lowercase())));
+        assert_eq!(found.entries.len(), 1);
+        assert_eq!(found.entries[0].name, missing);
+        assert!(!found.truncated);
+        let directories = list(false, None);
+        assert!(directories.entries.is_empty());
+        assert!(!directories.truncated);
     }
 
     #[cfg(unix)]
@@ -1025,6 +1087,7 @@ mod tests {
             super::BrowseParams {
                 path: Some(root.path().to_string_lossy().into()),
                 files: true,
+                name_filter: None,
             },
             &std::sync::atomic::AtomicBool::new(false),
         )
@@ -1041,6 +1104,7 @@ mod tests {
             super::BrowseParams {
                 path: Some(result.entries[0].path.clone()),
                 files: false,
+                name_filter: None,
             },
             &std::sync::atomic::AtomicBool::new(false),
         )
@@ -1357,6 +1421,7 @@ mod tests {
             super::BrowseParams {
                 path: Some(folder.to_string_lossy().into()),
                 files: true,
+                name_filter: None,
             },
             &std::sync::atomic::AtomicBool::new(false),
         );

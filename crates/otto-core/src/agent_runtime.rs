@@ -129,6 +129,10 @@ pub enum ProviderSessionStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderSession {
     pub status: ProviderSessionStatus,
+    /// Current thread access, including a narrower mode selected by the
+    /// agent. Older projections omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<RuntimeAccessMode>,
     /// Confirmed session effort. Null clears an earlier selection on clients.
     #[serde(default)]
     pub effort: Option<String>,
@@ -310,6 +314,25 @@ pub struct TurnTokenUsage {
     pub cost_usd: Option<f64>,
 }
 
+/// The selection and additions Otto prepared for a user turn. Only the
+/// provider family and flags belong here, never account identifiers, text
+/// or attachments. Delivery is tracked separately on the user message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnInput {
+    pub provider: RuntimeProvider,
+    pub access_mode: RuntimeAccessMode,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegation_instructions: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_handoff: bool,
+    /// The separate, opted-in workspace text block on this prompt. This
+    /// does not describe the provider's launch configuration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_text: bool,
+}
+
 /// One prompt → response cycle (`OrchestrationV2ProviderTurn`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderTurn {
@@ -332,6 +355,9 @@ pub struct ProviderTurn {
     /// The reasoning effort sent with this turn (`None` = the provider's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Absent for older records and turns where the original input is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<TurnInput>,
 }
 
 /// `OrchestrationV2TurnItemStatus`.
@@ -1254,7 +1280,9 @@ impl RuntimeCapabilities {
                 steer: true,
                 images: true,
                 files: true,
-                efforts: levels(&["minimal", "low", "medium", "high", "xhigh"]),
+                // Pi uses `off` on its wire. Keep the shared picker and
+                // draft vocabulary here. The driver reads back any clamp.
+                efforts: levels(&["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
                 plan: false,
             },
             // `agy acp` steers a running turn by accepting another
@@ -1263,14 +1291,14 @@ impl RuntimeCapabilities {
                 steer: true,
                 images: true,
                 files: true,
-                efforts: levels(&["low", "medium", "high"]),
+                efforts: levels(&["low", "medium", "high", "xhigh", "max"]),
                 plan: true,
             },
             RuntimeProvider::Grok => Self {
-                steer: false,
+                steer: true,
                 images: true,
                 files: true,
-                efforts: levels(&["low", "medium", "high"]),
+                efforts: levels(&["low", "medium", "high", "xhigh"]),
                 plan: false,
             },
             // Muse's tiers are `none` … `ultra`; Otto's picker ranks them
@@ -1283,7 +1311,16 @@ impl RuntimeCapabilities {
                 efforts: levels(&["low", "medium", "high", "xhigh", "max"]),
                 plan: false,
             },
-            RuntimeProvider::Gemini | RuntimeProvider::Opencode => Self {
+            // OpenCode advertises both controls via configOptions. This
+            // first-turn baseline narrows to the live provider's choices.
+            RuntimeProvider::Opencode => Self {
+                steer: false,
+                images: true,
+                files: true,
+                efforts: levels(&["minimal", "low", "medium", "high", "xhigh", "max"]),
+                plan: true,
+            },
+            RuntimeProvider::Gemini => Self {
                 steer: false,
                 images: true,
                 files: true,
@@ -2341,6 +2378,10 @@ pub struct RuntimePromptReq {
     /// agent plans and changes nothing. A later turn without it leaves.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plan: bool,
+    /// Omit only Otto's first-message delegation instructions on this
+    /// request. Does not change tools, permissions or the thread's settings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_delegation_instructions: bool,
     /// What to do when a turn is already running. Omitted = refuse (409).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<PromptDelivery>,
@@ -2535,6 +2576,23 @@ mod tests {
     }
 
     #[test]
+    fn first_prompt_exposes_controls_before_a_live_cli_exists() {
+        let caps = RuntimeCapabilities::for_provider;
+        let opencode = caps(RuntimeProvider::Opencode);
+        assert!(opencode.plan && opencode.efforts.contains(&"high".to_string()));
+        let grok = caps(RuntimeProvider::Grok);
+        assert!(grok.steer && grok.efforts.contains(&"xhigh".to_string()));
+        let pi = caps(RuntimeProvider::Pi);
+        assert_eq!(pi.efforts.first().unwrap(), "none");
+        assert_eq!(pi.efforts.last().unwrap(), "max");
+        for family in RuntimeProvider::ALL {
+            for level in caps(family).efforts {
+                assert!(EFFORT_RANK.contains(&level.as_str()), "{family:?}: {level}");
+            }
+        }
+    }
+
+    #[test]
     fn unqueue_preserves_explicit_defaults_and_turn_settings_on_the_wire() {
         let payload = json!({
             "text": "בדיקה 👩🏽‍💻",
@@ -2617,6 +2675,7 @@ mod tests {
             RuntimeEventBody::ProviderSessionUpdated {
                 provider_session: ProviderSession {
                     status: ProviderSessionStatus::Ready,
+                    access_mode: Some(RuntimeAccessMode::ApprovalRequired),
                     effort: None,
                     cwd: "/w".into(),
                     model: None,
@@ -2668,6 +2727,7 @@ mod tests {
                     origin: TurnOrigin::Agent,
                     model: Some("opus".into()),
                     effort: Some("high".into()),
+                    input: None,
                 },
             },
             RuntimeEventBody::RuntimeRequestUpdated {
@@ -2757,6 +2817,14 @@ mod tests {
             (None, None)
         );
         assert!(serde_json::to_value(&turn).unwrap().get("model").is_none());
+        assert!(turn.input.is_none());
+        assert!(serde_json::to_value(&turn).unwrap().get("input").is_none());
+        let legacy: RuntimePromptReq = serde_json::from_value(json!({"text":"queued"})).unwrap();
+        assert!(!legacy.skip_delegation_instructions);
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("skip_delegation_instructions")
+            .is_none());
         let agent = ProviderTurn {
             origin: TurnOrigin::Agent,
             ..turn

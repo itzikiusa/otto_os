@@ -184,6 +184,11 @@ test('FullBackup exportArchive stays independent from import generation and reje
   await Promise.all([p1, p2]);
   assert.equal(c.exporting, false, 'exporting must reset to false even if import generation changed mid-export');
   assert.deepEqual(JSON.parse(JSON.stringify(c.downloaded)), { records: 1, files: 1, excluded: [], reconnect: [] });
+  c.downloadBlob = async () => false;
+  await c.exportArchive();
+  assert.equal(c.exporting, false);
+  assert.equal(c.downloaded, null, 'dismissing Save must not report a new backup');
+  assert.equal(c.error, '');
 });
 
 // 9. vault/{NoteView,RightPanel,GraphView,StructuredNote}.svelte — abort note creation if vault/workspace switches across confirm

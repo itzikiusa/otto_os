@@ -160,6 +160,10 @@ export function setAltLoopbackBase(alt: string | null | undefined): void {
   try {
     const b = new URL(baseUrl());
     const a = new URL(alt);
+    // A daemon-served page allows 'self' and a specific localhost alias
+    // (otto-server/spa.rs). On a custom port the browser blocks that second
+    // origin, including background writes that cannot safely be replayed.
+    if (location.origin === b.origin && a.origin !== 'http://localhost:7700') return;
     const loopback = ['localhost', '127.0.0.1', '[::1]'];
     if (
       a.protocol === b.protocol &&

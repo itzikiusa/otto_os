@@ -19,7 +19,7 @@ export async function downloadLiveScreenshot(
       /* fallback */
     }
     const suffix = presetSuffix ? `-${presetSuffix}` : '';
-    downloadBlob(blob, `otto-${host}${suffix}-${mode}-${Date.now()}.png`);
+    if (!(await downloadBlob(blob, `otto-${host}${suffix}-${mode}-${Date.now()}.png`))) return;
     toasts.success('Screenshot saved', `${mode === 'full_page' ? 'Full page' : 'Viewport'} PNG downloaded`);
   } catch (e) {
     toastError('Couldn’t capture screenshot', e);

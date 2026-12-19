@@ -2,7 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { showThreadList } from './helpers';
 
 async function changeWorkspace(page: Page, name: string) {
-  const switcher = page.getByTestId('nav-ws-switcher');
+  const switcher = page.getByTestId('nav-ws-switcher').filter({ visible: true });
   await switcher.click();
   await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: new RegExp(name) }).first().click();
   await expect(switcher).toHaveAccessibleName(new RegExp('^' + name));
@@ -38,6 +38,29 @@ test.beforeEach(async ({ page, context, baseURL }) => {
   await context.routeWebSocket(url => url.host !== local, () => {});
   await page.setViewportSize({ width: 1280, height: 800 });
   await seed(page);
+});
+
+test('End and Home reach the whole filtered inbox with offscreen conversations', async ({ page }) => {
+  await page.evaluate(() => {
+    const mock = (window as unknown as { __mockRuntime: { seed(row: Record<string, unknown>): void } }).__mockRuntime;
+    for (let i = 0; i < 120; i++) {
+      mock.seed({ id: 'rt_range_' + i, title: 'Inbox range ' + i, last_active_at: new Date(Date.now() - i * 60_000).toISOString() });
+    }
+    location.hash = '#/threads/rt_range_0';
+  });
+  await expect(page.getByTestId('runtime-thread-rt_range_0')).toBeVisible();
+  await page.getByTestId('threads-search').fill('Inbox range');
+  const list = page.getByTestId('threads-active-list');
+  const row = (index: number) => list.getByTestId('thread-row-rt_range_' + index).locator('.tr-main');
+  await expect(list.locator('[data-thread-row-id]')).toHaveCount(120);
+  // Offscreen entries are lightweight keyboard targets until focused.
+  await expect(row(119)).toHaveCount(0);
+  await row(0).press('End');
+  await expect(row(119)).toBeFocused();
+  await expect(row(119)).toBeInViewport();
+  await row(119).press('Home');
+  await expect(row(0)).toBeFocused();
+  await expect(row(0)).toBeInViewport();
 });
 
 test('reading a settled result does not move it out of History', async ({ page }) => {
@@ -134,7 +157,9 @@ test('a failed older page retries its own cursor and a transcript opens without 
       const url = new URL(input instanceof Request ? input.url : String(input), location.href);
       if (url.pathname.endsWith('/workspaces/wsp_otto/sessions') && url.searchParams.get('archived') === 'true') {
         if (!url.searchParams.has('before')) return Response.json(Array.from({ length: 100 }, (_, i) => row(i + 1)));
-        if (++attempt === 1) return Response.json({ message: 'Temporarily unavailable' }, { status: 503 });
+        // A 503 during app boot is retried inside daemonReads, before the
+        // page can present Retry. Exercise a refused page read explicitly.
+        if (++attempt === 1) return Response.json({ message: 'Try again later' }, { status: 429 });
         return Response.json([row(0)]);
       }
       if (url.pathname.endsWith('/sessions/past_0/transcript')) return Response.json({ ...row(0), turns: [], has_more: false });

@@ -273,7 +273,7 @@ test('$state.raw Slice A stores stay unproxied (issueAccounts, plugins + O(1) ge
       '../components/Icon.svelte': { asIcon: (x: string) => x },
       '../components/icons': { asIcon: (x: string) => x },
     },
-    { $state: trackingState },
+    { $state: trackingState }, { relative: true },
   );
   await plugins.load();
   assert.equal(Object.is(plugins.get('plug-199'), plugins.list[199]), true, 'plugins.get(slug) must return exact entry via O(1) Map');

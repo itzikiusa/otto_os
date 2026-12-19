@@ -220,7 +220,11 @@ async fn claudework_custom_provider_create_children_council_and_agent_session_pa
         s.meta.as_ref().unwrap()[PROVIDER_SLUG_META_KEY],
         "claudework"
     );
-    assert_eq!(as_agent_session(&s).provider, "claudework");
+    let mut custom = s.clone();
+    custom.meta.as_mut().unwrap()["runtime_driver"] = json!("codex");
+    let launch = as_agent_session(&custom);
+    assert_eq!(launch.provider, "claudework");
+    assert_eq!(launch.meta["runtime_driver"], "claude");
 
     let kids = rt
         .ask_children(

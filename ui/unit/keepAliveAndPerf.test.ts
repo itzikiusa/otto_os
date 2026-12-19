@@ -7,7 +7,7 @@ import { resetShellScroll } from '../src/lib/viewportFit.ts';
 test('KeepAlivePool keeps hot pages in stable insertion order and enforces LRU cap', () => {
   const { KeepAlivePool, KEEP_ALIVE_CAP, KEEP_ALIVE_PAGES } = loadSource(
     new URL('../src/shell/keepAlive.svelte.ts', import.meta.url),
-    {},
+    {}, {}, { relative: true },
   ) as {
     KeepAlivePool: new () => {
       slots: { key: string; component: unknown }[];

@@ -3,7 +3,8 @@
 // modules use to open a Canvas scene, which now lives in the Hall as a mirror.
 
 import { router } from '../../lib/router.svelte';
-import { product } from '../../lib/stores/product.svelte';
+import { routeAllowed } from '../../lib/sidebar';
+import { auth } from '../../lib/stores/auth.svelte';
 import { findSceneHallCopy } from './sceneMirror';
 export { findSceneHallCopy };
 import type { DesignArtifact } from '../../lib/api/types';
@@ -15,10 +16,13 @@ export function openArtifact(id: string): void {
 
 /** Open a product story on its Design tab (the story's designs grid). */
 export function openStoryInProduct(storyId: string): void {
-  product.view = 'stories';
-  product.tab = 'mockups';
-  void product.select(storyId).catch(() => {});
-  router.go('product');
+  // Preserve a saved link even if the optional plugin is off. The route
+  // gate checks activation and access before loading any story code.
+  router.go(`product/${encodeURIComponent(storyId)}/designs`);
+}
+
+export function canOpenProduct(): boolean {
+  return routeAllowed('product', (f) => auth.can(f, 'view'));
 }
 
 /** The old Canvas editor on one board (`#/canvas/<id>/editor`, CanvasRedirect). */
@@ -48,7 +52,7 @@ export function originOf(a: DesignArtifact): { label: string; open: () => void }
     const sceneId = a.source_id;
     return { label: 'Open the board', open: () => router.go(canvasEditorRoute(sceneId)) };
   }
-  if (a.source_kind === 'product_attachment') {
+  if (a.source_kind === 'product_attachment' && canOpenProduct()) {
     const imported = (a.meta?.imported_from ?? {}) as Record<string, unknown>;
     const storyId = typeof imported.story_id === 'string' ? imported.story_id : null;
     if (storyId) return { label: 'Open in Product', open: () => openStoryInProduct(storyId) };

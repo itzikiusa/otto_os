@@ -1,6 +1,6 @@
 # packaging/ — local macOS build, signing & deploy
 
-Scripts to build, code-sign, and install the Otto desktop app (Tauri shell +
+Scripts to build, code-sign, and install the Otto desktop app (Rune shell +
 `ottod` daemon sidecar) on this machine. macOS only. There is no Makefile — these
 are the real, chained steps; the full gated checklist lives in
 [`docs/RELEASE.md`](../docs/RELEASE.md).
@@ -9,6 +9,7 @@ are the real, chained steps; the full gated checklist lives in
 |------|--------------|
 | `make-cert.sh` | One-time: create the long-lived self-signed code-signing cert **"Otto Dev Signing"** in your login keychain and **trust it for code signing**. `--export DIR` (with `OTTO_SIGN_IDENTITY`) writes the release certificate as `.p12` + `.cer` files instead ([docs/RELEASE.md](../docs/RELEASE.md)). |
 | `sign.sh` | Sign `ottod` + `Otto.app` with that cert. **Also re-asserts code-signing trust** (idempotent) so it can't silently drift. `OTTO_SIGN_IDENTITY` / `OTTO_SIGN_KEYCHAIN` pick another identity from a keychain file (CI). |
+| `build-desktop.py` | Build the standalone Rune shell with Cargo and assemble an unsigned app with `ui/dist`, the app icon, privacy and URL settings, and the already built `ottod`. The `dist` profile supports a separate daemon build in CI. |
 | `deploy.sh` | One command: rebuild → bundle → sign → replace `/Applications/Otto.app` → relaunch → verify. |
 | `prune-target.sh` | Preview older hashed dependency artifacts under `target/*/deps/`; `--apply` opts into eviction. Deploy step 5 invokes it only with `PRUNE=1`. |
 | `dmg.sh` | Package a signed `Otto.app` into a `.dmg`. |

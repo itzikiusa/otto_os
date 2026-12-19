@@ -335,7 +335,7 @@ export class DbAssistStore {
     const aid = this.assistId;
     try {
       const resp = await dbAssistSummary(id, aid);
-      downloadText(resp.markdown, `db-assist-${aid}.md`, 'text/markdown');
+      if (!(await downloadText(resp.markdown, `db-assist-${aid}.md`, 'text/markdown'))) return;
       toasts.success('Summary downloaded');
     } catch (e) {
       toastError('Couldn’t summarize', e);

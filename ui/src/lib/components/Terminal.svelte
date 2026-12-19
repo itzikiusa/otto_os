@@ -2424,7 +2424,7 @@
     // and connect() is deferred until then so the PTY is sized correctly.
 
     // Whatever triggers the copy — the page's own ⌘C, the browser's
-    // right-click ▸ Copy, or the Tauri app's native Edit ▸ Copy — the bytes
+    // right-click ▸ Copy, or the Rune app's native Edit ▸ Copy — the bytes
     // must be the TERMINAL's selection, not whatever the mirrored textarea
     // happens to hold (it can lag a redraw, and xterm trims trailing
     // whitespace differently). Capture phase so this wins over xterm's own

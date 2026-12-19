@@ -26,7 +26,7 @@ entrypoint layer to search first.
 Find the file(s) where execution enters for this story. Common patterns by language:
 
 - **Go**: `router.go`, `handler.go`, `main.go` registrations, `cmd/` packages
-- **Rust**: `main.rs`, `lib.rs`, `routes.rs`, Tauri `#[tauri::command]` handlers
+- **Rust**: `main.rs`, `lib.rs`, `routes.rs`, desktop IPC dispatch in `native/bridge.rs`
 - **TypeScript/JS**: `app.tsx`/`router.tsx`, Next.js `pages/` or `app/`, Express routers
 - **SQL jobs**: `.sql` migration files, ClickHouse materialized view definitions
 
@@ -36,8 +36,8 @@ Use ripgrep / grep to locate them quickly:
 # find HTTP handler registrations
 rg 'route\.|router\.|\.get\(|\.post\(|\.put\(|\.delete\(' --type go -l
 
-# find Tauri command handlers
-rg '#\[tauri::command\]' --type rust -l
+# find desktop command handlers
+rg 'match command.as_str' apps/desktop/src-tauri/src/native/bridge.rs
 
 # find event consumers
 rg 'subscribe\|consume\|on_message\|handle_event' -l

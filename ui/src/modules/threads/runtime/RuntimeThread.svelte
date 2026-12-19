@@ -1,17 +1,19 @@
 <script lang="ts">
+  import type { RuntimeThreadProps } from './runtimeComposerProps';
   // Structured agent runtime thread view shared between Threads and IDE Agent dock.
   import { conversationScope } from '../../../lib/conversationPosition';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { backgroundTasks } from './backgroundTasks';
-  import { setContext, tick, untrack, type Snippet } from 'svelte'; import { usePageActive } from '../../../lib/pageActive.svelte'; const isPageActive = usePageActive();
+  import { setContext, tick, untrack } from 'svelte'; import { usePageActive } from '../../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import { CONV_CTX } from '../../agents/conversation/context'; // ui-guards: allow — shared conversation link context
   import { githubRepoUrl } from '../../agents/conversation/chatMarkdown'; // ui-guards: allow — shared conversation link resolver
   import { flowRunState } from '../flows/flowRunState.svelte';
   import { threadRepos } from '../threadRepos.svelte';
   import { threadsChrome } from '../threadsChrome.svelte';
-  import { announceShown } from '../../../lib/announce.svelte';
+  import RuntimeRecovery from './RuntimeRecovery.svelte';
+  import RuntimeSendError from './RuntimeSendError.svelte';
   import { ApiError, baseUrl } from '../../../lib/api/client';
-  import type { ApprovalDecision, MessageAttachment, PromptDelivery, RuntimeAccessMode, RuntimeDraftContent, TurnItem } from '../../../lib/api/types';
+  import type { ApprovalDecision, MessageAttachment, PromptDelivery, RuntimeAccessMode, RuntimeDraftContent } from '../../../lib/api/types';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
@@ -23,12 +25,11 @@
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { PATH_LINK_CTX } from '../../../lib/pathLinks/open';
   import { personalAgentOf } from '../../../lib/personalAgentBadges';
-  import { harnessLabel, runtimeBaselineCaps, sessionProviderSlug } from '../../../lib/providers';
-  import type { RuntimeComposerTestIds, RuntimeHostCommands } from '../../../lib/runtimeThreadPort';
+  import { harnessLabel, sessionProviderSlug } from '../../../lib/providers';
   import { INTERACTIVE_SLASH_COMMANDS, isImmediateSlashCommand, parseInteractiveSlashInput, type ComposerSlashCommand } from '../../../lib/slashActions';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { now } from '../../../lib/stores/now.svelte';
-  import { acknowledgeComposer, snapshotDraft } from '../../../lib/stores/runtimeDraftPersistence';
+  import { acknowledgeComposer, canRetryDraft, snapshotDraft } from '../../../lib/stores/runtimeDraftPersistence';
   import { composerViewState } from '../../../lib/stores/runtimeDraftCursor';
   import { runtimeDrafts } from '../../../lib/stores/runtimeDrafts.svelte';
   import { ui } from '../../../lib/stores/ui.svelte';
@@ -38,7 +39,8 @@
   import { EmojiAssistView } from '../../../lib/components/emojiAssistLazy.svelte';
   import { sharedAgentTasks } from './agentTasks';
   import { askFromComposer, askTargets } from './askTargets.svelte';
-  import { attachmentSupport, capsOf, takesFile } from './attachmentSupport';
+  import { runtimeModeCommands, sendBlock, targetCaps } from './composerTarget';
+  import RuntimeSendBlock from './RuntimeSendBlock.svelte';
   import { addComposerContext, assembleComposerMessage } from './composerContext';
   import { availableSlash, slashSuggestions } from './hostCommands';
   import RuntimeAccessChip from './RuntimeAccessChip.svelte';
@@ -54,7 +56,7 @@
   import { canSteerTurn, isAltSend, midTurnDelivery, primaryAction } from './composerSend';
   import { threadPrefs } from './threadPrefs.svelte';
   import { recallPrompt, sentPrompts, type HistoryState } from './promptHistory';
-  import { dropAttachments, fileDrop } from './composerDrop';
+  import { addFiles, fileDrop, pasteFiles } from './composerDrop';
   import { OPEN_CHILD_CTX, READ_ONLY_CTX } from './childNav';
   import RuntimeModelControl from './RuntimeModelControl.svelte';
   import { armedSwitchLabel, armSwitch, hasArmedSwitch, switchPromptFields } from './providerSwitch';
@@ -63,9 +65,9 @@
   import RuntimeNextLine from './RuntimeNextLine.svelte';
   import RuntimeBannerStack from './RuntimeBannerStack.svelte';
   import {
-    appendDraftAttachments, buildOptimisticUserMessage, buildRuntimeBanners, collectMessageIds,
+    buildOptimisticUserMessage, buildRuntimeBanners, collectMessageIds,
     composerPlaceholderText, deriveActivePlan, deriveSessionError, handleSlashMenuKey, isPlanToggleKey, mapChildThreadSummaries,
-    pasteDraftAttachments, resolvePromptModelOverride, restoreOptimisticDraft,
+    resolvePromptModelOverride, restoreOptimisticDraft,
     runViewSlash, withOptimisticItem, type OptimisticMessageState,
   } from './runtimeComposer';
   import { buildFailedTurnResendDraft, restoreFailedTurnToDraft, restorePoppedQueuedMessageToDraft } from './runtimeRetryRestore';
@@ -77,7 +79,7 @@
   import RuntimeFreshStop from './RuntimeFreshStop.svelte';
   import { interruptTurn } from './taskStops.svelte';
   import RuntimeHistoryBar, {
-    findApprovalRowIndex, inferMinimapClickTarget, inferMinimapKeyTarget,
+    showRequest, inferMinimapClickTarget, inferMinimapKeyTarget,
   } from './RuntimeHistoryBar.svelte';
   import RuntimeLinkedThreads from './RuntimeLinkedThreads.svelte';
   import RuntimeGoal from './RuntimeGoal.svelte';
@@ -87,6 +89,7 @@
   import { linkedChildren } from './council';
   import { secretRequests } from '../../../lib/stores/secretRequests.svelte';
   import { confirmsEffort, runtimeThreads } from './runtimeThreads.svelte';
+  import { reviewNotes } from './reviewNotes.svelte';
   import RuntimeTimelineRows from './RuntimeTimelineRows.svelte';
   import RuntimeTurnStatus from './RuntimeTurnStatus.svelte';
   import RuntimeUiControl from './RuntimeUiControl.svelte';
@@ -102,48 +105,19 @@
   const FlowStoryView = lazyComponent(() => import('../flows/FlowStory.svelte'));
   const RuntimeQuestions = lazyComponent(() => import('./RuntimeQuestions.svelte'));
 
-  interface Props {
-    sessionId: string;
-    focused: boolean;
-    onswitch?: (id: string) => void;
-    /** Opt-in host handler for clicking a sub-thread card inside an embed (stays in-pane; never opens Threads). */
-    onopenchild?: (id: string) => void;
-    agentChat?: string;
-    hostCommands?: RuntimeHostCommands;
-    compact?: boolean;
-    /** No composer: another feature drives this thread (its cards stay answerable). */
-    readOnly?: boolean;
-    accessModeOverride?: RuntimeAccessMode | null;
-    onaccessmodechange?: (mode: RuntimeAccessMode) => void;
-    fallbackCwd?: string | null;
-    hasExternalContext?: boolean;
-    /** `fresh`: this send starts a fresh conversation (an embed re-adds its context). */
-    transformOutgoingText?: (text: string, fresh?: boolean) => string;
-    transformRestoredQueuedText?: (text: string) => string;
-    onExternalContextConsumed?: () => void;
-    onopenpath?: (path: string, line?: number) => void;
-    formatAssistantText?: (item: Extract<TurnItem, { type: 'assistant_message' }>) => string;
-    assistantFooter?: Snippet<[Extract<TurnItem, { type: 'assistant_message' }>]>;
-    composerTopSlot?: Snippet<[{ focusComposer: () => void }]>;
-    contextItems?: (focus: () => void) => import('../../../lib/contextmenu.svelte').MenuItem[];
-    composerFootLeadSlot?: Snippet<[{ focusComposer: () => void }]>;
-    testIds?: RuntimeComposerTestIds;
-  }
-
   let {
     sessionId, focused, onswitch, onopenchild, agentChat, hostCommands, compact = false, readOnly = false, accessModeOverride = null,
     onaccessmodechange, fallbackCwd = null, hasExternalContext = false, transformOutgoingText,
     transformRestoredQueuedText, onExternalContextConsumed, onopenpath, formatAssistantText,
     assistantFooter, composerTopSlot, composerFootLeadSlot, contextItems, testIds,
-  }: Props = $props();
+  }: RuntimeThreadProps = $props();
 
   const ownerId = untrack(() => sessionId);
   const draft = untrack(() => runtimeDrafts.for(ownerId));
+  $effect(() => { if (draft.recovered && !draft.sending && !draft.reopening) reviewNotes.reconcile(ownerId, draft.context); });
   const agentChatId = $derived(personalAgentOf(runtimeThreads.get(sessionId)?.meta));
-
   $effect(() => { const id = sessionId; return untrack(() => runtimeViews.open(id, { measure: true })); });
   $effect(() => { const id = sessionId; if (!isPageActive()) return untrack(() => runtimeViews.holdHidden(id)); });
-
   const session = $derived(runtimeThreads.get(sessionId));
   const effectiveCwd = $derived(session?.cwd ?? fallbackCwd ?? null);
   const issueBase = $derived(githubRepoUrl(threadRepos.repoFor(effectiveCwd, session?.workspace_id)?.remote_url));
@@ -257,16 +231,24 @@
   const defaultAccess = $derived(threadAccessDefault.skipPermissions ? 'full-access' : 'approval-required');
   $effect(() => threadAccessDefault.ensure());
   const pickAccess = (m: RuntimeAccessMode): void => { draft.pickedMode = m; onaccessmodechange?.(m); };
-  // What the agent takes, as the daemon reports it (live first).
-  const caps = $derived(capsOf(p?.session?.capabilities ?? session?.capabilities, runtimeBaselineCaps(provider, auth.meta)));
-  $effect(() => { if (p?.session?.capabilities && confirmsEffort(session?.provider) && !switchArmed && draft.effort && !caps.efforts?.includes(draft.effort)) draft.effort = null; });
-  const canSteer = $derived(canSteerTurn(!!caps.steer, session?.provider, ownTurn));
-  const canImages = $derived(attachmentSupport(caps).images);
-  const planOn = $derived(!!caps.plan && !!runtimeThreads.planIds[ownerId]); // every prompt, until turned off
-  const canFiles = $derived(attachmentSupport(caps).files);
-  const takes = (f: File): boolean => takesFile(caps, f);
-  /** "Stop background work and start fresh": `next` = the next fresh send asks the daemon to
-   *  stop it first; `tried` = it was asked and still refused (an older daemon) — the reason shows. */
+  const nextProvider = $derived(switchInfo?.targetProvider ?? provider);
+  const nextAgent = $derived(harnessLabel(nextProvider));
+  const caps = $derived(targetCaps(nextProvider, switchArmed, p?.session, session, auth.meta));
+  $effect(() => { if (p?.session?.capabilities && confirmsEffort(session?.provider) && !switchArmed && !draft.sending && draft.effort && !caps.efforts?.includes(draft.effort)) draft.effort = null; });
+  const canSteer = $derived(!switchArmed && canSteerTurn(!!caps.steer, session?.provider, ownTurn));
+  const canImages = $derived(caps.images);
+  const canFiles = $derived(caps.files);
+  const planOn = $derived(draft.plan);
+  const delegating = $derived(askTargets.for(ownerId).length > 0);
+  const conflict = $derived(switchArmed && draft.freshContext);
+  const blocked = $derived(conflict ? 'Switching agents shares recent messages. Cancel the switch to start fresh, or keep the history.'
+    : delegating && (switchArmed || draft.freshContext) ? 'Remove the agent mentions or cancel the change to this thread before delegating.'
+    : sendBlock(delegating ? 'Delegation' : nextAgent, delegating ? { ...caps, plan: false, files: false } : caps, planOn, draft.images));
+  let recovery = $state<ReturnType<typeof RuntimeRecovery>>();
+  const ready = $derived(!!p && !agentChat && !readOnly && !running && draft.recovered && !draft.restoringTurn && !draft.reopening && !delegating && !switchArmed && !draft.freshContext);
+  const recover = $derived(ready ? () => recovery?.open() : undefined);
+  const canPickAccess = $derived(!agentChat && !session?.meta?.read_only && (!accessModeOverride || !!onaccessmodechange));
+  /** Only the next fresh send may stop background work, never an automatic retry. */
   let freshStopBg = $state<'' | 'next' | 'tried'>('');
 
   $effect(() => {
@@ -291,6 +273,7 @@
     try {
       const resp = await runtimeThreads.prompt(ownerId, {
           text: finalPrompt,
+          ...(sent.plan ? { plan: true } : {}),
           ...(modelOverride !== undefined ? { model: modelOverride } : {}),
           ...(sent.effort != null ? { effort: sent.effort } : {}),
           ...(pics.length ? { images: pics.map(({ name, mime, data_base64 }) => ({ ...(name ? { name } : {}), mime, data_base64 })) } : {}),
@@ -304,8 +287,15 @@
       if (delivery === 'steer' && resp.queued_id) toasts.info('Queued instead', 'The agent couldn’t take it mid-turn; it goes when this turn ends.');
       if (resp.queued_id && typeof optimisticMessage !== 'undefined') optimisticMessage = null;
       if (!runtimeDrafts.owns(ownerId, draft)) return;
+      if (source !== 'history' && sent.context.some(c => c.id.startsWith('notes:'))) reviewNotes.accepted(ownerId, sent.context);
       if (source !== 'history') acknowledgeComposer(draft, sent);
-      if (source !== 'history' && sent.effort != null && draft.effort === sent.effort && !(typeof switchArmed === 'boolean' ? switchArmed : Boolean(draft.provider || draft.accountId != null)) && !resp.queued_id && confirmsEffort(session?.provider)) draft.effort = null;
+      // The session now owns these picks. Retaining them on the draft
+      // masks a refusal or reset, and silently replays it on every turn.
+      if (source !== 'history' && !draft.provider && draft.accountId == null) {
+        if (draft.model === sent.model) draft.model = undefined;
+        if (draft.effort === sent.effort) draft.effort = null;
+        if (draft.pickedMode === sent.access_mode) draft.pickedMode = null;
+      }
       if (usedExternal && typeof onExternalContextConsumed === 'function' && build() === finalPrompt) onExternalContextConsumed();
       draft.flushSave();
       draft.startError = null;
@@ -332,20 +322,27 @@
     if (draft.sending || draft.restoringTurn || draft.reopening || draft.recovered === false || !runtimeDrafts.owns(ownerId, draft)) return;
     draft.sending = true;
     try {
-      const sent = await buildFailedTurnResendDraft({ sessionId, draft, text: t, attachments: atts });
+      const sent = await buildFailedTurnResendDraft({ sessionId, draft, text: t, attachments: atts, plan: turn?.input?.plan });
       if (!runtimeDrafts.owns(ownerId, draft) || !(await reopen())) return;
       await send(t, undefined, sent, false, 'history');
     } catch (e) { toastError('Couldn’t resend message', e); }
     finally { draft.sending = false; }
   }
 
+  function canResend(f: NonNullable<typeof failedSend>): boolean {
+    if (!canRetryDraft(draft, f)) return false;
+    if (f.source !== 'composer') return true;
+    // IDE chips live outside the draft. Never replay a removed selection.
+    const text = assembleComposerMessage(f.text, f.sent.context);
+    return (transformOutgoingText?.(text, f.sent.fresh_context) ?? text) === f.finalPrompt;
+  }
   function resend(): void {
     const f = failedSend;
-    if (!f || draft.sending || !runtimeDrafts.owns(ownerId, draft) || draft.recovered === false) return;
+    if (!f || draft.sending || draft.pendingAttachments || draft.restoringTurn || draft.reopening ||
+        !runtimeDrafts.owns(ownerId, draft) || draft.recovered === false || !canResend(f)) return;
     failedSend = null;
     // A fresh acknowledgement removes the restored copy exactly once per attempt.
-    const sent = { ...f.sent };
-    const source = draft.text === f.restored ? f.source : 'history';
+    const sent = { ...f.sent }, source = f.source;
     if (source === 'composer') {
       acknowledgeComposer(draft, sent);
       if (sent.text && draft.text.startsWith(sent.text + '\n')) draft.text = draft.text.slice(sent.text.length + 1);
@@ -365,19 +362,31 @@
   }
 
   let modelControl = $state<ReturnType<typeof RuntimeModelControl>>();
+  let plus = $state<ReturnType<typeof RuntimeComposerPlus>>();
+  let workspacePicker = $state<ReturnType<typeof RuntimeContextChips>>();
   function submit(chosen?: PromptDelivery): void {
     let t = draft.text.trim();
     const extCtx = typeof hasExternalContext !== 'undefined' && Boolean(hasExternalContext);
     if ((!t && !draft.images.length && !draft.context.length && !extCtx) || draft.pendingAttachments || draft.restoringTurn || draft.reopening || draft.sending || draft.recovered === false) return;
+    if (typeof workspacePicker !== 'undefined' && workspacePicker?.choose(draft.text)) return;
     const intent = parseInteractiveSlashInput(t);
     if (intent?.kind === 'send-prompt') t = intent.prompt;
-    else if (intent && ['open-model-picker', 'open-effort-picker', 'set-model', 'set-effort'].includes(intent.kind) && modelControl) {
+    else if (!agentChat && intent?.kind === 'set-mode' && (intent.mode === 'plan' || /^\/code(?:\s|$)/i.test(t))) {
+      draft.plan = intent.mode === 'plan';
+      draft.text = t = intent.prompt ?? '';
+      if (!t) return;
+    } else if (canPickAccess && (intent?.kind === 'open-mode-picker' || intent?.kind === 'set-mode')) {
+      draft.text = '';
+      plus?.chooseAccess();
+      return;
+    } else if (intent && ['open-model-picker', 'open-effort-picker', 'set-model', 'set-effort'].includes(intent.kind) && modelControl) {
       void modelControl.command(intent);
       return;
     } else if (intent && runViewSlash(intent, sessionId, hostCommands)) {
       draft.text = '';
       return;
     }
+    if (blocked) return;
     if (!t && extCtx) t = 'Inspect the attached context and propose improvements.';
     if (typeof failedSend !== 'undefined') failedSend = null;
     const assembled = assembleComposerMessage(t, draft.context);
@@ -386,7 +395,8 @@
     const finalPrompt = build();
     if (askTargets.for(ownerId).length) {
       const effectiveAccess = (typeof accessModeOverride !== 'undefined' && accessModeOverride) || draft.pickedMode;
-      return void askFromComposer(ownerId, draft, finalPrompt, effectiveAccess, extCtx ? () => { if (build() === finalPrompt) onExternalContextConsumed?.(); } : undefined);
+      const submitted = draft.context;
+      return void askFromComposer(ownerId, draft, finalPrompt, effectiveAccess, () => { if (submitted.some(c => c.id.startsWith('notes:'))) reviewNotes.accepted(ownerId, submitted); if (extCtx && build() === finalPrompt) onExternalContextConsumed?.(); });
     }
     const submitted = snapshotDraft(draft);
     // A provider or account switch is a fresh start on another target: never queued.
@@ -414,7 +424,7 @@
   }
 
   const NO_COMMANDS: never[] = [];
-  const SLASH = $derived(availableSlash(INTERACTIVE_SLASH_COMMANDS, hostCommands, !agentChat, !!caps.efforts?.length));
+  const SLASH = $derived(availableSlash(runtimeModeCommands(INTERACTIVE_SLASH_COMMANDS, !!caps.plan, canPickAccess), hostCommands, !agentChat, !!caps.efforts?.length, !agentChat));
   const popId = $props.id();
   let cmdIdx = $state(0);
   let cmdDismissed = $state(false);
@@ -422,7 +432,7 @@
   const canSendOrQueue = $derived(hasDraftText || draft.images.length > 0 || draft.context.length > 0 || hasExternalContext);
   const composerStateArg = $derived({ key: `rt:${runtimeDrafts.epoch}:${readingScope}:${ownerId}`, hasText: draft.text.length > 0 });
   // Otto's view commands, then the agent's own (`commands.updated`, hostCommands.ts).
-  const suggestions = $derived(cmdDismissed ? [] : slashSuggestions(draft.text, SLASH, p?.commands ?? NO_COMMANDS, agentName, hostCommands));
+  const suggestions = $derived(cmdDismissed ? [] : slashSuggestions(draft.text, SLASH, switchArmed ? NO_COMMANDS : p?.commands ?? NO_COMMANDS, agentName, hostCommands));
   $effect(() => {
     void suggestions.length;
     if (untrack(() => cmdIdx) !== 0) cmdIdx = 0;
@@ -475,7 +485,7 @@
   const history: HistoryState = { at: null, shown: '' }; // ↑ / ↓ sent prompts (promptHistory.ts)
   function onKeydown(e: KeyboardEvent): void {
     if (e.isComposing || e.keyCode === 229 || askEl?.onKey(e) || emojiEl?.onKey(e)) return;
-    if (caps.plan && !suggestions.length && isPlanToggleKey(e)) return void (e.preventDefault(), (runtimeThreads.planIds[ownerId] = !planOn));
+    if (caps.plan && !suggestions.length && isPlanToggleKey(e)) return void (e.preventDefault(), (draft.plan = !planOn));
     if (handleSlashMenuKey(e, suggestions, cmdIdx, (i) => (cmdIdx = i), () => (cmdDismissed = true), acceptCmd)) return;
     if (dockEl?.onKey(e, !canSendOrQueue)) return;
     if (!ui.overlayOpen && composerStopKey(e, { running, composerEmpty: !canSendOrQueue, now: performance.now() }, escState)) {
@@ -496,6 +506,9 @@
   }
 
   const focusComposer = (): void => { composerEl?.focus({ preventScroll: true }); };
+  const restore = (text: string, attachments?: readonly MessageAttachment[], plan = !!turn?.input?.plan): void => {
+    void restoreFailedTurnToDraft({ sessionId, draft, text, attachments, plan, transformText: transformRestoredQueuedText, focusComposer });
+  };
   /** ⌘. stops the turn; ⌘↓ jumps to the latest message from anywhere in this pane. */
   function onWindowKey(e: KeyboardEvent): void {
     const pane = paneEl;
@@ -510,24 +523,10 @@
     }
     if (!readOnly && running && isStopChord(e)) { e.preventDefault(); void stop(); }
   }
-  /** Show a visible request in place. Unpin only when we have to move to it. */
-  function jumpTo(requestId: string): void {
-    const selector = `[data-testid="runtime-approval-${CSS.escape(requestId)}"]`;
-    const row = scroller?.querySelector<HTMLElement>(selector);
-    if (row && scroller) {
-      const view = scroller.getBoundingClientRect();
-      const rect = row.getBoundingClientRect();
-      if (rect.height > 0 && rect.top >= view.top && rect.bottom <= view.bottom) {
-        row.querySelector('button')?.focus({ preventScroll: true });
-        return;
-      }
-    }
-    const idx = findApprovalRowIndex(rows, requestId);
-    if (idx < 0) return;
+  const jumpTo = (requestId: string): void => showRequest(scroller, rows, requestId, (idx) => {
     followRef?.releaseBottom();
     reading.center(idx);
-    void tick().then(() => scroller?.querySelector(selector)?.scrollIntoView({ block: 'center' }));
-  }
+  });
   let compactDestroyed = false;
   $effect(() => () => { compactDestroyed = true; });
   function handleCompact(cmd: string): void {
@@ -553,7 +552,7 @@
 </script>
 
 <svelte:window onkeydowncapture={onWindowKey} onclickcapture={captureMinimapTarget} />
-<section class="rt runtime-conversation" class:compact bind:this={paneEl} aria-label="Conversation" data-testid="runtime-thread-{sessionId}" use:fileDrop={{ box: () => composerBoxEl, onfiles: (f) => { if (!readOnly) dropAttachments(ownerId, draft, f, caps, agentName); } }}>
+<section class="rt runtime-conversation" class:compact bind:this={paneEl} aria-label="Conversation" data-testid="runtime-thread-{sessionId}" use:fileDrop={{ box: () => composerBoxEl, onfiles: (f) => { if (!readOnly) void addFiles(ownerId, draft, f, caps, nextAgent); } }}>
   {#if p?.thread?.goal}
     <RuntimeGoal goal={p.thread.goal} provider={agentName} {plan} waiting={attentionPillText(attention)} />
   {/if}
@@ -582,7 +581,7 @@
               <RuntimeTimelineRows
                 {sessionId} {readingScope} projection={p} rows={visibleRows} liveItems={runtimeViews.liveItems.get(sessionId)} {isFlowSession} {agentName} {agentChatId} cwd={effectiveCwd}
                 workspaceId={session?.workspace_id} onrespond={respond} hideItemId={failedError?.id ?? null}
-                onedituser={closed || readOnly ? undefined : (m) => void restoreFailedTurnToDraft({ sessionId, draft, text: m.text, attachments: m.attachments, transformText: transformRestoredQueuedText, focusComposer })}
+                onedituser={closed || readOnly ? undefined : (m) => restore(m.text, m.attachments, !!p?.turns.find(t => t.id === m.turn_id)?.input?.plan)}
                 {onopenpath} onopendiff={hostCommands?.openDiff ? (path) => hostCommands.openDiff!(sessionId, path) : undefined}
                 {formatAssistantText} {assistantFooter}
               />
@@ -596,9 +595,7 @@
             {/if}
           {/if}
           <RuntimeTurnStatus
-            projection={p}
-            {workingFor}
-            {ownTurn}
+            projection={p} {workingFor} {ownTurn}
             background={closed ? [] : background}
             {sessionId}
             {outcome}
@@ -606,8 +603,8 @@
             {agentName}
             revive={failedQuiet && !draft.reopening && !readOnly ? () => void reopen() : undefined}
             disabled={closed || readOnly || draft.recovered === false || draft.reopening || !!draft.restoringTurn}
-            onedit={(t, atts) => void restoreFailedTurnToDraft({ sessionId, draft, text: t, attachments: atts, transformText: transformRestoredQueuedText, focusComposer })}
-            onresend={resendHistory}
+            onedit={restore} onrecover={recover}
+            onresend={switchArmed || draft.freshContext || delegating || blocked ? undefined : resendHistory}
           />
         </LoadState>
       </div>
@@ -618,18 +615,17 @@
   {#if MinimapView.component}<MinimapView.component {sessionId} {focused} items={p?.items ?? []} turns={p?.turns ?? []} {messageIds} {scroller} {paneEl} onexpand={expandForMinimap} />{/if}
   <RuntimeStreamTools root={streamEl} {rows} rowCap={visibleRows.length} reveal={reading.revealSearchHit} bind:text={draft.text} composer={composerEl} />
 
+  <RuntimeRecovery bind:this={recovery} {sessionId} {draft} projection={p} agent={agentName} {ready}
+    onrestore={failure && (outcome?.retryText || outcome?.retryAttachments?.length) ? () => restore(outcome?.retryText ?? '', outcome?.retryAttachments) : undefined}
+    onprepared={() => { failedSend = null; focusComposer(); }} />
   <div class="rt-dock">
-    <RuntimeBannerStack blocks={banners} limit={failure?.cause === 'usage_limit' ? { sessionId, provider, detail: failure.detail, completedAt: turn?.completed_at, draft, onfocus: focusComposer, retryText: outcome?.retryText ?? '', retryAttachments: outcome?.retryAttachments } : null}>
+    <RuntimeBannerStack blocks={banners} limit={failure?.cause === 'usage_limit' ? { sessionId, provider, detail: failure.detail, completedAt: turn?.completed_at, draft, onfocus: focusComposer, retryText: outcome?.retryText ?? '', retryPlan: turn?.input?.plan, retryAttachments: outcome?.retryAttachments } : null}>
       {#snippet block(key: string)}
         {#if key === 'error' && sessionError}
-          <div class="rt-banner" dir="auto" use:announceShown={{ text: sessionError, assertive: true }}>
-            <Icon name="warning" size={13} /><span class="rt-banner-text">{sessionError}</span>
-            {#if failedSend && !draft.sending}
-              <button type="button" class="btn small ghost" onclick={resend}>Resend</button>
-            {:else if draft.startError && canSendOrQueue && !draft.sending && !draft.reopening}
-              <button type="button" class="btn small ghost" onclick={() => submit()}>Resend</button>
-            {/if}
-          </div>
+          <RuntimeSendError message={sessionError} agent={agentName} onrecover={recover}
+            onretry={readOnly || blocked || draft.sending || draft.reopening || draft.pendingAttachments || draft.restoringTurn ? undefined
+              : failedSend ? !switchArmed && !draft.freshContext && !delegating && canResend(failedSend) ? resend : undefined
+              : draft.startError && canSendOrQueue ? () => submit() : undefined} />
           <RuntimeFreshStop show={draft.freshContext && background.some((b) => b.stopId) && freshStopBg === ''} count={background.length} onstop={() => { freshStopBg = 'next'; submit(); }} />
         {:else if key === 'ui'}
           <RuntimeUiControl {sessionId} />
@@ -639,21 +635,16 @@
           <RuntimePlan {plan} />
         {:else if key === 'queue'}
           <RuntimeQueueBar
-            {sessionId}
-            {background}
+            {sessionId} {background}
             onshowtasks={hostCommands?.showTasks ? () => hostCommands.showTasks!(sessionId) : undefined}
             queued={p?.queued ?? []}
-            {running}
-            {canSteer}
-            {closed}
+            {running} {canSteer} {closed}
             dormant={dormant && !isFlowRoot && !failedQuiet}
             reopening={draft.reopening}
             onreopen={() => void reopen()}
             waiting={attention.length > 0}
-            onedit={(text, restoredAtts, editedSessionId, settings) => {
-              if (settings?.plan !== undefined) runtimeThreads.planIds[editedSessionId] = settings.plan;
-              restorePoppedQueuedMessageToDraft({ activeSessionId: sessionId, editedSessionId, text, restoredAtts, settings, transformText: transformRestoredQueuedText, focusComposer });
-            }}
+            onedit={(text, restoredAtts, editedSessionId, settings) => restorePoppedQueuedMessageToDraft({
+              activeSessionId: sessionId, editedSessionId, text, restoredAtts, settings, transformText: transformRestoredQueuedText, focusComposer })}
           />
         {:else if (key === 'switch' && switchInfo) || key === 'fresh'}
           <RuntimeNextLine provider={key === 'switch' ? switchInfo!.parent : null} accountLabel={key === 'switch' ? switchInfo!.accountLabel : null} oncancel={() => { if (key === 'switch') armSwitch(draft, provider, provider, { homeAccountId, toAccountId: homeAccountId }); else draft.freshContext = false; focusComposer(); }} />
@@ -685,7 +676,11 @@
         <StageSlashView.component id={popId} items={suggestions} active={cmdIdx} onaccept={acceptCmd} onhover={(i) => (cmdIdx = i)} />
       {/if}
       {#if EmojiAssistView.component}<EmojiAssistView.component bind:this={emojiEl} textareaEl={composerEl} onaria={(s) => (emojiAria = s)} />{/if}
-      <RuntimeContextChips context={draft.context} onremove={(id) => { draft.context = draft.context.filter((c) => c.id !== id); }} onfocus={focusComposer} />
+      <RuntimeContextChips bind:this={workspacePicker} workspaceId={agentChat ? undefined : session?.workspace_id} {sessionId} owner={ownerId} cwd={effectiveCwd}
+        onpick={(item, change) => {
+          if (change && draft.text === change.from) draft.text = change.to;
+          draft.context = addComposerContext(draft.context, item);
+        }} context={draft.context} onremove={(id) => { draft.context = draft.context.filter((c) => c.id !== id); }} onfocus={focusComposer} />
       <RuntimeAskAgent
         bind:this={askEl}
         part="chips"
@@ -720,28 +715,35 @@
         aria-activedescendant={mentionAria.activeId ?? emojiAria.activeId ?? (suggestions.length > 0 && suggestions[cmdIdx] ? `${popId}-opt-${cmdIdx}` : undefined)}
         data-testid={testIds?.composer ?? 'runtime-composer'}
         onkeydown={onKeydown}
-        onpaste={(e) => pasteDraftAttachments(e, canImages, ownerId, draft, takes)}
+        onpaste={(e) => pasteFiles(e, ownerId, draft, caps, nextAgent)}
       ></textarea>
       {#if draft.images.length > 0}
         <RuntimeComposerImages images={draft.images} onremove={(i) => (draft.images = draft.images.filter((_, j) => j !== i))} />
       {/if}
+      {#if blocked}
+        <RuntimeSendBlock message={blocked}
+          onhistory={conflict ? () => { draft.freshContext = false; focusComposer(); } : undefined}
+          onleave={planOn && (!caps.plan || delegating) ? () => { draft.plan = false; focusComposer(); } : undefined} />
+      {/if}
       <div class="rt-foot">
         {#if composerFootLeadSlot}{@render composerFootLeadSlot({ focusComposer })}{/if}
         <RuntimeComposerPlus
+          bind:this={plus} onrecover={recover}
           extraItems={contextItems ? () => contextItems?.(focusComposer) ?? [] : undefined}
-          {canImages} {canFiles} canPlan={!!caps.plan && !!session && !agentChat} {planOn}
-          access={agentChat || session?.meta?.read_only ? null : accessMode} agent={harnessLabel(provider)}
+          oncontext={!agentChat && session?.workspace_id ? () => { workspacePicker?.choose(); } : undefined}
+          {canImages} {canFiles} canPlan={!!caps.plan && !!session && !agentChat && !delegating} {planOn}
+          access={canPickAccess ? accessMode : null} agent={nextAgent}
           cwd={effectiveCwd ?? 'this folder'} disabled={draft.reopening || closed} attachTestId={testIds?.attach ?? 'runtime-attach'}
-          onfiles={(f) => void appendDraftAttachments(ownerId, draft, f, takes)}
+          onfiles={(f) => void addFiles(ownerId, draft, f, caps, nextAgent)}
           onemoji={() => void emojiEl?.openPicker()}
           onmention={() => { composerEl?.focus(); composerEl?.setRangeText('@', composerEl.selectionStart, composerEl.selectionEnd, 'end'); composerEl?.dispatchEvent(new Event('input', { bubbles: true })); }}
-          onplan={(on) => (runtimeThreads.planIds[ownerId] = on)} onaccess={pickAccess}
+          onplan={(on) => (draft.plan = on)} onaccess={pickAccess}
         />
         {#if !agentChat}<RuntimeAskAgent part="button" {sessionId} {provider} access={accessMode} disabled={closed || !session} />{/if}
         <RuntimeDraftStatus {draft} onrefocus={focusComposer} />
-        {#if planOn}<RuntimePlanToggle id={ownerId} on={planOn} disabled={closed || !session} />{/if}
+        {#if planOn && caps.plan}<RuntimePlanToggle id={ownerId} on={planOn} disabled={closed || !session} />{/if}
         {#if !agentChat && (session?.meta?.read_only || accessModeOverride || accessMode !== defaultAccess || accessMode === 'full-access')}
-          <RuntimeAccessChip readOnly={!!session?.meta?.read_only} mode={accessMode} agent={harnessLabel(provider)} cwd={effectiveCwd ?? 'this folder'} disabled={closed || !session} onpick={pickAccess} />
+          <RuntimeAccessChip readOnly={!!session?.meta?.read_only} mode={accessMode} agent={nextAgent} cwd={effectiveCwd ?? 'this folder'} disabled={closed || !session || !canPickAccess} onpick={pickAccess} />
         {/if}
         <span class="rt-grow"></span>
         {#if !agentChat}<RuntimeModelControl bind:this={modelControl} {provider} {session} {ownerId} efforts={caps.efforts ?? []} disabled={closed || !session} testId={testIds?.model ?? 'runtime-model'} oncompact={handleCompact} />{/if}
@@ -749,7 +751,7 @@
           action={canSendOrQueue && (draft.freshContext || switchArmed) ? 'send' : primaryAction({ running, canSend: canSendOrQueue || draft.sending, pref: threadPrefs.midTurn, canSteer })}
           pending={draft.sending}
           {canSteer} agent={agentName} {running}
-          sendDisabled={!draft.recovered || draft.reopening || draft.sending || !!draft.pendingAttachments || !!draft.restoringTurn || !canSendOrQueue}
+          sendDisabled={!!blocked || !draft.recovered || draft.reopening || draft.sending || !!draft.pendingAttachments || !!draft.restoringTurn || !canSendOrQueue}
           stopping={draft.stopping} waiting={attention.length > 0}
           stopTestId={testIds?.stop ?? 'runtime-stop'} sendTestId={testIds?.send ?? 'runtime-send'}
           onstop={() => void stop()} onsend={() => submit(midTurn(false))} onalt={() => submit(midTurn(true))}
@@ -771,8 +773,6 @@
   .rt.compact .rt-dock { padding-block-end: 8px; }
   .rt-col { display: flow-root; padding-block: 16px 24px; }
   .rt-dock { display: flex; flex-direction: column; gap: 6px; padding-block: 0 12px; }
-  .rt-banner { display: flex; align-items: center; gap: 6px; margin: 0; padding: 6px 10px; border-radius: var(--radius-m); background: var(--danger-soft); color: var(--danger); font-size: var(--fs-s); overflow-wrap: anywhere; }
-  .rt-banner-text { flex: 1; min-inline-size: 0; }
   .rt-newer { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px; padding-block: 12px 4px; }
   .rt-newer-meta { font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; }
   .rt-composer { position: relative; display: flex; flex-direction: column; gap: var(--sp-3); padding-block: var(--sp-4) var(--sp-3); padding-inline: var(--sp-5) var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-l); background: var(--surface); box-shadow: var(--shadow-card); flex-shrink: 0; }

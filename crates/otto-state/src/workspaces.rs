@@ -423,6 +423,7 @@ impl WorkspacesRepo {
             "decisions_md",
             "references",
             "artifacts",
+            "thread_context_providers",
         ]
         .iter()
         .any(|key| fields.contains_key(*key));
@@ -430,6 +431,18 @@ impl WorkspacesRepo {
             return Err(Error::Invalid(
                 "context_version is required when editing workspace knowledge".into(),
             ));
+        }
+        if let Some(providers) = &req.thread_context_providers {
+            if providers.len() > 2
+                || providers
+                    .iter()
+                    .any(|p| !matches!(p.as_str(), "gemini" | "muse"))
+                || (providers.len() == 2 && providers[0] == providers[1])
+            {
+                return Err(Error::Invalid(
+                    "thread_context_providers accepts gemini and muse at most once each".into(),
+                ));
+            }
         }
         for _ in 0..8 {
             let old: String =

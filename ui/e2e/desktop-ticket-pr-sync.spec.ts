@@ -3,7 +3,7 @@
 // silently replace it, and the link survives reload as "in progress" (never
 // resolved) because the PR's real state is unknown here. The PR is a local
 // reference ("local-fixture"); no forge, Jira or remote is contacted.
-import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import { expect, test, type Page, type TestInfo } from './productTest';
 import { writeFileSync } from 'node:fs';
 import { apiCtx, seedWorkspace } from './seed';
 import { createProject, report, saveReport } from './securityReviewFixture';

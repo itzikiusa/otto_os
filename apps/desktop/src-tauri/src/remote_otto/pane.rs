@@ -1,7 +1,9 @@
 //! The remote web client owns its own connection and workspace. The local
 //! app controls only its rectangle and lifetime, never remote page content.
 use super::*;
-use tauri::{LogicalPosition, LogicalSize, Manager, Rect, Webview, WebviewBuilder};
+use crate::native::{
+    Document, LogicalPosition, LogicalSize, Rect, Webview, WebviewBuilder, Window,
+};
 
 #[derive(serde::Deserialize)]
 pub struct Bounds {
@@ -64,10 +66,20 @@ fn child(host: &Webview, instance: &str) -> Result<Option<Webview>, String> {
     Ok(target)
 }
 
-#[tauri::command]
+/// A paired computer selection is ephemeral. A new workspace document has
+/// neither its instance UUID nor a component that could ever close its view.
+pub(crate) fn close_for_document(host: &Window) {
+    let prefix = format!("remote-otto-{}-", host.label());
+    for (name, view) in crate::native::app().webviews() {
+        if name.starts_with(&prefix) && &view.window() == host {
+            let _ = view.close();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn open_remote_pane(
-    webview: Webview,
+    caller: Document,
     origin: String,
     fingerprint: String,
     profile: Option<String>,
@@ -75,8 +87,8 @@ pub async fn open_remote_pane(
     bounds: Bounds,
     instance: String,
 ) -> Result<(), String> {
-    validate_caller(&webview)?;
-    let name = label(webview.label(), &instance)?;
+    validate_caller(&caller.view)?;
+    let name = label(caller.view.label(), &instance)?;
     let (url, pin) = pairing(&origin, &fingerprint)?;
     let store = profile_id(&url, &pin, profile.as_deref())?;
     let url = pane_url(url, mode);
@@ -87,19 +99,18 @@ pub async fn open_remote_pane(
         .to_owned();
     let port = url.port_or_known_default().ok_or(PREPARE)?;
     let rect = bounds.rect()?;
-    install_delegate(&webview).await?;
+    install_delegate(&caller.view).await?;
     let navigation = url.clone();
     let page = url.clone();
     let (done, loaded) = oneshot::channel();
     let done = Mutex::new(Some(done));
     let blank = Url::parse("about:blank").map_err(|_| PREPARE)?;
     let builder = WebviewBuilder::new(name, WebviewUrl::External(blank))
-        .disable_drag_drop_handler()
         .on_new_window(|_, _| NewWindowResponse::Deny)
-        .on_download(|_, _| false)
+        .deny_downloads()
         .on_navigation(move |next| allowed(&navigation, next))
-        .on_page_load(move |_, payload| {
-            if connection::committed(&page, payload.url(), payload.event()) {
+        .on_page_load(move |event, url| {
+            if connection::committed(&page, url, event) {
                 if let Some(tx) = done.lock().unwrap_or_else(|p| p.into_inner()).take() {
                     let _ = tx.send(());
                 }
@@ -109,9 +120,8 @@ pub async fn open_remote_pane(
         Some(id) => builder.profile_identifier(id),
         None => builder.incognito(true),
     };
-    let view = webview
-        .window()
-        .add_child(builder, rect.position, rect.size)
+    let view = caller
+        .with_window(|host| host.add_child(builder, rect.position, rect.size))
         .map_err(|_| PREPARE)?;
     let result: Result<(), &str> = async {
         view.hide().map_err(|_| PREPARE)?;
@@ -136,7 +146,7 @@ pub async fn open_remote_pane(
         ready.await.map_err(|_| PREPARE)?.ok_or(PREPARE)?;
         view.navigate(url).map_err(|_| UNREACHABLE)?;
         connection::wait(verified, loaded).await?;
-        view.show().map_err(|_| PREPARE)?;
+        caller.with_window(|_| view.show()).map_err(|_| PREPARE)?;
         Ok(())
     }
     .await;
@@ -146,7 +156,6 @@ pub async fn open_remote_pane(
     result.map_err(String::from)
 }
 
-#[tauri::command]
 pub async fn update_remote_pane(
     webview: Webview,
     instance: String,
@@ -162,7 +171,6 @@ pub async fn update_remote_pane(
     }
 }
 
-#[tauri::command]
 pub async fn close_remote_pane(webview: Webview, instance: String) -> Result<(), String> {
     if let Some(view) = child(&webview, &instance)? {
         let _ = view.hide();

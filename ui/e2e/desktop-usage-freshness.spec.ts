@@ -29,8 +29,8 @@ test('phone keeps a scrolled model, period and CSV consistent through a failed s
   await held.pending;
   await expect(period(30)).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByTestId('usage-scope-status')).toContainText('loading');
-  await held.fail(503, 'Weekly summary unavailable');
   const retry = page.getByRole('button', { name: 'Retry', exact: true });
+  await held.failUntil(503, 'Weekly summary unavailable', () => expect(retry).toBeVisible());
   await expectFullyInViewport(page, retry);
   await expect(page.getByTestId('usage-export-summary')).toContainText(/Model.*Codex.*30d.*7d.*failed/i);
   expect(Math.abs((await model.boundingBox())!.y - before)).toBeLessThan(2);
@@ -59,8 +59,7 @@ test('explicit refresh waits for limits and a failed reading is historical', asy
   await expect(page.getByTestId('usage-export-summary')).toContainText('Refreshing limits');
   await expect(refresh).toBeDisabled();
   await expect(page.getByTestId('usage-where-model')).toBeEnabled();
-  await held.fail(503, 'Limits unavailable');
-  await expect(page.getByTestId('usage-export-summary')).toContainText('Limits stale');
+  await held.failUntil(503, 'Limits unavailable', () => expect(page.getByTestId('usage-export-summary')).toContainText('Limits stale'));
   const retry = await holdResponse(page, { path: /usage\/limits\?refresh=1/, scope: 'Retry limits only' });
   await page.getByTestId('usage-remaining').getByRole('button', { name: 'Retry', exact: true }).click();
   await retry.pending;
@@ -78,9 +77,8 @@ test('a failed budget refresh marks retained spend and removes the current proje
   const held = await holdResponse(page, { path: '**/usage/budgets', scope: 'Budget read' });
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
   await held.pending;
-  await held.fail(503, 'Could not read budgets');
   const details = page.getByTestId('usage-details');
-  await expect(page.getByTestId('budget-stale')).toContainText('Last updated');
+  await held.failUntil(503, 'Could not read budgets', () => expect(page.getByTestId('budget-stale')).toContainText('Last updated'));
   await expect(details).toContainText('$460.00');
   await expect(page.getByTestId('budget-forecast')).toHaveCount(0);
   await expect(page.getByTestId('usage-spend')).not.toContainText('92 %');

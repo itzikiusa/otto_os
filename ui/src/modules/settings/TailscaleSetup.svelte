@@ -3,7 +3,7 @@
   import type { PhoneAccessStatus } from '../../lib/api/types';
   import { copyWithToast } from '../../lib/clipboard';
   import Icon from '../../lib/components/Icon.svelte';
-  import { isTauri } from '../../lib/desktop';
+  import { isDesktopApp } from '../../lib/desktop';
   import { openExternal } from '../../lib/external';
   import { daemonStatus } from './daemonStatus.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -29,12 +29,12 @@
   $effect(() => {
     const name = origin;
     dns = 'unknown';
-    if (loading || !isTauri || !status.logged_in || !isTailscaleServe(name)) return;
+    if (loading || !isDesktopApp || !status.logged_in || !isTailscaleServe(name)) return;
     let active = true;
     dns = 'checking';
     const timer = setTimeout(async () => {
       try {
-        const { invoke } = await import('@tauri-apps/api/core');
+        const { invoke } = await import('#desktop/core');
         if (!active) return;
         const result = await invoke<boolean>('check_tailscale_dns', { origin: name });
         if (active) dns = result === true ? 'ok' : result === false ? 'failed' : 'unknown';
@@ -48,7 +48,7 @@
 
 <section aria-label="Tailscale setup">
   <div class="line">
-    <strong>{isTauri ? 'This Mac' : 'Mac running Otto'}</strong>
+    <strong>{isDesktopApp ? 'This Mac' : 'Mac running Otto'}</strong>
     <Badge tone={status.logged_in ? 'ok' : 'info'} label={!status.installed ? 'Not installed' : status.logged_in ? 'Connected' : 'Not connected'} />
     <button class="btn small" disabled={loading} onclick={onrefresh}><Icon name="refresh" size={13} /> Check again</button>
   </div>

@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './productTest';
 import { apiCtx, seedWorkspace } from './seed';
 import { openPage, expectNoHorizontalOverflow } from './helpers';
 
@@ -15,7 +15,8 @@ test('Story Chat keeps drafts and late failed replies with their conversation', 
   await page.context().route(`**/product/stories/${sid}/refinement-threads`, r => r.fulfill({ json: ['A', 'B'].map(chat) }));
   let failInitialLoad = true;
   await page.context().route('**/product/refinement-threads/*', r => {
-    if (failInitialLoad) { failInitialLoad = false; return r.fulfill({ status: 503, json: { code: 'upstream', message: 'Fixture chat unavailable' } }); }
+    // During the daemon's warm-up, GETs can transparently retry a 503.
+    if (failInitialLoad) return r.fulfill({ status: 503, json: { code: 'upstream', message: 'Fixture chat unavailable' } });
     const id = r.request().url().split('/').at(-1)!;
     return r.fulfill({ json: { thread: chat(id), messages: [msg(id)] } });
   });
@@ -27,6 +28,7 @@ test('Story Chat keeps drafts and late failed replies with their conversation', 
   await page.getByRole('tab', { name: 'Discover', exact: true }).click();
   await page.locator('.sub-tab-strip .st', { hasText: 'Chat' }).click();
   await expect(page.locator('.refine-chat')).toContainText('Fixture chat unavailable');
+  failInitialLoad = false;
   await page.locator('.refine-chat').getByRole('button', { name: 'Retry', exact: true }).click();
   await expect(page.locator('.refine-chat')).toContainText('Welcome A');
   const input = page.locator('.refine-chat textarea');

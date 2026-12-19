@@ -25,7 +25,7 @@ test('the agent-to-agent transport is never labelled "Rooms" (the sidebar module
   const labels = AUTOMATE_TASKS_TABS.map((t) => t.label);
   assert.ok(labels.includes('Agent channels'));
   assert.ok(!labels.some((l) => /\broom\b/i.test(l)));
-  const sidebar = readFileSync(new URL('../src/lib/sidebar.ts', import.meta.url), 'utf8');
+  const sidebar = readFileSync(new URL('../src/plugins/builtins.ts', import.meta.url), 'utf8');
   const st = sidebar.slice(sidebar.indexOf("id: 'scheduled-tasks'"), sidebar.indexOf('},', sidebar.indexOf("id: 'scheduled-tasks'")));
   assert.doesNotMatch(st, /\broom\b/);
 });

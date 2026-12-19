@@ -1,16 +1,16 @@
 // macOS dock badge = sessions waiting on you (review A1). The desktop shell's
-// `set_badge_count` Tauri command (apps/desktop/src-tauri/src/main.rs) only
+// `set_badge_count` Rune command (apps/desktop/src-tauri/src/lib.rs) only
 // honours the MAIN window — the badge is app-global — so pop-outs and embedded
-// panes may call this freely; it is a no-op outside Tauri. Kept free of
+// panes may call this freely; it is a no-op outside Rune. Kept free of
 // Svelte imports so node:test can cover the debounce (unit/dockBadge.test.ts).
 
 export type BadgeSink = (count: number) => void | Promise<void>;
 
-/** Tauri sink: lazily imports the invoke bridge; failures are swallowed (an
+/** Rune sink: lazily imports the invoke bridge; failures are swallowed (an
  *  older shell without the command must never break the page). */
-export const tauriBadgeSink: BadgeSink = async (count) => {
+export const desktopBadgeSink: BadgeSink = async (count) => {
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
+    const { invoke } = await import('#desktop/core');
     await invoke('set_badge_count', { count });
   } catch {
     /* not the desktop shell, or an older one */

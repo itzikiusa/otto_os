@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke } from '#desktop/core';
 import type { Notice } from '../api/types';
 import { notificationPreviews } from './notificationPreviews.svelte';
 

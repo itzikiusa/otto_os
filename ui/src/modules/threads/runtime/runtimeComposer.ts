@@ -195,19 +195,6 @@ export function appendReadAttachments(current: ComposerFile[], read: ComposerFil
   return kept.length ? [...current, ...kept] : current;
 }
 
-export function pasteDraftAttachments<TDraft extends { images: ComposerFile[] }>(
-  e: ClipboardEvent,
-  canImages: boolean,
-  ownerId: string,
-  draft: TDraft,
-  takes: (f: File) => boolean,
-): void {
-  const files = [...(e.clipboardData?.files ?? [])].filter(takes);
-  if (!canImages || files.length === 0) return;
-  e.preventDefault();
-  void appendDraftAttachments(ownerId, draft, files, takes);
-}
-
 export function handleSlashMenuKey(
   e: KeyboardEvent,
   suggestions: readonly ComposerSlashCommand[],
@@ -329,8 +316,12 @@ export function restoreOptimisticDraft(
     draft.context = [...sent.context.filter((c) => !existing.has(c.id)), ...draft.context];
   }
   if (sent.fresh_context) draft.freshContext = true;
-  if (sent.provider && !draft.provider) draft.provider = sent.provider;
-  if (sent.account_id != null && draft.accountId == null) draft.accountId = sent.account_id;
+  // A new provider with a default login, or a new account on the home
+  // provider, is a complete choice. Never mix it with the refused switch.
+  if (!draft.provider && draft.accountId == null && (sent.provider || sent.account_id != null)) {
+    draft.provider = sent.provider ?? null;
+    draft.accountId = sent.account_id ?? null;
+  }
 }
 
 /** A slash command that acts on the view; `false` = send it to the agent. */
@@ -402,7 +393,10 @@ export function deriveSessionError(startError: string | null | undefined, p: Run
     (p?.session && (p.session.status === 'stopped' || p.session.status === 'error') ? p.session.last_error : null);
   const last = p?.items.findLast((i) => !i.parent_item_id);
   const said = last?.type === 'error' ? last.failure.message.trim() : '';
-  if (!e || /no conversation found/i.test(e)) return null;
+  if (!e) return null;
+  // A failed turn has its own recovery block. The process can also fail
+  // between turns, without an error row (for instance on Revive).
+  if (!startError && p?.turns.at(-1)?.status === 'failed') return null;
   return said && (e.includes(said) || said.includes(e.trim())) ? null : errorText(e);
 }
 

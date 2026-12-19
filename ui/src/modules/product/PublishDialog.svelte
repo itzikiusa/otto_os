@@ -275,7 +275,7 @@
       if (spaces.length > 0) spaceKey = spaces[0].key;
     } catch (e) {
       if (!current()) return;
-      spacesError = `Couldn’t load Confluence spaces. ${providerErrorText(e)}`;
+      spacesError = providerErrorText(e);
     } finally {
       if (current()) spacesLoading = false;
     }
@@ -330,7 +330,7 @@
       setError(mode === 'story' ? `Couldn’t publish to ${tracker}` : "Couldn’t publish to Confluence", e);
       if (e instanceof ApiError && e.status === 409) {
         reviewedContent = null;
-        previewError = 'The content changed. Select Retry preview and review it again before publishing.';
+        previewError = 'The content changed. Retry the preview and review it again before publishing.';
       }
     } finally {
       submitting = false;
@@ -435,7 +435,7 @@
           {#if spacesLoading}
             <Skeleton rows={1} height={27} label="spaces" />
           {:else if spacesError}
-            <LoadState what="spaces" variant="compact" error={spacesError} empty onretry={loadSpaces} />
+            <LoadState what="Confluence spaces" variant="compact" error={spacesError} empty onretry={loadSpaces} />
           {:else}
             <select
               id="pd-space"

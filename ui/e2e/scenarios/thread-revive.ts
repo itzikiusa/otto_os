@@ -20,6 +20,7 @@ export function threadReviveScenario(): void {
       localStorage.removeItem('otto_threads_v1');
     }, workspaceId);
     await page.route(`**/api/v1/workspaces/${workspaceId}/runtime-sessions`, r => r.fulfill({ json: sessions }));
+    await page.route('**/api/v1/runtime-sessions', r => r.fulfill({ json: sessions }));
     for (const session of sessions) await page.route(`**/api/v1/runtime-sessions/${session.id}`, r => r.fulfill({ json: session }));
     const item = { turn_id: 't1', status: 'completed', title: null, started_at: ts, completed_at: ts, updated_at: ts };
     await page.route('**/api/v1/runtime-sessions/revive-*/events**', r => r.fulfill({ json: {
@@ -85,12 +86,14 @@ export function threadReviveScenario(): void {
       await page.screenshot({ path: info.outputPath(`thread-width-${scheme}.png`), animations: 'disabled' });
     }
     if (desktop) {
-      await page.evaluate(async () => {
-        const path = '/src/modules/threads/threadsStore.svelte.ts';
-        const { threads } = await import(/* @vite-ignore */ path);
-        threads.openBeside('revive-beta');
-      });
+      await page.getByRole('button', { name: 'Open Second thread beside' }).click();
       await expect(page.getByTestId('runtime-thread-revive-beta')).toBeVisible();
+      const other = page.getByTestId('runtime-thread-revive-beta').getByTestId('runtime-composer');
+      await other.fill('Check the plan in this split');
+      await expect(composer).toHaveValue('Keep my unfinished draft');
+      await composer.fill('Update only the first draft');
+      await expect(other).toHaveValue('Check the plan in this split');
+      expect(prompts).toBe(0);
       for (const id of ['revive-alpha', 'revive-beta']) {
         const split = page.getByTestId(`runtime-thread-${id}`);
         const box = (await split.boundingBox())!;

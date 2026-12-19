@@ -32,13 +32,26 @@ restart. To try preview builds, turn on **Settings → Updates → Include relea
 candidates**. See the [update guide](docs/features/updates.md) for what happens
 to running sessions.
 
-### What's new in 0.8.4
+### Preview 0.8.6-rc.2
 
-- **Next-generation local Security Scanner.** Adds native GitHub Actions CI/CD scanning, native Dockerfile/Kubernetes/Terraform IaC scanning (100% F1 in 4.2 ms), a 19-rule zero-leak secret detector, expanded polyglot AST SAST rules (including Rust & TS Prototype Pollution/ReDoS/JWT/Python SSTI), 6-ecosystem lockfile dependency chains with direct-parent upgrade guidance, polyglot call-graph reachability, `osv-scanner`/`cargo-audit`/`grype` adapters, transitive multi-engine consensus, `.ottoignore`/`.snyk` expiry policies, and SARIF v2.1.0 round-trip parity.
-- **Full-application performance overhaul (5 iterations, 2,655 verified improvements).** Major algorithmic and I/O speedups across all 57 Rust crates, SQLite schema/queries (`0307`–`0310` with 50 redundant B-trees dropped), Tauri desktop, and all 38 Svelte 5 UI modules — including pooled HTTP clients, hoisted `LazyLock<Regex>`, streaming parsers, cached `Intl`/`RegExp` helpers, and 315 audited `$state.raw` collections.
-- **Broad reliability, security, and UI correctness hardening (5 iterations, 2,044 verified fixes).** Unified symlink-safe atomic persistence (`0o600` preserved from creation), bounded HTTP body caps, CLI `--` & process-group guards, UTF-8/overflow/mutex hardening, zoom-safe viewport clamping, IME composition guards, and zero raw `JSON.parse()` calls left in `ui/src/`.
+The [release candidate](https://github.com/itzikiusa/otto_os/releases/tag/v0.8.6-rc.2)
+brings Otto’s desktop window to [Rune](https://github.com/anomalyco/rune).
+It keeps the existing workspace, terminal tools, web interface and local
+data paths. To try RC2, enable release candidates or download the preview
+directly. The main download above always points to a stable build.
 
-Read the [0.8.4 release notes](CHANGELOG.md#whats-new-in-084) or browse the [full changelog](CHANGELOG.md).
+- **See what reached the agent.** Open **Threads → ⋯ → View → Agent setup…**
+  to compare the current account, folder, model and reasoning level with
+  previous turns and pending edits. Check which instructions Otto added.
+- **Bring context along.** Review a diff, Vault note or thread excerpt
+  before sending it. Switch providers in the same conversation or recover
+  a failed resume with an editable excerpt.
+- **Choose your pages.** Design Hall opens independently. Product is off by
+  default. To reopen saved stories, enable **Product** under **Settings →
+  Appearance → Built-in plugins on this device**.
+
+See the [RC2 release notes](CHANGELOG.md#086-rc2) and the
+[Threads guide](docs/features/threads.md#thread).
 
 ## Your first workspace
 
@@ -64,6 +77,19 @@ Open the linked files to check the answer. For a change that needs several
 agents, pick a [Thread Flow](docs/features/thread-flows.md) and enable **Pause
 after planning** to review the checklist before implementation. Use **Git**
 to inspect the changes and decide what to stage.
+
+### Compare a thread with the terminal
+
+Use the same provider, login, checkout, model, reasoning level and access
+in both sessions. For a closer comparison, turn off **Settings → Threads →
+Include subagent instructions** and start a fresh conversation. The CLI can
+still load its own project rules and tools. Open **Agent setup** to see the
+recorded turn and check the [provider differences](docs/testing/threads-reference.md).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/threads-agent-setup-dark.png">
+  <img src="docs/screenshots/threads-agent-setup-light.png" alt="Agent setup shows a submitted handoff and an unsent switch to Plan mode" width="800">
+</picture>
 
 ### Check what will go into a commit
 
@@ -104,7 +130,7 @@ if you want to keep a session in view while working elsewhere.
 
 - **[IDE](docs/features/ide.md)** opens local and SSH projects with language servers, test runners and a debugger. Use [Scratches](docs/features/scratches.md) for snippets and [Security](docs/features/security-scans.md) to investigate findings.
 - **[Git](docs/features/git.md)** shows commit history, worktrees, conflicts and pull requests. Run a [multi-agent review](docs/features/code-review.md) on a PR or local changes and [track findings](docs/features/review-findings.md) through verification.
-- **[Product](docs/features/product.md)** turns [Jira and Confluence](docs/features/jira-confluence.md) or [Linear](docs/features/linear.md) work into stories and test cases. Compare versions in [Design Hall](docs/features/design-hall.md), sketch a [whiteboard](docs/features/canvas.md) or [create assets](docs/features/create.md).
+- **[Design Hall](docs/features/design-hall.md)** compares versions, opens a [whiteboard](docs/features/canvas.md) and lets you [create assets](docs/features/create.md). Existing story collections remain available through the optional [Product page](docs/features/product.md) in Settings → Appearance.
 - **[Vault](docs/features/vault.md)** indexes a folder of Markdown notes with search, backlinks and a graph. In **Skills Lab**, [install skills](docs/features/skills-library.md) and [compare evaluation runs](docs/features/skills-evaluator.md).
 
 ### Inspect systems and usage
@@ -151,6 +177,8 @@ brew install cmake openssl@3
 nvm install
 npm --prefix ui ci
 npm --prefix ui run build
+export OPENSSL_DIR="$(brew --prefix openssl@3)"
+export OPENSSL_ROOT_DIR="$OPENSSL_DIR" OPENSSL_STATIC=1
 cargo build --locked --release -p ottod --features embed-ui
 ```
 
@@ -202,8 +230,10 @@ location.reload()
 
 ### Architecture
 
-The [Tauri 2 shell](apps/desktop/src-tauri/) hosts the [Svelte 5 UI](ui/) and
-supervises [`ottod`](crates/ottod/). The UI communicates with the Rust daemon
+The [desktop shell](apps/desktop/src-tauri/) uses [Rune](https://github.com/anomalyco/rune)
+for the application and main window. A Rune native view hosts the same
+[Svelte 5 UI](ui/) that runs in the browser. AppKit provides secondary windows
+and panels. The desktop supervises [`ottod`](crates/ottod/), and the UI communicates with the Rust daemon
 over HTTP and WebSockets. The daemon owns sessions, Git operations, integrations
 and SQLite state. The desktop shell has its own Cargo workspace.
 
@@ -213,6 +243,10 @@ and SQLite state. The desktop shell has its own Cargo workspace.
 | [REST](docs/contracts/api.md) and [WebSocket](docs/contracts/ws.md) contracts | API shapes mirrored in the [TypeScript types](ui/src/lib/api/types.ts) |
 | [Daemon HTTP API](docs/features/daemon-http-api.md) | Authentication and scripting |
 | [Plugin authoring](docs/plugins/AUTHORING.md) | Extend Otto with a sidecar and try the [example plugins](examples/plugins/) |
+| [Rune migration and native checks](docs/testing/rune-migration.md) | Desktop architecture, parity evidence and isolated probes |
+| [Desktop bridge](docs/contracts/desktop.md) | Native commands, arguments, events and window identity |
+| [Threads and terminal parity](docs/testing/threads-reference.md) | Provider checks, reference clients and how to compare outputs |
+| [Built-in plugin guide](docs/plugins/BUILTINS.md) | Register a page and control its visibility, loading and activation |
 | [Release checklist](docs/RELEASE.md) | Build, sign, notarize and publish a release |
 
 ## Contributing

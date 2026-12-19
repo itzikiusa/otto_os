@@ -1,4 +1,4 @@
-// "Clear browsing data" for the desktop app's in-app browser (Tauri
+// "Clear browsing data" for the desktop app's in-app browser (Rune
 // `browser_clear_data`). The tabs' web views keep their own WebKit data store
 // (macOS 14+), so this never touches Otto's own window; the command refuses on
 // older macOS, where there is no separate store.
@@ -9,6 +9,6 @@ export const CLEAR_DATA_TEXT =
 
 /** Run the desktop command; rejects with its message (e.g. macOS before 14). */
 export async function clearBrowsingData(): Promise<void> {
-  const { invoke } = await import('@tauri-apps/api/core');
+  const { invoke } = await import('#desktop/core');
   await invoke('browser_clear_data');
 }

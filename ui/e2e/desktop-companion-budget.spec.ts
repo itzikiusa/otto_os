@@ -1,4 +1,4 @@
-// Companion surfaces (X11/X12) on the isolated daemon, outside the Tauri
+// Companion surfaces (X11/X12) on the isolated daemon, outside the Rune
 // shell: the menu-bar popover page (#/tray) and the phone pairing page
 // (#/pair). Synthetic fixtures only — approvals / notifications are mocked,
 // the pairing claim really goes to the isolated daemon (whose Tailscale CLI is
@@ -63,7 +63,7 @@ test('tray: visible targets, duplicate delivery, idle budget shown vs hidden', a
   const needs = page.getByRole('region', { name: /Needs you/ }).or(page.locator('section[aria-labelledby="tray-needs"]'));
   await expect(page.locator('#tray-needs')).toHaveText(/Needs you · 2/);
   const firstPaint = Date.now() - t0;
-  // Each row names its target; clicking opens that route (outside Tauri: the hash).
+  // Each row names its target; clicking opens that route (outside Rune: the hash).
   const approvalRow = needs.getByRole('button', { name: /Run kubectl delete pod/ });
   await expect(approvalRow).toContainText('Approval · k8s-fixture');
   // Repeated delivery must not produce a second Needs you or Today row.
@@ -318,8 +318,8 @@ async function desktopChrome(page: Page, label = 'otto-tray') {
     const menu: string[] = [];
     Object.assign(window, {
       __OTTO_WIN__: panel.label,
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
-      __TAURI_INTERNALS__: {
+      __OTTO_EVENTS__: { unregisterListener() {} },
+      __OTTO_DESKTOP__: {
         metadata: { currentWindow: panel, currentWebview: panel },
         transformCallback() { return 1; },
         unregisterCallback() {},

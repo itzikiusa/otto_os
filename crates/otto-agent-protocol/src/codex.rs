@@ -82,6 +82,13 @@ pub struct CodexDriver {
     goal_req: Option<u64>,
     turn_req: Option<u64>,
     steer_reqs: Vec<u64>,
+    /// RPC replies can race turn/completed. Retain the original item ID.
+    #[serde(default)]
+    steer_items: HashMap<u64, String>,
+    #[serde(default)]
+    pending_model: Option<String>,
+    #[serde(default)]
+    pending_effort: Option<String>,
     ready: bool,
     cwd: String,
     model: Option<String>,
@@ -162,6 +169,9 @@ impl CodexDriver {
             goal_req: None,
             turn_req: None,
             steer_reqs: Vec::new(),
+            steer_items: HashMap::new(),
+            pending_model: None,
+            pending_effort: None,
             ready: false,
             cwd: String::new(),
             model: None,
@@ -235,6 +245,8 @@ impl CodexDriver {
         }
         self.turn_id = None;
         self.turn_req = None;
+        self.pending_model = None;
+        self.pending_effort = None;
         self.plan_before_start = None;
         self.steer_reqs.clear();
         self.interrupt_when_started = false;
@@ -290,7 +302,7 @@ impl CodexDriver {
         }
     }
 
-    fn start_thread(&mut self, step: &mut DriverStep, resume: bool) {
+    fn start_thread(&mut self, step: &mut DriverStep) {
         let mut params = json!({
             "cwd": self.cwd,
             "approvalPolicy": self.approval_policy(),
@@ -299,8 +311,8 @@ impl CodexDriver {
         if let Some(m) = &self.model {
             params["model"] = json!(m);
         }
-        let (method, params) = match (&self.resume, resume) {
-            (Some(tid), true) => {
+        let (method, params) = match &self.resume {
+            Some(tid) => {
                 params["threadId"] = json!(tid);
                 params["excludeTurns"] = json!(true);
                 ("thread/resume", params)
@@ -308,7 +320,7 @@ impl CodexDriver {
             _ => ("thread/start", params),
         };
         let (id, line) = self.request(method, params);
-        self.thread_req = Some((id, resume && self.resume.is_some()));
+        self.thread_req = Some((id, self.resume.is_some()));
         step.write(line);
     }
 
@@ -328,13 +340,10 @@ impl CodexDriver {
             })
             .collect();
         let mut text = req.text.clone();
-        if let Some((name, rest)) = text
-            .strip_prefix('/')
-            .map(|t| t.split_once(char::is_whitespace).unwrap_or((t, "")))
-        {
+        if let Some((name, rest)) = crate::driver::slash_command(&text) {
             if let Some(path) = self.skills.get(name) {
                 input.push(json!({"type": "skill", "name": name, "path": path}));
-                text = rest.trim_start().to_string();
+                text = rest.to_string();
             }
         }
         text = with_file_paths(&text, &req.files);
@@ -372,9 +381,7 @@ impl CodexDriver {
         if let Some(e) = &req.effort {
             params["effort"] = json!(e);
         }
-        if req.effort.is_some() {
-            self.effort = req.effort.clone();
-        }
+        self.pending_effort = req.effort.clone();
         // Plan mode is a collaboration mode, sent while it is on and once
         // more to leave it (Codex keeps the last one). Its settings name the
         // model; `null` instructions are the mode's built-in ones.
@@ -399,12 +406,33 @@ impl CodexDriver {
                 self.plan = req.plan;
             }
         }
-        if req.model.is_some() {
-            self.thread_model = req.model.clone();
-        }
+        self.pending_model = req.model.clone();
         let (id, line) = self.request("turn/start", params);
         self.turn_req = Some(id);
+        step.dispatch_turn = self.turn_id.clone();
         step.write(line);
+    }
+
+    /// Both a successful response and a matching turn/started confirm
+    /// the atomic turn options. Apply them once, whichever arrives first.
+    fn confirm_selection(&mut self, step: &mut DriverStep) {
+        if let Some(model) = self.pending_model.take() {
+            self.thread_model = Some(model);
+        }
+        if let Some(level) = self.pending_effort.take() {
+            self.effort = Some(level.clone());
+            if let Some(turn_id) = &self.turn_id {
+                step.push(DriverEvent::EffortApplied {
+                    turn_id: turn_id.clone(),
+                    level,
+                    latest: true,
+                });
+            }
+        }
+    }
+
+    fn waits_for_skills(&self, req: &RuntimePromptReq) -> bool {
+        self.skills_req.is_some() && crate::driver::is_slash_command(&req.text)
     }
 
     /// `mcpServer/startupStatus/updated`: remember a failed server (once),
@@ -986,7 +1014,7 @@ impl CodexDriver {
                 return;
             }
             step.write(json!({"method": "initialized"}).to_string());
-            self.start_thread(step, true);
+            self.start_thread(step);
         } else if let Some((_, resuming)) = self.thread_req.filter(|(t, _)| *t == id) {
             self.thread_req = None;
             if let Some(e) = error {
@@ -1008,21 +1036,22 @@ impl CodexDriver {
                     ));
                     return;
                 }
-                if resuming {
-                    // A thread Codex cannot resume: start a fresh one.
-                    self.resume = None;
-                    self.start_thread(step, false);
-                    return;
-                }
+                // Recovery belongs to the runtime. It knows whether this is
+                // an engine thread and owns the durable id and handoff.
                 step.push(DriverEvent::Fatal(rpc_failure("handshake_error", &e)));
                 return;
             }
             let r = result.unwrap_or(Value::Null);
-            self.thread_id = r
-                .pointer("/thread/id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| self.resume.clone());
+            self.thread_id = match crate::driver::native_session_id(
+                self.resume.as_deref(),
+                r.pointer("/thread/id").and_then(Value::as_str),
+            ) {
+                Ok(id) => Some(id),
+                Err(failure) => {
+                    step.push(DriverEvent::Fatal(failure));
+                    return;
+                }
+            };
             // A native resume starts a fresh driver. Seed the same replay
             // guard used on holder adoption before releasing a queued turn.
             if resuming {
@@ -1072,7 +1101,11 @@ impl CodexDriver {
                     });
                     return;
                 }
-                self.send_turn(step, &req);
+                if self.waits_for_skills(&req) {
+                    self.queued = Some(req);
+                } else {
+                    self.send_turn(step, &req);
+                }
             }
         } else if Some(id) == self.goal_req {
             self.goal_req = None;
@@ -1122,8 +1155,14 @@ impl CodexDriver {
                     .map(|(n, _, d)| ProviderCommand::new(n, d))
                     .collect(),
             ));
+            if let Some(req) = self.queued.take() {
+                self.send_turn(step, &req);
+            }
         } else if Some(id) == self.turn_req {
             if let Some(e) = error {
+                if self.pending_model.is_some() {
+                    step.push(DriverEvent::ModelNotApplied);
+                }
                 if let Some(previous) = self.plan_before_start {
                     self.plan = previous;
                 }
@@ -1141,10 +1180,21 @@ impl CodexDriver {
                 .and_then(Value::as_str)
             {
                 self.codex_turn = Some(t.to_string());
+                self.confirm_selection(step);
             }
             self.maybe_interrupt(step);
-        } else if let Some(pos) = self.steer_reqs.iter().position(|r| *r == id) {
-            self.steer_reqs.swap_remove(pos);
+        } else if self.steer_items.contains_key(&id) || self.steer_reqs.contains(&id) {
+            self.steer_reqs.retain(|r| *r != id);
+            if let Some(item_id) = self.steer_items.remove(&id) {
+                let status = if error.is_some() {
+                    TurnItemStatus::Failed
+                } else if result.is_some() {
+                    TurnItemStatus::Completed
+                } else {
+                    TurnItemStatus::Interrupted
+                };
+                step.push(DriverEvent::Interjection { item_id, status });
+            }
             if let Some(e) = error {
                 step.push(DriverEvent::Error(rpc_failure("provider_error", &e)));
             }
@@ -1472,11 +1522,8 @@ impl StructuredDriver for CodexDriver {
     /// Otto's context rides `-c developer_instructions=…`; a plan-mode turn
     /// replaces the thread's instructions, so leaving it hands these back.
     fn adopt_spec(&mut self, spec: &mut LaunchSpec) {
-        self.developer_instructions = spec
-            .args
-            .windows(2)
-            .find(|w| w[0] == "-c" && w[1].starts_with("developer_instructions="))
-            .map(|w| w[1]["developer_instructions=".len()..].to_string());
+        self.developer_instructions =
+            otto_sessions::manager::codex_developer_instructions(&spec.program, &spec.args);
     }
 
     fn start(&mut self, ctx: &LaunchContext) -> DriverStep {
@@ -1521,7 +1568,7 @@ impl StructuredDriver for CodexDriver {
             step.push(DriverEvent::TurnItem(n));
         }
         self.flush_mcp_failures(&mut step);
-        if self.ready {
+        if self.ready && !self.waits_for_skills(&req) {
             self.send_turn(&mut step, &req);
         } else {
             self.queued = Some(req);
@@ -1529,12 +1576,25 @@ impl StructuredDriver for CodexDriver {
         Ok(step)
     }
 
+    fn pending_dispatch(&self) -> Option<&str> {
+        self.queued.as_ref().and(self.turn_id.as_deref())
+    }
+
+    fn confirms_effort(&self) -> bool {
+        true
+    }
+
     /// `turn/steer {threadId, expectedTurnId, input}` (app-server v2): the
     /// input joins the running turn at its next step. Only once Codex named
     /// the turn (`turn/start`'s answer or `turn/started`); before that the
     /// message stays queued.
     fn steer(&mut self, req: &RuntimePromptReq) -> Result<DriverStep, DriverError> {
-        if !self.ready || self.turn_id.is_none() || self.interrupt_when_started {
+        if !self.ready
+            || self.turn_id.is_none()
+            || self.interrupt_when_started
+            || self.waits_for_skills(req)
+            || self.steer_items.len() >= 128
+        {
             return Err(DriverError("no turn is running".into()));
         }
         let Some(thread_id) = self.thread_id.clone() else {
@@ -1570,6 +1630,9 @@ impl StructuredDriver for CodexDriver {
             }),
         );
         self.steer_reqs.push(id);
+        let item_id = format!("{}:steer:{id}", self.turn_id.as_deref().unwrap_or_default());
+        self.steer_items.insert(id, item_id.clone());
+        step.pending_steer_id = Some(item_id);
         step.write(line);
         Ok(step)
     }
@@ -1956,6 +2019,7 @@ impl CodexDriver {
                         self.ensure_autonomous_turn(&mut step, native);
                         if let Some(t) = native {
                             self.codex_turn = Some(t.to_string());
+                            self.confirm_selection(&mut step);
                         }
                         self.maybe_interrupt(&mut step);
                     }
@@ -2159,13 +2223,15 @@ mod tests {
         let mut d = CodexDriver::default();
         d.start(&ctx(Some("old"), false));
         feed(&mut d, json!({"id":1,"result":{}}));
-        d.prompt("t", &RuntimePromptReq::of("continue")).unwrap();
-        feed(
+        let waiting = d.prompt("t", &RuntimePromptReq::of("continue")).unwrap();
+        assert!(waiting.dispatch_turn.is_none());
+        let ready = feed(
             &mut d,
             json!({"id":2,"result":{"thread":{"id":"old","turns":[
                 {"id":"done","status":"completed"},{"id":"next","status":"inProgress"}
             ]}}}),
         );
+        assert_eq!(ready.dispatch_turn.as_deref(), Some("t"));
         let finish = |id| json!({"method":"turn/completed","params":{"threadId":"old","turn":{"id":id,"status":"completed"}}});
         assert!(feed(&mut d, finish("done")).events.is_empty());
         assert_eq!(d.turn_id.as_deref(), Some("t"));
@@ -2377,7 +2443,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_falls_back_to_a_fresh_thread() {
+    fn resume_failure_never_silently_starts_a_fresh_thread() {
         let mut d = CodexDriver::with_program("codex");
         let _ = d.start(&ctx(Some("old"), false));
         let s = feed(&mut d, json!({"id": 1, "result": {}}));
@@ -2389,7 +2455,8 @@ mod tests {
             &mut d,
             json!({"id": resume["id"], "error": {"code": -32600, "message": "no rollout"}}),
         );
-        assert_eq!(parse(&s.writes[0])["method"], "thread/start");
+        assert!(s.writes.is_empty());
+        assert!(matches!(&s.events[0], DriverEvent::Fatal(f) if f.message == "no rollout"));
     }
 
     #[test]
@@ -2629,7 +2696,19 @@ mod tests {
     fn plan_mode_rides_the_turn_and_leaving_it_restores_the_instructions() {
         let mut d = CodexDriver::with_program("codex");
         let mut spec = LaunchSpec {
-            args: vec!["-c".into(), "developer_instructions=OTTO CONTEXT".into()],
+            program: "/usr/bin/sandbox-exec".into(),
+            args: vec![
+                "-p".into(),
+                "profile".into(),
+                "codex".into(),
+                "-c".into(),
+                "developer_instructions=CUSTOM".into(),
+                "--config=developer_instructions=\"CUSTOM\\n\\nOTTO CONTEXT\"".into(),
+                "app-server".into(),
+                "--".into(),
+                "-c".into(),
+                "developer_instructions=positional".into(),
+            ],
             ..LaunchSpec::default()
         };
         d.adopt_spec(&mut spec);
@@ -2657,7 +2736,7 @@ mod tests {
         assert_eq!(turn["params"]["collaborationMode"]["mode"], "default");
         assert_eq!(
             turn["params"]["collaborationMode"]["settings"]["developer_instructions"],
-            "OTTO CONTEXT"
+            "CUSTOM\n\nOTTO CONTEXT"
         );
         feed(
             &mut d,
@@ -2667,6 +2746,81 @@ mod tests {
         let s = d.prompt("t3", &RuntimePromptReq::of("more")).unwrap();
         let turn: Value = serde_json::from_str(s.writes.last().unwrap()).unwrap();
         assert!(turn["params"].get("collaborationMode").is_none());
+    }
+
+    #[test]
+    fn first_slash_prompt_waits_for_the_catalog_and_stop_cannot_leak_it() {
+        for stop in [false, true] {
+            let mut d = CodexDriver::default();
+            d.start(&ctx(None, false));
+            let init = feed(&mut d, json!({"id":1,"result":{}}));
+            let start = parse(&init.writes[1]);
+            let queued = d
+                .prompt("t", &RuntimePromptReq::of("/review file"))
+                .unwrap();
+            assert!(queued.writes.is_empty());
+            let opened = feed(
+                &mut d,
+                json!({"id":start["id"],"result":{"thread":{"id":"th1"},"model":"gpt"}}),
+            );
+            assert_eq!(opened.writes.len(), 1);
+            let list = parse(&opened.writes[0]);
+            assert_eq!(list["method"], "skills/list");
+            if stop {
+                d.interrupt();
+            }
+            let step = feed(
+                &mut d,
+                json!({"id":list["id"],"result":{"data":[{"skills":[{"name":"review","path":"/w/review/SKILL.md","enabled":true}]}]}}),
+            );
+            if stop {
+                assert!(step.writes.is_empty());
+            } else {
+                let turn = parse(&step.writes[0]);
+                assert_eq!(turn["params"]["input"][0]["type"], "skill");
+                assert_eq!(turn["params"]["input"][1]["text"], "file");
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_turn_cannot_change_the_next_plan_model_or_effort() {
+        let mut d = CodexDriver::default();
+        ready(&mut d, false);
+        let step = d
+            .prompt(
+                "t",
+                &RuntimePromptReq {
+                    model: Some("unavailable".into()),
+                    effort: Some("high".into()),
+                    ..RuntimePromptReq::of("try")
+                },
+            )
+            .unwrap();
+        let request = parse(&step.writes[0]);
+        let failed = feed(
+            &mut d,
+            json!({"id":request["id"],"error":{"code":-32602,"message":"model unavailable"}}),
+        );
+        assert!(failed.events.contains(&DriverEvent::ModelNotApplied));
+        assert!(!failed
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::EffortApplied { .. })));
+        let plan = d
+            .prompt(
+                "t2",
+                &RuntimePromptReq {
+                    plan: true,
+                    ..RuntimePromptReq::of("plan")
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            parse(&plan.writes[0])["params"]["collaborationMode"]["settings"]["model"],
+            "gpt"
+        );
+        assert!(d.effort.is_none());
     }
 
     #[test]
@@ -3105,6 +3259,7 @@ mod tests {
             ])
         );
 
+        let pending = s.pending_steer_id.unwrap();
         // An RPC error on `turn/steer` surfaces `DriverEvent::Error` without
         // ending the active turn.
         let err_step = feed(
@@ -3127,6 +3282,10 @@ mod tests {
             "active turn must remain running"
         );
 
+        assert!(err_step.events.contains(&DriverEvent::Interjection {
+            item_id: pending,
+            status: TurnItemStatus::Failed,
+        }));
         let done = feed(
             &mut d,
             json!({"method": "turn/completed", "params": {"turn": {"id": "ct-1", "status": "completed"}}}),

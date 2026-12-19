@@ -4,7 +4,7 @@ import { loadSource } from './sourceHarness.ts';
 
 // Pure helpers of the keep-awake store, with the shell bridge stubbed out.
 const mod = loadSource(new URL('../src/lib/keepAwake.svelte.ts', import.meta.url), {
-  './desktop': { isTauri: false },
+  './desktop': { isDesktopApp: false },
   './confirm.svelte': { confirmer: {} },
   './toastError': { toastError: () => 0 },
 }) as typeof import('../src/lib/keepAwake.svelte.ts');

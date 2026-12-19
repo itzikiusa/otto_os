@@ -8,7 +8,6 @@
   import type { Repo, RuntimeAccessMode, Session } from '../../lib/api/types';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { checkFolder } from '../../lib/folderCheck';
-  import { auth } from '../../lib/stores/auth.svelte';
   import { git } from '../../lib/stores/git.svelte';
   import { transcript } from '../../lib/stores/transcript.svelte';
   import { SCRATCH_WORKSPACE_ID, ws } from '../../lib/stores/workspace.svelte';
@@ -18,7 +17,7 @@
   import { buildFolderMenuItems, buildWorkspaceMenuItems } from './newThreadMenus';
   import NewThreadMetaRow from './NewThreadMetaRow.svelte';
   import { council } from './runtime/councilStage.svelte';
-  import { isRuntimeProvider, runtimeThreads } from './runtime/runtimeThreads.svelte';
+  import { runtimeThreads } from './runtime/runtimeThreads.svelte';
   import RuntimeStartComposer from './RuntimeStartComposer.svelte';
   import type { StartLaunch } from './startComposer';
   import { placeholderTitle } from './threadTitle';
@@ -386,6 +385,7 @@
     try {
       const meta: Record<string, unknown> = {
         surface: 'threads',
+        ...(req.terminal ? { terminal_thread: true } : {}),
         interaction_mode: req.interactionMode,
         ...(req.model ? { model: req.model } : {}),
         ...(req.effort ? { effort: req.effort } : {}),
@@ -395,7 +395,7 @@
       const opts = { scratch: launchScratch };
       const created = req.council
         ? (await council.start(launchWs, { prompt: firstMsg, title, cwd: dir || null }, req.background ? 'background' : 'panes', submittedSeats, current))[0]
-        : req.runtime && isRuntimeProvider(provider, auth.meta)
+        : req.runtime
           ? await runtimeThreads.start(launchWs, {
               provider,
               title,
@@ -488,6 +488,8 @@
 
     <RuntimeStartComposer
       bind:this={composer}
+      allowTerminal
+      workspaceId={targetWs}
       cwd={cleanCwd}
       pickerStart={homePath}
       draftKey={stageDraftKey}

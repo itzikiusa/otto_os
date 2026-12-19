@@ -2,8 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred, loadSource } from './sourceHarness.ts';
+import { clearTransientComposerDrafts, getTransientComposerDraft, getTransientComposerMode, saveTransientComposerDraft } from '../src/lib/stores/runtimeDraftCursor.ts';
 
 function stage() {
+  clearTransientComposerDrafts();
   const notices: string[] = [];
   const { StageAttachments } = loadSource(new URL('../src/modules/threads/runtime/stageAttachments.svelte.ts', import.meta.url), {
     '../../../lib/toast.svelte': { toasts: { error: (m: string) => notices.push(m) } },
@@ -12,19 +14,35 @@ function stage() {
     './hostCommands': {},
     './timeline': {},
     '../../../lib/stores/runtimeDrafts.svelte': {},
-  }, { btoa }, { relative: true });
+  }, { btoa, TextDecoder, TextEncoder }, { relative: true });
   const files = new StageAttachments(() => ({ images: true }), () => true);
   const state = componentFunctions(new URL('../src/modules/threads/RuntimeStartComposer.svelte', import.meta.url),
     ['hydrateDraft', 'run', 'newAttachments', 'setDraft'], {
       files, StageAttachments, stageCaps: { images: true }, runtime: true, councilOn: false,
-      hydratedKey: 'a', draftKey: 'a', prompt: 'review this', stageContext: [], stageExtrasByKey: new Map(),
-      untrack: (f: () => unknown) => f(), saveTransientComposerDraft() {}, getTransientComposerDraft: () => '',
-      busy: false, provider: 'claude', providerReadiness: () => ({ available: true }), ownError: '',
+      hydratedKey: 'a', draftKey: 'a', prompt: 'review this', stageExtrasByKey: new Map(),
+      untrack: (f: () => unknown) => f(), saveTransientComposerDraft, getTransientComposerDraft, getTransientComposerMode,
+      busy: false, blocked: null, terminalReview: false, provider: 'claude', providerReadiness: () => ({ available: true }), ownError: '',
       councilReady: false, selectedModel: null, accountId: '', takesEffort: false,
       interactionMode: 'full', planSupported: false, accessMode: null, onlaunch: async () => true,
     });
   return { state, notices };
 }
+
+test('a project draft remembers its own Plan choice through project and mode changes', () => {
+  const { state } = stage();
+  state.interactionMode = 'plan';
+  state.hydrateDraft('b');
+  state.interactionMode = 'full';
+  state.prompt = 'implement this';
+  state.hydrateDraft('a');
+  assert.equal(state.prompt, 'review this');
+  assert.equal(state.interactionMode, 'plan');
+  state.hydrateDraft('b');
+  assert.equal(state.prompt, 'implement this');
+  assert.equal(state.interactionMode, 'full');
+  clearTransientComposerDrafts();
+  assert.equal(getTransientComposerMode('a'), undefined);
+});
 
 test('a slow file read follows its original draft across project switches', async () => {
   const { state } = stage();
@@ -71,13 +89,34 @@ test('an unreadable picker file reports a failure, keeps other picks and release
 test('restoring a failed start in its made worktree moves the file and mention with the text', async () => {
   const { state } = stage();
   state.focus = () => {};
-  state.stageContext = [{id: 'c'}];
+  state.interactionMode = 'plan';
+  state.files.context = [{id: 'c'}];
   await state.files.add([{ name: 'a.png', type: 'image/png', size: 1, arrayBuffer: async () => new ArrayBuffer(1) }]);
   state.hydrateDraft('made');
+  state.interactionMode = 'full';
   state.setDraft('review this', 'a');
+  assert.equal(state.interactionMode, 'plan');
   assert.equal(state.files.list[0]?.name, 'a.png');
-  assert.equal(state.stageContext[0]?.id, 'c');
+  assert.equal(state.files.context[0]?.id, 'c');
   state.hydrateDraft('a');
   assert.equal(state.files.list.length, 0);
-  assert.equal(state.stageContext.length, 0);
+  assert.equal(state.files.context.length, 0);
+});
+
+test('a mixed drop keeps the image and text on the original project until both finish', async () => {
+  const { state, notices } = stage();
+  const gate = deferred<ArrayBuffer>();
+  const opening = state.files.add([
+    { name: 'parser.ts', type: 'text/plain', size: 1, arrayBuffer: () => gate.promise },
+    { name: 'view.png', type: 'image/png', size: 1, arrayBuffer: async () => new ArrayBuffer(1) },
+  ]);
+  state.hydrateDraft('b');
+  gate.resolve(new Uint8Array([65]).buffer);
+  await opening;
+  assert.equal(state.files.context.length, 0);
+  assert.equal(state.files.list.length, 0);
+  state.hydrateDraft('a');
+  assert.equal(state.files.context[0]?.text, 'A');
+  assert.equal(state.files.list[0]?.name, 'view.png');
+  assert.deepEqual(notices, []);
 });

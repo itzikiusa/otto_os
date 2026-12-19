@@ -63,7 +63,7 @@
     aria-label="Note on {where}"
     placeholder="Note for the agent on these lines"
     data-testid="diff-note-input"
-    oninput={() => { onchange?.(text); if (keyboard.open) root?.querySelector('.dne-actions')?.scrollIntoView({ block: 'nearest' }); }}
+    oninput={(e) => { onchange?.(e.currentTarget.value); if (keyboard.open) root?.querySelector('.dne-actions')?.scrollIntoView({ block: 'nearest' }); }}
     onkeydown={(e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -102,6 +102,7 @@
     white-space: normal;
   }
   .dne-where {
+    overflow-wrap: anywhere;
     color: var(--text-dim);
     font-size: var(--fs-xs);
   }

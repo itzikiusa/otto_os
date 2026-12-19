@@ -2,7 +2,7 @@
 //
 // Fed by REST (`/notifications`) on load and by the events WS (`notification`
 // event, routed from events.svelte.ts). Warn/error notices optionally raise a
-// native OS notification via the Tauri notification plugin.
+// native OS notification via the Rune notification plugin.
 
 import { untrack } from 'svelte';
 import { api } from '../api/client';
@@ -18,7 +18,7 @@ import { loadErrorText } from '../loadError';
 import { confirmer } from '../confirm.svelte';
 
 const BULK_MAX = 500;
-const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+const isDesktopApp = typeof window !== 'undefined' && '__OTTO_DESKTOP__' in window;
 export type SessionNoticeState = 'waiting' | 'idle' | 'exited' | 'tasks_done' | 'other';
 
 export interface NoticeRow {
@@ -458,12 +458,12 @@ class NotificationStore {
     return away || ws.activeSessionId !== action.session_id;
   }
 
-  // ── Native OS notification (Tauri only) ───────────────────────────────────
+  // ── Native OS notification (Rune only) ───────────────────────────────────
 
   private async fireNative(notice: Notice): Promise<void> {
     // The side-by-side pane (an iframe) sees the same notices as its window:
     // one native banner per notice, from the main document only.
-    if (!isTauri || isEmbedded) return;
+    if (!isDesktopApp || isEmbedded) return;
     try {
       const { sendNativeNotice } = await import('./nativeNotice');
       await sendNativeNotice(notice);

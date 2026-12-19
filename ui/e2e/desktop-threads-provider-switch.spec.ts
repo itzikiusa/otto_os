@@ -61,8 +61,34 @@ async function provider(id: string): Promise<string> {
   return ((await (await ctx.get(`${base}/api/v1/runtime-sessions/${id}`)).json()) as { provider: string }).provider;
 }
 
-test.beforeEach(async ({ page }, info) => {
-  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
+test('switching between two named accounts saves the second pick even without changing the model', async ({ page }) => {
+  await page.route('**/auth/provider-accounts', route => route.fulfill({ json: [
+    { id: 'first', provider: 'codex', label: 'First team' },
+    { id: 'second', provider: 'codex', label: 'Second team' },
+  ] }));
+  await page.route('**/auth/provider-accounts/*/models', route => route.fulfill({ json: [] }));
+  const { id, thread } = await open(page, 'codex', 'Account draft');
+  const account = thread.getByTestId('runtime-account');
+  const composer = thread.getByTestId('runtime-composer');
+  await composer.fill('Do not send yet');
+  const read = async () => {
+    const response = await ctx.get(`${base}/api/v1/runtime-sessions/${id}/draft`);
+    expect(response.ok()).toBeTruthy();
+    return (await response.json()).draft?.account_id;
+  };
+  for (const [label, value] of [['First team', 'first'], ['Second team', 'second']]) {
+    await account.click();
+    await page.locator('.ctx-menu').getByText(label, { exact: true }).click();
+    await expect(account).toHaveAccessibleName('Codex account: ' + label);
+    // Consult the daemon before any navigation, blur or pagehide flush.
+    await expect.poll(read, { timeout: 5_000 }).toBe(value);
+  }
+  await page.reload();
+  await expect(account).toHaveAccessibleName('Codex account: Second team');
+  await expect(composer).toHaveValue('Do not send yet');
+});
+
+test.beforeEach(async ({ page }) => {
   await page.addInitScript((id) => {
     localStorage.setItem('otto_workspace', id as string);
     localStorage.setItem('otto_theme', 'native');
@@ -107,6 +133,15 @@ test('claude → codex → claude: the same thread, a handoff divider each way',
   }
   await page.emulateMedia({ colorScheme: 'light' });
 
+  // A slash command must stay verbatim. Refuse it until the handoff can go
+  // on a normal prompt, preserving both the draft and the pending switch.
+  await composer.fill('/compact');
+  await thread.getByTestId('runtime-send').click();
+  await expect(thread.getByText(/Send a regular message first to carry conversation history/).first()).toBeVisible();
+  await expect(composer).toHaveValue('/compact');
+  await expect(notice).toContainText('Next message continues on Codex');
+  expect(await provider(id)).toBe('claude');
+
   await composer.fill('which word?');
   await thread.getByTestId('runtime-send').click();
   // Codex read the handoff, then the message whole.
@@ -141,4 +176,10 @@ test('claude → codex → claude: the same thread, a handoff divider each way',
   await expect(rowGlyph).toHaveAttribute('title', 'Claude Code');
   // Same visible thread throughout: one row in the sidebar.
   await expect(page.getByTestId(`runtime-thread-${id}`)).toBeVisible();
+  await page.getByTestId('threads-thread-menu').click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View', exact: true }).click();
+  await page.locator('.ctx-submenu').getByRole('menuitem', { name: 'Agent setup…' }).click();
+  const input = page.getByTestId('agent-setup-input');
+  await expect(input).toContainText('Claude Code');
+  await expect(input).toContainText('Subagent instructions · Conversation handoff');
 });

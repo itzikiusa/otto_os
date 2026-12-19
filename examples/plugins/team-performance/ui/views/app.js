@@ -94,6 +94,9 @@
   async function boot() {
     renderTabs();
     $('view').innerHTML = TP.skeleton(6);
+    // The desktop parent cannot inspect a cross-origin frame. Acknowledge
+    // the mounted controls before waiting for Jira. No data travels back.
+    if (window.parent !== window) window.parent.postMessage({ type: 'otto:ready' }, '*');
     try {
       const c = await api('/config');
       app.config = c;

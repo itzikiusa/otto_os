@@ -20,7 +20,7 @@ function load(opts: {
   const choices: { msg: string; opts: Record<string, unknown> }[] = [];
   let listener: ((e: { payload: unknown }) => void) | null = null;
   const mod = loadSource(new URL('../src/lib/stores/updates.svelte.ts', import.meta.url), {
-    '../desktop': { isTauri: opts.desktop ?? true },
+    '../desktop': { isDesktopApp: opts.desktop ?? true },
     '../api/client': { api: { get: async (p: string) => { calls.push({ cmd: `GET ${p}` }); return opts.impact ? opts.impact() : { keeps: [], ends: [] }; } } },
     '../confirm.svelte': {
       confirmer: {
@@ -30,8 +30,8 @@ function load(opts: {
     },
     '../toast.svelte': { toasts: { success: (t: string) => toasts.push(`ok:${t}`), error: (t: string) => toasts.push(`err:${t}`) } },
     '../loadError': { loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)) },
-    '@tauri-apps/api/core': { invoke: async (cmd: string, args?: Record<string, unknown>) => { calls.push({ cmd, args }); return opts.invoke?.(cmd, args); } },
-    '@tauri-apps/api/event': { listen: async (_: string, cb: (e: { payload: unknown }) => void) => { listener = cb; return () => {}; } },
+    '#desktop/core': { invoke: async (cmd: string, args?: Record<string, unknown>) => { calls.push({ cmd, args }); return opts.invoke?.(cmd, args); } },
+    '#desktop/event': { listen: async (_: string, cb: (e: { payload: unknown }) => void) => { listener = cb; return () => {}; } },
   }) as typeof Mod;
   return { mod, calls, toasts, asks, choices, emit: (p: unknown) => listener?.({ payload: p }) };
 }
@@ -117,6 +117,19 @@ test('init reads the shell once, follows its event, toasts a good update once an
   assert.deepEqual(calls.map((c) => c.cmd), ['update_state', 'update_result_seen']);
   assert.deepEqual(toasts, ['ok:Updated to 0.5.4']);
   emit(st({ phase: 'downloading', version: '0.5.5', size: 200, received: 100 }));
+  assert.equal(mod.updates.row, 'Downloading… 50 %');
+});
+
+test('a late startup snapshot cannot roll back a newer download event', async () => {
+  let complete!: (state: Mod.UpdateState) => void;
+  const snapshot = new Promise<Mod.UpdateState>((resolve) => { complete = resolve; });
+  const { mod, emit, calls } = load({ invoke: (cmd) => cmd === 'update_state' ? snapshot : null });
+  await Promise.all([mod.updates.init(true), mod.updates.init(true)]);
+  await flush();
+  assert.deepEqual(calls.map((c) => c.cmd), ['update_state']);
+  emit(st({ phase: 'downloading', version: '0.5.5', size: 200, received: 100 }));
+  complete(st({ phase: 'idle' }));
+  await flush();
   assert.equal(mod.updates.row, 'Downloading… 50 %');
 });
 

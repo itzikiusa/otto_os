@@ -38,7 +38,7 @@
 
   let where = $state<WhereItWent | undefined>();
   /** The page's one Export: what "Where it went" shows. */
-  export function exportShown(): string | null {
+  export function exportShown(): ReturnType<WhereItWent['exportShown']> {
     return where?.exportShown() ?? null;
   }
 

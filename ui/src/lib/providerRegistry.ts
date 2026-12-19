@@ -256,7 +256,7 @@ export function attachmentSupport(caps: TakesCaps | null | undefined): { images:
 
 /** Whether `f` is an attachment the agent takes. */
 export function takesFile(caps: TakesCaps | null | undefined, f: Pick<File, 'type'>): boolean {
-  return (!!caps?.images && f.type.startsWith('image/')) || (!!caps?.files && f.type === 'application/pdf');
+  return (!!caps?.images && ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(f.type)) || (!!caps?.files && f.type === 'application/pdf');
 }
 
 /** Whether a session is a raw interactive shell PTY (not a coding-agent CLI). */

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DraftPersistence, emptyDraft, acknowledgeDraft, snapshotDraft } from '../src/lib/stores/runtimeDraftPersistence.ts';
+import { DraftPersistence, emptyDraft, acknowledgeDraft, snapshotDraft, composerContent } from '../src/lib/stores/runtimeDraftPersistence.ts';
 import {
   clampComposerCursor,
   clearComposerCursorStates,
@@ -10,6 +10,111 @@ import {
 } from '../src/lib/stores/runtimeDraftCursor.ts';
 
 const deferred = <T>() => { let resolve!: (value:T)=>void; const promise = new Promise<T>(r=>resolve=r); return {promise,resolve}; };
+test('Plan survives reload and acknowledged sends, syncs across clean windows and clears on an old-format draft', async () => {
+  let revision = 0;
+  let saved = emptyDraft();
+  function composer() {
+    const draft = { ...emptyDraft(), pickedMode: null, freshContext: false, plan: false };
+    const wire = composerContent(draft);
+    const writer = new DraftPersistence(wire, {
+      load: async () => ({ revision, draft: structuredClone(saved) }),
+      save: async (value, expected) => {
+        assert.equal(expected, revision);
+        saved = value;
+        return { revision: ++revision, draft: value };
+      },
+    }, () => true);
+    return { draft, wire, writer };
+  }
+  const first = composer();
+  await first.writer.load();
+  first.draft.plan = true;
+  first.draft.text = 'inspect migrations';
+  await first.writer.save();
+  const second = composer();
+  await second.writer.load();
+  assert.equal(second.draft.plan, true);
+  assert.equal(second.draft.text, 'inspect migrations');
+  acknowledgeDraft(second.wire, snapshotDraft(second.draft));
+  await second.writer.save();
+  assert.equal(saved.plan, true);
+  assert.equal(saved.text, '');
+  await first.writer.syncIfClean();
+  assert.equal(first.draft.text, '');
+  assert.equal(first.draft.plan, true);
+  first.draft.plan = false;
+  await first.writer.save();
+  await second.writer.syncIfClean();
+  assert.equal(second.draft.plan, false);
+  second.draft.plan = true;
+  await second.writer.save();
+  saved = { ...emptyDraft(), text: 'older draft' };
+  delete saved.plan;
+  revision++;
+  await second.writer.syncIfClean();
+  assert.equal(second.draft.plan, false);
+  assert.equal(second.draft.text, 'older draft');
+});
+test('an arriving Plan-only change cannot erase concurrent editing or be treated as a remote clear', async () => {
+  const draft = emptyDraft();
+  const pending = deferred<{ revision: number; draft: typeof draft }>();
+  const revisions: number[] = [];
+  let reads = 0;
+  const writer = new DraftPersistence(draft, {
+    load: async () => reads++ ? pending.promise : { revision: 1, draft: null },
+    save: async (value, revision) => {
+      revisions.push(revision);
+      throw Object.assign(new Error('conflict'), { status: 409 });
+    },
+  }, () => true);
+  await writer.load();
+  const sync = writer.syncIfClean();
+  draft.text = 'local';
+  pending.resolve({ revision: 2, draft: { ...emptyDraft(), plan: true } });
+  await sync;
+  await writer.save();
+  assert.equal(draft.text, 'local');
+  assert.deepEqual(revisions, [1]);
+  assert.equal(writer.needsConflictRetry, true);
+});
+
+test('a server dropping Plan leaves a stable warning, keeps text saves working and accepts a later explicit retry', async () => {
+  const draft = emptyDraft();
+  let revision = 0;
+  let reads = 0;
+  let supported = false;
+  const statuses: string[] = [];
+  const saved: string[] = [];
+  const writer = new DraftPersistence(draft, {
+    load: async () => { reads++; return { revision, draft: null }; },
+    save: async (value, expected) => {
+      assert.equal(expected, revision);
+      saved.push(value.text);
+      if (!supported) delete value.plan;
+      return { revision: ++revision, draft: value };
+    },
+  }, () => true, (state, error) => statuses.push(error ?? state));
+  await writer.load();
+  draft.text = 'inspect';
+  draft.plan = true;
+  await writer.save();
+  assert.match(statuses.at(-1)!, /Plan mode/);
+  assert.equal(writer.canEvict(), false);
+  const start = statuses.length;
+  await writer.save();
+  await writer.syncIfClean();
+  assert.equal(reads, 1);
+  assert.equal(draft.plan, true);
+  draft.text = 'inspect migration';
+  await writer.save();
+  assert.deepEqual(saved, ['inspect', 'inspect migration']);
+  assert.ok(statuses.slice(start).every(value => value === statuses[start - 1]));
+  supported = true;
+  await writer.retry();
+  assert.equal(statuses.at(-1), 'saved');
+  assert.equal(writer.canEvict(), true);
+  assert.deepEqual(saved, ['inspect', 'inspect migration', 'inspect migration']);
+});
 test('late recovery keeps typing and restores untouched attachment fields', async () => {
   const pending = deferred<any>(); const draft = emptyDraft();
   const saved = {...emptyDraft(), text:'older', images:[{name:'a.png',mime:'image/png',data_base64:'AA=='}]};

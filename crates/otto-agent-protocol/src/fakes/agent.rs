@@ -19,6 +19,8 @@
 //! * `hang-hard`  — like `hang` but ignores `session/cancel`.
 //! * `plan`       — a `plan` update, then `end_turn`.
 //! * `fs`         — calls `fs/read_text_file` on the client and reports the error.
+//! * `fs-autonomous` — a later autonomous turn ends silently after a file read.
+//! * `term-wait` — a silent client terminal without a separate tool call row.
 //! * `agent-mode <id>` — the agent switches its own mode
 //!   (`current_mode_update`), then `end_turn`.
 //! * `fs-read <path>` / `fs-write <path>` — `fs/read_text_file` /
@@ -373,6 +375,23 @@ fn prompt_text(params: &Value) -> String {
     }
 }
 
+/// Report a fixture marker only. Never echo a background block into the
+/// provider's response or Otto's saved transcript.
+fn inspect_workspace(sid: &str, text: &str, params: &Value) {
+    let included = params["prompt"].as_array().is_some_and(|blocks| {
+        blocks.iter().skip(1).any(|v| {
+            v["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("CURATED_WORKSPACE_FIXTURE"))
+        })
+    });
+    chunk(
+        sid,
+        "agent_message_chunk",
+        &format!("{text} shared={included}"),
+    );
+}
+
 pub fn main() {
     fake_script::log_start();
     let cfg = fake_script::Config::from_env("acp", &["background"]);
@@ -487,6 +506,10 @@ pub fn main() {
                 }
                 let done = |stop: &str| reply(&id, json!({"stopReason":stop}));
                 match text.as_str() {
+                    t if t.trim_start_matches('/').starts_with("inspect-workspace ") => {
+                        inspect_workspace(&sid, t, &params);
+                        done("end_turn");
+                    }
                     "crash" => {
                         eprintln!("fake agent: crashing on purpose");
                         fake_io::exit(3);
@@ -690,6 +713,7 @@ pub fn main() {
                     }
                     t if t.starts_with("fs-")
                         || t.starts_with("term ")
+                        || t == "term-wait"
                         || t.starts_with("term-keep ") =>
                     {
                         if client_turn(&mut lines, &id, &sid, t).is_none() {
@@ -776,6 +800,34 @@ fn client_turn(
     let done = |stop: &str| reply(id, json!({"stopReason":stop}));
     let mut lines = lines;
     match text {
+        "term-wait" => {
+            let created = call(
+                &mut lines,
+                "create",
+                "terminal/create",
+                json!({"sessionId":sid,"command":"sleep 1"}),
+            )?;
+            let tid = created["result"]["terminalId"].as_str()?;
+            let params = json!({"sessionId":sid,"terminalId":tid});
+            call(&mut lines, "wait", "terminal/wait_for_exit", params.clone())?;
+            call(&mut lines, "release", "terminal/release", params)?;
+            chunk(&sid, "agent_message_chunk", "finished waiting");
+            done("end_turn");
+        }
+        // An autonomous turn with no end frame and a file read as its
+        // last action. The daemon has to notice the read finishing itself.
+        "fs-autonomous" => {
+            done("end_turn");
+            chunk(&sid, "agent_message_chunk", "checking");
+            let path = fake_io::cwd().join("README.md").display().to_string();
+            let result = call(
+                lines,
+                "automatic-read",
+                "fs/read_text_file",
+                json!({"sessionId":sid,"path":path}),
+            )?;
+            assert_eq!(result["result"]["content"], "checked");
+        }
         // A terminal left running: created, never waited on or released.
         t if t.starts_with("term-keep ") => {
             let m = call(

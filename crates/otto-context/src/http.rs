@@ -798,6 +798,7 @@ async fn preview_ws(
         include_memory: req.include_memory.unwrap_or(stored.include_memory),
         repo_rules_md: stored.repo_rules_md,
         include_repo_map: req.include_repo_map.unwrap_or(stored.include_repo_map),
+        thread_context_providers: stored.thread_context_providers,
         repo_map_max_lines: stored.repo_map_max_lines,
     };
 

@@ -16,6 +16,9 @@ import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
 // ─────────────────────────────────────────────────────────────────────────────
 
 const V1 = '/api/v1';
+// The library spans all workspaces. Keep this file's beforeAll seed together
+// so Playwright cannot create the same named cards twice in a reused worker.
+test.describe.configure({ mode: 'default' });
 const stamp = `${Date.now().toString(36)}${process.pid.toString(36)}`;
 const ARCHIVED = `Archived poster ${stamp}`;
 const REVIEW = `Review screen ${stamp}`;
@@ -122,6 +125,7 @@ test('Needs review lists a design in review and opens the filtered grid', async 
 });
 
 test('the New design sheet finds a story by typing', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('otto.builtin.product', '1'));
   await openLobby(page);
   await page.getByTestId('design-new').click();
   await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Frame screen', exact: true }).click();

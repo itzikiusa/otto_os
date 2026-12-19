@@ -49,8 +49,8 @@ async function desktop(context: BrowserContext) {
     localStorage.setItem('otto_firstrun_dismissed', '1');
     let id = 0;
     Object.assign(window, {
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
-      __TAURI_INTERNALS__: {
+      __OTTO_EVENTS__: { unregisterListener() {} },
+      __OTTO_DESKTOP__: {
         metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
         transformCallback() { return ++id; },
         unregisterCallback() {},

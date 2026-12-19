@@ -5,5 +5,7 @@
 declare module '*.svelte' {
   import type { Component } from 'svelte';
   const component: Component<Record<string, any>, Record<string, any>, string>;
+  // Type-only imports in the built-in page registry. svelte-check enforces the actual icon names.
+  export type IconName = string;
   export default component;
 }

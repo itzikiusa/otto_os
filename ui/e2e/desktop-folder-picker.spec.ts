@@ -56,7 +56,6 @@ test('shared folder picker navigates ancestors and history while retaining searc
     let rejectNextLeaf = true;
     await page.route('**/api/v1/fs/browse?*', async route => {
       if (new URL(route.request().url()).searchParams.get('path') === leaf && rejectNextLeaf) {
-        rejectNextLeaf = false;
         await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ code: 'unavailable', message: 'Folder temporarily unavailable' }) });
       } else await route.continue();
     });
@@ -64,6 +63,9 @@ test('shared folder picker navigates ancestors and history while retaining searc
     await expect(picker.getByRole('alert')).toContainText('Folder temporarily unavailable');
     await expect(picker.getByRole('button', { name: 'Use this folder', exact: true })).toBeDisabled();
     await expect(picker.locator('.crumb')).toHaveAttribute('data-path', parent);
+    // A warming daemon can retry a transient GET. End the outage only when
+    // this test is ready to exercise the person's explicit retry.
+    rejectNextLeaf = false;
     await picker.getByRole('button', { name: 'Retry', exact: true }).click();
     await expect(picker.locator('.crumb')).toHaveAttribute('data-path', leaf);
     await back.click();
@@ -144,6 +146,51 @@ test('large folder listing stays bounded and fully keyboard reachable', async ({
     await expect(picker.locator('.row-wrap')).toHaveCount(1);
     await grid.focus();await grid.press('ArrowRight');await grid.press('Enter');
     await expect(dialog.locator('#ns-cwd')).toHaveValue(`${root}/Folder09876`);
+  } finally { await ctx.dispose(); }
+});
+
+test('narrowing an incomplete folder searches the daemon and keeps navigation history intact', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-browser', 'desktop browser only');
+  const { ctx, base } = await apiCtx();
+  try {
+    const ws = await seedWorkspace(ctx, base);
+    await page.addInitScript(id => {
+      localStorage.setItem('otto_workspace', id);
+      localStorage.setItem('otto_firstrun_dismissed', '1');
+    }, ws);
+    const root = '/filtered-folder-fixture';
+    let fail = true;
+    await page.route('**/api/v1/fs/browse?*', async route => {
+      const params = new URL(route.request().url()).searchParams;
+      if (params.get('path') !== root) return route.continue();
+      const query = params.get('name_filter');
+      if (query === 'late & rare' && fail) {
+        fail = false;
+        return route.fulfill({ status: 409, json: { message: 'Folder busy' } });
+      }
+      const names = query === 'late & rare' ? ['Late & Rare'] : query ? [] : ['First'];
+      const entries = names.map(name => ({ name, path: `${root}/${name}`, is_dir: true, is_git_repo: false }));
+      await route.fulfill({ json: { path: root, parent: '/', entries, is_git_repo: false, truncated: !query } });
+    });
+    await openPage(page, 'agents');
+    await page.getByTitle('New session', { exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'New session', exact: true });
+    await dialog.getByTestId('ns-options').click();
+    await dialog.locator('#ns-cwd').fill(root);
+    await dialog.getByRole('button', { name: 'Browse…' }).first().click();
+    const picker = page.getByRole('dialog', { name: 'Choose working folder', exact: true });
+    const input = picker.getByPlaceholder('Filter…');
+    await expect(picker.getByText(/search the whole folder/)).toBeVisible();
+    await input.fill('late & rare');
+    await expect(picker.getByText(/Couldn’t open this folder/)).toBeVisible();
+    await picker.getByRole('button', { name: 'Retry' }).click();
+    await expect(picker.getByRole('button', { name: 'Late & Rare', exact: true })).toBeVisible();
+    await expect(picker.getByRole('button', { name: 'Back', exact: true })).toBeDisabled();
+    await input.fill('does not exist');
+    await expect(picker.getByText('No matches.')).toBeVisible();
+    await input.clear();
+    await expect(picker.getByRole('button', { name: 'First', exact: true })).toBeVisible();
+    await expect(picker.getByText('Late & Rare', { exact: true })).toHaveCount(0);
   } finally { await ctx.dispose(); }
 });
 

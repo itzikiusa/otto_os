@@ -1,4 +1,4 @@
-import {test, expect} from '@playwright/test';
+import {test, expect} from './productTest';
 import {apiCtx, seedWorkspace} from './seed';
 
 test.use({serviceWorkers: 'block'});
@@ -17,9 +17,9 @@ test('Product explicit story URL wins initial selection and canceled route chang
     await expect(page.locator('#draft-title')).toHaveValue('Routed draft A');
     const body = page.getByRole('textbox', {name: 'Body (Markdown)', exact: true});
     await body.fill('Unsaved A must survive refused navigation');
-    const navigate = () => page.evaluate(async id => {
-      const path = '/src/lib/router.svelte.ts';
-      (await import(path)).router.go(`product/${id}`);
+    // Exercise a saved link in both the dev server and the packaged UI.
+    const navigate = () => page.evaluate(id => {
+      location.hash = `#/product/${id}`;
     }, stories[1]);
     await navigate();
     await page.getByRole('dialog').getByRole('button', {name: 'Keep editing', exact: true}).click();

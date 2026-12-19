@@ -1,23 +1,40 @@
-// Files dropped on a thread pane join its composer through the SAME intake
-// as paste and the attach button (runtimeComposer.ts appendDraftAttachments:
-// the per-file / per-message limits, and an unsupported type is refused by
-// name). The composer box alone lights up while files are over the pane —
-// no full-window overlay. The desktop app keeps the webview's own HTML5 drop
-// (tauri.conf.json `dragDropEnabled: false`), so this one path serves both.
-import { attachmentSupport, takesFile, type TakesCaps } from './attachmentSupport';
-import { appendDraftAttachments, type ComposerFile } from './runtimeComposer';
+// Every picker, paste and drop uses the same intake. Only the composer
+// lights up during a drop. Keep the original draft while files are read.
+import { runtimeDrafts, type RuntimeComposerDraft } from '../../../lib/stores/runtimeDrafts.svelte';
+import { takesFile, type TakesCaps } from './attachmentSupport';
+import { appendDraftAttachments } from './runtimeComposer';
+import { mergeTextFiles, readTextFiles, textFile } from './textFiles';
 
-/** Dropped files into a thread's draft; an agent that takes none says so. */
-export function dropAttachments(
-  ownerId: string,
-  draft: { images: ComposerFile[]; attachError?: string | null },
-  files: File[],
-  caps: TakesCaps,
-  agent: string,
-): void {
-  const can = attachmentSupport(caps);
-  if (!can.images) draft.attachError = `${agent} takes no attachments here.`;
-  else void appendDraftAttachments(ownerId, draft, files, (f) => takesFile(caps, f), can.files ? 'images and PDFs' : 'images');
+export async function addFiles(
+  ownerId: string, draft: RuntimeComposerDraft, files: Iterable<File>, caps: TakesCaps, agent: string,
+): Promise<void> {
+  const list = Array.from(files);
+  if (!list.length) return;
+  const media = list.filter(f => !textFile(f));
+  const accepts = caps.images ? (caps.files ? 'PNG, JPEG, WebP, GIF and PDF' : 'PNG, JPEG, WebP and GIF') : 'PDFs';
+  let issue: string | null = null;
+  const refuse = (message: string) => { issue ??= message; };
+  draft.pendingAttachments = (draft.pendingAttachments ?? 0) + 1;
+  try {
+    draft.attachError = null;
+    if (media.length && !caps.images && !caps.files) refuse(`${agent} can’t take ${media[0].name || 'this file'}. You can attach text or code.`);
+    const [text] = await Promise.all([
+      readTextFiles(list.filter(textFile), refuse),
+      media.length && (caps.images || caps.files) ? appendDraftAttachments(ownerId, draft, media, f => takesFile(caps, f), accepts) : null,
+    ]);
+    if (!runtimeDrafts.owns(ownerId, draft)) return;
+    draft.context = mergeTextFiles(draft.context, text, refuse);
+    if (issue) draft.attachError = issue;
+    if (text.length) draft.flushSave();
+  } finally {
+    draft.pendingAttachments--;
+  }
+}
+
+export function pasteFiles(e: ClipboardEvent, ownerId: string, draft: RuntimeComposerDraft, caps: TakesCaps, agent: string): void {
+  const files = [...(e.clipboardData?.files ?? [])];
+  if (files.some(f => takesFile(caps, f) || textFile(f))) e.preventDefault();
+  if (files.length) void addFiles(ownerId, draft, files, caps, agent);
 }
 
 const hasFiles = (e: DragEvent): boolean => !!e.dataTransfer && [...e.dataTransfer.types].includes('Files');

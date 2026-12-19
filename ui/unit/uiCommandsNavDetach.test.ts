@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
+import { commandPageIds } from '../src/plugins/registry.ts';
+import { renamedRoute } from '../src/plugins/builtins.ts';
+import { paneKey, restorableRoute, routeOf } from '../src/lib/sidePane.ts';
 
 // C1-025: `otto.ui_open {placement: "window"}` when this window's side pane
 // already shows the module detaches that pane — even when the window is too
@@ -20,11 +23,13 @@ test('window placement: a narrow window still detaches the side pane that shows 
     '../stores/auth.svelte': { auth: { can: () => true } },
     '../stores/sidePane.svelte': { sidePane },
     '../router.svelte': { router: { go() {} } },
-    '../desktop': { isEmbedded: false, isTauri: true, isNativePane: false, openPopout: async () => 'w2' },
+    '../desktop': { isEmbedded: false, isDesktopApp: true, isNativePane: false, openPopout: async () => 'w2' },
     '../nativePane': { nativePane: { detach: async () => void calls.push('detach') }, nativePaneSnapshot: () => ({ mode: 'attached', visible: true }) },
     '../embedGuest': { hostPrimaryKey: () => null, postToHost() {} },
-    '../sidePane': { paneKey: (r: string) => r.replace(/^#?\/?/, '').split('/')[0], restorableRoute: (r: string) => r, routeOf: (h: string) => h },
-    '../sidebar': { availableModules: () => [{ id: 'ide' }], moduleLabel: () => 'IDE' },
+    '../sidePane': { paneKey, restorableRoute, routeOf },
+    '../../plugins/registry': { commandPageIds },
+    '../../plugins/builtins': { renamedRoute },
+    '../sidebar': loadSource(new URL('../src/lib/sidebar.ts', import.meta.url), {}, {}, { relative: true }),
     './windowPlacement': loadSource(new URL('../src/lib/uiCommands/windowPlacement.ts', import.meta.url), {}),
     '../uiCommands': {
       UiCommandError,
@@ -35,6 +40,9 @@ test('window placement: a narrow window still detaches the side pane that shows 
     },
   }, { window: { addEventListener() {} } });
   const ctx = { progress() {}, highlight() {}, signal: new AbortController().signal };
+  for (const module of ['product', 'plugin', 'snip', 'loops']) {
+    await assert.rejects(handlers.open({ module, placement: 'main' }, ctx), { code: 'not_found' });
+  }
   const r = await handlers.open({ module: 'ide', route: 'ide', placement: 'window' }, ctx);
   assert.equal(r.pane, 'window');
   assert.deepEqual(calls, ['detach'], 'detached as it is, not re-opened through the side-pane width check');

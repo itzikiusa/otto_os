@@ -46,7 +46,7 @@
   import { router } from '../lib/router.svelte';
   import { navPending } from '../lib/navPending.svelte';
   import { startSnip } from '../lib/snip';
-  import { ui, isTauri, RIGHT_MIN, RIGHT_MAX } from '../lib/stores/ui.svelte';
+  import { ui, isDesktopApp, RIGHT_MIN, RIGHT_MAX } from '../lib/stores/ui.svelte';
   import { SIDE_PANEL } from '../lib/rightTabs';
   import { rightPanel } from '../lib/stores/rightPanel.svelte';
   import { sidePanelChrome } from '../lib/stores/sidePanelChrome.svelte';
@@ -86,9 +86,10 @@
   import { dismissTopDialog, installKeyMap, modalKeyVerdict, routeFind, type KeyAction } from '../lib/keys';
   import { attachMenuBridge, attachCloseHandler, handleMenu } from '../lib/menu';
   import { gcWindowKeys } from '../lib/win';
-  import { openExternal, isExternalUrl } from '../lib/external';
+  import { listenForExternalLinks } from '../lib/external';
   import { registry, type Command } from '../lib/commands.svelte';
-  import { availableModules, groupLabel, moduleLabel } from '../lib/sidebar';
+  import { availableModules, groupLabel, moduleLabel, routeAllowed } from '../lib/sidebar';
+  import { trackActivePlugin } from '../lib/stores/builtinPlugins.svelte';
   import { installNavPrefetch } from './navPrefetch';
   import { shouldPrefetch } from '../lib/prefetchGate';
   import { baseUrl, getToken } from '../lib/api/client';
@@ -117,8 +118,7 @@
 
   const moduleName = $derived(router.module === '' ? 'agents' : router.module);
 
-  // Overlay close handlers, shared by each dialog's `onclose` and its
-  // LazyMount `onerror` (a failed chunk resets the flag so the next open retries).
+  // The dialogs and their lazy-load failure handlers share these resets.
   function closeSessionAction(): void {
     sessionAction = null;
   }
@@ -134,6 +134,10 @@
   const Page = $derived(loadedPage(pageKey));
   const pageFailed = $derived(Page ? undefined : pageError(pageKey));
   const useKeepAlive = $derived(!focused && KEEP_ALIVE_PAGES.has(pageKey));
+  $effect.pre(() => {
+    trackActivePlugin(router.module);
+    keepAlive.pruneDisabled();
+  });
   $effect.pre(() => { if (!focused && Page && KEEP_ALIVE_PAGES.has(pageKey)) keepAlive.touch(pageKey, Page); });
   $effect(() => {
     router.setPrepare(timedRoute(prepareRoute));
@@ -196,7 +200,7 @@
   // Off for the full-screen routes (snip editor, share view) and under
   // reduced transparency (CSS below).
   const vibrant = $derived(
-    isTauri &&
+    isDesktopApp &&
       !isEmbedded &&
       (viewport.isDesktop || isPopout) &&
       router.module !== 'snip' &&
@@ -306,8 +310,7 @@
     if (known.length) untrack(() => known.forEach(([id, st]) => ws.settleRestoredFlag(id, st)));
   });
 
-  // Load the runtime plugin list once authenticated (drives the sidebar). Reads
-  // auth.phase only; the write to plugins.list isn't read here, so no loop.
+  // Refresh runtime plugin navigation after authentication.
   $effect(() => {
     if (auth.phase === 'ready') {
       plugins.load();
@@ -446,7 +449,7 @@
     // Only the host owns the native menu bridge and window cleanup.
     if (!isEmbedded && !ottoPane) {
       void gcWindowKeys();
-      void attachMenuBridge().then((fn) => (disposed ? fn() : (unlistenMenu = fn)));
+      void attachMenuBridge(untrack(() => auth.isRoot)).then((fn) => (disposed ? fn() : (unlistenMenu = fn)));
       void attachCloseHandler().then((fn) => (disposed ? fn() : (unlistenClose = fn)));
     }
 
@@ -460,20 +463,7 @@
     }
     window.addEventListener('contextmenu', suppressNativeMenu);
 
-    // External links: a `<a target="_blank">` to an http(s) URL won't reach the
-    // system browser inside the Tauri webview, so intercept those clicks and
-    // hand them to the shell `open` command. Internal hash routes are untouched.
-    function onLinkClick(e: MouseEvent): void {
-      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey) return;
-      const a = (e.target as Element | null)?.closest?.('a');
-      if (!a) return;
-      const href = a.getAttribute('href');
-      if (a.target === '_blank' && isExternalUrl(href)) {
-        e.preventDefault();
-        void openExternal(href);
-      }
-    }
-    window.addEventListener('click', onLinkClick, { capture: true });
+    const stopExternalLinks = listenForExternalLinks();
 
     return () => {
       disposed = true;
@@ -481,7 +471,7 @@
       unlistenMenu?.();
       unlistenClose?.();
       window.removeEventListener('contextmenu', suppressNativeMenu);
-      window.removeEventListener('click', onLinkClick, { capture: true });
+      stopExternalLinks();
     };
   });
 
@@ -691,8 +681,6 @@
   // menu, which is otherwise undiscoverable). Registered only when a session is
   // focused; the closures act on ws.activeSession at run time. Hand over is
   // agent-only, matching the ⋯ menu.
-  // Keyed on id + kind (all the commands use): a status flip replaces the
-  // session object and would otherwise re-register them.
   const focusedKey = $derived(ws.activeSession ? `${ws.activeSession.id}\u0001${ws.activeSession.kind}` : '');
   $effect(() => {
     void focusedKey;
@@ -707,13 +695,14 @@
         ? [{ id: 'focus.handover', title: 'Hand over focused session…', group: 'Session', keywords: 'handoff transfer pass context active current', run: () => openSessionAction('handover') }]
         : []),
       { id: 'focus.attach-issue', title: 'Attach issue to focused session…', group: 'Session', keywords: 'jira linear issue ticket link story active current', run: () => openSessionAction('attach-issue') },
-      { id: 'focus.attach-product', title: 'Attach product story to focused session…', group: 'Session', keywords: 'product story link context active current', run: () => openSessionAction('attach-product') },
+      ...(routeAllowed('product', (f) => auth.can(f, 'view'))
+        ? [{ id: 'focus.attach-product', title: 'Attach product story to focused session…', group: 'Session', keywords: 'product story link context active current', run: () => openSessionAction('attach-product') }]
+        : []),
     ];
     return registry.register('focused-session', cmds);
   });
 
-  // Apply the persisted zoom via native WKWebView page-zoom in Tauri (crisp;
-  // CSS `zoom` would blur the terminal). Re-runs whenever the zoom changes.
+  // Native page zoom keeps the terminal crisp.
   $effect(() => {
     void ui.zoom; // track
     void ui.applyNativeZoom();
@@ -725,9 +714,7 @@
   // window only; the entry points are the sidebar rows' context menu and
   // ⌥-click, ⌘\ and the ⌘K commands below.
   const splitModules = $derived.by(() => {
-    const pluginEntries = plugins.list
-      .filter((p) => auth.canPlugin(p.slug, 'view'))
-      .map((p) => ({ id: `plugin/${p.slug}`, icon: p.icon, label: p.name }));
+    const pluginEntries = plugins.navigation((slug) => auth.canPlugin(slug, 'view'));
     return availableModules((f) => auth.can(f, 'view'), pluginEntries);
   });
 
@@ -835,7 +822,7 @@
     ];
     if (sidePane.active && sideMeta) {
       const side = sideMeta.label;
-      if (isTauri) {
+      if (isDesktopApp) {
         if (sidePane.detached) cmds.push(
           { id: 'split.return', title: 'Return to split', group: 'Pane', keywords: 'pane window attach restore', run: () => sidePane.returnToSplit() },
           { id: 'split.top', title: 'Toggle pane keep on top', group: 'Pane', keywords: 'pane window float', run: () => paneWindowAction('toggle-top') },
@@ -911,7 +898,8 @@
   $effect(() => {
     if (!isEmbedded) return;
     void router.parts.join('/');
-    postToHost({ type: 'route', route: currentRoute() });
+    // The host receives native menu shortcuts even when a guest sheet has focus.
+    postToHost({ type: 'route', route: currentRoute(), overlayOpen: ui.overlayOpen });
   });
   $effect(() => {
     const id = ws.currentId;
@@ -931,7 +919,7 @@
   <LazyMount lazy={SharePageChunk} what="the shared session" props={{ sessionId: router.parts[1] ?? '' }} />
 {:else if router.module === 'snip'}
   <!-- Snip annotation editor: full-screen canvas, no shell chrome (it gets its
-       own Tauri window; in a browser it takes over the current one). Stays
+       own Rune window; in a browser it takes over the current one). Stays
        behind the login gate — the image fetch needs the bearer token. Keyed by
        id: the image loads on mount, so an unkeyed editor surviving a
        snip→snip route change would keep drawing (and auto-copying!) the OLD
@@ -1017,20 +1005,20 @@
 
 <!-- A stable shell hosts desktop and compact chrome. Pop-out windows keep
      the desktop presentation at any width, minus sidebar and status bar. -->
-<!-- App zoom: Tauri uses the native WKWebView page-zoom (applyNativeZoom). In a
+<!-- App zoom: Rune uses the native WKWebView page-zoom (applyNativeZoom). In a
      BROWSER we used to apply CSS `zoom:${ui.zoom}` here, but CSS zoom (a) stretches
      the WebGL terminal canvas (oversized + clipped fit) and (b) breaks click
      hit-testing + absolutely-positioned popover/dropdown coordinates. So in the
      browser we DON'T CSS-zoom — users scale crisply with the browser's own zoom
      (⌘+/−), which re-rasterizes everything (terminal included) and keeps
-     coordinates correct. ui.zoom still drives native zoom inside Tauri. -->
+     coordinates correct. ui.zoom still drives native zoom inside Rune. -->
 <div class="shell" class:vibrant class:embedded={isEmbedded} class:mobile={compactShell} class:tablet={compactShell && viewport.isTablet} class:short={compactShell && viewport.isShort} class:bnav={compactShell && viewport.isPhone} class:page-titled={pageTitled}>
   <!-- Phone and tablet: ONE header row (design.md §7.1, decision 12). A page's PageHeader IS the
        top bar (☰ or ‹ Back on a phone, title, actions, Side panel); a page without one keeps this
        bar with the same contents. History arrows stay in the Rail / Navigator. A narrow Mac
        window keeps the bar for its traffic lights. -->
-  {#if compactShell && !(pageTitled && !isTauri)}
-  <header class="mtopbar" class:tauri-top={isTauri} data-tauri-drag-region use:windowDrag={isTauri}>
+  {#if compactShell && !(pageTitled && !isDesktopApp)}
+  <header class="mtopbar" class:desktop-top={isDesktopApp} data-otto-drag-region use:windowDrag={isDesktopApp}>
     {#if viewport.navDrawer}
       <button
         class="mtop-btn"
@@ -1065,20 +1053,20 @@
 
 
   {/if}
-  {#if isPopout && isTauri && !isEmbedded}
+  {#if isPopout && isDesktopApp && !isEmbedded}
     <!-- Pop-out title strip: the overlaid traffic lights sit in it and it
          drags the window (double-click zooms), like a unified title bar. -->
     <!-- Window chrome: a pointer-only drag strip (presentation). -->
-    <div class="popout-titlebar sidebar-material" role="presentation" data-tauri-drag-region onmousedown={startWindowDrag}>
+    <div class="popout-titlebar sidebar-material" role="presentation" data-otto-drag-region onmousedown={startWindowDrag}>
       <span class="popout-title">{popoutTitle()}</span>
     </div>
   {/if}
   <div class="shell-main" class:mbody={compactShell} class:top-nav={topNav}>
     {#if !focused && !viewport.navDrawer}
-    <div class="sidebar" class:msidebar={compactShell} class:mfolded={navFolded} class:tauri-top={isTauri && !compactShell}>
+    <div class="sidebar" class:msidebar={compactShell} class:mfolded={navFolded} class:desktop-top={isDesktopApp && !compactShell}>
       <!-- Leave a drag target above navigation for the native traffic lights. -->
-      {#if isTauri && !compactShell}
-        <div class="titlebar-drag" role="presentation" data-tauri-drag-region onmousedown={startWindowDrag}></div>
+      {#if isDesktopApp && !compactShell}
+        <div class="titlebar-drag" role="presentation" data-otto-drag-region onmousedown={startWindowDrag}></div>
       {/if}
       <div class="sidebar-slot" hidden={!showNav} inert={!showNav || undefined}><Navigator /></div>
       <div class="sidebar-slot" hidden={showNav} inert={showNav || undefined}><Rail /></div>
@@ -1152,7 +1140,7 @@
 {#if ui.broadcastOpen}<LazyMount lazy={BroadcastModalChunk} what="the broadcast dialog" quiet onerror={() => (ui.broadcastOpen = false)} />{/if}
 {#if ui.newSessionOpen}<LazyMount lazy={NewSessionChunk} what="the new-session sheet" quiet onerror={closeNewSession} props={{ initialScratch: ui.newSessionScratch, onclose: closeNewSession }} />{/if}
 {#if ui.newWorkspaceOpen}<LazyMount lazy={NewWorkspaceChunk} what="the new-workspace dialog" quiet onerror={closeNewWorkspace} props={{ onclose: closeNewWorkspace }} />{/if}
-{#if isTauri && !isEmbedded}<LazyMount lazy={UpdateHostChunk} what="updates" quiet />{/if}
+{#if isDesktopApp && !isEmbedded}<LazyMount lazy={UpdateHostChunk} what="updates" quiet />{/if}
 <ConfirmDialog />
 {#if slackSend.req}<LazyMount lazy={SlackSendChunk} what="the Slack dialog" quiet onerror={() => slackSend.close()} />{/if}
 {#if ctxMenu.open}<LazyMount lazy={ContextMenuChunk} what="the menu" quiet onerror={() => ctxMenu.close()} />{/if}
@@ -1185,11 +1173,11 @@
   .sidebar { height: 100%; flex-shrink: 0; display: flex; position: relative; }
   .sidebar-slot { display: flex; flex: 1; block-size: 100%; min-inline-size: 0; min-block-size: 0; }
   .sidebar-slot[hidden] { display: none; }
-  .sidebar.tauri-top {
-    /* room for overlaid traffic lights in the Tauri window */
+  .sidebar.desktop-top {
+    /* room for overlaid traffic lights in the Rune window */
     padding-top: 24px;
   }
-  /* Window-drag handle filling the empty 26px traffic-lights inset (Tauri only).
+  /* Window-drag handle filling the empty 26px traffic-lights inset (Rune only).
      The sidebar's content is padded below it, so this overlays nothing
      interactive — it just lets you move the window from the top-left titlebar. */
   .titlebar-drag {
@@ -1298,7 +1286,7 @@
   }
   .shell.page-titled .mtopbar { height: 38px; }
   .shell.short .mtopbar { height: 36px; } /* phone on its side: every row of height counts */
-  .mtopbar.tauri-top {
+  .mtopbar.desktop-top {
     height: calc(var(--mobile-topbar-h) + 22px);
     padding-top: 22px;
   }

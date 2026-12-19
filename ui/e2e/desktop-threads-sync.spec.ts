@@ -64,7 +64,6 @@ async function open(page: Page): Promise<void> {
 }
 
 test('a pin, History and "seen" made on one device show on the other at once', async ({ page, browser }, info) => {
-  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser drives both devices');
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page);
   const mac = page.getByTestId('threads-sidebar');
@@ -123,8 +122,7 @@ test('a pin, History and "seen" made on one device show on the other at once', a
   await phoneCtx.close();
 });
 
-test('the old local pins move onto the threads once; a refused write rolls back', async ({ page }, info) => {
-  test.skip(info.project.name !== 'desktop-browser', 'desktop-browser');
+test('the old local pins move onto the threads once; a refused write rolls back', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   // This browser still has an old local list (before pins lived on threads).
   await page.addInitScript(([w, home]) => {
@@ -159,4 +157,69 @@ test('the old local pins move onto the threads once; a refused write rolls back'
   await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Unpin thread' }).click();
   await expect(page.locator('.toast', { hasText: 'Couldn’t save that change' })).toBeVisible();
   await expect(mac.getByTestId(`thread-pinned-${ids.home}`)).toBeVisible();
+});
+
+test('a missed turn and a pin catch up after network loss without replacing the unsent draft', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  // Browser offline emulation can leave an established loopback WebSocket
+  // live, and WebKit can still open a new one. Close it and refuse attempts
+  // during the outage without intercepting the protocol or any messages.
+  await page.addInitScript(() => {
+    let offline = false;
+    window.addEventListener('drop-test-stream', () => { offline = true; });
+    window.addEventListener('restore-test-stream', () => { offline = false; });
+    window.WebSocket = new Proxy(window.WebSocket, {
+      construct(target, args) {
+        if (offline && new URL(args[0], location.href).pathname.endsWith('/ws/events')) {
+          throw new DOMException('Test device disconnected', 'NetworkError');
+        }
+        const ws = Reflect.construct(target, args) as WebSocket;
+        if (new URL(ws.url).pathname.endsWith('/ws/events')) {
+          ws.addEventListener('open', () => { document.documentElement.dataset.eventsConnected = 'yes'; });
+          ws.addEventListener('close', () => { document.documentElement.dataset.eventsConnected = 'no'; });
+          window.addEventListener('drop-test-stream', () => ws.close(), { once: true });
+        }
+        return ws;
+      },
+    });
+  });
+  await open(page);
+  await expect(page.locator('html')).toHaveAttribute('data-events-connected', 'yes');
+  const current = page.getByTestId(`runtime-thread-${ids.home}`);
+  const composer = current.getByTestId('runtime-composer');
+  const saved = current.getByTestId('runtime-draft-status');
+  const reply = current.locator('.rt-assistant', { hasText: 'from the other device' });
+  const pin = page.getByTestId(`thread-pinned-${ids.done}`);
+  const draft = 'Unsent before and after reconnect';
+  await composer.fill(draft);
+  await expect(saved).toHaveAttribute('data-state', 'saved');
+  await expect(pin).toHaveCount(0);
+  const edited = draft + '\nTyped while the phone was offline.';
+  await page.context().setOffline(true);
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event('drop-test-stream')));
+    await expect(page.locator('html')).toHaveAttribute('data-events-connected', 'no');
+    await composer.fill(edited);
+    await expect(saved).toHaveAttribute('data-state', 'error');
+    const sessions = base + '/api/v1/runtime-sessions/';
+    const pinned = await ctx.patch(sessions + ids.done, { data: { meta: { thread_pinned: true } } });
+    expect(pinned.ok(), await pinned.text()).toBeTruthy();
+    const posted = await ctx.post(sessions + ids.home + '/prompt', { data: { text: 'from the other device' } });
+    expect(posted.ok(), await posted.text()).toBeTruthy();
+    await idle(ids.home);
+    await expect(pin).toHaveCount(0);
+    await expect(reply).toHaveCount(0);
+  } finally {
+    await page.context().setOffline(false);
+    await page.evaluate(() => window.dispatchEvent(new Event('restore-test-stream')));
+  }
+  await expect(page.locator('html')).toHaveAttribute('data-events-connected', 'yes', { timeout: 20_000 });
+  await expect(pin).toBeVisible({ timeout: 15_000 });
+  await expect(reply).toHaveCount(1, { timeout: 15_000 });
+  await expect(composer).toHaveValue(edited);
+  await saved.getByRole('button', { name: /Retry/ }).click();
+  await expect(saved).toHaveAttribute('data-state', 'saved');
+  await page.reload();
+  await expect(composer).toHaveValue(edited);
+  await expect(reply).toHaveCount(1);
 });

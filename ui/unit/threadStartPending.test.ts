@@ -56,7 +56,7 @@ test('a setup retry still reuses the made worktree in the original project', asy
 test('command-enter preserves a background council start through slash prompt expansion', async () => {
   const calls: boolean[] = [];
   const s = componentFunctions(new URL('../src/modules/threads/RuntimeStartComposer.svelte', import.meta.url), ['launch'], {
-    busy: false, files: { pending: 0, list: [] }, stageContext: [], flowSlash: [], isFlowCommand: () => false,
+    busy: false, files: { pending: 0, list: [], context: [] }, flowSlash: [], isFlowCommand: () => false,
     parseInteractiveSlashInput, interactionMode: 'full', councilOn: true, councilReady: true,
     assembleComposerMessage: (t: string) => t, run: (o: {background: boolean}) => calls.push(o.background),
   });

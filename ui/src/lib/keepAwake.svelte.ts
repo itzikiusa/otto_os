@@ -4,7 +4,7 @@
 // for the status bar item and the ⌘K commands, and broadcasts arrive as
 // `otto://keep-awake`. Outside the desktop app it stays off and inert.
 
-import { isTauri } from './desktop';
+import { isDesktopApp } from './desktop';
 import { confirmer } from './confirm.svelte';
 import { toastError } from './toastError';
 
@@ -33,7 +33,7 @@ export function parseMinutes(input: string): number | null {
 }
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  const { invoke } = await import('@tauri-apps/api/core');
+  const { invoke } = await import('#desktop/core');
   return invoke<T>(cmd, args);
 }
 
@@ -43,10 +43,10 @@ class KeepAwakeStore {
 
   /** Read the shell's state once and follow its broadcasts (idempotent). */
   init(): void {
-    if (!isTauri || this.#started) return;
+    if (!isDesktopApp || this.#started) return;
     this.#started = true;
     void call<KeepAwakeState>('keep_awake_state').then((s) => (this.state = s)).catch(() => {});
-    void import('@tauri-apps/api/event')
+    void import('#desktop/event')
       .then(({ listen }) => listen<KeepAwakeState>('otto://keep-awake', (e) => (this.state = e.payload)))
       .catch(() => {});
   }

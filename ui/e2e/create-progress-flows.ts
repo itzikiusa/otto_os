@@ -177,8 +177,8 @@ export async function progressFlow(page: Page, seed: CreateSeed, info: TestInfo)
     await expectPlain(page, 'home, two in progress');
     await shot('p12-home-two-in-progress');
 
-    // ── The other Product tabs stay usable while it is making.
-    for (const tab of ['Stories', 'Designs', 'Voice', 'Learnings']) {
+    // ── The other Design Hall tabs stay usable while it is making.
+    for (const tab of ['Designs', 'Voice']) {
       await page.getByRole('tab', { name: tab }).click();
       await expect(page.getByRole('tab', { name: tab, selected: true })).toBeVisible();
       await expect(page.locator('.page-body').first()).toBeVisible();

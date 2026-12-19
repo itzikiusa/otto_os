@@ -22,6 +22,7 @@
   import { METHOD, apiEvidence, checkCounts, checkFilter, checkGroups, checkMix, checkSource, checksByTaskGroup, evidencePath, taskGroupStatus, evidenceRound, evidenceView, needsYou, priorityMeta, type CheckFilter } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
   import FlowCheckStage from './FlowCheckStage.svelte';
+  import FlowEvidenceFile from './FlowEvidenceFile.svelte';
   import { checkLifecycle, lifecycleCtx, lifecycleMix } from './checkLifecycle';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
@@ -128,15 +129,7 @@
     }).catch(() => (img.alt = `${img.alt} (couldn’t load)`));
     return { destroy: () => { gone = true; if (url) URL.revokeObjectURL(url); } };
   }
-  async function openFile(path: string): Promise<void> {
-    try {
-      const url = await authedBlobUrl(path);
-      window.open(url, '_blank', 'noopener,noreferrer');
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    } catch (e) {
-      toastError('Couldn’t open the evidence file', e);
-    }
-  }
+  let file = $state<{ path: string; name: string } | null>(null);
 
   // ── Add / Edit (one small form) ──
   interface Draft { title: string; detail: string; kind: FlowCheckKind; priority: FlowCheckPriority; command: string; how: string; expect: string; metricName: string; target: string; unit: string; direction: 'lower' | 'higher' }
@@ -334,7 +327,7 @@
                           <p class="fcl-dim">Couldn’t load {label}.</p>
                         {/await}
                       {:else}
-                        <button type="button" class="btn small ghost" onclick={() => void openFile(path)}><Icon name="file" size={12} />{label}</button>
+                        <button type="button" class="btn small ghost" onclick={() => file = { path, name: label }}><Icon name="file" size={12} />{label}</button>
                       {/if}
                     {/each}
                   </div>
@@ -349,6 +342,7 @@
 {/snippet}
 
 {#if lightbox}<Lightbox src={lightbox.src} alt={lightbox.alt} onclose={() => (lightbox = null)} />{/if}
+{#if file}<FlowEvidenceFile {...file} onclose={() => file = null} />{/if}
 {#if page}
   <Modal title={page.name} width={1100} onclose={() => (page = null)}>
     <div class="fcl-page-large"><HtmlFrame path={page.path} content={page.text} name={page.name} controls={false} /></div>

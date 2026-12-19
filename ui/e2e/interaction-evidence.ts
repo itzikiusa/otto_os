@@ -24,7 +24,7 @@ function buildId() {
     hash.update(file);
     if (existsSync(file)) hash.update(readFileSync(file));
   }
-  const version = JSON.parse(readFileSync('../apps/desktop/src-tauri/tauri.conf.json', 'utf8')).version;
+  const version = JSON.parse(readFileSync('../apps/desktop/src-tauri/desktop.json', 'utf8')).version;
   return { sourceVersion: version, revision, uiChanges: files ? hash.digest('hex') : null, preview: process.env.OTTO_E2E_PREVIEW === '1' };
 }
 

@@ -23,8 +23,8 @@ async function open(page: Page, items: unknown[] = []) {
   await expect(page.getByTestId('runtime-model')).toHaveAccessibleName(/Med/);
 }
 
-async function update(page: Page, sequence: number, efforts: string[], effort: string | null) {
-  await page.evaluate(async ({ id, sequence, efforts, effort }) => {
+async function update(page: Page, sequence: number, efforts: string[], effort: string | null, selection: { model?: string | null; access_mode?: string } = {}) {
+  await page.evaluate(async ({ id, sequence, efforts, effort, selection }) => {
     const source = '/src/lib/live.ts';
     const { appLive } = await import(source);
     const ts = new Date().toISOString();
@@ -32,11 +32,50 @@ async function update(page: Page, sequence: number, efforts: string[], effort: s
       sequence, ts, session_id: id, type: 'provider_session.updated',
       provider_session: {
         provider: 'grok', cwd: '/tmp/harbor', status: 'ready', updated_at: ts, model: null, last_error: null,
-        effort, capabilities: { steer: true, images: true, files: false, efforts },
+        effort, capabilities: { steer: true, images: true, files: false, efforts }, ...selection,
       },
     } });
-  }, { id, sequence, efforts, effort });
+  }, { id, sequence, efforts, effort, selection });
 }
+
+test('same-provider model and access changes follow live confirmations, without replacing a local draft pick', async ({ page }) => {
+  const posts: Record<string, unknown>[] = [];
+  await page.route(`**/api/v1/runtime-sessions/${id}/prompt`, r => {
+    posts.push(r.request().postDataJSON());
+    return r.fulfill({ json: { turn_id: 't2', sequence: 7 } });
+  });
+  await open(page);
+  const chip = page.getByTestId('runtime-model');
+  const access = page.getByTestId('runtime-access');
+  await update(page, 4, ['low', 'medium'], 'low', { model: 'live-model', access_mode: 'auto-accept-edits' });
+  await expect(chip).toHaveAccessibleName(/live[- ]model/i);
+  await expect(access).toContainText('Auto-accept edits');
+  const composer = page.getByTestId('runtime-composer');
+  await composer.fill('/permissions');
+  await page.getByTestId('runtime-send').click();
+  await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Supervised' }).click();
+  expect(posts).toHaveLength(0);
+  await update(page, 5, ['medium'], 'medium', { model: null, access_mode: 'full-access' });
+  await expect(chip).not.toHaveAccessibleName(/live[- ]model/i);
+  await expect(access).toContainText('Supervised');
+  await page.getByTestId('threads-thread-menu').click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View', exact: true }).click();
+  await page.locator('.ctx-submenu').getByRole('menuitem', { name: 'Agent setup…' }).click();
+  const setup = page.getByTestId('agent-setup');
+  await expect(setup.locator('dl[aria-label="Session settings"]')).toContainText('Full access');
+  await expect(setup.getByTestId('pending-agent-setup')).toContainText('Supervised');
+  await expect(setup).not.toContainText('live-model');
+  await page.keyboard.press('Escape');
+  expect(posts).toHaveLength(0);
+  await composer.fill('Keep this supervised');
+  await page.getByTestId('runtime-send').click();
+  await expect.poll(() => posts.length).toBe(1);
+  expect(posts[0].access_mode).toBe('approval-required');
+  expect(posts[0]).not.toHaveProperty('model');
+  await update(page, 6, ['medium'], 'medium', { model: 'picked', access_mode: 'approval-required' });
+  await expect(chip).toHaveAccessibleName(/picked/i);
+  await expect(access).toContainText('Supervised');
+});
 
 test('a live ACP menu and its next prompt use only effective reasoning levels', async ({ page }) => {
   const posts: { effort?: string }[] = [];

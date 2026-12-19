@@ -61,14 +61,16 @@
       noteError = 'Choose a notes file up to 16 MiB from this exact comparison. Existing notes are unchanged.';
     } finally { reading = false; }
   }
-  function saveNotes() {
+  async function saveNotes() {
     if (!pair || !report?.details) return;
+    const current = pair, snapshot = notes, previous = editVersion;
     const data = exportNotes(pair, report.details, notes);
     if (new Blob([JSON.stringify(data, null, 2)]).size > 16 * 1024 * 1024) {
       noteError = 'This notes file exceeds 16 MiB. Shorten the notes before exporting.';
       return;
     }
-    downloadJson(data, 'otto-comparison-notes.json');
+    if (!(await downloadJson(data, 'otto-comparison-notes.json'))) return;
+    if (current !== pair || snapshot !== notes || previous !== editVersion) return;
     noteError = '';
     dirty = false;
   }

@@ -169,7 +169,7 @@ for (const state of ['offline', 'login']) {
 }
 
 test('desktop recovery keeps Retry available and reports failed supervisor actions', async ({ page }) => {
-  // No calls to an installed daemon. Simulate the Tauri IPC bridge and an
+  // No calls to an installed daemon. Simulate the Rune IPC bridge and an
   // unavailable local daemon, including its independent reconnect loop.
   // Restrict the outage to daemon routes. Vite also serves source modules
   // under /src/lib/api/ that this test needs in order to boot the shell.
@@ -178,8 +178,8 @@ test('desktop recovery keeps Retry available and reports failed supervisor actio
   await page.addInitScript(() => {
     let id = 0;
     Object.assign(window, {
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
-      __TAURI_INTERNALS__: {
+      __OTTO_EVENTS__: { unregisterListener() {} },
+      __OTTO_DESKTOP__: {
         metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
         transformCallback() { return ++id; },
         unregisterCallback() {},
@@ -207,8 +207,8 @@ async function installPairingFixture(page: Page) {
   await page.addInitScript(() => {
     let id = 0;
     Object.assign(window, {
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
-      __TAURI_INTERNALS__: {
+      __OTTO_EVENTS__: { unregisterListener() {} },
+      __OTTO_DESKTOP__: {
         metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
         transformCallback() { return ++id; },
         unregisterCallback() {},

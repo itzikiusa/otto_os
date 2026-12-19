@@ -12,7 +12,7 @@
 
 use std::borrow::Cow;
 
-use otto_core::agent_runtime::{RuntimePromptReq, RuntimeSession};
+use otto_core::agent_runtime::{RuntimePromptReq, RuntimeSession, TurnInput};
 
 use super::{Inner, State};
 
@@ -40,35 +40,51 @@ Ordinary tasks need none of this. When the user asks for a subagent, another pro
 
 /// What the driver sends for `req` in `st`'s thread: a provider switch's
 /// context handoff (`fresh::with_handoff`), then [`with_rules`] on a
-/// conversation's first turn — no turn yet, or a fresh context (a switch
-/// included, so the new provider gets the rules too).
+/// conversation's first regular input. A slash command or refused startup
+/// control leaves the rules available for the next message.
 pub(super) fn for_driver<'a>(
     inner: &Inner,
     st: &State,
     req: &'a RuntimePromptReq,
-) -> Cow<'a, RuntimePromptReq> {
-    let first = st.proj.next_turn_ordinal == 0 || req.fresh_context;
-    let teaches = inner.host.teaches_delegation();
-    match super::fresh::with_handoff(st, req) {
-        Some(switched) => {
-            Cow::Owned(with_rules(teaches, &st.session, &switched, first).into_owned())
-        }
-        None => with_rules(teaches, &st.session, req, first),
-    }
+    workspace_text: bool,
+) -> (Cow<'a, RuntimePromptReq>, TurnInput) {
+    let switched = super::fresh::with_handoff(st, req);
+    let first = !st.proj.context_has_prompt || req.fresh_context || switched.is_some();
+    let instructed = with_rules(
+        inner.host.teaches_delegation(),
+        &st.session,
+        switched.as_ref().unwrap_or(req),
+        first,
+    );
+    // The assembly decisions are authoritative. A user can type exactly
+    // the same words and none of those words belong in this summary.
+    let input = TurnInput {
+        provider: st.session.provider,
+        access_mode: st.session.access_mode,
+        plan: req.plan,
+        delegation_instructions: instructed.is_some(),
+        history_handoff: switched.is_some(),
+        workspace_text,
+    };
+    let sent = instructed
+        .or(switched)
+        .map_or(Cow::Borrowed(req), Cow::Owned);
+    (sent, input)
 }
 
 /// The rules ahead of the person's words on a conversation's first turn
 /// (`first`) of a top-level thread whose host teaches delegation. A
 /// subagent, a compared thread and a slash command (it must stay first) go
 /// as they are.
-fn with_rules<'a>(
+fn with_rules(
     teaches: bool,
     session: &RuntimeSession,
-    req: &'a RuntimePromptReq,
+    req: &RuntimePromptReq,
     first: bool,
-) -> Cow<'a, RuntimePromptReq> {
+) -> Option<RuntimePromptReq> {
     let plain = !teaches
         || !first
+        || req.skip_delegation_instructions
         || session.child_of().is_some()
         || session.council().is_some()
         // A reviewer's prompt stays byte-identical, and it does not delegate.
@@ -76,11 +92,11 @@ fn with_rules<'a>(
             session.meta.as_ref().and_then(|m| m.get("source")).and_then(|v| v.as_str()),
             Some("review" | "review_summarizer")
         )
-        || req.text.trim_start().starts_with('/');
+        || crate::driver::is_slash_command(&req.text);
     if plain {
-        return Cow::Borrowed(req);
+        return None;
     }
-    Cow::Owned(RuntimePromptReq {
+    Some(RuntimePromptReq {
         text: format!("{RULES_OPEN}\n{RULES}\n{RULES_CLOSE}\n\n{}", req.text),
         ..req.clone()
     })
@@ -134,19 +150,40 @@ mod tests {
     }
 
     #[test]
+    fn slash_command_names_match_the_composer_and_exclude_paths() {
+        for command in [
+            "/review",
+            "  /tools:review.v2-X_1\nfile",
+            "/plan   use /etc/hosts",
+        ] {
+            assert!(crate::driver::is_slash_command(command), "{command:?}");
+        }
+        for text in [
+            "/",
+            "/ text",
+            " /Users/me/project fix tests",
+            "/etc/hosts",
+            "//share/file",
+            "plain",
+        ] {
+            assert!(!crate::driver::is_slash_command(text), "{text:?}");
+        }
+    }
+
+    #[test]
     fn the_first_turn_of_a_thread_carries_the_rules_once() {
         let s = session(None);
         let req = RuntimePromptReq::of("do this with a Codex subagent");
-        let sent = with_rules(true, &s, &req, true);
+        let sent = with_rules(true, &s, &req, true).unwrap();
         assert!(sent.text.starts_with(RULES_OPEN));
         assert!(sent.text.ends_with("\n\ndo this with a Codex subagent"));
         assert!(sent.text.contains("otto_thread_capabilities"));
         assert!(sent.text.contains("Do not poll"));
         // Later turns, a host that does not teach, a slash command: as typed.
-        assert_eq!(with_rules(true, &s, &req, false).text, req.text);
-        assert_eq!(with_rules(false, &s, &req, true).text, req.text);
+        assert!(with_rules(true, &s, &req, false).is_none());
+        assert!(with_rules(false, &s, &req, true).is_none());
         let slash = RuntimePromptReq::of("/review");
-        assert_eq!(with_rules(true, &s, &slash, true).text, "/review");
+        assert!(with_rules(true, &s, &slash, true).is_none());
     }
 
     #[test]
@@ -154,10 +191,11 @@ mod tests {
         let req = RuntimePromptReq::of("review this diff");
         for source in ["review", "review_summarizer"] {
             let s = session(Some(serde_json::json!({ "source": source })));
-            assert_eq!(with_rules(true, &s, &req, true).text, req.text, "{source}");
+            assert!(with_rules(true, &s, &req, true).is_none(), "{source}");
         }
         let step = session(Some(serde_json::json!({"source": "workflow"})));
         assert!(with_rules(true, &step, &req, true)
+            .unwrap()
             .text
             .starts_with(RULES_OPEN));
     }
@@ -169,7 +207,7 @@ mod tests {
             ChildOpener::Agent,
         )));
         let req = RuntimePromptReq::of("look");
-        assert_eq!(with_rules(true, &child, &req, true).text, "look");
+        assert!(with_rules(true, &child, &req, true).is_none());
         let h = task_header(&session(None));
         assert!(h.starts_with("[Subagent task from thread \"Share links\" (claude, id lead). "));
         assert!(h.contains("Do the work yourself"));

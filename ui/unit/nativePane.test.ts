@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readNativePaneContext, paneBounds, LatestPaneLayout, nativePanePresence } from '../src/lib/nativePanePolicy.ts';
 
-test('native embedded context requires Tauri and an injected host, never query flags', () => {
+test('native embedded context requires Rune and an injected host, never query flags', () => {
   assert.equal(readNativePaneContext(false, { host: 'main' }), null);
   assert.equal(readNativePaneContext(true, null), null);
   assert.equal(readNativePaneContext(true, { host: 'https://remote' }), null);

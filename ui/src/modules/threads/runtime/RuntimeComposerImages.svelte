@@ -89,6 +89,10 @@
 
 <style>
   .rt-images {
+    max-block-size: min(196px, 24dvh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 2px;
     display: flex;
     flex-wrap: wrap;
     align-items: flex-end;
@@ -118,7 +122,7 @@
   }
   .rt-thumb img {
     display: block;
-    block-size: 160px;
+    block-size: min(160px, 20dvh);
     inline-size: auto;
     min-inline-size: 64px;
     max-inline-size: min(240px, 100%);

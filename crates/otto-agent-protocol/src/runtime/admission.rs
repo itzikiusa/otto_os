@@ -88,11 +88,37 @@ pub(super) mod shared_req {
 /// a browser step, a hung language server). The `Fatal` stops it and fails
 /// a turn already waiting on it; the next message respawns.
 pub(super) fn watch_handshake(inner: &Arc<Inner>, live: &Arc<Live>) {
+    watch_reply(inner, live, None);
+}
+
+/// A control request (model, permissions, effort) can be outstanding after
+/// the CLI is already ready. A late timer must never stop the following turn.
+pub(super) fn watch_dispatch(inner: &Arc<Inner>, live: &Arc<Live>) {
+    let turn = live
+        .lock()
+        .proc
+        .as_ref()
+        .and_then(|p| p.driver.pending_dispatch().map(str::to_owned));
+    if turn.is_some() {
+        watch_reply(inner, live, turn);
+    }
+}
+
+fn waiting(st: &State, turn: Option<&Id>) -> Option<u64> {
+    let p = st.proc.as_ref()?;
+    match turn {
+        Some(id) => (st.turn.is_some() && p.driver.pending_dispatch() == Some(id.as_str()))
+            .then_some(p.epoch),
+        None => p.handshake_pending.then_some(p.epoch),
+    }
+}
+
+fn watch_reply(inner: &Arc<Inner>, live: &Arc<Live>, turn: Option<Id>) {
     let after = inner.config.handshake_timeout;
     if after.is_zero() {
         return;
     }
-    let Some(epoch) = live.lock().proc.as_ref().map(|p| p.epoch) else {
+    let Some(epoch) = waiting(&live.lock(), turn.as_ref()) else {
         return;
     };
     // Weak: a watchdog never keeps an evictable session loaded.
@@ -103,16 +129,18 @@ pub(super) fn watch_handshake(inner: &Arc<Inner>, live: &Arc<Live>) {
             return;
         };
         let mut st = live.lock();
-        let starting = st.proc.as_ref().is_some_and(|p| p.epoch == epoch)
-            && st
-                .proj
-                .session
-                .as_ref()
-                .is_some_and(|p| p.status == ProviderSessionStatus::Starting);
-        if !starting {
+        if waiting(&st, turn.as_ref()) != Some(epoch) {
             return;
         }
-        let failure = handshake_timeout_failure(st.session.provider_slug(), after);
+        let cli = st.session.provider_slug();
+        let mut failure = handshake_timeout_failure(cli, after);
+        if turn.is_some() && st.proc.as_ref().is_some_and(|p| !p.handshake_pending) {
+            failure.class = "configuration_timeout".into();
+            failure.message = format!(
+                "{cli} did not confirm the turn settings within {} s. No message was sent.",
+                after.as_secs()
+            );
+        }
         tracing::warn!(session = %st.session.id, "{}", failure.message);
         let step = DriverStep {
             events: vec![DriverEvent::Fatal(failure)],

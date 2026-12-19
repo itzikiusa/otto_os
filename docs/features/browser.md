@@ -373,7 +373,7 @@ build` can't exercise the native webview itself):
 A live tab gets its own "Mark element" equivalent: the crosshair button next
 to the Reader/Live toggle. Unlike reader mode's click-to-annotate (which runs
 inside Otto's own DOM), the live tab is a real native webview, and — same as
-every other webview `nativeBrowser` opens — it's **denied Tauri IPC**, so a
+every other webview `nativeBrowser` opens — it has **no desktop bridge**, so a
 page inside it has no way to call back into the app. The picker overlay
 (`ui/src/modules/browser/overlay.js`) is therefore injected via
 `browser_eval` (raw source text, `?raw`-imported — see the file's own header)

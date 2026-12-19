@@ -3,13 +3,13 @@ import { readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { request } from '@playwright/test';
 import type { TelemetryConfig, TelemetryStatus } from '../src/lib/api/types';
-import { killHoldersFor } from './holders';
+import { killHoldersFor } from './holders.ts';
 
 // Playwright also runs teardown when setup rejects an occupied port. In that
 // case the on-disk metadata belongs to the other runner using this slot.
-let owned: { pid: number; dataDir: string } | undefined;
-export function ownFixture(pid: number | undefined, dataDir: string): void {
-  if (pid) owned = { pid, dataDir };
+let owned: { pid: number; dataDir: string; fixtureHome?: string } | undefined;
+export function ownFixture(pid: number | undefined, dataDir: string, fixtureHome?: string): void {
+  if (pid) owned = { pid, dataDir, fixtureHome };
 }
 
 // Kill the throwaway daemon launched in global-setup and remove its temp data
@@ -59,6 +59,7 @@ export default async function globalTeardown(): Promise<void> {
       killHoldersFor(meta.dataDir);
       try {
         rmSync(meta.dataDir, { recursive: true, force: true });
+        if (owner.fixtureHome === owner.dataDir + '-home') rmSync(owner.fixtureHome, { recursive: true, force: true });
         rmSync(`${meta.dataDir}-scratches`, { recursive: true, force: true });
       } catch {
         /* ignore */

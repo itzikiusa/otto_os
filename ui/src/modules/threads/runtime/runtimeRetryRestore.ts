@@ -20,6 +20,7 @@ export async function restoreFailedTurnToDraft(opts: {
   draft: ReturnType<typeof runtimeDrafts.for>;
   text: string;
   attachments?: readonly MessageAttachment[];
+  plan?: boolean;
   canRestore?: () => boolean;
   transformText?: (text: string) => string;
   focusComposer: () => void;
@@ -32,6 +33,7 @@ export async function restoreFailedTurnToDraft(opts: {
     );
     if (!runtimeDrafts.owns(opts.sessionId, opts.draft) || (opts.canRestore && !opts.canRestore())) return;
     const cleanText = opts.transformText ? opts.transformText(opts.text) : opts.text;
+    if (opts.plan) opts.draft.plan = true;
     if (cleanText) opts.draft.text = mergeQueuedEdit(opts.draft.text, cleanText);
     if (hydrated.length > 0) opts.draft.images = mergeQueuedAttachments(opts.draft.images, hydrated);
     opts.draft.flushSave();
@@ -48,13 +50,16 @@ export async function buildFailedTurnResendDraft(opts: {
   draft: ReturnType<typeof runtimeDrafts.for>;
   text: string;
   attachments?: readonly MessageAttachment[];
+  plan?: boolean;
 }): Promise<RuntimeDraftContent> {
   // History already contains the complete submitted prompt, including any IDE context.
   const sent = snapshotDraft(opts.draft);
   const images = await hydrateRetryAttachments(opts.attachments, (aid) =>
     fetchRuntimeSessionAttachmentBytes(opts.sessionId, aid),
   );
-  return { ...sent, text: opts.text, images, context: [], fresh_context: false };
+  // The historical turn can require Plan even with the independent draft
+  // in Code. A Plan draft also remains a constraint on reusing an old task.
+  return { ...sent, text: opts.text, images, context: [], fresh_context: false, plan: !!(opts.plan || sent.plan) };
 }
 
 export function restorePoppedQueuedMessageToDraft(opts: {
@@ -77,11 +82,14 @@ export function restorePoppedQueuedMessageToDraft(opts: {
   // The daemon always returns plan (even false) with a complete payload.
   // Missing overrides then mean inherit, not "reuse the current draft's".
   if (s?.plan !== undefined) {
+    // Merging a queued task must never remove Plan from existing text.
+    targetDraft.plan ||= s.plan;
     targetDraft.model = s.model === '' ? null : s.model;
     targetDraft.effort = (s.effort ?? null) as typeof targetDraft.effort;
     targetDraft.pickedMode = s.access_mode ?? null;
     targetDraft.freshContext = false;
     targetDraft.provider = null;
+    targetDraft.accountId = null;
   }
   targetDraft.flushSave();
   if (opts.editedSessionId === opts.activeSessionId) opts.focusComposer();

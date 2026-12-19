@@ -60,22 +60,20 @@ function telemetryRoute(parts: readonly string[]): string {
 const _shareTokens = new SvelteMap<string, string>();
 
 // Per-window last-route persistence (multi-window restore). Desktop-app only:
-// a fresh Tauri window loads with an empty hash, so restoring the saved route
+// a fresh Rune window loads with an empty hash, so restoring the saved route
 // reopens the exact view the window showed before relaunch. Plain-browser
 // behavior is untouched (deep links / reloads already carry a hash; a fresh
 // web load should keep landing on the default view).
 const LS_LAST_ROUTE = 'otto_last_route';
 // The side-by-side pane (an iframe of the main window) never reads or writes
 // the window's last route: its own route lives in the host's side-pane state.
-const IS_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window && !isEmbedded;
+const IN_DESKTOP = typeof window !== 'undefined' && '__OTTO_DESKTOP__' in window && !isEmbedded;
 
 /** Returns the hash restored from the saved last route, or null. */
 function restoreLastRoute(): string | null {
-  if (!IS_TAURI) return null;
-  // A freshly-minted window may carry an injected initial route (e.g. the snip
-  // editor window: windows.rs adds `window.__OTTO_ROUTE__='snip/<id>'` to the
-  // init script). Consume-once — delete before applying — so a later hard
-  // reload of the window falls back to the normal per-window restore below.
+  if (!IN_DESKTOP) return null;
+  // Older hosts supplied a one-shot snip route in the init script. Rune
+  // sets the hash on the initial URL, which also preserves query parameters.
   const injected = (window as { __OTTO_ROUTE__?: unknown }).__OTTO_ROUTE__;
   delete (window as { __OTTO_ROUTE__?: unknown }).__OTTO_ROUTE__;
   if (typeof injected === 'string' && /^[A-Za-z0-9/_-]+$/.test(injected)) {
@@ -94,7 +92,7 @@ function restoreLastRoute(): string | null {
 }
 
 function persistLastRoute(hash: string): void {
-  if (!IS_TAURI) return;
+  if (!IN_DESKTOP) return;
   // Ephemeral room/share views are never sticky, nor is a route no page answers.
   if (ephemeralRoute(hash) || !knownHash(hash)) return;
   lsSet(winKey(LS_LAST_ROUTE), hash);
@@ -240,8 +238,8 @@ class Router {
       if (isNativePane && nativePaneContext) {
         const { host } = nativePaneContext;
         void Promise.all([
-          import('@tauri-apps/api/webview'),
-          import('@tauri-apps/api/event'),
+          import('#desktop/webview'),
+          import('#desktop/event'),
         ]).then(async ([{ getCurrentWebview }, { emitTo }]) => {
           const view = getCurrentWebview();
           const child = view.label;

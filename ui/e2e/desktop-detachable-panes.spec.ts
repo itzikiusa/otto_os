@@ -29,10 +29,10 @@ async function installNativeFixture(page: Page): Promise<void> {
     };
     Object.assign(window, {
       __paneFixture: fixture,
-      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+      __OTTO_EVENTS__: {
         unregisterListener: (_event: string, id: number) => listeners.delete(id),
       },
-      __TAURI_INTERNALS__: {
+      __OTTO_DESKTOP__: {
         metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
         transformCallback(callback: (value: unknown) => void) {
           const id = nextId++;
@@ -50,6 +50,7 @@ async function installNativeFixture(page: Page): Promise<void> {
           }
           if (command === 'plugin:event|unlisten') return;
           if (command === 'windows_registry') return ['main'];
+          if (command === 'keep_awake_state') return { active: false, until_ms: null };
           if (command === 'pane_state') return state;
           if (command === 'pane_open') {
             if (fixture.failNextOpen) {
@@ -111,6 +112,118 @@ async function openPair(page: Page): Promise<void> {
 async function calls(page: Page, command: string): Promise<number> {
   return page.evaluate((cmd) => (window as unknown as FixtureWindow).__paneFixture.calls.filter((c) => c.command === cmd).length, command);
 }
+
+async function menu(page: Page, id: string): Promise<void> {
+  await page.evaluate((action) => (window as unknown as FixtureWindow).__paneFixture.emit('otto://menu', action), id);
+}
+
+test('shell keyboard toggles the floating bar and navigates to Settings and back', async ({ page }) => {
+  await openPair(page);
+  const bar = page.getByRole('combobox', { name: 'Ask Otto or search commands' });
+  await page.keyboard.press('Meta+k');
+  await expect(bar).toBeFocused();
+  await bar.fill('draft');
+  await page.keyboard.press('Meta+k');
+  await expect(bar).toBeHidden();
+  await page.keyboard.press('Meta+,');
+  await expect(page).toHaveURL(/#\/settings\/appearance/);
+  await page.keyboard.press('Meta+Shift+ArrowLeft');
+  await expect(page).toHaveURL(/#\/agents/);
+  await page.keyboard.press('Meta+Shift+ArrowRight');
+  await expect(page).toHaveURL(/#\/settings\/appearance/);
+});
+
+test('shell keyboard and native menu leave the window behind the command palette alone', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('otto_bar_pref', 'hidden'));
+  await openPair(page);
+  const palette = page.getByRole('dialog', { name: 'Command palette' });
+  await page.keyboard.press('Meta+k');
+  await expect(palette).toBeVisible();
+  await page.keyboard.press('Meta+k');
+  await expect(palette).toBeHidden();
+  await page.keyboard.press('Meta+k');
+  const search = palette.getByLabel('Search commands');
+  await search.fill('keep me');
+  await page.keyboard.press('Meta+,');
+  await menu(page, 'settings');
+  await menu(page, 'new-workspace');
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue('keep me');
+  await expect(page).toHaveURL(/#\/agents/);
+  await expect(page.getByRole('dialog', { name: 'Add Workspace' })).toHaveCount(0);
+  await menu(page, 'close-tab');
+  await expect(palette).toBeHidden();
+  await expect(page.getByTestId('side-pane')).toHaveCount(1);
+  expect(await calls(page, 'pane_close')).toBe(0);
+  await menu(page, 'settings');
+  await expect(page).toHaveURL(/#\/settings\/appearance/);
+});
+
+test('shell keyboard and menu preserve a modal draft over a side pane until Close Tab', async ({ page }) => {
+  await openPair(page);
+  await menu(page, 'new-workspace');
+  const sheet = page.getByRole('dialog', { name: 'Add Workspace' });
+  const name = sheet.getByLabel('Name', { exact: true });
+  await name.fill('draft workspace');
+  for (const key of ['Meta+k', 'Meta+,', 'Control+Tab', 'Control+1', 'Meta+Shift+ArrowLeft']) {
+    await page.keyboard.press(key);
+  }
+  for (const action of ['settings', 'new-session', 'walkthroughs']) await menu(page, action);
+  await expect(name).toBeFocused();
+  await expect(name).toHaveValue('draft workspace');
+  await expect(page).toHaveURL(/#\/agents/);
+  await menu(page, 'close-tab');
+  await expect(sheet).toBeHidden();
+  await expect(page.getByTestId('side-pane')).toHaveCount(1);
+  expect(await calls(page, 'pane_close')).toBe(0);
+});
+
+test('shell keyboard Close Tab reaches a dirty dialog inside the focused native pane before closing the pane', async ({ page }) => {
+  await openPair(page);
+  // Two documents, as in the native host. Relay the exact menu message from
+  // the shell into the second page, which serves as its focused WKWebView.
+  const pane = await page.context().newPage();
+  await installNativeFixture(pane);
+  await pane.addInitScript(() => Object.assign(window, { __OTTO_NATIVE_PANE__: { host: 'main' } }));
+  await pane.goto('/?embed=1#/connections');
+  await pane.getByRole('button', { name: 'New connection', exact: true }).last().click();
+  const sheet = pane.getByRole('dialog', { name: 'New connection' });
+  await sheet.getByRole('button', { name: 'MySQL', exact: true }).click();
+  const host = sheet.getByLabel('Host', { exact: true });
+  await host.fill('draft.invalid');
+  const guestRoute = () => pane.evaluate(() =>
+    (window as unknown as FixtureWindow).__paneFixture.calls.filter(({ command, args }) =>
+      command === 'pane_to_host' && (args.message as { type: string }).type === 'route').at(-1)?.args.message);
+  await expect.poll(guestRoute).toMatchObject({ overlayOpen: true });
+  await page.evaluate((route) => {
+    // A native child taking focus blurs the host document.
+    Object.defineProperty(document, 'hasFocus', { value: () => false });
+    const fixture = (window as unknown as FixtureWindow).__paneFixture;
+    fixture.emit('otto://pane-to-host', route);
+    fixture.emit('otto://pane-to-host', { ns: 'otto-side', type: 'focus' });
+    fixture.emit('otto://menu', 'settings');
+    fixture.emit('otto://menu', 'close-tab');
+  }, await guestRoute());
+  const forwarded = () => page.evaluate(() =>
+    (window as unknown as FixtureWindow).__paneFixture.calls.find(({ command, args }) =>
+      command === 'pane_to_guest' && (args.message as { type: string }).type === 'menu')?.args.message);
+  await expect.poll(forwarded).toEqual({ ns: 'otto-side', type: 'menu', id: 'close-tab' });
+  await pane.evaluate((msg) => (window as unknown as FixtureWindow).__paneFixture.emit('otto://pane-to-guest', msg), await forwarded());
+  const confirm = pane.getByRole('dialog', { name: /Discard unsaved changes/ });
+  await confirm.getByRole('button', { name: /Cancel|Keep/ }).click();
+  await expect(host).toHaveValue('draft.invalid');
+  await expect(page).toHaveURL(/#\/agents/);
+  expect(await calls(page, 'pane_event')).toBe(0);
+  expect(await calls(page, 'pane_close')).toBe(0);
+
+  await pane.keyboard.press('Escape');
+  await confirm.getByRole('button', { name: 'Discard', exact: true }).click();
+  await expect(sheet).toHaveCount(0);
+  await expect.poll(guestRoute).toMatchObject({ overlayOpen: false });
+  await page.evaluate((route) => (window as unknown as FixtureWindow).__paneFixture.emit('otto://pane-to-host', route), await guestRoute());
+  await menu(page, 'settings');
+  await expect(page).toHaveURL(/#\/settings\/appearance/);
+});
 
 async function paneAction(page: Page, label: string): Promise<void> {
   await page.getByTestId('pane-window-menu').first().click();
@@ -211,6 +324,12 @@ test('host menu occludes an attached native surface and restores it on dismissal
 });
 
 test('agent shell commands still find and focus a detached pane from a narrow host', async ({ page }) => {
+  // Exercise the running app's dispatcher through its actual socket. Importing
+  // a source file here could create a second registry or fail on a built SPA.
+  let send!: (frame: unknown) => void;
+  await page.routeWebSocket('**/ws/events*', (socket) => {
+    send = (frame) => socket.send(JSON.stringify(frame));
+  });
   await openPair(page);
   await paneAction(page, 'Detach side pane');
   await page.setViewportSize({ width: 780, height: 640 });
@@ -221,17 +340,14 @@ test('agent shell commands still find and focus a detached pane from a narrow ho
   });
   // Deliver through the real UI command dispatcher. Permission/grant decisions
   // belong to the daemon and are exercised in desktop-agent-ui-control.spec.ts.
+  await expect.poll(() => typeof send).toBe('function');
+  send({ type: 'hello_ack', conn_id: 'detachable-fixture' });
   for (const [command, args] of [['open', { module: 'connections' }], ['focus', { pane: 'side' }]] as const) {
-    await page.evaluate(async ({ command, args }) => {
-      const modulePath = '/src/lib/uiCommands.ts';
-      const bridge = await import(modulePath);
-      bridge.handleUiFrame({ type: 'hello_ack', conn_id: 'detachable-fixture' });
-      bridge.handleUiFrame({
-        type: 'ui_command', id: `detachable-${command}`, session_id: 'fixture-agent',
-        command, args, deadline_ms: 5000,
-        agent: { session_id: 'fixture-agent', title: 'Pane test', provider: 'shell' },
-      });
-    }, { command, args });
+    send({
+      type: 'ui_command', id: `detachable-${command}`, session_id: 'fixture-agent',
+      command, args, deadline_ms: 5000,
+      agent: { session_id: 'fixture-agent', title: 'Pane test', provider: 'shell' },
+    });
   }
   await expect.poll(() => results.length).toBe(2);
   for (const result of results) {

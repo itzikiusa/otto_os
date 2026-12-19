@@ -1,32 +1,45 @@
 <script lang="ts">
-  // The new-thread stage's attachments: `picker` is the hidden image / PDF
-  // input the composer's one attach menu opens (`open()`), `list` previews
-  // them (they go with a runtime thread's first message).
+  // The start composer's + menu and file previews. Media follows the
+  // destination agent's capabilities. Text becomes removable context.
+  import Icon from '../../../lib/components/Icon.svelte';
+  import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import RuntimeComposerImages from './RuntimeComposerImages.svelte';
+  import { pickFiles } from './textFiles';
   import type { StageAttachments } from './stageAttachments.svelte';
 
-  let { part, files }: { part: 'picker' | 'list'; files: StageAttachments } = $props();
+  let { part, files, busy = false, onmention, onemoji, onterminal, oncontext }: {
+    part: 'picker' | 'list';
+    files: StageAttachments;
+    busy?: boolean;
+    onmention?: () => void;
+    onemoji?: () => void;
+    onterminal?: () => void;
+    oncontext?: () => void;
+  } = $props();
   let input = $state<HTMLInputElement | null>(null);
 
-  /** Open the system file chooser (images, and PDFs where the agent takes them). */
-  export function open(): void {
-    input?.click();
+  function open(e: MouseEvent): void {
+    const can = files.can;
+    ctxMenu.showAt(e.currentTarget as HTMLElement, [
+      { label: 'File or folder', icon: 'file', hint: '@', action: onmention },
+      ...(can.images || can.files ? [{ label: can.files ? (can.images ? 'Image or PDF…' : 'PDF…') : 'Image…', icon: 'image', action: () => pickFiles(input, can) }] : []),
+      { label: 'Attach text or code…', icon: 'file', hint: 'up to 128 KiB', action: () => pickFiles(input) },
+      ...(oncontext ? [{ label: 'Add workspace context…', icon: 'folder', action: oncontext }] : []),
+      { label: 'Insert emoji…', icon: 'smile', hint: ':', action: onemoji },
+      ...(onterminal ? [{ separator: true }, { label: 'Start in terminal…', icon: 'terminal', action: onterminal }] : []),
+    ]);
+  }
+
+  function read(el: HTMLInputElement): void {
+    void files.add([...(el.files ?? [])]);
+    el.value = '';
   }
 </script>
 
 {#if part === 'list'}
-  {#if files.list.length}<RuntimeComposerImages images={files.list} onremove={(i) => files.remove(files.list[i])} />{/if}
-{:else if files.can.images}
-  <input
-    bind:this={input}
-    type="file"
-    accept={files.can.files ? 'image/*,application/pdf' : 'image/*'}
-    multiple
-    hidden
-    data-testid="new-thread-attach-input"
-    onchange={(e) => {
-      void files.add([...(e.currentTarget.files ?? [])]);
-      e.currentTarget.value = '';
-    }}
-  />
+  {#if files.picked.length}<RuntimeComposerImages images={files.picked} onremove={(i) => files.remove(files.picked[i])} />{/if}
+{:else}
+  <button type="button" class="icon-btn" aria-haspopup="menu" aria-label="Attach" title="Attach a file or choose how to start"
+    data-testid="new-thread-attach" disabled={busy} onclick={open}><Icon name="plus" size={16} /></button>
+  <input bind:this={input} type="file" multiple hidden data-testid="new-thread-attach-input" onchange={(e) => read(e.currentTarget)} />
 {/if}

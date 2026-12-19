@@ -7,6 +7,15 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.2
+
+- **Otto for Mac now runs on Rune.** The new desktop host keeps your existing workspace data, browser interface, terminal tools, detachable panes, menu bar controls and update channel.
+- **See what the agent received.** Open **Threads → ⋯ → View → Agent setup…** to compare the current session, previous requests and unsent changes. To omit Otto’s introduction to delegation tools on fresh conversations, turn off **Settings → Threads → Include subagent instructions**.
+- **Review context before sending.** Attach an edited excerpt from a Git diff, Vault note or another conversation. Check what will carry over when switching providers and recover a failed resume without losing the draft.
+- **More reliable provider settings and replies.** Threads keeps Plan, access, account and reasoning choices in sync with provider responses. Fixes include empty follow-up replies in Pi, lost custom instructions in Codex and late updates after reconnecting.
+- **Design Hall opens on its own.** Product is hidden by default. You can reopen saved stories from **Settings → Appearance → Built-in plugins on this device**. Existing records and scheduled work are preserved.
+- **More reliable plugin startup.** Team Performance and older plugin pages now report readiness correctly. Enabling a plugin during startup no longer starts it a second time.
+
 #### 0.8.6-rc.1
 
 - **Reliable Antigravity (`agy` ACP) subagent live progress and lifecycle tracking.** `agy` emits empty ACP stdout payloads for `invoke_subagent` and `manage_subagents` while writing real `conversationId`s, transcript URIs, active-subagent lists, and `<SYSTEM_MESSAGE>` reports to the parent transcript. Otto now correlates and links subagents from the parent transcript even during active prompted turns, tails up to 32 concurrent child transcripts with a 2 MiB line cap (fixing silently dropped >64 KiB `write_file`/`edit_file` steps), streams child reasoning, tool steps, and command exit codes without prematurely settling while a subagent waits on its own background commands/timers, unwraps `agy` 1.6+ `<SYSTEM_MESSAGE>` preambles cleanly, and authoritatively settles stopped, killed, failed, cancelled, or exited subagents so finished subagents never remain stuck in `Working`.

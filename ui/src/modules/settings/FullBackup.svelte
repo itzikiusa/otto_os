@@ -31,6 +31,7 @@
     if (exporting) return;
     const seq = ++exportSeq;
     exporting = true;
+    downloaded = null;
     error = '';
     try {
       // Stream raw bytes from the daemon and download as a Blob without
@@ -50,7 +51,7 @@
       }
       const blob = await resp.blob();
       if (destroyed || seq !== exportSeq) return;
-      downloadBlob(blob, `otto-data-${new Date().toISOString().slice(0, 10)}.json`);
+      if (!(await downloadBlob(blob, `otto-data-${new Date().toISOString().slice(0, 10)}.json`))) return;
       const data = safeJsonParse<StateArchive | null>(await blob.text(), null);
       if (destroyed || seq !== exportSeq || !data) return;
       downloaded = {

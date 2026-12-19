@@ -8,15 +8,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PAGE_ROUTES, ephemeralHash, knownHash, knownRoute, parseResumePoints } from '../src/lib/routeKeys.ts';
-import { routeAllowed } from '../src/lib/sidebar.ts';
+import { BUILTIN_PAGES, ROUTE_GATE, routeAllowed } from '../src/lib/sidebar.ts';
 
 const read = (p: string): string => readFileSync(join(import.meta.dirname, '..', 'src', p), 'utf8');
 
-test('PAGE_ROUTES matches the shell page map (plus the gate page itself)', () => {
-  const src = read('shell/pages.svelte.ts');
-  const body = src.slice(src.indexOf('const LOADERS'), src.indexOf('};', src.indexOf('const LOADERS')));
-  const keys = [...body.matchAll(/^\s*'?([a-z][a-z-]*)'?:\s*\(\)/gm)].map((m) => m[1]).filter((k) => k !== 'route-gate');
-  assert.deepEqual([...keys].sort(), [...PAGE_ROUTES].sort());
+test('every registered page except the private gate has a known route', () => {
+  assert.equal(knownRoute(ROUTE_GATE), false);
+  assert.equal(PAGE_ROUTES.length, BUILTIN_PAGES.size - 1);
+  for (const id of BUILTIN_PAGES.keys()) assert.equal(knownRoute(id), id !== ROUTE_GATE, id);
 });
 
 test('pageKeyOf sends an unknown module to the gate, not to Agents, and checks the role gate', () => {

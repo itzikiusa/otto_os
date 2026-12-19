@@ -76,8 +76,8 @@ test('desktop file URLs load via the local reader, reload changed content and re
     if (window.top !== window) return;
     let seq = 0;
     Object.assign(window, {
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
-      __TAURI_INTERNALS__: {
+      __OTTO_EVENTS__: { unregisterListener() {} },
+      __OTTO_DESKTOP__: {
         metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
         transformCallback() { return ++seq; }, unregisterCallback() {}, convertFileSrc: (p: string) => p,
         async invoke(command: string, args: { address: string }) {

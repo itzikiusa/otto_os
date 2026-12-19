@@ -6,6 +6,7 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon, { type IconName } from '../../../lib/components/Icon.svelte';
   import { getArtifact } from '../../../lib/api/design';
+  import { canEditAudio } from '../../../lib/design/audioAccess';
   import type { DesignArtifact } from '../../../lib/api/types';
   import type { RigInfo } from '../../../lib/design/scene3d';
   import { loadErrorText } from '../../../lib/loadError';
@@ -73,7 +74,7 @@
 
   const ACTIONS = $derived<{ id: string; icon: IconName; label: string; hint: string; run: () => void }[]>([
     { id: 'change', icon: 'edit', label: 'Change something', hint: 'Tell me what to change', run: () => router.go(createHref('a', id, 'change')) },
-    ...(kind === 'character'
+    ...(kind === 'character' && canEditAudio()
       ? [{ id: 'voice', icon: 'mic' as IconName, label: 'Give it a voice', hint: 'Make it talk', run: () => router.go(createHref('voice', id)) }]
       : []),
   ]);

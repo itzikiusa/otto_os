@@ -19,7 +19,7 @@ export function svgToPngDownload(
   svgEl: SVGSVGElement,
   filename: string,
   scale = 2,
-): Promise<PngExportResult> {
+): Promise<PngExportResult | null> {
   const vb = svgEl.viewBox?.baseVal;
   const w = Math.max(1, (vb && vb.width) || svgEl.getBoundingClientRect().width || 800);
   const h = Math.max(1, (vb && vb.height) || svgEl.getBoundingClientRect().height || 600);
@@ -52,7 +52,7 @@ export function svgToPngDownload(
   const svgBlob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' });
   const svgUrl = URL.createObjectURL(svgBlob);
 
-  return new Promise<PngExportResult>((resolve, reject) => {
+  return new Promise<PngExportResult | null>((resolve, reject) => {
     const img = new Image();
     img.onerror = () => {
       URL.revokeObjectURL(svgUrl);
@@ -78,8 +78,10 @@ export function svgToPngDownload(
           reject(new Error('Couldn’t encode PNG image.'));
           return;
         }
-        downloadBlob(blob, filename);
-        resolve({ width: outW, height: outH, scaledDown });
+        downloadBlob(blob, filename).then(
+          (saved) => resolve(saved ? { width: outW, height: outH, scaledDown } : null),
+          reject,
+        );
       }, 'image/png');
     };
     img.src = svgUrl;

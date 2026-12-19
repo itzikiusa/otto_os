@@ -3,7 +3,8 @@
 // (threadsPageMenu.ts): what a send does while the agent works (Steer
 // where supported by default, or Queue), how many tool calls the timeline
 // shows (workLog.ts visibleTools; default all), and where a subagent opens
-// (the subagent views read it; default the side panel).
+// (the subagent views read it; default the side panel). The first-message
+// delegation preference also applies to sends in other open windows.
 import type { MidTurn } from './composerSend';
 import type { ToolVisibility } from './workLog';
 
@@ -16,16 +17,21 @@ class ThreadPrefs {
   midTurn = $state<MidTurn>('steer');
   tools = $state<ToolVisibility>('all');
   subagentIn = $state<SubagentOpenIn>('panel');
+  delegationInstructions = $state(true);
 
   constructor() {
-    try {
-      const v = readThreadPrefs();
-      if (v.midTurn === 'queue' || v.midTurn === 'steer') this.midTurn = v.midTurn;
-      if (TOOLS.includes(v.tools as ToolVisibility)) this.tools = v.tools as ToolVisibility;
-      if (v.subagentIn === 'main') this.subagentIn = 'main';
-    } catch {
-      /* none saved, or private mode */
-    }
+    this.read();
+    if (typeof window !== 'undefined') window.addEventListener('storage', (event) => {
+      if (event.key === KEY || event.key === null) this.read();
+    });
+  }
+
+  private read(): void {
+    const v = readThreadPrefs();
+    this.midTurn = v.midTurn === 'queue' ? 'queue' : 'steer';
+    this.tools = TOOLS.includes(v.tools as ToolVisibility) ? v.tools as ToolVisibility : 'all';
+    this.subagentIn = v.subagentIn === 'main' ? 'main' : 'panel';
+    this.delegationInstructions = v.delegationInstructions !== false;
   }
 
   setMidTurn(m: MidTurn): void {
@@ -43,9 +49,17 @@ class ThreadPrefs {
     this.save();
   }
 
+  setDelegationInstructions(enabled: boolean): void {
+    this.delegationInstructions = enabled;
+    this.save();
+  }
+
   private save(): void {
     try {
-      localStorage.setItem(KEY, JSON.stringify({ midTurn: this.midTurn, tools: this.tools, subagentIn: this.subagentIn }));
+      localStorage.setItem(KEY, JSON.stringify({
+        midTurn: this.midTurn, tools: this.tools, subagentIn: this.subagentIn,
+        ...(!this.delegationInstructions && { delegationInstructions: false }),
+      }));
     } catch {
       /* private mode */
     }

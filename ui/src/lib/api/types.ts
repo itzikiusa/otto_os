@@ -8,9 +8,9 @@
 export * from './types/activity';
 export * from './types/argocd';
 export * from './types/gha';
-export * from './types/agent-runtime'; // Includes RuntimeThreadPage for paged browsing.
+export * from './types/agent-runtime'; // Includes RuntimeThreadPage, TurnInput and RuntimeDraftContent.plan.
 export * from './types/api-client';
-export * from './types/auth';
+export * from './types/auth'; // Includes separate built-in and plugin grants.
 export * from './types/automation';
 export * from './types/aws';
 export * from './types/brokers';
@@ -22,7 +22,7 @@ export * from './types/database';
 export * from './types/design';
 export * from './types/design-assist';
 export * from './types/events';
-export * from './types/fs';
+export * from './types/fs'; // FsBrowse reports incomplete host and session directory listings.
 export * from './types/git';
 export * from './types/issue-follow-up';
 export * from './types/git-merge';

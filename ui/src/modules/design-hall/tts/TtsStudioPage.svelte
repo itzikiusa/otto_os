@@ -1,5 +1,5 @@
 <script lang="ts">
-  // Built-in Voice / TTS Studio (`#/design/tts`) under unified Product:
+  // Built-in Voice / TTS Studio (`#/design/tts`) in Design Hall:
   // macOS Built-in Voices out-of-the-box + extensible HTTP TTS providers,
   // character voice presets for game NPCs/narrator, dialogue script batch
   // synthesis, interactive waveform player, clip history, and 1-click export to workspace.
@@ -17,6 +17,7 @@
   import { loadErrorText } from '../../../lib/loadError';
   import { plural } from '../../../lib/plural';
   import { auth } from '../../../lib/stores/auth.svelte';
+  import { canEditAudio } from '../../../lib/design/audioAccess';
   import { keyboard } from '../../../lib/stores/keyboard.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { toasts } from '../../../lib/toast.svelte';
@@ -52,8 +53,8 @@
     type FailedBatchLine,
   } from './ttsStudioHelpers';
 
-  const canEdit = $derived(auth.can('product', 'edit') || auth.can('design', 'edit'));
-  const canAdmin = $derived(auth.can('product', 'admin') || auth.can('design', 'admin'));
+  const canEdit = $derived(canEditAudio());
+  const canAdmin = $derived(auth.can('product', 'admin'));
   const wsId = $derived(ws.currentId);
 
   let providers = $state.raw<TtsProvider[]>([]);
@@ -499,7 +500,7 @@
 </script>
 
 <div class="tts-page" data-testid="tts-studio-page">
-  <PageHeader title="Product" subtitle="Game dialogue, character voices and narration" tabsPlacement="start">
+  <PageHeader title="Design Hall" subtitle={canEdit ? 'Game dialogue, character voices and narration' : 'Read only · Generating speech needs Product edit access and workspace Editor access.'} tabsPlacement="start">
     {#snippet tabs()}
       <ProductModeTabs active="voice" />
     {/snippet}
@@ -621,7 +622,7 @@
               stoppedLines={stoppedBatchLines}
               failedLines={failedBatchLines}
               {batchSummary}
-              {generating}
+              generating={generating || !canEdit}
               onResume={() => void resumeBatch(stoppedBatchLines)}
               onRetryFailed={() => void resumeBatch(failedBatchLines.map(f => f.line))}
             />
@@ -642,7 +643,7 @@
                 title={selectedClip.title}
                 subtitle={`${selectedClip.character_name ? `${selectedClip.character_name} · ` : ''}${selectedClip.voice_id} · ${selectedClip.format.toUpperCase()} · ${formatAudioBytes(selectedClip.size_bytes)}${selectedClip.visemes?.cues?.length ? ` · ${plural(selectedClip.visemes.cues.length, 'viseme cue')}` : ''}${loadingAudio && !resolvedAudioUrl ? ' · Loading audio…' : ''}`}
                 ondownload={resolvedAudioBlob ? downloadSelected : undefined}
-                onexport={() => (exportClip = selectedClip)}
+                onexport={canEdit ? () => (exportClip = selectedClip) : undefined}
               />
             {/if}
           {/if}
@@ -656,7 +657,7 @@
   <TtsProviderManagerModal {canAdmin} onclose={() => (manageOpen = false)} onchanged={() => void loadAll()} />
 {/if}
 
-{#if exportClip}
+{#if exportClip && canEdit}
   {@const c = exportClip}
   <WorkspaceExportModal
     title="Export audio clip to workspace"

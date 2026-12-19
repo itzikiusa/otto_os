@@ -30,33 +30,77 @@ export function fileReading(host: HTMLElement, opts: { tab: OpenFileTab; preview
   const state = positions.get(opts.tab) ?? {};
   positions.set(opts.tab, state);
   const selector = opts.preview ? '[data-preview-scroll]' : '.cm-scroller';
-  let frame = 0;
+  const saved = state[mode];
+  const mount = new MutationObserver(findReader);
+  let extent: ResizeObserver | undefined;
+  let cancelRestore: (() => void) | undefined;
 
   function record(e: Event): void {
     const target = e.target;
-    if (target instanceof HTMLElement && target.matches(selector) && target.clientHeight) {
+    if (!cancelRestore && target instanceof HTMLElement && target.matches(selector) && target.clientHeight) {
       state[mode] = { left: target.scrollLeft, top: target.scrollTop };
     }
   }
 
-  // Either reader may mount asynchronously. Observe only until it appears.
-  const saved = state[mode];
-  const observer = new MutationObserver(restore);
-  function restore(): void {
+  function findReader() {
     const el = host.querySelector<HTMLElement>(selector);
-    if (!el || !saved) return;
-    observer.disconnect();
-    frame = requestAnimationFrame(() => el.scrollTo(saved));
+    if (!el) return;
+    mount.disconnect();
+    const content = !opts.preview && el.querySelector('.cm-content');
+    if (content) {
+      // WebKit may clamp even a wheel scroll to zero while CodeMirror
+      // exchanges virtual gaps for lines. Keep the last measured document
+      // height in the scroll area through that redraw. Measuring the content
+      // independently lets the area shrink again after reflow or a refresh.
+      extent = new ResizeObserver(([entry]) => {
+        const height = entry?.borderBoxSize[0]?.blockSize;
+        if (height) el.style.setProperty('--tf-source-height', `${height}px`);
+      });
+      extent.observe(content, { box: 'border-box' });
+    }
+    if (saved) cancelRestore = restoreWhenVisible(el, saved);
   }
-  if (saved) {
-    observer.observe(host, { childList: true, subtree: true });
-    restore();
+
+  // The reader can mount behind the compact file tree, where scrolls into
+  // its zero-height viewport are discarded. Wait for a visible layout.
+  function restoreWhenVisible(el: HTMLElement, position: Position) {
+    let frame = 0;
+    const input = new AbortController();
+    const layout = new ResizeObserver(() => {
+      if (!el.clientHeight || !el.clientWidth || frame) return;
+      // CodeMirror can replace its estimated line heights during the first
+      // virtual redraw. Verify the offset once, never fighting user input.
+      const apply = (verify: boolean) => {
+        frame = 0;
+        if (!el.clientHeight || !el.clientWidth) return;
+        if (el.scrollTop !== position.top || el.scrollLeft !== position.left) el.scrollTo(position);
+        if (verify) cancel();
+        else frame = requestAnimationFrame(() => apply(true));
+      };
+      frame = requestAnimationFrame(() => apply(false));
+    });
+    function cancel() {
+      layout.disconnect();
+      cancelAnimationFrame(frame);
+      input.abort();
+      cancelRestore = undefined;
+    }
+    for (const type of ['pointerdown', 'wheel', 'touchstart', 'keydown']) {
+      host.addEventListener(type, cancel, { capture: true, passive: true, signal: input.signal });
+    }
+    layout.observe(el);
+    return cancel;
+  }
+  if (saved || !opts.preview) {
+    mount.observe(host, { childList: true, subtree: true });
+    findReader();
   }
   host.addEventListener('scroll', record, true);
   return {
     destroy() {
-      observer.disconnect();
-      cancelAnimationFrame(frame);
+      mount.disconnect();
+      extent?.disconnect();
+      cancelRestore?.();
       host.removeEventListener('scroll', record, true);
     },
   };

@@ -7,6 +7,7 @@
   import { formatBytes } from '../../lib/metric-format';
   import { plural } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
+  import { downloadLink } from '../../lib/downloadLink';
   import { loadErrorText } from '../../lib/loadError';
   import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -889,7 +890,7 @@
                                 <a
                                   class="att-dl-link"
                                   href={attachmentUrls[att.id]}
-                                  download={att.filename}
+                                  download={att.filename} onclick={downloadLink}
                                 >
                                   Download
                                 </a>

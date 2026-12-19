@@ -7,7 +7,7 @@
 //
 //   entry          index.html's entry chunk + static closure (every document)
 //   shell          the shell chunk (src/shell/App.svelte) + closure, minus entry
-//   page:<key>     each shell/pages.svelte.ts LOADERS target + closure, minus
+//   page:<key>     each plugins/builtins.ts BUILTIN_PAGES target + closure, minus
 //                  entry ∪ shell — the bytes a first visit to that page adds
 //   rightPanel     the right activity panel (src/shell/RightPanel.svelte, which
 //                  the Agents page loads with itself) + closure, minus entry ∪
@@ -47,6 +47,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
+import { BUILTIN_PAGES } from '../src/plugins/builtins.ts';
 
 const UI = join(dirname(fileURLToPath(import.meta.url)), '..');
 const DIST = join(UI, 'dist');
@@ -60,7 +61,6 @@ const MANIFEST = join(DIST, '.vite', 'manifest.json');
 // budgets, and −13.2 KB against the branch before the group; every page
 // target shrank (no page budget was raised).
 const BUDGET = join(UI, 'scripts', 'bundle-budget.json');
-const PAGES = join(UI, 'src', 'shell', 'pages.svelte.ts');
 const RIGHT_PANEL = join(UI, 'src', 'shell', 'RightPanel.svelte');
 /** Allowed growth over the recorded budget before CI fails. */
 const TOLERANCE = 0.03;
@@ -157,8 +157,14 @@ function loaderMap(file, marker) {
   return out;
 }
 
-// Page targets straight from the lazy page map.
-const pages = loaderMap(PAGES, 'const LOADERS');
+// Import the same pure registry as the router. A registered page needs a
+// literal dynamic import so Vite can split it and this script can budget it.
+const pages = new Map();
+for (const [id, page] of BUILTIN_PAGES) {
+  const src = String(page.load).match(/import\(['"](\.\.?\/[^'"]+)['"]\)/)?.[1];
+  if (!src) throw new Error(`bundle-budget: no literal import for "${id}"`);
+  pages.set(id, join('src/plugins', src).replaceAll('\\', '/'));
+}
 for (const [key, src] of pages) {
   if (manifest[src]) measure(`page:${key}`, src, minus(closure(src), base));
 }
@@ -200,7 +206,7 @@ if (args.has('--write-prefetch')) {
 }
 
 // ---- lazy-only: heavy components out of named pages' static import sets ----
-/** Heavy component → the page keys (shell/pages.svelte.ts) that must reach it
+/** Heavy component → the page keys (plugins/builtins.ts) that must reach it
  *  only through a dynamic import. */
 const LAZY_ONLY = {
   'src/lib/components/Terminal.svelte': [
@@ -248,7 +254,7 @@ for (const [src, keys] of Object.entries(LAZY_ONLY)) {
   for (const key of keys) {
     const page = pages.get(key);
     if (!page || !manifest[page]) {
-      ruleFailures.push(`lazy-only: page "${key}" is not in shell/pages.svelte.ts LOADERS — update LAZY_ONLY`);
+      ruleFailures.push(`lazy-only: page "${key}" is not in plugins/builtins.ts BUILTIN_PAGES — update LAZY_ONLY`);
       continue;
     }
     const leaked = [...closure(page)].filter((f) => heavy.has(f));
@@ -271,7 +277,7 @@ for (const [pkg, keys] of Object.entries(LAZY_ONLY_PKG)) {
   for (const key of keys) {
     const page = pages.get(key);
     if (!page || !manifest[page]) {
-      ruleFailures.push(`lazy-only: page "${key}" is not in shell/pages.svelte.ts LOADERS — update LAZY_ONLY_PKG`);
+      ruleFailures.push(`lazy-only: page "${key}" is not in plugins/builtins.ts BUILTIN_PAGES — update LAZY_ONLY_PKG`);
       continue;
     }
     const leaked = [...closure(page)].filter((f) => heavy.has(f));

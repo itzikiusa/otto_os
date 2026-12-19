@@ -1,7 +1,7 @@
-// Streaming downloader for Jenkins builds (artefacts and build logs):
+// Streaming downloader for Jenkins builds and GitHub Actions (artifacts and logs):
 // - The desktop app on this Mac: the daemon writes the file into ~/Downloads
-//   (`POST <download route>/save`) and Finder shows it — nothing passes
-//   through the page (its WKWebView can neither stream to disk nor download).
+//   (`POST <download route>/save`) and Finder shows it. This keeps large
+//   logs and artifacts out of the webview and off the IPC bridge.
 // - Streams directly to a chosen file via File System Access API when available
 //   (zero Blob buffering in the webview).
 // - Falls back to a bounded, cancellable ReadableStream transfer with live
@@ -149,8 +149,7 @@ export async function streamArtifactDownload(
     const blob = await resp.blob();
     if (signal.aborted) return false;
     onProgress({ loaded: blob.size, total: total ?? blob.size });
-    downloadBlob(blob, fileName);
-    return true;
+    return downloadBlob(blob, fileName, signal);
   }
 
   const reader = resp.body.getReader();
@@ -177,8 +176,7 @@ export async function streamArtifactDownload(
       }
     }
     const blob = new Blob(chunks, { type: resp.headers.get('content-type') ?? 'application/octet-stream' });
-    downloadBlob(blob, fileName);
-    return true;
+    return downloadBlob(blob, fileName, signal);
   } catch (e) {
     if (signal.aborted || isAbortError(e)) return false;
     throw e;

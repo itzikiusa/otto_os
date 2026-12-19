@@ -34,7 +34,7 @@ pub struct ServerDef {
 /// The Jenkinsfile language server's registry `lang`.
 pub const JENKINSFILE_LANG: &str = "jenkinsfile";
 
-/// The daemon's own binary when this process is `ottod` (the Tauri sidecar keeps the name);
+/// The daemon's own binary when this process is `ottod` (the desktop sidecar keeps the name);
 /// `None` in any other host (a test binary must never be spawned as a server).
 fn own_ottod() -> Option<String> {
     let exe = std::env::current_exe().ok()?;

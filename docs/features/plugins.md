@@ -1,4 +1,59 @@
-# Custom Plugins (runtime, out-of-process)
+# Plugins
+
+## Built-in page plugins
+
+The pages that ship with Otto are registered in
+[`ui/src/plugins/builtins.ts`](../../ui/src/plugins/builtins.ts). In
+**Settings → Appearance → Built-in plugins on this device**, turn on an
+optional page for this device. Product is the first optional page and starts
+off. Design Hall and its media tools remain available independently.
+
+Disabling a page removes its sidebar entry, commands and lazy loading. A saved
+link offers to reopen it if you have permission. Other windows with a live
+editor apply the change after you leave the page. Hiding a sidebar item is a
+separate preference and leaves its commands available. Page activation leaves
+server permissions, saved data and scheduled operations unchanged.
+
+## What each switch controls
+
+| Action | Scope | What changes | What continues |
+| --- | --- | --- | --- |
+| Hide a sidebar item | Navigation on this device | Removes that row | Search, commands and saved links can still open the page for authorized users. |
+| Turn off an optional built-in page | This device's UI | Blocks loading, prefetch and agent navigation. A live editor in another window finishes its visit first. | The daemon still serves authorized requests. Data, grants and scheduled work remain. |
+| Disable a custom plugin in **Settings → Plugins** | Everyone using that daemon | A human root administrator stops its supervised process. Otto removes the proxy target, rejects new plugin-token calls and stops serving its UI assets. | Installed files, plugin data and grants remain. Previously submitted work can have its own lifecycle. |
+| Revoke a user's plugin grant | That user | Blocks access through the plugin's protected endpoints. | The process continues for other authorized users. |
+| Disable an IDE extension | The IDE registry | Removes its contributions from active discovery. | The separately managed custom sidecar and any previously launched tools have their own lifecycles. |
+
+An enabled custom plugin can also be **stopped** after a crash. Its page can
+still offer recovery. The proxy has no destination until the process starts
+again. A disabled plugin must be enabled explicitly.
+
+If one installation supplies both a runtime service and an `ide` contribution,
+check both **Settings → Plugins** and **IDE extensions & plugins**. The IDE
+reads contributions in `~/otto-plugins/` separately from the sidecar's
+enabled flag. See [IDE plugins](ide.md#9-runtime-ide-plugins).
+
+Product follows the built-in page rules. Its switch has no effect on the
+server's Product permissions. Voice Studio lives in Design Hall and continues
+to use the Product permission for its existing `/product/tts/*` endpoints.
+Keep the required role grants for the features people use.
+
+### Registering a built-in page
+
+For developers, each entry declares its stable id, icon, group, access gate,
+literal dynamic import and any nested routes. A route inherits the plugin's
+navigation and activation. `keepAlive` opts into the shell's bounded cache.
+Use `optional` for pages ready to be turned off. Check any background work,
+related actions, deep links and unsaved editor state before opting in. Test the
+page both ways. The registry rejects conflicting routes, icons and landing
+pages. The [built-in plugin guide](../plugins/BUILTINS.md) covers registration,
+permissions, telemetry, command routing and tests.
+
+Only bundled code can provide a page loader. External plugins retain their
+separate process, iframe and permission model. The daemon uses a static copy
+of approved page ids. Its services are still built and installed with Otto.
+
+## Custom plugins (runtime, out-of-process)
 
 Otto's **Custom Plugins** let you add a whole new app section — its own UI **and**
 its own backend — by installing an **external sidecar process at runtime**, with
@@ -19,8 +74,7 @@ back into Otto (repos, Jira credentials, agent runs). Plugins can be written in
 
 ## 1. Overview & where it lives
 
-A plugin is **not** a compiled-in feature and **not** a Tauri/webview extension.
-It is a separate program on disk that Otto runs as a child process when the
+A runtime plugin is a program on disk that Otto runs as a child process when the
 plugin is **enabled**, and forwards traffic to. Because everything happens at
 runtime in `ottod`, you install, enable, disable, and remove plugins from a
 running Otto — you never rebuild the app or its UI bundle.
@@ -127,6 +181,12 @@ the iframe loads, the parent hands it everything it needs via a `postMessage`
   scheme:  'light' | 'dark' }
 ```
 
+After mounting its controls the plugin can reply with
+`{ type: 'otto:ready' }`. The host checks the frame window and origin.
+Desktop WebKit cannot read a cross-origin iframe's document. A successful
+load also reveals legacy plugins there. A readable, empty page still times
+out with Retry. Readiness is independent of the sidecar's health check.
+
 When the person later switches light/dark, the theme or the accent, the parent
 posts `{ type: 'otto:theme', theme, scheme }` with the fresh values — apply it
 the same way so an open plugin follows the app.
@@ -173,6 +233,25 @@ You can also drive these from the API directly (see §9). New plugins are
 **disabled by default** and only **root** can install/enable/disable/remove.
 
 ---
+
+### Restore a plugin whose files were moved
+
+An installed plugin has three separate parts. The registration in **Settings →
+Plugins** records its source path and launch command. The source folder
+contains its code. The plugin stores its own state in
+`<data_dir>/plugins/<slug>/`. For example, Team Performance keeps its
+scan history, reports, estimates and configuration there. Removing the code
+can leave all of these intact.
+
+1. Check the installed source path and slug. Keep the plugin disabled and
+   back up its state directory before starting a recovered version.
+2. If the source path is missing, restore a trusted copy to that path.
+   Check the manifest slug, launch command and version. Preserve any
+   existing custom files. If the registration is gone, review and install
+   the trusted plugin with its original slug in **Settings → Plugins**.
+3. Check any saved automatic scan settings before enabling the plugin.
+   Team Performance can resume a scheduled scan on startup. Confirm the
+   page opens and previous reports are listed before requesting new work.
 
 ## 4. The manifest (`otto-plugin.json`)
 
@@ -248,9 +327,9 @@ before the generic policy table):
 - Every `/api/v1/plugins/<slug>/*` (proxy) request requires a grant on `<slug>`:
   **`GET` ⇒ `view`, any other method ⇒ `edit`**.
 - **Root bypasses** — root has effective `admin` on every plugin.
-- The sidebar nav entry for a plugin shows only if the user has **≥ view**. The
-  UI reads each plugin's `slug → capability` from `/auth/capabilities`
-  (`canPlugin(slug, 'view')`) to filter `Rail.svelte` / `Navigator.svelte`.
+- Navigation and saved links use `canPlugin(slug, 'view')`. This checks
+  `plugin_capabilities[slug]` from `/auth/capabilities`. The plugin and
+  a built-in feature with the same name can have different grants.
 - New plugins are **root-only** until you grant access.
 
 Granting (root): **Settings → Users**, or via the API:
@@ -356,14 +435,11 @@ while). Files: `Cargo.toml`, `src/main.rs`, `otto-plugin.json`, `ui/index.html`.
 - **Crash isolation:** a sidecar runs in its own process; if it dies, proxied
   calls return `502` but `ottod` and the rest of the app keep working.
 
-### ⚠️ Installed-app rebuild caveat (read this)
+### Older installations
 
-The currently **installed 0.1.0 app does not yet expose plugins** — Settings →
-Plugins and the runtime plugin routes only appear after the app is **rebuilt and
-redeployed** with the plugin code. If you are running the shipped 0.1.0 build and
-don't see the **Plugins** settings tab, that is expected: rebuild + redeploy Otto
-(sidecar copy + Tauri build + reinstall) before plugins are available. The
-feature works in `cargo run -p ottod` / `npm run dev` against this tree today.
+Version 0.1.0 predates Settings → Plugins. An installation that old needs
+both a newer desktop frontend and its matching daemon before runtime plugins
+can be enabled. See the [release guide](../RELEASE.md).
 
 ---
 
@@ -403,6 +479,7 @@ feature works in `cargo run -p ottod` / `npm run dev` against this tree today.
 | Proxied call returns **403** | Caller lacks the needed grant (`GET`=view, write=edit) on `<slug>`. |
 | Host-API call returns **401** | Missing/invalid `OTTO_PLUGIN_TOKEN`, or the plugin is disabled (token only authenticates while enabled). |
 | Iframe loads but stays blank | The UI never handled `otto:init` (`apiBase`/`token`), or `ui` points at a dir without `index.html`. See [`../plugins/AUTHORING.md`](../plugins/AUTHORING.md) §5. |
+| The plugin page loaded but did not finish starting | Older desktop hosts need an `otto:ready` reply from a cross-origin plugin. Check the installed UI version, then use **Retry** after updating its files. |
 | Install from local path "did nothing" | Local installs **copy** into `~/otto-plugins/<slug>`; edits to the original folder won't take effect — re-install, or point the source at the home copy. |
 | "Could not reach the daemon" in Settings → Plugins | `ottod` briefly restarted (e.g. after an app update). Click **Retry**. |
 

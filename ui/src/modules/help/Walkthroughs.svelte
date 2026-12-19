@@ -25,9 +25,9 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
-  import { routeAllowed as sidebarRouteAllowed } from '../../lib/sidebar';
+  import { builtinEnabled, routeAllowed as sidebarRouteAllowed } from '../../lib/sidebar';
   import { GUIDE_GROUPS, searchSections, splitChord, timeLabel, type GuideSection } from './guide';
-  import { DEFAULT_GUIDE_ID, GUIDE_INDEX as GUIDES, guideIndexById as guideById } from './sectionsIndex';
+  import { DEFAULT_GUIDE_ID, GUIDE_INDEX, guideIndexById as guideById } from './sectionsIndex';
   import type TourFilm from './TourFilm.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -49,7 +49,9 @@
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideSection from '../../lib/components/side/SideSection.svelte';
 
-  const guideIds = new Set(GUIDES.map((g) => g.id));
+  const GUIDES = $derived(GUIDE_INDEX.filter((g) => builtinEnabled(g.id)));
+  // Explicit help links still explain how to enable an optional plugin.
+  const guideIds = new Set(GUIDE_INDEX.map((g) => g.id));
   // The guide text is one lazy chunk (./sections.ts); the rail, titles and
   // ⌘K come from the index already in the page.
   let texts = $state<Map<string, GuideSection> | null>(null);

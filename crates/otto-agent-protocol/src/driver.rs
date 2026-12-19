@@ -19,6 +19,23 @@ use otto_core::agent_runtime::{
     TurnTerminalStatus, TurnTokenUsage,
 };
 
+/// The runtime composer's command token (`hostCommands.ts` also accepts
+/// dotted provider commands). A leading slash alone is insufficient:
+/// absolute paths like `/Users/me/project` are ordinary prompt text.
+pub(crate) fn slash_command(text: &str) -> Option<(&str, &str)> {
+    let rest = text.trim_start().strip_prefix('/')?;
+    let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    (!name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-')))
+    .then_some((name, args.trim_start()))
+}
+
+pub(crate) fn is_slash_command(text: &str) -> bool {
+    slash_command(text).is_some()
+}
+
 #[derive(Debug, Clone)]
 pub struct LaunchContext {
     /// The Otto runtime session id (stable across respawns).
@@ -129,6 +146,9 @@ pub enum DriverEvent {
         level: String,
         latest: bool,
     },
+    /// The provider refused a turn carrying a provisional model change.
+    /// Keep the provider's original failure code on the terminal event.
+    ModelNotApplied,
     /// Update the exact user message, even if replies arrive out of order.
     Interjection {
         item_id: String,
@@ -250,6 +270,9 @@ pub enum DriverEvent {
 pub struct DriverStep {
     /// The user item whose delivery requires a separate provider reply.
     pub pending_steer_id: Option<String>,
+    /// This step writes the initial user input of this turn. A config or
+    /// handshake write alone must never settle an earlier pending message.
+    pub dispatch_turn: Option<String>,
     pub events: Vec<DriverEvent>,
     /// Complete JSON documents, one per stdin line.
     pub writes: Vec<String>,
@@ -430,6 +453,25 @@ pub fn rpc_key(id: &serde_json::Value) -> String {
         serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
     }
+}
+
+/// A provider may silently open a different conversation when asked to
+/// resume a missing one. Never let a queued prompt follow that redirect.
+pub(crate) fn native_session_id(
+    expected: Option<&str>,
+    reported: Option<&str>,
+) -> Result<String, ProviderFailure> {
+    let message = match reported.filter(|id| !id.trim().is_empty()) {
+        Some(id) if expected.is_none_or(|e| id == e) => return Ok(id.to_owned()),
+        Some(_) => "The agent opened a different conversation while resuming. No message was sent.",
+        None => "The agent did not return a conversation ID. No message was sent.",
+    };
+    Err(ProviderFailure {
+        class: "handshake_error".into(),
+        message: message.into(),
+        code: None,
+        retryable: Some(true),
+    })
 }
 
 /// A JSON-RPC `error` object as a failure.
@@ -654,9 +696,42 @@ pub trait StructuredDriver: Send + 'static {
     /// (400): the provider cannot take it (images, effort).
     fn prompt(&mut self, turn_id: &str, req: &RuntimePromptReq) -> Result<DriverStep, DriverError>;
 
+    /// Eligibility at launch is distinct from consent at send time. An
+    /// existing custom command cannot become eligible by changing settings.
+    fn mark_builtin_context_target(&mut self) {}
+
+    /// The already launched driver can accept a separate workspace block.
+    /// A later settings change cannot grant this to a custom process.
+    fn accepts_workspace_background(&self) -> bool {
+        false
+    }
+
+    /// A separate background block for a trusted, opted-in conversation.
+    /// Never rewrite the user's message or a provider's system instructions.
+    fn prompt_with_background(
+        &mut self,
+        turn_id: &str,
+        req: &RuntimePromptReq,
+        _background: Option<String>,
+    ) -> Result<DriverStep, DriverError> {
+        self.prompt(turn_id, req)
+    }
+
+    /// A prompt admitted by the runtime is waiting for startup or a
+    /// configuration reply. Bound this wait separately from model output.
+    fn pending_dispatch(&self) -> Option<&str> {
+        None
+    }
+
     /// Whether `req.model` switches on the running process. Otherwise the
     /// runtime restarts the child with the new model, resuming its thread.
     fn switches_model_live(&self) -> bool {
+        false
+    }
+
+    /// Keep a live switch's rollback point over a transient config failure
+    /// until a retry confirms or definitively refuses the same selection.
+    fn retrying_model(&self) -> bool {
         false
     }
 

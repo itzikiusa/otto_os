@@ -1,14 +1,7 @@
 <script lang="ts">
   import { announceShown } from '../../../lib/announce.svelte';
-  // The Otto tab of an open design (every studio — the assist pipeline works
-  // on any text/JSON format):
-  //
-  //   ┌ Otto (claude ▾)  ● Working · View live session ┐  agent + live state
-  //   │ thread: You › Otto (AGENT) … provenance chips   │  turns + variant runs
-  //   │         variants tray: Apply · Compare · ✕ why  │
-  //   ├ context: Section · Brand kit · LOY-142 · refs   │  what Otto will see
-  //   │ quick actions                                   │
-  //   └ composer (⌘Enter)                               ┘
+  // Every studio shares this Otto tab. It shows the live agent, conversation
+  // and variants, the context the agent can see, quick actions and composer.
   //
   // Agents are visible and ask first: every answer is attributed, a committed
   // turn is a NEW version (Compare → Restore the previous one), variants wait
@@ -168,8 +161,11 @@
     } catch { /* keys are shown instead of rule text */ }
   }
 
+  // A new version replaces the artifact object. Keep the current composer,
+  // model and apply confirmation until the user opens a different design.
+  const artifactId = $derived(artifact.id);
   $effect(() => {
-    void artifact.id;
+    void artifactId;
     untrack(() => {
       turns = [];
       runs = [];

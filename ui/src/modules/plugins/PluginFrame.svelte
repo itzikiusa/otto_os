@@ -26,7 +26,7 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { router } from '../../lib/router.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
-  import { pluginFrameAction, pluginSlugOk, postPluginInit } from './pluginFrame';
+  import { pluginContentMounted, pluginFrameAction, pluginSlugOk, postPluginInit } from './pluginFrame';
 
   let { slug }: { slug: string } = $props();
 
@@ -305,12 +305,7 @@
   }
 
   function frameHasMountedContent(): boolean {
-    try {
-      const body = frame?.contentDocument?.body;
-      return !!body && (body.childElementCount > 0 || (body.textContent?.trim().length ?? 0) > 0);
-    } catch {
-      return true;
-    }
+    return pluginContentMounted(frame, origin !== location.origin);
   }
 
   function onload() {

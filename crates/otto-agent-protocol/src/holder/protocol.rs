@@ -78,6 +78,16 @@ fn default_raw_null() -> Box<serde_json::value::RawValue> {
 pub struct HolderCheckpoint {
     pub session_id: String,
     pub provider: RuntimeProvider,
+    /// An admitted first turn can overlap the child handshake. A restored
+    /// daemon re-arms the watchdog only for a still-starting process.
+    #[serde(default)]
+    pub handshake_pending: bool,
+    /// Provider defaults are displayed but deliberately never pinned in
+    /// SQLite. A refused live switch can also arrive while detached.
+    #[serde(default)]
+    pub reported_model: Option<String>,
+    #[serde(default)]
+    pub switch_from: Option<(Option<String>, bool)>,
     #[serde(default)]
     pub acked_seq: u64,
     #[serde(default = "default_raw_null")]
@@ -187,6 +197,17 @@ impl HolderCheckpoint {
         Ok(Self {
             session_id,
             provider,
+            handshake_pending: v
+                .get("handshake_pending")
+                .and_then(|p| p.as_bool())
+                .unwrap_or(false),
+            reported_model: v
+                .get("reported_model")
+                .and_then(|m| m.as_str())
+                .map(str::to_owned),
+            switch_from: v
+                .get("switch_from")
+                .and_then(|s| serde_json::from_value(s.clone()).ok()),
             acked_seq,
             driver_state,
             active_turn_id,

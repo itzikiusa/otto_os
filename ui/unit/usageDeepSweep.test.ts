@@ -148,7 +148,7 @@ test('WhereItWent model export respects the selected provider and normalizes non
   };
   const f = componentFunctions(new URL('../src/modules/usage/WhereItWent.svelte', import.meta.url), ['exportShown', 'selectedModelProvider'], state);
 
-  assert.equal(f.exportShown(), 'otto-usage-models-codex-7d-otto-2026-12-12.csv');
+  assert.equal(f.exportShown().file, 'otto-usage-models-codex-7d-otto-2026-12-12.csv');
   assert.equal(allModelsCalled, 0);
   assert.equal(exported.length, 1);
   assert.equal(exported[0].rows.length, 1);
@@ -156,7 +156,7 @@ test('WhereItWent model export respects the selected provider and normalizes non
 
   // Stale provider filter not present in models falls back to exporting all models.
   state.usageUi.modelProvider = 'grok';
-  assert.equal(f.exportShown(), 'otto-usage-models-7d-otto-2026-12-12.csv');
+  assert.equal(f.exportShown().file, 'otto-usage-models-7d-otto-2026-12-12.csv');
   assert.equal(allModelsCalled, 1);
 
   // Non-admin with remembered `work` view normalizes to `provider`.
@@ -165,7 +165,7 @@ test('WhereItWent model export respects the selected provider and normalizes non
     admin: false,
     usageUi: { where: 'work', modelProvider: 'all' },
   });
-  assert.equal(nonAdminF.exportShown(), 'otto-usage-providers-7d-otto-2026-12-12.csv');
+  assert.equal(nonAdminF.exportShown().file, 'otto-usage-providers-7d-otto-2026-12-12.csv');
   assert.equal(providersCalled, 1);
 });
 

@@ -22,7 +22,6 @@
   import type { Session } from '../../lib/api/types';
   import { personalAgentName } from '../../lib/personalAgentBadges';
   import ThreadRowSlot from './ThreadRowSlot.svelte';
-  import WindowedRows from '../../lib/components/WindowedRows.svelte';
   import ThreadHistoryBrowser from './ThreadHistoryBrowser.svelte';
   import ThreadSidebarRow from './ThreadSidebarRow.svelte';
   import InboxFold from '../../lib/components/InboxFold.svelte';
@@ -45,6 +44,7 @@
   const isPageActive = usePageActive();
   import { mapLimit } from '../../lib/poll';
   import { inboxLive } from './threadInbox.svelte';
+  import { labelProjectFolders } from '../../shell/remoteWorkspaceLabels';
   import { threadMeta } from './threadMeta.svelte';
   import { threadClass, threadRowState } from './threadNav.svelte';
   import {
@@ -174,7 +174,7 @@
     for (const c of threads.extraProjects) {
       if (!map.has(c)) map.set(c, { key: c, label: projectNameFromCwd(c), cwd: c });
     }
-    return [...map.values()];
+    return labelProjectFolders([...map.values()]);
   });
 
   const activeFilterLabel = $derived.by(() => {
@@ -498,9 +498,11 @@
 </script>
 
 {#snippet familyRows(rows: readonly FamilyRow[], pinned = false)}
-  <WindowedRows items={rows} keyOf={(r) => r.session.id} rowSel=".tsr-wrap" min={40} rowH={50} overscan={8}>
-    {#snippet render(item, i)}
-      <ThreadRowSlot session={item.session} eager={i < 12 || item.child || item.kids.length > 0 || item.session.id === threads.focusedSessionId || foldedFamilies[item.session.id] === false}>
+  <!-- The slot already virtualizes each row. Preserve one lightweight focus
+       target per thread so remote jumps, End and range selection work
+       outside the current viewport and across independently sized folds. -->
+  {#each rows as item, i (item.session.id)}
+    <ThreadRowSlot session={item.session} eager={i < 12 || item.session.id === threads.focusedSessionId || foldedFamilies[item.session.id] === false}>
       <ThreadSidebarRow
         session={item.session}
         variant={pinned && threads.isPinned(item.session.id) ? 'pinned' : 'active'}
@@ -511,9 +513,8 @@
         onmenu={showThreadMenu}
         {onselect}
       />
-      </ThreadRowSlot>
-    {/snippet}
-  </WindowedRows>
+    </ThreadRowSlot>
+  {/each}
 {/snippet}
 
 {#snippet noMainThreads()}

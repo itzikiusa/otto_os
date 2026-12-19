@@ -194,7 +194,7 @@ test('Canvas is no separate destination: #/canvas is gated by Design Hall and hi
   assert.equal(routeAllowed('canvas', (f) => f === 'design'), true);
   assert.equal(routeAllowed('canvas', (f) => f === 'canvas'), false);
   assert.equal(routeAllowed('canvas/scene-1', (f) => f === 'design'), true);
-  assert.equal(navIdForModule('canvas'), 'product');
+  assert.equal(navIdForModule('canvas'), 'design');
   assert.ok(!SIDEBAR_MODULES.some((m) => m.id === 'canvas'));
   assert.ok(!goToEntries(all()).some((e) => /canvas/i.test(e.title)), 'no "Go to Canvas" in ⌘K');
 });

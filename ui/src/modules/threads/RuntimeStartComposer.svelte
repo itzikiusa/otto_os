@@ -1,6 +1,7 @@
 <script lang="ts">
+  import type { RuntimeStartComposerProps } from './runtime/runtimeComposerProps';
   // Shared start composer for new threads, embedded conversations and Council.
-  import { untrack, type Snippet } from 'svelte';
+  import { untrack } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import type { RuntimeAccessMode } from '../../lib/api/types';
   import { EmojiAssistView } from '../../lib/components/emojiAssistLazy.svelte';
@@ -14,6 +15,7 @@
     formatModelLabel,
     nextInteractionModeToggle,
     normalizeEffort,
+    pickerEfforts,
     supportsEffortSelection,
     supportsInteractionMode,
     type EffortLevel,
@@ -22,10 +24,10 @@
   import { agentProviders, defaultAgentProvider, displayProvider, orderThreadHarnesses, providerReadiness, runtimeBaselineCaps, topLevelProviders } from '../../lib/providers';
   import { isImmediateSlashCommand, parseInteractiveSlashInput, type ComposerSlashCommand } from '../../lib/slashActions';
   import { auth } from '../../lib/stores/auth.svelte';
-  import { composerViewState, getTransientComposerDraft, saveTransientComposerDraft } from '../../lib/stores/runtimeDraftCursor';
+  import { composerViewState, getTransientComposerDraft, getTransientComposerMode, saveTransientComposerDraft } from '../../lib/stores/runtimeDraftCursor';
   import { toasts } from '../../lib/toast.svelte';
   import { STAGE_SLASH_COMMANDS } from './newThreadMenus';
-  import { addComposerContext, assembleComposerMessage, fileMentionContext, type ComposerContext } from './runtime/composerContext';
+  import { addComposerContext, assembleComposerMessage, fileMentionContext } from './runtime/composerContext';
   import { fileDrop } from './runtime/composerDrop';
   import CouncilStagePicker from './runtime/CouncilStagePicker.svelte';
   import { council, councilAgentLabel } from './runtime/councilStage.svelte';
@@ -38,64 +40,26 @@
   import { terminalTakesEffort } from '../../lib/providerRegistry';
   import { isRuntimeProvider } from './runtime/runtimeThreads.svelte';
   import StageAttach from './runtime/StageAttach.svelte';
+  import StageTerminal from './runtime/StageTerminal.svelte';
   import { StageAttachments } from './runtime/stageAttachments.svelte';
   import { capsOf } from './runtime/attachmentSupport';
+  import { accessMenu } from './runtime/accessModes';
+  import { runtimeModeCommands, sendBlock } from './runtime/composerTarget';
+  import RuntimeSendBlock from './runtime/RuntimeSendBlock.svelte';
   import { readStartAccount, readStartPick, startPickStore, writeStartPick } from '../../lib/startPick';
   import StartAccountChip from './StartAccountChip.svelte';
-  import { autoGrow, initialProvider, isFlowCommand, stageSlashItems, startHarnesses, type StartLaunch, type StartMeta } from './startComposer';
+  import { autoGrow, initialProvider, isFlowCommand, stageSlashItems, startHarnesses } from './startComposer';
   import { MentionMenuView, StageSlashView } from './threadLazy.svelte';
   import { buildModeMenu } from './threadPickerMenus';
   import { harnessLabel } from './threadsHelpers';
 
   const ModelPicker = lazyComponent(() => import('../../lib/components/ModelPickerPopover.svelte'));
 
-  interface Props {
-    /** The folder the thread works in ('' = none yet): `@` completion and the file picker. */
-    cwd: string;
-    /** The folder a full-access confirm names when `cwd` is empty. */
-    pickerStart?: string;
-    /** The unsent text survives a reload under this key. */
-    draftKey: string;
-    /** A narrow column (an embed): denser, chips shrink to icons. */
-    compact?: boolean;
-    /** Only agents that run a structured thread and are installed (embeds). */
-    runtimeOnly?: boolean;
-    /** Ask several agents at once (Threads). */
-    allowCouncil?: boolean;
-    /** The agent it starts on (else the person's default). */
-    defaultProvider?: string;
-    /** Remember the last agent · model · effort under this scope (Threads:
-     *  per workspace; an embed: per host kind). Access is never remembered. */
-    rememberScope?: string;
-    /** The access chip's mode (Threads: the person's pick, else the saved
-     *  default); null hides the chip. Shown for a structured agent only. */
-    accessMode?: RuntimeAccessMode | null;
-    onaccess?: (mode: RuntimeAccessMode) => void;
-    placeholder?: string;
-    inputLabel?: string;
-    /** The host's error under the box (a folder that can't be used…). */
-    error?: string;
-    onlaunch: (req: StartLaunch) => Promise<boolean>;
-    /** Escape in an empty box; true = the host handled it. */
-    onescape?: () => boolean;
-    above?: Snippet<[StartMeta]>;
-    below?: Snippet<[StartMeta]>;
-    /** Text to open with, replacing the box ("Continue with this answer"); `onprefilled` takes it. */
-    prefill?: string | null;
-    onprefilled?: () => void;
-    /** Notify the host when the prompt text changes (e.g. worktree branch preview). */
-    onpromptchange?: (text: string) => void;
-    /** Flow preset shortcuts: first in the `/` popup (shadowing same-name built-ins), sent as typed. */
-    flowSlash?: readonly ComposerSlashCommand[];
-    /** A flow preset is picked: send launches it (with any attached images
-     *  and PDFs), the preset picks every role's agent, and Ask several doesn't apply. */
-    flowActive?: boolean;
-  }
   let {
-    cwd, pickerStart = '', draftKey, compact = false, runtimeOnly = false, allowCouncil = true, defaultProvider, rememberScope,
+    cwd, pickerStart = '', draftKey, workspaceId, compact = false, runtimeOnly = false, allowTerminal = false, allowCouncil = true, defaultProvider, rememberScope,
     accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, above, below, prefill = null, onprefilled, onpromptchange,
     flowSlash = [], flowActive = false,
-  }: Props = $props();
+  }: RuntimeStartComposerProps = $props();
 
   const ready = (p: string): boolean => providerReadiness(p).available;
   const allHarnesses = $derived(startHarnesses(orderThreadHarnesses(agentProviders()), runtimeOnly, (p) => isRuntimeProvider(p, auth.meta), ready));
@@ -111,7 +75,8 @@
   let selectedEffort = $state<EffortLevel | null>(null);
   let interactionMode = $state<InteractionMode>('full');
   let prompt = $state('');
-  let stageContext = $state.raw<ComposerContext[]>([]);
+  let terminalReview = $state(false);
+  let workspacePicker = $state<ReturnType<typeof RuntimeContextChips>>();
   let ownError = $state('');
   let busy = $state(false);
   let composerBoxEl = $state<HTMLDivElement | null>(null);
@@ -126,15 +91,21 @@
   // its agent reports (`MetaResp.runtime_capabilities`), never from its name.
   const stageCaps = $derived(capsOf(null, runtimeBaselineCaps(provider, auth.meta)));
   function newAttachments(): StageAttachments {
-    return new StageAttachments(() => stageCaps, () => runtime && !councilOn);
+    return new StageAttachments(() => stageCaps, () => runtime && (!councilOn || flowActive));
   }
   let files = $state(newAttachments());
   const modeSupported = $derived(supportsInteractionMode(provider, auth.meta) && !runtime);
-  const planSupported = $derived(runtime && !!stageCaps.plan);
+  const accessShown = $derived(!!accessMode && runtime && !councilOn && !flowActive);
+  const planSupported = $derived(runtime && !councilOn && !flowActive && !!stageCaps.plan);
   const takesEffort = $derived(runtime ? (stageCaps.efforts?.length ?? 0) > 0 : terminalTakesEffort(provider, auth.meta, supportsEffortSelection(provider, auth.meta)));
   const planShown = $derived(interactionMode === 'plan' && (modeSupported || planSupported));
+  const blocked = $derived(sendBlock(
+    councilOn ? 'Ask several' : flowActive ? 'This flow' : harnessLabel(provider),
+    { ...files.can, plan: modeSupported || planSupported }, interactionMode === 'plan', files.picked,
+  ));
   const viewStateArg = $derived({ key: draftKey, hasText: prompt.length > 0 });
-  const stageExtrasByKey = new Map<string, { context: ComposerContext[]; files: StageAttachments }>();
+  const stageExtrasByKey = new Map<string, StageAttachments>();
+  const canTerminal = $derived(allowTerminal && runtime && !runtimeOnly && !councilOn && !flowActive);
   let hydratedKey = '';
   $effect(() => hydrateDraft(draftKey));
   function hydrateDraft(nextKey: string): void {
@@ -142,26 +113,27 @@
       const prevKey = hydratedKey;
       // Persist outgoing project draft, @file context chips, and attachments to its own key BEFORE switching (#25).
       if (prevKey) {
-        saveTransientComposerDraft(prevKey, untrack(() => prompt));
         // Keep the attachment owner, including any reads still in progress.
         untrack(() => {
-          if (stageContext.length || files.picked.length || files.pending) stageExtrasByKey.set(prevKey, { context: stageContext, files });
+          saveTransientComposerDraft(prevKey, prompt, undefined, interactionMode);
+          if (files.context.length || files.picked.length || files.pending) stageExtrasByKey.set(prevKey, files);
           else stageExtrasByKey.delete(prevKey);
         });
       }
       hydratedKey = nextKey;
       const saved = getTransientComposerDraft(nextKey) ?? '';
+      const mode = getTransientComposerMode(nextKey);
+      if (mode) interactionMode = mode;
       if (prevKey || (saved && !untrack(() => prompt))) prompt = saved;
       if (prevKey) {
-        const extras = stageExtrasByKey.get(nextKey);
-        stageContext = extras ? extras.context : [];
-        files = extras?.files ?? newAttachments();
+        files = stageExtrasByKey.get(nextKey) ?? newAttachments();
+        terminalReview = false;
       }
     }
   }
   $effect(() => {
     const key = draftKey, val = prompt;
-    if (key && key === hydratedKey) saveTransientComposerDraft(key, val);
+    if (key && key === hydratedKey) saveTransientComposerDraft(key, val, undefined, interactionMode);
     onpromptchange?.(val);
   });
   const displayProv = $derived(displayProvider(provider, auth.meta));
@@ -192,7 +164,13 @@
     if (pick) {
       selectProvider(pick.provider);
       selectedModel = pick.model;
-      selectedEffort = normalizeEffort(pick.effort);
+      // Stored choices can outlive a provider upgrade. A named account
+      // has its own catalog, so test only its family-level capabilities
+      // until its picker has fetched the account-specific model list.
+      const effort = normalizeEffort(pick.effort);
+      const available = accountId && runtime ? stageCaps.efforts
+        : pickerEfforts(provider, selectedModel, auth.meta, runtime ? stageCaps.efforts : undefined);
+      selectedEffort = effort && takesEffort && available?.includes(effort) ? effort : null;
     }
   });
   $effect(() => {
@@ -242,7 +220,12 @@
 
   function openModeMenu(anchor?: HTMLElement): void {
     const target = anchor ?? agentEl;
-    if (!target || !modeSupported) return;
+    if (!target) return;
+    if (runtime && accessShown && accessMode && onaccess) {
+      ctxMenu.showAt(target, accessMenu(accessMode, harnessLabel(provider), cwd || pickerStart, onaccess), { align: 'end' });
+      return;
+    }
+    if (!modeSupported) return;
     ctxMenu.showAt(target, buildModeMenu(interactionMode, (m) => (interactionMode = m)), { align: 'end' });
   }
 
@@ -260,11 +243,12 @@
   export function setDraft(text: string, restoreFrom?: string): void {
     // A failed launch may have moved the stage into its new worktree.
     // Keep its mentions and attachments together with the retry text.
-    if (restoreFrom && !stageContext.length && !files.pending && !files.picked.length) {
+    if (restoreFrom && !files.context.length && !files.pending && !files.picked.length) {
+      const mode = getTransientComposerMode(restoreFrom);
+      if (mode && interactionMode !== 'plan') interactionMode = mode;
       const extras = stageExtrasByKey.get(restoreFrom);
       if (extras) {
-        stageContext = extras.context;
-        files = extras.files;
+        files = extras;
         stageExtrasByKey.delete(restoreFrom);
       }
     }
@@ -274,10 +258,6 @@
 
   function handleDropFiles(dropped: File[]): void {
     if (busy) return;
-    if (!files.can.images) {
-      ownError = `${harnessLabel(provider)} takes no file attachments here.`;
-      return;
-    }
     ownError = '';
     void files.add(dropped);
   }
@@ -288,8 +268,8 @@
     return run({ withPrompt: true, message: text, titleSeed: text, raw: true, access, background: false });
   }
 
-  async function run(o: { withPrompt: boolean; message: string; titleSeed: string; raw: boolean; access?: RuntimeAccessMode; background: boolean }): Promise<boolean> {
-    if (busy || files.pending) return false;
+  async function run(o: { withPrompt: boolean; message: string; titleSeed: string; raw: boolean; access?: RuntimeAccessMode; background: boolean; terminal?: { effort: EffortLevel | null } }): Promise<boolean> {
+    if (busy || files.pending || blocked) return false;
     const readiness = providerReadiness(provider);
     if (!provider || !readiness.available) {
       toasts.error(`Couldn’t start ${harnessLabel(provider)}`, readiness.message);
@@ -301,18 +281,19 @@
     try {
       const ok = await onlaunch({
         provider,
-        runtime,
+        runtime: runtime && !o.terminal,
+        ...(o.terminal ? { terminal: true } : {}),
         council: o.withPrompt && councilReady,
         background: o.background,
         model: selectedModel, accountId: accountId || null,
-        effort: takesEffort ? selectedEffort : null,
+        effort: o.terminal ? o.terminal.effort : takesEffort ? selectedEffort : null,
         interactionMode,
         plan: planSupported && interactionMode === 'plan',
         withPrompt: o.withPrompt,
         message: o.message,
         titleSeed: o.titleSeed,
         attachments: o.withPrompt ? files.list : [],
-        accessMode: o.access ?? (runtime ? accessMode : null),
+        accessMode: o.terminal ? null : o.access ?? (runtime ? accessMode : null),
         raw: o.raw,
       });
       if (ok && !o.raw) {
@@ -320,7 +301,7 @@
         stageExtrasByKey.delete(submittedDraftKey);
         if (hydratedKey === submittedDraftKey && prompt === submittedText) {
           prompt = '';
-          stageContext = [];
+          files.context = [];
           files.picked = [];
         }
       }
@@ -333,6 +314,7 @@
   async function launch(withPrompt: boolean, overridePrompt?: string, background = false): Promise<void> {
     if (busy || files.pending) return;
     const rawPrompt = overridePrompt ?? (withPrompt ? prompt.trim() : '');
+    if (withPrompt && overridePrompt === undefined && typeof workspacePicker !== 'undefined' && workspacePicker?.choose(prompt)) return;
     // A flow preset's shortcut is sent as typed, never read as a built-in.
     const slash = withPrompt && overridePrompt === undefined && !isFlowCommand(rawPrompt, flowSlash) ? parseInteractiveSlashInput(rawPrompt) : null;
     switch (slash?.kind) {
@@ -357,7 +339,19 @@
         return;
       }
       case 'set-mode':
+        if (councilOn && slash.mode === 'plan' && slash.prompt) {
+          return launch(true, `Propose a plan without changing files.\n\n${slash.prompt}`, background);
+        }
+        if (runtime && slash.mode !== 'plan' && !/^\/code(?:\s|$)/i.test(rawPrompt)) {
+          prompt = '';
+          openModeMenu();
+          return;
+        }
         interactionMode = slash.mode;
+        if (slash.mode === 'plan' && !modeSupported && !planSupported) {
+          prompt = slash.prompt ?? '';
+          return;
+        }
         if (slash.prompt) await launch(true, slash.prompt, background);
         else prompt = '';
         return;
@@ -365,7 +359,7 @@
         return launch(true, slash.prompt, background);
     }
     const rawTrimmed = rawPrompt.trim();
-    if (withPrompt && !rawTrimmed && files.list.length === 0 && stageContext.length === 0) {
+    if (withPrompt && !rawTrimmed && files.list.length === 0 && files.context.length === 0) {
       composerEl?.focus();
       if (flowActive) toasts.info('Describe the work first', 'Type what the flow should do, then launch.');
       return;
@@ -374,8 +368,8 @@
       ownError = 'Pick at least two agents to ask, or turn Ask several off.';
       return;
     }
-    const message = withPrompt ? assembleComposerMessage(rawTrimmed, stageContext) : '';
-    await run({ withPrompt, message, titleSeed: rawTrimmed || stageContext[0]?.label || '', raw: false, background });
+    const message = withPrompt ? assembleComposerMessage(rawTrimmed, files.context) : '';
+    await run({ withPrompt, message, titleSeed: rawTrimmed || files.context[0]?.label || '', raw: false, background });
   }
 
   let cmdIdx = $state(0);
@@ -385,7 +379,10 @@
     const m = /^\/([\w:-]*)$/.exec(prompt);
     return m ? m[1].toLowerCase() : null;
   });
-  const slashSuggestions = $derived(cmdPrefix == null || cmdDismissed ? [] : stageSlashItems(cmdPrefix, flowSlash, STAGE_SLASH_COMMANDS));
+  const commands = $derived(runtime
+    ? runtimeModeCommands(STAGE_SLASH_COMMANDS, planSupported, accessShown).filter((c) => c.name !== 'effort' || takesEffort)
+    : STAGE_SLASH_COMMANDS);
+  const slashSuggestions = $derived(cmdPrefix == null || cmdDismissed ? [] : stageSlashItems(cmdPrefix, flowSlash, commands));
   const cmdOpen = $derived(slashSuggestions.length > 0);
   $effect(() => {
     void slashSuggestions.length;
@@ -407,7 +404,7 @@
 
   function handleMentionFile(picked: PickedFileMention): void {
     prompt = picked.nextText;
-    stageContext = addComposerContext(stageContext, fileMentionContext({ path: picked.path, label: picked.display, isDir: picked.isDir }));
+    files.context = addComposerContext(files.context, fileMentionContext({ path: picked.path, label: picked.display, isDir: picked.isDir }));
     queueMicrotask(() => composerEl && autoGrow(composerEl, compact));
   }
 
@@ -439,31 +436,28 @@
     }
     if (enterSends(e)) {
       e.preventDefault();
-      void launch(!((e.metaKey || e.ctrlKey) && !prompt.trim() && stageContext.length === 0 && files.list.length === 0), undefined, e.metaKey || e.ctrlKey);
+      void launch(!((e.metaKey || e.ctrlKey) && !prompt.trim() && files.context.length === 0 && files.list.length === 0), undefined, e.metaKey || e.ctrlKey);
     }
   }
 
-  let picker = $state<{ open(): void } | null>(null);
   /** A file or folder: `@` at the end, and the mention typeahead takes over. */
   function insertMention(): void {
     prompt = prompt && !/\s$/.test(prompt) ? `${prompt} @` : `${prompt}@`;
     MentionMenuView.prefetch();
     focus(true);
   }
-  function openAttach(e: MouseEvent): void {
-    const can = files.can;
-    ctxMenu.showAt(e.currentTarget as HTMLElement, [
-      { label: 'File or folder', icon: 'file', hint: '@', action: insertMention },
-      ...(can.images ? [{ label: can.files ? 'Image or PDF…' : 'Image…', icon: 'image', action: () => picker?.open() }] : []),
-      { label: 'Insert emoji…', icon: 'smile', hint: ':', action: () => void emojiEl?.openPicker() },
-    ]);
+  const terminalProblem = $derived(files.pending || files.picked.length ? 'Remove image and PDF attachments before opening the CLI.'
+    : interactionMode !== 'full' ? 'Leave the selected chat mode before opening the CLI.' : null);
+  function startTerminal(message: string, effort: EffortLevel | null): void {
+    if (busy || !canTerminal || terminalProblem) return;
+    terminalReview = false;
+    void run({ withPrompt: !!message, message, titleSeed: prompt.trim() || files.context[0]?.label || '', raw: false, background: false, terminal: { effort } });
   }
 
   let mentionAria = $state<{ listId: string | null; activeId: string | null }>({ listId: null, activeId: null });
   const shownError = $derived(ownError || error);
   // A council's seats are read-only by design, and a terminal agent takes the
   // meta row's mode menu instead.
-  const accessShown = $derived(!!accessMode && runtime && !councilOn && !flowActive);
   const startMeta = $derived({ modeSupported, accessShown, planSupported, interactionMode,
     setMode: (m: InteractionMode) => (interactionMode = m), openModeMenu });
 </script>
@@ -503,8 +497,13 @@
   {/if}
   {#if EmojiAssistView.component}<EmojiAssistView.component bind:this={emojiEl} textareaEl={composerEl} onaria={(s) => (emojiAria = s)} />{/if}
   <RuntimeContextChips
-    context={stageContext}
-    onremove={(id) => (stageContext = stageContext.filter((c) => c.id !== id))}
+    bind:this={workspacePicker} {workspaceId} {cwd} owner={draftKey}
+    onpick={(item, change) => {
+      if (change && prompt === change.from) prompt = change.to;
+      files.context = addComposerContext(files.context, item);
+    }}
+    context={files.context}
+    onremove={(id) => (files.context = files.context.filter((c) => c.id !== id))}
     onfocus={() => focus()}
   />
   <textarea
@@ -537,6 +536,9 @@
   ></textarea>
   <StageAttach part="list" {files} />
 
+  {#if blocked}
+    <RuntimeSendBlock message={blocked} onleave={interactionMode === 'plan' && !planShown ? () => { interactionMode = 'full'; focus(); } : undefined} />
+  {/if}
   {#if shownError}
     <p class="nt-error" use:announceShown={{ text: shownError, assertive: true }}>{shownError}</p>
   {/if}
@@ -545,21 +547,9 @@
     <CouncilStagePicker {accountId} disabled={busy} part="seats" {provider} model={selectedModel} effort={selectedEffort} onadd={openModelMenu} />
   {/if}
   <div class="nt-foot">
-    <!-- One attach control: a file or folder goes in as an @ mention (the
-         typeahead browses folders too); images / PDFs where the agent takes them. -->
-    <button
-      type="button"
-      class="icon-btn"
-      aria-haspopup="menu"
-      aria-label="Attach"
-      title="Attach a file or insert emoji"
-      data-testid="new-thread-attach"
-      disabled={busy}
-      onclick={openAttach}
-    >
-      <Icon name="plus" size={16} />
-    </button>
-    <StageAttach bind:this={picker} part="picker" {files} />
+    <StageAttach part="picker" {files} {busy} onmention={insertMention} onemoji={() => void emojiEl?.openPicker()}
+      oncontext={workspaceId ? () => { workspacePicker?.choose(); } : undefined}
+      onterminal={canTerminal ? () => { if (!workspacePicker?.choose(prompt)) terminalReview = true; } : undefined} />
     <span class="nt-spacer"></span>
     {#if allowCouncil && !flowActive}
       <CouncilStagePicker {accountId} part="toggle" {provider} model={selectedModel} effort={selectedEffort} disabled={busy} />
@@ -598,7 +588,7 @@
       aria-label={files.pending ? 'Reading attachments' : busy ? 'Starting thread' : flowActive ? 'Launch flow' : asking ? `Ask ${council.seats.length} agents` : 'Start thread'}
       title={flowActive ? 'Launch the flow (↵)' : asking ? 'Ask every agent (↵) — ⌘↵ starts them in the background' : 'Start thread (↵) — ⌘↵ with no text opens an empty one'}
       data-testid="new-thread-send-btn"
-      disabled={busy || !!files.pending || (!prompt.trim() && stageContext.length === 0 && files.list.length === 0)}
+      disabled={busy || !!blocked || !!files.pending || (!prompt.trim() && files.context.length === 0 && files.list.length === 0)}
       onclick={() => void launch(true)}
     >
       {#if busy || files.pending}
@@ -613,6 +603,11 @@
 </div>
 
 {@render below?.(startMeta)}
+{#if terminalReview && canTerminal}
+  <StageTerminal {provider} {cwd} {accountId} model={selectedModel} effort={selectedEffort}
+    message={assembleComposerMessage(prompt.trim(), files.context)} problem={terminalProblem}
+    onclose={() => { terminalReview = false; focus(); }} onstart={startTerminal} />
+{/if}
 
 {#if pickerOpen && agentEl && ModelPicker.component}
   <ModelPicker.component

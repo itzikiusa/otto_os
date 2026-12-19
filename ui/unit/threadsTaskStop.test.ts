@@ -134,6 +134,7 @@ test('a model / effort / access switch (a `selection:` notice) is one quiet time
 });
 
 function harness(get: (p: string) => Promise<unknown>, post = async (_p: string, _b?: unknown): Promise<unknown> => ({ sequence: 1 })) {
+  const drafts: Record<string, { plan: boolean }> = {};
   return {
     '../../../lib/api/client': { api: { get, post, del: async () => undefined } },
     '../../../lib/stores/runtimeDraftRecovery.svelte': { installRuntimeDraftRecovery: () => {} },
@@ -142,7 +143,9 @@ function harness(get: (p: string) => Promise<unknown>, post = async (_p: string,
     '../../../lib/stores/runtimeAttention.svelte': { noteRuntimeWaiting: () => {} },
     '../../../lib/stores/uiControl.svelte': { uiControl: { addSource: () => {} } },
     '../threadsStore.svelte': { threads: {} },
-    '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: { forget: () => () => {} } },
+    '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: {
+      forget: () => () => {}, peek: (id: string) => drafts[id], for: (id: string) => drafts[id] ??= { plan: false },
+    } },
     './childThreads': ct,
     '../../../lib/providers': { isRuntimeProvider: () => true, RUNTIME_PROVIDERS: ['claude'], sessionProviderSlug: (r: { provider: string }) => r.provider },
   };
@@ -223,18 +226,16 @@ test('a retry keeps the queued attachments cached; steer releases them', async (
 
 test('a thread started in Plan keeps asking for a plan until the person leaves it (A4)', async () => {
   const posts: { path: string; body: Record<string, unknown> }[] = [];
-  const { runtimeThreads } = loadSource(
-    new URL('../src/modules/threads/runtime/runtimeThreads.svelte.ts', import.meta.url),
-    harness(async () => [], async (path, body) => {
+  const deps = harness(async () => [], async (path, body) => {
       posts.push({ path, body: body as Record<string, unknown> });
       return path.endsWith('/runtime-sessions') ? { id: 'T', status: 'idle', last_sequence: 0 } : { sequence: 1 };
-    }),
-  );
+  });
+  const { runtimeThreads } = loadSource(new URL('../src/modules/threads/runtime/runtimeThreads.svelte.ts', import.meta.url), deps);
   await runtimeThreads.start('ws', { provider: 'codex', cwd: null, title: 'T', model: null, plan: true, prompt: 'look around' });
   await runtimeThreads.prompt('T', { text: 'and now?' });
   const prompts = posts.filter((p) => p.path.endsWith('/prompt'));
   assert.deepEqual(prompts.map((p) => p.body.plan), [true, true], 'the second prompt is still a plan');
-  runtimeThreads.planIds.T = false;
+  deps['../../../lib/stores/runtimeDrafts.svelte'].runtimeDrafts.for('T').plan = false;
   await runtimeThreads.prompt('T', { text: 'go' });
   assert.equal(posts.at(-1)!.body.plan, undefined, 'leaving Plan stops asking for one');
 });
@@ -354,7 +355,7 @@ test('an unsuccessful steer keeps the cached payload for Edit with an older daem
 });
 
 test('a prompt and an Edit finishing after a connection change cannot populate the same thread id', async () => {
-  const identity = { epoch: 1 };
+  const identity = { epoch: 1, peek: () => undefined };
   const { runtimeThreads } = loadSource(new URL('../src/modules/threads/runtime/runtimeThreads.svelte.ts', import.meta.url), {
     ...harness(async () => []),
     '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: identity },

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Package/run the isolated room_native_probe Cargo example; never starts Otto.
 
-Build separately with TAURI_CONFIG='{"bundle":{"externalBin":[]}}' cargo build
+Build separately with cargo build
 --manifest-path apps/desktop/src-tauri/Cargo.toml --example room_native_probe.
 Pass --binary with the resulting executable. Default mode never requests capture.
 --physical exposes explicit user-operated buttons; it never captures on launch.
@@ -24,7 +24,7 @@ parser.add_argument('--physical', action='store_true', help='Open opt-in buttons
 args = parser.parse_args()
 if not args.binary.is_file():
     parser.error('Build the example first; --binary must name its executable.')
-output = Path(tempfile.mkdtemp(prefix='otto-room-tauri-probe-'))
+output = Path(tempfile.mkdtemp(prefix='otto-room-rune-probe-'))
 repo = Path(__file__).resolve().parents[2]
 worklet = (repo / 'ui/public/room-recap-worklet.js').read_bytes()
 

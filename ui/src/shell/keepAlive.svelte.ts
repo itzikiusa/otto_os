@@ -4,6 +4,7 @@
 // `KEEP_ALIVE_CAP` so returning preserves CodeMirror, ResultsGrid, SchemaTree,
 // xterm, GraphView, console views, scroll positions, and DOM without teardown.
 
+import { BUILTIN_PAGES, builtinEnabled } from '../lib/sidebar.ts';
 import type { Component } from 'svelte';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -13,26 +14,9 @@ export const KEEP_ALIVE_CAP = 12;
 
 /** Hot top-level pages eligible for LRU keep-alive in the desktop/mobile shell.
  *  Keep `rooms` and `browser` out (live WebRTC / native WKWebView bounds). */
-export const KEEP_ALIVE_PAGES: ReadonlySet<string> = new Set([
-  'home',
-  'agents',
-  'threads',
-  'connections',
-  'database',
-  'git',
-  'usage',
-  'ide',
-  'vault',
-  'api',
-  'workflows',
-  'kubernetes',
-  'ci',
-  'brokers',
-  'product',
-  'design',
-  'containers',
-  'scheduled-tasks',
-]);
+export const KEEP_ALIVE_PAGES: ReadonlySet<string> = new Set(
+  [...BUILTIN_PAGES].filter(([, page]) => page.keepAlive).map(([id]) => id),
+);
 
 export interface KeptSlot {
   key: string;
@@ -76,6 +60,14 @@ export class KeepAlivePool {
       }
     }
     this.slots = next;
+  }
+
+  /** Disabling a plugin must also tear down hidden, mounted pages. */
+  pruneDisabled(): void {
+    const kept = this.slots.filter((s) => builtinEnabled(s.key));
+    if (kept.length === this.slots.length) return;
+    this.order = this.order.filter(builtinEnabled);
+    this.slots = kept;
   }
 
   clear(): void {

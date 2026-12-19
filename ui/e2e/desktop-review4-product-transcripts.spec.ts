@@ -1,4 +1,4 @@
-import {test, expect} from '@playwright/test';
+import {test, expect} from './productTest';
 import {apiCtx, seedWorkspace} from './seed';
 
 test.use({serviceWorkers: 'block', viewport: {width: 1440, height: 1000}});

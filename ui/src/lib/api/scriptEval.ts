@@ -1,6 +1,6 @@
 // CSP-safe JavaScript subset evaluator for API Client pre/post scripts.
 // Runs user Postman-style (`pm.*`) scripts with ZERO `eval` or `new Function`,
-// allowing Tauri's CSP to drop `'unsafe-eval'`.
+// allowing Rune's CSP to drop `'unsafe-eval'`.
 //
 // Security properties:
 // - Strict built-in allowlist (no `Function`, `eval`, `fetch`, `globalThis`, etc.).

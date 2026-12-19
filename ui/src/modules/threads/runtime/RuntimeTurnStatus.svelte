@@ -42,7 +42,8 @@
     /** The agent process is stopped: the failure block offers Revive. */
     revive?: () => void;
     disabled?: boolean;
-    onresend: (text: string, attachments?: readonly MessageAttachment[]) => void;
+    onrecover?: () => void;
+    onresend?: (text: string, attachments?: readonly MessageAttachment[]) => void;
     onedit?: (text: string, attachments?: readonly MessageAttachment[]) => void;
   }
   let {
@@ -56,6 +57,7 @@
     agentName = 'The agent',
     revive,
     disabled = false,
+    onrecover,
     onresend,
     onedit,
   }: Props = $props();
@@ -119,6 +121,7 @@
         Edit
       </button>
     {/if}
+    {#if onresend}
     <button
       type="button"
       class="btn small ts-btn"
@@ -126,17 +129,18 @@
       {disabled}
       title="Send the same message and attachments again"
       data-testid="runtime-turn-resend"
-      onclick={() => onresend(retryText, retryAttachments)}
+      onclick={() => onresend?.(retryText, retryAttachments)}
     >
       Send again
     </button>
+    {/if}
   {/if}
 {/snippet}
 
 {#if live?.mode === 'working'}
   <p class="ts" data-testid="runtime-working">
     <span class="spinner" aria-hidden="true"></span>
-    <span>{live.prefix} · {live.activity} · {live.elapsed}{ranOn ? ` · ${ranOn}` : ''}</span>
+    <span>{live.prefix}{live.activity === 'Working…' ? '' : ` · ${live.activity}`} · {live.elapsed}{ranOn ? ` · ${ranOn}` : ''}</span>
   </p>
 {:else if live?.mode === 'waiting_bg'}
   <div class="ts ts-bg" data-testid="runtime-bg-waiting">
@@ -155,11 +159,15 @@
     {@render retryActions()}
   </div>
 {:else if outcome?.kind === 'failed'}
+  {@const recover = onrecover && (failure?.cause === 'resume' || failure?.cause === 'context_full')}
   <div class="tf" role="group" aria-label="Turn failed" data-testid="runtime-failed" data-cause={failure?.cause}>
     <p class="tf-title" dir="auto"><Icon name="warning" size={13} /><span>{failure?.title ?? 'Turn failed'}</span></p>
     {#if failure?.hint}<p class="tf-hint" dir="auto">{failure.hint}</p>{/if}
     <div class="tf-actions">
-      {@render retryActions(true)}
+      {#if recover}
+        <button type="button" class="btn small primary ts-btn" {disabled} onclick={onrecover}>Start fresh…</button>
+      {/if}
+      {@render retryActions(!recover)}
       {#if revive}
         <button type="button" class="btn small ts-btn" {disabled} title="Start the agent again; the conversation is kept" data-testid="runtime-turn-revive" onclick={revive}>Revive</button>
       {/if}

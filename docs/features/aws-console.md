@@ -196,6 +196,10 @@ the `prefix` "directory marker" object is hidden) → per-object **head**,
   response (`Content-Disposition: attachment`, `Content-Length` from the head,
   `Cache-Control: no-store`). The child process is killed the moment the
   client disconnects. Objects over **2 GiB** are refused (413) — use the CLI.
+  For objects up to **100 MiB**, the desktop app opens a
+  [Save sheet](./multi-window.md#saving-an-export) when the bytes are ready.
+  Larger objects use a daemon folder for root users with edit access or
+  a short-lived link in the system browser for other users.
 - **Upload** (toolbar button or drag-and-drop onto the list; `aws_s3:Edit` +
   `s3_write`): each file goes to `<current folder>/<file name>` (≤ 5 GiB). A
   browser upload carries its size, so the body streams straight into

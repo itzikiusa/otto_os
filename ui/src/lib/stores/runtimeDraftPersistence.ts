@@ -8,6 +8,7 @@ interface ComposerContent {
   model: RuntimeDraftContent['model'];
   effort: RuntimeDraftContent['effort'];
   pickedMode: RuntimeDraftContent['access_mode'];
+  plan?: boolean;
   freshContext: boolean;
   provider?: string | null;
   accountId?: string | null;
@@ -26,6 +27,7 @@ export function composerContent(d: ComposerContent): RuntimeDraftContent {
     },
     get effort() { return d.effort; }, set effort(v) { d.effort = v; },
     get access_mode() { return d.pickedMode; }, set access_mode(v) { d.pickedMode = v; },
+    get plan() { return !!d.plan; }, set plan(v) { d.plan = !!v; },
     get fresh_context() { return d.freshContext; }, set fresh_context(v) { d.freshContext = v; },
     get provider() { return d.provider ?? null; }, set provider(v) { d.provider = v ?? null; },
     get account_id() { return d.accountId ?? null; }, set account_id(v) { d.accountId = v ?? null; },
@@ -41,6 +43,32 @@ export function snapshotDraft(d: ComposerContent): RuntimeDraftContent {
     context: d.context.map(item => ({ ...item })),
   };
 }
+
+/** A retry replays the original request, including its access mode and the
+ *  bytes of every attachment. Once the restored draft changes, the primary
+ *  Send button is the only action that reflects what is now visible. */
+export function canRetryDraft(d: ComposerContent, failed: {
+  source: string;
+  restored: string;
+  sent: RuntimeDraftContent;
+}): boolean {
+  const { sent } = failed;
+  if (d.model !== sent.model || d.pickedMode !== sent.access_mode || d.effort !== sent.effort ||
+    d.freshContext !== sent.fresh_context || (d.provider ?? null) !== (sent.provider ?? null) ||
+    (d.accountId ?? null) !== (sent.account_id ?? null)) return false;
+  if (!!d.plan !== !!sent.plan && !(failed.source === 'history' && sent.plan)) return false;
+  if (failed.source !== 'composer') return true;
+  return d.text === failed.restored && d.images.length === sent.images.length && d.context.length === sent.context.length &&
+    d.images.every((f, i) => {
+      const prior = sent.images[i];
+      return f.name === prior.name && f.mime === prior.mime && f.data_base64 === prior.data_base64;
+    }) &&
+    d.context.every((item, i) => {
+      const prior = sent.context[i];
+      return item.id === prior.id && item.kind === prior.kind && item.label === prior.label && item.text === prior.text;
+    });
+}
+
 const acknowledged = new WeakSet<RuntimeDraftContent>();
 /** Clear what `sent` carried from the composer, once per snapshot: a send
  *  acknowledges at submit and again when the daemon answers, and the second
@@ -59,6 +87,7 @@ export function emptyDraft(): RuntimeDraftContent {
     model_default: false,
     effort: null,
     access_mode: null,
+    plan: false,
     fresh_context: false,
     provider: null,
     account_id: null,
@@ -76,6 +105,7 @@ function isEmptyDraftContent(d: RuntimeDraftContent | null | undefined): boolean
     (!d.text &&
       d.images.length === 0 &&
       d.context.length === 0 &&
+      !d.plan &&
       !d.fresh_context &&
       !d.provider &&
       d.account_id == null &&
@@ -91,6 +121,7 @@ const DRAFT_KEYS: readonly (keyof RuntimeDraftContent)[] = [
   'model',
   'effort',
   'access_mode',
+  'plan',
   'fresh_context',
   'provider',
   'account_id',
@@ -177,6 +208,9 @@ export class DraftPersistence {
   private writing: Promise<void> | null = null;
   private inSaveCall = false;
   private saved = '';
+  /** Older daemons echo the draft without Plan. Keep local mode until
+   *  explicitly cleared, while still saving subsequent text edits. */
+  private planNotSaved = false;
   private conflicted = false;
   /** Length of a draft the daemon refused (or that is over the limit): no
    *  automatic save again until the draft changes (400) or shrinks (413). */
@@ -238,6 +272,7 @@ export class DraftPersistence {
   syncIfClean(): Promise<void> {
     if (
       !this.owns() ||
+      this.planNotSaved ||
       !this.loaded ||
       this.loading ||
       this.inSaveCall ||
@@ -286,10 +321,11 @@ export class DraftPersistence {
     return this.writing;
   }
   get needsConflictRetry(): boolean { return this.conflicted; }
+  get pendingPlan(): boolean { return this.planNotSaved && !!this.current.plan; }
   /** Recheck the wire content too. A synchronous edit can precede its
    *  save-status effect, or revert to the old value during a PUT. */
   canEvict(): boolean {
-    return this.loaded && !this.inSaveCall && !this.conflicted && JSON.stringify(this.current) === this.saved;
+    return this.loaded && !this.inSaveCall && !this.conflicted && !this.planNotSaved && JSON.stringify(this.current) === this.saved;
   }
   private async drain(): Promise<void> {
     if (this.syncing) await this.syncing;
@@ -316,7 +352,8 @@ export class DraftPersistence {
         return;
       }
       const snapshot = parsedSnapshot.value;
-      this.status('saving');
+      const requestedPlan = !!snapshot.plan;
+      if (!this.pendingPlan) this.status('saving');
       this.inSaveCall = true;
       try {
         const record = await this.transport.save(snapshot, this.revision);
@@ -328,6 +365,7 @@ export class DraftPersistence {
           return;
         }
         this.revision = record.revision;
+        this.planNotSaved = requestedPlan && !record.draft?.plan;
         this.saved = currentJson;
       } catch (e) {
         if (!this.owns()) return;
@@ -345,7 +383,9 @@ export class DraftPersistence {
         this.inSaveCall = false;
       }
     }
-    if (this.owns()) this.status('saved');
+    if (!this.owns()) return;
+    if (this.planNotSaved) this.status('error', 'This server did not save Plan mode. Update Otto before reloading this thread.');
+    else this.status('saved');
   }
   /** Explicit Retry keeps local work, refreshing only the revision after a conflict. */
   retry(): Promise<void> {
@@ -356,6 +396,10 @@ export class DraftPersistence {
   private async retryOnce(): Promise<void> {
     if (!this.owns()) return;
     this.refused = null;
+    if (this.planNotSaved) {
+      this.saved = '';
+      this.planNotSaved = false;
+    }
     if (this.conflicted) {
       this.status('saving');
       try {

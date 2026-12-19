@@ -12,7 +12,7 @@ Design Hall is where your team's visual work lives. Every design is an artifact 
 
 ## Getting started
 
-1. Open **Product** in the sidebar and switch to **Designs**.
+1. Open **Design Hall** in the sidebar. Choose **Create** to make something, **Designs** to browse the library, or **Voice** for narration.
 2. In the lobby, describe what you want in the prompt and pick a studio. The prompt's **⋯** sets how many variants (1 to 4), **Use team references** (your team's closest past designs go to the agent first) and **Draft only** (skip generation).
 3. The design opens on its **Otto** tab while the agent works. When it finishes, the result is a new version.
 4. Edit the design, then choose **Save** (`⌘S`). Use **Compare** to see what changed between versions.
@@ -31,6 +31,7 @@ Design Hall is where your team's visual work lives. Every design is an artifact 
 - **Graphics**: HTML boards, SVGs and imported images.
 - **Site Studio**: websites built from sections, with brand themes.
 - **3D Studio**: scenes, models and text-to-3D.
+- **Voice Studio** uses Product view access to browse voices and play clips. To make or export audio, you need Product edit access and the Editor role in your workspace. The Product page can stay turned off.
 - **Whiteboard**: Excalidraw, Mermaid and D2 diagrams. Canvas boards live here now.
 - **Brand Kit**: the colours, type and logos every studio uses.
 
@@ -72,9 +73,9 @@ Design Hall is where your team's visual work lives. Every design is an artifact 
 **Whiteboard**
 - Choose an Excalidraw board, a Mermaid diagram or a D2 diagram when you create a whiteboard design.
 - Ask for changes on the design's **Otto** tab; the result is a new version.
-- The old Canvas page opens Design Hall now: a Canvas link, or a board attached to an agent session (its **Open in Design Hall** button), opens the board's design here, and ⌘K **Go to Product** finds it under canvas or whiteboard.
+- The old Canvas page opens Design Hall now: a Canvas link, or a board attached to an agent session (its **Open in Design Hall** button), opens the board's design here, and ⌘K **Go to Design Hall** finds it under canvas or whiteboard.
 
-**In Product**
+**With the optional Product plugin**
 - A story's **Design** tab lists the designs that implement it (an epic: its stories' designs too), with **New design** and an **Ask Otto** line that drafts one for the story. Cards open here, with a way back to the story.
 - The story's ⋯ menu keeps **Open the classic arena** for pinned review notes and Blender rendering, until Design Hall has them.
 

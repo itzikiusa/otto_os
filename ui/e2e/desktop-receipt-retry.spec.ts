@@ -3,7 +3,7 @@
 // more until the person records what they verified. Synthetic only: the
 // isolated daemon, a mocked Jira story, and the comment POST intercepted in
 // the page (counted, then its response dropped) — nothing reaches Jira.
-import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page } from './productTest';
 import { apiCtx, seedWorkspace } from './seed';
 import { taskEvidence, taskTheme } from './task-evidence';
 

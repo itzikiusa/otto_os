@@ -291,7 +291,7 @@ test('a Claude thread: background work, its own turn, a subagent card, reopen an
   // A subagent like any other: "Working", never "Background".
   await expect(card).toContainText('Working');
   await expect(card).not.toContainText('Background');
-  await card.getByRole('button', { name: /PR sweep/ }).click();
+  await card.getByRole('button', { name: /^PR sweep/ }).click();
   await expect(card).toContainText('Looking at PRs');
   await expectNoHorizontalOverflow(page);
   await page.emulateMedia({ colorScheme: 'dark' });

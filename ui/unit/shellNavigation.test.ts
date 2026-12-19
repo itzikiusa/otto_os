@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred } from './sourceHarness.ts';
-import { moveWithinGroup } from '../src/lib/sidebar.ts';
+import { BUILTIN_PAGES, builtinEnabled, moveWithinGroup } from '../src/lib/sidebar.ts';
 import { knownRoute } from '../src/lib/routeKeys.ts';
 
 const shell = (name: string) => new URL('../src/shell/' + name, import.meta.url);
@@ -69,7 +69,7 @@ test('removing the last workspace clears its notes from the inspector', async ()
 
 test('unrecognized page names that overlap object keys still show the route gate', () => {
   const c = componentFunctions(shell('pages.svelte.ts'), ['pageKeyOf', 'canPrefetch'], {
-    knownRoute, NOT_SHELL: new Set(), LOADERS: { home: () => {} }, ROUTE_GATE: 'gate',
+    knownRoute, NOT_SHELL: new Set(), BUILTIN_PAGES, builtinEnabled, ROUTE_GATE: 'gate',
     lightMode: { active: false }, routeLocked: () => false,
   });
   for (const key of ['toString', 'constructor', '__proto__']) {

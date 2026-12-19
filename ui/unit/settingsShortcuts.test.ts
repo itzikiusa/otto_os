@@ -38,7 +38,7 @@ test('Reset cannot overwrite a custom snip shortcut before the desktop reports i
   const calls: string[] = [];
   const c = componentFunctions(new URL('../src/modules/settings/SnipSettings.svelte', import.meta.url), ['save'],
     { loading: true, unavailable: false, saving: null, saveError: '', accel: '', pretty: prettyChord, toasts: { success() {} } },
-    { '@tauri-apps/api/core': { invoke: async (name: string) => { calls.push(name); } } });
+    { '#desktop/core': { invoke: async (name: string) => { calls.push(name); } } });
   await c.save('Cmd+Ctrl+Shift+2');
   assert.deepEqual(calls, []);
   c.loading = false;

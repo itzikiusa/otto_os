@@ -27,71 +27,13 @@ import { SvelteMap } from 'svelte/reactivity';
 import { auth } from '../lib/stores/auth.svelte';
 import { ui } from '../lib/stores/ui.svelte';
 import { toasts } from '../lib/toast.svelte';
-import { routeAllowed } from '../lib/sidebar';
+import { BUILTIN_PAGES, ROUTE_GATE, builtinEnabled, routeAllowed } from '../lib/sidebar';
 import { knownRoute } from '../lib/routeKeys';
 import { LIGHT_HOME, lightMode, lightRouteAllowed } from '../lib/lightMode.svelte';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type PageComponent = Component<any>;
-type Loader = () => Promise<{ default: PageComponent }>;
-
-/** Page key → its chunk. A key is the route's first segment, except the
- *  aliases resolved by {@link pageKeyOf}. Order = idle prefetch order (the
- *  sidebar's default order, most-used first). */
-const LOADERS: Record<string, Loader> = {
-  // The right activity panel belongs to the Agents page (the only page that
-  // shows it) and starts loading with it: its Git/Files/Browser/API tabs pull
-  // in CodeMirror, xterm and the git views — too much for the shell's closure,
-  // and too much to hold the default route's first paint for (~540 KB). The
-  // Drawer shows a placeholder until `loadedRightPanel()` lands.
-  agents: () => {
-    void ensureRightPanel();
-    preloadAgentsSubchunks();
-    return import('../modules/agents/AgentsPage.svelte');
-  },
-  threads: () => import('../modules/threads/ThreadsPage.svelte'),
-  home: () => import('../modules/home/HomePage.svelte'),
-  ide: () => import('./IdeRoute.svelte'),
-  git: () => import('../modules/git/GitPage.svelte'),
-  // The connection list (`#/connections`, the sidebar entry) is its own small
-  // chunk; `#/database/<connection>` is the workbench.
-  connections: () => import('../modules/connections/ConnectionsPage.svelte'),
-  database: () => import('../modules/database/DatabasePage.svelte'),
-  vault: () => import('../modules/vault/VaultPage.svelte'),
-  // The old Scratches page: forwards to the IDE's Scratches project.
-  workbench: () => import('../modules/ide/ScratchesRedirect.svelte'),
-  api: () => import('../modules/api/ApiPage.svelte'),
-  rooms: () => import('./RoomsRoute.svelte'),
-  workflows: () => import('../modules/workflows/WorkflowsPage.svelte'),
-  'scheduled-tasks': () => import('../modules/scheduled-tasks/ScheduledTasksPage.svelte'),
-  'personal-agents': () => import('../modules/personal-agents/PersonalAgentsPage.svelte'),
-  loops: () => import('../modules/loops/LoopsPage.svelte'),
-  product: () => import('../modules/product/ProductPage.svelte'),
-  design: () => import('../modules/design-hall/DesignHallPage.svelte'),
-  // Canvas folded into Design Hall: `#/canvas` forwards to a scene's Hall
-  // mirror or the Whiteboard studio (CanvasPage.svelte is kept, unmounted).
-  canvas: () => import('../modules/canvas/CanvasRedirect.svelte'),
-  browser: () => import('../modules/browser/BrowserView.svelte'),
-  mcp: () => import('../modules/mcp/McpPage.svelte'),
-  brokers: () => import('../modules/brokers/BrokersPage.svelte'),
-  kubernetes: () => import('../modules/kubernetes/KubernetesPage.svelte'),
-  containers: () => import('../modules/containers/ContainersPage.svelte'),
-  // CI (`#/jenkins` is its 0.7.1-rc.1 name: routeKeys.ts renamedRoute).
-  ci: () => import('../modules/ci/CiPage.svelte'),
-  aws: () => import('../modules/aws/AwsPage.svelte'),
-  insights: () => import('../modules/insights/InsightsPage.svelte'),
-  usage: () => import('../modules/usage/UsagePage.svelte'),
-  'skills-eval': () => import('../modules/skills-lab/SkillsLabPage.svelte'),
-  settings: () => import('../modules/settings/Settings.svelte'),
-  walkthroughs: () => import('../modules/help/Walkthroughs.svelte'),
-  plugin: () => import('./PluginRoute.svelte'),
-  snip: () => import('../modules/snip/SnipEditor.svelte'),
-  // An unknown or role-locked route (pageKeyOf): "Page not found" / no access.
-  'route-gate': () => import('./RouteGate.svelte'),
-};
-
-/** The page an unknown or locked route shows. */
-export const ROUTE_GATE = 'route-gate';
+export { ROUTE_GATE };
 
 let agentsSubchunksWarmed = false;
 /** Fetch Splits + Terminal chunks in parallel with AgentsPage.svelte so boot
@@ -188,7 +130,8 @@ export function pageKeyOf(parts: readonly string[]): string | null {
   if (light && knownRoute(m) && !lightRouteAllowed(m)) return ROUTE_GATE;
   const key = m;
   // A known non-page route (`projects` redirects) keeps the old Agents fallback.
-  if (!Object.hasOwn(LOADERS, key) || key === ROUTE_GATE) return knownRoute(m) ? 'agents' : ROUTE_GATE;
+  if (!BUILTIN_PAGES.has(key) || key === ROUTE_GATE) return knownRoute(m) ? 'agents' : ROUTE_GATE;
+  if (!builtinEnabled(key)) return ROUTE_GATE;
   return routeLocked(parts) ? ROUTE_GATE : key;
 }
 
@@ -196,6 +139,7 @@ export function pageKeyOf(parts: readonly string[]): string | null {
  *  access" while capabilities load, or after they failed to). */
 function routeLocked(parts: readonly string[]): boolean {
   if (auth.phase !== 'ready' || !auth.me || auth.capabilitiesError) return false;
+  if (parts[0] === 'plugin' && parts[1]) return !auth.canPlugin(parts[1].split('?')[0], 'view');
   return !routeAllowed(parts.join('/'), (f) => auth.can(f, 'view'));
 }
 
@@ -208,7 +152,7 @@ const pending = new Map<string, Promise<PageComponent>>();
 
 /** The page component when its chunk is in, else undefined. */
 export function loadedPage(key: string): PageComponent | undefined {
-  return resolved.get(key);
+  return builtinEnabled(key) ? resolved.get(key) : undefined;
 }
 
 /** Why the page's chunk failed to load, if it did. */
@@ -219,12 +163,18 @@ export function pageError(key: string): string | undefined {
 /** Load (once) and return a page's component. A failed load is forgotten so
  *  a later call (Retry, the next hover) tries again. */
 export function loadPage(key: string): Promise<PageComponent> {
+  if (!builtinEnabled(key)) return loadPage(ROUTE_GATE);
   const hit = resolved.get(key);
   if (hit) return Promise.resolve(hit);
   let p = pending.get(key);
   if (!p) {
-    const load = LOADERS[key];
-    if (!Object.hasOwn(LOADERS, key) || !load) return Promise.reject(new Error(`no page "${key}"`));
+    const load = BUILTIN_PAGES.get(key)?.load;
+    if (!load) return Promise.reject(new Error(`no page "${key}"`));
+    if (key === 'agents') {
+      // Warm the Agents-only side panel and terminal alongside the page.
+      void ensureRightPanel();
+      preloadAgentsSubchunks();
+    }
     failed.delete(key);
     const measured = startMeasurement('ui.chunk', key);
     p = load().then(
@@ -272,7 +222,8 @@ export function prepareRoute(parts: readonly string[]): Promise<void> | null {
 // ── background prefetch ─────────────────────────────────────────────────────
 
 export function canPrefetch(key: string): boolean {
-  return Object.hasOwn(LOADERS, key) && key !== 'snip' && key !== 'plugin';
+  const page = BUILTIN_PAGES.get(key);
+  return !!page && !page.noPrefetch && builtinEnabled(key);
 }
 
 // Route rendering tolerates unknown capabilities while booting. Speculative

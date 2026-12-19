@@ -202,7 +202,6 @@
     collapsedFolders = { ...collapsedFolders, [k]: !collapsedFolders[k] };
   }
   const canProduct = $derived(auth.can('product', 'view'));
-  const canDesign = $derived(auth.can('design', 'view'));
 
   async function handleModeSelect(mode: ProductMode): Promise<void> {
     if (mode === 'design' || mode === 'voice' || mode === 'create') {
@@ -253,14 +252,6 @@
    *  (≥641px) and the page EmptyState owns the ONE import CTA. */
   const noStories = $derived(product.view === 'stories' && !product.loadingStories && !storiesError && product.stories.length === 0);
 
-  // Design-only RBAC: #/product redirects straight to #/design so the shared
-  // sidebar entry lands on the view the user is allowed to see.
-  $effect(() => {
-    if (!canProduct && canDesign && router.module === 'product') {
-      untrack(() => router.replace('design'));
-    }
-  });
-
   // Reload stories on workspace change; only teardown when switching workspaces.
   $effect(() => {
     const wid = ws.currentId;
@@ -303,14 +294,18 @@
     void product.changeView(next).finally(() => { if (routePending === next) routePending = null; });
   }
   $effect(() => {
-    const [mod, storyId] = router.parts;
+    const [mod, storyId, tab] = router.parts;
     if (mod === 'product' && storyId === 'design') { untrack(() => { routePending = null; router.replace('design'); }); return; }
     if (mod === 'product' && storyId === 'learnings') { untrack(() => switchRouteView('learnings')); return; }
     const workspaceId = ws.currentId;
     if (!canProduct || !workspaceId || mod !== 'product') return;
     if (!storyId) { untrack(() => switchRouteView('stories')); return; }
     untrack(() => {
-      if (storyId === product.selectedId && product.view === 'stories') { routePending = null; return; }
+      if (storyId === product.selectedId && product.view === 'stories') {
+        if (tab === 'designs') product.tab = 'mockups';
+        routePending = null;
+        return;
+      }
       const prevSelectedId = product.selectedId;
       routePending = storyId;
       void (async () => {
@@ -320,7 +315,8 @@
           await openStory(storyId);
           if (product.selectedId !== storyId) return;
           rememberSelection('product', storyId);
-          if (shouldResetProductTab(prevSelectedId, storyId)) product.tab = 'overview';
+          if (tab === 'designs') product.tab = 'mockups';
+          else if (shouldResetProductTab(prevSelectedId, storyId)) product.tab = 'overview';
           mobileSection = 'content';
         } finally { if (routePending === storyId) routePending = null; }
       })();

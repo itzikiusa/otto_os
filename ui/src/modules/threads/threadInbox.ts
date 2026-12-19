@@ -7,7 +7,7 @@
 // Pure (unit/threadsInbox.test.ts); states come in from lib/status.ts, the
 // words from lib/statusWords.ts.
 import type { Session } from '../../lib/api/types';
-import { inboxOrder, type FamilyRow } from './threadFamilies';
+import { inboxOrder, type FamilyRow } from './threadFamilies.ts';
 import { perfCount } from '../../lib/perfCount.ts';
 import type { InboxClass } from '../../lib/statusWords.ts';
 // The words themselves live in the shared vocabulary (lib/statusWords.ts);

@@ -39,6 +39,39 @@ async function openAgent(page: Page, { root, id }: Project) {
   return editor;
 }
 
+test('removing a selection after a refused send prevents resending its old IDE context', async ({ page, project }) => {
+  const editor = await openAgent(page, project);
+  await page.getByTestId('ide-agent-composer').fill('Open the discussion');
+  await page.getByTestId('ide-agent-send').click();
+  const thread = page.getByTestId('embedded-runtime-thread');
+  await expect(thread.locator('.rt-assistant').last()).toContainText('Open the discussion', { timeout: 20_000 });
+  await editor.click();
+  await page.keyboard.press('Meta+a');
+  await page.getByTestId('ide-selection-add-agent').click();
+  const chip = page.getByTestId('ide-context-chip').filter({ hasText: 'a.txt' });
+  await expect(chip).toBeVisible();
+  const sent: string[] = [];
+  await page.route('**/api/v1/runtime-sessions/*/prompt', r => {
+    sent.push(r.request().postDataJSON().text);
+    return sent.length === 1 ? r.fulfill({ status: 409, json: { message: 'Please retry' } }) : r.continue();
+  });
+  const composer = thread.getByTestId('ide-agent-composer');
+  const send = thread.getByTestId('ide-agent-send');
+  await composer.fill('Explain the implementation');
+  await send.click();
+  const resend = thread.getByRole('button', { name: 'Resend', exact: true });
+  await expect(resend).toBeVisible();
+  expect(sent[0]).toContain('Start here');
+  await chip.getByRole('button', { name: /^Remove / }).click();
+  await expect(chip).toHaveCount(0);
+  await expect(resend).toHaveCount(0);
+  await expect(composer).toHaveValue('Explain the implementation');
+  await send.click();
+  await expect.poll(() => sent.length).toBe(2);
+  expect(sent[1]).toContain('Explain the implementation');
+  expect(sent[1]).not.toContain('Start here');
+});
+
 for (const width of [1520, 820, 390]) {
   test(`embedded IDE agent link reveals the editor and preserves the thread and draft at ${width}px`, async ({ page, project }) => {
     const sheet = width < 1520;

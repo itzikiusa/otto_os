@@ -7,7 +7,7 @@
   import { armedSwitchLine } from './providerSwitch';
 
   let { provider, accountLabel = null, oncancel }: { provider: string | null; accountLabel?: string | null; oncancel: () => void } = $props();
-  const text = $derived(provider ? armedSwitchLine(provider, accountLabel) : 'Next message starts fresh');
+  const text = $derived(provider ? `${armedSwitchLine(provider, accountLabel)} with recent history` : 'Next message starts fresh');
 </script>
 
 <div class="rt-fresh" data-testid={provider ? 'runtime-switch-notice' : 'runtime-fresh-notice'} use:announceShown={text}>
@@ -24,4 +24,5 @@
     color: var(--text-dim);
     font-size: var(--fs-s);
   }
+  .rt-fresh span { min-inline-size: 0; overflow-wrap: anywhere; }
 </style>

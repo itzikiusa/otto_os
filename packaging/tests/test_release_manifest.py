@@ -42,7 +42,7 @@ class ReleaseManifest(unittest.TestCase):
         (root / "apps/desktop/src-tauri").mkdir(parents=True)
         (root / "crates/ottod/Cargo.toml").write_text(f'[package]\nname = "ottod"\nversion = "{version}"\n')
         (root / "apps/desktop/src-tauri/Cargo.toml").write_text(f'[package]\nname = "otto-desktop"\nversion = "{desktop or version}"\n')
-        (root / "apps/desktop/src-tauri/tauri.conf.json").write_text(json.dumps({"version": conf or version}))
+        (root / "apps/desktop/src-tauri/desktop.json").write_text(json.dumps({"version": conf or version}))
         (root / "CHANGELOG.md").write_text(CHANGELOG)
 
     def test_version_gate_accepts_matching_tag_and_prints_version(self):
@@ -58,7 +58,7 @@ class ReleaseManifest(unittest.TestCase):
             r = run("check-version", "v0.5.4", cwd=d)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("apps/desktop/src-tauri/Cargo.toml has 0.5.3", r.stderr)
-            self.assertIn("apps/desktop/src-tauri/tauri.conf.json has 0.5.2", r.stderr)
+            self.assertIn("apps/desktop/src-tauri/desktop.json has 0.5.2", r.stderr)
 
     def test_version_gate_rejects_a_tag_that_is_not_semver(self):
         with tempfile.TemporaryDirectory() as d:
@@ -167,12 +167,20 @@ class ReleaseManifest(unittest.TestCase):
         self.assertNotIn("npx", sign)
         self.assertNotIn("setup-node", sign)
         self.assertNotIn("npx", (REPO / "packaging/release-artifacts.sh").read_text())
-        self.assertIn("npm ci --ignore-scripts", sign)
+        self.assertNotIn("npm ", sign)
+        self.assertIn("working-directory: packaging/signer", sign)
+        self.assertIn("cargo test --locked --release", sign)
+        self.assertLess(sign.index("cargo build --locked --release"), sign.index("secrets."))
+        self.assertNotIn("cargo ", sign[sign.index("secrets."):])
         for uses in re.findall(r"uses: (\S+)", wf):
             self.assertRegex(uses, r"@[0-9a-f]{40}$", uses)
         # The signer comes from a committed lockfile, pinned to one version.
-        lock = json.loads((REPO / "packaging/signer/package-lock.json").read_text())
-        self.assertTrue(all("integrity" in p for k, p in lock["packages"].items() if k))
+        lock = (REPO / "packaging/signer/Cargo.lock").read_text().split("[[package]]")[1:]
+        self.assertGreater(len(lock), 1)
+        for package in lock:
+            if 'name = "otto-release-signer"' not in package:
+                self.assertIn('source = "registry+', package)
+                self.assertRegex(package, r'checksum = "[a-f0-9]{64}"')
 
     def test_release_workflow_gates_tag_ci_and_cleans_secrets(self):
         _, jobs = self.jobs()
@@ -196,10 +204,12 @@ class ReleaseManifest(unittest.TestCase):
                 self.assertNotIn("secrets.", job, f"{name}: secrets only in the sign job")
                 self.assertNotIn("environment:", job, name)
         self.assertIn("environment: release", jobs["sign"])
-        # One Tauri CLI, pinned exactly in packaging/signer (--app-version needs >= 2.12).
-        self.assertNotIn("@tauri-apps/cli@", wf)
-        pkg = json.loads((REPO / "packaging/signer/package.json").read_text())
-        self.assertRegex(pkg["dependencies"]["@tauri-apps/cli"], r"^2\.(1[2-9]|[2-9]\d)\.\d+$")
+        self.assertNotIn("@tauri-apps", wf)
+        pkg = (REPO / "packaging/signer/Cargo.toml").read_text()
+        self.assertRegex(pkg, r'minisign = "=[0-9]+\.[0-9]+\.[0-9]+"')
+        script = (REPO / "packaging/release-artifacts.sh").read_text()
+        self.assertIn('/signer/target/release/otto-release-signer" sign "$VERSION" "$TAR"', script)
+        self.assertIn("OTTO_UPDATE_KEY_PASSWORD:", jobs["sign"])
 
     def test_release_workflow_builds_only_the_pushed_tag_and_writes_no_cache(self):
         # CodeQL actions/cache-poisoning: a run on a chosen ref must not be able
@@ -228,7 +238,7 @@ class ReleaseManifest(unittest.TestCase):
     def release_config(self, root, test=False, pubkey_id="0123456789ABCDEF"):
         import base64
         pub = base64.b64encode(f"untrusted comment: minisign public key: {pubkey_id}\nRWQ=\n".encode()).decode()
-        (root / "apps/desktop/src-tauri/tauri.conf.json").write_text(json.dumps(
+        (root / "apps/desktop/src-tauri/desktop.json").write_text(json.dumps(
             {"version": "0.5.4", "plugins": {"updater": {"pubkey": pub}}}))
         (root / "apps/desktop/src-tauri/release-identity.json").write_text(json.dumps(
             {"test": test, "signingIdentity": "Otto Release Signing", "acceptedLeaves": ["aa" * 20]}))
@@ -265,7 +275,7 @@ class ReleaseManifest(unittest.TestCase):
             for text in (f"untrusted comment: minisign public key: 0123456789ABCDEF\n{payload}\n",
                          f"untrusted comment: my release key\r\n {payload} \r\n"):
                 self.release_config(root)
-                conf = root / "apps/desktop/src-tauri/tauri.conf.json"
+                conf = root / "apps/desktop/src-tauri/desktop.json"
                 c = json.loads(conf.read_text())
                 c["plugins"]["updater"]["pubkey"] = base64.b64encode(text.encode()).decode()
                 conf.write_text(json.dumps(c))

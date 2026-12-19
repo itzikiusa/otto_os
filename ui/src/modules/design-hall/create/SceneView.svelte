@@ -4,6 +4,7 @@
   // a plain outline on the picture. Voices, sounds and music play beside it.
   // Changing it is the same box as everywhere else, plus tap-to-pin notes.
   import Icon from '../../../lib/components/Icon.svelte';
+  import { canEditAudio, canViewAudio } from '../../../lib/design/audioAccess';
   import type { Pin3dAnchor } from '../../../lib/design/scene3d';
   import type { Scene3dDoc } from '../../../lib/design/scene3d/types';
   import type { Pin3dInput } from '../../../lib/design/scene3d/viewportInspection';
@@ -50,6 +51,8 @@
   const voices = $derived(items.filter((i) => i.kind === 'voice_line' && i.status === 'done' && i.result?.clip_id && made(i.details?.speaker)));
   const sounds = $derived(items.filter((i) => i.kind === 'sound' || i.kind === 'music'));
   const madeSounds = $derived(sounds.filter((i) => i.status === 'done' && i.result?.clip_id));
+  const hasAudio = $derived(voices.length + madeSounds.length > 0);
+  const modelsOnly = $derived(hasAudio && !canEditAudio(production.workspace_id));
   const unmadeSounds = $derived(sounds.filter((i) => i.status !== 'done'));
   const pieces = $derived(items.filter((i) => i.kind === 'character' || i.kind === 'object'));
   // While it is being made, a person already in the scene whose skeleton is still coming is in the picture too.
@@ -100,7 +103,7 @@
   });
 
   // Play the whole scene: the lines in order over the place's sounds, every person moving, the one speaking outlined.
-  const order = $derived(playOrder(items));
+  const order = $derived(playOrder(canViewAudio() ? items : []));
   let player: ScenePlayer | null = null;
   let playing = $state(false);
   let played = $state(false);
@@ -175,10 +178,10 @@
       for (const m of models) {
         await saveModel(m.result!.artifact_id!, (n) => `${folder}/${slugName(m.name, m.kind)}${n > 1 ? `-${n}` : ''}.glb`, m.result?.version_id);
       }
-      for (const v of [...voices, ...madeSounds]) {
+      for (const v of modelsOnly ? [] : [...voices, ...madeSounds]) {
         await saveClip(v.result!.clip_id!, (n) => `${folder}/${slugName(v.name, 'sound')}${n > 1 ? `-${n}` : ''}.wav`);
       }
-      toasts.success('Saved', 'Everything is in your game’s folder.');
+      toasts.success('Saved', modelsOnly ? 'The models are in your game’s folder.' : 'Everything is in your game’s folder.');
     } catch (e) {
       toasts.warn('I couldn’t save everything', saveProblem(e));
     } finally {
@@ -274,14 +277,14 @@
     {/if}
     {#if !making || voices.length || waitingLines.length || madeSounds.length || unmadeSounds.length}
     <div class="cr-card sv-card">
-      {#if voices.length || waitingLines.length}
+      {#if canViewAudio() && (voices.length || waitingLines.length)}
         <h2 class="cr-h2 sv-first"><Icon name="mic" size={16} /> Voices</h2>
         {#each voices as v (v.id)}
           <AudioLine clipId={v.result!.clip_id!} title={v.name} detail={v.details?.text && !v.name.includes(v.details.text) ? v.details.text : undefined} />
         {/each}
         {#each waitingLines as w (w)}<p class="sv-later" data-testid="create-lines-waiting">{w}</p>{/each}
       {/if}
-      {#if madeSounds.length}
+      {#if canViewAudio() && madeSounds.length}
         <h2 class="cr-h2"><Icon name="volume" size={16} /> Sounds and music</h2>
         {#if madeSounds.length > 1}
           <button type="button" class="cr-secondary sv-together" onclick={() => (stopAll(), playTick++)}>
@@ -297,8 +300,11 @@
       {/if}
       <!-- Save is the one blue button only when the scene is whole, nothing is being typed and no change came out the same. -->
       {#if !making}
-      <button type="button" class={missing.length || steerTyped || said?.same ? 'cr-secondary sv-save' : 'cr-primary sv-save'} disabled={saving || (!models.length && !voices.length && !madeSounds.length)} onclick={() => void saveAll()} data-testid="create-save-all">
-        <Icon name="download" size={16} /> {saving ? 'Saving…' : 'Save'}
+      {#if modelsOnly}
+        <p class="cr-sub">Saving audio needs Product edit access and workspace Editor access.</p>
+      {/if}
+      <button type="button" class={missing.length || steerTyped || said?.same ? 'cr-secondary sv-save' : 'cr-primary sv-save'} disabled={saving || (!models.length && (!hasAudio || modelsOnly))} onclick={() => void saveAll()} data-testid="create-save-all">
+        <Icon name="download" size={16} /> {saving ? 'Saving…' : modelsOnly ? 'Save models only' : 'Save'}
       </button>
       <!-- The next scene with the same people, things and place. -->
       <button type="button" class="cr-secondary sv-next" onclick={() => router.go(createHref('in', production.project_id ?? production.id))} data-testid="create-new-scene">

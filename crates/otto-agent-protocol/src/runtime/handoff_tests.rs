@@ -202,6 +202,53 @@ fn a_plain_fresh_start_cuts_history_but_an_earlier_handoff_does_not() {
 }
 
 #[test]
+fn a_handoff_keeps_the_original_request_and_each_delivered_steer() {
+    let mut t = T::new();
+    t.user("a", "Review all providers");
+    t.user("a", "Keep the test harness offline");
+    t.user("a", "A rejected interjection");
+    t.items.last_mut().unwrap().status = TurnItemStatus::Failed;
+    t.user("a", "Unconfirmed delivery");
+    t.items.last_mut().unwrap().status = TurnItemStatus::Interrupted;
+    t.answer("a", "Done");
+    let h = t.build(BUDGET_TOKENS);
+    assert_eq!(h.turns, 1);
+    assert!(h
+        .text
+        .contains("Person: Review all providers\nPerson: Keep the test harness offline\n"));
+    assert!(!h.text.contains("rejected interjection"));
+    assert!(!h.text.contains("Unconfirmed delivery"));
+}
+
+#[test]
+fn a_plain_fresh_start_also_cuts_the_old_plan() {
+    let mut t = T::new();
+    t.user("old", "forgotten");
+    t.push(Some("new"), TurnItemKind::SessionBoundary { handoff: None });
+    t.user("new", "unrelated");
+    let old_plan = PlanArtifact {
+        id: "old:plan".into(),
+        turn_id: Some("old".into()),
+        steps: vec![PlanStep {
+            id: "step".into(),
+            text: "forgotten plan".into(),
+            status: PlanStepStatus::Pending,
+        }],
+        explanation: None,
+    };
+    let h = build(
+        t.items.iter(),
+        std::iter::once(&old_plan),
+        "claude",
+        "Claude Code",
+        "codex",
+        BUDGET_TOKENS,
+    );
+    assert!(h.text.contains("Person: unrelated"));
+    assert!(!h.text.contains("forgotten"));
+}
+
+#[test]
 fn an_open_plan_leads_images_and_errors_are_noted() {
     let mut t = T::new();
     t.push(
