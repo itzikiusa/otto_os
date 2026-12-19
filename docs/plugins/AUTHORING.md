@@ -49,8 +49,13 @@ DELETE /api/v1/plugin-admin/{slug}                                           # r
 GET    /api/v1/plugin-admin                                                  # root (list)
 ```
 
-Installing copies/clones into `~/otto-plugins/<slug>` (disabled). Enabling spawns
-the sidecar; the section appears in the sidebar immediately. **No rebuild.**
+Installing copies or clones into `~/otto-plugins/<slug>` with the sidecar
+disabled. Enabling spawns the process. An authorized user sees the section
+when the plugin provides a UI. Disabling stops the supervised process and
+blocks new proxy, asset and host API requests. The plugin stays installed.
+An `ide` contribution has its own activation setting. Review
+[what each switch controls](../features/plugins.md#what-each-switch-controls),
+especially when one package contributes to both the IDE and a runtime service.
 
 ## 3. The sidecar
 
@@ -118,18 +123,28 @@ Put static assets in `ui/` (an `index.html`). Otto serves them at
 
 ```js
 window.addEventListener('message', (ev) => {
+  if (ev.source !== window.parent) return;
   const m = ev.data;
   if (m?.type !== 'otto:init') return;
   // m.apiBase  -> call your backend: fetch(`${m.apiBase}/metrics`, {headers:{Authorization:`Bearer ${m.token}`}})
   // m.token    -> the user's bearer (for the gated /api/v1/plugins/<slug>/* calls)
   // m.theme    -> { '--bg', '--text', '--accent', ... } CSS vars to match Otto
   // m.scheme   -> 'light' | 'dark'
+  // Once the controls are mounted, before any slow requests finish:
+  if (window.parent !== window) window.parent.postMessage({ type: 'otto:ready' }, '*');
 });
 // Otto re-sends the vars when the person changes light/dark, theme or accent:
 window.addEventListener('message', (ev) => {
+  if (ev.source !== window.parent) return;
   if (ev.data?.type === 'otto:theme') applyTheme(ev.data.theme, ev.data.scheme);
 });
 ```
+
+On desktop the plugin and its parent use different origins. The host can
+receive the ready signal even when it cannot read the iframe document.
+Send only the message type. Never echo the initialization object or include
+any user data. Display loading and retry states inside the plugin while its
+own requests run.
 
 Your iframe's API calls go to `${apiBase}/<rest>` = `/api/v1/plugins/<slug>/<rest>`,
 which Otto authorizes (RBAC) and proxies to your sidecar.

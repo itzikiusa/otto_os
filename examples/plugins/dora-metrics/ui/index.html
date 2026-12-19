@@ -448,6 +448,7 @@
         if (!msg || msg.type !== 'otto:init') return;
         API = msg.apiBase; TOKEN = msg.token || '';
         applyTheme(msg.theme);
+        if (window.parent !== window) window.parent.postMessage({ type: 'otto:ready' }, '*');
         try {
           const repos = await api('/repos');
           $('repo').innerHTML = repos.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('') +
