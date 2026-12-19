@@ -5,6 +5,13 @@ What changed in each Otto release, newest first. A release candidate
 release's notes are the whole section. The release workflow reads its notes
 from this file (`packaging/release-manifest.py notes`).
 
+### What's new in 0.8.6
+
+#### 0.8.6-rc.1
+
+- **Reliable Antigravity (`agy` ACP) subagent live progress and lifecycle tracking.** `agy` emits empty ACP stdout payloads for `invoke_subagent` and `manage_subagents` while writing real `conversationId`s, transcript URIs, active-subagent lists, and `<SYSTEM_MESSAGE>` reports to the parent transcript. Otto now correlates and links subagents from the parent transcript even during active prompted turns, tails up to 32 concurrent child transcripts with a 2 MiB line cap (fixing silently dropped >64 KiB `write_file`/`edit_file` steps), streams child reasoning, tool steps, and command exit codes without prematurely settling while a subagent waits on its own background commands/timers, unwraps `agy` 1.6+ `<SYSTEM_MESSAGE>` preambles cleanly, and authoritatively settles stopped, killed, failed, cancelled, or exited subagents so finished subagents never remain stuck in `Working`.
+- **Clearer subagent progress monitoring in Threads.** Improved subagent rows in Thread Details into a clean two-line layout showing the full subagent title above live status, elapsed time, and step summary (instead of crushing titles in narrow panels), wired live streaming command output into the right-panel Subagent inspector pane, added direct Stop and Inspect controls on timeline subagent cards, and aligned sidebar/details progress summaries to show step counts and current actions rather than raw prompts.
+
 ### What's new in 0.8.5
 
 - **Switch accounts mid-thread in Threads.** Active threads now render a dedicated clickable account chip beside the model selector (matching the new-thread composer) instead of folding `"Default login"` into the model button. Pick any Codex or Claude subscription login mid-thread — either on the same provider or when switching to another provider — and Otto hands off the thread history onto the new account (`POST /runtime-sessions/{id}/prompt` `account_id`, live `provider_session.updated` sync, and recoverable composer drafts).

@@ -23,7 +23,11 @@ use crate::driver::{
 
 const SIDEBAND_READ_CAP: usize = 2 * 1024 * 1024;
 const ACTIVE_TAIL_READ_CAP: usize = 64 * 1024;
-const MAX_ACTIVE_TAILS: usize = 8;
+/// `agy` child `transcript_full.jsonl` lines for large `write_file`/`edit_file`
+/// calls frequently exceed 64 KiB; match `SIDEBAND_READ_CAP` so child steps are
+/// never silently skipped and `pending_tools` never loses alignment.
+const AGY_TAIL_READ_CAP: usize = 2 * 1024 * 1024;
+const MAX_ACTIVE_TAILS: usize = 32;
 const GEMINI_SNAPSHOT_CAP: u64 = 8 * 1024 * 1024;
 
 pub(crate) async fn seed_resume(
@@ -208,7 +212,7 @@ async fn fetch_active_tail(tail: &ActiveTailSource) -> (Option<ActiveTailChunk>,
                 None,
                 tail.offset,
                 tail.using_fallback,
-                ACTIVE_TAIL_READ_CAP,
+                AGY_TAIL_READ_CAP,
             )
             .await;
             match payload {
@@ -677,4 +681,112 @@ fn file_stamp(meta: &std::fs::Metadata) -> (u64, u64) {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     (mtime_ns, meta.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn fetch_active_tail_reads_agy_child_line_over_64kb_and_supports_more_than_8_tails() {
+        let dir = tempfile::tempdir().unwrap();
+        let brain = dir.path().join("brain");
+        let conv_id = "aa1306b5-ee2d-4dc2-8cd0-5a781dcb4592";
+        let logs_dir = brain.join(conv_id).join(".system_generated").join("logs");
+        tokio::fs::create_dir_all(&logs_dir).await.unwrap();
+        let full_path = logs_dir.join("transcript_full.jsonl");
+
+        // Write a 75 KiB PLANNER_RESPONSE line (larger than old 64 KiB cap) followed by GENERIC.
+        let big_content = "x".repeat(75 * 1024);
+        let line1 = json!({
+            "step_index": 70,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "write_file", "args": {"Path": "/tmp/a.rs", "Content": big_content}}]
+        })
+        .to_string();
+        assert!(line1.len() > 64 * 1024);
+        let line2 = json!({
+            "step_index": 71,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Wrote /tmp/a.rs"
+        })
+        .to_string();
+        let body = format!("{line1}\n{line2}\n");
+        tokio::fs::write(&full_path, &body).await.unwrap();
+
+        let tail = ActiveTailSource {
+            task_id: conv_id.into(),
+            kind: ActiveTailKind::AgySubagentTranscript,
+            path: full_path.clone(),
+            fallback_path: Some(logs_dir.join("transcript.jsonl")),
+            offset: 0,
+            using_fallback: false,
+            allowed_cwd: None,
+            agy_brain_dir: Some(brain.clone()),
+            allowed_agy_conv_ids: Some(vec![conv_id.into()]),
+            otto_session_id: None,
+        };
+        let poll = SidebandPoll {
+            source: SidebandSource::None,
+            interval: Duration::from_millis(400),
+            active_tails: vec![tail],
+            timer_expired: false,
+        };
+        let (payload, has_more) = fetch_sideband(&poll).await;
+        assert!(!has_more);
+        let Some(SidebandPayload::Batch { tails, .. }) = payload else {
+            panic!("expected Batch payload");
+        };
+        assert_eq!(tails.len(), 1);
+        assert_eq!(tails[0].bytes.len(), body.len());
+        let text = String::from_utf8(tails[0].bytes.clone()).unwrap();
+        assert!(text.contains("write_file"));
+        assert!(text.contains("Wrote /tmp/a.rs"));
+
+        // Verify >8 (12) concurrent agy child tails are all fetched.
+        let mut many_tails = Vec::new();
+        let mut allowed_ids = Vec::new();
+        for i in 0..12 {
+            let id = format!("conv-many-{i}");
+            let d = brain.join(&id).join(".system_generated").join("logs");
+            tokio::fs::create_dir_all(&d).await.unwrap();
+            let p = d.join("transcript_full.jsonl");
+            tokio::fs::write(
+                &p,
+                format!("{}\n", json!({"step_index": 1, "type": "PLANNER_RESPONSE", "content": format!("hi {i}")})),
+            )
+            .await
+            .unwrap();
+            allowed_ids.push(id.clone());
+            many_tails.push(ActiveTailSource {
+                task_id: id,
+                kind: ActiveTailKind::AgySubagentTranscript,
+                path: p,
+                fallback_path: None,
+                offset: 0,
+                using_fallback: false,
+                allowed_cwd: None,
+                agy_brain_dir: Some(brain.clone()),
+                allowed_agy_conv_ids: None,
+                otto_session_id: None,
+            });
+        }
+        for t in &mut many_tails {
+            t.allowed_agy_conv_ids = Some(allowed_ids.clone());
+        }
+        let poll_many = SidebandPoll {
+            source: SidebandSource::None,
+            interval: Duration::from_millis(400),
+            active_tails: many_tails,
+            timer_expired: false,
+        };
+        let (many_payload, _) = fetch_sideband(&poll_many).await;
+        let Some(SidebandPayload::Batch { tails: got, .. }) = many_payload else {
+            panic!("expected Batch payload for 12 tails");
+        };
+        assert_eq!(got.len(), 12);
+    }
 }

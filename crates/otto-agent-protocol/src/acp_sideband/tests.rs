@@ -1751,3 +1751,575 @@ fn acp_grok_gemini_opencode_subagent_promotion_and_child_routing() {
             )
     )));
 }
+
+#[test]
+fn agy_empty_stdout_invoke_subagent_links_via_parent_transcript_and_tails_progress() {
+    let mut d = AcpDriver::agy("agy");
+    let brain = "/tmp/test-agy-empty-stdout-brain";
+    d.set_sideband_root_dir(brain);
+    let sid = "131c43e8-aec3-405c-9422-3417526fee37";
+    d.start(&launch_ctx("/workspace"));
+    d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    d.on_line(&json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":sid}}).to_string());
+    let _p1 = d
+        .prompt("t1", &RuntimePromptReq::of("Run Wave 1 subagents"))
+        .unwrap();
+
+    // agy 1.6.1 emits `Run invoke_subagent` with empty content / rawOutput over ACP stdout.
+    let launch = |d: &mut AcpDriver, call_id: &str, role: &str| {
+        d.on_line(
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
+                "sessionUpdate":"tool_call",
+                "toolCallId":call_id,
+                "title":"Run invoke_subagent",
+                "kind":"other",
+                "status":"in_progress",
+                "rawInput":{"TypeName":"self","Role":role,"Prompt":format!("Do {role}")}
+            }}})
+            .to_string(),
+        );
+        d.on_line(
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
+                "sessionUpdate":"tool_call_update",
+                "toolCallId":call_id,
+                "status":"completed",
+                "content":[]
+            }}})
+            .to_string(),
+        )
+    };
+
+    let l1 = launch(&mut d, "call_1", "Browser Live CDP Engine Upgrader");
+    let l2 = launch(&mut d, "call_2", "DB Explorer + SSH Tunnel + SFTP Upgrader");
+    assert!(l1.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::BackgroundTasks(tasks) if tasks.iter().any(|t| t.id == "subagent:call_1")
+    )));
+    assert!(l2.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::BackgroundTasks(tasks) if tasks.len() == 2
+    )));
+
+    // Parent sideband MUST be polled even during an active prompted turn so empty-stdout
+    // `invoke_subagent` calls link immediately to their real `conversationId` + transcript.
+    let poll = d
+        .sideband_poll()
+        .expect("agy sideband must poll parent transcript during active turn with open subagents");
+    assert!(
+        matches!(poll.source, SidebandSource::AppendLines { .. }),
+        "expected parent transcript AppendLines source, got {:?}",
+        poll.source
+    );
+    assert!(poll.active_tails.is_empty(), "not yet linked");
+
+    let cid1 = "86a86a94-78f5-4139-8802-8b01306a6cdc";
+    let cid2 = "aa1306b5-ee2d-4dc2-8cd0-5a781dcb4592";
+    let parent_lines = format!(
+        "{}\n{}\n{}\n",
+        json!({
+            "step_index": 1008,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-19T04:20:21Z",
+            "thinking": "Dispatching parallel subagents.",
+            "tool_calls": [
+                {"name": "invoke_subagent", "args": {"Role": "Browser Live CDP Engine Upgrader", "TypeName": "self"}},
+                {"name": "invoke_subagent", "args": {"Role": "DB Explorer + SSH Tunnel + SFTP Upgrader", "TypeName": "self"}}
+            ]
+        }),
+        json!({
+            "step_index": 1009,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-19T04:20:52Z",
+            "content": format!("Created At: 2026-12-19T06:20:52+02:00\nCompleted At: 2026-12-19T06:21:23+02:00\nCreated the following subagent:\n{{\n  \"conversationId\": \"{cid1}\",\n  \"logAbsoluteUri\": \"file://{brain}/{cid1}/.system_generated/logs/transcript.jsonl\"\n}}")
+        }),
+        json!({
+            "step_index": 1010,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-19T04:21:06Z",
+            "content": format!("Created At: 2026-12-19T06:21:06+02:00\nCompleted At: 2026-12-19T06:21:23+02:00\nCreated the following subagent:\n{{\n  \"conversationId\": \"{cid2}\",\n  \"logAbsoluteUri\": \"file://{brain}/{cid2}/.system_generated/logs/transcript.jsonl\"\n}}")
+        }),
+    );
+    let link_step = d.on_sideband(SidebandPayload::AppendLines {
+        resolved_path: None,
+        using_fallback: false,
+        next_offset: parent_lines.len() as u64,
+        bytes: parent_lines.into_bytes(),
+    });
+    // Must NOT mirror duplicate parent thoughts/tools during active prompted turn.
+    assert!(
+        !link_step
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::TurnItem(i) if matches!(i.kind, TurnItemKind::Reasoning { .. }))),
+        "must not mirror parent reasoning during active prompted turn"
+    );
+    assert!(link_step.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::BackgroundTasks(tasks)
+            if tasks.len() == 2
+                && tasks.iter().any(|t| t.id == cid1 && t.item_id.as_deref() == Some("t1:tool:call_1"))
+                && tasks.iter().any(|t| t.id == cid2 && t.item_id.as_deref() == Some("t1:tool:call_2"))
+    )));
+
+    // Both linked subagents are now advertised as active child transcript tails!
+    let poll2 = d.sideband_poll().expect("sideband poll with linked tails");
+    assert_eq!(poll2.active_tails.len(), 2);
+    assert!(poll2.active_tails.iter().any(|t| t.task_id == cid1));
+    assert!(poll2.active_tails.iter().any(|t| t.task_id == cid2));
+
+    // Tail child 2: thinking + command with exit_code + internal background timer pause
+    // MUST NOT prematurely settle while waiting on its internal background task!
+    let child2_part1 = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "thinking": "Inspecting connections plugin files.",
+            "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "go test ./..."}}
+            ]
+        }),
+        json!({
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "DONE",
+            "exit_code": 0,
+            "content": "ok ./plugins/connections"
+        }),
+        json!({
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [
+                {"name": "schedule", "args": {"DurationSeconds": 12, "Prompt": "Re-run clippy"}}
+            ]
+        }),
+        json!({
+            "step_index": 4,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": format!("Created At: 2026-12-19T06:34:53+02:00\nTool is running as a background task with task id: {cid2}/task-4\nTask Description: Timer: 12s")
+        }),
+        json!({
+            "step_index": 5,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Waiting briefly for the timer before re-running clippy."
+        }),
+    );
+    let c2_step1 = d.on_sideband(SidebandPayload::Batch {
+        primary: None,
+        tails: vec![ActiveTailChunk {
+            task_id: cid2.into(),
+            kind: ActiveTailKind::AgySubagentTranscript,
+            using_fallback: false,
+            next_offset: child2_part1.len() as u64,
+            bytes: child2_part1.into_bytes(),
+        }],
+        timer_tick: false,
+    });
+    assert!(c2_step1.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::TurnItem(i)
+            if i.parent_item_id.as_deref() == Some("t1:tool:call_2")
+                && matches!(i.kind, TurnItemKind::Reasoning { .. })
+    )));
+    assert!(c2_step1.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::TurnItem(i)
+            if i.parent_item_id.as_deref() == Some("t1:tool:call_2")
+                && matches!(i.kind, TurnItemKind::CommandExecution { exit_code: Some(0), .. })
+    )));
+    assert!(
+        !c2_step1.events.iter().any(|e| matches!(
+            e,
+            DriverEvent::TurnItem(i) if i.id == "t1:tool:call_2" && !i.status.is_open()
+        )),
+        "subagent waiting on its own background task must stay Running"
+    );
+
+    // Child 2 wakes up from its internal task, sends report, and finishes cleanly.
+    let child2_part2 = format!(
+        "{}\n{}\n{}\n{}\n",
+        json!({
+            "step_index": 6,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-19T04:35:06Z sender={cid2}/task-4 priority=MESSAGE_PRIORITY_HIGH content=Timer elapsed\n</SYSTEM_MESSAGE>")
+        }),
+        json!({
+            "step_index": 7,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [
+                {"name": "send_message", "args": {"Recipient": sid, "Message": "Connections plugin upgraded and verified."}}
+            ]
+        }),
+        json!({
+            "step_index": 8,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": format!("Message sent to \"{sid}\".")
+        }),
+        json!({
+            "step_index": 9,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Completed."
+        }),
+    );
+    let c2_step2 = d.on_sideband(SidebandPayload::Batch {
+        primary: None,
+        tails: vec![ActiveTailChunk {
+            task_id: cid2.into(),
+            kind: ActiveTailKind::AgySubagentTranscript,
+            using_fallback: false,
+            next_offset: 9999,
+            bytes: child2_part2.into_bytes(),
+        }],
+        timer_tick: false,
+    });
+    assert!(c2_step2.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::TurnItem(i)
+            if i.id == "t1:tool:call_2"
+                && i.status == TurnItemStatus::Completed
+                && matches!(
+                    &i.kind,
+                    TurnItemKind::Subagent {
+                        tool_uses: 3,
+                        output: Some(out),
+                        ..
+                    } if out == "Connections plugin upgraded and verified."
+                )
+    )));
+
+    // Child 1 completes via preamble-wrapped `<SYSTEM_MESSAGE>` in parent transcript DURING active turn!
+    let parent_wakeup = format!(
+        "{}\n",
+        json!({
+            "step_index": 1019,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-19T04:32:00Z",
+            "content": format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-19T04:32:00Z sender={cid1} priority=MESSAGE_PRIORITY_HIGH content=Upgraded the Browser plugin with live CDP.\n</SYSTEM_MESSAGE>")
+        }),
+    );
+    let wakeup_step = d.on_sideband(SidebandPayload::AppendLines {
+        resolved_path: None,
+        using_fallback: false,
+        next_offset: 50_000,
+        bytes: parent_wakeup.into_bytes(),
+    });
+    assert!(
+        !wakeup_step
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::TurnStarted { .. })),
+        "active prompted turn must not open a duplicate autonomous turn"
+    );
+    assert!(wakeup_step.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::TurnItem(i)
+            if i.id == "t1:tool:call_1"
+                && i.status == TurnItemStatus::Completed
+                && matches!(
+                    &i.kind,
+                    TurnItemKind::Subagent { output: Some(out), .. }
+                        if out == "Upgraded the Browser plugin with live CDP."
+                )
+    )));
+    assert!(wakeup_step.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::BackgroundTasks(tasks) if tasks.is_empty()
+    )));
+}
+
+#[test]
+fn agy_manage_subagents_list_snapshot_and_killed_roles_reconcile_zombies() {
+    let mut d = AcpDriver::agy("agy");
+    let brain = "/tmp/test-agy-reconcile-brain";
+    d.set_sideband_root_dir(brain);
+    let sid = "131c43e8-aec3-405c-9422-3417526fee37";
+    d.start(&launch_ctx("/workspace"));
+    d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    d.on_line(&json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":sid}}).to_string());
+    d.prompt("t1", &RuntimePromptReq::of("audit")).unwrap();
+
+    for (cid, role) in [
+        ("c1", "Old Zombie Auditor"),
+        ("c2", "Active DB Upgrader"),
+        ("c3", "Active PTY Upgrader"),
+    ] {
+        d.on_line(
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
+                "sessionUpdate":"tool_call","toolCallId":cid,"title":"Run invoke_subagent",
+                "kind":"other","status":"completed",
+                "rawInput":{"TypeName":"self","Role":role,"Prompt":"work"},"content":[]
+            }}})
+            .to_string(),
+        );
+    }
+
+    // `manage_subagents(Action="list")` returns only c2 & c3 as active; c1 is gone!
+    let future_ts = (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+    let list_line = format!(
+        "{}\n",
+        json!({
+            "step_index": 1027,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": future_ts,
+            "content": format!(
+                "Created At: {future_ts}\nCompleted At: {future_ts}\nYou have 2 active subagent(s):\n[{{\"role\":\"Active DB Upgrader\",\"type\":\"self\",\"conversationId\":\"aa1306b5-ee2d-4dc2-8cd0-5a781dcb4592\",\"transcript\":\"file://{brain}/aa1306b5-ee2d-4dc2-8cd0-5a781dcb4592/.system_generated/logs/transcript.jsonl\",\"state\":\"running\",\"stateDetail\":\"run_command: Check git status\"}},{{\"role\":\"Active PTY Upgrader\",\"type\":\"self\",\"conversationId\":\"b5a7a4f9-11b5-4cc0-8be7-c4dcc27f55ba\",\"transcript\":\"file://{brain}/b5a7a4f9-11b5-4cc0-8be7-c4dcc27f55ba/.system_generated/logs/transcript.jsonl\",\"state\":\"running\",\"stateDetail\":\"run_command: Run clippy\"}}]"
+            )
+        }),
+    );
+    let snap = d.on_sideband(SidebandPayload::AppendLines {
+        resolved_path: None,
+        using_fallback: false,
+        next_offset: list_line.len() as u64,
+        bytes: list_line.into_bytes(),
+    });
+    // Zombie c1 settled to Cancelled!
+    assert!(snap.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::TurnItem(i) if i.id == "t1:tool:c1" && i.status == TurnItemStatus::Cancelled
+    )));
+    // Active c2 got linked + live `last_tool` from `stateDetail`!
+    assert!(snap.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::TurnItem(i)
+            if i.id == "t1:tool:c2"
+                && i.status == TurnItemStatus::Running
+                && matches!(&i.kind, TurnItemKind::Subagent { last_tool: Some(lt), .. } if lt.contains("Check git status"))
+    )));
+
+    // `manage_subagents(Action="kill")` `Killed roles:` settles c2 even by role!
+    let kill_line = format!(
+        "{}\n",
+        json!({
+            "step_index": 1031,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": future_ts,
+            "content": "Successfully killed 1 subagent(s) and their descendants.\nKilled roles: Active DB Upgrader"
+        }),
+    );
+    let killed = d.on_sideband(SidebandPayload::AppendLines {
+        resolved_path: None,
+        using_fallback: false,
+        next_offset: 9999,
+        bytes: kill_line.into_bytes(),
+    });
+    assert!(killed.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::TurnItem(i) if i.id == "t1:tool:c2" && i.status == TurnItemStatus::Cancelled
+    )));
+
+    // Empty `You have 0 active subagent(s): []` clears the remaining c3!
+    let empty_list = format!(
+        "{}\n",
+        json!({
+            "step_index": 1032,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": future_ts,
+            "content": format!("Created At: {future_ts}\nCompleted At: {future_ts}\nYou have 0 active subagent(s):\n[]")
+        }),
+    );
+    let cleared = d.on_sideband(SidebandPayload::AppendLines {
+        resolved_path: None,
+        using_fallback: false,
+        next_offset: 19999,
+        bytes: empty_list.into_bytes(),
+    });
+    assert!(cleared.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::TurnItem(i) if i.id == "t1:tool:c3" && i.status == TurnItemStatus::Cancelled
+    )));
+    assert!(cleared.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::BackgroundTasks(tasks) if tasks.is_empty()
+    )));
+}
+
+#[test]
+fn agy_force_cancel_user_cancel_child_error_and_on_exit_never_leave_running_subagents() {
+    let mut d = AcpDriver::agy("agy");
+    let brain = "/tmp/test-agy-cancel-brain";
+    d.set_sideband_root_dir(brain);
+    let sid = "131c43e8-aec3-405c-9422-3417526fee37";
+    d.start(&launch_ctx("/workspace"));
+    d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    d.on_line(&json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":sid}}).to_string());
+    let p1 = d.prompt("t1", &RuntimePromptReq::of("work")).unwrap();
+
+    // 1. Out-of-order kill before SubagentLinked: linking later must settle Cancelled immediately.
+    d.on_line(
+        &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
+            "sessionUpdate":"tool_call","toolCallId":"oo-1","title":"Run invoke_subagent",
+            "kind":"other","status":"completed",
+            "rawInput":{"TypeName":"self","Role":"Fast Worker","Prompt":"go"},"content":[]
+        }}})
+        .to_string(),
+    );
+    d.on_line(
+        &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
+            "sessionUpdate":"tool_call","toolCallId":"mk-oo","title":"Run manage_subagents",
+            "kind":"other","status":"completed",
+            "rawInput":{"Action":"kill","ConversationIds":["cid-killed-early"]},"content":[]
+        }}})
+        .to_string(),
+    );
+    let late_link = format!(
+        "{}\n",
+        json!({
+            "step_index": 5,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Created the following subagent:\n{\"conversationId\":\"cid-killed-early\"}"
+        }),
+    );
+    let late_step = d.on_sideband(SidebandPayload::AppendLines {
+        resolved_path: None,
+        using_fallback: false,
+        next_offset: late_link.len() as u64,
+        bytes: late_link.into_bytes(),
+    });
+    assert!(late_step.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::TurnItem(i) if i.id == "t1:tool:oo-1" && i.status == TurnItemStatus::Cancelled
+    )));
+
+    // 2. Child transcript `ERROR_MESSAGE` settles subagent as `Failed`.
+    d.on_line(
+        &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
+            "sessionUpdate":"tool_call","toolCallId":"err-1","title":"Run invoke_subagent",
+            "kind":"other","status":"completed",
+            "rawInput":{"TypeName":"self","Role":"Crasher","Prompt":"boom"},
+            "content":[{"type":"content","content":{"type":"text","text":"{\"conversationId\":\"cid-crash\"}"}}]
+        }}})
+        .to_string(),
+    );
+    let err_line = format!(
+        "{}\n",
+        json!({"step_index": 2, "type": "ERROR_MESSAGE", "status": "ERROR", "error": "Quota exhausted"})
+    );
+    let err_step = d.on_sideband(SidebandPayload::Batch {
+        primary: None,
+        tails: vec![ActiveTailChunk {
+            task_id: "cid-crash".into(),
+            kind: ActiveTailKind::AgySubagentTranscript,
+            using_fallback: false,
+            next_offset: err_line.len() as u64,
+            bytes: err_line.into_bytes(),
+        }],
+        timer_tick: false,
+    });
+    assert!(err_step.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::TurnItem(i)
+            if i.id == "t1:tool:err-1"
+                && i.status == TurnItemStatus::Failed
+                && i.error.as_deref() == Some("Quota exhausted")
+    )));
+
+    // 3. `sender=system` force-cancel notice settles all open non-swarm subagents.
+    d.on_line(
+        &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
+            "sessionUpdate":"tool_call","toolCallId":"fc-1","title":"Run invoke_subagent",
+            "kind":"other","status":"completed",
+            "rawInput":{"TypeName":"self","Role":"Cancelled Worker","Prompt":"go"},"content":[]
+        }}})
+        .to_string(),
+    );
+    let force_cancel_line = format!(
+        "{}\n",
+        json!({
+            "step_index": 19,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T18:14:36Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to user force cancellation.\n</SYSTEM_MESSAGE>"
+        }),
+    );
+    let fc_step = d.on_sideband(SidebandPayload::AppendLines {
+        resolved_path: None,
+        using_fallback: false,
+        next_offset: 20_000,
+        bytes: force_cancel_line.into_bytes(),
+    });
+    assert!(fc_step.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::TurnItem(i) if i.id == "t1:tool:fc-1" && i.status == TurnItemStatus::Cancelled
+    )));
+    assert!(fc_step.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::BackgroundTasks(tasks) if tasks.is_empty()
+    )));
+
+    // 4. User cancel (`Stop`) settles open agy subagents on PromptResponse(Cancelled).
+    d.on_line(
+        &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
+            "sessionUpdate":"tool_call","toolCallId":"uc-1","title":"Run invoke_subagent",
+            "kind":"other","status":"completed",
+            "rawInput":{"TypeName":"self","Role":"User Stopped Worker","Prompt":"go"},"content":[]
+        }}})
+        .to_string(),
+    );
+    let _ = d.interrupt();
+    let pid = p1
+        .writes
+        .iter()
+        .find_map(|w| {
+            let v: Value = serde_json::from_str(w).ok()?;
+            (v.get("method").and_then(Value::as_str) == Some("session/prompt"))
+                .then(|| v.get("id").and_then(Value::as_u64))
+                .flatten()
+        })
+        .expect("prompt id");
+    let cancel_done = d.on_line(
+        &json!({"jsonrpc":"2.0","id":pid,"result":{"stopReason":"cancelled"}}).to_string(),
+    );
+    assert!(cancel_done.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::TurnItem(i) if i.id == "t1:tool:uc-1" && i.status == TurnItemStatus::Cancelled
+    )));
+    assert!(cancel_done.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::BackgroundTasks(tasks) if tasks.is_empty()
+    )));
+
+    // 5. Process exit (`on_exit`) settles any open subagent to Interrupted and clears bg_tasks.
+    d.prompt("t2", &RuntimePromptReq::of("more")).unwrap();
+    d.on_line(
+        &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
+            "sessionUpdate":"tool_call","toolCallId":"ex-1","title":"Run invoke_subagent",
+            "kind":"other","status":"completed",
+            "rawInput":{"TypeName":"self","Role":"Exit Worker","Prompt":"go"},"content":[]
+        }}})
+        .to_string(),
+    );
+    let ex = d.on_exit(Some(1));
+    assert!(ex.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::TurnItem(i) if i.id == "t2:tool:ex-1" && i.status == TurnItemStatus::Interrupted
+    )));
+    assert!(ex.events.iter().any(|e| matches!(
+        e,
+        DriverEvent::BackgroundTasks(tasks) if tasks.is_empty()
+    )));
+}

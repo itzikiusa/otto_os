@@ -16,7 +16,7 @@
   import RuntimeSwarmWork from './RuntimeSwarmWork.svelte';
   import RuntimeWorkRow from './RuntimeWorkRow.svelte';
   import { runtimeViews } from './runtimeView.svelte';
-  import { subagentChildren } from './timeline';
+  import { subagentChildren, workLabel } from './timeline';
 
   interface Props {
     sessionId: string;
@@ -68,8 +68,16 @@
     queued: 'Queued', running: 'Working', 'needs-you': 'Needs you', done: 'Done', failed: 'Failed', stopped: 'Stopped',
   };
   const elapsed = $derived(task ? taskElapsed(task, running ? now() : Date.now()) : null);
-  const useCount = $derived(subagent?.tool_uses ?? task?.toolUses ?? 0);
+  const childWorkCount = $derived(
+    activity.filter((a) => a.type !== 'assistant_message' && a.type !== 'reasoning').length,
+  );
+  const useCount = $derived(Math.max(subagent?.tool_uses ?? task?.toolUses ?? 0, childWorkCount));
   const steps = $derived(useCount > 0 ? plural(useCount, 'step') : null);
+  const lastStep = $derived.by(() => {
+    if (!running) return null;
+    const last = activity.findLast((a) => a.type !== 'assistant_message');
+    return subagent?.last_tool ?? (last ? workLabel(last) : null) ?? task?.stepSummary ?? null;
+  });
   const prompt = $derived(subagent?.prompt ?? task?.prompt ?? (typeof tool?.input === 'string' ? tool.input : null));
   const input = $derived(!prompt && tool?.input != null ? JSON.stringify(tool.input, null, 2) : null);
   const result = $derived(runtimeViews.liveOutput.get(sessionId)?.[selectedItem] || output[selectedItem] || (subagent?.output ?? tool?.output ?? task?.output ?? notice?.message ?? null));
@@ -131,16 +139,19 @@
     {/if}
     {#if swarm}<RuntimeSwarmWork {sessionId} member={swarm} live={running} />{/if}
     {#if activity.length}
-      <p class="stp-label">Activity</p>
+      <p class="stp-label">Activity ({activity.length})</p>
       <div class="stp-activity">
         {#each activity as a (a.id)}
           {#if a.type === 'assistant_message'}
             <div class="stp-text" dir="auto"><Markdown md={a.text} streaming={a.streaming} /></div>
           {:else}
-            <RuntimeWorkRow {sessionId} item={a} output={output[a.id]} />
+            <RuntimeWorkRow {sessionId} item={a} output={runtimeViews.liveOutput.get(sessionId)?.[a.id] ?? output[a.id]} />
           {/if}
         {/each}
       </div>
+    {/if}
+    {#if running && lastStep && !activity.length}
+      <p class="stp-meta" dir="auto">Working · {lastStep}</p>
     {/if}
     {#if result}
       {@const reply = result}
@@ -153,7 +164,7 @@
       <div class="stp-text" dir="auto"><Markdown md={result} /></div>
     {/if}
     {#if error}<p class="stp-error" dir="auto">{error}</p>{/if}
-    {#if !activity.length && !swarm && !result && !error && !detailLoading && !detailError && proj}
+    {#if !activity.length && !swarm && !result && !error && !detailLoading && !detailError && proj && !(running && lastStep)}
       <p class="stp-meta">{running ? 'Working…' : item ? 'No activity or result was recorded.' : 'This subagent’s details are unavailable.'}</p>
     {/if}
   </div>

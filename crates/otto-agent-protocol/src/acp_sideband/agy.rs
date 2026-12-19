@@ -13,10 +13,18 @@ use super::burst::{
     classify_tool, is_safe_session_id, now_ms, parse_rfc3339_end_ms, parse_rfc3339_ms, trim_ascii,
     unquote_args, MirroredCounts, MAX_TRACKED_SIDEBAND_IDS,
 };
-use super::SidebandAction;
+use super::{AgyActiveSubagent, SidebandAction};
+use crate::acp::subagent::parse::{parse_agy_subagent_output, parse_embedded_json};
 use crate::driver::SidebandSource;
 
 const AWAITING_PLANNER_MAX_MS: u64 = 90_000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingMetaTool {
+    pub name: String,
+    #[serde(default)]
+    pub role: Option<String>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AgyState {
@@ -38,6 +46,8 @@ pub(crate) struct AgyState {
     pub awaiting_since_ms: u64,
     #[serde(default)]
     pub pending_tools: VecDeque<String>,
+    #[serde(default)]
+    pub pending_meta_tools: VecDeque<PendingMetaTool>,
 }
 
 impl AgyState {
@@ -47,6 +57,7 @@ impl AgyState {
         self.in_autonomous_gap = false;
         self.awaiting_planner = false;
         self.pending_tools.clear();
+        self.pending_meta_tools.clear();
     }
 
     /// Closing one visual `auto-N` turn in Otto must NOT clear
@@ -86,6 +97,7 @@ impl AgyState {
         next_offset: u64,
         bytes: &[u8],
         idle_since_ms: u64,
+        metadata_only: bool,
         mirrored: &mut MirroredCounts,
     ) -> Vec<SidebandAction> {
         self.using_fallback = using_fallback;
@@ -143,7 +155,16 @@ impl AgyState {
                         || created_ms.is_some_and(|ts| ts <= idle_since_ms.saturating_add(50));
                 }
                 (Some("SYSTEM") | None, "SYSTEM_MESSAGE") => {
-                    if is_pre_idle {
+                    let raw_msg = v.get("content").and_then(Value::as_str).unwrap_or_default();
+                    let (sender, content) = parse_system_message_wakeup(raw_msg);
+                    if is_agy_force_cancel_notice(sender.as_deref(), &content) {
+                        actions.push(SidebandAction::BackgroundTasksCancelled);
+                        continue;
+                    }
+                    if metadata_only || is_pre_idle {
+                        if sender.is_some() {
+                            actions.push(SidebandAction::BackgroundWakeup { sender, content });
+                        }
                         continue;
                     }
                     // If a prior prompted turn was cancelled/errored before writing
@@ -157,18 +178,19 @@ impl AgyState {
                             self.prompted_turn_open = false;
                             self.prompted_turn_pre_idle = false;
                         } else {
+                            if sender.is_some() {
+                                actions.push(SidebandAction::BackgroundWakeup { sender, content });
+                            }
                             continue;
                         }
                     }
                     self.in_autonomous_gap = true;
                     self.awaiting_planner = true;
                     self.awaiting_since_ms = now_ms();
-                    let raw_msg = v.get("content").and_then(Value::as_str).unwrap_or_default();
-                    let (sender, content) = parse_system_message_wakeup(raw_msg);
                     actions.push(SidebandAction::SystemWakeup { sender, content });
                 }
                 (Some("SYSTEM"), "ERROR_MESSAGE") => {
-                    if is_pre_idle {
+                    if metadata_only || is_pre_idle {
                         continue;
                     }
                     if self.prompted_turn_open {
@@ -187,11 +209,15 @@ impl AgyState {
                     self.awaiting_since_ms = now_ms();
                     actions.push(SidebandAction::TurnStarted);
                 }
-                (Some("SYSTEM"), "CHECKPOINT") if self.in_autonomous_gap => {
+                (Some("SYSTEM"), "CHECKPOINT") if !metadata_only && self.in_autonomous_gap => {
                     self.awaiting_planner = true;
                     self.awaiting_since_ms = now_ms();
                 }
                 (_, "PLANNER_RESPONSE") => {
+                    self.record_planner_meta_tools(&v);
+                    if metadata_only {
+                        continue;
+                    }
                     let has_tools = v
                         .get("tool_calls")
                         .and_then(Value::as_array)
@@ -225,13 +251,61 @@ impl AgyState {
                         self.parse_planner_step(&v, step_idx.unwrap_or(0), mirrored, &mut actions);
                     }
                 }
-                (_, "GENERIC") if self.in_autonomous_gap => {
-                    self.parse_generic_step(&v, &mut actions);
+                (_, "GENERIC") => {
+                    let meta_tool = self.pending_meta_tools.pop_front();
+                    let generic_content = v
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| v.get("error").and_then(Value::as_str))
+                        .unwrap_or("");
+                    extract_agy_generic_metadata(
+                        meta_tool.as_ref(),
+                        generic_content,
+                        created_end_ms.or(created_ms),
+                        &mut actions,
+                    );
+                    if !metadata_only && self.in_autonomous_gap {
+                        self.parse_generic_step(&v, &mut actions);
+                    }
                 }
                 _ => {}
             }
         }
         actions
+    }
+
+    fn record_planner_meta_tools(&mut self, v: &Value) {
+        let Some(calls) = v.get("tool_calls").and_then(Value::as_array) else {
+            return;
+        };
+        for call in calls {
+            let name = call
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let args = call
+                .get("args")
+                .or_else(|| call.get("arguments"))
+                .map(unquote_args);
+            let role = args.as_ref().and_then(|a| {
+                ["Role", "role", "description", "Name", "name"]
+                    .iter()
+                    .find_map(|k| {
+                        a.get(*k)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+            });
+            if self.pending_meta_tools.len() >= MAX_TRACKED_SIDEBAND_IDS {
+                self.pending_meta_tools.pop_front();
+            }
+            self.pending_meta_tools
+                .push_back(PendingMetaTool { name, role });
+        }
     }
 
     fn parse_planner_step(
@@ -397,9 +471,143 @@ pub(crate) fn default_agy_brain_dir() -> Option<String> {
     Some(primary.display().to_string())
 }
 
+pub(crate) fn is_agy_force_cancel_notice(sender: Option<&str>, content: &str) -> bool {
+    let from_system = sender.is_some_and(|s| s.eq_ignore_ascii_case("system"));
+    if !from_system {
+        return false;
+    }
+    let lower = content.to_ascii_lowercase();
+    lower.contains("subagents and background tasks have been stopped")
+        || lower.contains("all your subagents and background tasks")
+}
+
+pub(crate) fn parse_agy_subagents_list_output(output: &str) -> Option<Vec<AgyActiveSubagent>> {
+    let lower = output.to_ascii_lowercase();
+    if !lower.contains("active subagent(s):") && !lower.contains("active subagents:") {
+        return None;
+    }
+    let start = output.find('[')?;
+    let end = output.rfind(']')?;
+    if end < start {
+        return None;
+    }
+    let arr: Vec<Value> = serde_json::from_str(&output[start..=end]).ok()?;
+    let mut active = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(cid) = entry
+            .get("conversationId")
+            .or_else(|| entry.get("conversation_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let pick = |keys: &[&str]| -> Option<String> {
+            keys.iter().find_map(|k| {
+                entry
+                    .get(*k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+        };
+        active.push(AgyActiveSubagent {
+            conversation_id: cid.to_string(),
+            role: pick(&["role", "Role", "name", "description"]),
+            log_uri: pick(&["transcript", "logAbsoluteUri", "log_absolute_uri"]),
+            state: pick(&["state", "status"]),
+            state_detail: pick(&["stateDetail", "state_detail"]),
+        });
+    }
+    Some(active)
+}
+
+pub(crate) fn parse_agy_killed_roles(output: &str) -> Vec<String> {
+    if !output.contains("Successfully killed") {
+        return Vec::new();
+    }
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Killed roles:") {
+            return rest
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn parse_completed_at_ms(content: &str) -> Option<u64> {
+    for line in content.lines().take(4) {
+        if let Some(rest) = line.trim().strip_prefix("Completed At:") {
+            if let Some(ms) = parse_rfc3339_end_ms(rest.trim()) {
+                return Some(ms);
+            }
+        }
+    }
+    None
+}
+
+fn extract_agy_generic_metadata(
+    meta_tool: Option<&PendingMetaTool>,
+    content: &str,
+    step_created_ms: Option<u64>,
+    actions: &mut Vec<SidebandAction>,
+) {
+    if content.trim().is_empty() {
+        return;
+    }
+    let is_invoke = meta_tool.is_some_and(|m| {
+        let lower = m.name.to_ascii_lowercase();
+        lower == "invoke_subagent" || lower.ends_with(":invoke_subagent")
+    });
+    if content.contains("conversationId")
+        && (is_invoke || content.contains("Created the following subagent"))
+    {
+        if let Some((cid, _)) = parse_agy_subagent_output(content, None) {
+            let log_uri = parse_embedded_json(content).and_then(|v| {
+                v.get("logAbsoluteUri")
+                    .or_else(|| v.get("log_absolute_uri"))
+                    .or_else(|| v.get("transcriptPath"))
+                    .or_else(|| v.get("transcript"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+            actions.push(SidebandAction::SubagentLinked {
+                conversation_id: cid,
+                role: meta_tool.and_then(|m| m.role.clone()),
+                log_uri,
+            });
+            return;
+        }
+    }
+    if let Some(active) = parse_agy_subagents_list_output(content) {
+        actions.push(SidebandAction::SubagentsSnapshot {
+            active,
+            observed_at_ms: parse_completed_at_ms(content).or(step_created_ms),
+        });
+        return;
+    }
+    let killed = parse_agy_killed_roles(content);
+    if !killed.is_empty() {
+        actions.push(SidebandAction::SubagentsKilled { roles: killed });
+    }
+}
+
 pub(crate) fn parse_system_message_wakeup(raw: &str) -> (Option<String>, String) {
     let mut trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("<SYSTEM_MESSAGE>") {
+    // agy 1.6+ wraps `<SYSTEM_MESSAGE>` with a preamble sentence:
+    // "The following is a <SYSTEM_MESSAGE> not actually sent by the user...\n\n<SYSTEM_MESSAGE>\n[Message] ..."
+    if let Some(idx) = trimmed.find("\n<SYSTEM_MESSAGE>") {
+        trimmed = trimmed[idx + "\n<SYSTEM_MESSAGE>".len()..].trim_start();
+    } else if let Some(rest) = trimmed.strip_prefix("<SYSTEM_MESSAGE>") {
         trimmed = rest.trim_start();
     }
     if let Some(rest) = trimmed.strip_suffix("</SYSTEM_MESSAGE>") {

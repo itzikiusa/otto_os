@@ -1,4 +1,5 @@
 import type { BackgroundTask, TurnItem } from '../../../lib/api/types';
+import { plural } from '../../../lib/plural.ts';
 import { SWARM_ROW } from './swarmTasks.ts';
 
 export type NativeTaskStatus = 'queued' | 'running' | 'needs-you' | 'done' | 'failed' | 'stopped';
@@ -40,7 +41,10 @@ export function nativeTaskRows(items: readonly TurnItem[], agentWork: readonly B
       const label = it.description || it.title || it.subagent_type || 'Subagent';
       const status = it.tool_name === 'spawn_agent' && it.status === 'running' && !liveCards.has(it.id)
         ? 'queued' : taskStatus(it.status);
-      const progress = it.error || it.output || it.last_tool || it.prompt;
+      const steps = it.tool_uses > 0 ? plural(it.tool_uses, 'step') : null;
+      const progress = status === 'running' || status === 'needs-you'
+        ? ([steps, it.last_tool].filter(Boolean).join(' · ') || it.error || null)
+        : (it.error || it.output || steps || it.last_tool || null);
       add(it.id, it.id, label, status, {
         sublabel: it.subagent_type !== label ? it.subagent_type : null,
         stepSummary: progress && progress !== label ? progress.slice(0, 180).trim() : null,

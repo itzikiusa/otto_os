@@ -177,7 +177,7 @@ pub(crate) fn extract_parent_tool_id(params: &Value, up: Option<&Value>) -> Opti
     None
 }
 
-pub(super) fn parse_agy_subagent_output(
+pub(crate) fn parse_agy_subagent_output(
     output: &str,
     brain_root: Option<&str>,
 ) -> Option<(String, Option<AgySubagentLogPaths>)> {

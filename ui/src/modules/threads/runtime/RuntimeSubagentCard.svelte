@@ -6,6 +6,7 @@
   // (the items whose `parent_item_id` is this card) plus its final answer.
   // A background subagent keeps running after its turn ended; the card says
   // so until its task finishes.
+  import { getContext } from 'svelte';
   import type { TurnItem } from '../../../lib/api/types';
   import { copyWithToast } from '../../../lib/clipboard';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -13,10 +14,15 @@
   import { plural } from '../../../lib/plural';
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import { now } from '../../../lib/stores/now.svelte';
+  import { threads } from '../threadsStore.svelte';
+  import { threadsChrome } from '../threadsChrome.svelte';
+  import { READ_ONLY_CTX } from './childNav';
   import RuntimeAgentRow from './RuntimeAgentRow.svelte';
   import RuntimeWorkRow from './RuntimeWorkRow.svelte';
   import RuntimeSwarmWork from './RuntimeSwarmWork.svelte';
   import { runtimeViews } from './runtimeView.svelte';
+  import { taskStops } from './taskStops.svelte';
+  import { workLabel } from './timeline';
   import { workerDisclosure } from './workerDisclosure.svelte';
   import { backgroundTasks } from './backgroundTasks';
   import { runtimeThreads } from './runtimeThreads.svelte';
@@ -33,12 +39,18 @@
   }
   let { sessionId = '', item, activity, output = {} }: Props = $props();
 
+  const readOnly = getContext<(() => boolean) | undefined>(READ_ONLY_CTX);
   const disclosure = workerDisclosure(() => `native:${sessionId}:${item.id}`, () => false);
   const open = $derived(disclosure.open);
   let attemptedForceKey = '';
   /** agy's swarm member: its work is on disk, not in the item stream. */
   const swarm = $derived(item.tool_name === 'swarm' && !!sessionId);
   const running = $derived(item.status === 'running' || item.status === 'pending' || item.status === 'waiting');
+  const provider = $derived(sessionId ? (runtimeThreads.get(sessionId)?.provider ?? null) : null);
+  const bgList = $derived(
+    sessionId ? backgroundTasks(runtimeViews.projections[sessionId], runtimeThreads.get(sessionId)) : [],
+  );
+  const bgTask = $derived(bgList.find((bg) => (bg.item_id ?? bg.id) === item.id) ?? null);
   $effect(() => {
     if (!open || !sessionId) return;
     if (item.detail_omitted) {
@@ -51,8 +63,7 @@
       void runtimeViews.ensureItemDetail(sessionId, item.id, { force: true });
     }
   });
-  const queued = $derived(item.status === 'pending' || (item.tool_name === 'spawn_agent' && item.status === 'running' &&
-    !backgroundTasks(runtimeViews.projections[sessionId], runtimeThreads.get(sessionId)).some((bg) => (bg.item_id ?? bg.id) === item.id)));
+  const queued = $derived(item.status === 'pending' || (item.tool_name === 'spawn_agent' && item.status === 'running' && !bgTask));
   const statusText = $derived(
     item.status === 'waiting' ? 'Needs you' : queued ? 'Queued' :
       running ? 'Working' : item.status === 'completed' ? 'Done' : item.status === 'failed' ? 'Failed' : 'Stopped',
@@ -66,16 +77,27 @@
     const s = Math.max(0, Math.floor((end - start) / 1000));
     return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
   });
+  const childWorkCount = $derived(
+    activity.filter((i) => i.type !== 'assistant_message' && i.type !== 'reasoning').length,
+  );
+  const stepCount = $derived(Math.max(item.tool_uses ?? 0, childWorkCount));
   const lastStep = $derived.by(() => {
     if (!running) return null;
     const last = activity.findLast((i) => i.type !== 'assistant_message');
-    return item.last_tool ?? last?.title ?? null;
+    return item.last_tool ?? (last ? workLabel(last) : null);
   });
-  const steps = $derived(item.tool_uses > 0 ? plural(item.tool_uses, 'step') : null);
+  const steps = $derived(stepCount > 0 ? plural(stepCount, 'step') : null);
   const detailLoading = $derived(Boolean(sessionId && runtimeViews.loadingItem[`${sessionId}:${item.id}`]));
   const itemDetailError = $derived(sessionId ? (runtimeViews.itemError[`${sessionId}:${item.id}`] ?? null) : null);
   const tone = $derived<'live' | 'done' | 'failed' | 'off' | 'ask'>(item.status === 'waiting' ? 'ask' : running ? 'live' : item.status === 'completed' ? 'done' : item.status === 'failed' ? 'failed' : 'off');
   const sub = $derived(item.subagent_type && item.subagent_type !== name ? item.subagent_type : null);
+  const canStop = $derived(Boolean(running && bgTask && sessionId && !readOnly?.() && !bgTask.stopping && !taskStops.unsupported));
+  const canInspect = $derived(Boolean(sessionId && !readOnly?.() && runtimeThreads.get(sessionId)));
+  function openPane(): void {
+    if (!sessionId) return;
+    threadsChrome.selectSubagentTask(sessionId, item.id, name);
+    threads.setInspectorTab('subagent');
+  }
   /** One line: the live step, else the error or the answer's first line. */
   const result = $derived(
     running
@@ -85,7 +107,19 @@
 </script>
 
 <div class="sa" class:failed={item.status === 'failed'} data-testid="runtime-subagent-{item.id}" data-status={item.status}>
-  <RuntimeAgentRow {name} {sub} {tone} status={statusText} {elapsed} {result} expanded={open} ontoggle={() => (disclosure.open = !open)} />
+  <RuntimeAgentRow
+    {provider}
+    {name}
+    {sub}
+    {tone}
+    status={statusText}
+    {elapsed}
+    {result}
+    expanded={open}
+    ontoggle={() => (disclosure.open = !open)}
+    onstop={canStop && bgTask ? () => void taskStops.stop(sessionId, bgTask.id) : undefined}
+    onopen={canInspect ? openPane : undefined}
+  />
   {#if open}
     <div class="sa-body">
       {#if detailLoading || (itemDetailError && sessionId)}
@@ -106,7 +140,7 @@
       {#if swarm && sessionId}
         <RuntimeSwarmWork {sessionId} member={item.description ?? name} live={running} />
       {:else if activity.length > 0}
-        <p class="sa-label">Activity</p>
+        <p class="sa-label">Activity ({activity.length})</p>
         <div class="sa-activity">
           {#each activity as a (a.id)}
             {#if a.type === 'assistant_message'}

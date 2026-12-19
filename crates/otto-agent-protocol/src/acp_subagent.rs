@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{command_text, multi_file_patch, AcpDriver, Phase, SegmentKind, Tool};
+use crate::acp_sideband::agy::{is_agy_force_cancel_notice, parse_system_message_wakeup};
 use crate::acp_sideband::burst::{classify_tool, trim_ascii, unquote_args};
+use crate::acp_sideband::AgyActiveSubagent;
 use crate::driver::{
     item, tool_error, ActiveTailChunk, ActiveTailKind, ActiveTailSource, DriverEvent, DriverStep,
     SidebandPoll, SidebandSource,
@@ -27,12 +29,14 @@ pub(crate) mod parse;
 use self::parse::{
     canonical_subagent_tool_name, extract_parent_tool_id, extract_subagent_fields,
     non_empty_trimmed, parse_agy_subagent_output, parse_command_log_exit_code,
-    parse_grok_bg_launch, short_tool_label,
+    parse_grok_bg_launch, resolve_agy_transcript_paths, short_tool_label, take_id_token,
 };
 
 const MAX_FINISHED_BG_IDS: usize = 256;
 const MAX_ACCUMULATED_CMD_OUTPUT: usize = 64 * 1024;
 const MAX_PENDING_CHILD_TOOLS: usize = 128;
+const MAX_PENDING_AGY_LINKS: usize = 64;
+const MAX_ACTIVE_TAILS: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct BgTaskMeta {
@@ -84,12 +88,29 @@ pub(crate) struct ChildTranscriptTool {
     pub started_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PendingAgySubagentLink {
+    pub conversation_id: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub log_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ChildBgTaskEntry {
+    pub task_id: String,
+    pub tool: ChildTranscriptTool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct AgyChildTranscriptState {
     #[serde(default)]
     pub last_step_index: Option<u64>,
     #[serde(default)]
     pub pending_tools: VecDeque<ChildTranscriptTool>,
+    #[serde(default)]
+    pub pending_bg_tasks: Vec<ChildBgTaskEntry>,
     #[serde(default)]
     pub last_send_message: Option<String>,
     #[serde(default)]
@@ -524,28 +545,82 @@ impl AcpDriver {
                 }
             }
             ToolCallStatus::Completed if card.background => {
+                let existing_task_id = card.task_id.clone();
+                let role_hint = card
+                    .description
+                    .clone()
+                    .or_else(|| Some(card.title.clone()));
+                let pending_link = if agy_launch.is_none()
+                    && self.provider == RuntimeProvider::Agy
+                    && existing_task_id
+                        .as_deref()
+                        .is_none_or(|t| t.starts_with("subagent:"))
+                {
+                    self.take_pending_agy_link(role_hint.as_deref())
+                } else {
+                    None
+                };
                 let (task_id, log_paths) = if let Some((cid, paths)) = agy_launch {
                     (cid, paths)
+                } else if let Some(link) = pending_link {
+                    let paths = resolve_agy_transcript_paths(
+                        &link.conversation_id,
+                        link.log_uri.as_deref(),
+                        self.state.sideband.root_dir(),
+                    );
+                    self.state.note_agy_conv_id(&link.conversation_id);
+                    (link.conversation_id, paths)
                 } else if let Some((aid, _)) = grok_launch {
-                    if card.child_session_id.is_none() {
-                        card.child_session_id = Some(aid.clone());
+                    if let Some(c) = self.state.subagents.get_mut(call_id) {
+                        if c.child_session_id.is_none() {
+                            c.child_session_id = Some(aid.clone());
+                        }
                     }
                     (aid, None)
                 } else {
-                    let fallback = card
-                        .task_id
-                        .clone()
-                        .unwrap_or_else(|| format!("subagent:{call_id}"));
-                    (fallback, None)
+                    let fallback =
+                        existing_task_id.unwrap_or_else(|| format!("subagent:{call_id}"));
+                    let existing_paths = self
+                        .state
+                        .bg_meta
+                        .get(&fallback)
+                        .and_then(|m| m.log_path.clone().map(|p| (p, m.fallback_log_path.clone())))
+                        .or_else(|| {
+                            (self.provider == RuntimeProvider::Agy
+                                && !fallback.starts_with("subagent:"))
+                            .then(|| {
+                                resolve_agy_transcript_paths(
+                                    &fallback,
+                                    None,
+                                    self.state.sideband.root_dir(),
+                                )
+                            })
+                            .flatten()
+                        });
+                    (fallback, existing_paths)
+                };
+                let early_out = self.state.early_bg_outputs.remove(&task_id);
+                let is_finished = self.state.finished_bg_ids.iter().any(|f| f == &task_id);
+                let is_killed = self.state.early_killed_bg_ids.iter().any(|k| k == &task_id);
+                let Some(card) = self.state.subagents.get_mut(call_id) else {
+                    return;
                 };
                 card.task_id = Some(task_id.clone());
-                if self.state.finished_bg_ids.iter().any(|f| f == &task_id) {
+                if is_finished {
                     // Out-of-order settlement arrived before the launch RPC completed:
                     // do not reopen or leave the card stuck in Running!
-                    card.status = TurnItemStatus::Completed;
+                    let status = if is_killed {
+                        TurnItemStatus::Cancelled
+                    } else {
+                        TurnItemStatus::Completed
+                    };
+                    if let Some(out) = early_out {
+                        card.output = Some(out);
+                    }
+                    card.status = status;
                     card.completed_at = Some(Utc::now());
                     self.emit_subagent(step, call_id);
-                    self.finish_subagent_children(step, call_id, TurnItemStatus::Completed);
+                    self.finish_subagent_children(step, call_id, status);
                     self.state.subagents.remove(call_id);
                     return;
                 }
@@ -564,6 +639,12 @@ impl AcpDriver {
                     Some((p, fb)) => (Some(p), fb),
                     None => (None, None),
                 };
+                let (prev_offset, prev_fb) = self
+                    .state
+                    .bg_meta
+                    .get(&task_id)
+                    .map(|m| (m.tail_offset, m.tail_using_fallback))
+                    .unwrap_or((0, false));
                 self.register_bg_task(
                     step,
                     BgTaskMeta {
@@ -580,8 +661,8 @@ impl AcpDriver {
                         timer_condition: None,
                         log_path,
                         fallback_log_path,
-                        tail_offset: 0,
-                        tail_using_fallback: false,
+                        tail_offset: prev_offset,
+                        tail_using_fallback: prev_fb,
                     },
                 );
             }
@@ -642,6 +723,31 @@ impl AcpDriver {
         }
         if let Some(card) = self.state.subagents.get_mut(call_id) {
             while let Some(pending) = card.agy_tail.pending_tools.pop_front() {
+                let mut t = Tool {
+                    title: pending.title,
+                    kind: pending.kind,
+                    status: match terminal_status {
+                        TurnItemStatus::Failed => ToolCallStatus::Failed,
+                        _ => ToolCallStatus::Completed,
+                    },
+                    raw_input: pending.raw_input,
+                    file: pending.file,
+                    diff: pending.diff,
+                    ..Tool::default()
+                };
+                if let (Some(f), Some((old, new))) = (&t.file, &t.diff) {
+                    t.diffs.push((f.clone(), old.clone(), new.clone()));
+                }
+                let mut it = build_tool_turn_item(&pending.item_id, &t);
+                it.parent_item_id = Some(card.item_id.clone());
+                it.turn_id = card.turn_id.clone();
+                it.started_at = Some(pending.started_at);
+                it.status = terminal_status;
+                it.completed_at = Some(Utc::now());
+                step.push(DriverEvent::TurnItem(it));
+            }
+            for bg_entry in card.agy_tail.pending_bg_tasks.drain(..) {
+                let pending = bg_entry.tool;
                 let mut t = Tool {
                     title: pending.title,
                     kind: pending.kind,
@@ -987,6 +1093,23 @@ impl AcpDriver {
                 self.settle_bg_task(step, &tid, TurnItemStatus::Completed, out, None);
                 return;
             }
+            // Out-of-order race: remember the finished sender & output so if
+            // `SubagentLinked` arrives later for this conversationId it settles
+            // immediately instead of staying stuck in Running.
+            if self.provider == RuntimeProvider::Agy && !snd.eq_ignore_ascii_case("system") {
+                self.remember_finished_bg(snd);
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    if self.state.early_bg_outputs.len() >= MAX_PENDING_AGY_LINKS {
+                        if let Some(oldest) = self.state.early_bg_outputs.keys().next().cloned() {
+                            self.state.early_bg_outputs.remove(&oldest);
+                        }
+                    }
+                    self.state
+                        .early_bg_outputs
+                        .insert(snd.to_string(), trimmed.to_string());
+                }
+            }
             // Only settle a `schedule` timer on an unrelated `sender` wakeup when
             // `TimerCondition: "any"` was explicitly configured on that timer!
             let any_conditioned_timer = self
@@ -1088,11 +1211,468 @@ impl AcpDriver {
                 allowed_agy_conv_ids: allowed_agy_conv_ids.clone(),
                 otto_session_id: self.state.otto_session_id.clone(),
             });
-            if out.len() >= 8 {
+            if out.len() >= MAX_ACTIVE_TAILS {
                 break;
             }
         }
         out
+    }
+
+    pub(super) fn note_early_bg_kill(&mut self, id: &str) {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.remember_finished_bg(trimmed);
+        if !self.state.early_killed_bg_ids.iter().any(|x| x == trimmed) {
+            while self.state.early_killed_bg_ids.len() >= MAX_FINISHED_BG_IDS {
+                self.state.early_killed_bg_ids.pop_front();
+            }
+            self.state
+                .early_killed_bg_ids
+                .push_back(trimmed.to_string());
+        }
+    }
+
+    pub(super) fn take_pending_agy_link(
+        &mut self,
+        role_hint: Option<&str>,
+    ) -> Option<PendingAgySubagentLink> {
+        if let Some(role) = role_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(pos) = self.state.pending_agy_links.iter().position(|l| {
+                l.role
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(role))
+            }) {
+                return self.state.pending_agy_links.remove(pos);
+            }
+        }
+        if let Some(pos) = self
+            .state
+            .pending_agy_links
+            .iter()
+            .position(|l| l.role.is_none())
+        {
+            return self.state.pending_agy_links.remove(pos);
+        }
+        None
+    }
+
+    /// Link an `agy` subagent `conversationId` + confined transcript path
+    /// learned from the parent transcript (because `agy acp` emits empty tool
+    /// output for `invoke_subagent` over ACP stdout).
+    pub(super) fn link_agy_subagent(
+        &mut self,
+        step: &mut DriverStep,
+        conversation_id: &str,
+        role: Option<&str>,
+        log_uri: Option<&str>,
+    ) {
+        let cid = conversation_id.trim();
+        if cid.is_empty() {
+            return;
+        }
+        self.state.note_agy_conv_id(cid);
+        let log_paths = resolve_agy_transcript_paths(cid, log_uri, self.state.sideband.root_dir());
+
+        // 1. Already linked to this exact `conversation_id`? Ensure its log path is set.
+        if let Some((call_id, _)) = self
+            .state
+            .subagents
+            .iter()
+            .find(|(_, a)| a.task_id.as_deref() == Some(cid))
+            .map(|(k, v)| (k.clone(), v.started_at))
+        {
+            if let Some((p, fb)) = log_paths {
+                if let Some(meta) = self.state.bg_meta.get_mut(cid) {
+                    if meta.log_path.is_none() {
+                        meta.log_path = Some(p);
+                        meta.fallback_log_path = fb;
+                    }
+                }
+            }
+            if self.state.finished_bg_ids.iter().any(|f| f == cid) {
+                let status = if self.state.early_killed_bg_ids.iter().any(|k| k == cid) {
+                    TurnItemStatus::Cancelled
+                } else {
+                    TurnItemStatus::Completed
+                };
+                let early_out = self.state.early_bg_outputs.remove(cid);
+                let _ = call_id;
+                self.settle_bg_task(step, cid, status, early_out, None);
+            }
+            return;
+        }
+
+        // 2. Find best unlinked open `agy` `invoke_subagent` card (by role match,
+        //    else oldest unlinked card when role is omitted).
+        let role_trimmed = role.map(str::trim).filter(|s| !s.is_empty());
+        let target_call_id = self
+            .find_unlinked_agy_subagent_call_id(role_trimmed)
+            .or_else(|| {
+                if role_trimmed.is_some() {
+                    self.find_unlinked_agy_subagent_call_id(None)
+                } else {
+                    None
+                }
+            });
+
+        let Some(call_id) = target_call_id else {
+            if !self
+                .state
+                .pending_agy_links
+                .iter()
+                .any(|l| l.conversation_id == cid)
+            {
+                while self.state.pending_agy_links.len() >= MAX_PENDING_AGY_LINKS {
+                    self.state.pending_agy_links.pop_front();
+                }
+                self.state
+                    .pending_agy_links
+                    .push_back(PendingAgySubagentLink {
+                        conversation_id: cid.to_string(),
+                        role: role_trimmed.map(str::to_string),
+                        log_uri: log_uri.map(str::to_string),
+                    });
+            }
+            return;
+        };
+
+        let old_task_id = self
+            .state
+            .subagents
+            .get(&call_id)
+            .and_then(|a| a.task_id.clone());
+        if let Some(card) = self.state.subagents.get_mut(&call_id) {
+            card.task_id = Some(cid.to_string());
+            if card.description.is_none() {
+                card.description = role_trimmed.map(str::to_string);
+            }
+        }
+
+        let (log_path, fallback_log_path) = match log_paths {
+            Some((p, fb)) => (Some(p), fb),
+            None => (None, None),
+        };
+
+        // Upgrade existing `bg_meta` + `bg_tasks` entry in-place from
+        // `subagent:call_...` to the real `conversationId`.
+        let prev_meta = old_task_id
+            .as_deref()
+            .and_then(|old| self.state.bg_meta.remove(old));
+        let mut bg_changed = false;
+        if let Some(old) = old_task_id.as_deref() {
+            for b in &mut self.state.bg_tasks {
+                if b.id == old {
+                    b.id = cid.to_string();
+                    bg_changed = true;
+                }
+            }
+        }
+
+        if let Some(mut meta) = prev_meta {
+            meta.id = cid.to_string();
+            if meta.log_path.is_none() {
+                meta.log_path = log_path;
+                meta.fallback_log_path = fallback_log_path;
+            }
+            self.state.bg_meta.insert(cid.to_string(), meta);
+        } else if let Some(card) = self.state.subagents.get(&call_id).cloned() {
+            let label = card
+                .description
+                .clone()
+                .or_else(|| card.subagent_type.clone())
+                .unwrap_or_else(|| card.title.clone());
+            self.register_bg_task(
+                step,
+                BgTaskMeta {
+                    id: cid.to_string(),
+                    kind: "agent".into(),
+                    label,
+                    started_at: card.started_at,
+                    call_id: Some(call_id.clone()),
+                    item_id: Some(card.item_id.clone()),
+                    turn_id: card.turn_id.clone(),
+                    command_input: None,
+                    accumulated_output: String::new(),
+                    due_at: None,
+                    timer_condition: None,
+                    log_path,
+                    fallback_log_path,
+                    tail_offset: 0,
+                    tail_using_fallback: false,
+                },
+            );
+            bg_changed = false; // register_bg_task already emitted if changed
+        }
+
+        if bg_changed {
+            step.push(DriverEvent::BackgroundTasks(self.state.bg_tasks.clone()));
+        }
+
+        if self.state.finished_bg_ids.iter().any(|f| f == cid) {
+            let status = if self.state.early_killed_bg_ids.iter().any(|k| k == cid) {
+                TurnItemStatus::Cancelled
+            } else {
+                TurnItemStatus::Completed
+            };
+            let early_out = self.state.early_bg_outputs.remove(cid);
+            self.settle_bg_task(step, cid, status, early_out, None);
+        }
+    }
+
+    fn find_unlinked_agy_subagent_call_id(&self, role: Option<&str>) -> Option<String> {
+        let mut candidates: Vec<(&String, &AcpSubagent)> = self
+            .state
+            .subagents
+            .iter()
+            .filter(|(_, a)| {
+                a.status.is_open()
+                    && a.tool_name == "invoke_subagent"
+                    && a.task_id
+                        .as_deref()
+                        .is_none_or(|t| t.starts_with("subagent:"))
+            })
+            .collect();
+        candidates.sort_by_key(|(_, a)| a.started_at);
+        if let Some(target_role) = role {
+            candidates
+                .iter()
+                .find(|(_, a)| {
+                    a.description
+                        .as_deref()
+                        .is_some_and(|d| d.trim().eq_ignore_ascii_case(target_role))
+                        || a.title.trim().eq_ignore_ascii_case(target_role)
+                })
+                .map(|(cid, _)| (*cid).clone())
+        } else {
+            candidates.first().map(|(cid, _)| (*cid).clone())
+        }
+    }
+
+    /// Reconcile open `agy` subagents against an authoritative
+    /// `manage_subagents(Action="list")` snapshot from the parent transcript.
+    pub(super) fn reconcile_agy_subagents_snapshot(
+        &mut self,
+        step: &mut DriverStep,
+        active: Vec<AgyActiveSubagent>,
+        observed_at_ms: Option<u64>,
+    ) {
+        let mut active_ids: Vec<String> = Vec::new();
+        let mut active_roles: Vec<String> = Vec::new();
+
+        for entry in active {
+            let state_lower = entry
+                .state
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase());
+            let terminal = match state_lower.as_deref() {
+                Some("completed" | "done" | "finished") => Some(TurnItemStatus::Completed),
+                Some("failed" | "error") => Some(TurnItemStatus::Failed),
+                Some("stopped" | "cancelled" | "canceled" | "killed" | "interrupted") => {
+                    Some(TurnItemStatus::Cancelled)
+                }
+                _ => None,
+            };
+            self.link_agy_subagent(
+                step,
+                &entry.conversation_id,
+                entry.role.as_deref(),
+                entry.log_uri.as_deref(),
+            );
+            if let Some(st) = terminal {
+                self.settle_bg_task(step, &entry.conversation_id, st, None, None);
+                continue;
+            }
+            active_ids.push(entry.conversation_id.clone());
+            if let Some(r) = entry
+                .role
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                active_roles.push(r.to_ascii_lowercase());
+            }
+            if let Some(detail) = entry
+                .state_detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let label = short_tool_label(detail);
+                if let Some((call_id, changed)) = self
+                    .state
+                    .subagents
+                    .iter_mut()
+                    .find(|(_, a)| a.task_id.as_deref() == Some(entry.conversation_id.as_str()))
+                    .map(|(cid, a)| {
+                        let changed = a.last_tool.as_deref() != Some(label.as_str());
+                        if changed {
+                            a.last_tool = Some(label);
+                        }
+                        (cid.clone(), changed)
+                    })
+                {
+                    if changed {
+                        self.emit_subagent(step, &call_id);
+                    }
+                }
+            }
+        }
+
+        // Any open `agy` `invoke_subagent` started before this snapshot that is
+        // NOT listed in `active` has already stopped on `agy`'s side.
+        let cutoff_ms = observed_at_ms.unwrap_or_else(|| {
+            let now = Utc::now().timestamp_millis().max(0) as u64;
+            now.saturating_sub(2_000)
+        });
+        let stale: Vec<(String, TurnItemStatus)> = self
+            .state
+            .subagents
+            .values()
+            .filter(|a| a.status.is_open() && a.tool_name == "invoke_subagent")
+            .filter(|a| {
+                let started_ms = a.started_at.timestamp_millis().max(0) as u64;
+                started_ms <= cutoff_ms
+            })
+            .filter(|a| {
+                let id_active = a
+                    .task_id
+                    .as_deref()
+                    .is_some_and(|tid| active_ids.iter().any(|x| x == tid));
+                let role_active = a
+                    .task_id
+                    .as_deref()
+                    .is_none_or(|tid| tid.starts_with("subagent:"))
+                    && a.description
+                        .as_deref()
+                        .map(|d| d.trim().to_ascii_lowercase())
+                        .is_some_and(|d| active_roles.iter().any(|r| r == &d));
+                !id_active && !role_active
+            })
+            .filter_map(|a| {
+                let tid = a.task_id.clone()?;
+                let st = if a.agy_tail.last_send_message.is_some()
+                    || a.agy_tail.last_planner_text.is_some()
+                    || a.output.is_some()
+                {
+                    TurnItemStatus::Completed
+                } else {
+                    TurnItemStatus::Cancelled
+                };
+                Some((tid, st))
+            })
+            .collect();
+
+        for (tid, st) in stale {
+            self.settle_bg_task(step, &tid, st, None, None);
+        }
+
+        // Also drop orphan `bg_tasks` of kind `agent` (e.g. from older checkpoints
+        // without a matching `subagents` entry) that are absent from `active`.
+        let orphan_bg_ids: Vec<String> = self
+            .state
+            .bg_tasks
+            .iter()
+            .filter(|b| {
+                b.kind == "agent"
+                    && !b.id.starts_with("swarm/")
+                    && !b.id.starts_with("workflow:")
+                    && (b.started_at.timestamp_millis().max(0) as u64) <= cutoff_ms
+                    && !active_ids.iter().any(|x| x == &b.id)
+                    && !(b.id.starts_with("subagent:")
+                        && active_roles
+                            .iter()
+                            .any(|r| r == &b.label.trim().to_ascii_lowercase()))
+            })
+            .map(|b| b.id.clone())
+            .collect();
+        for tid in orphan_bg_ids {
+            self.settle_bg_task(step, &tid, TurnItemStatus::Cancelled, None, None);
+        }
+    }
+
+    /// Settle open `agy` subagents matched by their killed role names (from
+    /// `manage_subagents(Action="kill")` `Killed roles: ...` output).
+    pub(super) fn settle_agy_subagents_by_roles(
+        &mut self,
+        step: &mut DriverStep,
+        roles: &[String],
+    ) {
+        for role in roles {
+            let wanted = role.trim();
+            if wanted.is_empty() {
+                continue;
+            }
+            let tid = self
+                .state
+                .subagents
+                .values()
+                .filter(|a| a.status.is_open() && a.tool_name == "invoke_subagent")
+                .filter(|a| {
+                    a.description
+                        .as_deref()
+                        .is_some_and(|d| d.trim().eq_ignore_ascii_case(wanted))
+                        || a.title.trim().eq_ignore_ascii_case(wanted)
+                })
+                .min_by_key(|a| a.started_at)
+                .and_then(|a| a.task_id.clone())
+                .or_else(|| {
+                    self.state
+                        .bg_tasks
+                        .iter()
+                        .find(|b| {
+                            b.kind == "agent"
+                                && !b.id.starts_with("swarm/")
+                                && b.label.trim().eq_ignore_ascii_case(wanted)
+                        })
+                        .map(|b| b.id.clone())
+                });
+            if let Some(tid) = tid {
+                self.settle_bg_task(step, &tid, TurnItemStatus::Cancelled, None, None);
+            }
+        }
+    }
+
+    /// Settle all open non-swarm `agy` background subagents & tasks when `agy`
+    /// force-cancels them (on user `session/cancel` or `sender=system` notice).
+    pub(super) fn cancel_all_agy_background_work(&mut self, step: &mut DriverStep) {
+        let mut ids: Vec<String> = self
+            .state
+            .bg_tasks
+            .iter()
+            .filter(|b| !b.id.starts_with("swarm/"))
+            .map(|b| b.id.clone())
+            .collect();
+        for a in self.state.subagents.values() {
+            if !a.status.is_open() {
+                continue;
+            }
+            if let Some(tid) = &a.task_id {
+                if !tid.starts_with("swarm/") && !ids.iter().any(|x| x == tid) {
+                    ids.push(tid.clone());
+                }
+            }
+        }
+        for id in ids {
+            self.settle_bg_task(step, &id, TurnItemStatus::Cancelled, None, None);
+        }
+        // Any open subagent card without a `task_id` yet (e.g. still `in_progress`).
+        let unlinked_cids: Vec<String> = self
+            .state
+            .subagents
+            .iter()
+            .filter(|(_, a)| a.status.is_open() && a.task_id.is_none())
+            .map(|(cid, _)| cid.clone())
+            .collect();
+        for cid in unlinked_cids {
+            self.finish_subagent_children(step, &cid, TurnItemStatus::Cancelled);
+            if let Some(mut card) = self.state.subagents.remove(&cid) {
+                card.status = TurnItemStatus::Cancelled;
+                card.completed_at = Some(Utc::now());
+                step.push(DriverEvent::TurnItem(self.subagent_turn_item(&card)));
+            }
+        }
     }
 
     pub(super) fn build_sideband_poll(&self) -> Option<SidebandPoll> {
@@ -1102,10 +1682,11 @@ impl AcpDriver {
         let idle_between_prompts = self.state.prompt_id.is_none() && self.state.queued.is_none();
         let has_open_subagent = self.state.subagents.values().any(|a| a.status.is_open());
         let has_open_bg_work = !self.state.bg_tasks.is_empty() || has_open_subagent;
-        let poll_child_subagents = matches!(
+        let poll_child_subagents = (matches!(
             self.provider,
             RuntimeProvider::Opencode | RuntimeProvider::Grok | RuntimeProvider::Gemini
-        ) && has_open_subagent;
+        ) && has_open_subagent)
+            || (self.provider == RuntimeProvider::Agy && has_open_bg_work);
         let primary = self.state.sideband.sideband_poll(
             self.provider,
             true,
@@ -1260,6 +1841,31 @@ impl AcpDriver {
 
                 match step_type {
                     "PLANNER_RESPONSE" => {
+                        if let Some(thinking) = v
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let thought_id = format!("{}:thought:{idx_num}", card.item_id);
+                            let mut thought_it = item(
+                                thought_id,
+                                TurnItemStatus::Completed,
+                                None,
+                                TurnItemKind::Reasoning {
+                                    text: thinking.to_string(),
+                                    streaming: false,
+                                },
+                            );
+                            thought_it.parent_item_id = Some(card.item_id.clone());
+                            thought_it.turn_id = card.turn_id.clone();
+                            new_items.push(thought_it);
+                            if card.last_tool.is_none() {
+                                card.last_tool = Some("Thinking".into());
+                                parent_dirty = true;
+                            }
+                        }
+
                         let calls = v
                             .get("tool_calls")
                             .and_then(Value::as_array)
@@ -1309,6 +1915,11 @@ impl AcpDriver {
                             if card.agy_tail.pending_tools.len() >= MAX_PENDING_CHILD_TOOLS {
                                 card.agy_tail.pending_tools.pop_front();
                             }
+                            let step_label = if desc.title.trim().is_empty() {
+                                short_tool_label(raw_name)
+                            } else {
+                                short_tool_label(&desc.title)
+                            };
                             card.agy_tail.pending_tools.push_back(ChildTranscriptTool {
                                 item_id: child_id,
                                 title: desc.title,
@@ -1319,7 +1930,7 @@ impl AcpDriver {
                                 started_at,
                             });
                             card.tool_uses = card.tool_uses.saturating_add(1);
-                            card.last_tool = Some(short_tool_label(raw_name));
+                            card.last_tool = Some(step_label);
                             parent_dirty = true;
                         }
 
@@ -1344,11 +1955,13 @@ impl AcpDriver {
                             msg_it.parent_item_id = Some(card.item_id.clone());
                             msg_it.turn_id = card.turn_id.clone();
                             new_items.push(msg_it);
+                            parent_dirty = true;
                         }
 
                         let is_err = v.get("status").and_then(Value::as_str) == Some("ERROR");
                         if calls.is_empty()
                             && !is_err
+                            && card.agy_tail.pending_bg_tasks.is_empty()
                             && (card.agy_tail.last_send_message.is_some()
                                 || card.agy_tail.last_planner_text.is_some()
                                 || card.tool_uses > 0)
@@ -1358,7 +1971,9 @@ impl AcpDriver {
                     }
                     "GENERIC" => {
                         if let Some(pending) = card.agy_tail.pending_tools.pop_front() {
-                            let failed = v.get("status").and_then(Value::as_str) == Some("ERROR");
+                            let step_status = v.get("status").and_then(Value::as_str);
+                            let failed = step_status == Some("ERROR");
+                            let still_running = step_status == Some("RUNNING");
                             let out = v
                                 .get("content")
                                 .and_then(Value::as_str)
@@ -1366,30 +1981,129 @@ impl AcpDriver {
                                 .or_else(|| v.get("error").and_then(Value::as_str))
                                 .unwrap_or("")
                                 .to_string();
+                            let bg_tid = out
+                                .split_once("background task with task id:")
+                                .and_then(|(_, rest)| take_id_token(rest));
+                            let is_async_bg = still_running || bg_tid.is_some();
                             let mut t = Tool {
-                                title: pending.title,
+                                title: pending.title.clone(),
                                 kind: pending.kind,
                                 status: if failed {
                                     ToolCallStatus::Failed
+                                } else if is_async_bg {
+                                    ToolCallStatus::InProgress
                                 } else {
                                     ToolCallStatus::Completed
                                 },
-                                raw_input: pending.raw_input,
+                                raw_input: pending.raw_input.clone(),
                                 output: out,
-                                file: pending.file,
-                                diff: pending.diff,
+                                file: pending.file.clone(),
+                                diff: pending.diff.clone(),
                                 ..Tool::default()
                             };
                             if let (Some(f), Some((old, new))) = (&t.file, &t.diff) {
                                 t.diffs.push((f.clone(), old.clone(), new.clone()));
                             }
                             let mut child_it = build_tool_turn_item(&pending.item_id, &t);
+                            if let TurnItemKind::CommandExecution { exit_code, .. } =
+                                &mut child_it.kind
+                            {
+                                if exit_code.is_none() {
+                                    *exit_code = v
+                                        .get("exit_code")
+                                        .and_then(Value::as_i64)
+                                        .map(|c| c as i32);
+                                }
+                            }
                             child_it.parent_item_id = Some(card.item_id.clone());
                             child_it.turn_id = card.turn_id.clone();
                             child_it.started_at = Some(pending.started_at);
-                            child_it.completed_at = Some(Utc::now());
+                            if !is_async_bg {
+                                child_it.completed_at = Some(Utc::now());
+                            }
                             new_items.push(child_it);
+                            if let Some(tid) = bg_tid {
+                                if !card
+                                    .agy_tail
+                                    .pending_bg_tasks
+                                    .iter()
+                                    .any(|e| e.task_id == tid)
+                                {
+                                    card.agy_tail.pending_bg_tasks.push(ChildBgTaskEntry {
+                                        task_id: tid,
+                                        tool: pending,
+                                    });
+                                }
+                            }
                         }
+                    }
+                    "SYSTEM_MESSAGE" => {
+                        let raw_msg = v.get("content").and_then(Value::as_str).unwrap_or_default();
+                        let (sender, body) = parse_system_message_wakeup(raw_msg);
+                        if is_agy_force_cancel_notice(sender.as_deref(), &body) {
+                            card.agy_tail.pending_bg_tasks.clear();
+                            settle_status = Some(TurnItemStatus::Cancelled);
+                        } else if let Some(snd) = sender.as_deref() {
+                            if let Some(pos) = card
+                                .agy_tail
+                                .pending_bg_tasks
+                                .iter()
+                                .position(|e| e.task_id == snd)
+                            {
+                                let entry = card.agy_tail.pending_bg_tasks.remove(pos);
+                                let pending = entry.tool;
+                                let exit_code = parse_command_log_exit_code(&body);
+                                let failed = exit_code.is_some_and(|c| c != 0)
+                                    || body.contains("was canceled");
+                                let mut t = Tool {
+                                    title: pending.title,
+                                    kind: pending.kind,
+                                    status: if failed {
+                                        ToolCallStatus::Failed
+                                    } else {
+                                        ToolCallStatus::Completed
+                                    },
+                                    raw_input: pending.raw_input,
+                                    output: body,
+                                    file: pending.file,
+                                    diff: pending.diff,
+                                    ..Tool::default()
+                                };
+                                if let (Some(f), Some((old, new))) = (&t.file, &t.diff) {
+                                    t.diffs.push((f.clone(), old.clone(), new.clone()));
+                                }
+                                let mut child_it = build_tool_turn_item(&pending.item_id, &t);
+                                if let TurnItemKind::CommandExecution {
+                                    exit_code: item_exit,
+                                    ..
+                                } = &mut child_it.kind
+                                {
+                                    if item_exit.is_none() {
+                                        *item_exit = exit_code;
+                                    }
+                                }
+                                child_it.parent_item_id = Some(card.item_id.clone());
+                                child_it.turn_id = card.turn_id.clone();
+                                child_it.started_at = Some(pending.started_at);
+                                child_it.completed_at = Some(Utc::now());
+                                new_items.push(child_it);
+                            }
+                        }
+                    }
+                    "ERROR_MESSAGE" => {
+                        let err_msg = v
+                            .get("error")
+                            .or_else(|| v.get("content"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        if let Some(msg) = err_msg {
+                            card.error = Some(msg.clone());
+                            card.output = Some(msg);
+                        }
+                        card.agy_tail.pending_bg_tasks.clear();
+                        settle_status = Some(TurnItemStatus::Failed);
                     }
                     _ => {}
                 }

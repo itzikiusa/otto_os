@@ -394,6 +394,43 @@ impl AcpDriver {
                     self.settle_bg_on_system_wakeup(step, sender.as_deref(), &content);
                 }
             }
+            SidebandAction::BackgroundWakeup { sender, content } => {
+                if !is_child_scoped {
+                    self.settle_bg_on_system_wakeup(step, sender.as_deref(), &content);
+                }
+            }
+            SidebandAction::SubagentLinked {
+                conversation_id,
+                role,
+                log_uri,
+            } => {
+                if !is_child_scoped {
+                    self.link_agy_subagent(
+                        step,
+                        &conversation_id,
+                        role.as_deref(),
+                        log_uri.as_deref(),
+                    );
+                }
+            }
+            SidebandAction::SubagentsSnapshot {
+                active,
+                observed_at_ms,
+            } => {
+                if !is_child_scoped {
+                    self.reconcile_agy_subagents_snapshot(step, active, observed_at_ms);
+                }
+            }
+            SidebandAction::SubagentsKilled { roles } => {
+                if !is_child_scoped {
+                    self.settle_agy_subagents_by_roles(step, &roles);
+                }
+            }
+            SidebandAction::BackgroundTasksCancelled => {
+                if !is_child_scoped {
+                    self.cancel_all_agy_background_work(step);
+                }
+            }
             SidebandAction::Thought { text, streaming } => {
                 self.ensure_autonomous_turn(step);
                 if let Some(pcid) = self.resolve_sideband_parent_call_id(
