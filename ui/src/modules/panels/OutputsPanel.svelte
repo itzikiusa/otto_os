@@ -10,7 +10,6 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { activity } from '../../lib/stores/activity.svelte';
   import { authedBlobUrl, authedText } from '../../lib/api/client';
-  import { renderNote } from '../../lib/render/markdown';
   import { toasts } from '../../lib/toast.svelte';
   import { downloadBlob } from '../../lib/downloadBlob';
   import { downloadLink } from '../../lib/downloadLink';
@@ -130,7 +129,10 @@
         if (stale()) return;
         preview = { kind, html, raw: html, mime: 'text/html;charset=utf-8' };
       } else if (kind === 'md') {
-        const md = await authedText(route);
+        const [md, { renderNote }] = await Promise.all([
+          authedText(route),
+          import('../../lib/render/markdown'),
+        ]);
         if (stale()) return;
         preview = { kind, html: renderNote(md, { resolve: () => null, assetUrl: () => null }), raw: md, mime: 'text/markdown;charset=utf-8' };
       } else {
