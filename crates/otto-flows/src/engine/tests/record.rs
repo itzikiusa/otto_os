@@ -356,6 +356,43 @@ async fn the_record_step_adds_a_replay_check_that_verify_accepts_verbatim() {
 }
 
 #[tokio::test]
+async fn an_explicit_goal_overrides_the_recorders_guess_and_reuses_integrated_evidence() {
+    let executor = Recorder::new(|turn| {
+        if turn.role == AgentRole::Summarizer {
+            assert!(turn.read_only && turn.prompt.contains("2× met at 2.5×"));
+            return (
+                json!({"summary":"Measured replay.", "comparison":[{"metric":"speedup","after":99}]}),
+                vec![],
+            );
+        }
+        if turn.prompt.contains("VERIFY THESE CHECKS") {
+            assert!(turn.prompt.contains("--min-speedup 2 --baseline"));
+            return verify(turn);
+        }
+        assert!(turn.prompt.contains("--runs 5"));
+        (
+            json!({"summary":"recorded", "speedup_target":99}),
+            record(turn, 0),
+        )
+    });
+    let (svc, repo, _fs) = spaced(executor).await;
+    let req = request(
+        &repo,
+        vec![
+            record_step(),
+            step("verify", StepKind::VerifyGate),
+            step("summary", StepKind::FinalSummary),
+        ],
+        json!({"speedup_target":2,"capture_before_after":true}),
+    );
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    let rows = done.run.comparison.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].after, MetricValue::Number(2.5));
+}
+
+#[tokio::test]
 async fn a_performance_run_also_gets_the_speedup_check() {
     let executor = Recorder::new(|turn| {
         if turn.prompt.contains("VERIFY THESE CHECKS") {

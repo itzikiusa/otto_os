@@ -133,6 +133,7 @@ pub fn api_router(ctx: Arc<dyn FlowsCtx>) -> Router {
         .route("/thread-flows/{run_id}/attachments/{n}", get(attachment))
         .route("/thread-flows/{run_id}", get(snapshot))
         .route("/thread-flows/{run_id}/control", post(control))
+        .route("/thread-flows/{run_id}/directions", post(direct))
         .route(
             "/thread-flows/{run_id}/questions/{qid}/answer",
             post(answer),
@@ -483,6 +484,29 @@ async fn snapshot(
     )
     .await?;
     Ok(Json(ctx.flows().snapshot(&run).await?))
+}
+
+async fn direct(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(run): Path<Id>,
+    Query(scope): Query<WorkspaceQuery>,
+    Json(req): Json<DirectFlowReq>,
+) -> ApiResult<Json<FlowRunSnapshot>> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Editor,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    if !auth.as_deref().is_some_and(AuthContext::is_human) {
+        return Err(Error::Forbidden("only a signed-in person can redirect a flow".into()).into());
+    }
+    Ok(Json(ctx.flows().direct(&run, &user.id, req).await?))
 }
 
 async fn control(

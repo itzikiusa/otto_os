@@ -3,6 +3,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
+use otto_core::domain::{Capability, Feature, WorkspaceRole};
 use otto_core::{cancel_signal::CancelSignal, Id, Result};
 use otto_flows::{
     executor::{AgentOutput, AgentProgress, FlowTurn},
@@ -67,6 +68,39 @@ async fn thread_flow_http_commit_is_delivered_live_and_can_resume() {
         .unwrap();
     let auth = otto_rbac::AuthRepo::new(pool.clone());
     let bearer = auth.issue(&user.id).await.unwrap();
+    let viewer = otto_state::UsersRepo::new(pool.clone())
+        .create("flow-viewer", "unused", "Viewer", false)
+        .await
+        .unwrap();
+    // An Agents Edit grant by itself cannot direct this workspace's run.
+    otto_state::GrantsRepo::new(pool.clone())
+        .set_grants(&viewer.id, &[(Feature::Agents, Capability::Edit)])
+        .await
+        .unwrap();
+    ctx.workspaces
+        .set_member(&ws.id, &viewer.id, WorkspaceRole::Viewer)
+        .await
+        .unwrap();
+    let viewer_token = auth.issue(&viewer.id).await.unwrap();
+    otto_state::AgentRuntimeRepo::new(pool.clone())
+        .create(otto_state::NewRuntimeSession {
+            id: "flow-worker".into(),
+            workspace_id: ws.id.clone(),
+            provider: otto_core::agent_runtime::RuntimeProvider::Claude,
+            title: "Flow worker".into(),
+            cwd: temp.path().to_string_lossy().into_owned(),
+            model: None,
+            access_mode: Default::default(),
+            created_by: user.id.clone(),
+            parent_id: None,
+            meta: None,
+        })
+        .await
+        .unwrap();
+    let (agent_token, _) = auth
+        .issue_session_api_token(&user.id, &"flow-worker".into())
+        .await
+        .unwrap();
 
     let (api, root) = otto_server::modules::module_routers(&ctx);
     let app = otto_server::build_router(ctx, api, root);
@@ -140,6 +174,26 @@ async fn thread_flow_http_commit_is_delivered_live_and_can_resume() {
             .await
             .unwrap();
     assert_eq!(stored, "open");
+    let direct = |token: &str| {
+        http.post(format!("{base}/thread-flows/{id}/directions"))
+            .bearer_auth(token)
+            .json(&json!({"message":"Check the local example first."}))
+    };
+    for denied in [&viewer_token, &agent_token] {
+        assert_eq!(direct(denied).send().await.unwrap().status(), 403);
+    }
+    let guided: FlowRunSnapshot = direct(&bearer)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(guided.run.directions.len(), 1);
+    assert_eq!(guided.run.directions[0].by, user.id);
+    assert!(guided.questions[0].answer.is_none());
     http.post(format!(
         "{base}/thread-flows/{id}/questions/{question}/answer"
     ))
@@ -176,6 +230,8 @@ async fn thread_flow_http_commit_is_delivered_live_and_can_resume() {
         .await
         .unwrap();
     assert_eq!(end.run.status, RunStatus::Completed);
+    assert_eq!(end.run.directions.len(), 1);
+    assert_eq!(direct(&bearer).send().await.unwrap().status(), 409);
     assert_eq!(
         end.steps[0].output_summary.as_deref(),
         Some("received answer")

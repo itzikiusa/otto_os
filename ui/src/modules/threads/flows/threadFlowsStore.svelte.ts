@@ -309,6 +309,14 @@ class ThreadFlowsStore {
     );
   }
 
+  async direct(runId: string, message: string, rethink: boolean): Promise<void> {
+    const next = await flowsApi.directFlowRun(runId, message, rethink);
+    const current = this.snapshots[runId];
+    // A fast worker can finish before this HTTP response reaches the UI.
+    if (!current || current.run.updated_at <= next.run.updated_at) this.put(next);
+    else if (!current.run.directions?.some((d) => d.id === next.run.directions?.at(-1)?.id)) await this.loadRun(runId);
+  }
+
   async answer(runId: string, questionId: string, answer: string, dismiss = false): Promise<void> {
     const q = await flowsApi.answerFlowQuestion(runId, questionId, { answer, ...(dismiss ? { dismiss } : {}) });
     const cur = this.snapshots[runId];

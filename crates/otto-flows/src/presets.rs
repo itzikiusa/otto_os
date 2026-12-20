@@ -347,6 +347,11 @@ pub(crate) fn validate(config: &FlowPresetConfig) -> Result<()> {
         || config.review_fix_iterations > 20
         || config.verify_fix_rounds > 20
         || config.explore_rounds > 20
+        || !(1..=10).contains(&config.discovery_passes)
+        || config.finding_target > 500
+        || config
+            .speedup_target
+            .is_some_and(|x| !(x > 1.0 && x <= 10_000.0))
         || !(0.0..=1000.0).contains(&config.min_gain_pct)
         || config.extra_planners.len() > 16
         || config.review_lenses.len() > 32

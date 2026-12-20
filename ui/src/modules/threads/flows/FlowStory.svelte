@@ -8,10 +8,13 @@
   import { untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import Skeleton from '../../../lib/components/Skeleton.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
   import { authedBlobUrl } from '../../../lib/api/client';
   import { flowAttachmentPath } from '../../../lib/api/thread-flows';
   import { isHttpUrl } from '../../../lib/safeUrl';
   import FlowBadge from './FlowBadge.svelte';
+  import FlowFactory from './FlowFactory.svelte';
+  import { flowRunState } from './flowRunState.svelte';
   import FlowStoryEntry from './FlowStoryEntry.svelte';
   import { checkMeta, durationLabel, questionMeta, reviewRoundLabel, stepMeta } from './flowModel';
   import { continueReadsFrom, flowStory, type StoryItem } from './flowStory';
@@ -24,7 +27,7 @@
     if (wid) untrack(() => void threadFlows.ensureForSession(wid, sid));
   });
   const snap = $derived(threadFlows.snapshotFor(sessionId));
-  const story = $derived(snap && snap.run.root_session_id === sessionId ? flowStory(snap) : null);
+  const story = $derived(snap && flowRunState.viewFor(snap.run.id) === 'history' ? flowStory(snap) : null);
   const adopts = $derived(snap ? continueReadsFrom(snap) : null);
   /** An attached image's `src`, fetched with the session's auth; revoked when it goes. */
   function blobSrc(img: HTMLImageElement, path: string): { destroy(): void } {
@@ -50,7 +53,10 @@
   }
 </script>
 
-{#if story && snap}
+{#if snap && snap.run.root_session_id === sessionId}
+  {#key snap.run.id}
+  <FlowFactory {snap}>
+  {#if story}
   <section class="fst" aria-label="The flow’s story" data-testid="flow-story">
     <article class="fst-card" data-testid="flow-story-prompt">
       <p class="fst-who"><Icon name="user" size={12} /> You asked <time datetime={story.at}>{when(story.at)}</time></p>
@@ -108,8 +114,14 @@
       <p class="fst-event fst-pr" data-testid="flow-story-pr"><Icon name="pr" size={12} />{#if isHttpUrl(pr.url)}<a href={pr.url} target="_blank" rel="noopener noreferrer">#{pr.number} {pr.title}</a>{:else}<span>#{pr.number} {pr.title}</span>{/if}</p>
     {/each}
   </section>
+  {/if}
+  </FlowFactory>
+  {/key}
 {:else if !snap && threadFlows.sessionLookup[sessionId]?.loading}
   <Skeleton rows={4} height={24} />
+{:else if !snap && threadFlows.sessionLookup[sessionId]?.error}
+  <LoadState what="this flow" variant="compact" error={threadFlows.sessionLookup[sessionId]?.error}
+    onretry={() => { if (workspaceId) void threadFlows.ensureForSession(workspaceId, sessionId, true); }} />
 {/if}
 
 <style>
@@ -169,7 +181,7 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    scroll-margin-block-start: 8px;
+    scroll-margin-block-start: 88px;
   }
   .fst-h {
     display: flex;

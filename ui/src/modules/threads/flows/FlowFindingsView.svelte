@@ -22,6 +22,8 @@
   const SEV_ORDER: Record<string, number> = { blocker: 0, major: 1, minor: 2, note: 3 };
 
   let sev = $state('');
+  let search = $state('');
+  const term = $derived(search.trim().toLowerCase());
   let lens = $state('');
   let status = $state('');
   let verdict = $state('');
@@ -69,6 +71,8 @@
   const count = (key: 'severity' | 'status', v: string): number => snap.findings.filter((f) => f[key] === v).length;
   const findings = $derived(
     snap.findings
+      .filter((f) => !term || [f.title, f.claim, f.evidence, f.verifier_note, f.symbol,
+        f.file_path + (f.line_start ? ':' + f.line_start : '')].some((v) => v?.toLowerCase().includes(term)))
       .filter((f) => (!sev || f.severity === sev) && (!lens || f.lens === lens) && (!status || f.status === status) && (!verdict || f.verdict === verdict))
       .sort((a, b) => (SEV_ORDER[a.severity] ?? 9) - (SEV_ORDER[b.severity] ?? 9) || b.round - a.round),
   );
@@ -97,15 +101,19 @@
 {/if}
 
 {#if agents.length > 0}
-  <ul class="ffv-agents" aria-label="Review agents" data-testid="flow-review-agents">
-    {#each agents as a (a.id)}<FlowAgentCard {a} />{/each}
-  </ul>
+  <details class="ffv-people">
+    <summary>Review turns · {agents.length}</summary>
+    <ul class="ffv-agents" aria-label="Review agents" data-testid="flow-review-agents">
+      {#each agents as a (a.id)}<FlowAgentCard {a} />{/each}
+    </ul>
+  </details>
 {/if}
 
 {#if snap.findings.length === 0}
   <EmptyState icon="search" title="No findings yet" body="Reviewers post findings here; a skeptic verifies each before anything is fixed." />
 {:else}
   <div class="ffv-filters">
+    <input type="search" dir="auto" class="input ffv-search" aria-label="Search findings" placeholder="Find a claim, file or verdict" bind:value={search} />
     <select class="input" aria-label="Severity" bind:value={sev} data-testid="flow-findings-severity">
       <option value="">All severities</option>
       {#each Object.entries(SEVERITY) as [k, m] (k)}<option value={k}>{m.label} ({count('severity', k)})</option>{/each}
@@ -175,7 +183,9 @@
         </details>
       </li>
     {:else}
-      <li class="ffv-none">No findings match these filters.</li>
+      <li class="ffv-none">No findings match these filters.
+        <button type="button" class="btn small" onclick={() => { search = ''; sev = ''; lens = ''; status = ''; verdict = ''; }}>Clear filters</button>
+      </li>
     {/each}
   </ul>
 {/if}
@@ -209,7 +219,12 @@
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
     gap: 6px;
+    max-block-size: 32dvh;
+    overflow-y: auto;
   }
+  .ffv-people summary { font-size: var(--fs-s); cursor: pointer; padding-block: 8px; }
+  .ffv-search { flex-basis: 100%; min-inline-size: 0; }
+  .ffv-filters select { max-inline-size: 100%; }
   .ffv-meta {
     display: flex;
     flex-wrap: wrap;

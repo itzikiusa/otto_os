@@ -2,8 +2,8 @@
   // One worker thread in the flow's story: who, for what, how it went, and
   // — open — the thread itself through the Threads embed (its timeline and its
   // own composer, open even while a flow turn runs there: the engine asks for
-  // the report again after a person's message). Open while a flow turn runs
-  // there; a person's toggle wins.
+  // the report again after a person's message). A worker starting or finishing
+  // must never move the reader or open six composers at once.
   // Closed, nothing of the conversation is mounted or loaded.
   import type { FlowRunSnapshot } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -39,15 +39,14 @@
       ? 'The flow failed here. Continue takes this thread’s reply after the failure as the step’s result, if it is the JSON report.'
       : runIsLive(snap.run.status) ? 'Your message starts a normal turn in this thread; the flow does not read it.' : null),
   );
-  let picked = $state<boolean | null>(null);
-  const open = $derived(picked ?? entry.live);
+  let open = $state(false);
   let gone = $state(false);
   const uid = $props.id();
 </script>
 
 <li class="fse" class:open data-testid="flow-story-entry-{first.id}" data-live={entry.live}>
   <div class="fse-row">
-    <button type="button" class="fse-toggle" aria-expanded={open} aria-controls="{uid}-body" data-testid="flow-story-toggle-{first.id}" onclick={() => (picked = !open)}>
+    <button type="button" class="fse-toggle" aria-expanded={open} aria-controls={open ? uid + '-body' : undefined} data-testid="flow-story-toggle-{first.id}" onclick={() => (open = !open)}>
       <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
       <strong class="fse-role">{agentRole(first)}</strong>
       <span class="fse-subject ellipsis" dir="auto" title={subject}>{subject}</span>

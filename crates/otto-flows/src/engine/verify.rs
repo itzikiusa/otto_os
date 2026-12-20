@@ -98,8 +98,7 @@ impl Stage<'_> {
                     .is_some()
                 {
                     round = self.next_round(round).await?;
-                } else if !Box::pin(self.verify_round(&Scope::round(round), pending, &snap)).await?
-                {
+                } else if !Box::pin(self.verify_integrated(round, pending, &snap)).await? {
                     return Ok(None);
                 }
                 continue;
@@ -211,6 +210,73 @@ impl Stage<'_> {
         }
     }
 
+    /// Independent local batches can run in parallel. Every batch sees the
+    /// same integrated tree and publishes evidence as soon as it finishes.
+    /// Shared commands then reuse one checkout without competing benchmarks.
+    /// Task checks already occupy a worker slot and never fan out again.
+    async fn verify_integrated(
+        &self,
+        round: u32,
+        pending: Vec<ThreadFlowCheck>,
+        snap: &FlowRunSnapshot,
+    ) -> Result<bool> {
+        let scope = Scope::round(round);
+        let width = self
+            .linked_parallel_agents()
+            .await
+            .min(self.run.config.max_worktrees);
+        if width <= 1 || self.repo.repos.is_empty() || pending.len() <= BATCH {
+            return self.verify_round(&scope, pending, snap).await;
+        }
+        let mut local = Vec::new();
+        let mut shared = Vec::new();
+        for (heavy, group) in batches(&pending, true) {
+            if heavy {
+                shared.extend(group);
+            } else {
+                local.push(group);
+            }
+        }
+        if local.len() < 2 {
+            return self.verify_round(&scope, pending, snap).await;
+        }
+        let Some(stamp) = self.stamp().await? else {
+            return self.verify_round(&scope, pending, snap).await;
+        };
+        let verify = |mut batch: Vec<ThreadFlowCheck>| {
+            let stamp = &stamp;
+            async move {
+                let Some(latest) = self.when_runnable().await? else {
+                    return Ok(false);
+                };
+                batch.retain(|sent| {
+                    latest.checks.iter().any(|c| {
+                        c.id == sent.id
+                            && c.updated_at == sent.updated_at
+                            && c.status == CheckStatus::Pending
+                    })
+                });
+                if batch.is_empty() {
+                    return Ok(true);
+                }
+                let scope = Scope {
+                    tag: format!("{round}-{}-{}", super::stamp_tag(stamp), digest(&batch)?),
+                    stamp: Some(stamp.clone()),
+                    ..Scope::round(round)
+                };
+                self.verify_round(&scope, batch, snap).await
+            }
+        };
+        if !super::scheduling::run(local.into_iter().map(verify), width).await?
+            || (!shared.is_empty() && !verify(shared).await?)
+        {
+            return Ok(false);
+        }
+        self.mark(&format!("verify-{round}-recorded"), json!(true))
+            .await?;
+        Ok(true)
+    }
+
     /// One verification of `pending` in a detached checkout of the current
     /// tree, recorded once: a result for a check edited meanwhile is dropped.
     async fn verify_round(
@@ -296,7 +362,33 @@ impl Stage<'_> {
                 false
             });
         }
-        for (chunk, batch) in batches(&pending).iter().enumerate() {
+        for (chunk, (shared, batch)) in batches(&pending, checkout.is_some()).iter().enumerate() {
+            // A long queue can outlive a person's edits. Leave changed rows
+            // for the next verification round instead of running stale commands.
+            let live;
+            let batch = if chunk == 0 {
+                batch
+            } else {
+                let latest = self.service.store.snapshot(&self.run.id).await?;
+                if !self.live(&latest) {
+                    return Ok(false);
+                }
+                live = batch
+                    .iter()
+                    .filter(|sent| {
+                        latest.checks.iter().any(|c| {
+                            c.id == sent.id
+                                && c.updated_at == sent.updated_at
+                                && (scope.revert || c.status == CheckStatus::Pending)
+                        })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if live.is_empty() {
+                    continue;
+                }
+                &live
+            };
             let key = format!("verifier-{tag}-{chunk}-{}", digest(batch)?);
             // An api check's service listens on a port the daemon chose free
             // for this turn, and the tool runs only against it: never a
@@ -324,7 +416,7 @@ impl Stage<'_> {
             let prompt = verifier_prompt(batch, port);
             let mut call = Call::new(AgentRole::Skeptic, &key, &prompt)
                 .assignment(self.verifier())
-                .heavy(batch.iter().any(|c| c.kind != CheckKind::Inspect))
+                .heavy(*shared)
                 .gate(cwd.as_deref());
             if checkout.is_some() || !self.run.config.read_only {
                 call = call.write();
@@ -382,6 +474,7 @@ impl Stage<'_> {
                     && self.original_changed().await
                 {
                     verdict.passed = false;
+                    verdict.value = None;
                     verdict.summary = "The checkout of the original was modified: its tracked files differ from the starting tree (or it is gone), so the speedup against it proves nothing.".into();
                 }
                 verdicts.push((check.clone(), verdict, files, receipt.session.clone()));
@@ -594,7 +687,6 @@ impl Stage<'_> {
             let call = Call::new(role, &fix_key, &prompt)
                 .task(&task.id, cwd.as_deref())
                 .write()
-                .heavy(self.run.preset_id == "test-coverage")
                 .continue_thread(session.clone());
             if self.call(call).await?.is_none() {
                 return Ok(None);
@@ -670,7 +762,7 @@ impl Stage<'_> {
         let prompt = verifier_prompt(std::slice::from_ref(check), None);
         let call = Call::new(AgentRole::Skeptic, key, &prompt)
             .assignment(self.verifier())
-            .heavy(true)
+            .heavy(super::scheduling::shared(check, true))
             .gate(Some(&cwd))
             .write();
         let Some(receipt) = self.call(call).await? else {
@@ -1105,7 +1197,10 @@ fn evidence(
 /// Batches of at most `BATCH` checks, except that every check naming a
 /// command joins the batch of that command, so one turn runs it once and its
 /// result decides them all.
-fn batches(checks: &[ThreadFlowCheck]) -> Vec<Vec<ThreadFlowCheck>> {
+pub(super) fn batches(
+    checks: &[ThreadFlowCheck],
+    isolated: bool,
+) -> Vec<(bool, Vec<ThreadFlowCheck>)> {
     let command = |c: &ThreadFlowCheck| {
         c.command
             .as_deref()
@@ -1124,11 +1219,25 @@ fn batches(checks: &[ThreadFlowCheck]) -> Vec<Vec<ThreadFlowCheck>> {
             None => groups.push(vec![c.clone()]),
         }
     }
-    let mut out: Vec<Vec<ThreadFlowCheck>> = Vec::new();
-    for group in groups {
+    // Run local batches first. A shared command is leased once even when
+    // several checks name it, and never reserves the slot for local work.
+    let mut groups = groups
+        .into_iter()
+        .map(|group| {
+            (
+                group.iter().any(|c| super::scheduling::shared(c, isolated)),
+                group,
+            )
+        })
+        .collect::<Vec<_>>();
+    groups.sort_by_key(|(shared, _)| *shared);
+    let mut out: Vec<(bool, Vec<ThreadFlowCheck>)> = Vec::new();
+    for (shared, group) in groups {
         match out.last_mut() {
-            Some(batch) if batch.len() + group.len() <= BATCH => batch.extend(group),
-            _ => out.push(group),
+            Some((kind, batch)) if *kind == shared && batch.len() + group.len() <= BATCH => {
+                batch.extend(group)
+            }
+            _ => out.push((shared, group)),
         }
     }
     out
@@ -1167,10 +1276,10 @@ fn verifier_prompt(batch: &[ThreadFlowCheck], port: Option<u16>) -> String {
          - command: run its command exactly as given; the exit code is the verdict.\n\
          - api with requests: Otto runs the requests, not you. Start the service in your working directory as `how` says (in the background), listening on the check's `port` (Otto chose it free for this turn and runs the requests only there), wait until it answers, call otto_run_flow_api_check with the check id and base_url http://127.0.0.1:<port>, then stop the service. If it cannot start, say why in evidence.\n\
          - api without requests: run its command exactly as given; its exit code asserts the stated fields.\n\
-         - metric: run its measuring command; it must print a final line `OTTO_METRIC <name>=<number>`. The measured value is read from the output, never from your reply.\n\
+         - metric: the measuring command prints one `OTTO_METRIC <name>=<number>` line per metric near the end. The measured value is read from the output, never from your reply.\n\
          - ui: capture what `how` describes with the repository's own tooling when it has any, and save the images under `{EVIDENCE_DIR}/<check id>/` in your working directory. Whenever the thing judged is a web page, also save there a self-contained HTML snapshot of the page in the state being judged (inline CSS, images as data URIs, no external requests, no script needed to render; at most 2 MB). List every file name in files.\n\
          - inspect: read the code and confirm or refute the statement; cite path:line in evidence.\n\
-         Several checks may name the same command: run it once; its exit code decides every one of them.\n\
+         Several checks may name the same command: run it once. Its exit code and each metric's own value decide the verdicts. A failed check (including an incompatible environment) is a result, not a request for permission. Report the exact failure and continue with independent checks. Never waive checks or change the command.\n\
          Return checks: [{{id, passed, command, evidence, files}}] with exactly one entry per check id; command is the command you ran for it.\n\
          Checks: {}",
         json!(rows)

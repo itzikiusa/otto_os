@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::types::{
-    CheckStatus, ReportFlowFindingReq, ThreadFlowCheck, ThreadFlowFinding, ThreadFlowRun,
-    ThreadFlowTask,
+    CheckKind, CheckStatus, ReportFlowFindingReq, ThreadFlowCheck, ThreadFlowFinding,
+    ThreadFlowRun, ThreadFlowTask,
 };
 
 fn command(cwd: &Path) -> tokio::process::Command {
@@ -464,6 +464,7 @@ pub(crate) fn slice_brief(
         .iter()
         .filter(|c| {
             c.task_ids.contains(&task.id)
+                && (c.task_ids.len() == 1 || (c.source == "record" && c.kind == CheckKind::Command))
                 && !matches!(c.status, CheckStatus::NotRelevant | CheckStatus::Skipped)
         })
         .map(|c| {
@@ -471,6 +472,24 @@ pub(crate) fn slice_brief(
                 "command": c.command, "how": c.how, "expect": c.expect})
         })
         .collect();
+    let shared = checks
+        .iter()
+        .filter(|c| {
+            c.task_ids.len() > 1
+                && c.task_ids.contains(&task.id)
+                && !(c.source == "record" && c.kind == CheckKind::Command)
+                && !matches!(c.status, CheckStatus::NotRelevant | CheckStatus::Skipped)
+        })
+        .map(|c| c.title.as_str())
+        .collect::<Vec<_>>();
+    let shared = if shared.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nShared acceptance criteria: {}. Verify runs these once on the integrated tree. Do not repeat shared suites, builds or benchmarks here. Run focused tests in this checkout.",
+            json!(shared)
+        )
+    };
     let linked = if linked.is_empty() {
         String::new()
     } else {
@@ -494,7 +513,10 @@ pub(crate) fn slice_brief(
         format!("\n{}", task.context)
     };
     format!(
-        "Shared context: thread flow {}. Overall request: {}\nExternal evidence links: {}\nTask {}: {}\n{}{context}{linked}\n{owned}\n         Skills: {}. Enforce skill evaluations: {}. Report checks with skill, kind (skill or eval), passed (true, false, or null), and detail with concrete validation evidence.\n         User instructions: {}",
+        "Shared context: thread flow {}. Overall request: {}\nExternal evidence links: {}\nTask {}: {}\n{}{context}{linked}{shared}\n{owned}\n\
+         Where the repository supplies heavy.sh, apply it only to individual shared heavy commands. Keep the agent, source reads, edits and isolated focused checks independent.\n\
+         Skills: {}. Enforce skill evaluations: {}. Report checks with skill, kind (skill or eval), passed (true, false, or null), and detail with concrete validation evidence.\n\
+         User instructions: {}",
         run.id,
         clip(&run.prompt, 32_000),
         clip(&json!(run.external_links).to_string(), 2_000),
@@ -1129,10 +1151,47 @@ pub(crate) fn clip(s: &str, max: usize) -> &str {
     &s[..s.floor_char_boundary(max.min(s.len()))]
 }
 
+/// Keep the generated sidebar title on a single line, with an explicit
+/// continuation when the rest of the request lives in the run's goal.
+pub(crate) fn prompt_title(prompt: &str) -> String {
+    let mut chars = prompt
+        .trim()
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c });
+    let mut prefix: String = chars.by_ref().take(80).collect();
+    if chars.next().is_none() {
+        return prefix;
+    }
+    let boundary = prefix.pop().is_some_and(char::is_whitespace);
+    if !boundary
+        && let Some((words, _)) = prefix.rsplit_once(' ')
+        && words.chars().count() >= 40
+    {
+        prefix.truncate(words.len());
+    }
+    format!("{}…", prefix.trim_end())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::Severity;
+
+    #[test]
+    fn generated_title_keeps_whole_words_and_marks_truncation() {
+        assert_eq!(prompt_title("  First\nsecond  "), "First second");
+        assert_eq!(prompt_title(&"λ".repeat(80)), "λ".repeat(80));
+        assert_eq!(
+            prompt_title(&"λ".repeat(81)),
+            format!("{}…", "λ".repeat(79))
+        );
+        assert_eq!(
+            prompt_title(
+                "Speed up the 100 generated lookup handlers. Keep first-match behavior. Verify each partition."
+            ),
+            "Speed up the 100 generated lookup handlers. Keep first-match behavior. Verify…"
+        );
+    }
 
     #[tokio::test]
     async fn snapshot_catches_same_size_edits_in_the_index_timestamp_tick() {

@@ -17,7 +17,7 @@ use crate::executor::{FlowAgentExecutor, RuntimeFlowExecutor};
 use crate::heavy_lock::{AcquireHeavyLockReq, HeavyLockLease, HeavyLockManager, HeavyLockStatus};
 use crate::presets;
 use crate::store::Store;
-use crate::token_opt::{clip, fingerprint, near_duplicate};
+use crate::token_opt::{clip, fingerprint, near_duplicate, prompt_title};
 use crate::types::*;
 
 /// The per-step budget 0.7.9 presets stamped on every step; 0 is unlimited.
@@ -366,6 +366,10 @@ impl FlowsService {
             }
         }
         let mut resolved = HashMap::new();
+        // An empty verifier inherits the skeptic. An explicit selection
+        // goes through the same provider and catalog checks as every role.
+        let verifier = (config.roles.verifier != FlowRoleAssignment::default())
+            .then_some(&mut config.roles.verifier);
         for role in [
             &mut config.roles.planner,
             &mut config.roles.plan_reviewer,
@@ -377,6 +381,7 @@ impl FlowsService {
             &mut config.roles.summarizer,
         ]
         .into_iter()
+        .chain(verifier)
         .chain(&mut config.extra_planners)
         {
             let key = serde_json::to_string(&role)?;
@@ -401,6 +406,7 @@ impl FlowsService {
         let id = new_id();
         let attachments = self.save_attachments(&id, attachments).await?;
         let run = ThreadFlowRun {
+            directions: Vec::new(),
             id,
             workspace_id: workspace,
             root_session_id: req.root_session_id,
@@ -409,7 +415,7 @@ impl FlowsService {
             title: req
                 .title
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| req.prompt.trim().chars().take(80).collect()),
+                .unwrap_or_else(|| prompt_title(&req.prompt)),
             prompt: req.prompt,
             cwd: cwd.to_string_lossy().into_owned(),
             status: RunStatus::Queued,
@@ -720,6 +726,63 @@ impl FlowsService {
         }
     }
 
+    /// Append a course correction without rewriting the original objective.
+    /// A rethink stops in-flight turns through the ordinary pause path. The
+    /// plan and the interrupted work run in order on the next resume.
+    pub async fn direct(
+        self: &Arc<Self>,
+        id: &str,
+        user: &Id,
+        req: DirectFlowReq,
+    ) -> Result<FlowRunSnapshot> {
+        self.initialize().await?;
+        let message = req.message.trim().to_owned();
+        if message.is_empty() || message.len() > 2_000 {
+            return Err(Error::Invalid("enter a direction of 1–2000 bytes".into()));
+        }
+        let service = self.clone();
+        let id = id.to_owned();
+        let by = user.clone();
+        tokio::spawn(async move {
+            let jobs = service.jobs.lock().await;
+            service
+                .store
+                .change(&id, |snap, _| {
+                    if snap.run.status.terminal() || snap.run.directions.len() >= 12 {
+                        return Err(Error::Conflict(
+                            "this flow cannot accept another direction".into(),
+                        ));
+                    }
+                    snap.run.directions.push(FlowDirection {
+                        id: new_id(),
+                        by,
+                        message,
+                        at: Utc::now(),
+                        rethink: req.rethink,
+                        plan: None,
+                    });
+                    if req.rethink {
+                        park(
+                            snap,
+                            RunStatus::Paused,
+                            Some("Resume to rethink the remaining work.".into()),
+                        );
+                    }
+                    Ok(())
+                })
+                .await?;
+            if req.rethink
+                && let Some(signal) = jobs.get(&id)
+            {
+                signal.cancel();
+            }
+            drop(jobs);
+            service.snapshot(&id).await
+        })
+        .await
+        .map_err(|error| Error::Internal(format!("redirecting Thread Flow: {error}")))?
+    }
+
     pub async fn control(
         self: &Arc<Self>,
         id: &str,
@@ -882,6 +945,8 @@ impl FlowsService {
                                     // actually added.
                                     let now = Utc::now();
                                     let mut added_questions = 0usize;
+                                    let delegated = snap.run.config.delegate_questions_to_ai
+                                        || snap.run.config.steps.get(idx).is_some_and(|step| step.delegate_to_ai);
                                     for draft in report.questions.iter().take(10) {
                                         let q_text = draft.question.trim();
                                         if q_text.is_empty() {
@@ -904,18 +969,18 @@ impl FlowsService {
                                             status: QuestionStatus::Open,
                                             answer: None,
                                             answered_by: None,
-                                            blocking: true,
+                                            blocking: !delegated,
                                             created_at: now,
                                             answered_at: None,
                                         });
                                         added_questions += 1;
                                     }
                                     if added_questions > 0 {
-                                        snap.steps[idx].status = StepStatus::WaitingInput;
+                                        snap.steps[idx].status = if delegated { StepStatus::Pending } else { StepStatus::WaitingInput };
                                         snap.steps[idx].finished_at = None;
                                         snap.steps[idx].active_secs = 0;
                                         snap.run.current_step_id = Some(step_id);
-                                        snap.run.status = RunStatus::WaitingInput;
+                                        snap.run.status = if delegated { RunStatus::Running } else { RunStatus::WaitingInput };
                                         return Ok((false, false));
                                     }
                                     // Only adopt a summary on steps whose sole

@@ -208,7 +208,7 @@
   <section>
     <h4>Heavy builds &amp; tests</h4>
     <p class="fsv-dim" data-testid="flow-heavy-lock">
-      {m.heavy_lock_holder ? `Held by ${m.heavy_lock_holder}` : 'Lock free'}{m.heavy_lock_queue_depth ? ` · ${m.heavy_lock_queue_depth} waiting` : ''} · {durationLabel(m.lock_wait_secs)} waited in total · {durationLabel(m.active_secs)} active
+      {m.heavy_lock_holder ? `Held by ${m.heavy_lock_holder}` : 'Lock free'}{m.heavy_lock_queue_depth ? ` · ${m.heavy_lock_queue_depth} waiting` : ''} · {durationLabel(m.lock_wait_secs)} waited in total · {durationLabel(m.active_secs)} worker time
     </p>
   </section>
 

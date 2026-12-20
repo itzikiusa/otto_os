@@ -679,7 +679,7 @@ function bar(state: Record<string, unknown> = {}) {
   const p = preset('feature-implementation', '/feat');
   const opened: string[] = [];
   const c = componentFunctions(new URL('../src/modules/threads/flows/FlowPresetBar.svelte', import.meta.url), ['prepare', 'check', 'pick'], {
-    selected: p, selectedId: p.id, busy: false, viaShortcut: false, quick: model.quickFrom(p.config), quickBase: p.config,
+    selected: p, selectedId: p.id, busy: false, launchError: '', loadErrorText: String, viaShortcut: false, quick: model.quickFrom(p.config), quickBase: p.config,
     draftKey: 'threads-stage:ws1:/repo', workspaceId: 'ws1', mounted: true,
     stripShortcut: model.stripShortcut, splitList: model.splitList, quickOverride: model.quickOverride, quickFrom: model.quickFrom,
     SECURITY_PRESET_ID: 'security-audit', setupAt: null, keptSetup: () => null, launchSetup: () => null,
@@ -1158,4 +1158,71 @@ test('flow started after a deferred folder check stays in the background if the 
   assert.equal(await sending, true);
   await tick();
   assert.deepEqual(opened, []);
+});
+
+test('delegated questions are activity until the conductor asks for a person', () => {
+  const snap = snapshot();
+  snap.run.config.delegate_questions_to_ai = true;
+  snap.questions = [{ id: 'q', status: 'open', blocking: false }] as never;
+  assert.equal(model.flowCounts(snap).openQuestions, 0);
+  assert.equal(model.monitorAlerts(snap, 0).questions, 0);
+  snap.questions = [{ id: 'q', status: 'open', blocking: true }] as never;
+  assert.equal(model.flowCounts(snap).openQuestions, 1);
+  assert.equal(model.monitorAlerts(snap, 0).questions, 1);
+});
+
+test('performance targets travel independently of model choice and allow clearing a saved speed goal', () => {
+  const base = config({ discovery_passes: 2, finding_target: 20, speedup_target: 3 });
+  const quick = model.quickFrom(base);
+  assert.equal(model.quickOverride(base, quick), undefined);
+  Object.assign(quick, { discovery_passes: 5, finding_target: 100, speedup_target: 10 });
+  assert.deepEqual(plainOf(model.quickOverride(base, quick)), { discovery_passes: 5, finding_target: 100, speedup_target: 10 });
+  assert.deepEqual(plainOf(model.quickOverride(base, { ...model.quickFrom(base), speedup_target: null })), { speedup_target: null });
+});
+
+test('timeline uses daemon wall time, counts spans once and treats touching turns as consecutive', () => {
+  const { turnTimeline } = loadSource(new URL('../src/modules/threads/flows/factoryModel.ts', import.meta.url), {});
+  const at = (ms: number) => new Date(ms).toISOString();
+  const agent = (start: number, end: number | null) => ({ started_at: at(start), finished_at: end == null ? null : at(end), last_heartbeat_at: at(12) });
+  const snap = {
+    run: { created_at: at(0), updated_at: at(10), finished_at: null },
+    agents: [agent(1, 4), agent(4, 6), agent(4, 4), agent(9, null), agent(10, null), { started_at: 'missing' }],
+  };
+  const live = turnTimeline(snap);
+  assert.equal(live.elapsed, 12);
+  assert.equal(live.peak, 2);
+  assert.equal(live.gap, 4);
+  assert.equal(live.rows.length, 5);
+  const settled = turnTimeline({ ...snap, run: { ...snap.run, finished_at: at(9), updated_at: at(50) } });
+  assert.equal(settled.elapsed, 9, 'a later edit cannot lengthen a finished run');
+  assert.equal(settled.peak, 1);
+  assert.equal(settled.gap, 4);
+});
+
+test('the run controls replace only their own background line, leaving other work reachable', () => {
+  const { flowRunState } = makeStore();
+  const tasks = ['mine', 'other', 'custom', null].map((childSessionId) => ({ childSessionId }));
+  const sessions = { get: (id: string) => ({
+    meta: { source: id === 'custom' ? 'user' : 'thread_flow', run_id: id === 'other' ? 'run2' : 'run1' },
+  }) };
+  assert.deepEqual(plainOf(flowRunState.footerTasks(tasks, { runId: 'run1' }, sessions)), tasks.slice(1));
+  assert.equal(flowRunState.footerTasks(tasks, null, sessions), tasks);
+});
+
+test('portable reports omit the recorder command with local paths and avoid a chopped heading', () => {
+  const { flowReportHtml } = loadSource(new URL('../src/modules/threads/flows/flowReport.ts', import.meta.url), {
+    './flowModel': model,
+    './factoryModel': loadSource(new URL('../src/modules/threads/flows/factoryModel.ts', import.meta.url), {}),
+    './flowReportStyle': { reportStyle: '' },
+    '../../../lib/plural': plural,
+  });
+  const snap = snapshot();
+  snap.run.title = 'Find expensive…';
+  snap.run.prompt = 'Find expensive lookups and remove repeated work.';
+  snap.steps = [{ step_key: 'record_cases', title: 'Record', status: 'completed', active_secs: 3, lock_wait_secs: 0,
+    output_summary: 'Recorded 3 cases. Standing checks every change must pass: /Users/example/bin/ottod cases replay --from /private/sample' }] as never;
+  const report = flowReportHtml(snap);
+  assert.match(report, /Recorded 3 cases/);
+  assert.match(report, /<h1 [^>]*>Feature Implementation<\/h1>/);
+  assert.doesNotMatch(report, /Users\/example|private\/sample|Find expensive…/);
 });

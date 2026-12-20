@@ -534,7 +534,7 @@ fn the_export_is_sarif_2_1_0_with_verdicts_and_suppressed_dismissals() {
             config: FlowPresetConfig::default(), external_links: vec![], skills: vec![], instructions: String::new(),
             context_digest: None, metrics: FlowRunMetrics::default(), summary_markdown: None, comparison: None,
             error_message: None, created_by: "u".into(), created_at: now, updated_at: now, finished_at: None,
-            goal: None, pull_requests: vec![], review_scores: vec![], attachments: vec![],
+            goal: None, pull_requests: vec![], review_scores: vec![], attachments: vec![], directions: vec![],
         }).unwrap(),
         "steps": [], "tasks": [], "questions": [], "findings": [], "agents": [],
     }))

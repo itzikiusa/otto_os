@@ -98,13 +98,16 @@ test.beforeEach(async ({}, info) => {
 test('the root thread tells the whole run; an entry opens its thread, and its composer writes to that worker', async ({ page }) => {
   const { prompts } = await setup(page);
   await page.goto('/#/threads/flow-root');
+  await page.getByTestId('factory-history').click();
   await expect(story(page).getByTestId('flow-story-prompt')).toContainText('Write the release notes for 0.8');
   await expect(story(page).getByTestId('flow-story-stage-plan')).toContainText('One task: draft the notes.');
   await expect(story(page).getByTestId('flow-story-question-q1')).toContainText('Include internal PRs? — No');
   await expect(page.getByTestId('thread-flow-inline-monitor')).toHaveCount(0);
 
-  // The running worker is open, and so is its composer: the flow asks for the report after a person's message.
+  // Once the running worker is opened, and so is its composer: the flow asks for the report after a person's message.
   const impl = story(page).getByTestId('flow-story-entry-a-impl');
+  await expect(mounted(page)).toHaveCount(0);
+  await impl.getByTestId('flow-story-toggle-a-impl').click();
   await expect(impl.getByTestId('flow-story-thread-a-impl')).toContainText('Return one JSON object only.');
   await expect(impl.getByTestId('flow-story-rule-a-impl')).toContainText('the flow then asks the agent for its report');
   await expect(impl.getByTestId('runtime-composer')).toHaveCount(1);
@@ -139,20 +142,23 @@ test('the root thread tells the whole run; an entry opens its thread, and its co
   await expect(page.getByTestId('runtime-thread-w-plan')).toBeVisible();
 });
 
-test('a run with 60 worker threads mounts only the running conversation and stays responsive', async ({ page }) => {
+test('a run with 60 worker threads mounts conversations on demand and stays responsive', async ({ page }) => {
   await setup(page, 58);
   await page.goto('/#/threads/flow-root');
+  await expect(page.getByTestId('factory-turns')).toContainText('Draft the changelog');
+  await expect(story(page)).toHaveCount(0);
+  await page.getByTestId('factory-history').click();
   await expect(story(page).locator('[data-testid^="flow-story-entry-"]')).toHaveCount(60);
-  await expect(mounted(page)).toHaveCount(1);
+  await expect(mounted(page)).toHaveCount(0);
   const toggle = story(page).getByTestId('flow-story-toggle-a-x57');
   await toggle.scrollIntoViewIfNeeded();
   const started = Date.now();
   await toggle.click();
   await expect(story(page).getByTestId('flow-story-thread-a-x57')).toContainText('reported.');
   expect(Date.now() - started, 'opening one entry of 60').toBeLessThan(3000);
-  await expect(mounted(page)).toHaveCount(2);
-  await toggle.click();
   await expect(mounted(page)).toHaveCount(1);
+  await toggle.click();
+  await expect(mounted(page)).toHaveCount(0);
   // The banner's stage chip reads that stage in the story.
   await page.getByTestId('thread-flow-banner').getByRole('button', { name: /^Plan/ }).click();
   await expect(story(page).getByTestId('flow-story-stage-plan')).toBeInViewport();
@@ -164,6 +170,8 @@ for (const [scheme, width] of [['light', 1280], ['dark', 1280], ['light', 390], 
     await page.setViewportSize({ width, height: width < 500 ? 844 : 900 });
     await setup(page, 4, scheme);
     await page.goto('/#/threads/flow-root');
+    await page.getByTestId('factory-history').click();
+    await page.getByTestId('flow-story-toggle-a-impl').click();
     await expect(story(page).getByTestId('flow-story-thread-a-impl')).toContainText('reported.');
     await expectNoHorizontalOverflow(page);
     await page.screenshot({ path: `${SHOTS}/story-${scheme}-${width}.png` });

@@ -8473,6 +8473,7 @@ gives every user implicit membership.
 | POST | `/workspaces/{wid}/thread-flows/start` | `StartThreadFlowReq`. Returns `201` and `FlowRunSnapshot`. |
 | GET | `/thread-flows/{run_id}` | Returns `FlowRunSnapshot`. |
 | POST | `/thread-flows/{run_id}/control` | `{action, step_key?, reason?, adopt_reply?}`. Returns `FlowRunSnapshot`. |
+| POST | `/thread-flows/{run_id}/directions` | `{message, rethink?: boolean}`. A signed-in workspace editor with Agents Edit can redirect future turns. Returns `FlowRunSnapshot`. |
 | POST | `/thread-flows/{run_id}/questions/{qid}/answer` | `{answer?: string, dismiss?: boolean}`. `answer` is required unless `dismiss: true`. Returns the question. |
 | PATCH | `/thread-flows/{run_id}/tasks/{tid}` | `{status?, review_notes?, skill_checks?}`. Returns the task. |
 | POST | `/thread-flows/{run_id}/checks` | `AddFlowCheckReq`. Returns `201` and the check (source `user`). |
@@ -8559,7 +8560,9 @@ the preceding Git source checkpoint.
 `shared_context_digest`, `enforce_skill_evals`, `use_heavy_lock`,
 `default_step_budget_secs`, `max_total_tokens`, `min_free_disk_gb`,
 `max_ram_percent`, `read_only`, `capture_before_after`, `skills`,
-`instructions`, `verify_fix_rounds` (0..=20, default 3),
+`instructions`, `discovery_passes` (1..=10, default 1), `finding_target`
+(0..=500, default 0), `speedup_target` (null or a multiplier greater than 1
+up to 10000), `verify_fix_rounds` (0..=20, default 3),
 `pause_after_planning` (default false), `explore_on_miss` and
 `keep_only_measured_wins` (default false), `min_gain_pct` (0..=1000, default
 5), `explore_rounds` (0..=20, default 4) and `checks` (default `[]`, at
@@ -8572,9 +8575,11 @@ source `preset`; the blueprint links them to its tasks and may set one to
 by: "plan"}`, never editing or removing one; a person reopens it with `status:
 "pending"`. Stored presets and runs without the newer fields read the defaults. Each role is `{provider, model, effort}`, with nullable picks.
 An enabled `plan` or `scan` step with `multi_model: true` uses the planner
-role plus up to 16 `extra_planners`. Multiple replies trigger a separate
-synthesis after settlement. `max_parallel_agents` and `max_worktrees` each
-accept 1–32. Linked plan and review batches respect `thread_max_linked_open`.
+role plus up to 16 `extra_planners`. Ordinary multi-planner steps synthesize
+the replies after settlement. Targeted performance discovery passes their
+evidence inventory directly to the blueprint. `max_parallel_agents` and
+`max_worktrees` each accept 1–32. Linked plan, discovery, task, integrated
+verification and review batches respect `thread_max_linked_open`.
 A token budget serializes unsettled turns. Completed workers release their
 linked slots and keep their receipts across retries.
 The role keys are `planner`, `plan_reviewer`, `implementer`, `task_reviewer`,
@@ -8645,6 +8650,44 @@ deduped ones do not count), 1,200 unfinished agents and 10,000 agents in total.
 | Finding | `unverified`, `verified`, `refuted`, `deduped`, `assigned`, `fixed`, `reverified` |
 | Agent | `queued`, `running`, `waiting_lock`, `waiting_input`, `stalled`, `done`, `failed`, `cancelled` |
 | Check | `pending`, `passed`, `failed`, `needs_decision`, `skipped`, `not_relevant` |
+
+An enabled `perf_scan` uses targeted discovery when `discovery_passes` exceeds
+one or `finding_target` is positive. With one planner pick, discovery reuses
+that assignment for up to 12 perspectives per pass, bounded by the requested
+parallelism and any token cap. Explicit extra planners on a multi-model step
+set the number of slices instead. Only the first slice of the first pass
+can run the baseline in a private checkout. Others are read-only. The
+target counts distinct candidates under lens `performance-discovery`.
+Discovery stops accepting candidates once the run has 500 findings.
+Candidates need a claim, evidence and a real line in a relative source
+file. The daemon rejects symlinks and checks up to 8 MiB per file and 64 MiB
+per reply. Accepted candidates start as `unverified`. For non-security
+runs with a later enabled task list and independent review, a skeptic
+reviews candidates after each pass against the original source. Batches
+of up to 12 publish verdicts as they finish. Later passes vary the search
+and use confirmed findings to compute the remaining gap. After tasks
+land, review reassesses supported claims against the integrated source.
+Custom scan-only presets add no implicit reviewer. Selecting an explicitly
+unsupported model or effort fails launch before dispatch. If the provider
+catalog cannot verify a pick, the provider can still reject it at runtime.
+A speedup goal uses the most recent integrated
+recorded replay, and requires a passing result to be met. A task-only
+measurement, a model estimate or a historical best cannot establish it.
+Missing recordings and candidate shortfalls stay visible.
+
+An open nonblocking delegated question is being handled by the conductor.
+Only open blocking questions require a person. The conductor may retry a
+malformed reply once and escalates an unanswered question individually.
+An approval or a manual check still requires a person.
+
+`ThreadFlowRun.directions` defaults to `[]`. Each entry has `id`, `by`,
+`at`, `message`, `rethink` and `plan` (null until the planner replies).
+Directions are limited to 12 per run and 2,000 UTF-8 bytes per nonblank
+message. Queued, running, waiting and paused runs accept directions.
+Ordinary directions apply to subsequent turns. Rethink pauses the run
+and requests a read-only revised approach on resume. Completed receipts,
+ownership, open approvals and checks remain in force. A direction cannot
+answer a question, approve an action or widen a confirmed scope.
 
 Control actions are `pause`, `resume`, `cancel`, and `skip_step`. With no
 `step_key`, `skip_step` uses the current (or failed) step. A paused or failed
@@ -8727,6 +8770,16 @@ no check in `needs_decision` and no blocking question open, a waiting run
 resumes, as after the last answer. A run waiting for input stays waiting while
 a check needs a decision. Both routes return 409 on a finished run and 404 for
 a missing check.
+
+With `use_heavy_lock`, shared builds, benchmarks and wide verification
+jobs use the daemon lock. Isolated source reads, implementation and
+focused local checks need no lease. An explicitly wrapped `heavy.sh`
+verification command uses its own queue. That wait is internal to the
+process and is absent from daemon wait metrics. Identical commands in
+one verification share a turn. Independent integrated verification
+batches use separate checkouts at the same tree and publish as they
+finish. `metrics.active_secs` is cumulative worker time. Wall time runs
+from `created_at` to `finished_at` or the latest update.
 
 A heavy-lock holder identifies the `lease_id`,
 `run_id`, `agent_id`, `command_label`, and `acquired_at`. A waiter identifies

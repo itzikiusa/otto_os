@@ -68,6 +68,9 @@ export interface FlowPresetConfig {
   max_ram_percent: number;
   read_only: boolean;
   capture_before_after: boolean;
+  discovery_passes?: number;
+  finding_target?: number;
+  speedup_target?: number | null;
   skills: string[];
   instructions: string;
   /** Verify fix rounds per stage entry before a check needs a decision (default 3). */
@@ -189,7 +192,17 @@ export interface ComparisonMetric {
   unit?: string | null;
 }
 
+export interface FlowDirection {
+  id: Id;
+  by: Id;
+  at: string;
+  message: string;
+  rethink: boolean;
+  plan: string | null;
+}
+
 export interface ThreadFlowRun {
+  directions?: FlowDirection[];
   id: Id;
   workspace_id: Id;
   root_session_id: Id | null;

@@ -345,6 +345,9 @@ pub struct FlowPresetConfig {
     pub max_ram_percent: f64,
     pub read_only: bool,
     pub capture_before_after: bool,
+    pub discovery_passes: u32,
+    pub finding_target: usize,
+    pub speedup_target: Option<f64>,
     pub skills: Vec<String>,
     pub instructions: String,
     pub verify_fix_rounds: u32,
@@ -450,6 +453,9 @@ impl Default for FlowPresetConfig {
             max_ram_percent: 92.0,
             read_only: false,
             capture_before_after: false,
+            discovery_passes: 1,
+            finding_target: 0,
+            speedup_target: None,
             skills: Vec::new(),
             instructions: String::new(),
             verify_fix_rounds: 3,
@@ -590,7 +596,26 @@ pub struct SkillCheckResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowDirection {
+    pub id: Id,
+    pub by: Id,
+    pub at: DateTime<Utc>,
+    pub message: String,
+    pub rethink: bool,
+    pub plan: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DirectFlowReq {
+    pub message: String,
+    #[serde(default)]
+    pub rethink: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadFlowRun {
+    #[serde(default)]
+    pub directions: Vec<FlowDirection>,
     pub id: Id,
     pub workspace_id: Id,
     pub root_session_id: Option<Id>,

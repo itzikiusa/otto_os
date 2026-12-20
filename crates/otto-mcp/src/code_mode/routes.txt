@@ -1476,6 +1476,7 @@ POST /thread-flows/presets
 POST /thread-flows/runs/{run_id}/security/cases
 POST /thread-flows/{run_id}/checks
 POST /thread-flows/{run_id}/control
+POST /thread-flows/{run_id}/directions
 POST /thread-flows/{run_id}/findings
 POST /thread-flows/{run_id}/pull-request
 POST /thread-flows/{run_id}/questions/{qid}/answer

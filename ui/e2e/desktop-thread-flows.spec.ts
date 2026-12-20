@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
+import { copyFileSync } from 'node:fs';
 import { apiCtx, seedWorkspace, tempDir } from './seed';
 import { isDesktopProject } from './perf';
 import { shoot } from './threadsReviewNotesFixture';
@@ -76,7 +77,7 @@ interface Mock {
   workspaceId: string;
 }
 
-async function setup(page: Page, fixture?: 'inbox' | 'replies'): Promise<Mock> {
+async function setup(page: Page, fixture?: 'inbox' | 'replies', title = 'Ship the release notes'): Promise<Mock> {
   const { ctx, base } = await apiCtx();
   const workspaceId = await seedWorkspace(ctx, base);
   await ctx.dispose();
@@ -88,7 +89,7 @@ async function setup(page: Page, fixture?: 'inbox' | 'replies'): Promise<Mock> {
   };
   await page.routeWebSocket('**/ws/events*', (socket) => { sockets.push(socket); });
   let started = Boolean(fixture);
-  const session = { id: 'flow-root', workspace_id: workspaceId, provider: fixture === 'replies' ? 'codex' : 'claude', title: 'Ship the release notes', cwd: '/tmp/flows', status: 'idle', access_mode: 'approval-required', created_by: 'root', created_at: TS, last_active_at: TS, last_sequence: 1, parent_id: null, meta: fixture ? { flow_root: true, flow_preset: 'Ship it', run_id: 'run1' } : {}, model: null };
+  const session = { id: 'flow-root', workspace_id: workspaceId, provider: fixture === 'replies' ? 'codex' : 'claude', title, cwd: '/tmp/flows', status: 'idle', access_mode: 'approval-required', created_by: 'root', created_at: TS, last_active_at: TS, last_sequence: 1, parent_id: null, meta: fixture ? { flow_root: true, flow_preset: 'Ship it', run_id: 'run1' } : {}, model: null };
   const snapshot = () => ({
     run: { id: 'run1', workspace_id: workspaceId, root_session_id: 'flow-root', preset_id: 'custom-1', preset_name: 'Ship it', title: 'Ship the release notes', prompt: 'build the release notes', cwd: '/tmp/flows', status: fixture === 'inbox' ? 'paused' : 'running', current_step_id: 's3', current_iteration: 0, config: config(), external_links: [], skills: [], instructions: '', metrics: { tokens_in: 1200, tokens_out: 300, tokens_cached: 800, tokens_saved_estimate: 500, lock_wait_secs: 12, heavy_lock_holder: null, heavy_lock_queue_depth: 0, resources: { free_disk_gb: 140, cpu_load_pct: 40, ram_used_pct: 60, warning: null, sampled_at: TS } }, summary_markdown: null, comparison: null, error_message: null, created_by: 'root', created_at: TS, updated_at: TS, finished_at: null, goal: null, pull_requests: [], ...m.runPatch },
     // Understand and Blueprint done, Build running, the rest still to come.
@@ -249,11 +250,14 @@ test('presets & shortcuts: create + edit a custom preset, launch it by shortcut,
   await expect.poll(() => m.starts.length).toBe(1);
   expect(m.starts[0]).toMatchObject({ preset_id: 'custom-1', prompt: 'build the release notes' });
 
-  // The thread's live banner + the Flow Monitor open.
+  // The overview owns the workspace. Open the inspector deliberately.
   const banner = page.getByTestId('thread-flow-banner');
   await expect(banner).toBeVisible({ timeout: 30_000 });
   await expect(page.getByTestId('thread-flow-counts')).toContainText('0/1 tasks done');
   const monitor = page.getByTestId('thread-flow-monitor');
+  await expect(page.getByTestId('factory-overview')).toBeVisible();
+  await expect(monitor).toBeHidden();
+  await page.getByTestId('factory-tasks').click();
   await expect(monitor).toBeVisible();
   await expect(monitor.getByTestId('flow-task-status-t1')).toHaveText('Not started');
   const getsBefore = m.snapshotGets;
@@ -343,6 +347,7 @@ test('/review via the slash popup, a key-combo preset, all four Flow Monitor tab
   await expect.poll(() => m.starts.length).toBe(1);
   expect(m.starts[0]).toMatchObject({ preset_id: 'pr-review-readonly', prompt: 'the auth module' });
 
+  await page.getByTestId('thread-flow-open-monitor').click();
   const monitor = page.getByTestId('thread-flow-monitor');
   await expect(monitor).toBeVisible({ timeout: 30_000 });
   await expect(page.getByTestId('thread-flow-banner')).toBeVisible();
@@ -448,7 +453,9 @@ test('a working Flow family rises above Pinned, then a Flow question stays visib
 
   await root.click();
   const thread = page.getByTestId('runtime-thread-flow-root');
-  // A lifecycle notice exists in the snapshot, but no chat messages yet: the body is the flow's story.
+  // The lifecycle notice must leave the operator on the run overview.
+  await expect(thread.getByTestId('factory-overview')).toBeVisible();
+  await thread.getByTestId('factory-history').click();
   await expect(thread.getByTestId('flow-story')).toBeVisible();
   await expect(page.getByTestId('thread-flow-banner').getByTestId('thread-flow-status')).toHaveText('Paused');
   const ts = '2026-12-04T08:01:00Z';
@@ -476,12 +483,27 @@ test('a working Flow family rises above Pinned, then a Flow question stays visib
   await expect(history.getByTestId('thread-history-archived-worker')).toHaveCount(0);
 });
 
-test('Flow replies show Markdown with raw JSON and copy, and only qualified references link', async ({ page, context }) => {
-  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+test('Flow replies show Markdown with raw JSON and copy, and only qualified references link', async ({ page, context, browserName }) => {
+  if (browserName === 'webkit') {
+    // WebKit does not expose clipboard permission grants to Playwright.
+    // Capture the exact payload in this page, including context-menu copies.
+    await page.addInitScript(() => {
+      let text = '';
+      Object.defineProperty(navigator, 'clipboard', { value: {
+        writeText: async (input: string) => { text = input; },
+        readText: async () => text,
+      } });
+    });
+  } else {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  }
   await setup(page, 'replies');
   await page.goto('/#/threads/flow-root');
   const flow = page.getByTestId('runtime-thread-flow-root');
   const reply = flow.locator('[data-rt-msg="json-reply"]');
+  await expect(page.getByTestId('factory-overview')).toBeVisible();
+  await expect(reply).toBeHidden();
+  await page.getByTestId('factory-chat').click();
   await expect(reply.getByRole('heading', { name: 'Tasks' })).toBeVisible();
   await expect(reply.locator('li')).toHaveText('Verify the rollout — Check readiness');
   await reply.getByText('Raw JSON', { exact: true }).click();
@@ -502,6 +524,10 @@ test('Flow replies show Markdown with raw JSON and copy, and only qualified refe
     await expect.poll(clipboard).toBe(`https://github.com/otto-fixture/flow-fixture/${path}`);
   }
 
+  await page.getByTestId('thread-flow-back').click();
+  await expect(page.getByTestId('factory-run')).toBeFocused();
+  await expect(page.getByTestId('factory-overview')).toBeInViewport();
+  await expect(reply).toBeHidden();
   await page.getByTestId('thread-row-plain-root').click();
   const plain = page.getByTestId('runtime-thread-plain-root').locator('[data-rt-msg="json-reply"]');
   await expect(plain).toContainText(RAW_REPLY);
@@ -1123,3 +1149,207 @@ test('ten planners can be launched with independent parallelism and a separate s
   expect(config.extra_planners).toHaveLength(9);
   expect(config.max_worktrees).toBeUndefined();
 });
+
+for (const [width, scheme, rtl] of [[1440, 'light', false], [1280, 'dark', false], [820, 'light', true], [390, 'dark', false]] as const) {
+  test(`factory workspace · ${width} ${scheme} · live updates, graph, delegated decisions and offline proof`, async ({ page }, info) => {
+    test.setTimeout(65_000);
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    const m = await setup(page, 'replies', 'Faster cold startup');
+    await page.addInitScript((style) => {
+      localStorage.setItem('otto_scheme', style);
+      localStorage.setItem('otto_theme', 'native');
+    }, scheme);
+    await page.emulateMedia({ colorScheme: scheme });
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    const names = ['Index workspace files', 'Cache thread previews', 'Batch database reads', 'Defer syntax parsing', 'Verify search results', 'Verify cold startup', 'Compare replay output', 'Review visible changes'];
+    m.runPatch = {
+      title: 'Faster cold startup', preset_name: 'Performance Optimization', goal: 'Reduce cold start time by 10× with identical output.',
+      summary_markdown: '## Measurement\n\n**Observed** 8× in the integrated run.\n\n- Work remaining includes `cold startup`.\n\n```text\n<sample data-sample>log</sample>\n```',
+      config: { ...config(), capture_before_after: true, max_parallel_agents: 6, max_worktrees: 6, finding_target: 100, speedup_target: 10, discovery_passes: 5, delegate_questions_to_ai: true },
+      metrics: { active_secs: 6315, tokens_in: 134200, tokens_out: 16432, lock_wait_secs: 102 },
+      created_at: new Date(Date.parse(TS) - 1800_000).toISOString(),
+    };
+    m.tasks = Array.from({ length: 16 }, (_, i) => ({
+      id: 't' + i, run_id: 'run1', seq: i, title: names[i] ?? 'Profile path ' + i, description: 'Measure the cost at 20,000 files, then check output parity.',
+      owned_files: ['src/module-' + i + '.rs'], status: i < 6 ? 'in_progress' : i < 8 ? 'pending' : 'done',
+      assigned_provider: 'claude', assigned_model: 'opus', assigned_session_id: null, worktree_path: null, required_skills: [], skill_checks: [],
+      review_notes: null, fix_attempts: 0, tokens_used: 1000, created_at: TS, updated_at: TS, group: 'Startup',
+    }));
+    m.checks = [
+      ...Array.from({ length: 67 }, (_, i) => check('c' + i, i, {
+        title: i === 1 ? 'Cross-module search parity' : 'Parity case ' + i, status: i < 38 ? 'passed' : 'pending',
+        task_ids: i === 1 ? ['t0', 't1', 't2', 't3', 't4', 't5'] : ['t' + (i % 16)],
+      })),
+      check('speed', 67, {
+        title: 'Cold startup replay', kind: 'metric', source: 'record', task_ids: ['t0', 't1'], status: 'failed',
+        metric: { name: 'speedup', baseline: 1, target: 10, unit: 'x', direction: 'higher', best: 14 },
+        evidence: [
+          evidence({ round: 0, kind: 'metric', value: 14, passed: true, summary: 'Task only' }),
+          evidence({ round: 2, kind: 'metric', value: 8, summary: 'Five cold runs, median 600 ms', output_tail: 'EXCLUDED-LOG' }),
+        ],
+      }),
+    ];
+    const shot = async (view: string) => {
+      await expectNoHorizontalOverflow(page);
+      expect(await page.getByTestId('flow-factory').evaluate((el) => el.scrollWidth - el.clientWidth), view).toBeLessThanOrEqual(1);
+      if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: process.env.OTTO_E2E_SHOTS + '/factory-' + view + '-' + width + '.png' });
+    };
+    await page.goto('/#/threads/flow-root');
+    await expect(page.getByTestId('factory-tasks')).toContainText('8 / 16');
+    if (rtl) await page.evaluate(() => document.documentElement.dir = 'rtl');
+    const initialGets = m.snapshotGets;
+    const sendAgent = (i: number) => m.send({ kind: 'agent', payload: {
+      id: 'a' + i, run_id: 'run1', role: i < 4 ? 'implementer' : 'skeptic', label: 'Build · verifier-task-t' + i + '-0-checks-0',
+      provider: 'claude', model: 'claude-opus-4-6', session_id: null, task_id: i < 4 ? 't' + i : null, lens: null, worktree_path: null,
+      status: 'running', activity: i < 4 ? 'Editing src/module-' + i + '.rs' : 'Comparing output', budget_secs: 2400, active_secs: i === 6 ? 10 : 1000 - i * 140,
+      lock_wait_secs: 0, tokens_in: 2200, tokens_out: 530, tokens_cached: 0, last_heartbeat_at: TS,
+      started_at: new Date(Date.parse(TS) - (i === 6 ? 10 : 1000 - i * 140) * 1000).toISOString(), finished_at: null,
+    } });
+    for (let i = 0; i < 6; i++) sendAgent(i);
+    await expect(page.getByTestId('factory-active')).toContainText('6 / 6');
+    await expect(page.getByTestId('factory-turn-a5')).toContainText('Verify cold startup');
+    await expect(page.getByTestId('embedded-runtime-thread')).toHaveCount(0);
+    const question = { id: 'q1', run_id: 'run1', task_id: null, step_key: 'implement', question: 'Which local interpreter?', context: '', options: [], status: 'open', answer: null, answered_by: null, blocking: false, created_at: TS, answered_at: null };
+    m.send({ kind: 'question', payload: question });
+    await expect(page.getByTestId('factory-overview')).toContainText('1 delegated to AI');
+    await expect(page.getByTestId('thread-flow-questions-alert')).toHaveCount(0);
+    m.send({ kind: 'question', payload: { ...question, status: 'answered_ai', answer: 'Use the project interpreter', answered_at: TS } });
+    const reference = page.getByTestId('factory-turn-a3');
+    const before = await reference.boundingBox();
+    for (let i = 0; i < 100; i++) {
+      m.send({ kind: 'finding', payload: {
+        id: 'f' + i, run_id: 'run1', round: 1, lens: 'performance-discovery', severity: 'major',
+        title: i === 0 ? 'Example <b data-sample>literal</b>' : 'Avoid repeated read ' + i, file_path: 'src/query.rs', line_start: 10 + i, symbol: null,
+        claim: 'Repeated disk access', evidence: 'Two reads in one pass', fingerprint: 'fp' + i, duplicate_of: null, status: i === 20 ? 'reverified' : i < 32 ? 'verified' : 'unverified',
+        verifier_note: i === 0 ? 'The cold path loads this table twice.' : null, assigned_task_id: null, reviewer_session_id: null, fixer_session_id: null, created_at: TS, updated_at: TS,
+      } });
+    }
+    await expect(page.getByTestId('factory-candidates')).toContainText('100 / 100');
+    await expect(page.getByTestId('factory-questions')).toContainText('1');
+    await shot('overview');
+    m.send({ kind: 'agent', payload: { id: 'a0', status: 'done', finished_at: new Date(Date.parse(TS) - 30_000).toISOString() } });
+    await expect(page.getByTestId('factory-active')).toContainText('5 / 6');
+    expect((await reference.boundingBox())!.y, 'the fourth worker holds its row').toBeCloseTo(before!.y, 0);
+    sendAgent(6);
+    m.send({ kind: 'agent', payload: { id: 'a2', status: 'waiting_lock', active_secs: 642, lock_wait_secs: 78, activity: 'Waiting for the integrated build' } });
+    await expect(page.getByTestId('factory-limits')).toContainText('Shared verification');
+    await expect(page.getByTestId('factory-active')).toContainText('5 / 6');
+    const row = reference.locator('button[aria-expanded]');
+    await row.click();
+    await expect(reference.getByText('Owns', { exact: false })).toBeVisible();
+    const readingPosition = await reference.boundingBox();
+    m.send({ kind: 'agent', payload: { id: 'a3', status: 'done', finished_at: TS, activity: 'Finished' } });
+    await expect(row).toHaveAttribute('aria-expanded', 'true');
+    await expect(reference).toContainText('Finished');
+    expect((await reference.boundingBox())!.y, 'an open row stays in place after finishing').toBeCloseTo(readingPosition!.y, 0);
+    await reference.getByRole('button', { name: 'Task graph' }).click();
+    await expect(page.getByTestId('factory-node-t3')).toHaveAttribute('aria-pressed', 'true');
+    await page.getByTestId('factory-run').click();
+    await page.getByTestId('factory-next-t7').click();
+    await expect(page.getByTestId('factory-node-t7')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('factory-edges')).toContainText('Review visible changes');
+    await page.getByTestId('factory-run').click();
+    await page.getByTestId('factory-graph').click();
+    await shot('stages');
+    const stage = page.getByRole('list', { name: 'Stage order' }).getByRole('button').first();
+    await stage.click();
+    await expect(stage).toHaveAttribute('aria-expanded', 'true');
+    await stage.click();
+    await page.getByLabel('Shared check', { exact: true }).selectOption('c1');
+    await expect(page.getByTestId('factory-branch-t5')).toBeVisible();
+    await shot('branches');
+    await page.getByTestId('factory-branch-t3').click();
+    await expect(page.getByTestId('factory-node-t3')).toHaveAttribute('aria-pressed', 'true');
+    await page.getByTestId('factory-gate').click();
+    await expect(page.getByTestId('factory-edges').getByText('Cross-module search parity', { exact: true })).toBeInViewport();
+    await page.getByTestId('factory-node-t1').click();
+    await page.getByTestId('factory-edges').getByText('Cold startup replay').click();
+    await expect(page.getByTestId('factory-edges')).toContainText('Shared by 2 tasks');
+    await expect(page.getByText(/Five cold runs/).first()).toBeVisible();
+    await shot('graph');
+    await page.getByTestId('factory-edges').getByRole('button', { name: 'Index workspace files' }).click();
+    await expect(page.getByTestId('factory-node-t0')).toHaveAttribute('aria-pressed', 'true');
+    await page.getByLabel('Find a task, file or check').fill('module-5.rs');
+    await expect(page.getByTestId('factory-edges')).toContainText('Verify cold startup');
+    await page.getByTestId('factory-report').click();
+    await expect(page.getByTestId('factory-outcome')).toContainText('8× measured · 10× target · Below goal');
+    await expect(page.getByTestId('factory-outcome')).toContainText('32 confirmed');
+    await expect(page.getByTestId('factory-confirmed')).toContainText('68 more confirmations needed');
+    await expect(page.getByTestId('factory-fixes')).toHaveText('1 of 32 fixes verified');
+    await expect(page.getByTestId('factory-result')).toContainText('31 confirmed findings without a verified fix');
+    await expect(page.getByRole('progressbar', { name: 'Confirmed performance findings' })).toHaveAttribute('value', '32');
+    await expect(page.getByTestId('factory-result')).toContainText('30m 00s elapsed · 1h 45m worker time');
+    await shot('report');
+    await page.getByTestId('factory-report-timeline').click();
+    await expect(page.getByTestId('factory-timeline')).toContainText('6 peak overlap');
+    await page.getByTestId('factory-span-a2').locator('summary').click();
+    await expect(page.getByTestId('factory-span-a2')).toContainText('1m 18s shared wait');
+    await shot('timeline');
+    await page.getByLabel('Filter worker timeline').selectOption('shared');
+    await expect(page.getByTestId('factory-timeline').locator('details')).toHaveCount(1);
+    await page.getByTestId('factory-switch-map').click();
+    await expect(page.getByRole('list', { name: 'Stage order' })).toBeVisible();
+    await page.getByTestId('factory-report').click();
+    expect(m.snapshotGets).toBe(initialGets);
+    if (width === 1440) {
+      const download = page.waitForEvent('download');
+      await page.getByTestId('factory-export').click();
+      const file = info.outputPath('report.html');
+      await (await download).saveAs(file);
+      const report = await page.context().newPage();
+      const urls: string[] = [];
+      report.on('request', (r) => { if (/^https?:/.test(r.url())) urls.push(r.url()); });
+      await report.goto('file://' + file);
+      await expect(report.locator('body')).toContainText('Below goal');
+      await expect(report.locator('body')).toContainText('68 more confirmations needed');
+      await expect(report.locator('body')).toContainText('1 of 32 fixes verified');
+      await expect(report.locator('body')).toContainText('31 confirmed findings without a verified fix');
+      await expect(report.locator('body')).toContainText('Example <b data-sample>literal</b>');
+      await expect(report.locator('[data-sample], script')).toHaveCount(0);
+      await expect(report.locator('#Summary h3')).toHaveText('Measurement');
+      await expect(report.locator('#Summary strong')).toHaveText('Observed');
+      await expect(report.locator('#Summary pre')).toContainText('<sample data-sample>log</sample>');
+      await expect(report.locator('#Workers [role=img]')).toHaveCount(7);
+      await expect(report.locator('body')).not.toContainText('EXCLUDED-LOG');
+      for (const [size, theme] of [[1440, 'light'], [1210, 'dark'], [375, 'light'], [320, 'dark']] as const) {
+        await report.setViewportSize({ width: size, height: 920 });
+        await report.emulateMedia({ colorScheme: theme });
+        await expectNoHorizontalOverflow(report);
+        if (process.env.OTTO_E2E_SHOTS) await report.screenshot({ path: process.env.OTTO_E2E_SHOTS + '/export-' + size + '.png' });
+      }
+      if (process.env.OTTO_E2E_SHOTS) copyFileSync(file, process.env.OTTO_E2E_SHOTS + '/example-report.html');
+      await report.getByLabel('Only unresolved checks').check();
+      await expect(report.locator('#check-0')).toBeHidden();
+      await expect(report.locator('#check-67')).toBeVisible();
+      await report.getByRole('link', { name: /Tasks/ }).click();
+      await report.locator('#Tasks details').first().locator('summary').click();
+      await report.locator('#Tasks').getByRole('link', { name: /Cold startup/ }).click();
+      await expect(report.locator('#check-67')).toBeInViewport();
+      await report.locator('#check-67 summary').click();
+      await expect(report.locator('#check-67')).toContainText('Integrated round 2');
+      await expect(report.locator('#check-67')).toContainText('Five cold runs');
+      await report.locator('#check-67').getByRole('link', { name: 'Index workspace files' }).click();
+      await expect(report.locator('#task-0')).toBeInViewport();
+      await report.getByLabel('Only confirmed findings').check();
+      await expect(report.locator('#Findings details:visible')).toHaveCount(32);
+      expect(urls).toEqual([]);
+      await report.close();
+    }
+    const examples = page.getByTestId('factory-examples');
+    await examples.locator('summary').click();
+    await expect(examples).toContainText('src/query.rs:10');
+    await expect(examples).toContainText('loads this table twice');
+    await examples.getByRole('button', { name: 'All findings' }).click();
+    const searchFindings = page.getByLabel('Search findings');
+    await searchFindings.fill('src/query.rs:99');
+    await expect(page.getByTestId('flow-findings').locator('details')).toHaveCount(1);
+    await expect(page.getByTestId('flow-finding-f89')).toContainText('Avoid repeated read 89');
+    await searchFindings.fill('loads this table twice');
+    await page.getByTestId('flow-finding-f0').locator('summary').click();
+    await expect(page.getByTestId('flow-finding-f0')).toContainText('Two reads in one pass');
+    await expectNoHorizontalOverflow(page);
+    if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: process.env.OTTO_E2E_SHOTS + '/factory-evidence-' + width + '.png' });
+    expect(errors).toEqual([]);
+  });
+}
