@@ -2548,12 +2548,10 @@ version = "0.40.0"
         let fflate = g
             .shortest_path("fflate", Some("0.8.3"))
             .expect("fflate@0.8.3 in ui/package-lock.json");
-        assert!(
-            fflate.nodes.len() >= 3,
-            "fflate must be transitive: {:?}",
-            fflate
-        );
-        assert!(fflate.direct_parent.is_some());
+        // Scratches now imports fflate, even though @types/three also pulls it in.
+        assert_eq!(fflate.nodes.len(), 2);
+        assert!(fflate.is_direct);
+        assert!(fflate.direct_parent.is_none());
         assert!(fflate.target_line.is_some());
 
         let picomatch = g
@@ -2576,8 +2574,11 @@ version = "0.40.0"
         );
         let stats = enrich_sca_findings(&[repo_root.to_path_buf()], std::slice::from_mut(&mut f));
         assert_eq!(stats.findings_enriched, 1);
-        assert!(f.fix.contains("Upgrade direct dependency"));
-        assert!(f.line.is_some());
+        assert_eq!(
+            f.fix,
+            "Direct dependency: upgrade fflate from 0.8.3 to 0.8.4."
+        );
+        assert_eq!(f.line, fflate.target_line);
         eprintln!(
             "ui/package-lock.json DAG: {} nodes parsed in {:.2}ms | fflate: {} (line {:?}) | picomatch: {} (line {:?})",
             g.nodes.len(),
