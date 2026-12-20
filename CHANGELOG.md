@@ -7,6 +7,12 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.5
+
+- **Follow a Flow in Threads.** Overview keeps active workers, upcoming tasks, decisions and blockers in view. Open Graph to see shared checks and the worker timeline. Choose Redirect to guide the run or pause and rethink the plan. Save the report as HTML for offline review.
+- **Set a measurable performance goal.** Type `/perf` and choose **Use example** to try six workers, five discovery passes, 100 candidate findings and a 10× target. Independent work can continue while shared checks wait. The report separates initial leads, reviewed findings, verified fixes and measured speedup, and shows any shortfall.
+- **Keep mockups together in Scratches.** Open **IDE → Scratches → Mockups** to preview an HTML page or a whole ZIP. Save a design folder as one file, browse linked pages in full view and pin comments. **Copy page link** returns to the same page from another browser signed in to the same Otto host.
+
 #### 0.8.6-rc.4
 
 - **Remember sign-in over Tailscale Serve.** In **Settings → Remote computers**, enter the other Mac’s Tailscale HTTPS name and choose **Open in Otto… → Remember sign-in and open**. On macOS 14 or later, Otto saves the address and reuses an isolated profile until you sign out or the remote session expires.
