@@ -1561,6 +1561,36 @@ fn assert_credential_files_removed(
 }
 
 #[tokio::test]
+async fn mcp_code_mode_at_spawn_inherits_default_unless_workspace_overrides_it() {
+    let (mut mgr, repo, ws, user) = test_manager().await;
+    let id = seed_session(&repo, &ws, &user, None).await;
+    let session = repo.get(&id).await.unwrap();
+    let settings = otto_state::SettingsRepo::new(repo.pool());
+    Arc::get_mut(&mut mgr).unwrap().settings = Some(settings.clone());
+    let mode = async || {
+        let (_, server) = mgr.mint_otto_tools(&session).await.unwrap();
+        server.env["OTTO_MCP_CODE_MODE"].clone()
+    };
+    let key = format!("mcp_code_mode.{}", ws.id);
+    assert_eq!(mode().await, "0");
+    settings
+        .put("mcp_code_mode", &serde_json::json!(true))
+        .await
+        .unwrap();
+    assert_eq!(mode().await, "1");
+    settings.put(&key, &serde_json::json!(false)).await.unwrap();
+    assert_eq!(mode().await, "0");
+    settings.delete(&key).await.unwrap();
+    assert_eq!(mode().await, "1");
+    settings
+        .put("mcp_code_mode", &serde_json::json!(false))
+        .await
+        .unwrap();
+    settings.put(&key, &serde_json::json!(true)).await.unwrap();
+    assert_eq!(mode().await, "1");
+}
+
+#[tokio::test]
 async fn removing_session_revokes_persisted_tokens_without_in_memory_mapping() {
     let (mgr, repo, ws, user) = test_manager().await;
     let id = seed_session(&repo, &ws, &user, None).await;

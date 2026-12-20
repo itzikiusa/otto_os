@@ -15,7 +15,9 @@ token**, itself governed by the same pipeline.
 
 ## Code Mode (v2)
 
-Classic v1 is the default. In **MCP → Tools → Tool access**, turn on **Use Code Mode (v2) in new sessions** for a workspace and start a new session. For external clients choose Code Mode in the connection snippets, add `--code-mode` to `ottod mcp-server`, or append `?mode=code` to `/api/v1/mcp/http`. To return to v1, undo that choice and reconnect. Existing clients keep their connection mode.
+In **MCP → Tools → Tool access**, turn on **Use Code Mode (v2) by default in all workspaces** once. Otto saves this choice across restarts. New sessions in existing and future workspaces follow it wherever Otto’s tools are attached. The initial default is Classic v1. Earlier workspace choices remain overrides. Under **Tool mode for this workspace**, select **Use default** to follow the global choice again, or select a specific mode to pin it.
+
+Connection snippets follow the global default until you make a separate choice on this device. For external clients choose Code Mode in the connection snippets, add `--code-mode` to `ottod mcp-server`, or append `?mode=code` to `/api/v1/mcp/http`. To return to v1, undo that choice and reconnect. Existing clients keep their connection mode.
 
 To locate a switch, open **MCP → Tools → Find a tool by task** and describe the action. For example, enter `create a PR | file a Jira story`. Narrow the results to UI control, session tools or REST APIs as needed. Choose a result to jump to its individual switch. The settings search includes disabled tools, uses Code Mode ranking and makes no permission changes. A session sees only the tools it may discover.
 

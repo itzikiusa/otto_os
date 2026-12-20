@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import { lsGet, lsSet } from '../../lib/storage';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
   import { api, ApiError, baseUrl } from '../../lib/api/client';
@@ -14,11 +15,20 @@
   interface Props {
     groups: { cat: string; tools: McpOttoToolInfo[] }[];
     isMcpAdmin: boolean;
+    defaultCodeMode?: boolean;
   }
 
-  let { groups, isMcpAdmin }: Props = $props();
+  let { groups, isMcpAdmin, defaultCodeMode = false }: Props = $props();
 
-  let codeMode = $state(false);
+  // Snippets are a local formatting choice. Only remember explicit changes.
+  const snippetKey = 'otto_mcp_snippet_code_mode';
+  let preference = $state(lsGet(snippetKey));
+  const codeMode = $derived(preference === null ? defaultCodeMode : preference === '1');
+  function setSnippetMode(checked: boolean) {
+    preference = checked ? '1' : '0';
+    lsSet(snippetKey, preference);
+  }
+
   const HTTP_PATH = $derived('/api/v1/mcp/http' + (codeMode ? '?mode=code' : ''));
   const httpUrl = $derived(`${baseUrl()}${HTTP_PATH}`);
   const httpCommand = $derived(
@@ -190,7 +200,7 @@
     Create a scoped token below.
   </p>
   <label class="netrow">
-    <input type="checkbox" bind:checked={codeMode} />
+    <input type="checkbox" checked={codeMode} onchange={e => setSnippetMode(e.currentTarget.checked)} />
     Use Code Mode (v2) in the connection snippets
   </label>
   <h4 class="sec">Install snippet · Local bridge</h4>

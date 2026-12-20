@@ -75,7 +75,10 @@ test('v2 persists separately, shows the operation and waits for one real approva
   const api = base + '/api/v1';
   const name = 'otto.rest_post_design_projects';
   const status = async () => (await ctx.get(api + '/mcp/otto-server')).json();
-  const before = (await status()).code_apis.filter((t: {enabled: boolean}) => t.enabled).map((t: {name: string}) => t.name);
+  const original = await status();
+  const other = await seedWorkspace(ctx, base, 'Existing workspace');
+  const readMode = async (id: string) => (await ctx.get(api + '/workspaces/' + id + '/mcp/session-attach')).json();
+  const before = original.code_apis.filter((t: {enabled: boolean}) => t.enabled).map((t: {name: string}) => t.name);
   const token = await ctx.post(api + '/mcp/tokens', {
     data: { label: 'Code Mode proof', scope: { tools: [name, 'list_workspaces'], allow_writes: true } },
   });
@@ -102,13 +105,39 @@ test('v2 persists separately, shows the operation and waits for one real approva
     await expect(mode).toBeChecked();
     await page.reload();
     await expect(mode).toBeChecked();
+    expect(await readMode(other)).toMatchObject({ code_mode: true, code_mode_override: null });
+    const future = await seedWorkspace(ctx, base, 'Future workspace');
+    expect(await readMode(future)).toMatchObject({ code_mode: true, code_mode_override: null });
+    const override = page.getByLabel('Tool mode for this workspace');
+    await override.selectOption('classic');
+    await expect(override).toBeEnabled();
+    await page.reload();
+    await expect(override).toHaveValue('classic');
+    await expect(mode).toBeChecked();
+    expect(await readMode(workspace)).toMatchObject({ code_mode: false, code_mode_override: false });
+    expect((await readMode(other)).code_mode).toBe(true);
+    await override.selectOption('inherit');
+    await expect(override).toBeEnabled();
+    expect(await readMode(workspace)).toMatchObject({ code_mode: true, code_mode_override: null });
+    await page.setViewportSize({ width: 390, height: 844 });
+    const access = page.getByTestId('mcp-access-summary');
+    await expect(mode).toBeHidden();
+    await access.click();
+    await expect(mode).toBeChecked();
+    await expect(override).toHaveValue('inherit');
+    await taskEvidence(page, 'workspace-mode-phone');
+    await page.setViewportSize({ width: 1440, height: 900 });
     await expect(page.getByTestId('mcp-tool-catalog')).toBeVisible();
     await page.getByTestId('mcp-expose-toggle').click();
     const snippets = page.getByLabel('Use Code Mode (v2) in the connection snippets');
-    await snippets.check();
+    await expect(snippets).toBeChecked();
     await expect(page.getByTestId('mcp-http-url')).toHaveText(api + '/mcp/http?mode=code');
     await expect(page.getByTestId('mcp-expose-panel')).toContainText('--code-mode');
     await snippets.uncheck();
+    await page.reload();
+    await page.getByTestId('mcp-expose-toggle').click();
+    await expect(snippets).not.toBeChecked();
+    await expect(mode).toBeChecked();
     await expect(page.getByTestId('mcp-http-url')).toHaveText(api + '/mcp/http');
     const forbidden = await client.post(api + '/mcp/otto-server/search', { data: { queries: ['create a design project'] } });
     expect(forbidden.status()).toBe(403);
@@ -175,7 +204,7 @@ test('v2 persists separately, shows the operation and waits for one real approva
     const rows = await (await ctx.get(api + '/mcp/audit?tool=' + name)).json();
     expect(rows.some((r: {ok: boolean; tool: string}) => r.ok && r.tool === name)).toBe(true);
   } finally {
-    await ctx.patch(api + '/mcp/otto-server', { data: { code_apis: before } });
+    await ctx.patch(api + '/mcp/otto-server', { data: { code_apis: before, code_mode_default: original.code_mode_default } });
     await client.dispose();
     await ctx.dispose();
   }

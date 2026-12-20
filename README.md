@@ -32,14 +32,17 @@ restart. To try preview builds, turn on **Settings → Updates → Include relea
 candidates**. See the [update guide](docs/features/updates.md) for what happens
 to running sessions.
 
-### Preview 0.8.6-rc.2
+### Preview 0.8.6-rc.3
 
-The [release candidate](https://github.com/itzikiusa/otto_os/releases/tag/v0.8.6-rc.2)
+The [release candidate](https://github.com/itzikiusa/otto_os/releases/tag/v0.8.6-rc.3)
 brings Otto’s desktop window to [Rune](https://github.com/anomalyco/rune).
 It keeps the existing workspace, terminal tools, web interface and local
-data paths. To try RC2, enable release candidates or download the preview
+data paths. To try RC3, enable release candidates or download the preview
 directly. The main download above always points to a stable build.
 
+- **Set MCP Code Mode once.** In **MCP → Tools → Tool access**, choose Code
+  Mode as the default for existing and future workspaces. Each workspace
+  can follow the default or keep its own mode across restarts.
 - **See what reached the agent.** Open **Threads → ⋯ → View → Agent setup…**
   to compare the current account, folder, model and reasoning level with
   previous turns and pending edits. Check which instructions Otto added.
@@ -50,7 +53,7 @@ directly. The main download above always points to a stable build.
   default. To reopen saved stories, enable **Product** under **Settings →
   Appearance → Built-in plugins on this device**.
 
-See the [RC2 release notes](CHANGELOG.md#086-rc2) and the
+See the [RC3 release notes](CHANGELOG.md#086-rc3) and the
 [Threads guide](docs/features/threads.md#thread).
 
 ## Your first workspace

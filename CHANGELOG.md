@@ -7,6 +7,11 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.3
+
+- **Set MCP Code Mode once for all workspaces.** Under **MCP → Tools → Tool access**, turn on **Use Code Mode (v2) by default in all workspaces**. Otto remembers the choice after restart and applies it to new sessions in existing and future workspaces. Earlier workspace choices stay in place. Select **Use default** to have a workspace follow the shared setting again.
+- **Connection snippets remember your choice.** They follow the shared default until you choose a different mode on this device. Existing connections, tool permissions and approval rules stay unchanged.
+
 #### 0.8.6-rc.2
 
 - **Otto for Mac now runs on Rune.** The new desktop host keeps your existing workspace data, browser interface, terminal tools, detachable panes, menu bar controls and update channel.

@@ -83,6 +83,7 @@ test('a failed attach save puts the box back to the reported value', async () =>
     const state = componentFunctions(HOME, ['updateAttach'], {
       wsId: 'w1',
       attach: { attached: reported },
+      workspaceMode: 'inherit',
       attachBusy: false,
       attachError: null,
       attachGeneration: 0,
@@ -90,9 +91,12 @@ test('a failed attach save puts the box back to the reported value', async () =>
       toastError: (title: string) => errors.push(title),
       mcpCpExtraApi: { setSessionAttach: () => Promise.reject(new Error('nope')) },
     });
-    await state.updateAttach(!reported, input);
+    await state.updateAttach({ enabled: !reported }, input);
     assert.equal(input.checked, reported, `reported ${reported}: no guessed tick`);
-    assert.equal(errors.length, 1);
+    const select = { value: 'classic' };
+    await state.updateAttach({ code_mode: false }, select);
+    assert.equal(select.value, 'inherit');
+    assert.equal(errors.length, 2);
     assert.equal(state.attachBusy, false);
   }
 });
