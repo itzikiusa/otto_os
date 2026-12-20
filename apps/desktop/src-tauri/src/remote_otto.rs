@@ -58,19 +58,23 @@ fn pairing(origin: &str, fingerprint: &str) -> Result<(Url, [u8; 32]), String> {
     Ok((url, fingerprint))
 }
 
-// Bind each random per-account pairing to the canonical origin and pin. A
-// changed address or certificate can never reopen its predecessor's profile.
-fn store_id(url: &Url, fingerprint: &[u8; 32], profile: &str) -> Result<[u8; 16], String> {
+// Keep the existing pinned store IDs stable. Serve uses system trust and a
+// separate namespace so certificate renewal preserves the same origin's login.
+fn store_id(url: &Url, fingerprint: Option<&[u8; 32]>, profile: &str) -> Result<[u8; 16], String> {
     let id = uuid::Uuid::parse_str(profile).map_err(|_| PREPARE)?;
     if id.to_string() != profile || id.get_version_num() != 4 {
         return Err(PREPARE.into());
     }
-    let digest = Sha256::new()
-        .chain_update(b"otto-remote-v1\0")
-        .chain_update(url.origin().ascii_serialization())
-        .chain_update(fingerprint)
-        .chain_update(id.as_bytes())
-        .finalize();
+    let mut hash = Sha256::new();
+    match fingerprint {
+        Some(_) => hash.update(b"otto-remote-v1\0"),
+        None => hash.update(b"otto-serve-v1\0"),
+    }
+    hash.update(url.origin().ascii_serialization());
+    if let Some(pin) = fingerprint {
+        hash.update(pin);
+    }
+    let digest = hash.chain_update(id.as_bytes()).finalize();
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&digest[..16]);
     bytes[6] = (bytes[6] & 0x0f) | 0x80;
@@ -80,7 +84,7 @@ fn store_id(url: &Url, fingerprint: &[u8; 32], profile: &str) -> Result<[u8; 16]
 
 fn profile_id(
     url: &Url,
-    fingerprint: &[u8; 32],
+    fingerprint: Option<&[u8; 32]>,
     profile: Option<&str>,
 ) -> Result<Option<[u8; 16]>, String> {
     let Some(profile) = profile else {
@@ -98,12 +102,18 @@ pub async fn forget_remote_profile(
     app: crate::native::AppHandle,
     webview: crate::native::Webview,
     origin: String,
-    fingerprint: String,
+    fingerprint: Option<String>,
     profile: String,
 ) -> Result<(), String> {
     validate_caller(&webview)?;
-    let (url, pin) = pairing(&origin, &fingerprint)?;
-    let id = profile_id(&url, &pin, Some(&profile))?.ok_or(PREPARE)?;
+    let (url, pin) = match fingerprint {
+        Some(value) => {
+            let (url, pin) = pairing(&origin, &value)?;
+            (url, Some(pin))
+        }
+        None => (serve_destination(&origin).ok_or(PREPARE)?, None),
+    };
+    let id = profile_id(&url, pin.as_ref(), Some(&profile))?.ok_or(PREPARE)?;
     app.remove_profile(id)
         .await
         .map_err(|_| "Close the computer’s open views and try forgetting sign-in again.".to_owned())
@@ -131,7 +141,7 @@ pub async fn open_remote_otto(
 ) -> Result<(), String> {
     validate_caller(&webview)?;
     let (url, fingerprint) = pairing(&origin, &fingerprint)?;
-    let store = profile_id(&url, &fingerprint, profile.as_deref())?;
+    let store = profile_id(&url, Some(&fingerprint), profile.as_deref())?;
     open_window(app, webview, url, Some(fingerprint), store).await
 }
 
@@ -174,11 +184,13 @@ pub async fn open_tailscale_otto(
     app: crate::native::AppHandle,
     webview: crate::native::Webview,
     origin: String,
+    profile: Option<String>,
 ) -> Result<(), String> {
     validate_caller(&webview)?;
     let url = serve_destination(&origin)
         .ok_or("Use the HTTPS address from Phone access on the other Mac.")?;
-    open_window(app, webview, url, None, None).await
+    let store = profile_id(&url, None, profile.as_deref())?;
+    open_window(app, webview, url, None, store).await
 }
 
 async fn open_window(
@@ -311,18 +323,33 @@ mod tests {
     }
 
     #[test]
+    fn serve_profiles_follow_the_https_origin_and_never_reuse_a_pinned_store() {
+        let url = serve_destination("https://studio.tail42.ts.net").unwrap();
+        let other = serve_destination("https://lab.tail42.ts.net").unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let next = "00000000-0000-4000-8000-000000000002";
+        assert_eq!(profile_id(&url, None, None).unwrap(), None);
+        let saved = store_id(&url, None, id).unwrap();
+        assert_eq!(store_id(&url, None, id).unwrap(), saved);
+        assert_ne!(store_id(&url, None, next).unwrap(), saved);
+        assert_ne!(store_id(&other, None, id).unwrap(), saved);
+        assert_ne!(store_id(&url, Some(&[0; 32]), id).unwrap(), saved);
+        assert!(store_id(&url, None, "invalid").is_err());
+    }
+
+    #[test]
     fn profiles_separate_users_hosts_and_certificates() {
         let url = destination("https://studio.example:7701").unwrap();
         let second = destination("https://studio.example:7702").unwrap();
         let id = "00000000-0000-4000-8000-000000000001";
         let other = "00000000-0000-4000-8000-000000000002";
-        let a = store_id(&url, &[1; 32], id).unwrap();
-        assert_eq!(store_id(&url, &[1; 32], id).unwrap(), a);
-        assert_ne!(store_id(&second, &[1; 32], id).unwrap(), a);
-        assert_ne!(store_id(&url, &[2; 32], id).unwrap(), a);
-        assert_ne!(store_id(&url, &[1; 32], other).unwrap(), a);
-        assert_eq!(profile_id(&url, &[1; 32], None).unwrap(), None);
-        assert!(store_id(&url, &[1; 32], "").is_err());
+        let a = store_id(&url, Some(&[1; 32]), id).unwrap();
+        assert_eq!(store_id(&url, Some(&[1; 32]), id).unwrap(), a);
+        assert_ne!(store_id(&second, Some(&[1; 32]), id).unwrap(), a);
+        assert_ne!(store_id(&url, Some(&[2; 32]), id).unwrap(), a);
+        assert_ne!(store_id(&url, Some(&[1; 32]), other).unwrap(), a);
+        assert_eq!(profile_id(&url, Some(&[1; 32]), None).unwrap(), None);
+        assert!(store_id(&url, Some(&[1; 32]), "").is_err());
     }
 
     #[test]
@@ -345,7 +372,7 @@ mod tests {
         let second = "00000000-0000-4000-8000-000000000002";
         let resolve = |origin, pin, profile| {
             let url = destination(origin).unwrap();
-            profile_id(&url, &[pin; 32], profile).map(|id| id.map(uuid::Uuid::from_bytes))
+            profile_id(&url, Some(&[pin; 32]), profile).map(|id| id.map(uuid::Uuid::from_bytes))
         };
         assert_eq!(resolve(origin, 1, None).unwrap(), None);
         if !objc2::available!(macos = 14.0) {

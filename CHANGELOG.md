@@ -7,6 +7,11 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.4
+
+- **Remember sign-in over Tailscale Serve.** In **Settings → Remote computers**, enter the other Mac’s Tailscale HTTPS name and choose **Open in Otto… → Remember sign-in and open**. On macOS 14 or later, Otto saves the address and reuses an isolated profile until you sign out or the remote session expires.
+- **Keep a visit private.** Choose **Open privately** for a one-time session. For a saved computer, **Remembered profile…** lets you open privately or forget the sign-in while keeping the address.
+
 #### 0.8.6-rc.3
 
 - **Set MCP Code Mode once for all workspaces.** Under **MCP → Tools → Tool access**, turn on **Use Code Mode (v2) by default in all workspaces**. Otto remembers the choice after restart and applies it to new sessions in existing and future workspaces. Earlier workspace choices stay in place. Select **Use default** to have a workspace follow the shared setting again.

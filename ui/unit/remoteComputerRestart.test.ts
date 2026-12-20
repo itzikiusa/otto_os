@@ -39,7 +39,7 @@ test('saved profile preferences survive fresh readers, failed removal and change
   const prefs = fileStore(join(dir, 'preferences.json'));
   const markers = fileStore(join(dir, 'markers.json'));
   const source = new URL('../src/modules/settings/RemoteComputers.svelte', import.meta.url);
-  const handlers = ['store', 'saveLabels', 'currentEntries', 'openPaired', 'forget'];
+  const handlers = ['store', 'saveLabels', 'currentEntries', 'openPaired', 'openWindow', 'forget'];
   const calls: string[] = [];
   const body = {};
   const document = { body, activeElement: body };

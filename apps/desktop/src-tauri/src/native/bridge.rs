@@ -580,7 +580,13 @@ async fn dispatch(
             Ok(Value::Null)
         }
         "open_tailscale_otto" => {
-            crate::remote_otto::open_tailscale_otto(app, webview, arg(&args, "origin")?).await?;
+            crate::remote_otto::open_tailscale_otto(
+                app,
+                webview,
+                arg(&args, "origin")?,
+                arg(&args, "profile")?,
+            )
+            .await?;
             Ok(Value::Null)
         }
         "check_tailscale_dns" => {

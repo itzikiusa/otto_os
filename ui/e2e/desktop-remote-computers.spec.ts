@@ -934,3 +934,55 @@ test('Tailscale IP pairing needs no DNS and keeps the host fingerprint and port'
   await dialog.getByRole('button', { name: 'Pair and open' }).click();
   await expect.poll(() => commands).toEqual([{ command: 'open_remote_otto', args: { origin, fingerprint, profile: null } }]);
 });
+
+test('Tailscale Serve remembers sign-in across reload, opens privately and forgets the profile', async ({ page }, info) => {
+  const origin = 'https://studio.tail42.ts.net';
+  await taskTheme(page);
+  const calls: { command: string; args: { origin: string; profile?: string } }[] = [];
+  await page.exposeFunction('fixtureOpen', (command: string, args: typeof calls[number]['args']) => {
+    calls.push({ command, args });
+    return calls.length > 1;
+  });
+  await installPairingFixture(page);
+  await page.goto('/#/settings/remote-computers');
+  const address = page.getByLabel('Otto address', { exact: true });
+  const dialog = page.getByRole('dialog');
+  const row = page.getByRole('listitem').filter({ hasText: origin });
+  const options = row.getByRole('button', { name: 'Remembered profile for ' + origin });
+  await address.fill(origin);
+  for (const attempt of [1, 2]) {
+    await address.press('Enter');
+    await expect(dialog).toContainText(origin);
+    await expectFullyInViewport(page, dialog);
+    if (attempt === 1) await dialog.screenshot({ path: info.outputPath('serve-options.png'), animations: 'disabled' });
+    await dialog.getByRole('button', { name: 'Remember sign-in and open' }).click();
+    if (attempt === 1) {
+      await expect(page.locator('#remote-error')).toContainText('Certificate mismatch');
+      await expect(row).toHaveCount(0);
+    }
+  }
+  await expect(options).toBeVisible();
+  const profile = calls[1].args.profile;
+  expect(profile).toMatch(/^[0-9a-f-]{36}$/);
+  expect(profile).not.toBe(calls[0].args.profile);
+  const open = { command: 'open_tailscale_otto', args: { origin, profile } };
+  expect(calls[1]).toEqual(open);
+  await page.reload();
+  await row.getByRole('button', { name: origin, exact: true }).click();
+  await expect.poll(() => calls.at(2)).toEqual(open);
+  await options.click();
+  await dialog.getByRole('button', { name: 'Open privately' }).click();
+  await expect.poll(() => calls.at(3)).toEqual({ command: 'open_tailscale_otto', args: { origin } });
+  await expect(options).toBeEnabled();
+  await expectNoHorizontalOverflow(page);
+  await row.screenshot({ path: info.outputPath('serve-remembered.png'), animations: 'disabled' });
+  await options.click();
+  await dialog.getByRole('button', { name: 'Forget profile…' }).click();
+  await dialog.getByRole('button', { name: 'Forget profile', exact: true }).click();
+  await expect(row.getByRole('status')).toContainText('Profile forgotten');
+  expect(calls[4]).toEqual({ command: 'forget_remote_profile', args: { origin, fingerprint: null, profile } });
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Remembered profile for ' + origin })).toHaveCount(0);
+  await row.getByRole('button', { name: 'Open in Otto…' }).click();
+  await expect(dialog.getByRole('button', { name: 'Open privately' })).toBeVisible();
+});

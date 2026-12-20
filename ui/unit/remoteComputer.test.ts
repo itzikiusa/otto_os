@@ -139,3 +139,22 @@ test('direct IP discovery works with DNS disabled and filters offline and non-Ma
     { ...mac, online: false, ips: ['100.65.1.2'] },
   ] }, here), [{ name: 'studio', origin: 'https://100.64.0.1:7701' }]);
 });
+
+test('Serve remembers only explicit profiles for canonical HTTPS names and never replaces a pin', () => {
+  const origin = 'https://studio.tail42.ts.net';
+  const profile = '35a12731-c7b5-48e5-819f-47cab67b2eee';
+  const remembered = { origin, fingerprint: null, profile };
+  const pin = { origin, fingerprint: 'ab'.repeat(32) };
+  const read = (...entries: unknown[]) => savedComputers(JSON.stringify(entries), here);
+  assert.deepEqual(savedComputers(serializeComputers([remembered]), here), [remembered]);
+  assert.deepEqual(read({ origin, serve: true, profile }), [remembered]);
+  assert.deepEqual(read({ origin, profile }, { origin, serve: true, profile: 'invalid' }), []);
+  assert.deepEqual(read({ ...remembered, serve: true, fingerprint: 'broken' }), []);
+  for (const host of ['https://studio.example', origin + ':7701', origin + '/']) {
+    assert.deepEqual(read({ origin: host, serve: true, profile }), []);
+  }
+  const serve = { origin, serve: true, profile };
+  assert.deepEqual(read(serve, origin), [remembered]);
+  assert.deepEqual(read(pin, serve), [pin]);
+  assert.deepEqual(read(serve, pin), [pin]);
+});
