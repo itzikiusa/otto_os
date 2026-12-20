@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::local_history::LocalHistoryStore;
 
+pub(crate) mod mockups;
+
 /// Largest scratch file read or written through these routes (UTF-8 bytes).
 pub const MAX_FILE_BYTES: usize = 5 * 1024 * 1024;
 /// Files listed at most (the IDE tree has no such cap).
@@ -325,7 +327,7 @@ fn file_meta(root: &Path, path: &Path, meta: &std::fs::Metadata) -> ScratchFile 
 
 /// Every non-hidden file under `root` (dot files and dot dirs are skipped).
 #[allow(clippy::disallowed_methods)] // only called inside spawn_blocking
-fn walk(root: &Path) -> Vec<ScratchFile> {
+fn walk(root: &Path, include: impl Fn(&Path) -> bool, limit: usize) -> Vec<ScratchFile> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -339,11 +341,11 @@ fn walk(root: &Path) -> Vec<ScratchFile> {
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() {
                 stack.push(e.path());
-            } else if ft.is_file() {
+            } else if ft.is_file() && include(&e.path()) {
                 if let Ok(meta) = e.metadata() {
                     out.push(file_meta(root, &e.path(), &meta));
                 }
-                if out.len() >= MAX_LIST {
+                if out.len() >= limit {
                     return out;
                 }
             }
@@ -356,7 +358,7 @@ fn walk(root: &Path) -> Vec<ScratchFile> {
 /// (case-insensitive) when one is given.
 pub async fn list(root: &Path, query: Option<&str>) -> Result<Vec<ScratchFile>> {
     let r = root.to_path_buf();
-    let mut files = tokio::task::spawn_blocking(move || walk(&r))
+    let mut files = tokio::task::spawn_blocking(move || walk(&r, |_| true, MAX_LIST))
         .await
         .map_err(|e| Error::Internal(format!("list scratches: {e}")))?;
     if let Some(q) = query

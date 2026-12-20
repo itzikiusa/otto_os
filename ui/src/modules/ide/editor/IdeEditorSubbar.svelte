@@ -12,6 +12,7 @@
   import { IDE_LSP_LINK_EVENT, retryLspNow, type IdeLspLinkDetail } from '../../../lib/components/cm-ide-lsp-reconnect';
   import { IDE_PREFS_EVENT, readIdePreferences } from '../../../lib/components/cm-ide-prefs';
   import { downloadText } from '../../../lib/components/exporters';
+  import { scratchMockupPath } from '../mockups/openMockup';
   import Icon, { type IconName } from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
@@ -353,7 +354,9 @@
       {/if}
     {/if}
     {#if sdkLabel}<Badge variant="outline" tone="info" label={sdkLabel} />{/if}
-    {#if activeTab.binary}
+    {#if /\.zip$/i.test(activeTab.path) && scratchMockupPath(activeTab.path)}
+      <button type="button" class="crumb-action-btn" onclick={() => void import('../../../lib/scratches/saveMockup').then(m => m.downloadMockup(scratchMockupPath(activeTab.path)))} title="Download original ZIP"><Icon name="download" size={12} /><span>Download ZIP</span></button>
+    {:else if activeTab.binary}
       <Badge variant="outline" tone="warn" label="Binary or not UTF-8 text" title="Otto shows UTF-8 text only. This file has bytes that aren’t UTF-8 text, so it is read-only and may look blank or garbled." testid="ide-binary-badge" />
       {#if canOpenDefaultApp}
         <button type="button" class="crumb-action-btn" onclick={() => void openInDefaultApp()} title="Open file in system default application"><Icon name="external" size={12} /><span>Open app</span></button>

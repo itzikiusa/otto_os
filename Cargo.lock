@@ -4669,6 +4669,7 @@ dependencies = [
  "tracing",
  "uuid",
  "zeromq",
+ "zip",
  "zstd",
 ]
 

@@ -7,6 +7,7 @@
   import type { FilePreviewMode } from '../../../lib/components/filePreviewKind';
   import { ide } from '../ideStore.svelte';
   import { idePreviewMode } from './idePreviewMode.svelte';
+  import { scratchMockupPath, showMockups } from '../mockups/openMockup';
 
   const BUTTONS: Record<FilePreviewMode, { icon: IconName; label: string }> = {
     source: { icon: 'editorLines', label: 'Editor' },
@@ -15,6 +16,7 @@
   };
 
   const path = $derived(ide.activePath);
+  const review = $derived(scratchMockupPath(path));
   const modes = $derived(idePreviewMode.available(path));
   const current = $derived(idePreviewMode.modeFor(path));
 </script>
@@ -34,6 +36,11 @@
       </button>
     {/each}
   </div>
+{/if}
+{#if review}
+  <button type="button" class="icon-btn" aria-label="Full preview" title="Full preview and comments" onclick={() => showMockups(review)} data-testid="scratch-full-preview">
+    <Icon name="maximize" size={14} />
+  </button>
 {/if}
 
 <style>

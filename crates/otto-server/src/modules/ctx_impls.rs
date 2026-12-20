@@ -93,6 +93,9 @@ impl otto_simulators::SimulatorsCtx for ServerCtx {
 }
 
 impl otto_ide::IdeCtx for ServerCtx {
+    fn scratches_home(&self) -> std::path::PathBuf {
+        self.scratches_home.clone()
+    }
     fn ide(&self) -> &Arc<otto_ide::IdeEngine> {
         &self.ide
     }

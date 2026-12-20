@@ -72,6 +72,9 @@ pub trait IdeCtx: Send + Sync + 'static {
     fn pool(&self) -> DbPool;
     fn secrets(&self) -> &Arc<dyn SecretStore>;
     fn data_dir(&self) -> &Path;
+    fn scratches_home(&self) -> PathBuf {
+        self.data_dir().join("scratches")
+    }
     fn roles(&self) -> &Arc<dyn RoleChecker>;
     fn security_scan_busy(&self) -> BoxFuture<'_, bool> {
         Box::pin(async { false })
@@ -144,6 +147,9 @@ impl IdeCtx for Arc<dyn IdeCtx> {
     }
     fn data_dir(&self) -> &Path {
         (**self).data_dir()
+    }
+    fn scratches_home(&self) -> PathBuf {
+        (**self).scratches_home()
     }
     fn roles(&self) -> &Arc<dyn RoleChecker> {
         (**self).roles()

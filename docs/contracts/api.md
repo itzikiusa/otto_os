@@ -7818,6 +7818,42 @@ MCP (`ottod mcp-tools`): `workbench_list` and `workbench_get` (read-only) and
 `workbench_write` (MUTATING, Agents Edit; `language` adds an extension when
 `path` has none) call these routes with the session owner's token.
 
+### Scratch mockups
+
+The authenticated caller owns both the files and the comments. Paths use
+the same relative notation as Scratches. A review link contains a page path
+and optional fragment, carries no credentials and grants no access.
+
+| Method & path | Auth | Request | Response |
+|---|---|---|---|
+| GET /scratches/mockups | Agents:View | — | `{files: ScratchFile[], open: Record<string,number>, truncated: boolean}` for HTML and ZIP files in Scratches, newest first, up to 2,000. Open comment counts are keyed by page path. |
+| POST /scratches/mockups/import | Agents:Edit | `?name=` and a raw HTML or ZIP body | `ScratchMockup`. Creates **one file** under `Mockups/`, suffixing duplicate names. The archive is never extracted to disk. |
+| POST /scratches/mockups/copy | Agents:Edit, human | `{target: IdeTargetSpec, path, folder: boolean}` | `ScratchMockup`. Copy an HTML page, ZIP or a design folder from an authorized local IDE project. Folders are packed into one ZIP. Hidden files, links, dependencies in node_modules and unsupported assets are excluded. The original is left in place. |
+| GET /scratches/mockups/manifest | Agents:View | `?path=` | `ScratchMockup` for an existing HTML or ZIP scratch. |
+| GET /scratches/mockups/asset | Agents:View | `?path=&entry=` or `?path=&original=true` | One member, a standalone page or the original file as an uncacheable binary download. Files outside the supported types and symlinks are refused. |
+| GET /scratches/mockups/comments | Agents:View | `?path=` | `ScratchComment[]` for the entire file, in creation order. |
+| POST /scratches/mockups/comments | Agents:Edit | `{path, entry?, body, fragment?, pin?}` | The saved `ScratchComment`. Each file holds up to 500 comments. |
+| PUT /scratches/mockups/comments/{id} | Agents:Edit | `{resolved: boolean}` | The updated `ScratchComment`, or 404 if the caller does not own it. |
+
+`ScratchMockup = {path, entry, pages: string[], assets: string[], skipped: number}`.
+The path names the single scratch. Entries are paths inside the ZIP. A
+standalone HTML page uses the empty string as its only entry. The default
+entry prefers the shallowest index page.
+
+`ScratchComment = {id, path, entry, body, fragment, pin, created_at, resolved}`.
+Comments are plain text (1–4,000 characters), scoped to the user and the
+relative file and entry. A fragment is an optional page anchor (up to 500
+characters, default empty). A pin is null or `{x, y, label}` with fractions
+of the rendered document from 0 to 1 and up to 200 characters of context.
+The timestamp is RFC 3339. Comments are stored separately from the HTML.
+
+The import limit is 32 MiB compressed, 64 MiB of uncompressed data,
+1,000 entries, 5 MiB per HTML page and 12 MiB per other asset. At least
+one UTF-8 HTML page is required. Hidden files, macOS metadata and files
+outside the web formats are omitted from preview. Unsafe paths, links, conflicting
+names, corrupt archives and size violations abort the import before it
+becomes visible. A ZIP retains its internal folders, including an enclosing folder.
+
 ## Application telemetry and profiling
 
 Application telemetry is distinct from coding-agent usage. All `/api/v1/telemetry/*`

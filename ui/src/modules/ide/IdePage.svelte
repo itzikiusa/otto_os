@@ -36,22 +36,19 @@
   import type { IdeDiagnostic } from './store/ideTypes';
   import IdeWorkspaceSwitcher from './shell/IdeWorkspaceSwitcher.svelte';
   import { loadScratchesRoot, newScratchFile, openScratches } from './shell/ideScratches.svelte';
+  import { mockupLocation, closeMockups } from './mockups/openMockup';
   import IdeHeaderActions from './shell/IdeHeaderActions.svelte';
   import { IDE_TYPING_SELECTOR, idePhoneChrome } from './editor/idePhoneChrome.svelte';
   import { EXPLORER_VIEW_LABEL, ideLayout, paneAfterFileOpen, STACK_MAX_H, type IdeStackPane } from './shell/ideLayout.svelte';
   import { ideTabRestore } from './shell/ideProjectHelpers';
-  import {
-    handleIdeChord,
-    handleIdeWindowKeyDown,
-    promptIdeGoToLine,
-    readQuickSchemePrefs,
-  } from './shell/ideShellCommands';
+  import { handleIdeChord, handleIdeWindowKeyDown, promptIdeGoToLine, readQuickSchemePrefs } from './shell/ideShellCommands';
   import { ideAgent } from './store/ideAgentController.svelte';
   import { attachDialog } from './debug/ideAttachState.svelte';
 
   const loadShellMenus = () => import('./shell/ideShellMenus');
 
   const ReviewTaskRoute = lazyComponent(() => import('./security/ReviewTaskRoute.svelte'));
+  const MockupHost = lazyComponent(() => import('./mockups/MockupHost.svelte'));
   const IdeSecurityPageLazy = lazyComponent(() => import('./security/IdeSecurityPage.svelte'));
   // Load the editor with the explorer only on open, keeping both mounted on resize.
   const IdeEditorAreaLazy = lazyComponent(() => import('./IdeEditorArea.svelte'));
@@ -372,7 +369,7 @@
     if (!rawQuery || rawQuery === lastHandledQuery) return;
     lastHandledQuery = rawQuery;
     const params = new URLSearchParams(rawQuery);
-    if (params.get('view') === 'security') return;
+    if (params.get('view') === 'security' || params.get('scratches') === 'mockups') return;
     const collabId = params.get('collab');
     const token = params.get('token');
     const guestName = params.get('name') || 'Teammate';
@@ -703,6 +700,9 @@
     />
   {/if}
 
+  {#if !ide.collabIsGuest && mockupLocation()}
+    <LazyMount lazy={MockupHost} what="mockup preview" onerror={closeMockups} />
+  {/if}
   {#if ide.settingsOpen}
     <LazyMount lazy={IdeSettingsModalLazy} what="IDE settings" quiet onerror={() => (ide.settingsOpen = false)} />
   {/if}

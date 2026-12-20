@@ -31,6 +31,7 @@ const report = `<!doctype html>
 export async function setupFileThread(page: Page, workspaceId: string, phone: boolean, preface = ''): Promise<void> {
   const id = 'older-files-thread';
   await page.addInitScript((small) => {
+    if (window !== window.top) return;
     localStorage.setItem('otto_scheme', small ? 'dark' : 'light');
     localStorage.setItem('otto_direction', small ? 'rtl' : 'ltr');
     localStorage.setItem('otto_right_open', '1');

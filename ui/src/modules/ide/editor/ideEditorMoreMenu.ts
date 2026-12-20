@@ -7,6 +7,8 @@ import { ide, type IdeOpenTab } from '../ideStore.svelte';
 import { flushAutoLocalHistorySnapshot, toggleFormatOnSave } from './ideEditorStoreBridge.svelte';
 import { isCppHeaderOrSourcePath } from './ideHeaderSwitch';
 import { ideEditorActionsFor } from './ideStatusModel';
+import { auth } from '../../../lib/stores/auth.svelte';
+import { onScratches } from '../shell/ideScratches.svelte';
 
 export interface IdeEditorMoreCtx {
   tab: IdeOpenTab;
@@ -84,6 +86,10 @@ function sendToItems(tab: IdeOpenTab, onsendsession: () => void): MenuItem[] {
   const empty = !tab.content.trim();
   const send = () => import('../filetools/send/sendTo');
   return [
+    ...(!onScratches() && auth.can('agents', 'edit') && /\.html?$/i.test(tab.path) && !tab.binary && !tab.truncated ? [{
+      label: 'Scratches — save mockup', icon: 'gallery' as const, disabled: empty,
+      action: () => void import('../../../lib/scratches/saveMockup').then(m => m.saveMockup({ target: ide.targetPayload, path: tab.path, folder: false }, tab.content)),
+    }] : []),
     { label: 'Database — Run on…', icon: 'db', disabled: empty, title: 'Opens the DB Explorer’s Run on… sheet; nothing runs yet', action: () => void send().then((m) => m.sendToDatabase(ctx)) },
     { label: /^\s*curl\s/.test(tab.content) ? 'API client — import curl' : 'API client — new request', icon: 'send', disabled: empty, action: () => void send().then((m) => m.sendToApiClient(ctx)) },
     { label: 'Terminal / agent session…', icon: 'terminal', disabled: empty, title: 'Pastes into a live session; never executed', action: onsendsession },
