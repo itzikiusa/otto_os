@@ -31,6 +31,38 @@ use std::sync::{Mutex, OnceLock};
 use otto_core::mcp_budgets::{CLIENT_TOOL_TIMEOUT_SECS, USER_SERVER_TOOL_TIMEOUT_SECS};
 use serde_json::{json, Map, Value};
 
+/// Attached sessions inherit this default unless the workspace has an explicit
+/// boolean in the original per-workspace setting. Missing defaults stay classic.
+pub const CODE_MODE_DEFAULT_KEY: &str = "mcp_code_mode";
+
+pub fn code_mode_key(workspace_id: &str) -> String {
+    format!("{CODE_MODE_DEFAULT_KEY}.{workspace_id}")
+}
+
+pub async fn code_mode_default(settings: &otto_state::SettingsRepo) -> otto_core::Result<bool> {
+    Ok(settings
+        .get(CODE_MODE_DEFAULT_KEY)
+        .await?
+        .is_some_and(|v| v == true))
+}
+
+/// Return both the effective mode and the optional workspace override so the
+/// control plane reports exactly what the launcher will use.
+pub async fn session_code_mode(
+    settings: &otto_state::SettingsRepo,
+    workspace_id: &str,
+) -> otto_core::Result<(bool, Option<bool>)> {
+    let local = settings
+        .get(&code_mode_key(workspace_id))
+        .await?
+        .and_then(|v| v.as_bool());
+    let effective = match local {
+        Some(mode) => mode,
+        None => code_mode_default(settings).await?,
+    };
+    Ok((effective, local))
+}
+
 /// Session launches hold a read guard from native configuration lookup through
 /// live insertion. Governance activation holds the write guard through cleanup
 /// and policy commit, so no pending launcher can resurrect retired credentials.

@@ -92,23 +92,26 @@ pub async fn get_session_attach(
     Path(wid): Path<Id>,
 ) -> ApiResult<Json<Value>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
-    let value = SettingsRepo::new(ctx.pool.clone())
-        .get(otto_state::OTTO_MCP_ENABLED_KEY)
-        .await?;
-    let code_mode = SettingsRepo::new(ctx.pool.clone())
-        .get(&format!("mcp_code_mode.{wid}"))
-        .await?;
+    session_attach_status(&SettingsRepo::new(ctx.pool.clone()), &wid).await
+}
+
+async fn session_attach_status(settings: &SettingsRepo, wid: &str) -> ApiResult<Json<Value>> {
+    let value = settings.get(otto_state::OTTO_MCP_ENABLED_KEY).await?;
+    let (mode, local) = otto_sessions::mcp::session_code_mode(settings, wid).await?;
     Ok(Json(json!({
-        "code_mode":code_mode.is_some_and(|v|v==true),
         "workspace_id": wid,
-        "attached": otto_state::otto_mcp_enabled_for(value.as_ref(), &wid),
+        "attached": otto_state::otto_mcp_enabled_for(value.as_ref(), wid),
+        "code_mode": mode,
+        "code_mode_override": local,
     })))
 }
 
 #[derive(Deserialize)]
 pub struct SessionAttachReq {
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     pub code_mode: Option<bool>,
+    #[serde(default)]
+    pub inherit_code_mode: bool,
 }
 
 /// `PATCH /api/v1/workspaces/{wid}/mcp/session-attach` — persist a workspace
@@ -124,37 +127,48 @@ pub async fn set_session_attach(
     require_mcp_admin(&ctx, &user).await?;
 
     let settings = SettingsRepo::new(ctx.pool.clone());
-    let key = format!("mcp_code_mode.{wid}");
-    if req.code_mode.is_some() && !crate::ui_bridge::is_human(&auth) {
-        return Err(Error::Forbidden("Only a person may change Code Mode".into()).into());
+    let mut changes = Map::new();
+    if req.code_mode.is_some() || req.inherit_code_mode {
+        crate::auth::require_human(&auth)?;
+        if req.code_mode.is_some() && req.inherit_code_mode {
+            return Err(Error::Invalid("Choose a mode or inherit the default".into()).into());
+        }
+        // A JSON null clears the override. Commit it together with any
+        // attachment change, without rewriting attachment on mode-only saves.
+        changes.insert(
+            otto_sessions::mcp::code_mode_key(&wid),
+            json!(req.code_mode),
+        );
     }
-    let current = settings.get(otto_state::OTTO_MCP_ENABLED_KEY).await?;
-    let all_ids: Vec<String> = WorkspacesRepo::new(ctx.pool.clone())
-        .list_all()
-        .await?
-        .into_iter()
-        .map(|workspace| workspace.id)
-        .collect();
-    let next = next_otto_mcp_enabled(current.as_ref(), &wid, req.enabled, &all_ids);
-    settings
-        .put(otto_state::OTTO_MCP_ENABLED_KEY, &next)
-        .await?;
-    if let Some(mode) = req.code_mode {
-        settings.put(&key, &json!(mode)).await?;
+    if let Some(enabled) = req.enabled {
+        let current = settings.get(otto_state::OTTO_MCP_ENABLED_KEY).await?;
+        let all_ids: Vec<String> = WorkspacesRepo::new(ctx.pool.clone())
+            .list_all()
+            .await?
+            .into_iter()
+            .map(|workspace| workspace.id)
+            .collect();
+        let next = next_otto_mcp_enabled(current.as_ref(), &wid, enabled, &all_ids);
+        changes.insert(otto_state::OTTO_MCP_ENABLED_KEY.into(), next);
     }
-    let mode = settings.get(&key).await?.is_some_and(|v| v == true);
+    if changes.is_empty() {
+        return Err(Error::Invalid("Missing attachment or mode change".into()).into());
+    }
+    settings.put_many(&changes).await?;
+    let status = session_attach_status(&settings, &wid).await?;
     ctx.audit(NewAuditEntry {
         user_id: Some(user.id.clone()),
         action: "mcp.session_attach.toggle".into(),
-        target: Some(wid.clone()),
-        detail: Some(json!({ "enabled": req.enabled,"code_mode":mode })),
+        target: Some(wid),
+        detail: Some(json!({
+            "enabled": status["attached"],
+            "code_mode": status["code_mode"],
+            "code_mode_override": status["code_mode_override"],
+        })),
         ip: None,
     })
     .await;
-    Ok(Json(json!({
-        "workspace_id": wid,
-        "attached": otto_state::otto_mcp_enabled_for(Some(&next), &wid),"code_mode":mode,
-    })))
+    Ok(status)
 }
 
 /// Convert the session-attach setting to its per-workspace map form while

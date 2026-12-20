@@ -1925,12 +1925,9 @@ impl SessionManager {
         let mut env = otto_tools_env(session, &token, &self.ingest_base);
         // Captured once at spawn. A workspace change never switches an active client.
         let code_mode = match &self.settings {
-            Some(settings) => settings
-                .get(&format!("mcp_code_mode.{}", session.workspace_id))
+            Some(settings) => crate::mcp::session_code_mode(settings, &session.workspace_id)
                 .await
-                .ok()
-                .flatten()
-                .is_some_and(|v| v == true),
+                .is_ok_and(|(mode, _)| mode),
             None => false,
         };
         env.insert(

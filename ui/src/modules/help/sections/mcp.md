@@ -52,6 +52,7 @@ For scripted clients, reconnect the transport, then request a fresh tool list be
 
 Use **All** or **None** to change the entire catalog. With a search active, only matching tools change. Expand a category to change its tools together. Check the number of writes in the confirmation before applying. Approval rules and token permissions stay as configured.
 
+- **Use Code Mode (v2) by default in all workspaces** — saves the mode for new sessions across restarts. Existing workspace overrides stay in effect. Choose **Use default** under **Tool mode for this workspace** to follow the shared setting again.
 - **Give sessions Otto's read-only tools** — per workspace, gives new agent sessions Otto's tool server (`ottod mcp-tools`). Otto's sessions also get every catalog tool you enabled that the session server doesn't already serve natively (for example `otto_create_pr`), through the same gate.
 - **Let external clients use these tools** — serves the enabled `otto.*` tools over stdio (`ottod mcp-server`) or HTTP (`/api/v1/mcp/http`). Off by default.
 - **Otto tools** — the catalog, one row per feature category (Workflows, Git, Issues, Swarm, Vault, Sessions, AWS, Kubernetes, API client, Scheduled tasks and more), collapsed until you open it or search. Each tool says its state in words — Off · Allowed · Asks first · Runs without asking — and its first sentence; **Details** shows the rest. A category's ⋯ has **Turn all on** / **Turn all off**. The header counts the tools that are on and how many of them can change things.

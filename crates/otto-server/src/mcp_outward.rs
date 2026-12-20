@@ -1614,6 +1614,8 @@ pub async fn otto_server_status(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Value>> {
     let mut value = settings::status(&ctx.pool, &user.id).await?;
+    value["code_mode_default"] =
+        json!(otto_sessions::mcp::code_mode_default(&SettingsRepo::new(ctx.pool.clone())).await?);
     value["code_native"] = native::status(&ctx.pool).await?;
     value["code_apis"] = Value::Array(REST.status(&ctx.pool).await);
     Ok(Json(value))
@@ -1729,6 +1731,7 @@ pub async fn record_tool_call(
 
 #[derive(Deserialize)]
 pub struct OttoServerConfigReq {
+    pub code_mode_default: Option<bool>,
     pub code_apis: Option<Vec<String>>,
     pub code_native: Option<Vec<String>>,
     pub enabled: Option<bool>,
@@ -1758,6 +1761,9 @@ pub async fn otto_server_config(
     CurrentAuthContext(auth): CurrentAuthContext,
     Json(req): Json<OttoServerConfigReq>,
 ) -> ApiResult<Json<Value>> {
+    if req.code_mode_default.is_some() {
+        crate::auth::require_human(&auth)?;
+    }
     // Auto-approving tools is a person's decision (never an agent session's own).
     if req.approval_exempt_tools.is_some() {
         crate::mcp_auto_approve::require_human(&auth).map_err(ApiError)?;
@@ -1864,6 +1870,19 @@ pub async fn otto_server_config(
             })
             .await;
         }
+    }
+    if let Some(mode) = req.code_mode_default {
+        settings
+            .put(otto_sessions::mcp::CODE_MODE_DEFAULT_KEY, &json!(mode))
+            .await?;
+        ctx.audit(otto_state::NewAuditEntry {
+            user_id: Some(user.id.clone()),
+            action: "mcp.code_mode.default".into(),
+            target: None,
+            detail: Some(json!({ "code_mode_default": mode })),
+            ip: None,
+        })
+        .await;
     }
     let mut minted: Option<String> = None;
     if req.rotate_token {

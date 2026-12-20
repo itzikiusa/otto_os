@@ -28,6 +28,7 @@
     McpOttoServerStatus,
     McpOttoToolInfo,
     McpSessionAttach,
+    UpdateMcpSessionAttachReq,
   } from '../../lib/api/types';
 
   interface Props {
@@ -59,6 +60,12 @@
   let attachGeneration = 0;
   let attachError = $state<string | null>(null);
   const attachState = $derived(attachView(wsId, attach, attachError));
+  // A global save refreshes status only. Follow it immediately for inheriting
+  // workspaces and retain the effective value reported by older daemons.
+  const sessionMode = $derived(attach?.code_mode_override === null
+    ? status?.code_mode_default : attach?.code_mode);
+  const workspaceMode = $derived(attach?.code_mode_override == null
+    ? 'inherit' : attach.code_mode_override ? 'code' : 'classic');
   let gatewayTools = $state.raw<McpGatewayToolRow[]>([]);
   let gatewayLoading = $state(false);
   let gatewayError = $state<string | null>(null);
@@ -152,6 +159,12 @@
     if (!(await patch({ enabled: !(status?.enabled ?? false) }))) input.checked = status?.enabled ?? false;
   }
 
+  async function toggleDefault(input: HTMLInputElement): Promise<void> {
+    if (!(await patch({ code_mode_default: input.checked }))) {
+      input.checked = !!status?.code_mode_default;
+    }
+  }
+
   async function loadAttach(id: string): Promise<void> {
     const generation = ++attachGeneration;
     attach = null;
@@ -164,26 +177,26 @@
     }
   }
 
-  async function updateAttach(enabled: boolean, input: HTMLInputElement, code_mode?: boolean): Promise<void> {
+  async function updateAttach(change: UpdateMcpSessionAttachReq, input: HTMLInputElement | HTMLSelectElement): Promise<void> {
     const id = wsId;
     if (!id || !attach || attachBusy) return;
-    const reported = code_mode === undefined ? attach.attached : !!attach.code_mode; // the box goes back to it if the save fails
+    const reported = attach;
     const generation = ++attachGeneration;
     attachBusy = true;
     attachError = null;
     try {
-      const next = await mcpCpExtraApi.setSessionAttach(id, { enabled, code_mode });
+      const next = await mcpCpExtraApi.setSessionAttach(id, change);
       if (wsId !== id || generation !== attachGeneration) return;
       attach = next;
       toasts.success(
-        code_mode === undefined ? (enabled ? 'Attached to sessions' : 'Detached from sessions')
-          : (code_mode ? 'Code Mode enabled' : 'Classic tools enabled'),
+        change.enabled !== undefined ? (next.attached ? 'Attached to sessions' : 'Detached from sessions')
+          : (next.code_mode ? 'Code Mode enabled' : 'Classic tools enabled'),
         'Applies to sessions started from now on.',
       );
     } catch (e) {
       if (wsId !== id || generation !== attachGeneration) return;
-      // Put the box back: the daemon still has the old value.
-      input.checked = reported;
+      if ('checked' in input) input.checked = change.enabled !== undefined ? reported.attached : !!reported.code_mode;
+      else input.value = workspaceMode;
       toastError('Couldn’t update session tools', e);
     } finally {
       if (wsId === id && generation === attachGeneration) attachBusy = false;
@@ -248,10 +261,20 @@
     <summary data-testid="mcp-access-summary">
       Tool access
       {#if attachState === 'ready' && status}
-        <span class="muted small">{Number(!!attach?.attached) + Number(status.enabled)} of 2 on{attach?.code_mode ? ' · Code Mode' : ''}</span>
+        <span class="muted small">{attach?.attached ? (sessionMode ? 'Code Mode' : 'Classic') : 'Sessions off'} · External {status.enabled ? 'on' : 'off'}</span>
       {/if}
     </summary>
   <section class="hero">
+    {#if status?.code_mode_default !== undefined}
+      <label class="switchrow">
+        <input type="checkbox" data-testid="mcp-code-mode" checked={status.code_mode_default}
+          disabled={saving || !isMcpAdmin} onchange={e => void toggleDefault(e.currentTarget)} />
+        <span class="switchcopy">
+          <strong>Use Code Mode (v2) by default in all workspaces</strong>
+          <span class="muted small">New sessions get search and execute. Workspace overrides, permissions and approvals still apply.</span>
+        </span>
+      </label>
+    {/if}
     {#if attachState === 'error'}
       <LoadState what="the session-attach setting" variant="compact" error={attachError} empty onretry={() => wsId && void loadAttach(wsId)} />
     {:else if attachState === 'loading'}
@@ -264,18 +287,30 @@
           data-testid="mcp-session-attach"
           checked={attach.attached}
           disabled={attachBusy || !isMcpAdmin}
-          onchange={(event) => void updateAttach(event.currentTarget.checked, event.currentTarget)}
+          onchange={(event) => void updateAttach({ enabled: event.currentTarget.checked }, event.currentTarget)}
         />
         <span class="switchcopy">
-          <strong>Give sessions in {ws.current?.name ?? 'this workspace'} Otto’s {attach.code_mode ? 'Code Mode tools' : 'read-only tools'}</strong>
-          <span class="muted small">Sessions started from now on get them (ottod mcp-tools).</span>
+          <strong>Give sessions in {ws.current?.name ?? 'this workspace'} Otto’s {sessionMode ? 'Code Mode tools' : 'read-only tools'}</strong>
+          <span class="muted small">Changes apply when a session starts or restarts.</span>
         </span>
       </label>
-      {#if attach.code_mode !== undefined}
+      {#if status?.code_mode_default !== undefined && attach.code_mode_override !== undefined}
+        <label class="workspace-mode">
+          Tool mode for this workspace
+          <select class="input" value={workspaceMode}
+            disabled={attachBusy || !isMcpAdmin || !attach.attached}
+            onchange={e => void updateAttach(e.currentTarget.value === 'inherit'
+              ? { inherit_code_mode: true } : { code_mode: e.currentTarget.value === 'code' }, e.currentTarget)}>
+            <option value="inherit">Use default ({status.code_mode_default ? 'Code Mode' : 'Classic'})</option>
+            <option value="code">Code Mode (v2)</option>
+            <option value="classic">Classic (v1)</option>
+          </select>
+        </label>
+      {:else if status?.code_mode_default === undefined && attach.code_mode !== undefined}
         <label class="switchrow">
           <input type="checkbox" data-testid="mcp-code-mode" checked={attach.code_mode}
             disabled={attachBusy || !isMcpAdmin || !attach.attached}
-            onchange={e => void updateAttach(attach!.attached, e.currentTarget, e.currentTarget.checked)} />
+            onchange={e => void updateAttach({ enabled: attach!.attached, code_mode: e.currentTarget.checked }, e.currentTarget)} />
           <span class="switchcopy">
             <strong>Use Code Mode (v2) in new sessions</strong>
             <span class="muted small">Agents get search and execute. Tool permissions and approvals still apply to each call. Turn off for the classic v1 list.</span>
@@ -343,7 +378,7 @@
         </div>
       {/if}
     </div>
-    <p class="small" data-testid="mcp-builtin-tools">{builtInToolsLine(attachState, attach)}{#if attachState === 'ready' && attach?.attached && attach.code_mode} · New sessions receive <code>otto_search</code> and <code>otto_execute</code>.{:else} — Otto’s read-only tool server (<code>ottod mcp-tools</code>).{/if}</p>
+    <p class="small" data-testid="mcp-builtin-tools">{builtInToolsLine(attachState, attach)}{#if attachState === 'ready' && attach?.attached && sessionMode} · New sessions receive <code>otto_search</code> and <code>otto_execute</code>.{:else} — Otto’s read-only tool server (<code>ottod mcp-tools</code>).{/if}</p>
     {#if gatewayState === 'no-workspace'}
       <p class="muted small">Select a workspace to inspect its gateway tools.</p>
     {:else if gatewayState === 'error'}
@@ -374,7 +409,7 @@
     </button>
     {#if exposeOpen}
       {#if catalogRead}<McpConnectionHelp read={catalogRead} bind:open={helpOpen} bind:transport bind:symptom bind:client={observation} />{/if}
-      <ExposePanel groups={allGroups} {isMcpAdmin} />
+      <ExposePanel groups={allGroups} {isMcpAdmin} defaultCodeMode={status?.code_mode_default} />
     {/if}
   </div>
 </div>
@@ -409,6 +444,15 @@
     align-items: flex-start;
     gap: 10px;
   }
+  .workspace-mode {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--sp-3);
+    padding-inline-start: var(--sp-8);
+    font-size: var(--fs-s);
+  }
+  .workspace-mode select { width: auto; max-width: 100%; }
   .switchrow > input {
     margin-top: 2px;
   }
