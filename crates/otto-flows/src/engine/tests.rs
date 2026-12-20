@@ -3132,7 +3132,7 @@ async fn every_builtin_preset_completes_end_to_end_in_git_repo() {
                 json!({"summary": "verified", "verifications": verifications})
             }
         });
-        let (svc, _, fs) = setup(executor).await;
+        let (svc, mut events, fs) = setup(executor).await;
         let repo = fs.path().join("repo");
         fixture_repo(&repo).await;
         let req = StartThreadFlowReq {
@@ -3158,7 +3158,40 @@ async fn every_builtin_preset_completes_end_to_end_in_git_repo() {
             req.config_override.as_mut().unwrap()["explore_on_miss"] = json!(false);
         }
         let started = svc.start("w".into(), "u".into(), req).await.unwrap();
-        let done = until(&svc, &started.run.id, RunStatus::Completed).await;
+        // Watch committed transitions without polling the fixture's sole
+        // SQLite connection. Only the first completion of each step resets
+        // the stall deadline, so repeated metrics cannot hide a stuck flow.
+        let mut completed = std::collections::HashSet::new();
+        let stall = Duration::from_secs(10);
+        let mut deadline = tokio::time::Instant::now() + stall;
+        loop {
+            let event = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .unwrap_or_else(|_| panic!("preset {} stalled after {completed:?}", preset.id))
+                .expect("preset event stream interrupted");
+            let Event::ThreadFlowUpdated {
+                run_id,
+                kind,
+                payload,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            if run_id != started.run.id {
+                continue;
+            }
+            if kind == "run" && !matches!(payload["status"].as_str(), Some("queued" | "running")) {
+                break;
+            }
+            if kind == "step"
+                && payload["status"] == "completed"
+                && completed.insert(payload["step_key"].as_str().unwrap().to_owned())
+            {
+                deadline = tokio::time::Instant::now() + stall;
+            }
+        }
+        let done = svc.snapshot(&started.run.id).await.unwrap();
         assert_eq!(
             done.run.status,
             RunStatus::Completed,
