@@ -923,6 +923,7 @@ test('loadAll settles essentials without blocking on slow history or fetching SS
 });
 
 test('api_client_changed skips own echoes and avoids downloading unopened bodies on batch (perf A14)', async () => {
+  const clock = progressClock();
   const gets: string[] = [];
   const {v} = setup({
     get: async (url: string) => {
@@ -938,21 +939,23 @@ test('api_client_changed skips own echoes and avoids downloading unopened bodies
       return [];
     },
     patch: async () => ({...savedReq('r-own','https://own.test'),updated_at:'t1'}),
-  });
+  }, undefined, clock);
   await v.loadAll();
   v.draft = {...v.draft, requestId: 'r-open'};
   await v.saveRequest({name:'Own',method:'GET',url:'https://own.test',headers:[],query:[],body_mode:'none',body:'',auth:{type:'none'}}, 'r-own');
   const before = gets.length;
   // Own save echo is ignored with zero network traffic.
   v.noteClientChanged({workspace_id:'A',kind:'request',id:'r-own',deleted:false});
-  await new Promise((r) => setTimeout(r, 350));
+  await clock.advance(300);
   assert.equal(gets.length, before, 'own echo skipped');
 
   // Batch of 3 changed requests: 1 summaries GET + 1 GET for open tab ONLY (0 GETs for unopened).
   v.noteClientChanged({workspace_id:'A',kind:'request',id:'r-open',deleted:false});
   v.noteClientChanged({workspace_id:'A',kind:'request',id:'r-closed-1',deleted:false});
   v.noteClientChanged({workspace_id:'A',kind:'request',id:'r-closed-2',deleted:false});
-  await new Promise((r) => setTimeout(r, 350));
+  await clock.advance(299);
+  assert.equal(gets.length, before, 'batch waits for the debounce deadline');
+  await clock.advance(1);
   const after = gets.slice(before);
   assert.equal(after.filter((u) => u.endsWith('/requests/summaries')).length, 1);
   assert.equal(after.filter((u) => u.endsWith('/requests/r-open')).length, 1);
@@ -1150,6 +1153,8 @@ test('WS disconnect re-enables direct-send history refresh and reconnect reconci
 });
 
 test('import in workspace A never suppresses events in workspace B, and own-write echoes are scoped by workspace + mutation', async () => {
+  const clock = progressClock();
+  const reqStarted = deferred<void>();
   const reqGate = deferred<any>();
   const gets: string[] = [];
   const {v, ws} = setup({
@@ -1161,11 +1166,14 @@ test('import in workspace A never suppresses events in workspace B, and own-writ
       return [];
     },
     post: async (url: string, body: any) => {
-      if (url.includes('/workspaces/A/api-client/requests')) return reqGate.promise;
+      if (url.includes('/workspaces/A/api-client/requests')) {
+        reqStarted.resolve();
+        return reqGate.promise;
+      }
       return {id: 'col-a', name: body?.name ?? 'Col', parent_id: null};
     },
     patch: async () => ({...savedReq('r1', 'https://a.test'), updated_at: 't1'}),
-  });
+  }, undefined, clock);
 
   // Start an import in workspace A (paused mid-import).
   const importingA = v.importParsed(
@@ -1173,7 +1181,7 @@ test('import in workspace A never suppresses events in workspace B, and own-writ
     true,
     'A',
   );
-  await new Promise((r) => setTimeout(r, 15));
+  await reqStarted.promise;
 
   // Switch to workspace B and load it.
   ws.currentId = 'B';
@@ -1182,7 +1190,7 @@ test('import in workspace A never suppresses events in workspace B, and own-writ
 
   // A change event in workspace B must NOT be suppressed by workspace A's ongoing import.
   v.noteClientChanged({workspace_id: 'B', kind: 'request', id: 'r1', deleted: false});
-  await new Promise((r) => setTimeout(r, 350));
+  await clock.advance(300);
   assert.ok(
     gets.slice(beforeB).some((u) => u.includes('/workspaces/B/api-client/requests/summaries')),
     'workspace B updates must not be suppressed by an import in workspace A',
@@ -1192,7 +1200,7 @@ test('import in workspace A never suppresses events in workspace B, and own-writ
   await v.saveRequest({name: 'R1', method: 'GET', url: 'https://b.test', headers: [], query: [], body_mode: 'none', body: '', auth: {type: 'none'}}, 'r1');
   assert.equal(v.requests.some((r: any) => r.id === 'r1'), true);
   v.noteClientChanged({workspace_id: 'B', kind: 'request', id: 'r1', deleted: true});
-  await new Promise((r) => setTimeout(r, 350));
+  await clock.advance(300);
   assert.equal(
     v.requests.some((r: any) => r.id === 'r1'),
     false,
