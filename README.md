@@ -32,14 +32,17 @@ restart. To try preview builds, turn on **Settings → Updates → Include relea
 candidates**. See the [update guide](docs/features/updates.md) for what happens
 to running sessions.
 
-### Preview 0.8.6-rc.3
+### Preview 0.8.6-rc.4
 
-The [release candidate](https://github.com/itzikiusa/otto_os/releases/tag/v0.8.6-rc.3)
+The [release candidate](https://github.com/itzikiusa/otto_os/releases/tag/v0.8.6-rc.4)
 brings Otto’s desktop window to [Rune](https://github.com/anomalyco/rune).
 It keeps the existing workspace, terminal tools, web interface and local
-data paths. To try RC3, enable release candidates or download the preview
+data paths. To try RC4, enable release candidates or download the preview
 directly. The main download above always points to a stable build.
 
+- **Remember sign-in over Tailscale Serve.** In **Settings → Remote computers**,
+  open the other Mac’s HTTPS name and choose **Remember sign-in and open**.
+  Reopen it from **Saved computers** on macOS 14 or later.
 - **Set MCP Code Mode once.** In **MCP → Tools → Tool access**, choose Code
   Mode as the default for existing and future workspaces. Each workspace
   can follow the default or keep its own mode across restarts.
@@ -53,7 +56,7 @@ directly. The main download above always points to a stable build.
   default. To reopen saved stories, enable **Product** under **Settings →
   Appearance → Built-in plugins on this device**.
 
-See the [RC3 release notes](CHANGELOG.md#086-rc3) and the
+See the [RC4 release notes](CHANGELOG.md#086-rc4) and the
 [Threads guide](docs/features/threads.md#thread).
 
 ## Your first workspace
