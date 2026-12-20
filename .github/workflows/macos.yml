@@ -153,7 +153,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-${{ github.ref }}
+  # A scoped push must not cancel the full scheduled or manual suite.
+  group: macos-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
