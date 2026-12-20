@@ -80,7 +80,9 @@ preview. A ZIP restored in an editor tab has a page picker and **Full preview**.
 3. **Explore.** The preview starts at the shallowest index page when there
    is one. Follow links or open **Browse pages and files**. **Pages** lists
    the designs. **Files** lets you enter folders, inspect text and images,
-   or search across the archive. For example, `pages/checkout.html` can load
+   or search across the archive. Press Enter in the search field to open
+   the first match, or use ↓ and ↑ to choose a result before pressing Enter.
+   For example, `pages/checkout.html` can load
    `../styles/shop.css` and link to `receipt.html#total`. Nothing is extracted.
    Switch between **Source** and **Preview**. **Full view** hides the IDE
    and review controls. Press Escape or use **Exit full view** to return.

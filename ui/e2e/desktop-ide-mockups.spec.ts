@@ -171,6 +171,45 @@ test('preview a ZIP, browse its files, follow a page and pin a comment from anot
   expect(errors).toEqual([]);
 });
 
+test('a hundred pages stay in one scratch and can be searched from the keyboard', async ({ page }) => {
+  await boot(page);
+  const name = 'Designs ' + uid() + '.zip';
+  const pages = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [
+    `layouts/Screen ${String(i + 1).padStart(3, '0')}.html`, strToU8(`<h1>Design ${i + 1}</h1>`),
+  ]));
+  const buffer = Buffer.from(zipSync({ ...pages, 'styles/type.css': strToU8('h1 { font-weight: 600 }') }));
+  await page.getByTestId('mockup-picker').setInputFiles({ name, mimeType: 'application/zip', buffer });
+  const item = await store(page);
+  expect(item.pages).toHaveLength(100);
+  const nav = page.getByTestId('mockup-outline');
+  const search = nav.getByRole('searchbox');
+  const rows = nav.getByRole('navigation').getByRole('button');
+  await expect(rows).toHaveCount(100);
+  await search.fill('099');
+  await search.press('Enter');
+  await expect(frame(page).getByRole('heading')).toHaveText('Design 99');
+  await search.fill('01');
+  await search.press('ArrowDown');
+  await expect(rows.first()).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(rows.nth(1)).toBeFocused();
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('ArrowUp');
+  await expect(search).toBeFocused();
+  await search.fill('missing');
+  await search.press('Enter');
+  await expect(frame(page).getByRole('heading')).toHaveText('Design 99');
+  await nav.getByRole('button', { name: 'Files 101' }).click();
+  await search.fill('type.css');
+  await search.press('Enter');
+  await expect(page.getByTestId('mockup-source')).toContainText('font-weight: 600');
+  const { ctx, base } = await apiCtx();
+  const listing = await (await ctx.get(base + '/api/v1/scratches')).json();
+  expect(listing.files.filter((f: {path: string}) => f.path === 'Mockups/' + name)).toHaveLength(1);
+  expect(listing.files.some((f: {path: string}) => f.path.includes('layouts/Screen '))).toBe(false);
+  await ctx.dispose();
+});
+
 test('a single HTML scratch has a visible Preview action and all twelve Flow layouts render', async ({ page }) => {
   await boot(page);
   const name = 'Otto Flow Factory ' + uid() + '.html';

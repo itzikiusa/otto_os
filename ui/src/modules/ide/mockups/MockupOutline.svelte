@@ -16,6 +16,10 @@
   let files = $state(false);
   let folder = $state('');
   let query = $state('');
+  let search: HTMLInputElement;
+  let results: HTMLElement;
+  const hintId = $props.id();
+  const searchHint = 'Enter opens the first match. Use the arrow keys to browse results.';
   const all = $derived([...item.pages, ...item.assets]);
   const listing = $derived(contents(all, folder, query));
   const perPage = $derived.by(() => {
@@ -29,6 +33,24 @@
     files = value;
     folder = '';
   }
+
+  // WebKit can skip buttons during Tab navigation. Let the search field
+  // open the first match directly or move focus through a long result list.
+  function navigate(e: KeyboardEvent) {
+    if (e.isComposing || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+    const from = e.currentTarget as HTMLElement;
+    if (from === search && e.key === 'Enter' && query.trim()) {
+      e.preventDefault();
+      if (!e.repeat) results.querySelector('button')?.click();
+      return;
+    }
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    if (from === search && e.key === 'ArrowUp') return;
+    e.preventDefault();
+    const next = from === search ? results.firstElementChild
+      : e.key === 'ArrowDown' ? from.nextElementSibling : from.previousElementSibling ?? search;
+    if (next instanceof HTMLButtonElement || next instanceof HTMLInputElement) next.focus();
+  }
 </script>
 
 <aside aria-label="Inside the ZIP" data-testid="mockup-outline">
@@ -41,22 +63,25 @@
     <button type="button" aria-pressed={!files} onclick={() => switchMode(false)}>Pages {item.pages.length}</button>
     <button type="button" aria-pressed={files} onclick={() => switchMode(true)}>Files {all.length}</button>
   </div>
-  <input dir="auto" class="input" type="search" bind:value={query} placeholder={files ? 'Search the ZIP…' : 'Find a page…'} aria-label="Find in mockup" />
+  <input dir="auto" class="input" type="search" bind:this={search} bind:value={query} onkeydown={navigate}
+    enterkeyhint="go" placeholder={files ? 'Search the ZIP…' : 'Find a page…'} aria-label="Find in mockup"
+    aria-describedby={hintId} title={searchHint} />
+  <span class="sr-only" id={hintId}>{searchHint}</span>
   {#if files && folder && !query.trim()}
     <button class="up" type="button" title={'Up from ' + folder} onclick={() => (folder = parentFolder(folder.slice(0, -1)))}>
       <Icon name="arrowUp" size={13} /><span dir="ltr">{folder}</span>
     </button>
   {/if}
-  <nav aria-label={files ? 'Files in this folder' : 'HTML pages'}>
+  <nav bind:this={results} aria-label={files ? 'Files in this folder' : 'HTML pages'}>
     {#if files}
       {#each listing.folders as child (child)}
-        <button type="button" class="entry" onclick={() => (folder = child)}>
+        <button type="button" class="entry" onkeydown={navigate} onclick={() => (folder = child)}>
           <Icon name="folder" size={16} /><span>{leaf(child.slice(0, -1))}</span><Icon name="chevronRight" size={12} />
         </button>
       {/each}
     {/if}
     {#each (files ? listing.items : pages) as path (path)}
-      <button type="button" class="entry" aria-current={path === entry ? 'page' : undefined} title={path} onclick={() => onopen(path)}>
+      <button type="button" class="entry" aria-current={path === entry ? 'page' : undefined} title={path} onkeydown={navigate} onclick={() => onopen(path)}>
         <Icon name={html(path) ? 'code' : imageFile(path) ? 'image' : 'file'} size={16} />
         <span>
           <bdi>{leaf(path)}</bdi>
