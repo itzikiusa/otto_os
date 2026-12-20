@@ -17,6 +17,7 @@ pub(super) struct IncrementalTestTracker {
     dirty_from: Option<usize>,
     pub(super) coverage_pct: Option<f64>,
     pub(super) coverage_summary: Option<String>,
+    pending_cargo_name: Option<String>,
     go_index: HashMap<String, usize>,
     last_go_idx: Option<usize>,
     go_cov_sum: f64,
@@ -47,6 +48,7 @@ impl IncrementalTestTracker {
     }
 
     pub(super) fn compact_on_finish(&mut self) {
+        self.pending_cargo_name = None;
         self.go_index.clear();
         self.go_index.shrink_to_fit();
         self.results.shrink_to_fit();
@@ -57,7 +59,7 @@ impl IncrementalTestTracker {
         match runner {
             IdeRunnerKind::GoTest => self.ingest_go_line(line),
             IdeRunnerKind::CargoTest => {
-                if let Some(tc) = parse_cargo_test_line(line) {
+                if let Some(tc) = parse_cargo_test_line(line, &mut self.pending_cargo_name) {
                     self.push_capped(tc);
                 }
             }
@@ -331,19 +333,48 @@ fn parse_go_diag_line(trimmed: &str) -> Option<(String, u32, String)> {
     Some((format!("{file_part}.go"), line_no, msg.trim().to_string()))
 }
 
-fn parse_cargo_test_line(line: &str) -> Option<IdeTestCaseResult> {
-    let rest = line.trim().strip_prefix("test ")?;
-    let (name, outcome) = rest.rsplit_once(" ... ")?;
-    let status = if outcome.starts_with("ok") {
-        IdeTestCaseStatus::Passed
-    } else if outcome.starts_with("FAILED") {
-        IdeTestCaseStatus::Failed
-    } else if outcome.starts_with("ignored") {
-        IdeTestCaseStatus::Skipped
-    } else {
+fn cargo_test_status(outcome: &str) -> Option<IdeTestCaseStatus> {
+    let result = outcome
+        .split_once(" <")
+        .map_or(outcome, |(status, _)| status);
+    match result {
+        "ok" => Some(IdeTestCaseStatus::Passed),
+        "FAILED" => Some(IdeTestCaseStatus::Failed),
+        "ignored" => Some(IdeTestCaseStatus::Skipped),
+        s if s.starts_with("ignored, ") => Some(IdeTestCaseStatus::Skipped),
+        _ => None,
+    }
+}
+
+fn parse_cargo_test_line(line: &str, pending: &mut Option<String>) -> Option<IdeTestCaseResult> {
+    // Serial libtest writes "test <name> ... " before invoking the test. Under
+    // --nocapture its stdout can put the outcome on a separate line. Keep only
+    // the current name and never carry it over to another test or suite.
+    let line = line.trim();
+    if line.starts_with("test result:")
+        || line == "failures:"
+        || (line.starts_with("running ") && (line.ends_with(" tests") || line.ends_with(" test")))
+    {
+        *pending = None;
         return None;
-    };
-    Some(simple_test_case(name.trim(), status, None))
+    }
+    if let Some((name, output)) = line
+        .strip_prefix("test ")
+        .and_then(|s| s.split_once(" ..."))
+    {
+        *pending = None;
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(status) = cargo_test_status(output.trim()) {
+            return Some(simple_test_case(name, status, None));
+        }
+        *pending = Some(name.to_owned());
+        return None;
+    }
+    let status = cargo_test_status(line)?;
+    Some(simple_test_case(&pending.take()?, status, None))
 }
 
 pub(crate) fn parse_zig_test_line(line: &str) -> Option<IdeTestCaseResult> {
@@ -971,6 +1002,55 @@ mod tests {
         ] {
             assert!(!jest_summary_ran_tests(summary), "{summary}");
         }
+    }
+
+    #[test]
+    fn serial_cargo_tests_keep_their_names_when_stdout_precedes_the_status() {
+        let mut tracker = IncrementalTestTracker::default();
+        for line in [
+            "running 4 tests",
+            "test tests::adds_numbers ... RS_TEST_DONE",
+            "ok",
+            "test nested::check ... ",
+            "running a check",
+            "oklahoma",
+            "FAILED",
+            "test nested::unavailable ... ignored, requires a device",
+            "test fast ... ok <0.001s>",
+        ] {
+            tracker.ingest_line(IdeRunnerKind::CargoTest, line);
+        }
+        let cases = &tracker.results;
+        assert_eq!(cases.len(), 4);
+        assert_eq!(cases[0].name, "tests::adds_numbers");
+        assert_eq!(cases[0].status, IdeTestCaseStatus::Passed);
+        assert_eq!(cases[1].name, "nested::check");
+        assert_eq!(cases[1].status, IdeTestCaseStatus::Failed);
+        assert_eq!(cases[2].status, IdeTestCaseStatus::Skipped);
+        assert_eq!(cases[3].status, IdeTestCaseStatus::Passed);
+        assert_eq!(tracker.results_seq, 4);
+    }
+
+    #[test]
+    fn cargo_never_turns_unmatched_output_into_a_test() {
+        let mut tracker = IncrementalTestTracker::default();
+        for line in [
+            "ok",
+            "test incomplete ... diagnostics",
+            "running 0 tests",
+            "FAILED",
+            "test incomplete ... diagnostics",
+            "test result: ok. 0 passed",
+            "ok",
+            "test interrupted ... stdout",
+            "test replacement ... ok",
+            "FAILED",
+        ] {
+            tracker.ingest_line(IdeRunnerKind::CargoTest, line);
+        }
+        assert_eq!(tracker.results.len(), 1);
+        assert_eq!(tracker.results[0].name, "replacement");
+        assert_eq!(tracker.results[0].status, IdeTestCaseStatus::Passed);
     }
 
     #[test]
