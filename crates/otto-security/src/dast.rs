@@ -528,6 +528,8 @@ async fn write_secret_file(
     file.write_all(doc.to_string().as_bytes())
         .await
         .map_err(io_error)?;
+    // The caller can reopen this path immediately. Await Tokio's pending write.
+    file.flush().await.map_err(io_error)?;
     Ok(path)
 }
 
