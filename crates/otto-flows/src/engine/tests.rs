@@ -170,6 +170,7 @@ impl FlowAgentExecutor for MockFlowExecutor {
 }
 
 mod capacity;
+mod factory;
 mod multirepo;
 mod record;
 mod security;
@@ -190,6 +191,7 @@ async fn flow_pool() -> sqlx::SqlitePool {
         include_str!("../../../otto-state/migrations/0260_thread_flow_checks.sql"),
         include_str!("../../../otto-state/migrations/0263_thread_flow_attachments.sql"),
         include_str!("../../../otto-state/migrations/0265_thread_flow_finding_verdicts.sql"),
+        include_str!("../../../otto-state/migrations/0311_thread_flow_directions.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
     }
@@ -2069,7 +2071,7 @@ async fn integration_rejects_a_branch_switch_even_with_identical_source() {
         }),
         hold_call: Some(1),
     });
-    let (svc, mut events, fs) = setup(executor).await;
+    let (svc, mut events, fs) = setup(executor.clone()).await;
     let repo = fs.path().join("repo");
     fixture_repo(&repo).await;
     let run = svc
@@ -2136,6 +2138,19 @@ async fn integration_rejects_a_branch_switch_even_with_identical_source() {
     .await
     .unwrap();
     let failed = until(&svc, id, RunStatus::Failed).await;
+    assert_eq!(
+        executor.calls.lock().unwrap().len(),
+        1,
+        "drift was detected before another agent ran"
+    );
+    assert!(
+        failed
+            .run
+            .error_message
+            .as_deref()
+            .unwrap()
+            .contains("another-branch")
+    );
     assert!(
         failed
             .run
@@ -2306,9 +2321,15 @@ impl FlowAgentExecutor for FailingThenRecoveringExecutor {
                 ..Default::default()
             });
         }
+        let delegated = turn.role == AgentRole::Conductor;
         Ok(AgentOutput {
             session_id: Some(sid),
-            reply: json!({"summary": "recovered ok"}).to_string(),
+            reply: if delegated {
+                json!({"answer":"Use the pinned interpreter."})
+            } else {
+                json!({"summary": "recovered ok"})
+            }
+            .to_string(),
             ..Default::default()
         })
     }

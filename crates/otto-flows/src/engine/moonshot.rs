@@ -13,7 +13,7 @@ use super::Stage;
 use super::agents::Call;
 use super::tasks::{task_context, valid_drafts};
 use crate::service::checkpoint;
-use crate::token_opt::{apply_slice, head_ref, prepare_worktree, tree};
+use crate::token_opt::{apply_slice, prepare_worktree, tree};
 use crate::types::*;
 
 /// The run's target: its first metric check still in play.
@@ -302,13 +302,7 @@ impl Stage<'_> {
             let mut refused = None;
             if keep && !integrated {
                 let _integrate = self.service.integrate(root_str).await;
-                if let Some(expected) = &one.head_ref
-                    && head_ref(root).await? != *expected
-                {
-                    return Err(Error::Conflict(
-                        "the caller's Git branch or HEAD changed during this flow".into(),
-                    ));
-                }
+                one.check_branch().await?;
                 // A bet that cannot land (say it wrote outside its files) is discarded.
                 match apply_slice(root, &worker, &base, &paths).await {
                     Ok(integrated) => self.integrated(&key, "", &base, integrated).await?,

@@ -12,10 +12,13 @@ use crate::token_opt::{blobs, build_context_digest, clip, git_root, is_owned, tr
 use crate::types::*;
 
 mod agents;
+mod directions;
+mod discovery;
 mod moonshot;
 mod pentest;
 mod record;
 mod review;
+mod scheduling;
 mod tasks;
 mod verify;
 
@@ -277,6 +280,30 @@ pub(crate) struct Repo {
     pub(crate) head_ref: Option<String>,
 }
 
+impl Repo {
+    /// Fail before paying for new work, and check again under the integration
+    /// lock. Never switch branches or discard the worker's private result.
+    async fn check_branch(&self) -> Result<()> {
+        let Some(expected) = self.head_ref.as_deref() else {
+            return Ok(());
+        };
+        let current = crate::token_opt::head_ref(Path::new(&self.root)).await?;
+        if current == expected {
+            return Ok(());
+        }
+        let describe = |r: &str| match r.split_once('\n') {
+            Some((sha, branch)) => format!("{branch} at {}", clip(sha, 12)),
+            None => r.to_owned(),
+        };
+        Err(Error::Conflict(format!(
+            "The caller's Git branch or HEAD changed in {}. Expected {}, found {}. Return to the original branch and commit before continuing. Worker results are kept.",
+            self.root,
+            describe(expected),
+            describe(&current)
+        )))
+    }
+}
+
 /// The run's repositories by folder relative to the flow folder: `""` alone
 /// when the flow folder is inside one (stored in the shape single-repository
 /// builds wrote), several side by side, none outside Git.
@@ -501,7 +528,26 @@ pub(crate) async fn drive(
             spec: &snap.run.config.steps[index],
             repo: &repo,
             cancel,
+            deciding: otto_core::keyed_lock::KeyedLocks::new(),
         };
+        // Also resolves questions imported from a failed turn, including
+        // stages that have no new agent call on resume.
+        let pending = snap
+            .questions
+            .iter()
+            .filter(|q| {
+                q.status == QuestionStatus::Open
+                    && !q.blocking
+                    && q.step_key.as_deref() == Some(stage.spec.key.as_str())
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !pending.is_empty() && !stage.answer_delegated(pending).await? {
+            return Ok(());
+        }
+        if !stage.rethink().await? {
+            return Ok(());
+        }
         let Some(summary) = stage.run().await? else {
             return Ok(());
         };
@@ -567,6 +613,11 @@ async fn prepare(
                 "the Git checkout root changed after admission".into(),
             ));
         }
+        if !run.config.read_only {
+            for repo in saved.repos.values() {
+                repo.check_branch().await?;
+            }
+        }
         return Ok(saved);
     }
     // Outside a repository, the repositories side by side under the folder.
@@ -627,6 +678,7 @@ struct Stage<'a> {
     spec: &'a FlowStepSpec,
     repo: &'a RepoCheckpoint,
     cancel: &'a CancelSignal,
+    deciding: otto_core::keyed_lock::KeyedLocks<Id>,
 }
 
 impl Stage<'_> {
@@ -672,6 +724,9 @@ impl Stage<'_> {
         use StepKind::*;
         match self.spec.kind {
             Scan if self.spec.key == RECORD_STEP => Box::pin(self.record()).await,
+            Scan if self.spec.key == "perf_scan"
+                && (self.run.config.finding_target > 0 || self.run.config.discovery_passes > 1) =>
+                Box::pin(self.discover()).await,
             Scan if self.spec.key == crate::security::PENTEST_STEP => Box::pin(self.pentest()).await,
             Scan if self.spec.key == "security_scan" && self.run.config.security.is_some() => {
                 Box::pin(self.security_scan()).await
@@ -763,7 +818,7 @@ impl Stage<'_> {
         let prompt = if self.spec.key == "security_scan" {
             "Perform defensive static source and configuration review only. Return findings with file_path, line_start, title, claim, evidence, lens and severity. Do not probe targets, develop exploits, reproduce attacks or perform intrusion."
         } else if self.run.config.capture_before_after {
-            "Establish measured baselines and their commands, units and conditions. Cite supplied evidence. Include baseline evidence in the summary for the final comparison. Do not modify repository source files during this baseline scan."
+            "Establish measured baselines and their commands, units and conditions. Check required tool versions and record the exact working command including its interpreter path or environment prefix for a fresh shell. Cite supplied evidence. Include baseline evidence in the summary for the final comparison. Do not modify repository source files during this baseline scan."
         } else {
             "Produce a concrete plan or diagnosis based on evidence in the repository. Describe risks and verification."
         };
@@ -775,12 +830,14 @@ impl Stage<'_> {
         let needs_shell = self.spec.kind == StepKind::Scan
             && !self.run.config.read_only
             && self.spec.key != "security_scan";
-        let concurrency = if !needs_shell {
-            self.linked_parallel_agents().await
+        let performance = matches!(self.spec.key.as_str(), "perf_scan" | "moonshot_scan");
+        let linked = self.linked_parallel_agents().await;
+        let concurrency = if !needs_shell || performance {
+            linked
         } else if self.repo.repos.is_empty() {
             1
         } else {
-            self.parallel_agents().min(self.run.config.max_worktrees)
+            linked.min(self.run.config.max_worktrees)
         };
         let scan_path = |n: usize| {
             self.service
@@ -812,7 +869,8 @@ impl Stage<'_> {
         let mut replies = stream::iter(planners.into_iter().enumerate().map(
             |(n, assignment)| async move {
                 let key = format!("planner-{n}");
-                let isolated_cwd = if needs_shell && let Some(stamp) = self.repo.baseline() {
+                let shell = needs_shell && (!performance || n == 0);
+                let isolated_cwd = if shell && let Some(stamp) = self.repo.baseline() {
                     let path = scan_path(n);
                     self.ready_checkout(&path, self.workspace(&path, &stamp))
                         .await?;
@@ -821,15 +879,15 @@ impl Stage<'_> {
                     None
                 };
                 // Baseline measurements compete for the machine like builds.
+                let prompt = if performance && !shell {
+                    "Independently trace high-cost user paths from source. Identify bottlenecks, file and line, guardrails, reproducible measurement commands and likely confounders. A separate worker owns timed measurements. Do not invent baseline numbers."
+                } else { prompt };
                 let mut call = agents::Call::new(role, &key, prompt)
                     .assignment(assignment)
-                    .heavy(matches!(
-                        self.spec.key.as_str(),
-                        "perf_scan" | "moonshot_scan"
-                    ));
+                    .heavy(performance && shell);
                 // In a Git repo, require an isolated worktree before granting
                 // shell/write access so measurements never mutate the live tree.
-                if needs_shell && (isolated_cwd.is_some() || self.repo.repos.is_empty()) {
+                if shell && (isolated_cwd.is_some() || self.repo.repos.is_empty()) {
                     call = call.write().isolated(isolated_cwd.as_deref());
                 }
                 self.call(call).await.map(|reply| (n, reply))
@@ -1149,7 +1207,8 @@ impl Stage<'_> {
         let snap = self.service.store.snapshot(&self.run.id).await?;
         let known = self.known_issues().await?;
         let findings = snap.findings.iter().filter(|f| f.duplicate_of.is_none()).map(|f| json!({
-            "title": f.title, "status": f.status, "severity": f.severity, "note": f.verifier_note,
+            "id":f.id, "title": f.title, "status": f.status, "severity": f.severity, "note": f.verifier_note,
+            "file": f.file_path, "line":f.line_start, "evidence": f.evidence,
             "known_issue": known.contains(&f.id),
         })).collect::<Vec<_>>();
         let checks = snap
@@ -1163,10 +1222,15 @@ impl Stage<'_> {
                 })
             })
             .collect::<Vec<_>>();
-        let final_isolated = if self.run.config.capture_before_after
+        // Replaying the exact workload is a verifier's job. Once it has
+        // run on the integrated tree, writing prose needs no build slot.
+        let replayed =
+            discovery::replay(&snap).is_some_and(|c| c.evidence.iter().any(|e| e.round > 0));
+        let measure = self.run.config.capture_before_after
             && !self.run.config.read_only
-            && let Ok(Some(stamp)) = self.stamp().await
-        {
+            && !replayed
+            && self.run.config.speedup_target.is_none();
+        let final_isolated = if measure && let Ok(Some(stamp)) = self.stamp().await {
             let path = self
                 .service
                 .worktrees
@@ -1189,6 +1253,20 @@ impl Stage<'_> {
             "index",
         )
         .await?;
+        let findings = if serde_json::to_vec(&findings)?.len() > 8_000 {
+            crate::token_opt::context_file(
+                final_isolated
+                    .as_deref()
+                    .unwrap_or(Path::new(&self.run.cwd)),
+                &snap.run.id,
+                "summary-findings.json",
+                &findings,
+                "id",
+            )
+            .await?
+        } else {
+            json!(findings).to_string()
+        };
         let measured = measured(&snap.checks);
         let bets = moonshot::ledger(&snap);
         let bets = if bets.is_empty() {
@@ -1199,25 +1277,35 @@ impl Stage<'_> {
                 clip(&json!(bets).to_string(), 8000)
             )
         };
-        let perf = if self.run.config.capture_before_after {
+        let goals = discovery::goals(&snap);
+        let discovery = if !goals.is_empty() {
+            format!(
+                "\nAuthoritative goal status, already displayed above your report. {goals}\nDisclose any shortfall. Distinguish candidates from verified results. Show a concrete before/after user journey and the evidence supporting each improvement.\n"
+            )
+        } else {
+            String::new()
+        };
+        let perf = if measure {
             "Run the same baseline measurement commands in the same conditions when available, using the recorded process and evidence. Populate the top-level JSON `comparison` array with rows `{metric,baseline,after,delta,improved,unit}` (in addition to Markdown `summary`). Document where comparable measurements are unavailable."
+        } else if self.run.config.capture_before_after {
+            "Use only integrated measurements below. Do not rerun commands or supply unobserved numbers. Explain gaps in the evidence."
         } else {
             ""
         };
         let prompt = format!(
             "Write a final summary in Markdown, including what was verified, what remains, and any limits. Use these sections: Goal; What changed; Checklist (each check with its status, priority and evidence); Skipped or not relevant (each with who decided and why); Findings and what became of each (fixed, refuted, accepted as a known issue, open); Review (each round's score per lens, labelled as the reviewers' own opinion, and why review stopped as the prior phases say); Measurements (baseline against after, from the measured checks); Open risks (skipped checks, known issues, anything unverified). Report only what the records below show; leave out a section with nothing in it. {perf}\nGoal: {}\nPrior phases:\n{previous}\nChecklist: {checks}\nFindings:\n{}\nMeasured:\n{}\nReview scores:\n{}",
             snap.run.goal.as_deref().unwrap_or(&snap.run.prompt),
-            clip(&json!(findings).to_string(), 8000),
+            findings,
             json!(measured),
             clip(&json!(snap.run.review_scores).to_string(), 4000),
-        ) + &bets;
-        let mut final_call = agents::Call::new(AgentRole::Summarizer, "final", &prompt)
-            .heavy(self.run.config.capture_before_after);
-        if self.run.config.capture_before_after
-            && !self.run.config.read_only
-            && (final_isolated.is_some() || self.repo.repos.is_empty())
-        {
-            final_call = final_call.write().isolated(final_isolated.as_deref());
+        ) + &bets
+            + &discovery;
+        let mut final_call = agents::Call::new(AgentRole::Summarizer, "final", &prompt);
+        if measure && (final_isolated.is_some() || self.repo.repos.is_empty()) {
+            final_call = final_call
+                .write()
+                .isolated(final_isolated.as_deref())
+                .heavy(true);
         }
         // A Security Review's report stands without its summarizer.
         let sec = self.run.config.security.is_some();
@@ -1235,6 +1323,8 @@ impl Stage<'_> {
         };
         let summary = if sec {
             self.security_summary(summary).await?
+        } else if !goals.is_empty() {
+            format!("{goals}\n\n{summary}")
         } else {
             summary
         };
@@ -1245,7 +1335,7 @@ impl Stage<'_> {
         };
         // Measured checks come first; the agent's rows add what they lack.
         let mut comparison = measured;
-        if self.run.config.capture_before_after {
+        if measure {
             let mut seen_metrics: std::collections::HashSet<String> =
                 comparison.iter().map(|c| c.metric.clone()).collect();
             for row in rows {
@@ -1381,7 +1471,7 @@ fn measured(checks: &[ThreadFlowCheck]) -> Vec<ComparisonMetric> {
         .iter()
         .filter_map(|c| {
             let m = c.metric.as_ref()?;
-            let after = c.evidence.iter().rev().find_map(|e| e.value)?;
+            let after = c.evidence.iter().rev().find(|e| e.round > 0)?.value?;
             let number = |v: Option<f64>| v.map_or_else(MetricValue::default, MetricValue::Number);
             Some(ComparisonMetric {
                 metric: m.name.clone(),

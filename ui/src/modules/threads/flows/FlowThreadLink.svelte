@@ -6,8 +6,9 @@
     sessionId: string | null | undefined;
     label?: string;
     testid?: string;
+    beforeopen?: () => void;
   }
-  let { sessionId, label = 'Open thread', testid }: Props = $props();
+  let { sessionId, label = 'Open thread', testid, beforeopen }: Props = $props();
 </script>
 
 <button
@@ -16,7 +17,7 @@
   disabled={!sessionId}
   title={sessionId ? undefined : 'Not started yet'}
   data-testid={testid}
-  onclick={() => { if (sessionId) void openFlowThread(sessionId); }}
+  onclick={() => { if (sessionId) { beforeopen?.(); void openFlowThread(sessionId); } }}
 >
   {label}<Icon name="chevronRight" size={12} />
 </button>

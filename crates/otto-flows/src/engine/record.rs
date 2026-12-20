@@ -39,7 +39,8 @@ impl Stage<'_> {
         self.ready_checkout(&path, self.workspace(&path, &stamp))
             .await?;
         let cwd = self.subdir(&path);
-        let bench = crate::presets::category(&self.run.preset_id) == PresetCategory::Performance;
+        let bench = self.run.config.speedup_target.is_some()
+            || crate::presets::category(&self.run.preset_id) == PresetCategory::Performance;
         let ottod = self.service.ottod.to_string_lossy();
         let prompt = record_prompt(&ottod, bench);
         let call = Call::new(AgentRole::Scanner, "record", &prompt)
@@ -74,7 +75,10 @@ impl Stage<'_> {
                     checks.push(speedup_check(
                         &replay,
                         &cwd,
-                        speedup_target(report.speedup_target.as_ref()),
+                        self.run
+                            .config
+                            .speedup_target
+                            .or_else(|| speedup_target(report.speedup_target.as_ref())),
                     ));
                 }
                 format!(

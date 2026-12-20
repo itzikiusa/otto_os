@@ -395,7 +395,7 @@ export function flowCounts(s: FlowRunSnapshot): FlowCounts {
     done,
     reviewing,
     working,
-    openQuestions: s.questions.filter((q) => q.status === 'open').length,
+    openQuestions: s.questions.filter((q) => q.status === 'open' && q.blocking !== false).length,
     verifiedFindings: s.findings.filter((f) => f.status === 'verified' || f.status === 'assigned').length,
   };
 }
@@ -432,25 +432,21 @@ export function presetSummary(c: FlowPresetConfig): string {
 }
 
 /** The quick-launch strip's editable fields. */
-export interface QuickConfig {
+export interface QuickConfig extends Pick<FlowPresetConfig, (typeof KNOBS)[number]> {
   skills: string;
   links: string;
   /** Number of planners in each enabled multi-model plan or scan. */
   planners?: number;
-  max_parallel_agents: number;
-  max_worktrees: number;
-  review_fix_iterations: number;
-  delegate_questions_to_ai: boolean;
-  pause_after_planning: boolean;
   /** Security Review: the wizard's targets, accounts and scope (absent = static review). */
   security?: SecurityRunConfig | null;
 }
-const KNOBS = ['max_parallel_agents', 'max_worktrees', 'review_fix_iterations', 'delegate_questions_to_ai', 'pause_after_planning'] as const;
+const KNOBS = ['max_parallel_agents', 'max_worktrees', 'review_fix_iterations', 'verify_fix_rounds', 'delegate_questions_to_ai', 'pause_after_planning', 'discovery_passes', 'finding_target', 'speedup_target'] as const;
 
 /** The strip's values for a freshly picked preset. */
 export function quickFrom(c: FlowPresetConfig): QuickConfig {
   const { max_parallel_agents, max_worktrees, review_fix_iterations, delegate_questions_to_ai, pause_after_planning } = c;
-  return { skills: c.skills.join(', '), links: '', max_parallel_agents, max_worktrees, review_fix_iterations, delegate_questions_to_ai, pause_after_planning };
+  const { discovery_passes, finding_target, speedup_target, verify_fix_rounds } = c;
+  return { skills: c.skills.join(', '), links: '', max_parallel_agents, max_worktrees, review_fix_iterations, delegate_questions_to_ai, pause_after_planning, discovery_passes, finding_target, speedup_target, verify_fix_rounds };
 }
 
 /** What the quick-launch strip changes, as a `config_override` (only the
@@ -468,7 +464,7 @@ export function quickOverride(
     out.extra_planners = Array.from({ length: q.planners - 1 }, (_, i) => c.extra_planners[i] ?? c.roles.planner);
   }
   for (const k of KNOBS) {
-    if (q[k] !== c[k]) (out as Record<string, unknown>)[k] = q[k];
+    if (q[k] !== undefined && q[k] !== c[k]) (out as Record<string, unknown>)[k] = q[k];
   }
   const skills = q.skills === undefined ? c.skills : splitList(q.skills);
   if (skills.join('\n') !== c.skills.join('\n')) out.skills = skills;
@@ -531,7 +527,7 @@ export function defaultMonitorTab(s: FlowRunSnapshot | null | undefined): Monito
 export function monitorAlerts(s: FlowRunSnapshot, seen: number | undefined): { checks: number; questions: number; newFindings: number; ended: boolean } {
   return {
     checks: (s.checks ?? []).filter(needsYou).length,
-    questions: s.questions.filter((q) => q.status === 'open').length,
+    questions: s.questions.filter((q) => q.status === 'open' && q.blocking !== false).length,
     newFindings: Math.max(0, s.findings.length - (seen ?? 0)),
     ended: !runIsLive(s.run.status),
   };

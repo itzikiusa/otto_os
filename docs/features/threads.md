@@ -737,6 +737,11 @@ When the thread panel has no tabs, press the letter beside a section to open it.
   to leave the panel. Markdown and HTML switch between preview and source.
   HTML previews disable scripts. Source accepts `file:line:column` links,
   keeps code left to right and shares **Wrap lines** with Changes and Git.
+  To review the design later, choose **File actions → Save mockup to
+  Scratches** on an HTML or ZIP tab. For linked pages and local assets,
+  choose **Save folder as a mockup ZIP…** on an HTML tab. Both open
+  [the preview in Scratches](./scratches.md#review-mockups-on-another-computer)
+  with a single saved file, a page link and private comments.
   **File actions → Insert @file into composer** adds the reference at your
   cursor. A structured thread also gets a removable path context item.
 - **Changes** (key **C**; was "Diff"): Working-tree staged/unstaged status + Unified/Split git diff

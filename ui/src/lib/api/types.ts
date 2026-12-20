@@ -29,6 +29,7 @@ export * from './types/git-merge';
 export * from './types/git-commit';
 export * from './types/goal-loops';
 export * from './types/ide';
+export * from './types/scratch-mockups';
 export * from './types/ide-notebooks';
 export * from './types/ide-db-watch';
 export * from './types/ide-intelligence';

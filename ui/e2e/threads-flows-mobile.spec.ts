@@ -393,6 +393,17 @@ test('phone: New Thread stage + Flow Quick Config keeps composer visible & >=16p
   await expect(stage.getByTestId('flow-quick-config')).toBeVisible();
   await stage.getByTestId('flow-quick-options-toggle').click();
   await expect(stage.getByTestId('flow-quick-skills')).toBeVisible();
+  await stage.getByTestId('flow-perf-example').click();
+  await expect(stage.getByTestId('flow-capacity')).toContainText('30 scan turns');
+  await expect(stage.getByTestId('flow-verify-attempts')).toHaveValue('5');
+  const trees = stage.getByTestId('flow-quick-worktrees');
+  await trees.fill('2');
+  await trees.blur();
+  await expect(stage.getByTestId('flow-capacity')).toContainText('2 writing');
+  await stage.getByTestId('flow-match-trees').click();
+  await expect(trees).toHaveValue('6');
+  await expect(stage.getByTestId('flow-capacity')).toContainText('6 writing');
+  await expect(stage.getByRole('checkbox', { name: 'Let AI answer questions' })).toBeChecked();
   await expectNoHorizontalOverflow(page);
   await shot(page, 'new-thread-flow-config');
 
@@ -461,7 +472,7 @@ test('phone: active & failed Flow thread keeps composer visible (incl. keyboard 
     ['questions', 'Should we include staging clusters or production only?'],
     ['review', 'Unbounded slice allocation in hot parser loop'],
     ['summary', 'Baseline captured and 2 hot paths optimized.'],
-    ['agents', 'Every agent’s thread is in the flow’s story.'],
+    ['agents', 'Every agent’s thread is in the flow’s history.'],
   ] as const;
   for (const [tab, text] of tabs) {
     await mon.getByTestId(`flow-tab-${tab}`).tap();

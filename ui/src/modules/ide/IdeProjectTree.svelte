@@ -24,21 +24,15 @@
   import type { FlatTreeNode } from './history/ideTreeNodeMenus';
   import { treeNavAction, treeRevealScrollTop } from './history/ideTreeNav';
   import { ide, ideBasename, type IdeFsEntry, type IdeSymbolNode } from './ideStore.svelte';
-  import {
-    buildTreeGitMeta,
-    buildTreeProjection,
-    buildVisibleTreeNodes,
-    cachedNestSiblings,
-    ideTreeRowHeight,
-    isTreeNodeExpanded,
-    treeRowKey,
-  } from './store/ideTreeViewModel';
+  import { buildTreeGitMeta, buildTreeProjection, buildVisibleTreeNodes,
+    cachedNestSiblings, ideTreeRowHeight, isTreeNodeExpanded, treeRowKey } from './store/ideTreeViewModel';
   import { ideTreeDirErrors } from './store/ideTreeDirErrors.svelte';
   import { ideProjectHealth } from './store/ideProjectHealth.svelte';
   import { ideBreakpointsNav } from './debug/ideBreakpointsNav.svelte';
   import IdeProjectMissingState from './shell/IdeProjectMissingState.svelte';
   import { ideLayout, type IdeExplorerView } from './shell/ideLayout.svelte';
   import { newScratchFile, onScratches } from './shell/ideScratches.svelte';
+  import { scratchMockupPath, showMockups } from './mockups/openMockup';
   import { ideTabRestore } from './shell/ideProjectHelpers';
   import { IdeTreeLive, LEASE_HEARTBEAT_MS } from './store/ideTreeLive';
   import { treeScroll } from './store/ideProjectSwitch';
@@ -538,6 +532,8 @@
     openTreeFile(node.entry.path);
   }
   function openTreeFile(path: string, reveal = false): void {
+    const mockup = scratchMockupPath(path);
+    if (mockup && /\.zip$/i.test(path)) return showMockups(mockup);
     if (reveal) {
       clearTreeFilter();
       focusKey = lastAutoReveal = path;
@@ -629,6 +625,7 @@
 
   {#if activeTab === 'files'}
     <div class="tree-panel" role="tabpanel" id="ide-explorer-panel-files" aria-labelledby="ide-explorer-tab-files">
+      {#if onScratches()}<button type="button" class="btn ghost small" data-testid="scratch-mockups" onclick={() => showMockups()}><Icon name="gallery" size={14} />Mockups</button>{/if}
       <div class="tree-scroll" bind:this={treeScrollEl} onscroll={onTreeScroll}>
         {#if ideProjectHealth.issue && ide.treeError}<IdeProjectMissingState issue={ideProjectHealth.issue} />{:else}
         <LoadState what="project files" variant="compact" loading={ide.treeLoading} error={ide.treeError} empty={ide.treeFilter.trim() ? filteredMatchCount === 0 : visibleNodes.length === 0} onretry={() => void ide.loadTree()}>
@@ -665,7 +662,7 @@
               <!-- WebKit can apply the lazy stylesheet after first paint. Reserve
                    the virtualizer's row and hit target before a pointer lands. -->
               <div class="tree-row side-row has-acts" style:block-size="{ROW_H}px" class:active={!node.isProjectRoot && ide.activePath === node.entry.path} class:selected={!node.isProjectRoot && ide.activePath === node.entry.path} class:is-root={Boolean(node.isProjectRoot)} role="none" style:--tree-depth={node.depth} data-testid={node.isProjectRoot ? (node.isPrimaryRoot ? 'ide-tree-root-node' : 'ide-tree-attached-root') : undefined}>
-                <button type="button" class="tree-item side-row-main" style:min-block-size="0" style:block-size="100%" data-side-row dir="ltr" role="treeitem" aria-describedby={dirtyDir || gitLetter ? treeId + '-' + rowIndex : undefined} aria-level={node.depth + 1} aria-selected={!node.isProjectRoot && ide.activePath === node.entry.path} tabindex={rowKey(node) === mountedTabStopKey ? 0 : -1} data-tree-key={rowKey(node)} onfocus={() => (focusKey = rowKey(node))} aria-expanded={node.entry.kind === 'dir' || node.nestKids ? isExpanded : undefined} data-ignored={node.entry.ignored ? 'true' : undefined} aria-current={node.entry.kind !== 'dir' && ide.activePath === node.entry.path ? 'true' : undefined} onclick={(e) => onNodeClick(node, e)} ondblclick={() => node.entry.kind !== 'dir' && void ide.openFile(node.entry.path, { preview: false })} onkeydown={(e) => onNodeKeyDown(e, node, rowIndex)} oncontextmenu={(e) => openNodeMenu(e, node)} use:rowMenu title={node.isProjectRoot ? node.entry.path : `${ide.relativePath(node.entry.path)}${node.entry.ignored ? ' — ignored by .gitignore' : ''}`}>
+                <button type="button" class="tree-item side-row-main" style:min-block-size="0" style:block-size="100%" data-side-row dir="ltr" role="treeitem" aria-describedby={dirtyDir || gitLetter ? treeId + '-' + rowIndex : undefined} aria-level={node.depth + 1} aria-selected={!node.isProjectRoot && ide.activePath === node.entry.path} tabindex={rowKey(node) === mountedTabStopKey ? 0 : -1} data-tree-key={rowKey(node)} onfocus={() => (focusKey = rowKey(node))} aria-expanded={node.entry.kind === 'dir' || node.nestKids ? isExpanded : undefined} data-ignored={node.entry.ignored ? 'true' : undefined} aria-current={node.entry.kind !== 'dir' && ide.activePath === node.entry.path ? 'true' : undefined} onclick={(e) => onNodeClick(node, e)} ondblclick={() => node.entry.kind !== 'dir' && openTreeFile(node.entry.path)} onkeydown={(e) => onNodeKeyDown(e, node, rowIndex)} oncontextmenu={(e) => openNodeMenu(e, node)} use:rowMenu title={node.isProjectRoot ? node.entry.path : `${ide.relativePath(node.entry.path)}${node.entry.ignored ? ' — ignored by .gitignore' : ''}`}>
                   {#if node.isProjectRoot}
                     <span class="tree-chevron"><Icon name={isExpanded ? 'chevronDown' : 'chevronRight'} size={12} noflip /></span>
                     <span class="tree-kind is-dir is-root-icon"><Icon name={node.isPrimaryRoot && onScratches() ? 'workbench' : 'folder'} size={13} /></span>
@@ -685,6 +682,9 @@
                   {#if gitLetter}<span class="tree-git-mark mono" aria-hidden="true" data-git={gitLetter} data-testid="ide-tree-git-status">{gitLetter === 'U' ? '?' : gitLetter}</span>{/if}
                   {/if}
                 </button>
+                {#if node.entry.kind === 'file' && scratchMockupPath(node.entry.path)}
+                  <button type="button" class="btn ghost small tree-preview" title="Preview {node.entry.name}" aria-label="Preview {node.entry.name}" data-testid="scratch-tree-preview" onclick={() => showMockups(scratchMockupPath(node.entry.path))}>Preview</button>
+                {/if}
                 <button type="button" class="icon-btn side-row-more tree-more" tabindex="-1" aria-hidden="true" aria-label="Actions for {node.entry.name}" title="Actions for {node.entry.name} (⇧F10)" onclick={(e) => openNodeMenu(e, node)}><Icon name="more" size={13} /></button>
                 {#if dirtyDir || gitLetter}<span class="sr-only" id={treeId + '-' + rowIndex}>{gitLetter ? statusNames[gitLetter] : 'Contains changes. Press Shift+F10 to show changed files.'}</span>{/if}
                 {#if dirtyDir}
@@ -714,6 +714,7 @@
 
 <style>
   .tree-panel { display: flex; flex-direction: column; block-size: 100%; min-block-size: 0; min-inline-size: 0; overflow: hidden; }
+  .tree-preview { flex: none; color: var(--accent-text); min-block-size: 0; block-size: 100%; padding-block: 0; }
   .tree-filter-wrap { position: relative; display: flex; align-items: center; inline-size: 100%; }
   .tree-filter { inline-size: 100%; }
   .tree-filter-count { position: absolute; inset-inline-end: 24px; padding: 0 6px; border-radius: var(--radius-s); background: var(--accent-soft); color: var(--accent-text); font-size: var(--fs-xs); pointer-events: none; }

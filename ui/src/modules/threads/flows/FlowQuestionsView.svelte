@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { delegated as delegatedToAi } from './factoryModel';
   // Flow Monitor › Questions: open clarifications first, each answerable inline
   // (an option, or your own words — Enter sends, Shift+Enter is a new line) or
   // dismissable; answered ones show who answered — the AI conductor when the
@@ -52,15 +53,20 @@
 {:else}
   <ul class="fqv" data-testid="flow-questions">
     {#each [...open, ...closed] as q (q.id)}
-      <li class="fqv-card" class:open={q.status === 'open'} data-testid="flow-question-{q.id}">
+      {@const delegated = delegatedToAi(snap, q)}
+      <li class="fqv-card" class:open={q.status === 'open' && !delegated} data-testid="flow-question-{q.id}">
         <div class="fqv-top">
           <strong class="fqv-q" dir="auto">{q.question}</strong>
           {#if q.blocking && q.status === 'open'}<FlowBadge meta={BLOCKING} testid="flow-question-blocking-{q.id}" />{/if}
-          <FlowBadge meta={questionMeta(q.status)} />
+          {#if delegated}
+            <span class="fqv-step">{snap.run.status === 'running' ? 'AI is answering' : 'Delegated to AI'}</span>
+          {:else}
+            <FlowBadge meta={questionMeta(q.status)} />
+          {/if}
         </div>
         {#if q.step_key}<span class="fqv-step">Step · {q.step_key.replace(/_/g, ' ')}</span>{/if}
         {#if q.context}<p class="fqv-ctx" dir="auto">{q.context}</p>{/if}
-        {#if q.status === 'open'}
+        {#if q.status === 'open' && !delegated}
           {#if q.options.length > 0}
             <div class="fqv-opts">
               {#each q.options as o, i (`${i}:${o}`)}

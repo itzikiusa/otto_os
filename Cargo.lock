@@ -4669,6 +4669,7 @@ dependencies = [
  "tracing",
  "uuid",
  "zeromq",
+ "zip",
  "zstd",
 ]
 
@@ -5437,7 +5438,7 @@ dependencies = [
 
 [[package]]
 name = "ottod"
-version = "0.8.6-rc.4"
+version = "0.8.6-rc.5"
 dependencies = [
  "axum",
  "axum-server",

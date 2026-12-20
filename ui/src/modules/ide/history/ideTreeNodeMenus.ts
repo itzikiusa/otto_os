@@ -15,6 +15,9 @@ import { ideAgent } from '../store/ideAgentController.svelte';
 import { resolveRepoRootForPath } from '../store/ideRepoTestAndBuildTags';
 import { promptPutLocalHistoryLabel, type IdeCompareMode } from './ideComparisonLoader';
 import { buildManifestMenuItems } from './ideManifestActions';
+import { scratchMockupPath, showMockups } from '../mockups/openMockup';
+import { onScratches } from '../shell/ideScratches.svelte';
+import { auth } from '../../../lib/stores/auth.svelte';
 
 export interface FlatTreeNode {
   entry: IdeFsEntry;
@@ -219,6 +222,17 @@ export function showTreeNodeContextMenu(
   };
 
   const items: MenuItem[] = [];
+  const review = !isDir && scratchMockupPath(entry.path);
+  if (review) items.push({ label: 'Preview', icon: 'eye', action: () => showMockups(review) });
+  if (!onScratches() && ide.target.kind === 'local' && auth.can('agents', 'edit') &&
+      (isDir || (entry.kind === 'file' && /\.(html?|zip)$/i.test(entry.name)))) {
+    const request = { path: entry.path, target: ide.targetPayload, folder: isDir };
+    items.push({
+      label: isDir ? 'Save folder as a mockup ZIP…' : 'Save mockup to Scratches',
+      icon: 'gallery',
+      action: () => void import('../../../lib/scratches/saveMockup').then(m => m.saveMockup(request)),
+    });
+  }
   if (isDir) {
     if (cb.isDirty?.(entry.path) && cb.showChanges) {
       items.push({ label: 'Show changed files…', icon: 'file', action: () => cb.showChanges?.(entry.path) });

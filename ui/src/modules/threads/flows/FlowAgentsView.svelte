@@ -3,6 +3,7 @@
   // thread is in the flow's story, the root thread's body (FlowStory).
   import type { FlowRunSnapshot } from '../../../lib/api/types';
   import FlowBadge from './FlowBadge.svelte';
+  import { flowRunState } from './flowRunState.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
   import { flowActivity, taskProgress } from './flowCapacity';
   import { durationLabel, isTaskStep, stagesShown, stepMeta } from './flowModel';
@@ -13,7 +14,7 @@
   const progress = $derived(taskProgress(snap));
 </script>
 
-<p class="fav-story"><span>{activity || 'Every agent’s thread is in the flow’s story.'}</span><FlowThreadLink sessionId={snap.run.root_session_id} label="Open the story" testid="flow-open-story" /></p>
+<p class="fav-story"><span>{activity || 'Every agent’s thread is in the flow’s history.'}</span><FlowThreadLink sessionId={snap.run.root_session_id} label="Open history" testid="flow-open-story" beforeopen={() => flowRunState.show(snap.run.id, 'history')} /></p>
 
 {#if stages.shown.length > 0}
   <h4 class="fav-h">Steps</h4>

@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use futures_util::{StreamExt, stream};
 use otto_core::{Error, Id, Result, new_id};
 use serde_json::{Value, json};
 
@@ -66,12 +65,16 @@ impl Stage<'_> {
             );
             return self.after_planning(summary).await;
         }
-        let previous = self.prior_summaries().await?;
+        let mut previous = self.prior_summaries().await?;
         let snap = self.service.store.snapshot(&self.run.id).await?;
+        previous.push_str(&super::discovery::inventory(&snap).await?);
         let findings = snap
             .findings
             .iter()
-            .filter(|f| f.status == FindingStatus::Verified)
+            // Performance claims and their verdicts are already in the full inventory.
+            .filter(|f| {
+                f.status == FindingStatus::Verified && f.lens != super::discovery::CANDIDATE
+            })
             .collect::<Vec<_>>();
         let allow_empty_paths = self.run.config.read_only;
         let allow_external_paths = self.run.config.read_only;
@@ -126,9 +129,10 @@ impl Stage<'_> {
              Write the checklist (at most 200 checks) from these sources:\n\
              1. The acceptance criteria in the request.\n\
              2. Proper behaviour in general: the repository builds and its existing tests and linters pass. Find the commands in the repository (manifests, AGENTS.md, scripts); never assume them.\n\
+             Check required tool versions against the baseline inventory. Fresh workers do not inherit shell exports. When a non-default interpreter is required, put the observed absolute executable or environment prefix directly in the command. Never invent a path or alter the test selection. Use a repository-provided heavy.sh for shared builds only when appropriate, never for all work.\n\
              3. Each selected skill ({skills}): what that skill says a correct result must satisfy. Set skill to its name.\n\
              4. When the change has a user-facing or API surface, at least one visible check: ui, with what to capture and, in how, which page and state to show, what the repository can run to capture it (Playwright, its end-to-end harness, a CLI capture) and, for a web page, how to save a self-contained HTML snapshot of it (the page's DOM in that state with inline CSS and images as data URIs), or human with the steps to look when nothing can capture it; or api, preferably as requests on {{{{base_url}}}}, each with at least one assertion such as its status (a request without one is refused; the daemon runs them through its API client) and, in how, how to start the service locally on a given port; else a command that sends the request and exits non-zero when a field is wrong.\n\
-             5. For performance work, metric checks with the measured baseline, the target and the command that measures them; that command prints a final line OTTO_METRIC <name>=<number>.\n\
+             5. For performance work, metric checks with the measured baseline, target and a measuring command printing OTTO_METRIC <name>=<number> on its own line per metric. Use one identical command for every metric from the same workload (e.g. search p50, p95 and allocations). It will run once. Keep full builds and cross-task benchmarks on the integrated tree. Prefer targeted commands for each isolated task.\n\
              Kinds: command (a command exits 0), api (a request returns the stated fields), ui (a behaviour shown by captured images or an HTML snapshot), metric (a measured number meets a target), inspect (an independent agent confirms it by reading the code and cites file and line), human (only the person can judge). Priority says how much a failing check is worth fixing; every check is still verified.\n\
              Apply one test to every check: would this check fail if the work were broken? Rewrite or drop any check that would not.\n\
              {COVERAGE}\n{LADDER}\n\
@@ -412,7 +416,17 @@ impl Stage<'_> {
         };
         let task_review = (stages.task_review.run == Some(false))
             .then(|| reason(&stages.task_review, "The plan needs no per-task review."));
-        let review = (stages.review.run == Some(false))
+        // A planner cannot declare its own discoveries verified. Retain
+        // each enabled independent review phase when candidates are open.
+        let discoveries = s.findings.iter().any(|f| {
+            f.lens == super::discovery::CANDIDATE
+                && matches!(
+                    f.status,
+                    FindingStatus::Unverified | FindingStatus::Verified
+                )
+                && f.duplicate_of.is_none()
+        });
+        let review = (stages.review.run == Some(false) && !discoveries)
             .then(|| reason(&stages.review, "The plan needs no review."));
         let mut dropped = Vec::new();
         for (step, spec) in s.steps.iter_mut().zip(&s.run.config.steps) {
@@ -816,22 +830,21 @@ impl Stage<'_> {
         } else {
             1
         };
-        let concurrent = self.parallel_agents().min(worktrees.max(1));
-        let results = stream::iter(tasks.into_iter().map(|task| async move {
+        if tasks.is_empty() {
+            return Ok(true);
+        }
+        for repo in self.repo.repos.values() {
+            repo.check_branch().await?;
+        }
+        let concurrent = self.linked_parallel_agents().await.min(worktrees.max(1));
+        let pending = tasks.into_iter().map(|task| async move {
             if review {
                 Box::pin(self.review_task(&task.id)).await
             } else {
                 Box::pin(self.run_task(&task.id, false, reviews_later)).await
             }
-        }))
-        .buffer_unordered(concurrent)
-        .collect::<Vec<_>>()
-        .await;
-        Ok(results
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .all(|done| done))
+        });
+        super::scheduling::run(pending, concurrent).await
     }
 
     pub(super) async fn run_task(&self, id: &Id, fix: bool, review_later: bool) -> Result<bool> {
@@ -883,13 +896,11 @@ impl Stage<'_> {
         } else {
             AgentRole::Implementer
         };
-        let heavy = self.run.preset_id == "test-coverage";
         let Some(receipt) = self
             .call(
                 Call::new(role, &key, &prompt)
                     .task(id, cwd.as_deref())
-                    .write()
-                    .heavy(heavy),
+                    .write(),
             )
             .await?
         else {
@@ -922,7 +933,6 @@ impl Stage<'_> {
                     Call::new(role, &repair_key, &repair)
                         .task(id, cwd.as_deref())
                         .write()
-                        .heavy(heavy)
                         .continue_thread(receipt.session.clone()),
                 )
                 .await?
@@ -1014,13 +1024,7 @@ impl Stage<'_> {
             // staging area. Apply while holding the checkout's integration lock
             // so disjoint workers cannot race Git's worktree validation.
             if self.prior(&format!("{key}-integrated")).await?.is_none() {
-                if let Some(expected) = &repo.head_ref
-                    && crate::token_opt::head_ref(Path::new(root)).await? != *expected
-                {
-                    return Err(Error::Conflict(
-                        "the caller's Git branch or HEAD changed during this flow".into(),
-                    ));
-                }
+                repo.check_branch().await?;
                 let integrated = match apply_slice(
                     Path::new(root),
                     worker,

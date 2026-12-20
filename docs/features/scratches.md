@@ -59,6 +59,50 @@ run configurations, Local History, search and the agent dock.
    - **Vault: save as note.** Choose the vault and path (default
      `scratches/<name>.md`). Overwriting an existing note asks first.
 
+## Review mockups on another computer
+
+Choose **IDE → Scratches → Mockups** or press ⌘K and select **Preview
+mockups in Scratches**. An existing HTML or ZIP scratch also has a
+**Preview** button in the tree. Opening a ZIP from the tree starts its
+preview. A ZIP restored in an editor tab has a page picker and **Full preview**.
+
+1. **Save one file.** Choose a self-contained HTML page, one ZIP, several
+   pages with their assets, or **Folder…**. Check the proposed name and
+   choose **Save and preview**. One page stays HTML. A folder or multiple
+   files become a single ZIP under `Mockups/`. A supplied ZIP stays intact.
+   Otto appends ` (2)`, ` (3)` and so on when a name is taken.
+2. **Start from the host.** From a Threads file tab or a local IDE project's
+   file menu, choose **Save mockup to Scratches**. For a site with relative
+   links, select its design folder and choose **Save folder as a mockup
+   ZIP…**. The folder action copies supported web files from disk. Choose
+   a folder containing only the design you intend to review. The original
+   stays in place.
+3. **Explore.** The preview starts at the shallowest index page when there
+   is one. Follow links or open **Browse pages and files**. **Pages** lists
+   the designs. **Files** lets you enter folders, inspect text and images,
+   or search across the archive. Press Enter in the search field to open
+   the first match, or use ↓ and ↑ to choose a result before pressing Enter.
+   For example, `pages/checkout.html` can load
+   `../styles/shop.css` and link to `receipt.html#total`. Nothing is extracted.
+   Switch between **Source** and **Preview**. **Full view** hides the IDE
+   and review controls. Press Escape or use **Exit full view** to return.
+4. **Return elsewhere.** Use **Copy page link**. On narrow screens it is
+   in **More actions**. Open it in a browser signed in to the same Otto
+   account on the same host. When remote access is already configured,
+   Otto can use that address. A localhost link works only on the host.
+   The link contains the scratch path, page and anchor. It grants no
+   access. An unsaved editor buffer must be saved before another device
+   can see it.
+5. **Give feedback.** Open **Comments** and write a page note or use
+   **Pin on page**, pick a spot and choose **Add comment**. Click a
+   comment's location to revisit it. **All pages** gathers notes across
+   the ZIP. Resolve or reopen them, or use **Copy all open comments** to
+   bring the feedback to a thread. Other open views refresh automatically.
+   Pins use text context and relative coordinates, so their position can
+   vary with screen size. Notes belong to the signed-in owner and exact
+   file and entry paths. Renaming a file changes its review address.
+   **Download original** retrieves the file without adding notes to it.
+
 ## From the Workbench
 
 Scratch files used to be DB docs on a separate Workbench page. The first time
@@ -83,6 +127,8 @@ the revisions are not replayed into Local History.
 REST: `GET /api/v1/scratches` (`root` + files), `GET /api/v1/scratches/file?path=`,
 `PUT /api/v1/scratches/file`. See [api.md → Scratches](../contracts/api.md).
 The IDE itself uses the `/ide/*` routes like any project.
+The [mockup routes](../contracts/api.md) under `/api/v1/scratches/mockups`
+list, import, copy and preview files and manage their comments.
 
 MCP (agents), all on the session owner's folder:
 
@@ -94,6 +140,16 @@ MCP (agents), all on the session owner's folder:
 
 - The `/scratches` file API reads and writes UTF-8 text up to 5 MB per file and
   lists up to 2,000 files; the IDE has its own limits.
+- Mockups allow 32 MiB per ZIP, 64 MiB unpacked, 1,000 entries, 5 MiB per
+  UTF-8 HTML page and 12 MiB per asset. Each review supports 500 comments
+  of up to 4,000 characters each. Hidden and unsupported files are omitted
+  from browsing. Paths outside the archive and links to other files on
+  the host are refused.
+- Previews work best with static pages, local styles, images and fonts.
+  Scripts start off. For a trusted page, choose **Scripts off** or
+  **More actions → Enable scripts…** and confirm. Consent applies to that
+  page. The isolated frame blocks remote resources and API requests.
+  Apps requiring a server or a module loader need a self-contained export.
 - Markdown images that pointed at Workbench assets (`asset:<id>`) don't render
   any more; the assets stay in the archive.
 - Files are personal: there is no sharing between users. A workspace rooted
@@ -101,6 +157,13 @@ MCP (agents), all on the session owner's folder:
   through that workspace's own project, like any file under it.
 
 ## Troubleshooting
+
+- **Missing styles or links.** Save the parent folder or a ZIP with the
+  original directory structure. Check file names and capitalization in
+  **Files**. A standalone HTML scratch cannot read neighboring scratches.
+- **Another computer cannot see the mockup.** Open the same Otto host and
+  account, then find it in **Scratches → Mockups**. A separate installation
+  on another computer has its own Scratches folder.
 
 - **"Couldn't open Scratches".** The daemon could not create or read
   `~/Otto/Scratches/<user id>` (permissions, a full disk) — the toast says why.

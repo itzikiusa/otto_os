@@ -15,6 +15,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { router } from '../../lib/router.svelte';
   import { codeWrap } from '../../lib/stores/codeWrap.svelte';
+  import { auth } from '../../lib/stores/auth.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { fileReading, fileTabLabels } from './fileReading';
   import { fileMentionContext, type ComposerContext } from './runtime/composerContext';
@@ -137,6 +138,21 @@
     const items: MenuItem[] = [];
     if (!tabState.tabs.find((t) => t.path === path)?.pinned) {
       items.push({ label: 'Pin preview', icon: 'star', action: () => threads.pinFileTab(wsKey, path) });
+    }
+    if (auth.can('agents', 'edit') && /\.(?:html?|zip)$/i.test(path)) {
+      const file = resolveFilePath(path);
+      const dir = file.slice(0, file.lastIndexOf('/'));
+      const target = { kind: 'local' as const, root: cwd || dir };
+      const buffer = file === requested && matchedRead && !matchedRead.truncated && /\.html?$/i.test(file) ? matchedRead.content : undefined;
+      const save = () => import('../../lib/scratches/saveMockup');
+      items.push({
+        label: 'Save mockup to Scratches', icon: 'gallery',
+        action: () => void save().then(m => m.saveMockup({ target, path: file, folder: false }, buffer)),
+      });
+      if (dir && /\.html?$/i.test(file)) items.push({
+        label: 'Save folder as a mockup ZIP…', icon: 'archive',
+        action: () => void save().then(m => m.saveMockup({ target, path: dir, folder: true })),
+      });
     }
     items.push(
       { label: 'Insert @file into composer', icon: 'send', action: () => insertIntoComposer(path, ownerId, cwd) },

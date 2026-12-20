@@ -170,7 +170,8 @@
   };
   let prevMsgIds: string[] = [];
   const messageIds = $derived.by(() => (prevMsgIds = collectMessageIds(rows, prevMsgIds)));
-  const showInlineFlow = $derived(isFlowRoot && messageIds.length === 0);
+  // A run update must not drag the operator to the end of the root chat.
+  const showInlineFlow = $derived(isFlowRoot && flowRunState.viewFor(flowRun?.runId) !== 'chat');
   const approvals = $derived(new Map([...(p ? pendingApprovals(p) : []), ...mcpAsks.rows(sessionId)].map((a) => [a.requestId, a] as const)));
   const turn = $derived(p ? latestTurn(p) : null);
   const closed = $derived(session?.status === 'closed');
@@ -190,7 +191,7 @@
   $effect(() => void secretRequests.load());
   // What the agent waits on the person for: answered in the attention dock.
   const attention = $derived(attentionItems(p?.requests ?? [], secretAsk, mcpAsks.pending(sessionId)));
-  const composerFolded = $derived(attention.length > 0 && !draft.text.trim() && draft.images.length === 0); // the dock answers: one row until they type
+  const composerFolded = $derived((attention.length > 0 || (showInlineFlow && !draft.context.length)) && !draft.text.trim() && !draft.images.length);
 
   let composerBoxEl = $state<HTMLDivElement | null>(null);
   let composerEl = $state<HTMLTextAreaElement | null>(null);
@@ -404,6 +405,7 @@
     const fresh = submitted.fresh_context || !!sw.provider || sw.account_id !== undefined;
     const delivery: PromptDelivery | undefined = !fresh ? (chosen ?? 'queue') : undefined;
     acknowledgeComposer(draft, submitted);
+    if (typeof isFlowRoot !== 'undefined' && isFlowRoot && flowRun) flowRunState.show(flowRun.runId, 'chat');
     if (typeof composerEl !== 'undefined' && composerEl) composerEl.style.height = '';
     if (!running && !fresh && typeof buildOptimisticUserMessage === 'function') {
       const lastOrd = typeof p !== 'undefined' && p && p.items.length > 0 ? p.items[p.items.length - 1].ordinal : 0;
@@ -560,7 +562,7 @@
   <div class="rt-viewport">
   <div class="rt-scroll" class:isolated={!ui.overlayOpen} bind:this={scroller}>
     <div class="rt-stream" bind:this={streamEl} data-runtime-stream>
-      <div class="rt-col">
+      <div class="rt-col" style:max-inline-size={showInlineFlow ? '1140px' : undefined}>
         <LoadState what="conversation" loading={!p && !loadError} error={p ? staleError : loadError} empty={!p} onretry={() => runtimeViews.retry(sessionId)}>
           {#if isFlowRoot}<LazyMount lazy={FlowStoryView} what="the flow’s story" variant="panel" props={{ sessionId, workspaceId: session?.workspace_id ?? null }} />{/if}
           {#if rows.length === 0}
@@ -569,7 +571,7 @@
               title="Start the conversation"
               body="Replies, tool calls and approvals stream here as the agent works."
             />{/if}
-          {:else if p}
+          {:else if p && (!showInlineFlow || !flowRun || approvals.size)}
             <RuntimeHistoryBar
               {sessionId} hasOlder={p.hasOlder} olderTurns={p.olderTurns} {loadingOlder} totalRows={rows.length}
               windowStart={reading.start} mountedRows={visibleRows.length} {scroller} {streamEl}
@@ -596,7 +598,7 @@
           {/if}
           <RuntimeTurnStatus
             projection={p} {workingFor} {ownTurn}
-            background={closed ? [] : background}
+            background={closed ? [] : flowRunState.footerTasks(background, showInlineFlow ? flowRun : null, runtimeThreads)}
             {sessionId}
             {outcome}
             {failure}
@@ -612,7 +614,7 @@
   </div>
   <RuntimeFollow bind:this={followRef} {sessionId} readingScope={positionScope} onlatest={reading.returnToLiveTail} hasNewer={reading.newer > 0} scroller={showInlineFlow ? null : scroller} seq={Math.max(p?.lastSequence ?? 0, liveSeq)} {messageIds} needs={attentionPillText(attention)} firstRow={visibleRows[0] ? timelineRowKey(visibleRows[0]) : null} bind:holdFrom={reading.holdFrom} />
   </div>
-  {#if MinimapView.component}<MinimapView.component {sessionId} {focused} items={p?.items ?? []} turns={p?.turns ?? []} {messageIds} {scroller} {paneEl} onexpand={expandForMinimap} />{/if}
+  {#if !showInlineFlow && MinimapView.component}<MinimapView.component {sessionId} {focused} items={p?.items ?? []} turns={p?.turns ?? []} {messageIds} {scroller} {paneEl} onexpand={expandForMinimap} />{/if}
   <RuntimeStreamTools root={streamEl} {rows} rowCap={visibleRows.length} reveal={reading.revealSearchHit} bind:text={draft.text} composer={composerEl} />
 
   <RuntimeRecovery bind:this={recovery} {sessionId} {draft} projection={p} agent={agentName} {ready}
@@ -708,7 +710,7 @@
         autocapitalize="off"
         autocomplete="off"
         disabled={draft.reopening}
-        placeholder={composerPlaceholderText(closed, approvals, running, agentChat, planOn, threadPrefs.midTurn === 'steer' && canSteer)}
+        placeholder={showInlineFlow && !closed && !approvals.size && !running ? 'Message the root thread' : composerPlaceholderText(closed, approvals, running, agentChat, planOn, threadPrefs.midTurn === 'steer' && canSteer)}
         aria-label="Message"
         aria-autocomplete="list"
         aria-controls={mentionAria.listId ?? emojiAria.listId ?? (suggestions.length > 0 ? `${popId}-list` : undefined)}
@@ -777,7 +779,7 @@
   .rt-newer-meta { font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; }
   .rt-composer { position: relative; display: flex; flex-direction: column; gap: var(--sp-3); padding-block: var(--sp-4) var(--sp-3); padding-inline: var(--sp-5) var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-l); background: var(--surface); box-shadow: var(--shadow-card); flex-shrink: 0; }
   .rt-composer.rt-folded { flex-direction: row; align-items: center; padding-block: var(--sp-2); }
-  .rt-composer.rt-folded textarea { flex: 1; min-inline-size: 0; } .rt-folded .rt-foot > :global(:not(:first-child):not(:last-child)) { display: none; }
+  .rt-composer.rt-folded textarea { flex: 1; min-inline-size: 0; min-block-size: 1lh; } .rt-folded .rt-foot > :global(:not(:first-child):not(:last-child)) { display: none; }
   .rt-composer:global([data-drop]) { border-color: var(--accent-line-strong); background: var(--accent-faint); }
   .rt-composer:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 1px var(--accent-line); }
   .rt-composer textarea { inline-size: 100%; min-block-size: calc(2lh); max-block-size: 40cqb; resize: none; border: 0; padding: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-l); line-height: 1.6; unicode-bidi: plaintext; text-align: start; outline: none; field-sizing: content; }

@@ -185,6 +185,7 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
         .route("/ide/history/snapshot", post(history_snapshot))
         .layer(buffer_body());
     buffer_routes
+        .merge(crate::scratches::mockups::routes())
         .merge(
             Router::new()
                 // B. OS/Arch Toolchains, Detected SDKs, Custom Local SDKs & SDK Downloader

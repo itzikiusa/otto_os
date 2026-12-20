@@ -1081,6 +1081,11 @@ composer capability parity, the shared `ModelPicker`, and the thread switcher:
 
 ### 12. Preview (Markdown, HTML, images, JSON, Mermaid, D2, tables)
 
+For HTML mockups or a ZIP of pages and assets, open **Scratches → Mockups**.
+The [mockup preview](./scratches.md#review-mockups-on-another-computer)
+supports a full view, folder browsing and comments from another signed-in
+browser. Each design set occupies a single file in the project.
+
 A previewable file gets three icon buttons at the end of the tab strip:
 **Editor**, **Editor and preview** (Split) and **Preview**. The pressed one is
 what the pane shows. In the stacked phone layout the control shows Editor and

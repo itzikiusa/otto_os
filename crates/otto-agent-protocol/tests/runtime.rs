@@ -5281,7 +5281,11 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage"
         );
         let s = create_as(&rt, cwd, RuntimeProvider::Agy).await;
         rt.prompt(&s.id, "original").await.unwrap();
-        host.wait_n(is_type("turn_item.updated"), 2).await;
+        // Counting item updates doesn't establish that the agent closed stdin.
+        // Wait for the marker it emits after closing the pipe on both transports.
+        host.wait(|e| matches!(&e.body, RuntimeEventBody::TurnItemUpdated { turn_item }
+            if matches!(&turn_item.kind, TurnItemKind::AssistantMessage { text, .. } if text == "working")))
+            .await;
         if held {
             let socket = socket_path_for(&dir.path().join("holders"), &s.id).unwrap();
             assert!(socket.exists(), "the held case must use a holder");
@@ -5292,8 +5296,10 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage"
         )
         .await;
         std::fs::write(dir.path().join("finish"), "").unwrap();
+        let result = result.unwrap();
         assert!(
-            matches!(result.unwrap(), Err(Error::Conflict(m)) if m.contains("stopped accepting input"))
+            matches!(&result, Err(Error::Conflict(m)) if m.contains("stopped accepting input")),
+            "held={held}, steer result: {result:?}"
         );
         assert_eq!(user_texts(&host), ["original"]);
         assert_eq!(

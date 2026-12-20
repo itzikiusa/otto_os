@@ -625,6 +625,10 @@ GET /scheduled-tasks/{id}	scheduled_tasks view + ws viewer · — · ScheduledTa
 GET /scheduled-tasks/{id}/runs	scheduled_tasks view + ws viewer · — · ScheduledTaskRun[]
 GET /scratches	Agents:View · ?query= filters by a case-insensitive path substring · {root, files: ScratchFile[]} — root is the folder's canonical path; files newest first (hidden dot files skipped, at most 2 000)
 GET /scratches/file	Agents:View · ?path=<relative path> · ScratchFile & {content}; 404 when missing; 400 for a path outside the folder (.., absolute, a symlink out), a non-UTF-8 file or one over 5 MB
+GET /scratches/mockups	Agents:View · — · {files: ScratchFile[], open: Record<string,number>, truncated: boolean} for HTML and ZIP files in Scratches, newest first, up to 2,000. Open comment counts are keyed by page path.
+GET /scratches/mockups/asset	Agents:View · ?path=&entry= or ?path=&original=true · One member, a standalone page or the original file as an uncacheable binary download. Files outside the supported types and symlinks are refused.
+GET /scratches/mockups/comments	Agents:View · ?path= · ScratchComment[] for the entire file, in creation order.
+GET /scratches/mockups/manifest	Agents:View · ?path= · ScratchMockup for an existing HTML or ZIP scratch.
 GET /secret-requests	Agents:View + **human credential** · — · {items:[{request_id, session_id, workspace_id, prompt, name?}]} — the caller's own unanswered private secret requests (in memory only; never a value)
 GET /security-posture	root · — · SecurityPostureResp {network_listener, network_listener_port?, network_certificate_sha256? (active leaf fingerprint), network_certificate_pem? (public leaf only, PEM encoded from the bound TLS listener, absent or null when unavailable), network_origins?: string[] (LAN HTTPS addresses), loopback_only, network_listener_restart_required, ac…
 GET /self-improvement	ws viewer, per workspace · — · SelfImprovementSummary {workspaces, enabled, pending, pending_workspaces} over the caller's unarchived workspaces they can view
@@ -1397,6 +1401,9 @@ POST /scheduled-tasks/preview	scheduled_tasks edit · {schedule, timezone?} · {
 POST /scheduled-tasks/runs/{run_id}/cancel	scheduled_tasks edit + ws editor · — · {ok:true} — stop a running run: its agent session is killed (no retry), a shell task's process group is killed, a workflow hand-off's workflow run is cancelled; the run settles canceled (announced by scheduled_task_run_updated; a scheduled run still advances the cursor). Stoppable from the moment Run now retur…
 POST /scheduled-tasks/{id}/convert-to-workflow	scheduled_tasks edit + ws editor · ConvertTaskReq {disable_task?} · ConvertTaskResp {workflow_id, trigger_id}. The workflow, trigger, and optional source pause commit atomically.
 POST /scheduled-tasks/{id}/run	scheduled_tasks edit + ws editor · — · ScheduledTaskRun — the manual run, returned at once in running (it executes in the background; completion arrives as scheduled_task_run_updated, or poll the runs list). 409 while a run of the task is already in progress
+POST /scratches/mockups/comments	Agents:Edit · {path, entry?, body, fragment?, pin?} · The saved ScratchComment. Each file holds up to 500 comments.
+POST /scratches/mockups/copy	Agents:Edit, human · {target: IdeTargetSpec, path, folder: boolean} · ScratchMockup. Copy an HTML page, ZIP or a design folder from an authorized local IDE project. Folders are packed into one ZIP. Hidden files, links, dependencies in node_modules and unsupported assets are excluded. The original is left in place.
+POST /scratches/mockups/import	Agents:Edit · ?name= and a raw HTML or ZIP body · ScratchMockup. Creates **one file** under Mockups/, suffixing duplicate names. The archive is never extracted to disk.
 POST /secret-requests/{id}	Agents:Edit + **human credential**; only the thread's **owner**, not impersonated · {value: string} (≤ 8 KiB, non-blank) or {decline: true} · 204. **404** once answered, timed out or not the caller's. Answers otto.request_secret (T3 Code #15907): a thread's agent asks its owner for a secret; the request lives only in the daemon's memory (≤ 170 s), …
 POST /security-profiles/{id}/test
 POST /security-targets/{id}/confirm
@@ -1476,6 +1483,7 @@ POST /thread-flows/presets
 POST /thread-flows/runs/{run_id}/security/cases
 POST /thread-flows/{run_id}/checks
 POST /thread-flows/{run_id}/control
+POST /thread-flows/{run_id}/directions
 POST /thread-flows/{run_id}/findings
 POST /thread-flows/{run_id}/pull-request
 POST /thread-flows/{run_id}/questions/{qid}/answer
@@ -1687,6 +1695,7 @@ PUT /room-recap-settings
 PUT /room-settings
 PUT /runtime-sessions/{id}/draft	ws editor + owner-or-admin, **person only** · {revision, draft: RuntimeDraftContent}; body ≤ 24 MiB · RuntimeDraftRecord with incremented revision. **409** stale revision; **413** size/count quota; **400** malformed attachment or selection; **415** unsupported attachment MIME. No prompt is sent
 PUT /scratches/file	Agents:Edit · {path, content} (≤ 5 MB) — parent folders are created · ScratchFile & {created} — the previous and the new content both land in the IDE's Local History for the folder
+PUT /scratches/mockups/comments/{id}	Agents:Edit · {resolved: boolean} · The updated ScratchComment, or 404 if the caller does not own it.
 PUT /security-profiles/{id}
 PUT /security-targets/{id}
 PUT /self-improvement	ws admin, per workspace · {enabled: bool} · BulkImprovementResp {changed, workspaces, skipped} — sets enabled (which also gates live evolve) in every unarchived workspace the caller administers; skipped = visible workspaces without Admin. Person-only (agent credentials are refused)

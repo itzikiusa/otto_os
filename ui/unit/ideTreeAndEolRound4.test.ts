@@ -48,6 +48,9 @@ test('G19: the delete prompt names open files with unsaved changes', () => {
     '../store/ideRepoTestAndBuildTags': { resolveRepoRootForPath: () => null },
     './ideComparisonLoader': { promptPutLocalHistoryLabel: async () => false },
     './ideManifestActions': { buildManifestMenuItems: () => [] },
+    '../mockups/openMockup': { scratchMockupPath: () => '', showMockups() {} },
+    '../shell/ideScratches.svelte': { onScratches: () => false },
+    '../../../lib/stores/auth.svelte': { auth: { can: () => false } },
   }, {}, { relative: false });
   assert.equal(menus.deleteConfirmText('src', 'disk', []), 'Permanently delete “src” from disk?');
   assert.match(menus.deleteConfirmText('src', 'disk', ['a.ts']), /“a\.ts” has unsaved changes that will be lost/);

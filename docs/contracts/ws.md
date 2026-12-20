@@ -2173,7 +2173,7 @@ the full changed row for `step`, `task`, `question`, `finding`, `agent` and
 The example abbreviates the task row. The `run` payload is a lean header: the
 `ThreadFlowRun` without `prompt`, `config`, `context_digest`,
 `summary_markdown`, `comparison` and `metrics` (status, current step, error,
-timestamps and `review_scores` stay); when `prompt`, `config` or `context_digest`
+timestamps, `directions` and `review_scores` stay); when `prompt`, `config` or `context_digest`
 changed it carries `"_clipped": true`, so clients refetch the snapshot. The `metrics` payload is `FlowRunMetrics`. The `summary`
 payload is
 `{summary_markdown: string | null, comparison: ComparisonMetric[] | null}`.

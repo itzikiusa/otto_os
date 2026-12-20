@@ -14,6 +14,8 @@ use crate::service::{checkpoint, record_finding};
 use crate::token_opt::{clip, delta_review, diff_stat, owned_path};
 use crate::types::*;
 
+type ReviewedBatch = (Vec<ThreadFlowFinding>, HashMap<Id, Verification>);
+
 /// The checkpoint of build-gate checks that already failed on the working
 /// copy the flow started from: `{commands: [gate_key], summary}`.
 const PREEXISTING: &str = "preexisting-gate-failures";
@@ -363,7 +365,7 @@ impl Stage<'_> {
             })
             .await?;
         let lens_count = self.run.config.review_lenses.len() as u64;
-        let receipts = stream::iter(self.run.config.review_lenses.clone().into_iter().map(|lens| {
+        let mut receipts = stream::iter(self.run.config.review_lenses.clone().into_iter().map(|lens| {
             let scope = &scope;
             async move {
                 let prompt = format!(
@@ -373,8 +375,17 @@ impl Stage<'_> {
                 self.call(Call::new(AgentRole::LensReviewer, &key, &prompt).lens(&lens).delta(delta_only)).await
                     .map(|receipt| (lens, receipt))
             }
-        })).buffered(self.linked_parallel_agents().await).collect::<Vec<_>>().await
+        })).buffer_unordered(self.linked_parallel_agents().await).collect::<Vec<_>>().await
             .into_iter().collect::<Result<Vec<_>>>()?;
+        // Refill on any completion, then preserve the configured order for
+        // duplicate winners, scoring and the review handoff.
+        receipts.sort_by_key(|(lens, _)| {
+            self.run
+                .config
+                .review_lenses
+                .iter()
+                .position(|name| name == lens)
+        });
         if receipts.iter().any(|(_, r)| r.is_none()) {
             return Ok(false);
         }
@@ -427,26 +438,47 @@ impl Stage<'_> {
     pub(super) async fn verify(&self, round: u32, key: &str) -> Result<bool> {
         let snap = self.service.store.snapshot(&self.run.id).await?;
         let hardening_review = self.spec.key == "verify_audit";
+        let baseline = self.spec.kind == StepKind::Scan && self.spec.key == "perf_scan";
+        let integrated = !baseline
+            && !snap.run.config.read_only
+            && round == 1
+            && snap.tasks.iter().any(|t| t.status == TaskStatus::Done);
         let candidates: Vec<_> = snap
             .findings
             .into_iter()
             .filter(|f| {
+                let discovery = f.lens == super::discovery::CANDIDATE;
+                if baseline {
+                    return discovery
+                        && f.duplicate_of.is_none()
+                        && f.status == FindingStatus::Unverified;
+                }
                 f.round <= round
                     && f.duplicate_of.is_none()
                     && (matches!(f.status, FindingStatus::Unverified | FindingStatus::Fixed)
+                        || (integrated && discovery && f.status == FindingStatus::Verified)
                         || (hardening_review
                             && f.round < round
                             && f.status == FindingStatus::Verified))
             })
             .collect();
         let batches: Vec<_> = candidates.chunks(12).map(<[_]>::to_vec).collect();
-        let results = stream::iter(batches.into_iter().enumerate().map(|(chunk, findings)| async move {
+        let review = |(chunk, findings): (usize, Vec<ThreadFlowFinding>)| async move {
             let base_prompt = format!(
                 "Independently validate each claim against the implementation. Return verifications: [{{id,status,note}}]. \
                  For unverified claims use verified for a real issue or refuted for a false claim. \
                  For fixed or previously verified claims use reverified only if the issue is now resolved, or verified if it still stands. \
-                 Include specific code evidence in each note. Provide every id exactly once.{}\n{}",
-                if self.run.config.security.is_some() { super::pentest::TRIAGE } else { "" },
+                 {}Include specific code evidence in each note. Provide every id exactly once.{}\n{}",
+                if baseline {
+                    "Count independent causes only. If a second claim in this batch describes the same operation and the same fix, refute its independence and identify the original id in the note. Different costs in the same function may both be real. "
+                } else {
+                    ""
+                },
+                if self.run.config.security.is_some() {
+                    super::pentest::TRIAGE
+                } else {
+                    ""
+                },
                 json!(findings),
             );
             // Reuse the receipt only for the same batch and input states.
@@ -469,22 +501,20 @@ impl Stage<'_> {
                     base_prompt.clone()
                 };
                 let Some(receipt) = self
-                    .call(
-                        Call::new(AgentRole::Skeptic, &job, &prompt).delta(
-                            round > 1
-                                && self.run.config.delta_only_rereviews
-                                && !self.repo.repos.is_empty(),
-                        ),
-                    )
+                    .call(Call::new(AgentRole::Skeptic, &job, &prompt).delta(
+                        round > 1
+                            && self.run.config.delta_only_rereviews
+                            && !self.repo.repos.is_empty(),
+                    ))
                     .await?
                 else {
-                    return Ok((findings, None));
+                    return Ok(None);
                 };
                 if let Some(reason) = super::pentest::declined_reason(&receipt.report) {
                     return Err(Error::Upstream(format!("declined: {reason}")));
                 }
                 match validate_verifications(&findings, receipt.report.verifications) {
-                    Ok(validated) => return Ok((findings, Some(validated))),
+                    Ok(validated) => return Ok(Some((findings, validated))),
                     Err(err) => {
                         self.mark(&job, serde_json::Value::Null).await?;
                         if attempt == 0 {
@@ -496,25 +526,46 @@ impl Stage<'_> {
                 }
             }
             unreachable!()
-        }))
-        .buffered(self.linked_parallel_agents().await)
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
-        if results.iter().any(|(_, r)| r.is_none()) {
-            return Ok(false);
+        };
+        let width = self.linked_parallel_agents().await;
+        let jobs = batches.into_iter().enumerate().map(review);
+        if baseline {
+            // Each batch starts unverified and owns disjoint ids. Publishing
+            // it now updates the live count and removes it from the retry
+            // set even if a later reviewer is interrupted. Review of the
+            // integrated tree still commits a whole round together.
+            let pending = jobs.map(|job| async move {
+                let Some(batch) = job.await? else {
+                    return Ok(false);
+                };
+                self.publish_verifications(vec![batch], false).await
+            });
+            return super::scheduling::run(pending, width).await;
         }
+        let results = stream::iter(jobs)
+            .buffer_unordered(width)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let Some(results) = results.into_iter().collect::<Option<Vec<_>>>() else {
+            return Ok(false);
+        };
+        self.publish_verifications(results, integrated).await
+    }
+
+    async fn publish_verifications(
+        &self,
+        results: Vec<ReviewedBatch>,
+        integrated: bool,
+    ) -> Result<bool> {
         self.service
             .store
             .change(&self.run.id, |snap, _| {
                 if !self.live(snap) {
-                    return Ok(());
+                    return Ok(false);
                 }
-                for (findings, validated) in results {
-                    let Some(mut verified) = validated else {
-                        continue;
-                    };
+                for (findings, mut verified) in results {
                     for original in findings {
                         let Some(v) = verified.remove(&original.id) else {
                             continue;
@@ -525,7 +576,17 @@ impl Stage<'_> {
                             .find(|f| f.id == original.id && f.status == original.status)
                         {
                             f.status = v.status;
-                            f.verifier_note = Some(v.note);
+                            f.verifier_note = Some(
+                                if integrated
+                                    && original.lens == super::discovery::CANDIDATE
+                                    && original.status == FindingStatus::Verified
+                                    && let Some(prior) = &original.verifier_note
+                                {
+                                    format!("Baseline · {prior}\nIntegrated · {}", v.note)
+                                } else {
+                                    v.note
+                                },
+                            );
                             f.updated_at = Utc::now();
                             if self.run.config.security.is_some()
                                 && original.status == FindingStatus::Unverified
@@ -538,10 +599,9 @@ impl Stage<'_> {
                         }
                     }
                 }
-                Ok(())
+                Ok(true)
             })
-            .await?;
-        Ok(true)
+            .await
     }
 
     pub(super) async fn fix_loop(&self) -> Result<Option<String>> {
@@ -1205,6 +1265,20 @@ pub(super) fn command_argv(command: &str) -> Option<Vec<String>> {
         [one] if one.cd.is_none() => Some(one.argv.clone()),
         _ => None,
     }
+}
+
+/// Use the same quote, environment and leading `cd` parsing for scheduling
+/// as for evidence. This does not authorize any additional commands.
+pub(super) fn resource_args(command: &str) -> Option<(Vec<String>, bool)> {
+    let mut commands = attested_commands(command);
+    if commands.len() != 1 {
+        return None;
+    }
+    let cmd = commands.pop()?;
+    Some((
+        cmd.argv,
+        cmd.env.iter().any(|e| e.starts_with("CARGO_TARGET_DIR=")),
+    ))
 }
 
 /// Whether `command`'s exit code attests one command (see [`attested_commands`]):

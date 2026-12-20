@@ -111,6 +111,98 @@ fn paths(list: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn mockup_import_and_feedback_are_private_and_edits_do_not_rewrite_html() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = otto_server::test_support::mem_pool().await;
+    let ctx = ServerCtx::for_tests(&pool, tmp.path().join("data")).await;
+    let app = otto_ide::api_router(std::sync::Arc::new(ctx));
+    let (alice, bob) = (user("alice"), user("bob"));
+    let base = "/scratches/mockups";
+    let comments = format!("{base}/comments");
+    let path = "Mockups/One.html";
+    let page = "<h1>One</h1>";
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{base}/import?name=One.html"))
+        .body(Body::from(page))
+        .unwrap();
+    req.extensions_mut().insert(AuthUser(alice.clone()));
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let created: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(created["path"], path);
+    for route in ["manifest", "asset", "comments"] {
+        let url = format!("{base}/{route}?path={path}");
+        assert_eq!(
+            send(&app, &bob, Method::GET, &url, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let bad = [
+        json!({"path":path,"body":"  "}),
+        json!({"path":path,"body":"missing","entry":"x.html"}),
+        json!({"path":path,"body":"bad","pin":{"label":"x","x":1.1,"y":0.0}}),
+        json!({"path":path,"body":"bad","fragment":"x".repeat(501)}),
+        json!({"path":path,"body":"long".repeat(1001)}),
+    ];
+    for req in bad {
+        let resp = send(&app, &alice, Method::POST, &comments, Some(req)).await;
+        assert!(resp.0.is_client_error(), "{resp:?}");
+    }
+    let first =
+        json!({"path":path,"body":"  More contrast  ","pin":{"label":"One","x":0.2,"y":0.3}});
+    let second = json!({"path":path,"body":"Keep this layout","fragment":"details"});
+    let ((s1, a), (s2, b)) = tokio::join!(
+        send(&app, &alice, Method::POST, &comments, Some(first)),
+        send(&app, &alice, Method::POST, &comments, Some(second))
+    );
+    assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK), "{a} {b}");
+    assert_eq!(a["body"], "More contrast");
+    assert_eq!(b["fragment"], "details");
+    let url = format!("{comments}/{}", a["id"].as_str().unwrap());
+    let resolved = Some(json!({"resolved":true}));
+    assert_eq!(
+        send(&app, &bob, Method::PUT, &url, resolved.clone())
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&app, &alice, Method::PUT, &url, resolved).await.1["resolved"],
+        true
+    );
+    let list = send(
+        &app,
+        &alice,
+        Method::GET,
+        &format!("{comments}?path={path}"),
+        None,
+    )
+    .await
+    .1;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(
+        send(&app, &alice, Method::GET, base, None).await.1["open"][path],
+        1
+    );
+    assert_eq!(
+        send(&app, &bob, Method::GET, base, None).await.1["open"],
+        json!({})
+    );
+    let mut req = Request::builder()
+        .uri(format!("{base}/asset?path={path}"))
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(AuthUser(alice));
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.headers()["content-type"], "application/octet-stream");
+    assert_eq!(resp.headers()["content-disposition"], "attachment");
+    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(resp.into_body().collect().await.unwrap().to_bytes(), page);
+}
+
+#[tokio::test]
 async fn workbench_docs_from_every_workspace_move_into_the_folder_once() {
     let tmp = tempfile::tempdir().unwrap();
     let pool = otto_server::test_support::mem_pool().await;

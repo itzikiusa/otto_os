@@ -37,7 +37,16 @@ async function useWorkspace(page: Page, id: string): Promise<void> {
 const switcher = (page: Page) => page.getByTestId('ide-target-switcher');
 const tree = (page: Page) => page.getByTestId('ide-project-tree');
 
-test('a scratch made from one workspace shows in another', async ({ page, browser }) => {
+// The IDE remembers expanded project roots, and starts fresh ones collapsed.
+async function expandScratches(page: Page): Promise<void> {
+  const root = tree(page).getByTestId('ide-tree-root-node').getByRole('treeitem');
+  await expect(root).toContainText('Scratches');
+  if (await root.getAttribute('aria-expanded') !== 'true') await root.press('ArrowRight');
+  await expect(root).toHaveAttribute('aria-expanded', 'true');
+}
+
+test('a scratch made from one workspace shows in another', async ({ page, browser }, testInfo) => {
+  const name = `e2e-note-${testInfo.project.name}.md`;
   await useWorkspace(page, wsA);
   await page.goto('/#/ide');
   await switcher(page).click();
@@ -45,13 +54,13 @@ test('a scratch made from one workspace shows in another', async ({ page, browse
   await expect(option).toBeVisible();
   await option.click();
   await expect(switcher(page)).toContainText('Scratches');
-  await expect(tree(page).getByTestId('ide-tree-root-node')).toContainText('Scratches');
+  await expandScratches(page);
 
   await tree(page).getByTestId('ide-tree-new-file').click();
   const dialog = page.getByRole('dialog', { name: 'New scratch file' });
-  await dialog.getByRole('textbox').fill('e2e-note.md');
+  await dialog.getByRole('textbox').fill(name);
   await dialog.getByRole('button', { name: 'Create' }).click();
-  await expect(tree(page).getByText('e2e-note.md')).toBeVisible();
+  await expect(tree(page).getByText(name)).toBeVisible();
 
   // Workspace B — via the old route.
   const other = await browser.newPage();
@@ -59,7 +68,8 @@ test('a scratch made from one workspace shows in another', async ({ page, browse
   await other.goto('/#/workbench');
   await expect(other).toHaveURL(/#\/ide$/);
   await expect(switcher(other)).toContainText('Scratches');
-  await expect(tree(other).getByText('e2e-note.md')).toBeVisible();
+  await expandScratches(other);
+  await expect(tree(other).getByText(name)).toBeVisible();
   await other.close();
 });
 
@@ -74,6 +84,7 @@ test('a Markdown scratch previews in the editor', async ({ page }) => {
   await useWorkspace(page, wsA);
   await page.goto('/#/ide?scratches=1');
   await expect(switcher(page)).toContainText('Scratches');
+  await expandScratches(page);
   await tree(page).getByText('preview-e2e.md').dblclick();
   const toggle = page.getByTestId('ide-preview-toggle');
   await toggle.getByRole('button', { name: 'Preview', exact: true }).click();

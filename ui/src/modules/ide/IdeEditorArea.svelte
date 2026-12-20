@@ -60,6 +60,8 @@
   // histReady chunks above; warm it now so it lands in the same window. Until
   // then a 30px placeholder holds its slot (no layout shift).
   const IdeEditorSubbarLazy = lazyComponent(() => import('./editor/IdeEditorSubbar.svelte'));
+  import { scratchMockupPath } from './mockups/openMockup';
+  const MockupTab = lazyComponent(() => import('./mockups/MockupTab.svelte'));
   IdeEditorSubbarLazy.prefetch();
   const IdeInlinePromptBarLazy = lazyComponent(() => import('./IdeInlinePromptBar.svelte'));
   const IdeCsvViewLazy = lazyComponent(() => import('./editor/IdeCsvView.svelte'));
@@ -501,7 +503,9 @@
 
     <div class="ide-panes" class:split-down={effectiveSplitDown} bind:this={panesEl}>
       <div class="ide-pane {idePreviewMode.paneClass(stagedPrimaryTab?.path === activeTab.path ? stagedPrimaryTab : null)}" style:flex={ide.splitTab ? `0 0 calc(${(splitRatio * 100).toFixed(1)}% - 3px)` : '1 1 0%'} onfocusin={() => ide.setFocusedPane('primary')}>
-        {#if activeTab.loading || activeTab.error || !stagedPrimaryTab || stagedPrimaryTab.path !== activeTab.path}
+        {#if /\.zip$/i.test(activeTab.path) && scratchMockupPath(activeTab.path)}
+          <LazyMount lazy={MockupTab} what="ZIP preview" props={{ path: scratchMockupPath(activeTab.path) }} />
+        {:else if activeTab.loading || activeTab.error || !stagedPrimaryTab || stagedPrimaryTab.path !== activeTab.path}
           <LoadState what={activeTab.name} variant="panel" loading={activeTab.loading} error={activeTab.error} empty={!stagedPrimaryTab || stagedPrimaryTab.path !== activeTab.path} onretry={() => void ide.openFile(activeTab.path)} />
         {:else if activeIsManifest && effectiveManifestMode === 'analyzer' && stagedPrimaryTab.path === activeTab.path}
           <LazyMount

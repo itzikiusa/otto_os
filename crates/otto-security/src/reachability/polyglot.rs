@@ -2121,7 +2121,7 @@ mod tests {
     }
 
     #[test]
-    fn real_otto_os_ui_classifies_fflate_via_types_three_as_no_call_found() {
+    fn real_otto_os_ui_distinguishes_mockup_zip_import_from_types_only_dependency() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -2131,24 +2131,40 @@ mod tests {
         if !lock_path.is_file() {
             return;
         }
-        let mut f = make_sca(repo_root, "ui/package-lock.json", "fflate", "0.8.3");
-        crate::sca_graph::enrich_sca_findings(
-            &[repo_root.to_path_buf()],
-            std::slice::from_mut(&mut f),
-        );
-        let stats =
-            enrich_polyglot_reachability(&[repo_root.to_path_buf()], std::slice::from_mut(&mut f));
-        let reach = f.reachability.as_ref().expect("reachability present");
-        assert_eq!(
-            reach.state,
-            ReachState::NoCallFound,
-            "fflate@0.8.3 via @types/three in otto_os/ui must be NoCallFound, got {:?}",
-            reach
-        );
+        let mut findings = [
+            make_sca(repo_root, "ui/package-lock.json", "fflate", "0.8.3"),
+            make_sca(
+                repo_root,
+                "ui/package-lock.json",
+                "@dimforge/rapier3d-compat",
+                "0.12.0",
+            ),
+        ];
+        let roots = [repo_root.to_path_buf()];
+        crate::sca_graph::enrich_sca_findings(&roots, &mut findings);
+        let stats = enrich_polyglot_reachability(&roots, &mut findings);
+        let reach = findings[0].reachability.as_ref().unwrap();
+        assert_eq!(reach.state, ReachState::Called);
+        assert!(reach.steps.iter().any(|s| {
+            s.path.as_deref() == Some("ui/src/lib/scratches/mockupFiles.ts")
+                && s.symbol.as_deref() == Some("import(fflate)")
+        }));
         assert!(
-            !reach.steps.is_empty(),
+            reach
+                .steps
+                .iter()
+                .any(|s| s.path.as_deref() == Some("ui/package-lock.json")),
             "lockfile dependency steps must remain intact"
         );
+        // Rapier remains reachable only via @types/three, unlike the ZIP import.
+        let rapier = findings[1].reachability.as_ref().unwrap();
+        assert_eq!(rapier.state, ReachState::NoCallFound);
+        assert!(rapier.steps.len() >= 3);
+        assert!(rapier.steps[1]
+            .symbol
+            .as_deref()
+            .unwrap()
+            .starts_with("@types/three@"));
         eprintln!(
             "otto_os/ui polyglot reachability: {} files scanned in {:.2}ms | fflate state={:?} steps={}",
             stats.source_files_scanned,

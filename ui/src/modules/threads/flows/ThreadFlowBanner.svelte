@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
+  import { flowRunState } from './flowRunState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import GoalSummary from '../../../lib/components/GoalSummary.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
@@ -25,10 +26,9 @@
   const snap = $derived(found?.run.root_session_id === sessionId ? found : null);
   const run = $derived(snap?.run ?? null);
   const counts = $derived(snap ? flowCounts(snap) : null);
-  // One worker can execute several tasks. A pending assignment has no thread yet.
-  const workers = $derived(new Set(snap?.agents.flatMap((agent) =>
-    agent.session_id && agent.session_id !== sessionId ? [agent.session_id] : [],
-  )).size);
+  const executing = $derived(run && ['queued', 'running', 'waiting_input'].includes(run.status));
+  const workers = $derived(executing ? snap?.agents.filter((a) => a.status === 'running' && !a.finished_at).length ?? 0 : 0);
+  const locks = $derived(executing ? snap?.agents.filter((a) => a.status === 'waiting_lock' && !a.finished_at).length ?? 0 : 0);
   const checks = $derived(snap ? checkCounts(snap.checks ?? []) : null);
   const stages = $derived(snap ? stagesShown(snap.steps) : null);
   /** Checks that need a decision and open questions: one alert, landing on the checklist first. */
@@ -48,8 +48,19 @@
     threads.setInspectorTab('flow');
   }
 
+  /** The tab strip can be far above the tail of a long conversation. */
+  async function backToOverview(id: string): Promise<void> {
+    flowRunState.show(id, 'run');
+    await tick();
+    const root = document.getElementById('flow-factory-' + id);
+    root?.closest('.rt-scroll')?.scrollTo({ top: 0 });
+    root?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
+  }
+
   /** A stage chip reads that stage in the story below (FlowStory); one not reached yet opens Steps. */
-  function showStage(id: string): void {
+  async function showStage(id: string): Promise<void> {
+    if (run) flowRunState.show(run.id, 'history');
+    await tick();
     const el = document.getElementById(`flow-story-stage-${id}`);
     if (el) el.scrollIntoView({ block: 'start', behavior: scrollBehavior() });
     else openMonitor('agents');
@@ -83,14 +94,20 @@
   <section class="tfb" aria-label="Flow: {run.preset_name}" data-testid="thread-flow-banner">
     <GoalSummary name="Flow goal" objective={run.goal?.trim() || run.prompt || run.title}
       progress={current?.title} waiting={waiting ? 'Needs you' : null}
-      action={workers ? plural(workers, 'worker') : undefined} onaction={() => openMonitor('agents')} />
+      action={workers || locks ? [workers + ' active', locks && locks + ' waiting'].filter(Boolean).join(' · ') : undefined} onaction={() => openMonitor('agents')} />
     <div class="tfb-row">
       <button type="button" class="icon-btn" aria-expanded={!collapsed} aria-label={collapsed ? 'Expand flow' : 'Collapse flow'} title={collapsed ? 'Expand flow' : 'Collapse flow'} onclick={() => (collapsed = !collapsed)}>
         <Icon name={collapsed ? 'chevronRight' : 'chevronDown'} size={12} />
       </button>
-      <strong class="tfb-name ellipsis" title={run.title}>{run.preset_name}</strong>
+      {#if flowRunState.viewFor(run.id) === 'chat'}
+        <button type="button" class="btn small ghost" aria-label="Back to run overview" title="Back to run overview" data-testid="thread-flow-back" onclick={() => void backToOverview(activeRun.id)}>
+          <Icon name="chevronLeft" size={13} />Overview
+        </button>
+      {:else}
+        <strong class="tfb-name ellipsis" title={run.title}>{run.preset_name}</strong>
+      {/if}
       <span class="tfb-counts ellipsis num" data-testid="thread-flow-counts">
-        {#if checks?.total}{`${checks.passed}/${checks.total} checks passed · `}{/if}{counts.done}/{counts.tasks} tasks done · {counts.reviewing} reviewing · {plural(counts.openQuestions, 'open question')}
+        {[checks?.total && checks.passed + '/' + checks.total + ' checks passed', counts.tasks && counts.done + '/' + counts.tasks + ' tasks done', counts.reviewing && counts.reviewing + ' reviewing', counts.openQuestions && plural(counts.openQuestions, 'open question')].filter(Boolean).join(' · ')}
       </span>
       {#if run.error_message}
         <button type="button" class="btn small ghost tfb-error" data-testid="thread-flow-error" aria-label="{runMeta(run.status).label}: Open flow details" title={run.error_message} onclick={() => openMonitor('summary')}>
@@ -135,10 +152,14 @@
               type="button"
               class="btn small ghost tfb-step"
               aria-current={s.id === current?.id ? 'step' : undefined}
+              aria-label="{s.title} · {sm.label}"
               title="{s.title} · {sm.label}"
               onclick={() => showStage(s.id)}
             >
-              <span class="ellipsis">{s.title}{s.iteration > 0 && (s.status === 'running' || s.status === 'waiting_input') ? ` · round ${s.iteration}` : ''}</span><FlowBadge meta={sm} />
+              {#if s.status === 'completed'}<span class="done"><Icon name="check" size={12} /></span>
+              {:else if s.status === 'pending'}<span class="pending" aria-hidden="true"></span>{/if}
+              <span class="ellipsis">{s.title}{s.iteration > 0 && (s.status === 'running' || s.status === 'waiting_input') ? ' · ' + (s.step_key === 'perf_scan' ? 'pass ' : 'round ') + s.iteration : ''}</span>
+              {#if s.status !== 'completed' && s.status !== 'pending'}<FlowBadge meta={sm} />{/if}
             </button>
           </li>
         {/each}
@@ -224,6 +245,8 @@
     max-inline-size: 100%;
     color: var(--text-dim);
   }
+  .tfb-step .done { display: flex; color: var(--success); }
+  .tfb-step .pending { inline-size: 8px; block-size: 8px; border-radius: 50%; border: 1px solid var(--text-dim); flex-shrink: 0; }
   .tfb :global(.badge) { max-inline-size: none; }
   .tfb :global(.badge-label) { flex: none; }
   .tfb-step[aria-current='step'] {

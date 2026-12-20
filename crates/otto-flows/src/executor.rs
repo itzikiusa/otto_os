@@ -19,7 +19,7 @@ use otto_core::{
 };
 use otto_sessions::{
     SessionManager,
-    provider_models::{ModelProbe, probe_provider_models_cached},
+    provider_models::{ModelProbe, PickCheck, check_pick, probe_provider_models_cached},
 };
 use otto_state::{DbPool, McpApprovalRepo, SettingsRepo, WorkspacesRepo};
 use serde::{Deserialize, Serialize};
@@ -276,6 +276,19 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             return Err(Error::Invalid(format!(
                 "structured provider '{provider}' is unavailable"
             )));
+        }
+        // A stale explicit pick is a configuration error. Reject it before
+        // creating a root and workers instead of retrying every failed spawn.
+        // An unavailable catalog remains unverified, just as in the runner.
+        if let PickCheck::Invalid(reason) = check_pick(
+            registry,
+            &provider,
+            role.model.as_deref(),
+            role.effort.as_deref(),
+        )
+        .await
+        {
+            return Err(Error::Invalid(reason));
         }
         let model =
             if let Some(model) = role.model.as_ref().filter(|model| !model.trim().is_empty()) {

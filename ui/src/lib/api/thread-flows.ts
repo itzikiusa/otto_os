@@ -67,6 +67,9 @@ export function getFlowRun(id: string, signal?: AbortSignal): Promise<FlowRunSna
 export function controlFlowRun(id: string, req: FlowControlReq): Promise<FlowRunSnapshot> {
   return api.post(`${run(id)}/control`, req);
 }
+export function directFlowRun(id: string, message: string, rethink: boolean): Promise<FlowRunSnapshot> {
+  return api.post(`${run(id)}/directions`, { message, rethink });
+}
 export function answerFlowQuestion(id: string, qid: string, req: AnswerFlowQuestionReq): Promise<ThreadFlowQuestion> {
   return api.post(`${run(id)}/questions/${enc(qid)}/answer`, req);
 }

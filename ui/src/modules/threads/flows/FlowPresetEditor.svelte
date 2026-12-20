@@ -5,6 +5,7 @@
   // until the modal's Save. The shortcut takes `/name` or a recorded key combo.
   import type { FlowCategory, FlowPreset } from '../../../lib/api/types';
   import FlowPresetChecks from './FlowPresetChecks.svelte';
+  import FlowPerformanceGoals from './FlowPerformanceGoals.svelte';
   import FlowPresetRoles from './FlowPresetRoles.svelte';
   import FlowPresetSteps from './FlowPresetSteps.svelte';
   import { chordFromEvent, clampInt, normalizeShortcut, splitList, tokenCap } from './flowModel';
@@ -17,7 +18,7 @@
 
   const CATEGORIES: FlowCategory[] = ['feature', 'performance', 'review', 'testing', 'debugging', 'refactor', 'security', 'docs', 'release', 'custom'];
   const TOGGLES = [
-    ['delegate_questions_to_ai', 'Let AI answer clarifying questions', 'The conductor answers instead of pausing for you'],
+    ['delegate_questions_to_ai', 'Let AI answer clarifying questions', 'AI handles routine choices. Approvals and unresolved blockers still need you.'],
     ['pause_after_planning', 'Pause after planning', 'Wait after the plan so you can review the checklist before code changes'],
     ['use_heavy_lock', 'Queue heavy builds & tests', 'One shared lock; waiting time extends the agent’s budget'],
     ['require_build_gate_before_review', 'Build gate before review', 'Reviews start only on a green build'],
@@ -115,6 +116,12 @@
     <summary>Advanced <span>models per role · run limits · {TOGGLES.length} behaviors · review lenses</span></summary>
     <div class="fpe-adv-body">
       <FlowPresetRoles bind:roles={draft.config.roles} />
+      {#if c.steps.some((s) => s.enabled && s.key === 'perf_scan' && s.kind === 'scan')}
+        <fieldset class="fpe-set">
+          <legend>Performance goals</legend>
+          <FlowPerformanceGoals bind:values={draft.config} replay={c.steps.some((s) => s.enabled && s.key === 'record_cases')} />
+        </fieldset>
+      {/if}
 
       <fieldset class="fpe-set">
         <legend>Run limits</legend>

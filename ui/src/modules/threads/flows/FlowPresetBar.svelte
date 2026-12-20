@@ -16,8 +16,8 @@
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
+  import { loadErrorText } from '../../../lib/loadError';
   import { runtimeThreads } from '../runtime/runtimeThreads.svelte';
-  import { viewport } from '../../../lib/stores/viewport.svelte';
   import { threads } from '../threadsStore.svelte';
   import FlowQuickConfig from './FlowQuickConfig.svelte';
   import {
@@ -52,13 +52,14 @@
    *  draft doesn't pick it again until it is removed or changed. */
   let dismissedShortcutId: string | null = null;
   let busy = $state(false);
+  let launchError = $state('');
   let mounted = true;
   let navTimer: ReturnType<typeof setTimeout> | null = null;
   $effect(() => () => { if (navTimer !== null) { clearTimeout(navTimer); navTimer = null; } });
   let modal = $state<{ id: string | null } | null>(null);
   /** Security Review: its set-up dialog is open on this step (null = closed). */
   let setupAt = $state<number | null>(null);
-  let quick = $state<QuickConfig>({ skills: '', links: '', max_parallel_agents: 3, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: false, pause_after_planning: false });
+  let quick = $state<QuickConfig>({ skills: '', links: '', max_parallel_agents: 3, max_worktrees: 3, review_fix_iterations: 2, verify_fix_rounds: 3, delegate_questions_to_ai: false, pause_after_planning: false });
   /** The preset config `quick` was filled from (a save of the preset resyncs it). */
   let quickBase: FlowPresetConfig | null = null;
 
@@ -85,6 +86,7 @@
     const p = selected;
     if (!p || !quickBase || p.config === quickBase) return;
     untrack(() => {
+      launchError = '';
       quick = resyncQuick(quick, quickBase!, p.config);
       quickBase = p.config;
     });
@@ -128,6 +130,7 @@
   }
 
   function pick(p: FlowPreset | null, fromShortcut = false): void {
+    launchError = '';
     selectedId = p?.id ?? null;
     viaShortcut = fromShortcut;
     quickBase = p?.config ?? null;
@@ -172,6 +175,7 @@
       // it onto the new folder — is the one navigation must still find; only a
       // change the person makes while the flow starts cancels the jump.
       const startKey = draftKey ?? threads.stageCwd;
+      launchError = '';
       busy = true;
       try {
         const snap = await threadFlows.start(targetWorkspaceId, {
@@ -185,7 +189,6 @@
         if (current() && selectedId === p.id) pick(null);
         const sid = snap.run.root_session_id;
         if (sid) await runtimeThreads.loadOne(sid).catch(() => undefined);
-        const phone = viewport.isPhone || viewport.isShort;
         if (typeof navTimer !== 'undefined' && navTimer !== null) clearTimeout(navTimer);
         const timerId = setTimeout(() => {
           if (typeof navTimer !== 'undefined' && navTimer === timerId) navTimer = null;
@@ -193,16 +196,16 @@
           // active, and on the workspace + folder the flow started from.
           if (!mounted || !current() || !threads.newDraftMode || workspaceId !== targetWorkspaceId || (draftKey ?? threads.stageCwd) !== startKey) return;
           if (sid) threads.selectThread(sid);
-          if (!phone) threads.setInspectorTab('flow');
         });
         if (typeof navTimer !== 'undefined') navTimer = timerId;
-        toasts.success(
-          `${p.name} started`,
-          phone ? 'Tap Monitor in the flow bar to follow tasks and progress.' : 'Follow it live in the Flow Monitor.',
-        );
+        toasts.success(`${p.name} started`);
         return true;
       } catch (e) {
-        toastError('Couldn’t start the flow', e);
+        if (mounted && current() && workspaceId === targetWorkspaceId && selectedId === p.id && (draftKey ?? threads.stageCwd) === startKey) {
+          launchError = loadErrorText(e);
+        } else {
+          toastError('Couldn’t start the flow', e);
+        }
         return false;
       } finally {
         busy = false;
@@ -231,6 +234,7 @@
   {#if selected}
     <FlowQuickConfig
       preset={selected}
+      {launchError}
       {workspaceId}
       bind:setupAt
       bind:quick

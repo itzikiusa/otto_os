@@ -46,18 +46,14 @@
   const stopped = $derived(failed || snap?.run.status === 'paused');
   const live = $derived(snap ? flowActivity(snap) : '');
   const busy = $derived(runId ? flowControlsPending.has(runId) : false);
-  let lastRunForQuestions: string | null = null;
   // When the monitor first opens on a run that is already waiting for input
   // (and the user hasn't picked another tab for this run), land on Questions.
   // Never yank the user off Tasks/Findings/Summary mid-read; the "N open" pill
   // highlights newly arriving questions calmly.
   $effect(() => {
     const id = runId;
-    if (!id || id === lastRunForQuestions) return;
-    lastRunForQuestions = id;
-    if (!untrack(() => threadFlows.monitorTabs[id]) && (alerts?.questions ?? 0) > 0 && snap?.run.status === 'waiting_input') {
-      threadFlows.setTab(id, 'questions');
-    }
+    if (!visible || !id || !snap || threadFlows.monitorTabs[id]) return;
+    threadFlows.setTab(id, (alerts?.questions ?? 0) > 0 && snap.run.status === 'waiting_input' ? 'questions' : tab);
   });
   // Findings already there when a run is first shown are a baseline, not news;
   // the Review tab ON SCREEN keeps every arriving finding seen.

@@ -27,6 +27,8 @@
     /** On a phone the sheet rises from the bottom edge, full width, with
      *  44 px actions — for one decision made with a thumb (an approval). */
     bottom?: boolean;
+    /** Full-size viewer. The caller provides its own visible toolbar and close button. */
+    fullBleed?: boolean;
   }
   let {
     title,
@@ -39,6 +41,7 @@
     dirty = false,
     onbeforeclose,
     bottom = false,
+    fullBleed = false,
   }: Props = $props();
   const titleId = $props.id();
 
@@ -215,6 +218,7 @@
 <div
   class="backdrop"
   class:bottom
+  class:fullBleed
   role="presentation"
   onpointerdown={(e) => {
     downOnBackdrop = e.target === e.currentTarget;
@@ -236,15 +240,19 @@
     aria-labelledby={titleId}
     aria-label={title}
     tabindex="-1"
-    style="width: min({width}px, calc(100vw - 24px))"
+    style:width={fullBleed ? '100%' : `min(${width}px, calc(100vw - 24px))`}
     style:height={height === undefined ? undefined : `${height}px`}
   >
+    {#if fullBleed}
+      <h2 class="sr-only" id={titleId}>{title}</h2>
+    {:else}
     <header>
       <h2 id={titleId} dir="auto">{title}</h2>
       <button class="icon-btn sheet-close" onclick={() => void requestClose()} disabled={!dismissable} aria-label="Close" title="Close" aria-keyshortcuts="Escape">
         <Icon name="x" size={14} />
       </button>
     </header>
+    {/if}
     <div class="sheet-body" use:scrollableBody>
       <div class="sheet-body-inner">{@render children()}</div>
     </div>
@@ -411,5 +419,19 @@
     .sheet .sheet-body :global(textarea) {
       resize: none; /* a desktop drag grabber, useless under a finger */
     }
+  }
+  .backdrop.fullBleed .sheet {
+    max-width: 100%;
+    max-height: 100%;
+    height: 100%;
+    border: 0;
+    border-radius: 0;
+    animation: none;
+  }
+  .backdrop.fullBleed .sheet-body, .backdrop.fullBleed .sheet-body-inner {
+    min-height: 0;
+    height: 100%;
+    overflow: hidden;
+    padding: 0;
   }
 </style>
