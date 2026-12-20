@@ -145,7 +145,7 @@ test('I1-05: the strip scrolls just enough to show the active tab', () => {
   assert.equal(ideRevealDelta(100, 900, 0, 500), 100, 'wider than the strip: align its start');
 });
 
-function moreMenuModule() {
+function moreMenuModule({ scratch = false, canEdit = true } = {}) {
   const calls: string[] = [];
   const ide = {
     splitSelectionToLines: () => calls.push('split'),
@@ -155,6 +155,8 @@ function moreMenuModule() {
   };
   const mod = loadSource(new URL('../src/modules/ide/editor/ideEditorMoreMenu.ts', import.meta.url), {
     '../../../lib/contextmenu.svelte': { ctxMenu: { showAt() {} } },
+    '../../../lib/stores/auth.svelte': { auth: { can: (feature: string, level: string) => canEdit && feature === 'agents' && level === 'edit' } },
+    '../shell/ideScratches.svelte': { onScratches: () => scratch },
     '../ideStore.svelte': { ide },
     './ideEditorStoreBridge.svelte': { flushAutoLocalHistorySnapshot() {}, toggleFormatOnSave() {} },
   }, {}, { relative: true });
@@ -187,4 +189,20 @@ test('I1-02: the ⋯ menu offers function navigation for code only, and always S
   }
   const send = mod.ideEditorMoreRows(ctx('/r/main.go', 'go'), []).find((r: { label?: string }) => r.label === 'Send to');
   assert.deepEqual([...send.children.map((c: { label: string }) => c.label.split(' — ')[0].split(' /')[0])], ['Database', 'API client', 'Terminal', 'Vault']);
+});
+
+test('Send to Scratches offers only a complete HTML buffer with permission to save it', () => {
+  function action(options = {}, tab = {}) {
+    const { mod } = moreMenuModule(options);
+    const context = ctx('/r/Design.HTM', 'html');
+    Object.assign(context.tab, tab);
+    const items = mod.ideEditorMoreRows(context, []).find((r: { label?: string }) => r.label === 'Send to');
+    return items.children.find((r: { label: string }) => r.label === 'Scratches — save mockup');
+  }
+  assert.equal(action().disabled, false);
+  assert.equal(action({}, { content: '  ' }).disabled, true);
+  assert.equal(action({}, { truncated: true }), undefined);
+  assert.equal(action({}, { binary: true }), undefined);
+  assert.equal(action({ scratch: true }), undefined);
+  assert.equal(action({ canEdit: false }), undefined);
 });
