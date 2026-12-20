@@ -335,12 +335,24 @@ async fn real_collector_delivers_all_signals_and_recovers() {
     assert_eq!(overview.operations[0].count, 4);
     assert_eq!(overview.operations[0].errors, 4);
     assert!(!overview.resources.is_empty());
+    // This test samples real processes. Startup can also produce resource
+    // spikes, which must survive dismissal of the one injected slow operation.
     let recommendations = service.analyze().await.unwrap();
-    assert_eq!(recommendations.len(), 1);
-    assert_eq!(recommendations[0].count, 4);
-    let recommendation_id = recommendations[0].id.clone();
-    service.dismiss(&recommendation_id).await.unwrap();
-    assert!(service.analyze().await.unwrap().is_empty());
+    let (latency, spikes): (Vec<_>, Vec<_>) =
+        recommendations.iter().partition(|s| s.kind == "latency");
+    assert_eq!(latency.len(), 1, "{recommendations:?}");
+    assert_eq!(latency[0].name, "http.server");
+    assert_eq!(latency[0].component, "server");
+    assert_eq!(latency[0].count, 4);
+    assert_eq!(latency[0].trace_id, id);
+    service.dismiss(&latency[0].id).await.unwrap();
+    let remaining = service.analyze().await.unwrap();
+    assert!(remaining
+        .iter()
+        .all(|s| s.kind == "resource" && s.name == "resource.spike"));
+    for spike in spikes {
+        assert!(remaining.iter().any(|s| s.id == spike.id));
+    }
     phase("signals+analysis verified");
     // Between flushes telemetry holds no lease: the engine may idle-stop.
     let ch = usage.clickhouse().unwrap();
@@ -420,7 +432,9 @@ async fn real_collector_delivers_all_signals_and_recovers() {
     new_config.logs_days = 3;
     new_config.metrics_days = 8;
     service.configure(new_config).await.unwrap();
-    // Retention DDL runs with the next flush (sampling keeps data buffered).
+    // The previous export may have drained every sample. A requested flush
+    // needs buffered data, so supply it without relying on a sampling tick.
+    assert!(service.record(SpanRecord::new("after.retention", "server", 1.0)));
     service.request_flush();
     // Poll the five tables' DDL until every TTL matches (was a fixed 30 s).
     let expected_ttl = |name: &str| match name {
@@ -438,12 +452,13 @@ async fn real_collector_delivers_all_signals_and_recovers() {
                 !string(row, "create_table_query").contains(expected_ttl(&string(row, "name")))
             })
             .collect();
-        if rows.len() == 5 && stale.is_empty() {
+        if rows.len() == 5 && stale.is_empty() && delivered("after.retention").await {
             break;
         }
         assert!(
             start.elapsed() < Duration::from_secs(60),
-            "TTL mismatch: {stale:?}"
+            "retention flush failed: {stale:?}, {:?}",
+            service.status()
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
