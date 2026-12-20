@@ -90,7 +90,7 @@ pub async fn open_remote_pane(
     validate_caller(&caller.view)?;
     let name = label(caller.view.label(), &instance)?;
     let (url, pin) = pairing(&origin, &fingerprint)?;
-    let store = profile_id(&url, &pin, profile.as_deref())?;
+    let store = profile_id(&url, Some(&pin), profile.as_deref())?;
     let url = pane_url(url, mode);
     let host = url
         .host_str()

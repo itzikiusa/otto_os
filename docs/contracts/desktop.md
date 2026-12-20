@@ -157,7 +157,7 @@ open_popout(route, title)
 open_in_otto(route)
 open_room_window(url)
 open_remote_otto(origin, fingerprint, profile)
-open_tailscale_otto(origin)
+open_tailscale_otto(origin, profile)
 check_tailscale_dns(origin)
 forget_remote_profile(origin, fingerprint, profile)
 open_remote_pane(origin, fingerprint, profile, mode, bounds, instance)
@@ -166,6 +166,12 @@ close_remote_pane(instance)
 open_host_room_window(origin, credential)
 get_host_room_context()
 ```
+
+Tailscale Serve opens privately by default. On macOS 14 or later an optional
+per-account UUID v4 selects an isolated website data store for that exact HTTPS
+origin. Serve uses macOS trust on the default HTTPS port. To remove its store,
+pass a null fingerprint and the same origin and profile to `forget_remote_profile`.
+Pinned connections still require their fingerprint and use separate stores.
 
 ### Application updates
 

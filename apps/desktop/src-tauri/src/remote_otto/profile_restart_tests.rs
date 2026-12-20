@@ -16,7 +16,7 @@ impl Pairing {
     // pane commands do. Never carry parsed pins or native IDs between opens.
     fn key(&self) -> Result<Option<String>, String> {
         let (url, pin) = pairing(&self.origin, &self.fingerprint)?;
-        Ok(profile_id(&url, &pin, self.profile.as_deref())?
+        Ok(profile_id(&url, Some(&pin), self.profile.as_deref())?
             .map(|id| uuid::Uuid::from_bytes(id).to_string()))
     }
 }
