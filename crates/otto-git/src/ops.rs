@@ -112,6 +112,9 @@ pub struct RemoteCheck {
 pub(crate) fn classify_remote_check(ok: bool, stderr: &str) -> &'static str {
     let e = stderr.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
+    // Git prints HTTP status codes as separate words. A URL can contain the
+    // same digits in a port or repository name, even on connection failure.
+    let status = |code: &str| e.split_ascii_whitespace().any(|word| word == code);
     if ok {
         "reachable"
     } else if has(&[
@@ -119,11 +122,11 @@ pub(crate) fn classify_remote_check(ok: bool, stderr: &str) -> &'static str {
         "could not read username",
         "terminal prompts disabled",
         "permission denied",
-        "403",
-        "401",
-    ]) {
+    ]) || status("403")
+        || status("401")
+    {
         "auth"
-    } else if has(&["not found", "does not appear to be a git repository", "404"]) {
+    } else if has(&["not found", "does not appear to be a git repository"]) || status("404") {
         "not_found"
     } else if has(&[
         "could not resolve host",
@@ -1209,6 +1212,30 @@ mod tests {
             git.remote_op(RemoteOp::Rename, "upstream", None).await,
             Err(Error::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn remote_check_distinguishes_status_codes_from_url_digits() {
+        for port in [40159, 40310, 40400] {
+            let url = format!("http://127.0.0.1:{port}/otto/x.git/");
+            let classify = |message: &str| {
+                classify_remote_check(
+                    false,
+                    &format!("fatal: unable to access '{url}': {message}"),
+                )
+            };
+            assert_eq!(classify("Connection refused"), "unreachable");
+            assert_eq!(classify("The requested URL returned error: 401"), "auth");
+            assert_eq!(classify("The requested URL returned error: 403"), "auth");
+            assert_eq!(
+                classify("The requested URL returned error: 404"),
+                "not_found"
+            );
+            assert_eq!(
+                classify_remote_check(false, &format!("fatal: repository '{url}' not found")),
+                "not_found"
+            );
+        }
     }
 
     /// G-207: Test connection names what went wrong, from a fixture HTTP

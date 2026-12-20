@@ -127,18 +127,20 @@ struct Args {
 /// `ottod cases …` (`args` = what follows `cases`). Returns the exit code.
 pub fn run(args: &[String]) -> u8 {
     let mut out = String::new();
-    let code = cases(args, &mut out);
+    let code = cases(args, &mut out, &mut run_case);
     print!("{out}");
     code
 }
 
-fn cases(args: &[String], out: &mut String) -> u8 {
+type CaseRunner<'a> = dyn FnMut(&str, Option<&str>, f64, &Path) -> Result<Run, String> + 'a;
+
+fn cases(args: &[String], out: &mut String, run_case: &mut CaseRunner<'_>) -> u8 {
     let (verb, rest) = args
         .split_first()
         .map_or(("", &[][..]), |(v, r)| (v.as_str(), r));
     let result = parse(rest).and_then(|a| match verb {
-        "record" => record(&a, out),
-        "replay" => replay(&a, out),
+        "record" => record(&a, out, run_case),
+        "replay" => replay(&a, out, run_case),
         _ => Err(format!("unknown command {verb:?}")),
     });
     result.unwrap_or_else(|e| {
@@ -174,7 +176,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-fn record(a: &Args, out: &mut String) -> Result<u8, String> {
+fn record(a: &Args, out: &mut String, run_case: &mut CaseRunner<'_>) -> Result<u8, String> {
     let [cases_file] = a.files.as_slice() else {
         return Err("record takes exactly one cases file".into());
     };
@@ -300,7 +302,7 @@ fn record(a: &Args, out: &mut String) -> Result<u8, String> {
     Ok(if stable == 0 { 1 } else { 0 })
 }
 
-fn replay(a: &Args, out: &mut String) -> Result<u8, String> {
+fn replay(a: &Args, out: &mut String, run_case: &mut CaseRunner<'_>) -> Result<u8, String> {
     if let Some(extra) = a.files.first() {
         return Err(format!("replay takes no file argument ({extra})"));
     }
@@ -403,7 +405,7 @@ fn replay(a: &Args, out: &mut String) -> Result<u8, String> {
     let (mut base, mut now) = (Vec::new(), Vec::new());
     for r in 0..=runs {
         if let Some(checkout) = checkout {
-            let (ms, mismatch) = round(&stable, &base_cmds, checkout, Some(&expected))?;
+            let (ms, mismatch) = round(&stable, &base_cmds, checkout, Some(&expected), run_case)?;
             if let Some(name) = mismatch {
                 let _ = writeln!(out, "the baseline no longer matches the recording: {name}");
                 return Ok(1);
@@ -413,7 +415,7 @@ fn replay(a: &Args, out: &mut String) -> Result<u8, String> {
             }
         }
         if r > 0 {
-            now.push(round(&stable, &cmds, Path::new("."), None)?.0);
+            now.push(round(&stable, &cmds, Path::new("."), None, run_case)?.0);
         }
     }
     let source = if checkout.is_some() {
@@ -447,6 +449,7 @@ fn round(
     cmds: &[String],
     cwd: &Path,
     expected: Option<&[(Vec<u8>, Vec<u8>)]>,
+    run_case: &mut CaseRunner<'_>,
 ) -> Result<(f64, Option<String>), String> {
     let mut total = 0.0;
     for (i, (case, cmd)) in cases.iter().zip(cmds).enumerate() {
@@ -825,7 +828,37 @@ mod tests {
     fn call(args: &[&str]) -> (u8, String) {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let mut out = String::new();
-        let code = cases(&args, &mut out);
+        let code = cases(&args, &mut out, &mut run_case);
+        (code, out)
+    }
+
+    // Run the real shell, comparison and reporting paths. Only the measured
+    // durations are scripted, so runner load cannot decide the noise verdict.
+    // The sequence includes the match pass and any discarded warm-up.
+    fn timed_call(args: &[&str], times: &[f64]) -> (u8, String) {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let mut out = String::new();
+        let baseline = args.windows(2).find(|pair| pair[0] == "--baseline");
+        let mut times = times.iter().enumerate();
+        let code = cases(&args, &mut out, &mut |cmd, stdin, timeout, cwd| {
+            let (i, ms) = times.next().expect("unexpected extra case run");
+            if let Some(pair) = baseline {
+                // One case per round: match, warm-up, then original and candidate.
+                let original = i == 1 || (i >= 2 && i.is_multiple_of(2));
+                assert_eq!(
+                    cwd,
+                    if original {
+                        Path::new(&pair[1])
+                    } else {
+                        Path::new(".")
+                    }
+                );
+            }
+            let mut run = run_case(cmd, stdin, timeout, cwd)?;
+            run.ms = *ms;
+            Ok(run)
+        });
+        assert_eq!(times.len(), 0, "missing case runs: {out}");
         (code, out)
     }
 
@@ -859,6 +892,7 @@ mod tests {
             "ABC\n"
         );
         assert_eq!(manifest.cases[0].wall_ms.len(), 2);
+        assert!(manifest.cases[0].wall_ms.iter().all(|ms| *ms > 0.0));
 
         let (code, out) = call(&["replay", "--from", &rec]);
         assert_eq!(code, 0, "{out}");
@@ -1114,18 +1148,21 @@ mod tests {
         let s = Scratch::new("bench");
         let cases = s.cases(&[json!({"name": "work", "cmd": "{subject}"})]);
         let rec = s.path("rec");
-        let (code, out) = call(&[
-            "record",
-            "--out",
-            &rec,
-            "--runs",
-            "3",
-            "--subject",
-            "sleep 0.3",
-            &cases,
-        ]);
+        let (code, out) = timed_call(
+            &[
+                "record",
+                "--out",
+                &rec,
+                "--runs",
+                "3",
+                "--subject",
+                "true",
+                &cases,
+            ],
+            &[300.0; 3],
+        );
         assert_eq!(code, 0, "{out}");
-        let bench = |subject: &str, extra: &[&str]| {
+        let bench = |subject: &str, extra: &[&str], times: &[f64]| {
             let mut args = vec![
                 "replay",
                 "--from",
@@ -1137,7 +1174,7 @@ mod tests {
                 subject,
             ];
             args.extend_from_slice(extra);
-            call(&args)
+            timed_call(&args, times)
         };
         let metric = |out: &str, name: &str| -> f64 {
             let prefix = format!("OTTO_METRIC {name}=");
@@ -1148,7 +1185,7 @@ mod tests {
                 .unwrap()
         };
 
-        let (code, out) = bench("sleep 0.05", &[]);
+        let (code, out) = bench("true", &[], &[50.0; 4]);
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("passed: "), "{out}");
         assert!(metric(&out, "speedup") > 2.0, "{out}");
@@ -1160,17 +1197,17 @@ mod tests {
             "{out}"
         );
 
-        let (code, out) = bench("sleep 0.05", &["--min-speedup", "100"]);
+        let (code, out) = bench("true", &["--min-speedup", "100"], &[50.0; 4]);
         assert_eq!(code, 1, "{out}");
         assert!(out.contains("is below the required 100.00x"), "{out}");
 
-        let (code, out) = bench("sleep 0.9", &[]);
+        let (code, out) = bench("true", &[], &[900.0; 4]);
         assert_eq!(code, 1, "{out}");
         assert!(out.contains("slower: "), "{out}");
         assert!(metric(&out, "speedup") < 0.5, "{out}");
 
         // Cases that do not match are never timed.
-        let (code, out) = bench("echo changed", &[]);
+        let (code, out) = bench("echo changed", &[], &[50.0]);
         assert_eq!(code, 1, "{out}");
         assert!(
             out.contains("bench skipped") && !out.contains("OTTO_METRIC speedup"),
@@ -1191,7 +1228,7 @@ mod tests {
                 "--runs",
                 "3",
                 "--subject",
-                "sleep 0.2",
+                "true",
                 &cases
             ])
             .0,
@@ -1204,16 +1241,19 @@ mod tests {
         // (the first, cold round is left out of the median and spread).
         manifest.cases[0].wall_ms = vec![5000.0, 100.0, 200.0, 400.0];
         std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-        let (code, out) = call(&[
-            "replay",
-            "--from",
-            &rec,
-            "--bench",
-            "--runs",
-            "3",
-            "--subject",
-            "sleep 0.1",
-        ]);
+        let (code, out) = timed_call(
+            &[
+                "replay",
+                "--from",
+                &rec,
+                "--bench",
+                "--runs",
+                "3",
+                "--subject",
+                "true",
+            ],
+            &[100.0; 4],
+        );
         assert_eq!(code, 1, "{out}");
         assert!(out.contains("inconclusive: inside the noise band"), "{out}");
         assert!(out.contains("OTTO_METRIC noise_pct=150.0"), "{out}");
@@ -1224,8 +1264,7 @@ mod tests {
         let s = Scratch::new("ab");
         let checkout = s.path("checkout");
         std::fs::create_dir_all(&checkout).unwrap();
-        // The original reads its delay from its own checkout (0.3 s when absent).
-        let original = "sleep $(cat delay 2>/dev/null || echo 0.3)";
+        let original = "echo ok";
         let cases = s.cases(&[json!({"name": "work", "cmd": "{subject}"})]);
         let rec = s.path("rec");
         assert_eq!(
@@ -1249,18 +1288,21 @@ mod tests {
         manifest.cases[0].wall_ms = vec![1.0, 1.0, 1.0];
         std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 
-        let (code, out) = call(&[
-            "replay",
-            "--from",
-            &rec,
-            "--bench",
-            "--runs",
-            "3",
-            "--subject",
-            "sleep 0.05",
-            "--baseline",
-            &checkout,
-        ]);
+        let (code, out) = timed_call(
+            &[
+                "replay",
+                "--from",
+                &rec,
+                "--bench",
+                "--runs",
+                "3",
+                "--subject",
+                "printf 'ok\\n'",
+                "--baseline",
+                &checkout,
+            ],
+            &[50.0, 300.0, 300.0, 50.0, 300.0, 50.0, 300.0, 50.0],
+        );
         assert_eq!(code, 0, "{out}");
         assert!(
             out.contains("rounds in the baseline checkout, alternated"),
@@ -1274,26 +1316,26 @@ mod tests {
         let s = Scratch::new("aa");
         let checkout = s.path("checkout");
         std::fs::create_dir_all(&checkout).unwrap();
-        // Every call sleeps the next of 0.1 / 0.2 / 0.3 s: alternating rounds
-        // give both sides each delay, so the medians agree inside a wide band.
-        let counter = s.path("counter");
-        let subject = format!("n=$(cat {counter} 2>/dev/null || echo 0); echo $((n+1)) > {counter}; sleep 0.$((n % 3 + 1))");
+        // Alternating rounds give both sides the same median and a wide spread.
         let cases = s.cases(&[json!({"name": "work", "cmd": "{subject}"})]);
         let rec = s.path("rec");
         assert_eq!(
-            call(&["record", "--out", &rec, "--subject", &subject, &cases]).0,
+            call(&["record", "--out", &rec, "--subject", "true", &cases]).0,
             0
         );
-        let (code, out) = call(&[
-            "replay",
-            "--from",
-            &rec,
-            "--bench",
-            "--runs",
-            "3",
-            "--baseline",
-            &checkout,
-        ]);
+        let (code, out) = timed_call(
+            &[
+                "replay",
+                "--from",
+                &rec,
+                "--bench",
+                "--runs",
+                "3",
+                "--baseline",
+                &checkout,
+            ],
+            &[100.0, 200.0, 300.0, 100.0, 200.0, 300.0, 100.0, 200.0],
+        );
         assert_eq!(code, 1, "{out}");
         assert!(out.contains("inconclusive: inside the noise band"), "{out}");
         assert!(out.contains("rounds in the baseline checkout"), "{out}");
@@ -1386,24 +1428,23 @@ mod tests {
         let s = Scratch::new("cold");
         let checkout = s.path("checkout");
         std::fs::create_dir_all(&checkout).unwrap();
-        // Slow only on its very first run (a first build, a cold cache), then 0.3 s.
-        let warm = s.path("warm");
-        let original =
-            format!("[ -f {warm} ] || {{ sleep 1.5; touch {warm}; }}; sleep 0.3; echo ok");
         let cases = s.cases(&[json!({"name": "work", "cmd": "{subject}"})]);
         let rec = s.path("rec");
-        let (code, out) = call(&[
-            "record",
-            "--out",
-            &rec,
-            "--runs",
-            "3",
-            "--subject",
-            &original,
-            &cases,
-        ]);
+        let (code, out) = timed_call(
+            &[
+                "record",
+                "--out",
+                &rec,
+                "--runs",
+                "3",
+                "--subject",
+                "echo ok",
+                &cases,
+            ],
+            &[1800.0, 300.0, 300.0],
+        );
         assert_eq!(code, 0, "{out}");
-        let bench = |extra: &[&str]| {
+        let bench = |extra: &[&str], times: &[f64]| {
             let mut args = vec![
                 "replay",
                 "--from",
@@ -1412,20 +1453,24 @@ mod tests {
                 "--runs",
                 "3",
                 "--subject",
-                "sleep 0.1; echo ok",
+                "echo ok",
             ];
             args.extend_from_slice(extra);
-            call(&args)
+            timed_call(&args, times)
         };
         // The recording's cold first round is left out.
-        let (code, out) = bench(&[]);
+        let (code, out) = bench(&[], &[100.0; 4]);
         assert_eq!(code, 0, "{out}");
-        assert!(out.contains("passed: "), "{out}");
+        assert!(out.contains("passed: 3.00x"), "{out}");
+        assert!(out.contains("OTTO_METRIC noise_pct=0.0"), "{out}");
         // A cold baseline checkout is warmed by one discarded round.
-        std::fs::remove_file(&warm).unwrap();
-        let (code, out) = bench(&["--baseline", &checkout]);
+        let (code, out) = bench(
+            &["--baseline", &checkout],
+            &[100.0, 1800.0, 300.0, 100.0, 300.0, 100.0, 300.0, 100.0],
+        );
         assert_eq!(code, 0, "{out}");
-        assert!(out.contains("passed: "), "{out}");
+        assert!(out.contains("passed: 3.00x"), "{out}");
+        assert!(out.contains("OTTO_METRIC noise_pct=0.0"), "{out}");
     }
 
     #[test]

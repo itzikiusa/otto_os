@@ -66,14 +66,20 @@ async fn jenkins(jobs: Arc<Mutex<HashMap<String, Job>>>) -> Fake {
 /// A controller with the given jobs (name → job), answering lastBuild,
 /// allBuilds ranges, single builds, Graph View stages and the job tree.
 async fn jenkins_metered(jobs: Arc<Mutex<HashMap<String, Job>>>, meter: Arc<Meter>) -> Fake {
-    fake(move |line| {
-        let now = meter.live.fetch_add(1, Ordering::SeqCst) + 1;
-        meter.peak.fetch_max(now, Ordering::SeqCst);
-        std::thread::sleep(meter.delay);
-        let reply = answer(&jobs, line);
-        meter.live.fetch_sub(1, Ordering::SeqCst);
-        meter.done.fetch_add(1, Ordering::SeqCst);
-        reply
+    crate::routes::fake_async(move |line| {
+        let (jobs, meter) = (jobs.clone(), meter.clone());
+        async move {
+            let now = meter.live.fetch_add(1, Ordering::SeqCst) + 1;
+            meter.peak.fetch_max(now, Ordering::SeqCst);
+            // Model network delay without blocking the runtime serving Otto.
+            if !meter.delay.is_zero() {
+                tokio::time::sleep(meter.delay).await;
+            }
+            let reply = answer(&jobs, &line);
+            meter.live.fetch_sub(1, Ordering::SeqCst);
+            meter.done.fetch_add(1, Ordering::SeqCst);
+            reply
+        }
     })
     .await
 }
@@ -290,7 +296,7 @@ async fn timed(url: &str) -> (u128, Value, bool) {
 /// request; a job it read answers from the cache without waiting on either,
 /// also after its in-memory state is gone; one new build costs one build's
 /// read; rows read under another Jenkins user are never served.
-#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+#[tokio::test]
 async fn history_opens_at_once_and_reads_only_what_is_new() {
     if !crate::cache_reset_child("facts::history_opens_at_once_and_reads_only_what_is_new") {
         return;

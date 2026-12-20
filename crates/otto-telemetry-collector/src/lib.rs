@@ -1261,7 +1261,11 @@ impl TelemetryService {
             // A config change cancels an in-flight flush: its collector is
             // killed on drop and the lease released with it.
             tokio::select! {
-                _=self.changed.notified()=>{},
+                // A flush request may have woken us alongside a config change.
+                // Consume the change before tick can claim the request, then
+                // re-evaluate immediately instead of sleeping a full interval.
+                biased;
+                _ = self.changed.notified() => continue,
                 result=self.tick()=>{
                     if let Err(error) = result {
                         if self.enabled() {
