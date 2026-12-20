@@ -74,6 +74,13 @@ pub(crate) struct Fake {
 }
 
 pub(crate) async fn fake(reply: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> Fake {
+    fake_async(move |line| std::future::ready(reply(&line))).await
+}
+
+pub(crate) async fn fake_async<F>(reply: impl Fn(String) -> F + Send + Sync + 'static) -> Fake
+where
+    F: std::future::Future<Output = Vec<u8>> + Send,
+{
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -96,7 +103,7 @@ pub(crate) async fn fake(reply: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static
                     .unwrap_or_default()
                     .to_string();
                 log.lock().unwrap().push(line.clone());
-                let _ = s.write_all(&reply(&line)).await;
+                let _ = s.write_all(&reply(line).await).await;
             });
         }
     });

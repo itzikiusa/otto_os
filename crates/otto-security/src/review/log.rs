@@ -71,7 +71,8 @@ pub async fn append(data_dir: &Path, run_id: &str, record: &RequestRecord) -> Re
         .open(&file)
         .await
         .map_err(io)?;
-    out.write_all(line.as_bytes()).await.map_err(io)
+    out.write_all(line.as_bytes()).await.map_err(io)?;
+    out.flush().await.map_err(io)
 }
 
 /// One record by id (the Review tab's evidence link).

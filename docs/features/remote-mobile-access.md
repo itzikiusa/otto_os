@@ -38,12 +38,13 @@ Sign in to Tailscale on both Macs using the same tailnet. The Macs can be on dif
 2. Open **Settings → Remote computers → Find a Mac on Tailscale** on the destination. Copy its Tailscale IP address with the active listener port and its SHA-256 fingerprint.
 3. On the connecting Mac, paste the address or pick **Direct IP** from the list of online Macs. The picker suggests port 7701. Use the actual port shown on the destination. Choose **Pair and open…** and verify the fingerprint. This route requires no DNS preference changes.
 
-**Tailscale Serve uses a name and a private window**
+**Tailscale Serve uses an HTTPS name**
 
 1. Check that the destination’s Tailscale name resolves on the connecting Mac.
 2. On the Mac you want to open, go to **Settings → Phone access**. Turn on serving and copy the **HTTPS** address. The same address works for another Mac. Leave the LAN listener off if you only need Serve.
 3. On the connecting Mac, open **Settings → Remote computers → Find a Mac on Tailscale**. Check the connection and DNS status. Select the remote Mac or paste its address, such as `https://studio.tail42.ts.net`.
-4. Choose **Open in Otto…**, confirm the exact destination and sign in there. WebKit verifies the Serve certificate using macOS trust. The window is private. It receives no local token and does not save a fingerprint.
+4. Choose **Open in Otto…** and confirm the destination. Choose **Open privately** for a one-time session or **Remember sign-in and open** on a trusted Mac with macOS 14 or later. Sign in to the remote Mac. WebKit verifies the Serve certificate using macOS trust.
+5. If you chose to remember sign-in, click the address in **Saved computers** to reopen its isolated profile. **Remembered profile…** lets you open a private window or forget the sign-in while keeping the address. The remote Mac controls when the session expires. Serve profiles are available in Settings only. The Sessions and Threads switcher and remote MCP still require fingerprint pairing.
 
 **If the name does not resolve**, check that both Macs are connected. Check MagicDNS in the tailnet admin console and the Tailscale DNS preference on the connecting Mac. The setup panel can copy the command to accept tailnet DNS settings. It never runs that command for you. Choose **Check again** after making a change.
 

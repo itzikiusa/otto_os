@@ -1167,6 +1167,8 @@ if [ "$CTL_OP" = "forward" ]; then
 fi
 if [ "$CTL_OP" = "cancel" ]; then
   echo "CANCEL $SOCK $FWD" >> "$LOG"
+  # The final cancellation can still hold its lease after logging.
+  if [ "$(grep -c '^CANCEL ' "$LOG")" = 5 ]; then sleep 0.1; fi
   exit 0
 fi
 if [ "$CTL_OP" = "exit" ]; then
@@ -1239,30 +1241,32 @@ exit 255
             "subsequent 4 tunnels attach via -O forward (1st rides on start_master): {log_now}"
         );
 
-        // Dropping all tunnels sends -O cancel for every forward.
+        // A cancel logs before its process exits. The worker releases the
+        // forward lease and starts the idle TTL only after it has waited for
+        // that exit. Exercise the actual reaper until it sees the idle master.
+        assert_eq!(pool.reap_idle().await, 0, "active master must stay alive");
         drop(tunnels);
-        for _ in 0..40 {
-            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-            if log.lines().filter(|l| l.starts_with("CANCEL ")).count() == 5 {
-                break;
+        let reaped = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let count = pool.reap_idle().await;
+                if count != 0 {
+                    break count;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        let log_after_drop = std::fs::read_to_string(&log_path).unwrap();
+        })
+        .await
+        .expect("master did not become idle after cancelling all forwards");
+        assert_eq!(reaped, 1);
+        let log_final = std::fs::read_to_string(&log_path).unwrap();
         assert_eq!(
-            log_after_drop
+            log_final
                 .lines()
                 .filter(|l| l.starts_with("CANCEL "))
                 .count(),
             5,
-            "dropping each multiplexed tunnel must run -O cancel: {log_after_drop}"
+            "dropping each multiplexed tunnel must run -O cancel: {log_final}"
         );
-
-        // Once idle past idle_ttl, reap_idle shuts down the master with -O exit.
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        let reaped = pool.reap_idle().await;
-        assert_eq!(reaped, 1);
-        let log_final = std::fs::read_to_string(&log_path).unwrap();
         assert_eq!(
             log_final.lines().filter(|l| l.starts_with("EXIT ")).count(),
             1,

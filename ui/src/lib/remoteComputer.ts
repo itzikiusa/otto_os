@@ -61,15 +61,20 @@ export function savedComputers(raw: string | null, currentOrigin: string): Saved
     if (!Array.isArray(entries)) return [];
     const valid = new Map<string, SavedComputer>();
     for (const entry of entries) {
-      const paired = typeof entry !== 'string';
-      const address = paired ? entry?.origin : entry;
+      const bookmark = typeof entry === 'string';
+      const address = bookmark ? entry : entry?.origin;
       if (typeof address !== 'string') continue;
       const { origin } = parseRemote(address, currentOrigin);
       if (!origin) continue;
-      const fingerprint = paired ? remoteFingerprint(entry.fingerprint) : null;
-      if (paired && (!fingerprint || address !== origin)) continue;
-      if (valid.get(origin)?.fingerprint) continue;
-      const profile = paired && profileId(entry.profile);
+      const fingerprint = bookmark ? null : remoteFingerprint(entry.fingerprint);
+      const profile = bookmark ? undefined : profileId(entry.profile);
+      // Distinguish an explicit Serve profile from a malformed pinned record.
+      // An existing pin always wins over a profile or browser bookmark.
+      const serve = !bookmark && entry.serve === true && entry.fingerprint === undefined
+        && profile && isTailscaleServe(origin);
+      if (!bookmark && (address !== origin || (!fingerprint && !serve))) continue;
+      const previous = valid.get(origin);
+      if (previous?.fingerprint || (previous?.profile && bookmark)) continue;
       valid.set(origin, profile ? { origin, fingerprint, profile } : { origin, fingerprint });
     }
     // Never associate the same store with two destinations.
@@ -90,8 +95,11 @@ export function savedComputers(raw: string | null, currentOrigin: string): Saved
 }
 
 export function serializeComputers(entries: SavedComputer[]): string {
-  return JSON.stringify(entries.map(({ origin, fingerprint, profile }) => fingerprint
-    ? { origin, fingerprint, profile: profileId(profile) } : origin));
+  return JSON.stringify(entries.map(({ origin, fingerprint, profile }) => {
+    const id = profileId(profile);
+    if (fingerprint) return { origin, fingerprint, profile: id };
+    return id && isTailscaleServe(origin) ? { origin, serve: true, profile: id } : origin;
+  }));
 }
 
 /** These are possible addresses, not evidence of an Otto installation.

@@ -183,13 +183,19 @@
         validate: value => remoteFingerprint(value) ? null : 'Paste all 64 hexadecimal characters, with or without colons.',
       },
     ));
-    if (!fingerprint || key !== owner || !canPair || opening) return;
+    if (!fingerprint) return;
+    await openWindow(owner, origin, previous, fingerprint, remember.checked ? 'remember' : mode);
+  }
+
+  async function openWindow(owner: string, origin: string, previous: SavedComputer | undefined,
+    fingerprint: string | null, mode: 'saved' | 'private' | 'remember'): Promise<void> {
+    if (key !== owner || !canPair || opening) return;
     opening = origin;
     error = '';
     try {
       const { invoke } = await import('#desktop/core');
       if (!canPair || !currentEntries(owner, origin, previous)) return;
-      const created = remember.checked && !previous?.profile ? newId() : null;
+      const created = mode === 'remember' && !previous?.profile ? newId() : null;
       if (created) {
         // Avoid opening an unreachable persistent store when settings are
         // blocked or already full. No address or sign-in data in this probe.
@@ -204,13 +210,14 @@
         }
       }
       const profile = mode === 'private' ? null : created ?? previous?.profile ?? null;
-      await invoke('open_remote_otto', { origin, fingerprint, profile });
-      if (previous?.fingerprint && !created) return;
-      // Only save after the pinned handshake succeeds. Clean up an unlinked
+      if (fingerprint) await invoke('open_remote_otto', { origin, fingerprint, profile });
+      else await invoke('open_tailscale_otto', profile ? { origin, profile } : { origin });
+      if (!created && (!fingerprint || previous?.fingerprint)) return;
+      // Save only after verified navigation succeeds. Clean up an unlinked
       // new profile if the owner changed or the preference could not be saved.
       const entries = canPair && currentEntries(owner, origin, previous);
       const next = { origin, fingerprint, profile: profile ?? undefined };
-      const stored = entries && store(owner, previous?.fingerprint
+      const stored = entries && store(owner, previous
         ? entries.map(item => item.origin === origin ? next : item)
         : [next, ...entries.filter(item => item.origin !== origin)]);
       if (created && !stored) await invoke('forget_remote_profile', { origin, fingerprint, profile: created });
@@ -223,7 +230,7 @@
 
   async function signInOptions(item: SavedComputer, trigger: HTMLButtonElement): Promise<void> {
     const owner = key;
-    if (!owner || !canPair || opening || !item.fingerprint) return;
+    if (!owner || !canPair || opening || (!item.fingerprint && !item.profile)) return;
     const { value } = await confirmer.choose(item.profile
       ? `Otto remembers a separate profile for ${item.origin} on this Mac. If you sign out or your session expires, sign in again on that computer. A private window leaves this profile unchanged.`
       : `Remember sign-in for ${item.origin} in a separate profile on this Mac? This requires macOS 14 or later. Only enable this on a Mac you trust.`, {
@@ -238,7 +245,7 @@
     });
     if (!value || key !== owner || !canPair || opening) return;
     if (value === 'forget') await forget(item, trigger);
-    else if (value === 'private' || value === 'remember') await openPaired(owner, item.origin, item, value);
+    else if (value === 'private' || value === 'remember') await openWindow(owner, item.origin, item, item.fingerprint, value);
   }
 
   // The address field may contain an unrelated draft when a saved row is used.
@@ -255,21 +262,18 @@
 
   async function openServe(owner: string, origin: string, previous?: SavedComputer) {
     if (!canPair || opening || previous?.fingerprint) return;
+    if (previous?.profile) return openWindow(owner, origin, previous, null, 'saved');
     const { value } = await confirmer.choose(
-      `Open ${origin} in a private Otto window? macOS verifies the Tailscale HTTPS certificate. Sign in separately on the other Mac.`,
-      { title: 'Connect over Tailscale?', options: [{ label: 'Open privately', value: 'open', kind: 'primary' }] },
+      `Open ${origin} in Otto? macOS verifies the Tailscale HTTPS certificate. Remember sign-in only on a trusted Mac running macOS 14 or later.`,
+      {
+        title: 'Connect over Tailscale?',
+        options: [
+          { label: 'Open privately', value: 'private', kind: 'primary' },
+          { label: 'Remember sign-in and open', value: 'remember' },
+        ],
+      },
     );
-    if (value !== 'open' || owner !== key || !canPair || opening) return;
-    opening = origin;
-    try {
-      const { invoke } = await import('#desktop/core');
-      if (!canPair || !currentEntries(owner, origin, previous)) return;
-      await invoke('open_tailscale_otto', { origin });
-    } catch (e) {
-      if (key === owner) error = `${origin} — ${loadErrorText(e)}`;
-    } finally {
-      opening = '';
-    }
+    if (value === 'private' || value === 'remember') await openWindow(owner, origin, previous, null, value);
   }
 
   async function connect(raw: string, pair = false): Promise<void> {
@@ -319,9 +323,9 @@
     if (!owner || opening || (profile && !canPair)) return;
     const name = remoteDisplayName(origin, labels[origin]);
     const message = profileTrigger
-      ? `Delete the saved sign-in and website data for ${name} on this Mac? The computer stays paired and will open privately.`
+      ? `Delete the saved sign-in and website data for ${name} on this Mac? The address stays in Saved computers.`
       : profile
-        ? `Remove ${name}, its saved fingerprint, sign-in and website data from this Mac?`
+        ? `Remove ${name}, its saved ${fingerprint ? 'fingerprint, ' : ''}sign-in and website data from this Mac?`
         : `Remove ${name}${fingerprint ? ' and its saved fingerprint' : ''} from this device’s list? Open windows and sessions stay active.`;
     if (!await confirmer.ask(message, {
       title: profileTrigger ? 'Forget profile?' : 'Forget computer?', confirmLabel: profileTrigger ? 'Forget profile' : 'Forget',
@@ -474,17 +478,17 @@
           {@const { origin, fingerprint, profile } = item}
           {@const failed = !opening && error && origin === errorOrigin}
           <div class="computer" role="listitem" aria-describedby={failed ? 'remote-error' : undefined}>
-            <button class="open" disabled={!!opening || (!!fingerprint && !canPair)} onclick={() => savedAction(origin, () => connect(origin))}>
+            <button class="open" disabled={!!opening || (!!(fingerprint || profile) && !canPair)} onclick={() => savedAction(origin, () => connect(origin, !!profile))}>
               <Icon name="external" size={14} />
               <span>{#if labels[origin]}<strong>{labels[origin]}</strong>{/if}<bdi dir="ltr">{origin}</bdi></span>
               {#if fingerprint}<span class="chip ok pairing-status" title="SHA-256 {fingerprint}">Paired</span>{/if}
             </button>
-            {#if canPair && fingerprint}
+            {#if canPair && (fingerprint || profile)}
               <button class="btn" disabled={!!opening} aria-label="{profile ? 'Remembered profile' : 'Sign-in options'} for {origin}" onclick={event => {
                 const trigger = event.currentTarget;
                 savedAction(origin, () => signInOptions(item, trigger));
               }}>{profile ? 'Remembered profile…' : 'Sign-in…'}</button>
-              <RemoteMcpConfig {origin} {fingerprint} />
+              {#if fingerprint}<RemoteMcpConfig {origin} {fingerprint} />{/if}
             {:else if canPair}
               <button class="btn" disabled={!!opening} onclick={() => savedAction(origin, () => connect(origin, true))}>{isTailscaleServe(origin) ? 'Open in Otto…' : 'Pair…'}</button>
             {/if}

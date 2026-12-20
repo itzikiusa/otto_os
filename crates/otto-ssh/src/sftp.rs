@@ -114,6 +114,8 @@ pub struct SftpSession {
     program: PathBuf,
     #[cfg(test)]
     probe_timeout: std::time::Duration,
+    #[cfg(test)]
+    probe_started: Option<tokio::sync::mpsc::Sender<u32>>,
     /// Unique temp dir holding the ControlMaster socket; removed on drop.
     ctl_dir: PathBuf,
     ctl_path: String,
@@ -148,6 +150,8 @@ impl SftpSession {
             program,
             #[cfg(test)]
             probe_timeout: std::time::Duration::from_millis(500),
+            #[cfg(test)]
+            probe_started: None,
             ctl_dir,
             ctl_path,
         })
@@ -539,6 +543,10 @@ impl SftpSession {
         let child = command
             .spawn()
             .map_err(|e| Error::Upstream(format!("failed to start sftp probe: {e}")))?;
+        #[cfg(test)]
+        if let (Some(started), Some(pid)) = (&self.probe_started, child.id()) {
+            let _ = started.try_send(pid);
+        }
         let mut owned = ProbeChild(Some(child));
         let child = owned
             .0
@@ -1910,31 +1918,25 @@ mod file_size_tests {
     #[tokio::test]
     async fn file_size_timeout_and_cancellation_reap_owned_child() {
         for abort in [false, true] {
-            let mut fixture = fixture("");
-            let pid_path = fixture.ctl_dir.join("pid");
-            let quoted = format!("'{}'", pid_path.to_string_lossy().replace('\'', "'\\''"));
-            std::fs::write(
-                &fixture.program,
-                format!(
-                    "#!/bin/sh\ncat >/dev/null\nprintf '%s' \"$$\" > {quoted}\nexec sleep 60\n"
-                ),
-            )
-            .unwrap();
-            // Budget includes cold executable startup under parallel crate tests.
-            // Production remains 500 ms; this fixture verifies cleanup, not startup latency.
+            // Observe the owned PID at spawn. Waiting for a child-written file
+            // races the probe deadline on a loaded runner.
+            let mut fixture = fixture("import time; sys.stdin.read(); time.sleep(60)");
+            let (started, mut pids) = tokio::sync::mpsc::channel(1);
+            fixture.probe_started = Some(started);
             fixture.probe_timeout = std::time::Duration::from_millis(400);
-            let session = std::sync::Arc::new(fixture);
-            let task_session = session.clone();
-            let mut task = tokio::spawn(async move { task_session.file_size("/stage").await });
-            let pid_path = session.ctl_dir.join("pid");
-            tokio::time::timeout(std::time::Duration::from_secs(4),async {while !pid_path.exists(){tokio::select!{result=&mut task=>panic!("probe exited before fixture readiness: {result:?}"),_=tokio::time::sleep(std::time::Duration::from_millis(5))=>{}}}}).await.unwrap();
+            let task = tokio::spawn(async move { fixture.file_size("/stage").await });
+            let pid = tokio::time::timeout(std::time::Duration::from_secs(4), pids.recv())
+                .await
+                .expect("probe did not start")
+                .expect("probe exited before spawn")
+                .to_string();
             if abort {
                 task.abort();
-                let _ = task.await;
+                assert!(task.await.unwrap_err().is_cancelled());
             } else {
-                assert!(task.await.unwrap().is_err());
+                let err = task.await.unwrap().unwrap_err();
+                assert!(err.to_string().contains("probe timed out"), "{err}");
             }
-            let pid = std::fs::read_to_string(pid_path).unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 loop {
                     let status = tokio::process::Command::new("kill")
