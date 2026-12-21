@@ -862,4 +862,119 @@ test.describe('Desktop IDE — Agent Dock, Inline Edit, Multi-Language Debug & L
       await ctx.dispose();
     }
   });
+
+  test('6. editing shortcuts in an agent conversation (IDE dock and Threads): ⌘A / ⌘C / ⌘X / ⌘V / ⌘Z / ⇧⌘Z, by key and from the Edit menu', async ({ page }) => {
+    test.setTimeout(120_000);
+    page.setDefaultTimeout(10_000);
+    await bootIdePage(page);
+    await page.keyboard.press('Meta+Shift+L');
+    await expect(page.getByTestId('ide-agent-panel')).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId('ide-agent-new').click();
+
+    // The desktop app's Edit ▸ Undo / Redo / Select All arrive as menu ids (lib/menu.ts).
+    const menu = (id: 'undo' | 'redo' | 'select-all') => page.evaluate(async (id) => {
+      // @ts-expect-error Vite runtime module import inside browser context
+      const { handleMenu } = await import('/src/lib/menu.ts');
+      handleMenu(id);
+    }, id);
+    const field = () => page.evaluate(() => {
+      const el = document.activeElement as HTMLTextAreaElement;
+      return { value: el.value, range: [el.selectionStart, el.selectionEnd] };
+    });
+    const conversation = () => page.evaluate(() => {
+      const s = getSelection();
+      const node = s?.rangeCount ? s.getRangeAt(0).commonAncestorContainer : null;
+      const el = node instanceof Element ? node : node?.parentElement ?? null;
+      return { text: String(s), scoped: !!el?.closest('[data-select-scope]') };
+    });
+
+    /** Every editing chord in a composer; leaves it empty. */
+    async function expectComposerEditing(composer: Locator): Promise<void> {
+      await composer.click();
+      await page.keyboard.type('alpha beta');
+      for (const [undo, redo] of [
+        [() => page.keyboard.press('Meta+Z'), () => page.keyboard.press('Meta+Shift+Z')],
+        [() => menu('undo'), () => menu('redo')],
+      ]) {
+        await undo();
+        expect((await field()).value).not.toBe('alpha beta');
+        await redo();
+        expect((await field()).value).toBe('alpha beta');
+      }
+      for (const selectAll of [() => page.keyboard.press('Meta+A'), () => menu('select-all')]) {
+        await page.keyboard.press('ArrowRight');
+        await selectAll();
+        expect((await field()).range).toEqual([0, 10]);
+      }
+      await page.keyboard.press('Meta+C');
+      await page.keyboard.press('ArrowRight');
+      await page.keyboard.press('Meta+V');
+      expect((await field()).value).toBe('alpha betaalpha beta');
+      await page.keyboard.press('Meta+A');
+      await page.keyboard.press('Meta+X');
+      expect((await field()).value).toBe('');
+      await page.keyboard.press('Meta+V');
+      expect((await field()).value).toBe('alpha betaalpha beta');
+      await page.keyboard.press('Meta+A');
+      await page.keyboard.press('Backspace');
+    }
+
+    /** A sent message is not an undo step: ⌘Z / ⇧⌘Z stay within what was typed since. */
+    async function expectSentStaysSent(composer: Locator, messages: Locator, text: string): Promise<void> {
+      await composer.click();
+      await page.keyboard.type(text);
+      await page.keyboard.press('Enter');
+      await expect(messages.getByText(`echo: ${text}`).first()).toBeVisible({ timeout: 25_000 });
+      await composer.click();
+      await page.keyboard.type('next');
+      for (let i = 0; i < 4; i++) await page.keyboard.press('Meta+Z');
+      expect((await field()).value).toBe('');
+      for (let i = 0; i < 4; i++) await page.keyboard.press('Meta+Shift+Z');
+      expect((await field()).value).toBe('next');
+      await page.keyboard.press('Meta+A');
+      await page.keyboard.press('Backspace');
+    }
+
+    /** ⌘A in the conversation selects the conversation, and ⌘C copies it. */
+    async function expectConversationSelectAll(reply: Locator, composer: Locator): Promise<void> {
+      for (const selectAll of [() => page.keyboard.press('Meta+A'), () => menu('select-all')]) {
+        await reply.click();
+        await selectAll();
+        const picked = await conversation();
+        expect(picked.scoped, 'the selection stays inside the conversation').toBe(true);
+        expect(picked.text).toContain('echo: say hi please');
+        await page.keyboard.press('Meta+C');
+        await composer.click();
+        await page.keyboard.press('Meta+V');
+        expect((await field()).value).toContain('echo: say hi please');
+        await page.keyboard.press('Meta+A');
+        await page.keyboard.press('Backspace');
+      }
+    }
+
+    // The draft composer, before a thread exists.
+    const composer = page.getByTestId('ide-agent-composer');
+    await expectComposerEditing(composer);
+
+    // A live thread in the IDE dock.
+    await composer.fill('say hi please');
+    await page.getByTestId('ide-agent-send').click();
+    const reply = page.getByTestId('ide-agent-messages').getByText('echo: say hi please').first();
+    await expect(reply).toBeVisible({ timeout: 25_000 });
+    await expectComposerEditing(page.getByTestId('ide-agent-composer'));
+    await expectConversationSelectAll(reply, page.getByTestId('ide-agent-composer'));
+    await expectSentStaysSent(page.getByTestId('ide-agent-composer'), page.getByTestId('ide-agent-messages'), 'first message');
+
+    // The same thread on the Threads page.
+    const threadTestId = await page.getByTestId('ide-agent-messages').locator('section.rt').getAttribute('data-testid');
+    await page.goto(`/#/threads/${threadTestId!.replace('runtime-thread-', '')}`);
+    // The IDE page stays mounted behind Threads: take the Threads page's pane.
+    const thread = page.getByTestId('threads-canvas').getByTestId(threadTestId!);
+    const threadReply = thread.getByText('echo: say hi please').first();
+    await expect(threadReply).toBeVisible({ timeout: 25_000 });
+    const threadComposer = thread.locator('textarea').first();
+    await expectComposerEditing(threadComposer);
+    await expectConversationSelectAll(threadReply, threadComposer);
+    await expectSentStaysSent(threadComposer, thread, 'second message');
+  });
 });

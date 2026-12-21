@@ -20,6 +20,9 @@ import { LS_WS_RECENT, noteRecent, parseRecent } from './workspaceSwitch';
 import { ws } from '../lib/stores/workspace.svelte';
 import { triage } from './triage.svelte';
 import { installPaletteSources, type PaletteDeps } from './paletteSources.svelte';
+import { keyContext } from '../lib/keys';
+import { selectAllInScope } from '../lib/selectall';
+import { installFieldHistoryGuard } from '../lib/fieldHistory';
 import { registerBrowserView } from '../lib/browserPort';
 import { registerSqlResults } from '../lib/sqlResultsPort';
 import {
@@ -29,6 +32,9 @@ import {
   registerRuntimeThreadView,
 } from '../lib/runtimeThreadPort';
 
+// ⌘A as a key press in a reading surface (a conversation's transcript): the
+// browser-tab twin of the desktop Edit ▸ Select All route (lib/menu.ts).
+keyContext.selectAll = selectAllInScope;
 // Hosts that embed the Browser view (Threads' inspector) load it through the port.
 registerBrowserView(() => import('../modules/browser/BrowserView.svelte'));
 // Hosts that embed one Threads conversation (Personal Agents, IDE Agent dock).
@@ -115,7 +121,9 @@ export function installShell(deps: PaletteDeps): () => void {
   };
   window.addEventListener('focus', onReturn);
   document.addEventListener('visibilitychange', onReturn);
+  const stopFieldHistory = installFieldHistoryGuard();
   return () => {
+    stopFieldHistory();
     window.removeEventListener('focus', onReturn);
     document.removeEventListener('visibilitychange', onReturn);
     stopRecent();

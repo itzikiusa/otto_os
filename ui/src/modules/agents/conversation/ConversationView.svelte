@@ -669,7 +669,7 @@
   <!-- The wheel/touch/key listeners only record that the reader scrolled (so
        the first-mount settle stops re-pinning); they never act on the input. -->
   <div class="conv-list" bind:this={listEl} use:bindScrollTouch role="region" aria-label="Conversation with {agentName}">
-    <div class="conv-col" bind:this={colEl}>
+    <div class="conv-col" bind:this={colEl} data-select-scope>
     {#if conv.error && !t && !displayItems.length}
       <LoadState what="the conversation" error={conv.error} empty onretry={() => void conv.load()} />
     {:else if conv.loading && !t && !displayItems.length}
