@@ -54,10 +54,17 @@ pub trait CheckHost: Send + Sync + 'static {
 }
 
 /// Where Otto runs a round's checks when it has no checkout of its own: the
-/// run's root. Today that is the integration root (the flow folder); a run
-/// on its own branch and worktree returns that worktree here.
-pub(super) fn check_cwd(run: &ThreadFlowRun, _repo: &RepoCheckpoint) -> PathBuf {
-    PathBuf::from(&run.cwd)
+/// flow folder the run integrates into. For a run on its own branch that is
+/// the flow folder inside the run's worktree (`cwd` may already be it: the
+/// driver hands stages the worktree's folder); a read-only run or one from
+/// before own branches uses the person's checkout as before.
+pub(super) fn check_cwd(cwd: &str, repo: &RepoCheckpoint) -> PathBuf {
+    let in_worktree = (repo.one().zip(repo.run_root("")))
+        .is_some_and(|(one, root)| one.branch.is_some() && Path::new(cwd).starts_with(root));
+    if in_worktree {
+        return PathBuf::from(cwd);
+    }
+    repo.work_dir(cwd).unwrap_or_else(|| PathBuf::from(cwd))
 }
 
 /// One command's run by Otto.
@@ -485,6 +492,47 @@ fn short_hash(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Repo;
+
+    fn repo(branch: Option<&str>, root: &str, checkout: Option<&str>) -> RepoCheckpoint {
+        let mut repos = std::collections::BTreeMap::new();
+        repos.insert(
+            String::new(),
+            Repo {
+                root: root.into(),
+                baseline: String::new(),
+                clean_head: None,
+                head_ref: None,
+                checkout: checkout.map(Into::into),
+                branch: branch.map(Into::into),
+                base_branch: None,
+                base_sha: None,
+            },
+        );
+        RepoCheckpoint { repos }
+    }
+
+    #[test]
+    fn checks_run_in_the_runs_worktree_when_it_has_a_branch() {
+        let own = repo(Some("otto/flow-1"), "/data/wt/flow-1", Some("/me/repo"));
+        // The person's flow folder maps into the run's worktree…
+        assert_eq!(
+            check_cwd("/me/repo/svc", &own),
+            Path::new("/data/wt/flow-1/svc")
+        );
+        // …and a folder already inside the worktree stays.
+        assert_eq!(
+            check_cwd("/data/wt/flow-1/svc", &own),
+            Path::new("/data/wt/flow-1/svc")
+        );
+        // A read-only or legacy run: the checkout, as before.
+        let legacy = repo(None, "/me/repo", None);
+        assert_eq!(
+            check_cwd("/me/repo/svc", &legacy),
+            Path::new("/me/repo/svc")
+        );
+    }
+
     use super::*;
     use std::time::Instant;
 

@@ -9656,3 +9656,42 @@ fn landed(path: impl AsRef<Path>) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[tokio::test]
+async fn a_run_from_before_own_branches_parks_when_its_checkout_moves() {
+    // Legacy runs integrate into the person's checkout: a moved branch is a
+    // pause (Resume once it is back), with the message saying why.
+    let fs = tempfile::tempdir().unwrap();
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let head = crate::token_opt::head_ref(&repo).await.unwrap();
+    let legacy = Repo {
+        root: repo.to_string_lossy().into_owned(),
+        baseline: String::new(),
+        clean_head: None,
+        head_ref: Some(format!("{}\nsomewhere-else", "0".repeat(40))),
+        checkout: None,
+        branch: None,
+        base_branch: None,
+        base_sha: None,
+    };
+    let error = legacy.check_branch().await.unwrap_err();
+    let message = error.public_message();
+    assert!(
+        message.contains("started before flows worked on their own branch"),
+        "{message}"
+    );
+    assert!(message.contains("somewhere-else"), "{message}");
+    let stop = outcome::classify(&error);
+    assert_eq!(stop.status, RunStatus::Paused, "{}", stop.reason);
+    assert!(
+        stop.resume.contains("Switch the checkout back"),
+        "{}",
+        stop.resume
+    );
+    // Unmoved, it goes on.
+    let same = Repo {
+        head_ref: Some(head),
+        ..legacy
+    };
+    same.check_branch().await.unwrap();
+}

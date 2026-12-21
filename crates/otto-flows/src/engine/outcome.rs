@@ -40,7 +40,7 @@ pub(crate) fn classify(error: &Error) -> Stop {
         Error::Conflict(_) | Error::Upstream(_) => {
             if lower.contains("branch or head changed") || lower.contains("branch changed") {
                 Some(
-                    "Switch the checkout back to the branch the run started on (or let the run use its own branch), then Resume: Build continues from the last finished turn.",
+                    "Switch the checkout back to the branch the run started on, then Resume: Build continues from the last finished turn. New runs work on a branch of their own and are not affected.",
                 )
             } else if lower.contains("rate limit") || lower.contains("usage limit") {
                 Some(
@@ -173,7 +173,11 @@ pub(crate) fn build(
             )
         })
         .count();
-    let mut work_paths = vec![snap.run.cwd.clone()];
+    let mut work_paths = vec![work_root(
+        snap.run.branch.as_deref(),
+        snap.run.worktree_path.as_deref(),
+        &snap.run.cwd,
+    )];
     for t in &snap.tasks {
         if let Some(path) = &t.worktree_path
             && t.status != TaskStatus::Done
@@ -193,11 +197,11 @@ pub(crate) fn build(
         .collect();
     lock_waits.sort_by_key(|w| std::cmp::Reverse(w.secs));
     lock_waits.truncate(5);
+    let kept = kept_in(snap.run.branch.as_deref());
     let next_action = match kind {
-        "cancelled" => "Start a new run; the integrated work stays in the checkout.".to_string(),
+        "cancelled" => format!("Start a new run; the integrated work stays {kept}."),
         _ if stop.resume.is_empty() => {
-            "Fix the cause above and start a new run; the integrated work stays in the checkout."
-                .to_string()
+            format!("Fix the cause above and start a new run; the integrated work stays {kept}.")
         }
         _ => stop.resume.clone(),
     };
@@ -292,6 +296,9 @@ fn markdown(snap: &FlowRunSnapshot, o: &FlowOutcome) -> String {
         );
     }
     let _ = writeln!(md, "\n### Where the work is");
+    for b in branch_lines(snap.run.branch.as_deref(), &snap.run.branches) {
+        let _ = writeln!(md, "- {b}");
+    }
     for p in &o.work_paths {
         let _ = writeln!(md, "- `{p}`");
     }
@@ -302,6 +309,35 @@ fn markdown(snap: &FlowRunSnapshot, o: &FlowOutcome) -> String {
         }
     }
     md
+}
+
+/// Where an own-branch run's integrated work is: its branch; `None` (a
+/// read-only run or one from before own branches) means the checkout.
+fn kept_in(branch: Option<&str>) -> String {
+    match branch {
+        Some(branch) => format!("on the run's branch `{branch}`"),
+        None => "in the checkout".into(),
+    }
+}
+
+/// The folder the run worked in: its own worktree while it has one, else
+/// the person's folder.
+fn work_root(branch: Option<&str>, worktree: Option<&str>, cwd: &str) -> String {
+    match (branch, worktree) {
+        (Some(_), Some(path)) => path.into(),
+        _ => cwd.into(),
+    }
+}
+
+/// "Branch `x`" lines for the outcome's "Where the work is" (one per
+/// repository for a run over several).
+fn branch_lines(branch: Option<&str>, branches: &[FlowBranch]) -> Vec<String> {
+    if branches.len() > 1 {
+        return (branches.iter())
+            .map(|b| format!("Branch `{}` in `{}`", b.branch, b.checkout))
+            .collect();
+    }
+    branch.iter().map(|b| format!("Branch `{b}`")).collect()
 }
 
 /// The paths the run's integrations wrote, from its checkpoints.
@@ -422,4 +458,50 @@ async fn agent_rewrite(service: &FlowsService, snap: &FlowRunSnapshot, md: &str)
         .ok()
         .map(|r| r.summary)
         .filter(|s| !s.trim().is_empty())
+}
+
+#[cfg(test)]
+mod where_tests {
+    use super::*;
+
+    fn flow_branch(branch: &str, checkout: &str) -> FlowBranch {
+        FlowBranch {
+            repo: String::new(),
+            branch: branch.into(),
+            base_branch: None,
+            base_sha: "abc".into(),
+            checkout: checkout.into(),
+            worktree_path: None,
+        }
+    }
+
+    #[test]
+    fn an_own_branch_run_names_its_branch_and_worktree() {
+        assert_eq!(
+            kept_in(Some("otto/flow-1")),
+            "on the run's branch `otto/flow-1`"
+        );
+        assert_eq!(
+            work_root(Some("otto/flow-1"), Some("/w/flow"), "/me"),
+            "/w/flow"
+        );
+        assert_eq!(
+            branch_lines(Some("otto/flow-1"), &[flow_branch("otto/flow-1", "/me")]),
+            vec!["Branch `otto/flow-1`"]
+        );
+        let two = [flow_branch("otto/f", "/a"), flow_branch("otto/f", "/b")];
+        assert_eq!(
+            branch_lines(Some("otto/f"), &two),
+            vec!["Branch `otto/f` in `/a`", "Branch `otto/f` in `/b`"]
+        );
+    }
+
+    #[test]
+    fn a_read_only_or_legacy_run_points_at_the_checkout() {
+        assert_eq!(kept_in(None), "in the checkout");
+        assert_eq!(work_root(None, None, "/me"), "/me");
+        // A worktree removed after the run: the person's folder again.
+        assert_eq!(work_root(Some("otto/f"), None, "/me"), "/me");
+        assert!(branch_lines(None, &[]).is_empty());
+    }
 }

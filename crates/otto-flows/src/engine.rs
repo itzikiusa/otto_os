@@ -442,7 +442,6 @@ impl RepoCheckpoint {
     /// Where checks of repository `rel` run and what they see: the root of
     /// the run's own worktree (the person's checkout for runs from before
     /// own branches).
-    #[allow(dead_code)] // for the daemon-run checks
     pub(crate) fn run_root(&self, rel: &str) -> Option<&Path> {
         self.repos.get(rel).map(|r| Path::new(&r.root))
     }

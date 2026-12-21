@@ -343,7 +343,7 @@ impl Stage<'_> {
             .collect();
         let folder = cwd
             .clone()
-            .unwrap_or_else(|| check_cwd(self.run, self.repo));
+            .unwrap_or_else(|| check_cwd(&self.run.cwd, self.repo));
         let mut verdicts = Vec::new();
         let mut pending = pending;
         if scope.revert {
