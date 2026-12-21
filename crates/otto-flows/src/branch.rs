@@ -273,7 +273,13 @@ pub(crate) async fn retire(checkout: &Path, path: &Path, branch: &str, own: &Pat
     // checkout; a tracked change still here would be lost, so keep it.
     let left = git(
         path,
-        &["status", "--porcelain", "-z", "--untracked-files=no"],
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=no",
+            "--ignore-submodules=dirty",
+        ],
     )
     .await?;
     if !left.is_empty() {
@@ -434,6 +440,7 @@ pub(crate) async fn apply(checkout: &Path, branch: &str, dry_run: bool) -> Resul
                 "--porcelain",
                 "-z",
                 "--untracked-files=no",
+                "--ignore-submodules=dirty",
             ],
         )
         .await?;
