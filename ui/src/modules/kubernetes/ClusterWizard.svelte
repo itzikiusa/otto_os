@@ -21,6 +21,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { confirmer } from '../../lib/confirm.svelte';
   import { plural } from '../../lib/plural';
+  import { keyAt } from '../../lib/eachKeys';
   import type { Environment, K8sCluster, K8sDiscoveredContext, PatchK8sClusterReq } from '../../lib/api/types';
 
   interface Props {
@@ -355,7 +356,7 @@
             {#if replacing && newContexts?.length}
               <select dir="ltr" id="k8s-ctx" class="input mono" bind:value={newContext} disabled={busy} data-testid="k8s-new-context">
                 <option value="" disabled>Choose a context from the new kubeconfig…</option>
-                {#each newContexts as c (c.name)}
+                {#each newContexts as c, i (keyAt(c.name, i))}
                   <option value={c.name}>{c.name}{c.namespace ? ` · ns ${c.namespace}` : ''}</option>
                 {/each}
               </select>
