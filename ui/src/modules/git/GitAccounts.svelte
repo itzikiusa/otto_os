@@ -276,8 +276,13 @@
         username: username.trim(),
         namespace: namespace.trim(),
         api_base_url: provider === 'gitlab' ? apiBaseUrl.trim() : '',
-        token_expires_at: fromDateInput(tokenExpiresAt),
       };
+      // Expiry is keep / clear / set: send it only when the date changed, so an
+      // untouched form keeps a server-detected expiry and an emptied date sends
+      // `null` (clear) instead of being read as "keep" (EC-04).
+      if (tokenExpiresAt !== toDateInput(editing.token_expires_at)) {
+        body.token_expires_at = fromDateInput(tokenExpiresAt);
+      }
       if (token !== '') body.token = token;
       const updated = await api.patch<GitAccount>(`/git/accounts/${encodeURIComponent(targetId)}`, body);
       if (disposed) return;
