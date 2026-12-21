@@ -22,7 +22,7 @@
   import Skeleton from '../lib/components/Skeleton.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import LoadState from '../lib/components/LoadState.svelte';
-  import LazyMount from '../lib/components/LazyMount.svelte'; import { lazyComponent, whenIdle } from '../lib/lazy-component.svelte';
+  import LazyMount from '../lib/components/LazyMount.svelte'; import PageErrorBoundary from '../lib/components/PageErrorBoundary.svelte'; import { lazyComponent, whenIdle } from '../lib/lazy-component.svelte';
   import {
     ContextMenuChunk, SharePageChunk,
     BroadcastModalChunk, NewSessionChunk, NewWorkspaceChunk, SlackSendChunk,
@@ -994,7 +994,7 @@
     <!-- #app-content: focusAppContent() target. Hot pages stay mounted in the bounded LRU keep-alive pool; other pages swap normally. -->
     {#if !focused}{#each keepAlive.slots as slot (slot.key)}<PageSlot component={slot.component} pageKey={slot.key} active={slot.key === pageKey} />{/each}{/if}
     {#if Page && !useKeepAlive}
-      <Page />
+      <PageErrorBoundary resetKey={pageKey}><Page /></PageErrorBoundary>
     {:else if !Page && pageFailed}
       <LoadState variant="page" what="this page" error="Otto may have been updated in the background. Retry, or reload Otto to pick up the new version." empty onretry={() => void loadPage(pageKey).catch(() => {})}>
         {#snippet errorActions()}<button class="btn" onclick={() => location.reload()}>Reload Otto</button>{/snippet}

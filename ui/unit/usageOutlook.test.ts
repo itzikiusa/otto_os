@@ -50,9 +50,22 @@ test('budgets reach the first screen only at 80 % or more, fullest first', () =>
   ];
   const lines = budgetHeadsUp(rows, (r) => r.label ?? 'Harbor');
   assert.deepEqual(lines, [
-    { text: 'Harbor budget is used up', over: true },
-    { text: 'Claude budget 92 % used', over: false },
+    { id: '0:workspace:w1', text: 'Harbor budget is used up', over: true },
+    { id: '1:provider:claude', text: 'Claude budget 92 % used', over: false },
   ]);
+});
+
+test('two budgets with the same display text still get distinct keys (no each_key_duplicate)', () => {
+  // Two workspaces named alike (or a label equal to another scope's name) read
+  // the same; UsageOverview keys the heads-up rows by `id`, never by `text`.
+  const rows = [
+    { scope: 'workspace', key: 'w1', label: 'Harbor', used_fraction: 0.9, exceeded: false },
+    { scope: 'workspace', key: 'w2', label: 'Harbor', used_fraction: 0.9, exceeded: false },
+  ];
+  const lines = budgetHeadsUp(rows, (r) => r.label ?? r.key);
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].text, lines[1].text);
+  assert.equal(new Set(lines.map((l) => l.id)).size, 2);
 });
 
 test('cost rows put the biggest cost first and size bars against it', () => {
